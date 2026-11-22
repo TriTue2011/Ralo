@@ -1,0 +1,92 @@
+//! Service gateway transport; policy, session encryption and decoding stay in their owners.
+use std::{collections::BTreeMap, time::Duration};
+use serde::Deserialize;
+use serde_json::Value;
+use super::{chat::{Chat, Error}, crypto, http};
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum Method { Get, Post, PostQuery }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Host {
+    Pc(String),
+    Service { service: String, fallback: Option<String> },
+}
+
+impl Host {
+    pub(crate) fn resolve(&self, chat: &Chat) -> Result<Option<String>, Error> {
+        let raw = match self {
+            Self::Pc(name) => Some(match name.as_str() {
+                "chat" => super::chat::CHAT,
+                "group" => super::chat::GROUP,
+                "file" => super::chat::FILES,
+                "friend" => "https://tt-friend-wpa.chat.zalo.me",
+                "profile" => "https://profile-wpa.zalo.me",
+                "alias" => "https://alias-wpa.api.zalo.me",
+                "convers" => "https://tt-convers-wpa.chat.zalo.me",
+                "board" => "https://groupboard-wpa.api.zalo.me",
+                "sticker" => "https://sticker-wpa.zalo.me",
+                "label" => "https://label-wpa.api.zalo.me",
+                "auth" => "https://wpa.zalo.me",
+                _ => return Err(Error::Protocol("dich_vu_khong_hop_le")),
+            }),
+            Self::Service { service, fallback } => chat.session.service(service)
+                .filter(|s| !s.trim().is_empty()).or(fallback.as_deref()),
+        };
+        let Some(raw) = raw else { return Ok(None); };
+        if matches!(self, Self::Pc(_)) {
+            return Ok(Some(raw.to_owned()));
+        }
+        let host = if raw.contains("://") { raw.trim().to_owned() } else { format!("https://{}", raw.trim()) };
+        let url = chat.endpoints.server_url(&host)?;
+        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+            return Err(Error::Http(http::Error::BlockedUrl));
+        }
+        Ok(Some(host.trim_end_matches('/').to_owned()))
+    }
+}
+
+pub(crate) async fn request(chat: &Chat, method: Method, host: &str, path: &str,
+    params: Option<&Value>, encrypted: bool, query: &BTreeMap<String, Value>) -> Result<Value, Error> {
+    chat.active()?;
+    let mut url = chat.url(host, path)?;
+    for (key, value) in query {
+        url.query_pairs_mut().append_pair(key, &scalar(value));
+    }
+    let encoded = if encrypted {
+        params.map(|p| crypto::session_encrypt(chat.session.encryption_key(), p)).transpose()?
+    } else {
+        if let Some(params) = params.and_then(Value::as_object) {
+            for (key, value) in params {
+                if value.is_string() || value.is_number() || value.is_boolean() {
+                    url.query_pairs_mut().append_pair(key, &scalar(value));
+                }
+            }
+        }
+        None
+    };
+    let form = if matches!(method, Method::Post) && encrypted {
+        encoded.map(|enc| format!("params={}", percent_encoding::utf8_percent_encode(&enc, percent_encoding::NON_ALPHANUMERIC))).unwrap_or_default()
+    } else {
+        if let Some(enc) = encoded { url.query_pairs_mut().append_pair("params", &enc); }
+        String::new()
+    };
+    let (status, payload) = if matches!(method, Method::Get) || !encrypted {
+        chat.http.get_json(url, Duration::from_secs(30)).await?
+    } else {
+        chat.http.post_form(url, form, Duration::from_secs(30)).await?
+    };
+    chat.decode(status, payload)
+}
+
+// urllib.urlencode renders booleans as Python's True/False.
+fn scalar(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        _ => value.to_string(),
+    }
+}

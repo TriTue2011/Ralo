@@ -1,0 +1,242 @@
+use std::fmt::{self, Write};
+
+use aes::{Aes128, Aes192, Aes256};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use md5::{Digest, Md5};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use serde::{ser::SerializeMap, Serializer};
+use serde_json::Value;
+
+const IV: [u8; 16] = [0; 16];
+const QUERY_ESCAPES: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Random,
+    KeyLength,
+    Outer(Option<i64>),
+    Inner(Option<i64>),
+    Decrypt,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Random => f.write_str("khong_lay_duoc_ngau_nhien"),
+            Self::KeyLength => f.write_str("khoa_ma_hoa_tham_so_khong_hop_le"),
+            Self::Outer(Some(code)) => write!(f, "outer error_code={code}"),
+            Self::Inner(Some(code)) => write!(f, "inner error_code={code}"),
+            Self::Outer(None) | Self::Inner(None) => f.write_str("error_code_khong_hop_le"),
+            Self::Decrypt => f.write_str("khong_giai_ma_duoc_phan_hoi"),
+        }
+    }
+}
+
+pub struct Envelope {
+    pub query: String,
+    // Chi song trong request nay; khong dua vao query hay Debug.
+    response_key: Option<[u8; 32]>,
+}
+
+pub fn md5_hex(text: &str) -> String {
+    format!("{:x}", Md5::digest(text.as_bytes()))
+}
+
+fn upper_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02X}").unwrap();
+    }
+    hex
+}
+
+fn encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>, Error> {
+    macro_rules! cbc {
+        ($aes:ty) => {
+            cbc::Encryptor::<$aes>::new_from_slices(key, &IV)
+                .map_err(|_| Error::KeyLength)?
+                .encrypt_padded_vec_mut::<Pkcs7>(plain)
+        };
+    }
+    Ok(match key.len() {
+        16 => cbc!(Aes128),
+        24 => cbc!(Aes192),
+        32 => cbc!(Aes256),
+        _ => return Err(Error::KeyLength),
+    })
+}
+
+pub fn session_encrypt(encoded_key: &str, value: &Value) -> Result<String, Error> {
+    let key = STANDARD.decode(encoded_key).map_err(|_| Error::KeyLength)?;
+    Ok(STANDARD.encode(encrypt(&key, &serde_json::to_vec(value).map_err(|_| Error::Decrypt)?)?))
+}
+
+pub fn postlogin(payload: &Value, encoded_key: &str) -> Result<Value, Error> {
+    if let Some(code) = payload.get("error_code") {
+        if code.as_i64() != Some(0) { return Err(Error::Outer(code.as_i64())); }
+    }
+    let Some(encoded) = payload["data"].as_str() else { return Ok(payload["data"].clone()); };
+    if encoded.is_empty() { return Ok(Value::Null); }
+    let key = STANDARD.decode(encoded_key).map_err(|_| Error::KeyLength)?;
+    let mut bytes = STANDARD.decode(encoded).map_err(|_| Error::Decrypt)?;
+    macro_rules! decrypt { ($aes:ty) => {
+        cbc::Decryptor::<$aes>::new_from_slices(&key, &IV).map_err(|_| Error::KeyLength)?
+            .decrypt_padded_mut::<Pkcs7>(&mut bytes).map_err(|_| Error::Decrypt)?
+    }; }
+    let plain = match key.len() { 16 => decrypt!(Aes128), 24 => decrypt!(Aes192), 32 => decrypt!(Aes256), _ => return Err(Error::KeyLength) };
+    let inner: Value = serde_json::from_slice(plain).map_err(|_| Error::Decrypt)?;
+    if let Some(code) = inner.get("error_code") {
+        if code.as_i64() != Some(0) { return Err(Error::Inner(code.as_i64())); }
+        Ok(inner["data"].clone())
+    } else { Ok(inner) }
+}
+
+fn request_json(params: &[(&str, Value)]) -> Vec<u8> {
+    // Khong dua qua Map: phai giu thu tu JSON cua Python truoc khi ma hoa.
+    let mut bytes = Vec::new();
+    let mut encoder = serde_json::Serializer::new(&mut bytes);
+    let mut map = encoder.serialize_map(Some(params.len())).unwrap();
+    for (name, value) in params {
+        map.serialize_entry(name, value).unwrap();
+    }
+    map.end().unwrap();
+    bytes
+}
+
+fn uid_repr(uid: &Value) -> String {
+    let Some(uid) = uid.as_str() else { return uid.to_string(); };
+    let quote = if uid.contains('\'') && !uid.contains('"') { '"' } else { '\'' };
+    let mut out = String::from(quote);
+    for ch in uid.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch == '\\' || ch == quote => { out.push('\\'); out.push(ch); }
+            ch if ch.is_ascii_control() => write!(out, "\\x{:02x}", ch as u8).unwrap(),
+            ch => out.push(ch),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn signed_query(api: &str, params: &[(&str, Value)], (kind, version): (i64, i64)) -> String {
+    let mut fields: Vec<_> = params.iter().map(|(name, value)| {
+        let text = match value {
+            Value::String(s) => s.clone(),
+            // reqqr sends logged_uids as a Python list representation in plaintext mode.
+            Value::Array(uids) => format!("[{}]", uids.iter().map(uid_repr).collect::<Vec<_>>().join(", ")),
+            v => v.to_string(),
+        };
+        (*name, text)
+    }).collect();
+    fields.extend([("type", kind.to_string()), ("client_version", version.to_string())]);
+    let mut ordered: Vec<_> = fields.iter().collect();
+    ordered.sort_unstable_by_key(|(name, _)| *name);
+    let mut input = format!("zsecure{api}"); // Hang giao thuc Python, khong phai khoa.
+    for (_, value) in ordered {
+        input.push_str(value);
+    }
+    fields.push(("signkey", md5_hex(&input)));
+    fields.into_iter().map(|(name, value)| {
+        let encoded = utf8_percent_encode(&value, QUERY_ESCAPES).to_string().replace("%20", "+");
+        format!("{name}={encoded}")
+    }).collect::<Vec<_>>().join("&")
+}
+
+fn encrypted_envelope(api: &str, params: &[(&str, Value)], identity: (i64, i64),
+                      key: &[u8], device_stamp: &str, ext: &str) -> Result<Envelope, Error> {
+    let zcid = upper_hex(&encrypt(key, device_stamp.as_bytes())?);
+    let digest = md5_hex(ext).to_ascii_uppercase();
+    let even = zcid.bytes().step_by(2).take(12);
+    let odd_from_end = zcid.bytes().rev().step_by(2).take(12);
+    let mut response_key = [0; 32];
+    for (byte, digit) in response_key.iter_mut().zip(digest.bytes().step_by(2).take(8).chain(even).chain(odd_from_end)) {
+        *byte = digit;
+    }
+    let params = STANDARD.encode(encrypt(&response_key, &request_json(params))?);
+    let query = signed_query(api, &[
+        ("zcid", zcid.into()), ("zcid_ext", ext.into()), ("enc_ver", "v2".into()), ("params", params.into()),
+    ], identity);
+    Ok(Envelope { query, response_key: Some(response_key) })
+}
+
+pub fn envelope(api: &str, params: &[(&str, Value)], identity: (i64, i64),
+                cipher: Option<(&[u8], &str, u64)>) -> Result<Envelope, Error> {
+    let Some((key, device_id, now_ms)) = cipher else {
+        return Ok(Envelope { query: signed_query(api, params, identity), response_key: None });
+    };
+    let mut random = [0; 13];
+    getrandom::fill(&mut random).map_err(|_| Error::Random)?;
+    let length = 6 + usize::from(random[0] % 7);
+    let ext: String = random[1..=length].iter().map(|&n| char::from(b"0123456789abcdef"[(n & 15) as usize])).collect();
+    encrypted_envelope(api, params, identity, key, &format!("{},{device_id},{now_ms}", identity.0), &ext)
+}
+
+impl Envelope {
+    pub fn data(&self, payload: &Value) -> Result<Value, Error> {
+        let data = &payload["data"];
+        let (Some(key), Some(encoded)) = (&self.response_key, data.as_str()) else { return Ok(data.clone()); };
+        let mut bytes = STANDARD.decode(encoded).map_err(|_| Error::Decrypt)?;
+        let plain = cbc::Decryptor::<Aes256>::new(key.into(), (&IV).into())
+            .decrypt_padded_mut::<Pkcs7>(&mut bytes).map_err(|_| Error::Decrypt)?;
+        let inner: Value = serde_json::from_slice(plain).map_err(|_| Error::Decrypt)?;
+        if let Some(code) = inner.get("error_code") {
+            let code = code.as_i64();
+            if code != Some(0) { return Err(Error::Inner(code)); }
+            return Ok(inner["data"].clone());
+        }
+        Ok(inner)
+    }
+
+    pub fn decode(&self, payload: &Value) -> Result<Value, Error> {
+        let code = payload["error_code"].as_i64();
+        if code != Some(0) { return Err(Error::Outer(code)); }
+        self.data(payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // Fixture gia: Python json/hashlib/urllib.parse + openssl enc -aes-256-cbc (IV 0, PKCS7).
+    const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
+
+    fn vector_params() -> [(&'static str, Value); 7] {
+        [("language", "vi".into()), ("client_time", 1700000000.into()), ("imei", "imei-thu".into()),
+         ("computer_name", "Máy +~* /".into()), ("logged_uids", json!([123, "456"])),
+         ("self_g", 0.into()), ("qr_form", 0.into())]
+    }
+
+    #[test]
+    fn python_openssl_vector_before_encryption_and_after_urlencode() {
+        let params = vector_params();
+        assert_eq!(request_json(&params), r#"{"language":"vi","client_time":1700000000,"imei":"imei-thu","computer_name":"Máy +~* /","logged_uids":[123,"456"],"self_g":0,"qr_form":0}"#.as_bytes());
+        let plain = envelope("reqqr", &params, (30, 695), None).unwrap();
+        assert_eq!(plain.query, concat!(
+            "language=vi&client_time=1700000000&imei=imei-thu&computer_name=M%C3%A1y+%2B~%2A+%2F",
+            "&logged_uids=%5B123%2C+%27456%27%5D&self_g=0&qr_form=0&type=30&client_version=695&signkey=7739000ba40f12e99c1b26d0b6765495"));
+        let v2 = encrypted_envelope("reqqr", &params, (30, 695), KEY, "30,imei-thu,1700000000123", "a07e93c511").unwrap();
+        assert_eq!(v2.query, concat!(
+            "zcid=938739EBBF3F7E27884B1C4785E440B9E27B564406340D9EA7C3A441255EFEEC&zcid_ext=a07e93c511&enc_ver=v2",
+            "&params=25iz%2B5Va0CdrjrROcd7nVXCbqiTNQ5Z5F3JiAwXtPNAZHNupyxaX1c1PYm4KgK7F7mLezohpAAdFjXrkNde96U0MEdjzELiZy08%2BPlJBs1d3YekYyWF89ykSvOE77yFrTMn55HeRxtB8BO7CWc6ObFfv6LSCaum3LTJ6hJpkv8aZc7UYun5g4Isni1WCElFs",
+            "&type=30&client_version=695&signkey=e3119d4c861d7953c5896ce1663721fc"));
+    }
+
+    #[test]
+    fn openssl_response_distinguishes_outer_inner_and_cipher_errors() {
+        let v2 = encrypted_envelope("reqqr", &vector_params(), (30, 695), KEY, "30,imei-thu,1700000000123", "a07e93c511").unwrap();
+        let plain = "yv3O9IMFjrQ68g30NOa13/R7Pfw5Qmo1IYq0ANi+0HM=";
+        let nested = "/kA1L4V22Q4ARKeWguDoFl8fEdREm3aM6/KvDF937LhPJ52iAwXAADCFTEvq550g";
+        let denied = "fPhNOM3zuCDcVEZpr/VhSwQh/8aD+/0sUr52/wSJQfmuOOTU71ebWdlJe97E7j0nxARSmgbPmPJxl9NGsyr8Cw==";
+        assert_eq!(v2.decode(&json!({"error_code":0,"data":plain})), Ok(json!({"base64_qr":"fake-png"})));
+        assert_eq!(v2.decode(&json!({"error_code":0,"data":nested})), Ok(json!({"uid":"fixture"})));
+        assert_eq!(v2.decode(&json!({"error_code":0,"data":denied})), Err(Error::Inner(Some(114))));
+        assert_eq!(v2.decode(&json!({"error_code":19000,"data":denied})), Err(Error::Outer(Some(19000))));
+        assert_eq!(v2.decode(&json!({"error_code":0,"data":"%%"})), Err(Error::Decrypt));
+    }
+}

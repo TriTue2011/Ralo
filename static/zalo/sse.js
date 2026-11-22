@@ -1,0 +1,141 @@
+((root, factory) => {
+  const api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.ZaloSse = api;
+})(typeof window === "undefined" ? globalThis : window, () => {
+  const STALE_MS = 45000;
+  const WATCHDOG_MS = 10000;
+  const RETRY_DELAYS = [1000, 2000, 5000];
+
+  function createSseRecovery(options) {
+    const EventSourceImpl = options.EventSource;
+    const now = options.now || Date.now;
+    const setTimer = options.setTimeout || setTimeout;
+    const clearTimer = options.clearTimeout || clearTimeout;
+    const isVisible = options.isVisible || (() => true);
+    const onOpen = options.onOpen || (() => {});
+    const onClose = options.onClose || (() => {});
+    const onSeen = options.onSeen || (() => {});
+    const onRecover = options.onRecover || (() => {});
+    const listeners = options.listeners || {};
+    let source = null;
+    let opened = false;
+    let seenAt = 0;
+    let watchdog = null;
+    let retry = null;
+    let retryIndex = 0;
+    let stopped = false;
+
+    function clearWatchdog() {
+      if (watchdog !== null) { clearTimer(watchdog); watchdog = null; }
+    }
+
+    function markSeen(es) {
+      if (source !== es) return;
+      seenAt = now();
+      onSeen(seenAt);
+      if (opened) scheduleWatchdog();
+    }
+
+    function scheduleWatchdog() {
+      clearWatchdog();
+      if (!opened || stopped) return;
+      const elapsed = now() - seenAt;
+      const delay = elapsed > STALE_MS ? WATCHDOG_MS : Math.min(WATCHDOG_MS, STALE_MS + 1 - elapsed);
+      watchdog = setTimer(() => {
+        watchdog = null;
+        if (!opened || stopped) return;
+        if (isVisible() && now() - seenAt > STALE_MS) {
+          connect();
+          return;
+        }
+        scheduleWatchdog();
+      }, delay);
+    }
+
+    function closeCurrent() {
+      clearWatchdog();
+      const old = source;
+      source = null;
+      seenAt = 0;
+      if (old) old.close();
+      if (opened) { opened = false; onClose(); }
+    }
+
+    function connect() {
+      if (stopped || !EventSourceImpl) return;
+      if (retry !== null) { clearTimer(retry); retry = null; }
+      closeCurrent();
+      const es = new EventSourceImpl("/api/events");
+      source = es;
+      es.onopen = () => {
+        if (source !== es || stopped) return;
+        opened = true;
+        retryIndex = 0;
+        markSeen(es);
+        onOpen();
+      };
+      es.onerror = () => {
+        if (source !== es || stopped) return;
+        closeCurrent();
+        const delay = RETRY_DELAYS[Math.min(retryIndex, RETRY_DELAYS.length - 1)];
+        retryIndex++;
+        retry = setTimer(() => { retry = null; connect(); }, delay);
+      };
+      for (const [name, listener] of Object.entries(listeners)) {
+        es.addEventListener(name, (event) => {
+          if (source !== es || stopped) return;
+          markSeen(es);
+          listener(event);
+        });
+      }
+      es.addEventListener("ping", () => markSeen(es));
+    }
+
+    function start() { stopped = false; connect(); }
+    function resume() {
+      if (stopped || !EventSourceImpl) return false;
+      connect();
+      Promise.resolve().then(onRecover).catch(() => {});
+      return true;
+    }
+    function stop() {
+      stopped = true;
+      if (retry !== null) { clearTimer(retry); retry = null; }
+      closeCurrent();
+    }
+
+    return { start, resume, stop, get source() { return source; }, get connected() { return opened; } };
+  }
+
+  function bindResumeEvents(doc, win, getRecovery) {
+    const resume = () => {
+      const recovery = getRecovery();
+      if (!doc.hidden && recovery) recovery.resume();
+    };
+    doc.addEventListener("visibilitychange", resume);
+    win.addEventListener("focus", resume);
+    win.addEventListener("online", resume);
+    win.addEventListener("pageshow", resume);
+  }
+
+  async function catchUpThread({ current, lastTime, api, mergeMsgs, loadFiles, renderMsgs }) {
+    const thread = current();
+    if (!thread) return false;
+    const kind = thread.type === "group" ? "group" : "user";
+    const path = "/api/thread/" + encodeURIComponent(thread.id) + "/updates?type=" + kind + "&after=" + Math.max(0, lastTime() - 1);
+    const data = await api(path);
+    if (current() !== thread || data.error) return false;
+    const messages = data.messages || [];
+    if (!messages.length) return false;
+    const changed = mergeMsgs(messages);
+    if (changed) {
+      renderMsgs();
+      await loadFiles();
+      if (current() === thread) renderMsgs();
+    }
+    return changed;
+  }
+
+  return { createSseRecovery, bindResumeEvents, catchUpThread };
+});

@@ -1,0 +1,91 @@
+# zalo-rs
+
+Gateway Zalo viết bằng Rust chạy nền, cung cấp API HTTP/SSE tương thích tích hợp Home Assistant và giao diện web nhúng.
+
+> **Cảnh báo:** Đây là **dự án không chính thức, không liên kết, không được tài trợ hay xác nhận bởi Zalo / VNG**. Người dùng tự chịu trách nhiệm khi triển khai, cấu hình và vận hành với tài khoản của mình.
+
+## Trạng thái hiện tại
+
+- **Xác thực & bảo mật ứng dụng:** Đăng nhập cookie `HttpOnly` (`POST /api/app/login`, `POST /api/app/logout`, `GET /api/app/status`), xác thực mật khẩu PBKDF2-SHA256 tương thích `$pbkdf2-sha256$...`, giới hạn đăng nhập sai theo IP, khóa PIN riêng tư (`423 privacy_locked`), quản lý proxy (ẩn thông tin xác thực trên API) và thu hồi phiên.
+- **Phiên Zalo & đa tài khoản:** Đăng nhập bằng mã QR (`/api/qr/new`, `/api/qr/status`), quản lý nhiều tài khoản trong cùng tiến trình (`/api/accounts`, chọn mặc định, gắn nhãn, chuyển/đăng xuất độc lập từng tài khoản).
+- **Nhận tin & lưu trữ:** Kết nối WebSocket và hai kênh long-poll song song, lưu lịch sử tin nhắn cục bộ bằng SQLite, phát sự kiện thời gian thực qua SSE (`/api/events`) và gửi webhook HTTP cho tin nhắn, sự kiện nhóm, biểu cảm và cuộc gọi.
+- **Gửi tin, danh bạ & dịch vụ:** Gửi tin chữ, liên kết, ảnh, tệp, tin thoại (chuyển mã AAC qua FFmpeg), tra cứu danh bạ/hồ sơ và các action qua `/api/svc/<action>`.
+- **Cuộc gọi thoại & video 1-1:** Báo hiệu cuộc gọi đi/đến, truyền thông qua UDP relay/P2P với SRTP, Opus và H.264/HEVC, luồng audio `out`/`tap`/`in`, luồng video `view`/`snapshot` và cấu hình thiết bị.
+- **Giao diện web nhúng:** Tài nguyên tĩnh được nhúng trực tiếp vào nhị phân (tắt được qua `ZALO_PC_UI=0`).
+- **Lưu ý kiểm chứng:** Bộ kiểm thử tự động sử dụng máy chủ giả lập và dữ liệu tổng hợp; các kịch bản gọi thật, đa thiết bị và tương thích tài khoản cần tự kiểm chứng trên tài khoản thử riêng.
+
+## Yêu cầu dựng
+
+- Rust 1.90+ (edition 2024) và Cargo, hoặc Docker dùng [`docker/m4b-builder.Dockerfile`](docker/m4b-builder.Dockerfile).
+- Công cụ hệ thống khi dựng trực tiếp: `cmake`, `make`, `pkg-config`, `g++`, `zlib1g-dev`, và `ffmpeg` (bắt buộc cho chuyển mã tin thoại và giải mã/mã hóa video).
+
+## Dựng và kiểm tra
+
+### 1. Dựng trực tiếp bằng Cargo
+
+```bash
+cargo build --release
+FFMPEG_REQUIRED=1 cargo test --release
+cargo check --release --all-targets
+```
+
+### 2. Dùng script `./build.sh`
+
+`./build.sh [build|test|check]` mặc định chạy **cục bộ** (tự chọn `cargo` nếu có sẵn, hoặc Docker nếu chưa cài Rust trên máy; không gọi SSH). Có thể điều khiển qua các biến môi trường:
+
+| Biến | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `ZRS_BUILD_HOST` | rỗng | Host SSH nếu dựng từ xa (để trống để chạy cục bộ) |
+| `ZRS_BUILD_DIR` | `/tmp/zalo-rs-build` | Thư mục làm việc trên máy dựng từ xa khi đặt `ZRS_BUILD_HOST` |
+| `ZRS_BUILD_IMAGE` | `zrs-m4b-builder:1.90-opus` | Tên ảnh Docker dùng khi dựng trong container |
+| `ZRS_BUILD_CPUS` | `3` | Giới hạn số CPU cấp cho container dựng |
+| `ZRS_BUILD_LOCK` | `/tmp/zrs-build.lock` | Tệp khóa `flock` khi dựng từ xa |
+| `ZRS_CARGO_REGISTRY_VOL` | `zrs-cargo-registry` | Docker volume lưu cache Cargo registry |
+| `ZRS_BUILD_DOCKER` | rỗng | Cục bộ: `1` ép dùng Docker, `0` ép dùng `cargo` trực tiếp |
+
+## Chạy dịch vụ
+
+Khởi chạy máy chủ HTTP bằng `zalo-rs serve`. Cần cung cấp `ZALO_PC_APP_USER` và một trong hai biến `ZALO_PC_APP_PASSWORD` hoặc `ZALO_PC_APP_PASSWORD_HASH` (ưu tiên hash; nếu thiếu hoặc sai định dạng, tiến trình sẽ từ chối khởi động).
+
+| Biến môi trường | Mặc định | Mô tả |
+| --- | --- | --- |
+| `ZALO_PC_APP_USER` | bắt buộc | Tên đăng nhập lớp ứng dụng |
+| `ZALO_PC_APP_PASSWORD` | bắt buộc nếu thiếu hash | Mật khẩu khởi tạo (băm và lưu riêng vào thư mục dữ liệu) |
+| `ZALO_PC_APP_PASSWORD_HASH` | rỗng | Chuỗi hash `$pbkdf2-sha256$iterations$salt_b64$hash_b64` |
+| `ZALO_PC_HOST` | `127.0.0.1` | Địa chỉ lắng nghe HTTP |
+| `ZALO_PC_PORT` | `8080` | Cổng HTTP |
+| `ZALO_PC_UDP_PORT` | `0` | Cổng UDP media (`0` = ephemeral) |
+| `ZALO_PC_DATA_DIR` | `./data` | Thư mục lưu phiên, cơ sở dữ liệu và cấu hình |
+| `ZALO_PC_VERSION` | phiên bản crate | Nhãn phiên bản trả về ở `/api/status` |
+| `ZALO_PC_APP_SESSION_HOURS` | `8` | Thời hạn phiên ứng dụng (giờ) |
+| `ZALO_PC_APP_LOGIN_MAX_FAILS` | `5` | Số lần sai tối đa theo IP trong 900 giây |
+| `ZALO_PC_APP_COOKIE_SECURE` | tắt | Đặt `1` để gắn cờ `Secure` cho cookie sau HTTPS |
+| `ZALO_PC_APP_PIN` / `ZALO_PC_APP_PIN_HASH` | rỗng (tắt) | PIN riêng tư bảo vệ API khi khóa |
+| `ZALO_PC_UI` | bật | Đặt `0` để tắt giao diện web nhúng |
+| `FFMPEG_BIN` | `ffmpeg` | Đường dẫn tệp thực thi FFmpeg do quản trị chỉ định |
+
+Lưu trữ nội bộ tạo thư mục dữ liệu với quyền `0700`, các tệp bí mật/phiên với quyền `0600` theo cơ chế ghi thay thế nguyên tử; cookie phiên ứng dụng sinh ngẫu nhiên 32 byte và chỉ lưu bản băm SHA-256 trên đĩa.
+
+## Kiểm thử hợp đồng
+
+Kiểm hợp đồng HTTP (dùng thư viện chuẩn Python, chạy với tài khoản thử và máy chủ giả lập hoặc môi trường cô lập):
+
+```bash
+python3 tests/contract/kiem_hop_dong.py http://127.0.0.1:8080 TEST_USER TEST_PASSWORD
+```
+
+Các kịch bản hộp đen `tests/contract/thu_*.sh` mặc định chạy Docker cục bộ trên mã đã dựng và có thể cấu hình qua biến môi trường:
+
+| Biến | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `ZRS_TEST_HOST` | kế thừa `ZRS_BUILD_HOST` | Host SSH chạy container kiểm thử (rỗng = cục bộ) |
+| `ZRS_TEST_DIR` | gốc repo (cục bộ) / `/tmp/zalo-rs-build` (từ xa) | Thư mục chứa nhị phân và mã nguồn |
+| `ZRS_TEST_IMAGE` | `zrs-m4b-builder:1.90-opus` | Ảnh Docker dùng cho phép thử |
+| `ZRS_TEST_PORT` | `8099` | Cổng HTTP thử nghiệm trên loopback |
+| `ZRS_TEST_URL` | `http://127.0.0.1:$ZRS_TEST_PORT` | URL cơ sở truyền cho script kiểm hợp đồng |
+| `ZRS_TEST_UDP_PORT` | `14200` / `14201` | Cổng UDP thử nghiệm cho `thu_m4b.sh` và `thu_m5.sh` |
+
+## Tài liệu
+
+- [Hợp đồng HTTP và biến môi trường](docs/HOP-DONG.md)
+- [Bản đồ giao thức](docs/BAN-DO-GIAO-THUC.md)

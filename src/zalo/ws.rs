@@ -1,0 +1,226 @@
+//! Codec và vòng nghe viết lại theo ws_events.py/ws_listener.py; không ghi payload.
+use std::{io::Read, sync::{Arc, Mutex}, time::Duration};
+
+use aes::{Aes128, Aes192, Aes256};
+use aes_gcm::{AesGcm, aead::{Aead, KeyInit, Payload, consts::U16}};
+use base64::{Engine as _, engine::general_purpose::{STANDARD, STANDARD_NO_PAD}};
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::{net::TcpStream, sync::mpsc, time::{Instant, timeout}};
+use tokio_tungstenite::{client_async_tls_with_config, tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig}};
+
+use super::http::{Error as HttpError, ZaloEndpoints};
+
+pub const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error { Frame, Encoding, Key, Decrypt, Inflate, TooLarge, Network, HelloTimeout, PongTimeout, Duplicate, Kicked, Target }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Không đưa lỗi TLS/WS gốc (có thể chứa URL/header/payload) vào trạng thái.
+        f.write_str(match self {
+            Self::Frame => "khung_ws_khong_hop_le", Self::Encoding => "ma_ws_khong_hop_le",
+            Self::Key => "khoa_ws_khong_hop_le", Self::Decrypt => "khong_giai_ma_duoc_ws",
+            Self::Inflate => "khong_giai_nen_duoc_ws", Self::TooLarge => "khung_ws_qua_lon",
+            Self::Network => "loi_ket_noi_ws", Self::HelloTimeout => "ws_thieu_hello",
+            Self::PongTimeout => "ws_thieu_pong", Self::Duplicate => "ws_trung_ket_noi",
+            Self::Kicked => "ws_bi_da", Self::Target => "url_zalo_bi_chan",
+        })
+    }
+}
+
+pub fn encode(cmd: u16, sub: u8, body: &Value) -> Vec<u8> {
+    let mut out = vec![1, cmd as u8, (cmd >> 8) as u8, sub];
+    out.extend(serde_json::to_vec(body).unwrap());
+    out
+}
+
+pub fn parse(raw: &[u8]) -> Result<(u16, u8, Value), Error> {
+    if raw.len() > MAX_PAYLOAD { return Err(Error::TooLarge); }
+    if raw.len() < 4 || raw[0] != 1 { return Err(Error::Frame); }
+    let body = if raw.len() == 4 { Value::Null } else { serde_json::from_slice(&raw[4..]).map_err(|_| Error::Frame)? };
+    Ok((u16::from_le_bytes([raw[1], raw[2]]), raw[3], body))
+}
+
+fn b64(text: &str) -> Result<Vec<u8>, Error> {
+    let text = text.trim();
+    STANDARD.decode(text).or_else(|_| STANDARD_NO_PAD.decode(text.trim_end_matches('='))).map_err(|_| Error::Encoding)
+}
+
+fn inflate(raw: &[u8]) -> Result<Vec<u8>, Error> {
+    let readers: [Box<dyn Read + '_>; 3] = [
+        Box::new(flate2::read::ZlibDecoder::new(raw)), Box::new(flate2::read::GzDecoder::new(raw)),
+        Box::new(flate2::read::DeflateDecoder::new(raw)),
+    ];
+    for reader in readers {
+        let mut out = Vec::new();
+        let result = reader.take(MAX_PAYLOAD as u64 + 1).read_to_end(&mut out);
+        if out.len() > MAX_PAYLOAD { return Err(Error::TooLarge); }
+        if result.is_ok() { return Ok(out); }
+    }
+    Err(Error::Inflate)
+}
+
+pub fn decode(body: &Value, key: Option<&[u8]>) -> Result<Value, Error> {
+    let data = body["data"].as_str().ok_or(Error::Frame)?;
+    if data.len() > MAX_PAYLOAD { return Err(Error::TooLarge); }
+    let enc = body["encrypt"].as_u64().filter(|n| *n <= 3).ok_or(Error::Encoding)?;
+    let mut bytes = if enc == 0 { data.as_bytes().to_vec() } else {
+        let text = if enc == 1 { data.to_owned() } else {
+            percent_encoding::percent_decode_str(data).decode_utf8().map_err(|_| Error::Encoding)?.into_owned()
+        };
+        b64(&text)?
+    };
+    if matches!(enc, 2 | 3) {
+        let key = key.ok_or(Error::Key)?;
+        if bytes.len() < 48 { return Err(Error::Decrypt); }
+        let iv = aes_gcm::Nonce::<U16>::from_slice(&bytes[..16]);
+        let payload = Payload { aad: &bytes[16..32], msg: &bytes[32..] };
+        macro_rules! decrypt { ($aes:ty) => {
+            AesGcm::<$aes, U16>::new_from_slice(key).map_err(|_| Error::Key)?.decrypt(iv, payload).map_err(|_| Error::Decrypt)?
+        }; }
+        bytes = match key.len() { 16 => decrypt!(Aes128), 24 => decrypt!(Aes192), 32 => decrypt!(Aes256), _ => return Err(Error::Key) };
+    }
+    if matches!(enc, 1 | 2) { bytes = inflate(&bytes)?; }
+    serde_json::from_slice(&bytes).map_err(|_| Error::Encoding)
+}
+
+#[derive(Clone)]
+pub struct Options {
+    pub urls: Vec<String>, pub cookie: String, pub user_agent: String, pub identity: (i64, i64),
+    pub ping: Duration, pub hello: Duration, pub standdown: Duration, pub backoff: Duration, pub retries: usize,
+}
+
+impl Options {
+    pub fn new(urls: Vec<String>, cookie: String, user_agent: String, identity: (i64, i64), ping: Duration) -> Self {
+        Self { urls, cookie, user_agent, identity, ping, hello: Duration::from_secs(20),
+            standdown: Duration::from_secs(1800), backoff: Duration::from_secs(5), retries: 8 }
+    }
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    pub state: &'static str, pub reconnects: usize, pub duplicates: usize, pub decode_errors: usize,
+    pub events: usize, pub last_error: String,
+}
+
+impl Default for Status {
+    fn default() -> Self { Self { state: "idle", reconnects: 0, duplicates: 0, decode_errors: 0, events: 0, last_error: String::new() } }
+}
+
+pub async fn listen(endpoints: ZaloEndpoints, options: Options, events: mpsc::Sender<Value>, status: Arc<Mutex<Status>>) {
+    if options.urls.is_empty() { status.lock().unwrap().state = "disabled"; return; }
+    let mut attempt = 0;
+    let mut index = 0;
+    let mut duplicates = 0;
+    loop {
+        status.lock().unwrap().state = "connecting";
+        let began = Instant::now();
+        let result = connection(&endpoints, &options, &options.urls[index % options.urls.len()], &events, &status).await;
+        let error = result.err().unwrap_or(Error::Network);
+        { let mut state = status.lock().unwrap(); state.last_error = error.to_string(); }
+        let delay = match error {
+            Error::Kicked => { status.lock().unwrap().state = "disabled"; return; }
+            Error::Duplicate => {
+                duplicates += 1;
+                let mut state = status.lock().unwrap();
+                state.duplicates += 1;
+                if duplicates >= 3 { state.state = "disabled"; return; }
+                state.state = "standdown";
+                options.standdown
+            }
+            _ => {
+                duplicates = 0;
+                if began.elapsed() >= Duration::from_secs(120) { attempt = 0; }
+                attempt += 1;
+                let mut state = status.lock().unwrap();
+                if attempt >= options.retries { state.state = "disabled"; return; }
+                state.state = "backoff";
+                state.reconnects += 1;
+                index += 1;
+                (options.backoff * (1 << (attempt - 1).min(6))).min(Duration::from_secs(300))
+            }
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn connection(endpoints: &ZaloEndpoints, options: &Options, base: &str, events: &mpsc::Sender<Value>, status: &Mutex<Status>) -> Result<(), Error> {
+    let mut url = endpoints.ws_url(base).map_err(|_| Error::Target)?;
+    let has_type = url.query_pairs().any(|(k, _)| k == "zpw_type");
+    let has_ver = url.query_pairs().any(|(k, _)| k == "zpw_ver");
+    let pairs: Vec<_> = url.query_pairs().filter(|(k, _)| k != "t").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    url.set_query(None);
+    { let mut query = url.query_pairs_mut();
+      query.extend_pairs(pairs);
+      if !has_type { query.append_pair("zpw_type", &options.identity.0.to_string()); }
+      if !has_ver { query.append_pair("zpw_ver", &options.identity.1.to_string()); }
+      query.append_pair("t", &((crate::auth::now() * 1000.0) as u64).to_string()); }
+    url.set_fragment(None);
+    let connect = async {
+        let addresses = endpoints.ws_addresses(url.as_str()).await.map_err(|error| if error == HttpError::BlockedUrl { Error::Target } else { Error::Network })?;
+        // Dùng đúng địa chỉ vừa kiểm; TLS vẫn xác minh hostname từ request.
+        let mut stream = None;
+        for address in addresses {
+            if let Ok(socket) = TcpStream::connect(address).await { stream = Some(socket); break; }
+        }
+        let mut request = url.as_str().into_client_request().map_err(|_| Error::Target)?;
+        for (name, value) in [("Origin", "https://chat.zalo.me"), ("Cookie", options.cookie.as_str()),
+            ("User-Agent", options.user_agent.as_str()), ("Accept-Language", "vi"), ("Cache-Control", "no-cache"), ("Pragma", "no-cache")] {
+            request.headers_mut().insert(tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().map_err(|_| Error::Target)?);
+        }
+        let config = WebSocketConfig { max_message_size: Some(MAX_PAYLOAD), max_frame_size: Some(MAX_PAYLOAD), ..WebSocketConfig::default() };
+        client_async_tls_with_config(request, stream.ok_or(Error::Network)?, Some(config), None).await.map_err(|_| Error::Network)
+    };
+    let (mut socket, _) = timeout(Duration::from_secs(10), connect).await.map_err(|_| Error::Network)??;
+    let mut key: Option<Vec<u8>> = None;
+    let hello_deadline = Instant::now() + options.hello;
+    let mut last_pong = Instant::now();
+    let mut heartbeat = tokio::time::interval(options.ping);
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(hello_deadline), if key.is_none() => return Err(Error::HelloTimeout),
+            _ = heartbeat.tick() => {
+                if key.is_some() {
+                    if last_pong.elapsed() > options.ping * 3 { return Err(Error::PongTimeout); }
+                    socket.send(Message::Ping(Vec::new())).await.map_err(|_| Error::Network)?;
+                    socket.send(Message::Binary(encode(2, 1, &json!({"eventId": (crate::auth::now() * 1000.0) as u64})))).await.map_err(|_| Error::Network)?;
+                }
+            }
+            frame = socket.next() => {
+                match frame.ok_or(Error::Network)?.map_err(|_| Error::Network)? {
+                    Message::Pong(_) => last_pong = Instant::now(),
+                    Message::Ping(bytes) => socket.send(Message::Pong(bytes)).await.map_err(|_| Error::Network)?,
+                    Message::Close(close) => return Err(match close.map(|c| u16::from(c.code)) { Some(3000) => Error::Duplicate, Some(3003) => Error::Kicked, _ => Error::Network }),
+                    Message::Binary(raw) => {
+                        let (cmd, sub, body) = match parse(&raw) { Ok(frame) => frame, Err(_) => { status.lock().unwrap().decode_errors += 1; continue; } };
+                        if cmd == 3000 { return Err(Error::Duplicate); }
+                        if cmd == 3003 { return Err(Error::Kicked); }
+                        if (cmd, sub) == (1, 1) {
+                            let decoded = b64(body["key"].as_str().ok_or(Error::Key)?)?;
+                            if !matches!(decoded.len(), 16 | 24 | 32) { return Err(Error::Key); }
+                            key = Some(decoded);
+                            let mut state = status.lock().unwrap(); state.state = "connected"; state.last_error.clear();
+                        } else if matches!(cmd, 501 | 551 | 521 | 601 | 612) {
+                            match decode(&body, key.as_deref()) {
+                                Ok(decoded) if decoded["data"].is_object() => {
+                                    events.send(decoded["data"].clone()).await.map_err(|_| Error::Network)?;
+                                    status.lock().unwrap().events += 1;
+                                }
+                                _ => status.lock().unwrap().decode_errors += 1,
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

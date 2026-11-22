@@ -1,0 +1,106 @@
+use std::{sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::Duration};
+use axum::{Router,Json,body::Body,extract::{State,ws::{WebSocketUpgrade,Message}},http::{HeaderMap,Request},routing::{get,post}};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use futures_util::StreamExt;
+use serde_json::{Value,json};
+use tokio::sync::Notify;
+use tower::ServiceExt;
+use super::{router,router_with_endpoints,tests::{send,login_ok}};
+use crate::{test_support::{Fixture,FakeZalo},zalo::{crypto,http::ZaloEndpoints,session::{Session,SessionStore},ws}};
+
+fn fake_key()->String{STANDARD.encode([b'x';32])}
+fn batch()->Value{json!({"msgs":[{"msgId":"fake-message-id","uidFrom":"fake-peer","idTo":"fake-own","content":"FAKE-CONTENT-MUST-NOT-BE-LOGGED","ts":1700000000000i64}]})}
+fn envelope(value:&Value)->Value{json!({"error_code":0,"data":crypto::session_encrypt(&fake_key(),&json!({"error_code":0,"data":value})).unwrap()})}
+#[derive(Clone)]
+struct FakeState { armed:Arc<AtomicBool>,ready:Arc<AtomicUsize>,gate:Arc<Notify>,msg:Arc<AtomicUsize>,ctrl:Arc<AtomicUsize> }
+impl FakeState {
+    async fn wait(&self){if !self.armed.load(Ordering::Acquire){self.ready.fetch_add(1,Ordering::Relaxed);while !self.armed.load(Ordering::Acquire){tokio::select!{_=self.gate.notified()=>(),_=tokio::time::sleep(Duration::from_millis(10))=>()}}}}
+}
+async fn poll_msg(State(state):State<FakeState>,headers:HeaderMap)->Json<Value>{
+    assert_eq!(headers["Cookie"],"zpw_sek=fake-cookie");state.msg.fetch_add(1,Ordering::Relaxed);state.wait().await;
+    let mut data=batch();data["lastActionId"]=json!("fake-msg-cursor");Json(envelope(&data))
+}
+async fn poll_ctrl(State(state):State<FakeState>,headers:HeaderMap)->Json<Value>{
+    assert_eq!(headers["Cookie"],"zpw_sek=fake-cookie");state.ctrl.fetch_add(1,Ordering::Relaxed);state.wait().await;
+    let mut data=batch();data["lastActionId"]=json!("fake-ctrl-cursor");Json(envelope(&data))
+}
+async fn socket(State(state):State<FakeState>,upgrade:WebSocketUpgrade)->axum::response::Response{
+    upgrade.on_upgrade(move |mut socket|async move{
+        socket.send(Message::Binary(ws::encode(1,1,&json!({"key":fake_key()})).into())).await.unwrap();state.wait().await;
+        socket.send(Message::Binary(ws::encode(501,1,&json!({"encrypt":0,"data":json!({"data":batch()}).to_string()})).into())).await.unwrap();
+        while let Some(Ok(frame))=socket.recv().await{if let Message::Ping(p)=frame{let _=socket.send(Message::Pong(p)).await;}}
+    })
+}
+async fn until(mut condition:impl FnMut()->bool){tokio::time::timeout(Duration::from_secs(5),async{while !condition(){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();}
+
+#[tokio::test]
+async fn same_event_ws_and_both_polls_one_sqlite_row_one_webhook_one_sse_restart_and_logout() {
+    let state=FakeState{armed:Arc::new(AtomicBool::new(false)),ready:Arc::new(AtomicUsize::new(0)),gate:Arc::new(Notify::new()),msg:Arc::new(AtomicUsize::new(0)),ctrl:Arc::new(AtomicUsize::new(0))};
+    let upstream=FakeZalo::spawn(Router::new().route("/ws",get(socket)).route("/99100/",get(poll_msg)).route("/99101/",get(poll_ctrl)).with_state(state.clone())).await;
+    let hooks=Arc::new(AtomicUsize::new(0));let h=hooks.clone();
+    let webhook=FakeZalo::spawn(Router::new().route("/ha",post(move |Json(payload):Json<Value>|{let h=h.clone();async move{
+        assert_eq!(payload["event"],"message");assert_eq!(payload["thread_id"],"fake-peer");assert_eq!(payload["content"],"FAKE-CONTENT-MUST-NOT-BE-LOGGED");h.fetch_add(1,Ordering::Relaxed);Json(json!({"ok":true}))
+    }}))).await;
+    let root=Fixture::new();let session:Session=serde_json::from_value(json!({"uid":"fake-own","zpw_sek":"fake-cookie","zpw_enk":fake_key(),"device_id":"fake-device","client":"pc",
+        "ws_endpoint":[format!("ws://{}/ws",upstream.addr)],"poll_msg_urls":[format!("http://{}/99100",upstream.addr)],"poll_ctl_urls":[format!("http://{}/99101",upstream.addr)]})).unwrap();
+    SessionStore::new(&root.0).save(&session).unwrap();
+    crate::storage::write_private_atomic(&root.0.join("webhooks.json"),&serde_json::to_vec(&json!({"message_webhook_url":format!("http://{}/ha",webhook.addr)})).unwrap()).unwrap();
+    let endpoints=ZaloEndpoints::loopback(upstream.addr);let app=router_with_endpoints(root.config(&[]).unwrap(),endpoints.clone());let cookie=login_ok(&app).await;
+    let response=app.clone().oneshot(Request::builder().uri("/api/events").header("Cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(),200);assert_eq!(response.headers()["Content-Type"],"text/event-stream");assert_eq!(response.headers()["X-Accel-Buffering"],"no");
+    let mut stream=response.into_body().into_data_stream();assert!(String::from_utf8(stream.next().await.unwrap().unwrap().to_vec()).unwrap().contains("retry: 2000"));
+    until(||state.ready.load(Ordering::Relaxed)>=3).await;state.armed.store(true,Ordering::Release);state.gate.notify_waiters();
+    let next=tokio::time::timeout(Duration::from_secs(3),stream.next()).await.unwrap().unwrap().unwrap();
+    assert!(String::from_utf8(next.to_vec()).unwrap().contains("event: message"));
+    let ping=tokio::time::timeout(Duration::from_secs(16),async {
+        loop {
+            let chunk=stream.next().await.unwrap().unwrap();
+            let text=String::from_utf8(chunk.to_vec()).unwrap();
+            if text.contains("event: ping") {break text;}
+        }
+    }).await.unwrap();
+    assert!(ping.contains("event: ping\ndata: 15"));
+    until(||hooks.load(Ordering::Relaxed)==1).await;
+    until(||crate::zalo::cursor::CursorStore::open(&root.0).load(crate::zalo::cursor::Channel::Ctrl,"fake-own").param().starts_with("fake-ctrl-cursor,")).await;
+    let (_,_,history)=send(&app,"GET","/api/thread/fake-peer/history?count=1",&cookie,"").await;
+    assert_eq!(history["returned"],1);assert_eq!(history["messages"][0]["id"],"fake-message-id");assert_eq!(history["source"],"db");
+    assert_eq!(send(&app,"GET","/api/thread/fake-peer/history?count=1001",&cookie,"").await.0,400);
+    assert_eq!(send(&app,"GET","/api/thread/fake-peer/history?type=other",&cookie,"").await.0,400);
+    assert_eq!(send(&app,"GET","/api/thread/fake-peer/updates?after=0",&cookie,"").await.2["has_new"],true);
+    assert_eq!(send(&app,"GET","/api/conversations",&cookie,"").await.2["threads"].as_array().unwrap().len(),1);
+    let (_,_,retention)=send(&app,"GET","/api/retention",&cookie,"").await;assert_eq!(retention["usage"]["messages"],1);
+    assert!(tokio::time::timeout(Duration::from_millis(80),stream.next()).await.is_err());
+    drop(stream);drop(app);
+    let restarted=router_with_endpoints(root.config(&[]).unwrap(),endpoints);let n=state.msg.load(Ordering::Relaxed);until(||state.msg.load(Ordering::Relaxed)>n).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(hooks.load(Ordering::Relaxed),1);assert_eq!(send(&restarted,"GET","/api/retention",&cookie,"").await.2["usage"]["messages"],1);
+    assert_eq!(send(&restarted,"POST","/api/zalo/logout",&cookie,"{}").await.0,200);
+    let before=(state.msg.load(Ordering::Relaxed),state.ctrl.load(Ordering::Relaxed));tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!((state.msg.load(Ordering::Relaxed),state.ctrl.load(Ordering::Relaxed)),before);
+    assert_eq!(send(&restarted,"GET","/api/thread/fake-peer/history",&cookie,"").await.2,json!({"error":"chua_dang_nhap"}));
+}
+
+#[tokio::test]
+async fn every_receive_route_requires_app_and_zalo_except_sse_app_only() {
+    let root=Fixture::new();let app=router(root.config(&[]).unwrap());let cookie=login_ok(&app).await;
+    for (method,path) in [("GET","/api/contacts"),("POST","/api/contacts/profiles"),("GET","/api/thread/fake/history"),("GET","/api/thread/fake/updates"),("GET","/api/conversations"),("GET","/api/watch"),("GET","/api/inbox/summary"),("GET","/api/webhooks"),("POST","/api/webhooks"),("POST","/api/webhooks/test"),("GET","/api/retention"),("POST","/api/retention"),("POST","/api/retention/run"),("GET","/api/history-sync/status")] {
+        assert_eq!(send(&app,method,path,"","{}").await.2,json!({"error":"chua_dang_nhap_app"}),"{method} {path}");
+        assert_eq!(send(&app,method,path,&cookie,"{}").await.2,json!({"error":"chua_dang_nhap"}),"{method} {path}");
+    }
+    assert_eq!(send(&app,"GET","/api/events","","").await.0,401);
+    let response=app.clone().oneshot(Request::builder().uri("/api/events").header("Cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();assert_eq!(response.status(),200);
+}
+
+#[tokio::test]
+async fn poll_stop_or_repeated_auth_invalidates_only_zalo_session_and_stops_workers() {
+    for code in [-69,600] {
+        let hits=Arc::new(AtomicUsize::new(0));let h=hits.clone();
+        let fake=FakeZalo::spawn(Router::new().route("/poll/",get(move ||{let h=h.clone();async move{h.fetch_add(1,Ordering::Relaxed);Json(json!({"error_code":code,"data":{}}))}}))).await;
+        let root=Fixture::new();let session:Session=serde_json::from_value(json!({"uid":"fake-own","zpw_sek":"fake-cookie","zpw_enk":fake_key(),"poll_msg_urls":[format!("http://{}/poll",fake.addr)]})).unwrap();
+        SessionStore::new(&root.0).save(&session).unwrap();let app=router_with_endpoints(root.config(&[]).unwrap(),ZaloEndpoints::loopback(fake.addr));let cookie=login_ok(&app).await;
+        until(||!root.0.join("session.json").exists()).await;
+        assert_eq!(send(&app,"GET","/api/status",&cookie,"").await.2["login"],false);
+        assert_eq!(send(&app,"GET","/api/app/status",&cookie,"").await.2["logged_in"],true);
+        assert_eq!(hits.load(Ordering::Relaxed),if code==-69{1}else{2});
+    }
+}

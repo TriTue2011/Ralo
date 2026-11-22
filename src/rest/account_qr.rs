@@ -1,0 +1,132 @@
+use std::{sync::{Arc, Mutex, Weak}, time::Duration};
+use serde_json::{Value, json};
+use crate::zalo::{http::ZaloEndpoints, qr_login::{self, ClientKind, LoginOptions, Progress, ServerFlags}, session::Session};
+
+use super::AccountRuntime;
+
+type Complete = Box<dyn FnOnce(Session, (i64, i64)) -> Result<Arc<AccountRuntime>, &'static str> + Send>;
+
+struct Status {
+    state: &'static str,
+    error: String,
+    wait_seconds: u64,
+    flags: Option<ServerFlags>,
+    image: Option<(String, u64)>,
+    result: Option<(String, String)>,
+    client: ClientKind,
+    generation: u64,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    owner: Weak<AccountRuntime>,
+}
+
+pub(super) struct AccountQr {
+    state: Mutex<Status>,
+    network: tokio::sync::Mutex<()>,
+    endpoints: ZaloEndpoints,
+}
+
+impl AccountQr {
+    pub(super) fn new(endpoints: ZaloEndpoints) -> Self {
+        Self { state: Mutex::new(Status { state: "idle", error: String::new(), wait_seconds: 0,
+            flags: None, image: None, result: None, client: ClientKind::Web, generation: 0, worker: None, owner: Weak::new() }),
+            network: tokio::sync::Mutex::new(()), endpoints }
+    }
+
+    pub(super) fn start(self: &Arc<Self>, chosen: Option<ClientKind>, source: &Arc<AccountRuntime>, add: bool, complete: Complete) {
+        let mut state = self.state.lock().unwrap();
+        if chosen.is_none() && state.worker.is_some() { return; }
+        state.generation += 1;
+        if let Some(worker) = state.worker.take() { worker.abort(); }
+        state.state = "waiting";
+        state.owner = if add { Weak::new() } else { Arc::downgrade(source) };
+        state.error.clear(); state.wait_seconds = 0; state.flags = None; state.image = None; state.result = None;
+        let options=match source.login_options(chosen, add) {
+            Ok(options)=>options,
+            Err(error)=>{state.state="error";state.error=error.to_string();return;}
+        };
+        state.client = options.client;
+        let generation = state.generation;
+        let qr = self.clone();
+        state.worker = Some(tokio::spawn(async move { qr.run(generation, options, complete).await; }));
+    }
+
+    async fn run(self: Arc<Self>, generation: u64, options: LoginOptions, complete: Complete) {
+        let _network = self.network.lock().await;
+        if self.state.lock().unwrap().generation != generation { return; }
+        let login = qr_login::login(&self.endpoints, options, |progress| {
+            let mut state = self.state.lock().unwrap();
+            if state.generation != generation { return; }
+            match progress {
+                Progress::Flags(flags) => state.flags = Some(flags),
+                Progress::Image { data_url, countdown } => state.image = Some((data_url, countdown)),
+                Progress::Scanned => state.state = "scanned",
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(15 * 60), login).await
+            .unwrap_or(Err(qr_login::Error::Expired));
+        let mut state = self.state.lock().unwrap();
+        if state.generation != generation { return; }
+        state.worker = None; state.image = None;
+        let result = result.and_then(|login| {
+            if let Some(uid) = login.config.get("uid") {
+                let uid_text = |uid: &Value| match uid {
+                    Value::String(value) => value.clone(),
+                    Value::Number(value) => value.to_string(),
+                    _ => String::new(),
+                };
+                if uid_text(uid) != uid_text(&login.grant["uid"]) {
+                    return Err(qr_login::Error::Protocol("uid_khong_khop"));
+                }
+            }
+            let protocol = login.options.identity;
+            let session = Session::from_login(login, state.flags.as_ref());
+            let identity = (session.uid_text(), session.phonenum.clone());
+            let target = complete(session, protocol).map_err(qr_login::Error::Protocol)?;
+            state.owner = Arc::downgrade(&target);
+            Ok(identity)
+        });
+        match result {
+            Ok(identity) => { state.result = Some(identity); state.state = "done"; }
+            Err(error) => {
+                state.state = if matches!(error, qr_login::Error::Expired) { "expired" } else { "error" };
+                state.error = error.to_string();
+                if let qr_login::Error::RateLimited(wait) = error { state.wait_seconds = wait; }
+            }
+        }
+    }
+
+    pub(super) fn cancel_for(&self, runtime: &Arc<AccountRuntime>) {
+        let mut state = self.state.lock().unwrap();
+        if !state.owner.ptr_eq(&Arc::downgrade(runtime)) { return; }
+        state.generation += 1;
+        if let Some(worker) = state.worker.take() { worker.abort(); }
+        state.state = "idle"; state.error.clear(); state.wait_seconds = 0;
+        state.flags = None; state.image = None; state.result = None;
+        state.owner = Weak::new();
+    }
+
+    pub(super) fn status(&self, selected: &AccountRuntime) -> Value {
+        let state = self.state.lock().unwrap();
+        let (_, uid, phone, client) = selected.summary();
+        let mut value = json!({"state": state.state, "error": state.error, "wait_seconds": state.wait_seconds,
+            "client": if state.state == "idle" { client } else { state.client.name() }});
+        if let Some(flags) = &state.flags {
+            let text = if !flags.known { "Chưa đọc được cờ máy chủ. App dùng QR loại cũ." }
+                else if flags.trusted { "Zalo bật QR thiết bị tin cậy." }
+                else if flags.self_generated { "Zalo PC tự dựng mã QR." }
+                else { "Zalo cấp ảnh QR loại cũ." };
+            value["server_flags"] = json!({"known":flags.known,"qr_format_trust_device":flags.trusted,
+                "self_g":flags.self_generated,"logo_qr":flags.logo,"detail":flags.detail,"text":text});
+            if let Some(warning) = flags.warning() { value["warning"] = json!(warning); }
+        }
+        if let Some((image, countdown)) = &state.image {
+            value["qr_image"] = json!(image); value["countdown"] = json!(countdown);
+        }
+        if let Some((uid, phone)) = &state.result {
+            value["uid"] = json!(uid); value["phonenum"] = json!(phone);
+        } else if !uid.is_empty() {
+            value["uid"] = json!(uid); value["phonenum"] = json!(phone);
+        }
+        value
+    }
+}

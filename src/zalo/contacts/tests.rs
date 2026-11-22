@@ -1,0 +1,152 @@
+use super::*;
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+use axum::{Router,Json,body::to_bytes,extract::Request,http::HeaderMap,routing::{get,post},response::IntoResponse};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use crate::test_support::FakeZalo;
+
+fn key()->String {STANDARD.encode([b'k';32])}
+fn response(value:Value)->Value {json!({"error_code":0,"data":crypto::session_encrypt(&key(),&json!({"error_code":0,"data":value})).unwrap()})}
+fn session()->Session {serde_json::from_value(json!({"uid":"fake-own","zpw_sek":"fake-cookie","zpw_enk":key(),"device_id":"fake-device","client":"pc"})).unwrap()}
+
+#[test]
+fn group_keeps_top_profiles_and_legacy_members_from_all_wire_shapes() {
+    let row=group_row("fake-group",&json!({"name":"Nhóm mẫu","avt":"","totalMember":322,
+        "topMember":[{"id":"fake-a","dName":"An Mẫu","avatar":"https://example.invalid/a.png"},{"id":12345,"dName":"Bình Mẫu","avatar":""}],
+        "memberIds":["fake-a","fake-b"],"currentMems":[{"id":"fake-c"}],"memVerList":["fake-d_7","fake-b_0"]}));
+    assert_eq!(row["top_members"],json!([{"id":"fake-a","name":"An Mẫu","avatar":"https://example.invalid/a.png"},{"id":"12345","name":"Bình Mẫu","avatar":""}]));
+    assert_eq!(row["members"],json!(["fake-a","12345"]));
+    assert_eq!(row["member_ids"],json!(["fake-a","12345","fake-b","fake-c","fake-d"]));
+    assert_eq!(row["member_count"],322);
+}
+
+#[test]
+fn top_profiles_are_bounded_without_shortening_legacy_member_ids() {
+    let members:Vec<Value>=(0..25).map(|i|json!({"id":format!("fake-{i}"),"dName":"Tên ".repeat(100),"avatar":"a".repeat(5000)})).collect();
+    let row=group_row("fake-group",&json!({"avt":"https://example.invalid/group.png","topMember":members}));
+    assert_eq!(row["top_members"].as_array().unwrap().len(),20);
+    assert_eq!(row["members"].as_array().unwrap().len(),25);
+    assert!(row["top_members"][0]["name"].as_str().unwrap().chars().count()<=256);
+    assert!(row["top_members"][0]["avatar"].as_str().unwrap().len()<=4096);
+    assert_eq!(row["avatar"],"https://example.invalid/group.png");
+}
+
+#[tokio::test]
+async fn two_layer_friends_two_step_groups_raw_id_cache_and_rate_limit() {
+    let gets=Arc::new(AtomicUsize::new(0));let posts=Arc::new(AtomicUsize::new(0));let limited=Arc::new(AtomicBool::new(false));
+    let fake=FakeZalo::spawn(Router::new()
+        .route("/api/social/friend/getfriends",get({let gets=gets.clone();let limited=limited.clone();move |request:Request|{let gets=gets.clone();let limited=limited.clone();async move{
+            let n=gets.fetch_add(1,Ordering::Relaxed);
+            assert_eq!(request.headers()["Cookie"],"zpw_sek=fake-cookie");
+            let url=Url::parse(&format!("http://fake.invalid{}",request.uri())).unwrap();let fields:std::collections::HashMap<_,_>=url.query_pairs().into_owned().collect();
+            assert_eq!(fields.get("init").map(String::as_str),if n==0{Some("1")}else{None});
+            let body=crypto::postlogin(&json!({"data":fields["params"]}),&key()).unwrap();
+            assert_eq!(body,json!({"incInvalid":1,"page":1,"count":20000,"avatar_size":160,"actiontime":0,"imei":"fake-device"}));
+            if limited.load(Ordering::Relaxed){StatusCode::TOO_MANY_REQUESTS.into_response()}else{Json(response(json!([{"userId":"fake-peer","displayName":"Bạn giả","avatar":""}]))).into_response()}
+        }}}))
+        .route("/api/group/getlg/v4",get(||async{Json(response(json!({"gridVerMap":{"fake-raw-group":"42"},"version":1})))}))
+        .route("/api/group/getmg-v2",post({let posts=posts.clone();move |headers:HeaderMap,request:Request|{let posts=posts.clone();async move{
+            posts.fetch_add(1,Ordering::Relaxed);assert_eq!(headers["Content-Type"],"application/x-www-form-urlencoded");
+            let raw=to_bytes(request.into_body(),4096).await.unwrap();
+            let form=std::str::from_utf8(&raw).unwrap();let fields:std::collections::HashMap<_,_>=Url::parse(&format!("http://fake.invalid/?{form}")).unwrap().query_pairs().into_owned().collect();
+            assert_eq!(crypto::postlogin(&json!({"data":fields["params"]}),&key()).unwrap(),json!({"gridVerMap":"{\"fake-raw-group\":0}"}));
+            Json(response(json!({"gridInfoMap":{"fake-raw-group":{"name":"Nhóm giả","totalMember":25,"topMember":[],"memVerList":["fake-peer_1"]}}})))
+        }}}))).await;
+    let endpoints=ZaloEndpoints::loopback(fake.addr);let mut http=ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap();http.session_cookie("zpw_sek","fake-cookie").unwrap();
+    let contacts=Contacts::new(Arc::new(http),endpoints,session(),(24,697));
+    let data=contacts.get(false).await.unwrap();assert_eq!(data["friends"]["rows"][0]["id"],"fake-peer");assert_eq!(data["groups"]["rows"][0]["id"],"fake-raw-group");assert_eq!(data["groups"]["rows"][0]["member_count"],25);assert_eq!(data["cached"],false);
+    assert_eq!(contacts.get(false).await.unwrap()["cached"],true);assert_eq!(gets.load(Ordering::Relaxed),1);assert_eq!(posts.load(Ordering::Relaxed),1);
+    contacts.get(true).await.unwrap();limited.store(true,Ordering::Relaxed);
+    assert_eq!(contacts.get(true).await.unwrap()["rate_limited"],true);let n=gets.load(Ordering::Relaxed);
+    assert_eq!(contacts.get(true).await.unwrap()["stale"],true);assert_eq!(gets.load(Ordering::Relaxed),n);
+}
+
+#[tokio::test]
+async fn empty_groups_never_fetch_multi_info_and_inner_errors_are_not_empty_success() {
+    let hits=Arc::new(AtomicUsize::new(0));let h=hits.clone();
+    let fake=FakeZalo::spawn(Router::new()
+        .route("/api/social/friend/getfriends",get(||async{Json(response(json!([])))}))
+        .route("/api/group/getlg/v4",get(||async{Json(response(json!({"gridVerMap":{}})))}))
+        .route("/api/group/getmg-v2",post(move ||{let h=h.clone();async move{h.fetch_add(1,Ordering::Relaxed);Json(json!({}))}}))).await;
+    let endpoints=ZaloEndpoints::loopback(fake.addr);let http=Arc::new(ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap());
+    let contacts=Contacts::new(http,endpoints,session(),(30,695));let data=contacts.get(false).await.unwrap();
+    assert_eq!(data["groups"]["rows"],json!([]));assert_eq!(hits.load(Ordering::Relaxed),0);
+    let denied=json!({"error_code":0,"data":crypto::session_encrypt(&key(),&json!({"error_code":114,"data":[]})).unwrap()});
+    assert_eq!(crypto::postlogin(&denied,&key()),Err(crypto::Error::Inner(Some(114))));
+}
+
+#[tokio::test]
+async fn profile_batch_uses_encrypted_wire_cache_expiry_and_rate_limit() {
+    let hits=Arc::new(AtomicUsize::new(0));let h=hits.clone();
+    let fake=FakeZalo::spawn(Router::new().route("/api/social/group/members",get(move |request:Request|{let h=h.clone();async move{
+        h.fetch_add(1,Ordering::Relaxed);
+        let url=Url::parse(&format!("http://fake.invalid{}",request.uri())).unwrap();
+        let fields:std::collections::HashMap<_,_>=url.query_pairs().into_owned().collect();
+        let body=crypto::postlogin(&json!({"data":fields["params"]}),&key()).unwrap();
+        assert_eq!(body,json!({"friend_pversion_map":["fake-a_0","fake-b_0"]}));
+        Json(response(json!({"changed_profiles":{"fake-a":{"displayName":"An Mẫu","avatar":"fake.png"}},"unchanged_profiles":[]})))
+    }}))).await;
+    let endpoints=ZaloEndpoints::loopback(fake.addr);let http=Arc::new(ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap());
+    let contacts=Contacts::new(http,endpoints,session(),(30,695));let ids=vec!["fake-a".into(),"fake-b".into()];
+    let data=contacts.profiles(&ids).await;
+    assert_eq!(data["rows"],json!([{"id":"fake-a","name":"An Mẫu","avatar":"fake.png"}]));
+    assert_eq!(contacts.profiles(&ids).await["rows"],data["rows"]);assert_eq!(hits.load(Ordering::Relaxed),1);
+    assert_eq!(contacts.profiles(&["fake-other".into()]).await["retry_after_seconds"],1);
+    {
+        let mut cache=contacts.profiles.lock().await;
+        for entry in cache.entries.values_mut(){entry.at=Instant::now()-Duration::from_secs(601);}
+        cache.next=None;
+    }
+    assert_eq!(contacts.profiles(&ids).await["rows"],data["rows"]);assert_eq!(hits.load(Ordering::Relaxed),2);
+}
+
+#[tokio::test]
+async fn slow_profile_does_not_block_contacts_or_queue_more_profile_requests() {
+    let started=Arc::new(tokio::sync::Notify::new());let release=Arc::new(tokio::sync::Notify::new());
+    let s=started.clone();let r=release.clone();
+    let fake=FakeZalo::spawn(Router::new()
+        .route("/api/social/group/members",get(move ||{let s=s.clone();let r=r.clone();async move{s.notify_one();r.notified().await;Json(response(json!({"profiles":[]})))}}))
+        .route("/api/social/friend/getfriends",get(||async{Json(response(json!([])))}))
+        .route("/api/group/getlg/v4",get(||async{Json(response(json!({"gridVerMap":{}})))}))).await;
+    let endpoints=ZaloEndpoints::loopback(fake.addr);let http=Arc::new(ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap());
+    let contacts=Arc::new(Contacts::new(http,endpoints,session(),(30,695)));let c=contacts.clone();
+    let worker=tokio::spawn(async move{c.profiles(&["fake-a".into()]).await});
+    tokio::time::timeout(Duration::from_secs(1),started.notified()).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(1),contacts.get(false)).await.unwrap().is_ok());
+    assert_eq!(contacts.profiles(&["fake-b".into()]).await["retry_after_seconds"],1);
+    release.notify_one();assert_eq!(worker.await.unwrap()["rows"],json!([]));
+}
+
+#[tokio::test]
+async fn profile_errors_are_quiet_and_back_off_without_poisoning_contacts() {
+    for status in [StatusCode::TOO_MANY_REQUESTS,StatusCode::BAD_GATEWAY] {
+        let hits=Arc::new(AtomicUsize::new(0));let h=hits.clone();
+        let fake=FakeZalo::spawn(Router::new().route("/api/social/group/members",get(move ||{let h=h.clone();async move{h.fetch_add(1,Ordering::Relaxed);status}}))).await;
+        let endpoints=ZaloEndpoints::loopback(fake.addr);let http=Arc::new(ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap());
+        let contacts=Contacts::new(http,endpoints,session(),(30,695));
+        let data=contacts.profiles(&["fake-a".into()]).await;
+        assert_eq!(data["rows"],json!([]));assert_eq!(data["retry_after_seconds"],if status==StatusCode::TOO_MANY_REQUESTS{60}else{15});
+        assert!(contacts.profiles(&["fake-a".into()]).await["retry_after_seconds"].as_u64().unwrap()>0);
+        assert_eq!(hits.load(Ordering::Relaxed),1);
+    }
+}
+
+#[tokio::test]
+async fn profile_lookup_has_a_deadline_and_the_cache_never_exceeds_5000_entries() {
+    let fake=FakeZalo::spawn(Router::new().route("/api/social/group/members",get(||async{
+        tokio::time::sleep(Duration::from_secs(10)).await;Json(response(json!({})))
+    }))).await;
+    let endpoints=ZaloEndpoints::loopback(fake.addr);let http=Arc::new(ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap());
+    let contacts=Contacts::new(http,endpoints,session(),(30,695));
+    let data=tokio::time::timeout(Duration::from_secs(6),contacts.profiles(&["fake-slow".into()])).await.unwrap();
+    assert_eq!(data,json!({"rows":[],"retry_after_seconds":15}));
+
+    let fake=FakeZalo::spawn(Router::new().route("/api/social/group/members",get(||async{Json(response(json!({"changed_profiles":{}})))}))).await;
+    let endpoints=ZaloEndpoints::loopback(fake.addr);let http=Arc::new(ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap());
+    let contacts=Contacts::new(http,endpoints,session(),(30,695));
+    {
+        let mut cache=contacts.profiles.lock().await;
+        for i in 0..5000 {cache.entries.insert(format!("fake-old-{i}"),profiles::Entry {row:None,at:Instant::now()});}
+    }
+    assert_eq!(contacts.profiles(&["fake-new".into()]).await["rows"],json!([]));
+    let cache=contacts.profiles.lock().await;assert_eq!(cache.entries.len(),5000);assert!(cache.entries.contains_key("fake-new"));
+}

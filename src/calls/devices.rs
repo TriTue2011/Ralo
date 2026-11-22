@@ -1,0 +1,154 @@
+//! Python-compatible private device configuration; this module never opens sources.
+use std::{path::{Path,PathBuf},sync::Mutex};
+use serde_json::{Value,json};
+
+pub fn defaults()->Value {json!({"mic_url":"","mic_format":"auto","camera_url":"","speaker_url":"","echo_guard":false,
+    "mic_gain":0,"speaker_gain":0,"echo_delay_min_ms":null,"echo_delay_max_ms":null,"echo_ratio":null,
+    "video":{"width":640,"height":360,"fps":15,"bitrate_kbps":300},"auto_mic":true,"auto_video_on_request":false,"auto_video_delay":0})}
+pub fn number(value:&Value)->Option<f64> {value.as_f64().or_else(||value.as_str()?.parse().ok()).filter(|n|n.is_finite())}
+pub fn valid_source(raw:&str,speaker:bool)->bool {
+    if raw.is_empty(){return true;}
+    if !speaker&&(raw=="test"||(raw.starts_with('/')&&!raw.contains("..")&&!raw.contains(['\n','\r','\0']))){return true;}
+    if raw.chars().any(char::is_whitespace)||raw.contains('\0'){return false;}
+    reqwest::Url::parse(raw).ok().is_some_and(|u|u.host_str().is_some()&&if speaker{matches!(u.scheme(),"http"|"https")}else{matches!(u.scheme(),"http"|"https"|"rtsp"|"rtsps"|"rtmp"|"rtmps")})
+}
+pub fn mask_url(raw:&str)->String {
+    let mut result=raw.to_owned();
+    if let Some(start)=result.find("://").map(|n|n+3) {
+        let end=result[start..].find('/').map_or(result.len(),|n|start+n);
+        if let Some(at)=result[start..end].rfind('@').map(|n|n+start) {
+            if let Some(colon)=result[start..at].find(':').map(|n|n+start){result.replace_range(colon+1..at,"***");}
+        }
+    }
+    if let Some(q)=result.find('?') {
+        let suffix=result[q+1..].split('&').map(|part|{
+            if let Some((name,_))=part.split_once('=') {
+                let decoded=percent_encoding::percent_decode_str(name).decode_utf8_lossy().to_lowercase();
+                if matches!(decoded.as_str(),"k"|"key"|"token"|"access_token"|"auth"|"pass"|"password"|"pwd"|"secret"){return format!("{name}=***");}
+            }part.to_owned()
+        }).collect::<Vec<_>>().join("&");result.truncate(q+1);result.push_str(&suffix);
+    }result
+}
+pub fn public(mut data:Value)->Value {
+    for key in ["mic_url","camera_url","speaker_url"]{data[key]=json!(mask_url(data[key].as_str().unwrap_or("")));}data
+}
+pub fn merge(data:&mut Value,patch:&Value)->Result<(),String> {
+    if !patch.is_object(){return Err("thieu noi dung".into());}
+    for key in ["mic_url","camera_url","speaker_url"] {
+        if let Some(val)=patch.get(key) {
+            let val=if val.is_null(){""}else{val.as_str().ok_or_else(||format!("{key} phai la chuoi"))?}.trim();
+            if val.contains("***@")||val.contains("=***"){continue;}
+            if !valid_source(val,key=="speaker_url"){return Err(if key=="speaker_url"{"speaker_url phai la URL http(s)".into()}else{format!("{key} khong hop le")});}
+            data[key]=json!(val);
+        }
+    }
+    for key in ["echo_guard","auto_mic","auto_video_on_request"] {
+        if let Some(val)=patch.get(key){if !val.is_boolean(){return Err(format!("{key} phai la bool"));}data[key]=val.clone();}
+    }
+    if let Some(val)=patch.get("mic_format") {
+        if !matches!(val.as_str(),Some("auto"|"s16le16k")){return Err("mic_format khong hop le".into());}data["mic_format"]=val.clone();
+    }
+    for key in ["mic_gain","speaker_gain","auto_video_delay"] {
+        if let Some(val)=patch.get(key) {
+            let n=number(val).ok_or_else(||format!("{key} phai la so"))?;
+            data[key]=json!(n.round_ties_even().clamp(0.0,if key=="auto_video_delay"{120.0}else{300.0}) as u64);
+        }
+    }
+    if patch.get("echo_delay_min_ms").is_some()||patch.get("echo_delay_max_ms").is_some() {
+        let lo=patch.get("echo_delay_min_ms").unwrap_or(&data["echo_delay_min_ms"]);
+        let hi=patch.get("echo_delay_max_ms").unwrap_or(&data["echo_delay_max_ms"]);
+        if (lo.is_null()||lo=="")&&(hi.is_null()||hi==""){data["echo_delay_min_ms"]=Value::Null;data["echo_delay_max_ms"]=Value::Null;}
+        else{
+            let (lo,hi)=number(lo).zip(number(hi)).ok_or("echo_delay_min_ms / echo_delay_max_ms khong hop le")?;
+            let (lo,hi)=(lo.round_ties_even(),hi.round_ties_even());
+            if lo<0.0||hi>3000.0||lo>hi||(lo==hi&&lo!=0.0){return Err("echo_delay_min_ms / echo_delay_max_ms khong hop le".into());}
+            data["echo_delay_min_ms"]=json!(lo as u64);data["echo_delay_max_ms"]=json!(hi as u64);
+        }
+    }
+    if let Some(val)=patch.get("echo_ratio") {
+        if val.is_null()||val==""{data["echo_ratio"]=Value::Null;}
+        else{let n=number(val).filter(|n|(0.5..=10.0).contains(n)).ok_or("echo_ratio phai la so tu 0.5 den 10.0")?;data["echo_ratio"]=json!((n*100.0).round_ties_even()/100.0);}
+    }
+    if let Some(video)=patch.get("video").filter(|v|v.is_object()) {
+        for (key,lo,hi) in [("width",160,1280),("height",120,720),("fps",5,30),("bitrate_kbps",50,1500)] {
+            if let Some(val)=video.get(key){let n=number(val).ok_or_else(||format!("video.{key} khong hop le"))?;data["video"][key]=json!((n as i64).clamp(lo,hi));}
+        }
+    }Ok(())
+}
+pub struct Devices {path:PathBuf,sets:Mutex<Value>,ha_path:PathBuf,ha:Mutex<Value>}
+impl Devices {
+    pub fn open(dir:&Path)->Self {
+        let path=dir.join("devices.json");let mut sets=json!({"version":2,"web":defaults(),"pc":defaults()});
+        if let Some(raw)=std::fs::read(&path).ok().and_then(|v|serde_json::from_slice::<Value>(&v).ok()).filter(Value::is_object) {
+            for client in ["web","pc"] {
+                let patch=if raw["version"]==2{&raw[client]}else{&raw};
+                // A malformed individual field must not discard the other legacy settings.
+                if let Some(obj)=patch.as_object(){
+                    for (key,val) in obj {if matches!(key.as_str(),"echo_delay_min_ms"|"echo_delay_max_ms"){continue;}let mut one=json!({});one[key]=val.clone();let _=merge(&mut sets[client],&one);}
+                    let mut window=json!({});for key in ["echo_delay_min_ms","echo_delay_max_ms"]{if let Some(value)=obj.get(key){window[key]=value.clone();}}
+                    let _=merge(&mut sets[client],&window);
+                }
+            }
+        }
+        let ha_path=dir.join("ha_devices.json");let ha=std::fs::read(&ha_path).ok().and_then(|v|serde_json::from_slice::<Value>(&v).ok()).map(|v|filter_catalog(&v)).unwrap_or_else(||json!({"mic":[],"speaker":[],"camera":[]}));
+        Self {path,sets:Mutex::new(sets),ha_path,ha:Mutex::new(ha)}
+    }
+    pub fn which<'a>(active:&'a str,client:Option<&'a str>)->Result<&'a str,&'static str>{
+        let client=client.filter(|v|!v.is_empty()).unwrap_or(active);
+        if matches!(client,"web"|"pc"){Ok(client)}else{Err("client phai la web hoac pc")}
+    }
+    pub fn get(&self,client:&str)->Value {self.sets.lock().unwrap()[client].clone()}
+    pub fn public_all(&self,active:&str)->Value {json!({"active":active,"web":public(self.get("web")),"pc":public(self.get("pc"))})}
+    pub fn update(&self,client:&str,patch:&Value)->Result<Value,String> {
+        let mut sets=self.sets.lock().unwrap();let mut next=sets.clone();merge(&mut next[client],patch)?;
+        crate::storage::write_private_atomic(&self.path,&serde_json::to_vec(&next).unwrap()).map_err(|_|"khong_luu_duoc_thiet_bi")?;
+        *sets=next;Ok(public(sets[client].clone()))
+    }
+    pub fn replace_ha(&self,body:&Value)->Result<usize,&'static str> {
+        if !body.is_object(){return Err("thieu noi dung");}
+        if ["mic","speaker","camera"].iter().any(|k|body.get(*k).is_some_and(|v|!v.is_null()&&!v.is_array())){return Err("danh_sach_thiet_bi_khong_hop_le");}
+        let mut ha=self.ha.lock().unwrap();let next=filter_catalog(body);
+        crate::storage::write_private_atomic(&self.ha_path,&serde_json::to_vec(&next).unwrap()).map_err(|_|"khong_luu_duoc_thiet_bi")?;
+        let count=["mic","speaker","camera"].iter().map(|k|next[*k].as_array().unwrap().len()).sum();*ha=next;Ok(count)
+    }
+    pub fn lookup(&self,kind:&str,id:&str)->Option<Value>{self.ha.lock().unwrap()[kind].as_array()?.iter().find(|v|v["id"]==id).cloned()}
+    pub fn catalog(&self)->Value {
+        let ha=self.ha.lock().unwrap();let mut out=json!({});
+        for kind in ["mic","speaker","camera"]{out[kind]=json!(ha[kind].as_array().unwrap().iter().map(|v|json!({"id":v["id"],"name":v["name"]})).collect::<Vec<_>>());}out
+    }
+}
+fn filter_catalog(body:&Value)->Value {
+    let mut out=json!({});
+    for kind in ["mic","speaker","camera"] {
+        let mut items=Vec::<Value>::new();
+        for it in body[kind].as_array().into_iter().flatten().take(160) {
+            let id=it["id"].as_str().unwrap_or("");let url=it["url"].as_str().unwrap_or("").trim();
+            let valid=id.split_once('.').is_some_and(|(domain,name)|!domain.is_empty()&&!name.is_empty()&&domain.bytes().all(|b|b.is_ascii_lowercase()||b==b'_')&&name.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_'));
+            if !valid||url.is_empty()||url=="test"||!valid_source(url,kind=="speaker")||items.iter().any(|v|v["id"]==id){continue;}
+            let name=it["name"].as_str().filter(|s|!s.is_empty()).unwrap_or(id).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>();
+            let format=it["format"].as_str().filter(|s|matches!(*s,"auto"|"s16le16k")).unwrap_or("auto");
+            items.push(json!({"id":id,"name":name,"url":url,"format":format}));if items.len()==80{break;}
+        }out[kind]=json!(items);
+    }out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_migration_isolation_masked_roundtrip_atomic_permissions_and_catalog() {
+        let root=crate::test_support::Fixture::new();
+        crate::storage::write_private_atomic(&root.0.join("devices.json"),br#"{"mic_url":"http://user:synthetic-pass@127.0.0.1/mic?k=synthetic-key","mic_gain":25,"echo_delay_min_ms":300,"echo_delay_max_ms":750}"#).unwrap();
+        let devices=Devices::open(&root.0);assert_eq!(devices.get("pc"),devices.get("web"));
+        assert_eq!(devices.get("pc")["echo_delay_min_ms"],300);assert_eq!(devices.get("pc")["echo_delay_max_ms"],750);
+        let masked=public(devices.get("pc"));assert!(!masked.to_string().contains("synthetic-"));
+        devices.update("pc",&masked).unwrap();assert!(devices.get("pc")["mic_url"].as_str().unwrap().contains("synthetic-key"));
+        devices.update("pc",&json!({"mic_gain":999,"video":{"fps":2}})).unwrap();assert_eq!(devices.get("pc")["mic_gain"],300);assert_eq!(devices.get("pc")["video"]["fps"],5);assert_eq!(devices.get("web")["mic_gain"],25);
+        let before=devices.get("pc");assert!(devices.update("pc",&json!({"mic_gain":4,"camera_url":"bad"})).is_err());assert_eq!(devices.get("pc"),before);
+        assert_eq!(devices.replace_ha(&json!({"mic":[{"id":"sensor.fake","name":"  Fake  mic ","url":"http://127.0.0.1/mic?token=synthetic-token"},{"id":"sensor.fake","url":"http://127.0.0.1/other"},{"id":"bad","url":"file:///secret"}]})).unwrap(),1);
+        assert_eq!(devices.catalog()["mic"][0],json!({"id":"sensor.fake","name":"Fake mic"}));assert!(!devices.catalog().to_string().contains("synthetic-token"));
+        let restarted=Devices::open(&root.0);assert_eq!(restarted.get("pc"),before);assert!(restarted.lookup("mic","sensor.fake").is_some());
+        use std::os::unix::fs::PermissionsExt;
+        for file in ["devices.json","ha_devices.json"]{assert_eq!(std::fs::metadata(root.0.join(file)).unwrap().permissions().mode()&0o777,0o600);}
+    }
+}

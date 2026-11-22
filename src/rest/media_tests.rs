@@ -1,0 +1,173 @@
+use super::*;
+use super::tests::{send,login_ok};
+use crate::{storage::write_private_atomic,test_support::{FakeZalo,Fixture},zalo::{chat::Chat,crypto,file_async::FileAsync,http::ZaloHttp,session::Session}};
+use std::{collections::HashMap,sync::atomic::AtomicBool,time::Duration};
+use axum::{body::Body,extract::Request};
+use tokio::sync::mpsc;
+const KEY:&str="MDEyMzQ1Njc4OWFiY2RlZg==";
+#[derive(Clone)]
+struct Media {
+    calls:Arc<Mutex<Vec<(String,Value,usize)>>>,
+    early:Option<Arc<FileAsync>>,events:mpsc::Sender<Value>,receiver:Arc<tokio::sync::Mutex<mpsc::Receiver<Value>>>,
+    event_url:Arc<Mutex<String>>,emit:bool,empty:bool,
+}
+fn envelope(data:Value)->Response{Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":data})).unwrap()})).into_response()}
+async fn media_socket(State(state):State<Media>,upgrade:axum::extract::ws::WebSocketUpgrade)->Response{
+    use axum::extract::ws::Message;
+    upgrade.on_upgrade(move |mut socket|async move{
+        socket.send(Message::Binary(crate::zalo::ws::encode(1,1,&json!({"key":KEY})).into())).await.unwrap();
+        while let Some(batch)=state.receiver.lock().await.recv().await{
+            let payload=json!({"encrypt":0,"data":json!({"data":batch}).to_string()});
+            if socket.send(Message::Binary(crate::zalo::ws::encode(601,0,&payload).into())).await.is_err(){break;}
+        }
+    })
+}
+async fn fake(State(state):State<Media>,request:Request)->Response{
+    let path=request.uri().path().to_owned();
+    if path=="/ctrl/"{let batch=state.receiver.lock().await.recv().await.unwrap_or(json!({}));return envelope(batch);}
+    assert_eq!(request.headers()[header::COOKIE],"zpw_sek=fake-cookie");
+    let url=reqwest::Url::parse(&format!("http://fake.invalid{}",request.uri())).unwrap();
+    let q:HashMap<_,_>=url.query_pairs().into_owned().collect();assert_eq!(q["zpw_type"],"24");
+    let ctype=request.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
+    let bytes=to_bytes(request.into_body(),1024*1024).await.unwrap();
+    let encoded=if let Some(params)=q.get("params"){params.clone()}else{
+        let url=reqwest::Url::parse(&format!("http://fake.invalid/?{}",std::str::from_utf8(&bytes).unwrap())).unwrap();
+        url.query_pairs().find(|(k,_)|k=="params").unwrap().1.into_owned()
+    };
+    let body=crypto::postlogin(&json!({"data":encoded}),KEY).unwrap();
+    if path.ends_with("getConvers"){return envelope(json!({"convers":[{"destId":"fake-peer","ttl":86400000}]}));}
+    let mut size=0;
+    if ctype.starts_with("multipart/"){
+        let parts=attachment::parse(&bytes,&ctype).unwrap();
+        let field=if path.ends_with("upload"){"chunkContent"}else{"fileContent"};
+        size=parts.files[field].data.len();assert_eq!(parts.files.len(),1);
+        if path.ends_with("upload"){
+            assert!(size<=256000);assert!(body["clientId"].is_u64());
+            for key in ["fileType","isE2EE","checksum"]{assert!(body.get(key).is_none());}
+            assert_eq!(q["type"],if path.contains("/group/"){ "11" }else{"2"});
+        }
+    }
+    state.calls.lock().unwrap().push((path.clone(),body.clone(),size));
+    if path.ends_with("upload"){
+        let id=format!("fake-file-{}",body["clientId"]);
+        if body["chunkId"]==body["totalChunk"]&&state.emit {
+            let url=state.event_url.lock().unwrap().clone();
+            let batch=json!({"controls":[{"content":{"act_type":"file_done","fileId":id,"data":json!({"url":url}).to_string()}}]});
+            if let Some(registry)=&state.early{registry.handle(&batch);}else{let events=state.events.clone();tokio::spawn(async move{tokio::time::sleep(Duration::from_millis(20)).await;events.send(batch).await.unwrap();});}
+        }
+        envelope(json!({"finished":1,"fileId":id,"url":"https://evil.invalid/IGNORE_UPLOAD_URL"}))
+    }else if state.empty {envelope(json!({}))}
+    else{envelope(json!({"msgId":format!("fake-created-{}",body["clientId"])}))}
+}
+async fn fake_media(early:Option<Arc<FileAsync>>,emit:bool,empty:bool)->(FakeZalo,Media){
+    let (events,receiver)=mpsc::channel(16);
+    let state=Media {calls:Arc::new(Mutex::new(Vec::new())),early,events,receiver:Arc::new(tokio::sync::Mutex::new(receiver)),event_url:Arc::new(Mutex::new(String::new())),emit,empty};
+    let server=FakeZalo::spawn(Router::new().route("/ws",get(media_socket)).fallback(fake).with_state(state.clone())).await;
+    *state.event_url.lock().unwrap()=format!("http://{}/synthetic-media",server.addr);(server,state)
+}
+fn session(extra:Value)->Session{
+    let mut session=json!({"zpw_sek":"fake-cookie","uid":"fake-own","client":"pc","device_id":"fake-device","zpw_enk":KEY});
+    for (k,v) in extra.as_object().unwrap(){session[k]=v.clone();}serde_json::from_value(session).unwrap()
+}
+fn chat(server:&FakeZalo,files:Arc<FileAsync>)->Chat{
+    let endpoints=ZaloEndpoints::loopback(server.addr);let mut http=ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap();http.session_cookie("zpw_sek","fake-cookie").unwrap();
+    let mut chat=Chat::new(Arc::new(http),endpoints,session(json!({})),(24,697),Arc::new(AtomicBool::new(true)),files);chat.file_timeout=Duration::from_millis(500);chat
+}
+#[tokio::test]
+async fn file_early_and_late_events_chunks_checksum_ttl_and_timeout_stop(){
+    for early in [true,false]{
+        let registry=Arc::new(FileAsync::default());let (server,state)=fake_media(if early{Some(registry.clone())}else{None},true,false).await;
+        let chat=chat(&server,registry.clone());
+        let feeder=if !early{let registry=registry.clone();let receiver=state.receiver.clone();Some(tokio::spawn(async move{while let Some(batch)=receiver.lock().await.recv().await{registry.handle(&batch);}}))}else{None};
+        for kind in ["user","group"]{
+            let sent=chat.send_file(kind,"g-raw-id","fake.TXT",&vec![7;256001],999).await.unwrap();assert!(sent.data["msgId"].is_string());
+            let calls=state.calls.lock().unwrap();let wire=&calls.last().unwrap().1;
+            assert_eq!(wire["ttl"],999);assert_eq!(wire["extension"],"TXT");assert_eq!(wire["fType"],1);assert_eq!(wire["fileUrl"],*state.event_url.lock().unwrap());
+            // hashlib.md5(bytes([7])*256001), kiểm độc lập bằng Python.
+            assert_eq!(wire["checksum"],"32e0f76b0a483d70329049633ef65f10");
+            assert_eq!(wire[if kind=="group"{"grid"}else{"toid"}],"g-raw-id");assert_eq!(wire.get("imei").is_some(),kind=="user");
+            let uploads:Vec<_>=calls.iter().filter(|(p,b,_)|p.ends_with("upload")&&b["clientId"]==wire["clientId"]).collect();assert_eq!(uploads.len(),2);assert_eq!(uploads[0].2,256000);assert_eq!(uploads[1].2,1);
+        }
+        if let Some(feeder)=feeder{feeder.abort();}
+    }
+    let registry=Arc::new(FileAsync::default());let (server,state)=fake_media(Some(registry.clone()),false,false).await;let chat=chat(&server,registry);
+    assert_eq!(chat.send_file("user","fake","fake.txt",b"fake-data",0).await.err().unwrap().to_string(),"het_thoi_gian_cho_file_done");
+    assert!(state.calls.lock().unwrap().iter().all(|(p,_,_)|p.ends_with("upload")));
+}
+#[tokio::test]
+async fn file_done_foreign_url_and_empty_send_response_are_rejected(){
+    for (url,empty,expected) in [("https://evil.invalid/fake",false,"url_zalo_bi_chan"),("",true,"zalo_khong_tra_ma_tin")]{
+        let registry=Arc::new(FileAsync::default());let (server,state)=fake_media(Some(registry.clone()),true,empty).await;
+        if !url.is_empty(){*state.event_url.lock().unwrap()=url.into();}
+        let chat=chat(&server,registry);assert_eq!(chat.send_file("user","fake","x.txt",b"fake",0).await.err().unwrap().to_string(),expected);
+        if !url.is_empty(){assert_eq!(state.calls.lock().unwrap().len(),1);}
+    }
+}
+pub(super) async fn upload_request(app:&Router,cookie:&str,path:&str,fields:&[(&str,&str)],file:Option<(&str,&str,&[u8])>)->(u16,Value){
+    let mut data=Vec::new();for (k,v) in fields{data.extend_from_slice(format!("--test\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());}
+    if let Some((name,mime,bytes))=file{data.extend_from_slice(format!("--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());data.extend_from_slice(bytes);data.extend_from_slice(b"\r\n");}
+    data.extend_from_slice(b"--test--\r\n");
+    let req=axum::http::Request::builder().method("POST").uri(path).header(header::COOKIE,cookie).header(header::CONTENT_TYPE,"multipart/form-data; boundary=test").body(Body::from(data)).unwrap();
+    use tower::ServiceExt;let response=app.clone().oneshot(req).await.unwrap();let code=response.status().as_u16();let raw=to_bytes(response.into_body(),1024*1024).await.unwrap();(code,serde_json::from_slice(&raw).unwrap())
+}
+#[tokio::test]
+async fn multipart_rest_file_via_ctrl_poll_photo_dimensions_album_and_video(){
+    let (server,state)=fake_media(None,true,false).await;let root=Fixture::new();
+    let session=session(json!({"poll_ctl_urls":[format!("http://{}/ctrl",server.addr)]}));write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session).unwrap()).unwrap();
+    let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(server.addr));let cookie=login_ok(&app).await;
+    let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-peer/sendfile",&[],Some(("fake.txt","text/plain",b"fake-content")))).await.unwrap();
+    assert_eq!(result.0,200);assert_eq!(result.1["message"]["kind"],"file");assert_eq!(state.calls.lock().unwrap().last().unwrap().1["ttl"],86400000);
+    let mut png=b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();png.extend(640u32.to_be_bytes());png.extend(360u32.to_be_bytes());
+    let result=upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","photo"),("type","group"),("ttl","1000"),("desc","fake-caption"),("groupLayoutId","fake-album"),("totalItemInGroup","2"),("isGroupLayout","1"),("idInGroup","0")],Some(("fake.png","image/png",&png))).await;
+    assert_eq!(result.0,200);let wire=state.calls.lock().unwrap().last().unwrap().1.clone();assert_eq!(wire["width"],640);assert_eq!(wire["height"],360);assert_eq!(wire["groupLayoutId"],"fake-album");assert_eq!(wire["ttl"],1000);
+    let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","video"),("type","group"),("ttl","1000"),("width","320"),("height","240"),("duration","1200")],Some(("fake.mp4","video/mp4",b"fake-synthetic-video")))).await.unwrap();
+    assert_eq!(result.0,200);let wire=state.calls.lock().unwrap().last().unwrap().1.clone();assert_eq!(wire["msgType"],5);assert!(wire["clientId"].is_string());let info:Value=serde_json::from_str(wire["msgInfo"].as_str().unwrap()).unwrap();assert_eq!(info["width"],320);assert_eq!(info["duration"],1200);
+    assert_eq!(send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2["messages"].as_array().unwrap().len(),1);
+    send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
+}
+#[tokio::test]
+async fn multipart_validation_happens_before_any_network(){
+    let (server,state)=fake_media(None,false,false).await;let root=Fixture::new();write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session(json!({}))).unwrap()).unwrap();
+    let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(server.addr));let cookie=login_ok(&app).await;
+    for (fields,file) in [(vec![],None),(vec![],Some(("fake.txt","text/plain",b"".as_slice()))),(vec![("kind","photo")],Some(("fake.jpg","image/jpeg",b"not-image".as_slice()))),(vec![("type","wrong")],Some(("fake.txt","text/plain",b"fake".as_slice())))]{
+        assert_eq!(upload_request(&app,&cookie,"/api/thread/fake/sendfile",&fields,file).await.0,400);
+    }
+    use tower::ServiceExt;let req=axum::http::Request::builder().method("POST").uri("/api/thread/fake/sendfile").header(header::COOKIE,&cookie).header(header::CONTENT_LENGTH,200000000).body(Body::empty()).unwrap();
+    let response=app.oneshot(req).await.unwrap();assert_eq!(response.status(),400);assert_eq!(serde_json::from_slice::<Value>(&to_bytes(response.into_body(),1024).await.unwrap()).unwrap(),json!({"error":"file qua lon (>100MB)"}));
+    assert!(state.calls.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn voice_synthetic_aac_forward_string_id_and_empty_response_error(){
+    use base64::Engine;
+    let aac=base64::engine::general_purpose::STANDARD.decode(include_str!("../../tests/contract/voice-aac.b64").trim()).unwrap();
+    for empty in [false,true]{
+        let registry=Arc::new(FileAsync::default());let (server,state)=fake_media(Some(registry.clone()),true,empty).await;let chat=chat(&server,registry);
+        for kind in ["user","group"]{
+            let result=chat.send_voice(kind,"g-raw-id",&aac,86400000).await;
+            if empty{assert_eq!(result.err().unwrap().to_string(),"zalo_khong_tra_ma_tin");continue;}
+            let (sent,url)=result.unwrap();assert!(sent.data["msgId"].is_string());assert_eq!(url,*state.event_url.lock().unwrap());
+            let calls=state.calls.lock().unwrap();let (path,wire,_)=calls.last().unwrap();assert_eq!(path,if kind=="group"{"/api/group/forward"}else{"/api/message/forward"});
+            assert_eq!(wire["msgType"],3);assert_eq!(wire["ttl"],86400000);assert_eq!(wire["clientId"],sent.client_id.to_string());assert_eq!(wire[if kind=="group"{"grid"}else{"toId"}],"g-raw-id");
+            let info:Value=serde_json::from_str(wire["msgInfo"].as_str().unwrap()).unwrap();assert_eq!(info["voiceUrl"],url);assert_eq!(info["m4aUrl"],url);assert_eq!(info["fileSize"],aac.len());
+            assert!(calls.iter().all(|(p,_,_)|!p.contains("voice/upload")&&!p.ends_with("asyncfile/msg")));
+        }
+    }
+}
+#[tokio::test]
+async fn voice_rest_envelope_ttl_and_local_storage(){
+    use base64::Engine;
+    let aac=base64::engine::general_purpose::STANDARD.decode(include_str!("../../tests/contract/voice-aac.b64").trim()).unwrap();
+    let (server,state)=fake_media(None,true,false).await;let root=Fixture::new();let session=session(json!({"poll_ctl_urls":[format!("http://{}/ctrl",server.addr)]}));
+    write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session).unwrap()).unwrap();let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(server.addr));let cookie=login_ok(&app).await;
+    let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-peer/sendvoice",&[],Some(("fake.aac","audio/aac",&aac)))).await.unwrap();
+    assert_eq!(result.0,200);assert_eq!(result.1["converted_to_aac"],false);assert!(result.1["voice_url"].is_string());assert!(result.1["note"].is_string());assert_eq!(result.1["message"]["kind"],"voice");assert_eq!(result.1.as_object().unwrap().len(),7);
+    assert_eq!(state.calls.lock().unwrap().last().unwrap().1["ttl"],86400000);assert_eq!(send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2["messages"].as_array().unwrap().len(),1);
+    send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
+}
+#[tokio::test]
+async fn file_done_through_websocket_control_channel_completes_upload(){
+    let (server,_state)=fake_media(None,true,false).await;let root=Fixture::new();let session=session(json!({"ws_endpoint":[format!("ws://{}/ws",server.addr)]}));
+    write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session).unwrap()).unwrap();let app=router_with_endpoints(root.config(&[]).unwrap(),ZaloEndpoints::loopback(server.addr));let cookie=login_ok(&app).await;
+    let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-peer/sendfile",&[("ttl","500")],Some(("fake.txt","text/plain",b"fake-content")))).await.unwrap();
+    assert_eq!(result.0,200);send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
+}

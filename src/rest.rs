@@ -1,0 +1,550 @@
+use std::{net::SocketAddr, sync::{Arc, Mutex}};
+use axum::{Router, Json, body::to_bytes, extract::{ConnectInfo, Request, State},
+    http::{StatusCode, HeaderMap, header}, response::{IntoResponse, Response}, routing::{get, post}};
+use serde_json::{Value, json};
+use crate::{auth::{self, Auth}, config::Config, zalo::{http::ZaloEndpoints, qr_login::ClientKind}};
+
+mod zalo_login;
+mod receive;
+mod send;
+mod attachment;
+mod svc;
+mod call_api;
+mod call_video;
+mod webui;
+mod privacy;
+mod app_api;
+mod info_api;
+mod proxy_api;
+mod account_registry;
+mod account_api;
+mod account_qr;
+mod m7_account;
+mod sticker;
+mod group_polls;
+mod m7_ops;
+mod reaction;
+mod voice2text;
+mod file_inbox;
+use zalo_login::AccountRuntime;
+use account_registry::AccountRegistry;
+use tower::ServiceExt;
+
+const MAX_JSON: usize = 64 * 1024;
+
+// Các đường đã có trong hợp đồng Python, chờ các mốc sau. Đường lạ vẫn 404.
+const GET_STUBS: &[&str] = &[
+];
+const POST_STUBS: &[&str] = &[
+    "/api/history-sync/start", "/api/history-sync/cancel", "/api/history-sync/retry", "/api/history-sync/import",
+];
+// Các đường đánh dấu Z trong HOP-DONG.md §2.1.
+const GET_ZALO_STUBS: &[&str] = &[
+];
+const POST_ZALO_STUBS: &[&str] = &[
+];
+
+struct App { config: Arc<Config>, auth: Arc<Mutex<Auth>>, zalo: Arc<AccountRuntime>,devices:Arc<crate::calls::devices::Devices>,
+    accounts:Arc<Mutex<AccountRegistry>>,qr:Arc<account_qr::AccountQr>, privacy:Arc<Mutex<privacy::Gate>>,proxy:Arc<crate::proxy::ProxyStore> }
+
+pub fn router(config: Config) -> Router {
+    let media=Arc::new(crate::calls::udp::UdpMedia::new(config.media.clone()));
+    router_with_call_transport(config, ZaloEndpoints::default(),Some(media))
+}
+
+#[cfg(test)]
+fn router_with_endpoints(config: Config, endpoints: ZaloEndpoints) -> Router {
+    router_with_call_transport(config,endpoints,None)
+}
+
+fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<dyn crate::calls::MediaTransport>>)->Router {
+    let endpoints=endpoints.with_proxy_store(config.data_dir.join("proxy.json"));
+    let auth = Arc::new(Mutex::new(Auth::load(&config)));
+    let media_slot=Arc::new(tokio::sync::Semaphore::new(1));
+    let events = Arc::new(crate::events::EventHub::default());
+    let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
+    let metadata=crate::accounts::Accounts::open(&config.data_dir,crate::zalo::session::SessionStore::new(&config.data_dir).load().as_ref());
+    let additional=metadata.additional().into_iter().map(|(uid,dir)| {
+        let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));(uid,runtime)
+    }).collect();
+    let accounts=Arc::new(Mutex::new(AccountRegistry {metadata,root:zalo.clone(),additional}));
+    for runtime in accounts.lock().unwrap().runtimes() {
+        let runtime = runtime.clone();
+        let accounts = Arc::downgrade(&accounts);
+        tokio::spawn(async move { runtime.start_receiving(accounts); });
+    }
+    let devices=zalo.devices.clone();
+    let qr=Arc::new(account_qr::AccountQr::new(endpoints));
+    let proxy=Arc::new(crate::proxy::ProxyStore::new(&config.data_dir));
+    let privacy=Arc::new(Mutex::new(privacy::Gate::default()));
+    let app = Arc::new(App { config:Arc::new(config), auth, zalo,devices,accounts,qr,privacy,proxy });
+    let mut routes = webui::routes()
+        .route("/api/app/status", get(app_status))
+        .route("/api/app/login", post(login))
+        .route("/api/app/logout", post(logout))
+        .route("/api/app/password", post(app_api::password))
+        .route("/api/app/autologin", get(app_api::autologin))
+        .route("/api/security", get(app_api::security).post(app_api::revoke))
+        .route("/api/proxy", get(proxy_api::get_proxy).post(proxy_api::post_proxy))
+        .route("/api/privacy/status", get(privacy::status))
+        .route("/api/privacy/unlock", post(privacy::unlock))
+        .route("/api/privacy/lock", post(privacy::lock))
+        .route("/api/logout", post(app_api::logout_all))
+        .route("/api/diagnostics", get(info_api::diagnostics))
+        .route("/api/engine/status", get(info_api::engine_status))
+        .route("/api/svc/catalog", get(info_api::catalog))
+        .route("/api/status", get(status))
+        .route("/api/qr/new", post(qr_new))
+        .route("/api/qr/status", get(qr_status))
+        .route("/api/zalo/logout", post(zalo_logout))
+        .route("/api/accounts",get(account_api::list))
+        .route("/api/accounts/default",post(account_api::default))
+        .route("/api/accounts/label",post(account_api::label))
+        .route("/api/calls",get(call_api::list))
+        .route("/api/call/request",post(call_api::request))
+        .route("/api/call/answer",post(call_api::answer))
+        .route("/api/call/answered",post(m7_ops::call_answered))
+        .route("/api/call/reject",post(call_api::reject))
+        .route("/api/call/end",post(call_api::end))
+        .route("/api/call/media",post(call_api::media))
+        .route("/api/call/upgrade_video",post(call_api::upgrade_video))
+        .route("/api/call/video",post(call_api::video))
+        .route("/api/call/video/snapshot",get(call_video::snapshot))
+        .route("/api/call/video/view",get(call_video::view))
+        .route("/api/call/say",post(call_api::say))
+        .route("/api/call/audio/out/{token}",get(call_api::audio_out))
+        .route("/api/call/audio/tap/{token}",get(call_api::audio_out))
+        .route("/api/call/audio/in/{call_id}",post(call_api::audio_in))
+        .route("/api/settings/devices",get(call_api::devices).post(call_api::save_devices))
+        .route("/api/settings/ha_devices",get(call_api::ha_devices_get).post(call_api::ha_devices))
+        .route("/api/calltrace",get(call_api::calltrace))
+        .route("/api/calltrace/{id}",get(call_api::calltrace_read))
+        .route("/api/thread/{id}/send",post(send::send))
+        .route("/api/thread/{id}/sendlink",post(send::sendlink))
+        .route("/api/thread/{id}/sendfile",post(send::sendfile))
+        .route("/api/thread/{id}/sendvoice",post(send::sendvoice))
+        .route("/api/svc/{action}",post(svc::dispatch))
+        .route("/api/sync/retry",post(m7_ops::retry_sync))
+        .route("/api/contacts",get(receive::contacts))
+        .route("/api/contacts/profiles",post(receive::profiles))
+        .route("/api/stickers/search", get(sticker::search))
+        .route("/api/stickers/recommended", get(sticker::recommended))
+        .route("/api/stickers/category/{id}", get(sticker::category))
+        .route("/api/reaction/list", get(reaction::list))
+        .route("/api/voice2text", post(voice2text::start))
+        .route("/api/voice2text/{req_id}", get(voice2text::get))
+        .route("/api/file/view", get(file_inbox::view))
+        .route("/api/file/download", get(file_inbox::download))
+        .route("/api/file/list", get(file_inbox::list))
+        .route("/api/file/forward", post(file_inbox::forward))
+        .route("/api/file/redownload", post(file_inbox::redownload))
+        .route("/api/group/{id}/polls", get(group_polls::polls))
+        .route("/api/group/{id}/poll_non_voters",
+            get(group_polls::non_voters).post(group_polls::non_voters))
+        .route("/api/group/{id}/remove_members", post(group_polls::remove_members))
+        .route("/api/thread/{id}/history",get(receive::history))
+        .route("/api/thread/{id}/updates",get(receive::updates))
+        .route("/api/conversations",get(receive::conversations))
+        .route("/api/watch",get(receive::watch))
+        .route("/api/inbox/summary",get(receive::inbox))
+        .route("/api/events",get(receive::events))
+        .route("/api/webhooks",get(receive::webhooks).post(receive::save_webhooks))
+        .route("/api/webhooks/test",post(receive::test_webhook))
+        .route("/api/retention",get(receive::retention).post(receive::save_retention))
+        .route("/api/retention/run",post(receive::prune))
+        .route("/api/history-sync/status",get(receive::history_sync_status));
+    for path in GET_STUBS { routes = routes.route(path, get(stub)); }
+    for path in POST_STUBS { routes = routes.route(path, post(stub)); }
+    for path in GET_ZALO_STUBS { routes = routes.route(path, get(zalo_stub)); }
+    for path in POST_ZALO_STUBS { routes = routes.route(path, post(zalo_stub)); }
+    let routes=routes.fallback(async || error(StatusCode::NOT_FOUND, "not_found"))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), privacy::middleware));
+    Router::new().fallback_service(tower::service_fn(move |request:Request| {
+        let routes=routes.clone();let app=app.clone();
+        async move {
+            let response=match account_registry::context(app,request).await {
+                Ok((app,request))=>routes.with_state(app).oneshot(request).await.unwrap(),
+                Err(response)=>response,
+            };
+            Ok::<_,std::convert::Infallible>(response)
+        }
+    }))
+}
+
+fn error(status: StatusCode, code: &str) -> Response { (status, Json(json!({"error":code}))).into_response() }
+
+fn token(headers: &HeaderMap) -> &str {
+    headers.get_all(header::COOKIE).iter().filter_map(|h| h.to_str().ok())
+        .flat_map(|s| s.split(';')).filter_map(|part| part.trim().split_once('='))
+        .filter(|(name, _)| name.trim() == "zalo_pc_app").map(|(_, v)| v.trim()).last().unwrap_or("")
+}
+
+fn authenticated(app: &App, headers: &HeaderMap) -> bool {
+    app.auth.lock().unwrap().validate(token(headers), &app.config.username, auth::now())
+}
+
+fn cookie(app: &App, token: &str, seconds: u64) -> String {
+    format!("zalo_pc_app={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={seconds}{}",
+        if app.config.cookie_secure { "; Secure" } else { "" })
+}
+
+async fn app_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Json<Value> {
+    if authenticated(&app, &headers) {
+        Json(json!({"logged_in":true,"username":app.config.username,"can_change_password":!app.config.managed_by_hash}))
+    } else { Json(json!({"logged_in":false,"username":""})) }
+}
+
+async fn login(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    let raw = match to_bytes(request.into_body(), MAX_JSON).await {
+        Ok(raw) => raw, Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon"),
+    };
+    let body: Value = match serde_json::from_slice(&raw) {
+        Ok(body) => body, Err(_) => return error(StatusCode::BAD_REQUEST, "json_khong_hop_le"),
+    };
+    if !body.is_object() { return error(StatusCode::BAD_REQUEST, "json_phai_la_object"); }
+    // PBKDF2 và giao dịch limiter/phiên nằm trên blocking pool, không chặn runtime.
+    tokio::task::spawn_blocking(move || {
+        let mut auth = app.auth.lock().unwrap();
+        let at = auth::now();
+        if auth.blocked(peer.ip(), at, app.config.max_fails) {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"qua_nhieu_lan_sai","retry_after_seconds":900}))).into_response();
+        }
+        let username = body.get("username").and_then(Value::as_str);
+        let password = body.get("password").and_then(Value::as_str);
+        let valid = Auth::verify(username.unwrap_or(""), password.unwrap_or(""), &app.config.username, auth.password(&app.config));
+        if !valid || username.is_none() || password.is_none() {
+            auth.fail(peer.ip(), at);
+            return error(StatusCode::UNAUTHORIZED, "sai_tai_khoan");
+        }
+        let Ok(token) = auth::random_token() else { return error(StatusCode::SERVICE_UNAVAILABLE, "khong_tao_duoc_phien"); };
+        auth.reset(peer.ip());
+        auth.sessions.insert(auth::digest(&token), (app.config.username.clone(), auth::now() + app.config.session_seconds));
+        auth.persist(&app.config);
+        ([(header::SET_COOKIE, cookie(&app, &token, app.config.session_seconds as u64))],
+            Json(json!({"ok":true,"username":app.config.username}))).into_response()
+    }).await.unwrap()
+}
+
+async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    {
+        app.privacy.lock().unwrap().lock(token(&headers));
+        let mut auth = app.auth.lock().unwrap();
+        if auth.sessions.remove(&auth::digest(token(&headers))).is_some() { auth.persist(&app.config); }
+    }
+    ([(header::SET_COOKIE, cookie(&app, "", 0))], Json(json!({"ok":true}))).into_response()
+}
+
+async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    let (logged_in, uid, phonenum, client) = app.zalo.summary();
+    let receive=app.zalo.receive_status();
+    Json(json!({
+        "version":app.config.version,"login":logged_in,"uid":uid,"phonenum":phonenum,"app_user":app.config.username,
+        "client":client,"sync":receive["sync"],"sync_error":receive["sync_error"],"ctrl":receive["ctrl"],"ctrl_error":receive["ctrl_error"],"native_app":app.config.native_app,"ui":app.config.ui,
+        "deps":{},"engine":info_api::engine(&app),"health":receive["health"],"ws":receive["ws"],"keepalive":{"opened":0},"sync_lag_ms":{},"receipts":{}
+    })).into_response()
+}
+
+async fn qr_new(State(app): State<Arc<App>>, request: Request) -> Response {
+    if !authenticated(&app, request.headers()) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    let Ok(raw) = to_bytes(request.into_body(), MAX_JSON).await else {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon");
+    };
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    if body.get("add").is_some_and(|value|!value.is_boolean()) {return error(StatusCode::BAD_REQUEST,"add_phai_la_bool");}
+    let client = body["client"].as_str().and_then(ClientKind::parse);
+    let add=body["add"].as_bool().unwrap_or(false);
+    let owner=app.clone();let source=app.zalo.clone();
+    app.qr.start(client, &app.zalo, add, Box::new(move |session, protocol| {
+        account_api::install(&owner, &source, add, session, protocol)
+    }));
+    Json(json!({"ok":true})).into_response()
+}
+
+async fn qr_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    ([(header::CACHE_CONTROL, "no-store")], Json(app.qr.status(&app.zalo))).into_response()
+}
+
+async fn zalo_logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    app.qr.cancel_for(&app.zalo);
+    let mut accounts = app.accounts.lock().unwrap();
+    if Arc::ptr_eq(&app.zalo, &accounts.root) {
+        let uid = accounts.root_uid();
+        if !uid.is_empty() && accounts.metadata.remember_root(&uid).is_err() {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "khong_luu_duoc_tai_khoan");
+        }
+    }
+    if app.zalo.logout().is_err() {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "khong_xoa_duoc_phien_zalo");
+    }
+    Json(json!({"ok":true})).into_response()
+}
+
+async fn stub(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    error(StatusCode::NOT_IMPLEMENTED, "chua_trien_khai")
+}
+
+async fn zalo_stub(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    if !app.zalo.has_session() { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"); }
+    error(StatusCode::NOT_IMPLEMENTED, "chua_trien_khai")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request as HttpRequest};
+    use tower::ServiceExt;
+
+    fn app() -> (Router, crate::test_support::Fixture) {
+        let root = crate::test_support::Fixture::new();
+        (router(root.config(&[]).unwrap()), root)
+    }
+    pub(super) async fn send(app: &Router, method: &str, path: &str, cookie: &str, body: impl Into<Body>) -> (u16, HeaderMap, Value) {
+        let mut request = HttpRequest::builder().method(method).uri(path).header(header::COOKIE, cookie).body(body.into()).unwrap();
+        request.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+        let response = app.clone().oneshot(request).await.unwrap();
+        let code = response.status().as_u16();
+        let headers = response.headers().clone();
+        let raw = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (code, headers, serde_json::from_slice(&raw).unwrap())
+    }
+    pub(super) async fn login_ok(app: &Router) -> String {
+        let (code, headers, body) = send(app, "POST", "/api/app/login", "", r#"{"username":"nguoi-thu","password":"mat-khau-gia-de-thu"}"#).await;
+        assert_eq!(code, 200);
+        assert_eq!(body, json!({"ok":true,"username":"nguoi-thu"}));
+        let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+        for flag in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=28800"] { assert!(cookie.contains(flag)); }
+        cookie.split(';').next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn cookie_login_status_logout_and_stubs() {
+        let (app, _root) = app();
+        assert_eq!(send(&app,"GET","/api/app/status","","").await.2, json!({"logged_in":false,"username":""}));
+        for path in ["/api/status","/api/contacts","/api/calls"] {
+            let (code, _, body) = send(&app,"GET",path,"zalo_pc_app=sai","").await;
+            assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap_app"})));
+        }
+        let cookie = login_ok(&app).await;
+        assert_eq!(send(&app,"GET","/api/app/status",&cookie,"").await.2, json!({"logged_in":true,"username":"nguoi-thu","can_change_password":true}));
+        let (code, _, status) = send(&app,"GET","/api/status",&cookie,"").await;
+        assert_eq!(code, 200);
+        assert_eq!(status["login"], false);
+        assert_eq!(status.as_object().unwrap().len(), 19);
+        assert_eq!(send(&app,"GET","/api/contacts",&cookie,"").await.2, json!({"error":"chua_dang_nhap"}));
+        for cookie in [cookie.as_str(), ""] { assert_eq!(send(&app,"GET","/api/khong-co",cookie,"").await.0, 404); }
+        let (code, headers, body) = send(&app,"POST","/api/app/logout",&cookie,"").await;
+        assert_eq!((code, body), (200, json!({"ok":true})));
+        assert!(headers[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(send(&app,"GET","/api/status",&cookie,"").await.0, 401);
+        assert_eq!(send(&app,"POST","/api/app/logout","","").await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn wrong_missing_and_wrong_type_then_blocked() {
+        let (app, _root) = app();
+        for body in [r#"{"username":"sai","password":"mat-khau-gia-de-thu"}"#, r#"{"username":"nguoi-thu","password":"sai"}"#, "{}", r#"{"username":12,"password":true}"#, r#"{"username":"nguoi-thu"}"#] {
+            let (code, _, result) = send(&app,"POST","/api/app/login","",body).await;
+            assert_eq!((code, result), (401, json!({"error":"sai_tai_khoan"})));
+        }
+        let (code, _, result) = send(&app,"POST","/api/app/login","",r#"{"username":"nguoi-thu","password":"mat-khau-gia-de-thu"}"#).await;
+        assert_eq!((code, result), (429, json!({"error":"qua_nhieu_lan_sai","retry_after_seconds":900})));
+    }
+
+    #[tokio::test]
+    async fn successful_login_resets_failures_and_json_is_bounded() {
+        let (app, _root) = app();
+        for _ in 0..4 { assert_eq!(send(&app,"POST","/api/app/login","","{}").await.0, 401); }
+        login_ok(&app).await;
+        for _ in 0..4 { assert_eq!(send(&app,"POST","/api/app/login","","{}").await.0, 401); }
+        for body in ["{", "[]", "null", ""] { assert_eq!(send(&app,"POST","/api/app/login","",body).await.0, 400); }
+        assert_eq!(send(&app,"POST","/api/app/login","","x".repeat(MAX_JSON+1)).await.0, 413);
+    }
+
+    #[tokio::test]
+    async fn session_restores_over_http_and_logout_persists() {
+        let root = crate::test_support::Fixture::new();
+        let app = router(root.config(&[]).unwrap());
+        let cookie = login_ok(&app).await;
+        drop(app);
+        let app = router(root.config(&[]).unwrap());
+        assert_eq!(send(&app,"GET","/api/status",&cookie,"").await.0, 200);
+        assert_eq!(send(&app,"POST","/api/app/logout",&cookie,"{}").await.0, 200);
+        drop(app);
+        let app = router(root.config(&[]).unwrap());
+        assert_eq!(send(&app,"GET","/api/status",&cookie,"").await.0, 401);
+    }
+
+    #[tokio::test]
+    async fn loaded_zalo_session_is_independent_of_app_cookie() {
+        let root = crate::test_support::Fixture::new();
+        crate::storage::write_private_atomic(&root.0.join("session.json"),
+            br#"{"zpw_sek":"fake-cookie","uid":123,"phonenum":"fake-phone","client":"pc"}"#).unwrap();
+        let app = router(root.config(&[]).unwrap());
+        let cookie = login_ok(&app).await;
+        let (_, _, status) = send(&app, "GET", "/api/status", &cookie, "").await;
+        assert_eq!(status["login"], true);
+        assert_eq!(status["client"], "pc");
+        assert_eq!(status["uid"], "123");
+        assert_eq!(status["phonenum"], "fake-phone");
+        let (code, headers, body) = send(&app, "GET", "/api/qr/status", &cookie, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body, json!({"state":"idle","error":"","wait_seconds":0,"client":"pc","uid":"123","phonenum":"fake-phone"}));
+        let (code, _, body) = send(&app, "GET", "/api/calls", &cookie, "").await;
+        assert_eq!((code, body), (200, json!({"calls":[],"active":null})));
+        let (code, headers, body) = send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+        assert_eq!((code, body), (200, json!({"ok":true})));
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        assert!(!root.0.join("session.json").exists());
+        drop(app);
+        let app = router(root.config(&[]).unwrap());
+        let (_, _, status) = send(&app, "GET", "/api/status", &cookie, "").await;
+        assert_eq!(status["login"], false);
+        let (code, _, body) = send(&app, "GET", "/api/calls", &cookie, "").await;
+        assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap"})));
+    }
+
+    #[tokio::test]
+    async fn qr_worker_serves_one_request_and_persists_only_after_confirmation() {
+        use std::{sync::atomic::{AtomicUsize, Ordering}, time::Duration};
+        use tokio::sync::Notify;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let confirm = Arc::new(Notify::new());
+        let fake = crate::test_support::FakeZalo::spawn(Router::new()
+            .route("/api/login/reqqr", get({
+                let hits = hits.clone();
+                move |headers: HeaderMap| {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        let host = headers[header::HOST].to_str().unwrap();
+                        Json(json!({"error_code":0,"data":{
+                            "base64_qr":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCMsAAAAASUVORK5CYII=",
+                            "chk_wait_scan":format!("http://{host}/scan"),"chk_wait_cfirm":format!("http://{host}/confirm"),
+                            "qr_timeout":9,"qr_retry":1
+                        }}))
+                    }
+                }
+            }))
+            .route("/scan", get(|| async { Json(json!({"error_code":0,"data":{}})) }))
+            .route("/confirm", get({
+                let confirm = confirm.clone();
+                move || async move {
+                    confirm.notified().await;
+                    Json(json!({"error_code":0,"data":{"uid":"fake-uid","dkey":"fake-dkey",
+                        "zpw_sek":"fake-cookie","profile":{"phonenum":"fake-phone"}}}))
+                }
+            }))
+            .route("/api/login/getLoginInfo", get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-cookie");
+                Json(json!({"error_code":0,"data":{"zpw_enk":"fake-key"}}))
+            }))).await;
+
+        let root = crate::test_support::Fixture::new();
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let app = router_with_endpoints(root.config(&[]).unwrap(), endpoints.clone());
+        let cookie = login_ok(&app).await;
+        let qr_state = |state| {
+            let app = &app;
+            let cookie = &cookie;
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let (_, _, body) = send(app, "GET", "/api/qr/status", cookie, "").await;
+                        if body["state"] == state { break body; }
+                        assert_ne!(body["state"], "error");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap()
+            }
+        };
+
+        let (status, _, body) = send(&app, "POST", "/api/qr/new", &cookie, r#"{"client":"pc"}"#).await;
+        assert_eq!((status, body), (200, json!({"ok":true})));
+        let scanned = qr_state("scanned").await;
+        assert_eq!(scanned["client"], "pc");
+        assert_eq!(scanned["countdown"], 9);
+        assert!(scanned["qr_image"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(!root.0.join("session.json").exists());
+        assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, "{}").await.2, json!({"ok":true}));
+        confirm.notify_one();
+        let done = qr_state("done").await;
+        assert_eq!(done["uid"], "fake-uid");
+        assert_eq!(done["phonenum"], "fake-phone");
+        assert!(done.get("qr_image").is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let restarted = router_with_endpoints(root.config(&[]).unwrap(), endpoints);
+        assert_eq!(send(&restarted, "GET", "/api/status", &cookie, "").await.2["login"], true);
+
+        assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, "{}").await.0, 200);
+        qr_state("scanned").await;
+        assert_eq!(send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await.0, 200);
+        confirm.notify_one();
+        assert_eq!(qr_state("idle").await["error"], "");
+        assert_eq!(send(&app, "GET", "/api/status", &cookie, "").await.2["login"], false);
+        assert!(!root.0.join("session.json").exists());
+    }
+
+    #[tokio::test]
+    async fn secure_cookie_and_all_future_routes_require_auth() {
+        let root = crate::test_support::Fixture::new();
+        let app = router(root.config(&[("ZALO_PC_APP_COOKIE_SECURE","1")]).unwrap());
+        let (code, headers, _) = send(&app,"POST","/api/app/login","",r#"{"username":"nguoi-thu","password":"mat-khau-gia-de-thu"}"#).await;
+        assert_eq!(code,200);
+        let cookie_header = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie_header.contains("; Secure"));
+        let cookie = cookie_header.split(';').next().unwrap();
+        for (method, paths, needs_zalo) in [("GET",GET_STUBS,false),("POST",POST_STUBS,false),
+            ("GET",GET_ZALO_STUBS,true),("POST",POST_ZALO_STUBS,true)] {
+            for path in paths {
+                let path = path.replace("{id}","fake-id").replace("{token}","fake-token")
+                    .replace("{req_id}","fake-id").replace("{call_id}","123").replace("{action}","fake-action");
+                assert_eq!(send(&app,method,&path,"","{}").await.0,401,"{method} {path}");
+                let (code, _, body) = send(&app,method,&path,cookie,"{}").await;
+                let expected = if needs_zalo { (401, "chua_dang_nhap") } else { (501, "chua_trien_khai") };
+                assert_eq!((code,body),(expected.0,json!({"error":expected.1})),"{method} {path}");
+            }
+        }
+        for (method, path) in [("POST","/api/qr/new"),("GET","/api/qr/status"),("POST","/api/zalo/logout")] {
+            assert_eq!(send(&app,method,path,"","{}").await.2,json!({"error":"chua_dang_nhap_app"}));
+        }
+        let (_, headers, _) = send(&app,"POST","/api/app/logout",cookie,"{}").await;
+        assert!(headers[header::SET_COOKIE].to_str().unwrap().contains("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn expired_file_cookie_cannot_authenticate() {
+        let root = crate::test_support::Fixture::new();
+        let config = root.config(&[]).unwrap();
+        let fingerprint = auth::digest(&config.password.encoded);
+        let sessions = json!({"fp":&fingerprint[..16],"sessions":{auth::digest("fake-expired-token"):[config.username,auth::now()-1.0]}});
+        crate::storage::write_private_atomic(&root.0.join("app_sessions.json"), &serde_json::to_vec(&sessions).unwrap()).unwrap();
+        let app = router(config);
+        assert_eq!(send(&app,"GET","/api/status","zalo_pc_app=fake-expired-token","").await.0,401);
+    }
+}
+
+#[cfg(test)]
+mod receive_tests;
+#[cfg(test)]
+mod send_tests;
+#[cfg(test)]
+mod media_tests;
+#[cfg(test)]
+mod svc_tests;
+#[cfg(test)]
+mod call_tests;
+#[cfg(test)]
+mod account_tests;
+#[cfg(test)]
+mod account_qr_tests;
+#[cfg(test)]
+mod legacy_account_tests;
+#[cfg(test)]
+mod multi_tests;

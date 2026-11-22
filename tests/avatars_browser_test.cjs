@@ -1,0 +1,153 @@
+// Chỉ dữ liệu tổng hợp; chạy Chrome riêng qua DevTools, không cần gói npm.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { test } = require("node:test");
+
+const root = path.resolve(__dirname, "..");
+const face = (color) => "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" fill="${color}"/><circle cx="40" cy="28" r="14" fill="white"/><ellipse cx="40" cy="65" rx="25" ry="20" fill="white"/></svg>`);
+const top = Array.from({ length: 5 }, (_, i) => ({ id: `fake-${i}`, name: ["An Mẫu", "Bình Mẫu", "Chi Mẫu", "Dũng Mẫu", "Hà Mẫu"][i], avatar: face(["#3468ad", "#5d3a89", "#28765e", "#a74d30", "#6f731d"][i]) }));
+const group = { id: "fake-group", name: "Nhóm kiểm thử", avatar: "", member_count: 322, members: top.map((m) => m.id), top_members: top, member_ids: Array.from({ length: 322 }, (_, i) => `fake-${i}`) };
+
+async function browserFixture() {
+  const state = { calls: [], failures: 0, delay: 0, fail: false, ownAvatar: top[0].avatar, ownError: false };
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const json = (data, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(data)); };
+    const files = { "/": "static/zalo/index.html", "/ui/app.js": "static/zalo/app.js", "/ui/app.css": "static/zalo/app.css", "/ui/sse.js": "static/zalo/sse.js" };
+    if (files[url.pathname]) {
+      res.writeHead(200, { "Content-Type": url.pathname.endsWith(".js") ? "text/javascript" : url.pathname.endsWith(".css") ? "text/css" : "text/html" });
+      res.end(fs.readFileSync(path.join(root, files[url.pathname]))); return;
+    }
+    if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+    if (url.pathname === "/api/status") return json({ login: true, uid: "fake-own", phonenum: "FAKE-PHONE" });
+    if (url.pathname === "/api/privacy/status") return json({ enabled: false, unlocked: true });
+    if (url.pathname === "/api/contacts") return json({ friends: { rows: [] }, groups: { rows: [group, { ...group, id: "fake-custom", name: "Nhóm có ảnh riêng", avatar: top[4].avatar }] } });
+    if (url.pathname === "/api/svc/get_my_profile") return json(state.ownError ? { error: "loi_gia" } : { ok: true, data: { profile: { displayName: "Chủ Mẫu", avatar: state.ownAvatar } } });
+    if (url.pathname === "/api/contacts/profiles") {
+      let raw = ""; for await (const chunk of req) raw += chunk;
+      const { ids } = JSON.parse(raw); state.calls.push(ids);
+      if (state.delay) await new Promise((resolve) => setTimeout(resolve, state.delay));
+      if (state.fail) { state.failures++; return json({ rows: [], retry_after_seconds: 1 }); }
+      return json({ rows: ids.map((id) => ({ id, name: "Thành viên " + id.slice(5), avatar: top[2].avatar })), retry_after_seconds: 0 });
+    }
+    if (url.pathname === "/api/events") { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.write("retry: 2000\n\n"); return; }
+    if (url.pathname === "/api/conversations") return json({ threads: [] });
+    if (url.pathname === "/api/calls") return json({ active: null, calls: [] });
+    if (url.pathname.includes("/history")) return json({ messages: [{ id: "fake-msg", kind: "text", sender_id: "fake-12", text: "Tin mẫu", time: 1700000000 }] });
+    if (url.pathname.includes("/updates")) return json({ messages: [] });
+    if (url.pathname === "/api/file/list") return json({ files: [] });
+    if (url.pathname.includes("/reactions")) return json({ reactions: {} });
+    return json({ ok: true, data: {} });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const profile = fs.mkdtempSync(path.join(root, "tests/.avatar-chrome-"));
+  const child = spawn(process.env.CHROME_BIN || "google-chrome", ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-breakpad", "--no-first-run", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  let ws;
+  try {
+    const endpoint = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("Chrome did not start")), 15000);
+      child.once("error", (e) => { clearTimeout(timeout); reject(e); });
+      child.stderr.on("data", (data) => { const match = data.toString().match(/DevTools listening on (ws:\/\/[^\s]+)/); if (match) { clearTimeout(timeout); resolve(match[1]); } });
+    });
+    const host = new URL(endpoint).host;
+    const page = await (await fetch(`http://${host}/json/new?about:blank`, { method: "PUT" })).json();
+    ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.addEventListener("open", resolve, { once: true }); ws.addEventListener("error", reject, { once: true }); });
+    let sequence = 0; const pending = new Map(), errors = [];
+    ws.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(data);
+      if (message.method === "Runtime.exceptionThrown") errors.push(message.params.exceptionDetails.text + ": " + (message.params.exceptionDetails.exception?.description || ""));
+      if (message.id) { const entry = pending.get(message.id); if (entry) { pending.delete(message.id); clearTimeout(entry.timeout); message.error ? entry.reject(new Error(message.error.message)) : entry.resolve(message.result); } }
+    });
+    const cdp = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++sequence;
+      const timeout = setTimeout(() => { pending.delete(id); reject(new Error("DevTools timeout: " + method)); }, 20000);
+      pending.set(id, { resolve, reject, timeout }); ws.send(JSON.stringify({ id, method, params }));
+    });
+    const evaluate = async (expression) => {
+      const result = await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+      return result.result.value;
+    };
+    const until = async (expression, timeout = 12000) => {
+      const start = Date.now();
+      while (!await evaluate(expression)) { if (Date.now() - start > timeout) throw new Error("Browser condition failed: " + expression); await new Promise((resolve) => setTimeout(resolve, 50)); }
+    };
+    await cdp("Runtime.enable"); await cdp("Page.enable");
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "window.__ZALO_TEST_HOOK__ = (api) => { window.testApp = api; };" });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+    await cdp("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/` });
+    await until("window.testApp && testApp.S.groups.length === 2");
+    return { state, errors, evaluate, until, cdp, close: async () => { await cdp("Browser.close"); ws.close(); if (child.exitCode === null) await new Promise((resolve) => child.once("exit", resolve)); server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); await fs.promises.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } };
+  } catch (e) {
+    ws?.close(); child.kill(); server.closeAllConnections(); server.close(); await fs.promises.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); throw e;
+  }
+}
+
+test("own profile loads at startup; empty and failed images fall back to the name", async () => {
+  const b = await browserFixture();
+  try {
+    await b.until("document.querySelector('#me-btn img')?.complete");
+    assert.equal(await b.evaluate("testApp.S.me.name"), "Chủ Mẫu");
+    b.state.ownAvatar = "";
+    await b.evaluate("testApp.loadMyProfile()");
+    assert.equal(await b.evaluate("document.getElementById('me-btn').textContent"), "CM");
+    b.state.ownError = true;
+    await b.evaluate("testApp.loadMyProfile()");
+    assert.equal(await b.evaluate("document.getElementById('me-btn').textContent"), "CM");
+    await b.evaluate("(() => { const el = testApp.avatar({ id: '123456', name: 'An Mẫu', avatar: 'data:image/png;base64,bad' }); el.id = 'broken-test'; document.body.append(el); })()");
+    await b.until("document.getElementById('broken-test').textContent === 'AM'");
+    assert.equal(await b.evaluate("testApp.avatar({id:'123456',name:''}).textContent"), "?");
+    assert.deepEqual(await b.evaluate("testApp.memberRows({member_ids:['legacy'],members:[{id:'legacy',dName:'Tên cũ',avatar:'old.png'}]})"), [{ id: "legacy", name: "Tên cũ", avatar: "old.png" }]);
+    assert.deepEqual(b.errors, []);
+  } finally { await b.close(); }
+});
+
+test("groups use two to four cells, preserve custom avatars, and update all 322 members after slow profile lookup", async () => {
+  const b = await browserFixture();
+  try {
+    for (const count of [2, 3, 4, 5]) {
+      assert.equal(await b.evaluate(`testApp.avatar({...testApp.S.groups[0], top_members:testApp.S.groups[0].top_members.slice(0,${count})}).querySelectorAll('.av').length`), Math.min(count, 4));
+    }
+    assert.equal(await b.evaluate("testApp.avatar(testApp.S.groups[1]).classList.contains('mosaic')"), false);
+    assert.equal(await b.evaluate("testApp.avatar(testApp.S.groups[1]).querySelectorAll('img').length"), 1);
+    b.state.delay = 350; b.state.fail = true;
+    await b.evaluate("testApp.openThread(testApp.S.groups[0]); document.getElementById('btn-info').click()");
+    await b.until("document.querySelectorAll('#info .imember').length === 322");
+    assert.ok(await b.evaluate("document.getElementById('info').textContent.includes('An Mẫu')"));
+    assert.ok(await b.evaluate("document.getElementById('info').textContent.includes('fake-321')"));
+    await b.until("!!document.querySelector('#msgs .who')");
+    await b.evaluate("window.originalBubble = document.querySelector('#msgs .bub')");
+    for (let i = 0; i < 80 && !b.state.failures; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(b.state.failures > 0, "the fixture must actually return an error before recovery");
+    b.state.fail = false;
+    await b.until("document.getElementById('info').textContent.includes('Thành viên 321')", 20000);
+    assert.equal(await b.evaluate("document.querySelector('#msgs .who').textContent"), "Thành viên 12");
+    assert.ok(await b.evaluate("!!document.querySelector('#msgs .msg.in > .av img')"));
+    assert.ok(await b.evaluate("window.originalBubble === document.querySelector('#msgs .bub')"));
+    await b.evaluate("const input = document.getElementById('msg-in'); input.value = '@Thành'; input.setSelectionRange(input.value.length,input.value.length); input.dispatchEvent(new Event('input'));");
+    assert.ok(await b.evaluate("!document.getElementById('mentions').hidden && document.getElementById('mentions').textContent.includes('Thành viên')"));
+    assert.ok(await b.evaluate("!!document.querySelector('#mentions img')"));
+    assert.ok(b.state.calls.length >= 7);
+    assert.ok(b.state.calls.every((ids) => ids.length <= 50));
+    assert.ok(await b.evaluate("document.documentElement.scrollWidth <= innerWidth"));
+    assert.ok(await b.evaluate("[...document.querySelectorAll('.mosaic > .av')].every(el => {const a=el.getBoundingClientRect(),b=el.parentElement.getBoundingClientRect();return a.width>0 && a.height>0 && a.right<=b.right+1 && a.bottom<=b.bottom+1})"));
+    if (process.env.ZALO_AVATAR_SCREENSHOTS === "1") {
+      fs.mkdirSync(path.join(root, "target/avatar-qa"), { recursive: true });
+      const shot = await b.cdp("Page.captureScreenshot", { format: "png" });
+      fs.writeFileSync(path.join(root, "target/avatar-qa/desktop.png"), Buffer.from(shot.data, "base64"));
+    }
+    await b.cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await b.until("document.documentElement.dataset.bp === 'phone'");
+    await b.evaluate("document.getElementById('btn-info').click()");
+    assert.ok(await b.evaluate("document.documentElement.scrollWidth <= innerWidth"));
+    if (process.env.ZALO_AVATAR_SCREENSHOTS === "1") {
+      const shot = await b.cdp("Page.captureScreenshot", { format: "png" });
+      fs.writeFileSync(path.join(root, "target/avatar-qa/phone.png"), Buffer.from(shot.data, "base64"));
+    }
+    assert.deepEqual(b.errors, []);
+  } finally { await b.close(); }
+});

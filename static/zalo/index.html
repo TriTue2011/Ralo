@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="vi" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<!-- Kho video của Zalo (dlfl.vn) trả 403 khi yêu cầu có header Referer (đo 14/11/2026: không Referer = 206, có Referer = 403), nên KHÔNG gửi Referer đi đâu cả. -->
+<meta name="referrer" content="no-referrer">
+<title>Zalo</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<div id="app" class="app" data-tab="chats" data-pane="list" data-info="off">
+  <nav class="rail" aria-label="Điều hướng chính" id="rail">
+    <button class="me" id="me-btn" aria-label="Tài khoản" title="Tài khoản"></button>
+    <button class="rail-btn" data-tab="chats" data-label="Tin nhắn" aria-label="Tin nhắn" title="Tin nhắn"><span data-i="chat"></span><span class="dot" id="dot-chats" hidden></span></button>
+    <button class="rail-btn" data-tab="contacts" data-label="Danh bạ" aria-label="Danh bạ" title="Danh bạ"><span data-i="contact"></span></button>
+    <button class="rail-btn" data-tab="calls" data-label="Cuộc gọi" aria-label="Cuộc gọi" title="Cuộc gọi"><span data-i="phone"></span><span class="dot live" id="dot-calls" hidden></span></button>
+    <button class="rail-btn" data-tab="watch" data-label="Theo dõi" aria-label="Theo dõi người lạ" title="Theo dõi người lạ nhắn tin"><span data-i="eye"></span><span class="dot" id="dot-watch" hidden></span></button>
+    <button class="rail-btn" data-tab="services" data-label="Dịch vụ" aria-label="Dịch vụ (96)" title="96 dịch vụ"><span data-i="grid"></span></button>
+    <span class="rail-sp"></span>
+    <button class="rail-btn" id="btn-cog" data-label="Cài đặt" aria-label="Cài đặt" aria-haspopup="menu" title="Cài đặt"><span data-i="cog"></span></button>
+  </nav>
+
+  <section class="listcol" id="listcol" aria-label="Danh sách">
+    <div class="list-head">
+      <div class="searchbar">
+        <div class="search"><span data-i="search"></span><label class="sr" for="q">Tìm kiếm</label><input id="q" type="search" placeholder="Tìm kiếm" autocomplete="off"></div>
+        <button class="icon-btn" id="btn-reload" aria-label="Tải lại danh bạ" title="Tải lại danh bạ"><span data-i="refresh"></span></button>
+      </div>
+      <div id="chips" role="group" aria-label="Lọc"></div>
+    </div>
+    <ul class="list" id="list"></ul>
+    <div class="list-foot" id="list-foot"></div>
+  </section>
+
+  <main class="mainpane" id="mainpane">
+    <div class="pane on" id="pane-empty"><div class="empty"><div class="brand" aria-hidden="true">Z</div><h2>Chào mừng đến với Zalo</h2><p id="empty-note">Chọn một cuộc trò chuyện ở bên trái để bắt đầu nhắn tin hoặc gọi.</p></div></div>
+
+    <div class="pane" id="pane-chat">
+      <header class="head">
+        <button class="icon-btn back" id="chat-back" aria-label="Quay lại"><span data-i="back"></span></button>
+        <span class="av" id="chat-av"></span>
+        <div class="head-main" title="Xem thông tin hội thoại"><div class="head-name" id="chat-name"></div><div class="head-sub" id="chat-sub"></div></div>
+        <button class="icon-btn" id="btn-call" aria-label="Gọi thoại" title="Gọi thoại"><span data-i="phone"></span></button>
+        <button class="icon-btn" id="btn-video" aria-label="Gọi video" title="Gọi video"><span data-i="video"></span></button>
+        <button class="icon-btn" id="btn-info" aria-label="Thông tin hội thoại" aria-pressed="false" title="Thông tin hội thoại"><span data-i="panel" class="ic-wide"></span><span data-i="list" class="ic-phone"></span></button>
+      </header>
+      <div class="notice" id="chat-notice" hidden></div>
+      <div class="msgs" id="msgs" role="log" aria-live="polite" aria-label="Tin nhắn"></div>
+      <div class="selbar" id="selbar" hidden></div>
+      <div class="composer" id="composer">
+        <input type="file" id="file-in" multiple hidden>
+        <input type="file" id="img-in" accept="image/*" multiple hidden>
+        <div class="ctools">
+          <button class="icon-btn phone-only" id="btn-more" aria-label="Thêm" aria-haspopup="menu" title="Thêm" data-pop="1"><span data-i="more"></span></button>
+          <button class="icon-btn" id="btn-img" aria-label="Gửi ảnh" title="Gửi ảnh"><span data-i="image"></span></button>
+          <button class="icon-btn" id="btn-attach" aria-label="Đính kèm tệp" title="Đính kèm tệp"><span data-i="clip"></span></button>
+          <button class="icon-btn" id="btn-sticker" aria-label="Gửi nhãn dán" title="Nhãn dán"><span data-i="sticker"></span></button>
+          <button class="icon-btn" id="btn-rec" aria-label="Ghi âm tin nhắn thoại" title="Ghi âm"><span data-i="mic"></span></button>
+          <button class="icon-btn" id="btn-thread-svc" aria-label="Dịch vụ cho hội thoại này" title="Dịch vụ cho hội thoại này"><span data-i="grid"></span></button>
+        </div>
+        <div class="cinput">
+          <label class="sr" for="msg-in">Soạn tin nhắn</label>
+          <textarea id="msg-in" rows="1" placeholder="Nhập tin nhắn…"></textarea>
+          <button class="icon-btn" id="btn-emoji" aria-label="Chọn biểu tượng cảm xúc" title="Biểu tượng cảm xúc"><span data-i="smile"></span></button>
+          <button class="icon-btn send" id="btn-send" aria-label="Gửi" hidden><span data-i="send"></span></button>
+          <button class="icon-btn" id="btn-like" aria-label="Gửi 👍" title="Gửi 👍"><span data-i="thumb"></span></button>
+          <div class="emoji" id="emoji" hidden></div>
+          <div class="stickers" id="stickers" role="dialog" aria-label="Chọn nhãn dán" hidden></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane-contacts"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name" id="contacts-title">Danh sách bạn bè</div></div></header><div class="page" id="contacts-page"></div></div>
+    <div class="pane" id="pane-calls"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Cuộc gọi</div><div class="head-sub" id="calls-sub"></div></div></header><div class="page" id="calls-page"></div></div>
+    <div class="pane" id="pane-watch"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Theo dõi</div><div class="head-sub" id="watch-sub"></div></div></header><div class="page" id="watch-page"></div></div>
+    <div class="pane" id="pane-services"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">96 dịch vụ Zalo</div><div class="head-sub" id="svc-sub"></div></div></header><div class="page" id="svc-page"></div></div>
+    <div class="pane" id="pane-settings"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Cài đặt</div></div></header><div class="page" id="set-page"></div></div>
+  </main>
+
+  <aside class="info" id="info" aria-label="Thông tin hội thoại"></aside>
+  <aside class="vidwin" id="vidwin" hidden aria-label="Hình từ điện thoại"></aside>
+  <aside class="callcard" id="callcard" hidden aria-live="polite"></aside>
+</div>
+
+<div class="overlay" id="qr" hidden>
+  <div class="qrbox">
+    <div class="brand" aria-hidden="true">Z</div>
+    <h2 style="margin:0 0 4px">Đăng nhập Zalo</h2>
+    <div id="qr-choose">
+      <p style="margin:0 0 16px;color:var(--muted)">Chọn kiểu đăng nhập, rồi quét mã QR bằng Zalo trên điện thoại.</p>
+      <div class="qrkind" role="radiogroup" aria-label="Kiểu đăng nhập">
+        <button class="kind" id="qr-web" type="button" role="radio" aria-checked="false" data-client="web">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.9 5.7 3.9 9s-1.3 6.3-3.9 9c-2.6-2.7-3.9-5.7-3.9-9s1.3-6.3 3.9-9z"/></svg>
+          <span class="kt">Qua Web</span>
+          <span class="kd">Nhắn tin và dịch vụ. Muốn gọi điện hãy chọn PC. Đăng nhập Zalo Web nơi khác sẽ đá app ra</span>
+        </button>
+        <button class="kind" id="qr-pc" type="button" role="radio" aria-checked="false" data-client="pc">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+          <span class="kt">Qua PC</span>
+          <span class="kd">Cần cho cuộc gọi thoại và video. Mở Zalo PC cùng tài khoản sẽ đá app ra</span>
+        </button>
+      </div>
+    </div>
+    <div id="qr-scan" hidden>
+      <p style="margin:0 0 14px;color:var(--muted)">Mở Zalo trên điện thoại → <b>Quét mã QR</b>.</p>
+      <div id="qr-slot"><div class="qrph">Đang tạo mã…</div></div>
+      <p id="qr-status" style="margin:14px 0 8px;color:var(--muted);min-height:20px"></p>
+      <div class="qracts">
+        <button class="btn" id="qr-back" type="button">← Quay lại</button>
+        <button class="btn primary" id="qr-again" hidden>Lấy mã mới</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="/ui/sse.js" defer></script>
+<script src="/ui/app.js" defer></script>
+</body>
+</html>

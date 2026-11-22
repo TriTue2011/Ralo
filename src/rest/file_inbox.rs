@@ -1,0 +1,388 @@
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use axum::{Json, body::Bytes, extract::{Request, State}, http::{StatusCode, header::{self, HeaderMap, HeaderValue}}, response::{IntoResponse, Response}};
+use serde_json::json;
+
+use crate::{receive::Receive, zalo::{cursor::text, file_inbox::{Attachment, Error}, image_size}};
+use super::{App, error, m7_account, send};
+
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct Thread { kind: String, id: String }
+
+impl Thread {
+    fn parse(kind: &str, id: &str) -> Option<Self> {
+        let kind = if kind.is_empty() { "user" } else { kind };
+        (matches!(kind, "user" | "group") && !id.is_empty()).then(|| Self { kind: kind.into(), id: id.into() })
+    }
+}
+
+fn query(request: &Request) -> HashMap<String, String> {
+    reqwest::Url::parse(&format!("http://local.invalid/?{}", request.uri().query().unwrap_or(""))).unwrap()
+        .query_pairs().into_owned().collect()
+}
+
+fn get<'a>(query: &'a HashMap<String, String>, key: &str) -> &'a str { query.get(key).map(String::as_str).unwrap_or("") }
+
+async fn lookup(receive: &Receive, thread: Thread, id: &str) -> Result<Option<Attachment>, Response> {
+    let store = receive.ingress.store.clone();
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || store.m7_attachment(&thread.kind, &thread.id, &id).map(|row|
+        row.and_then(|message| {
+            let canonical_id = crate::store::first(&message, &["id", "client_id"]);
+            Attachment::from_message(&thread.kind, &thread.id, &canonical_id, message)
+        })))
+        .await.unwrap().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))
+}
+
+fn missing_keys() -> Response { send::bad("thieu thread_type/thread_id/msg_id") }
+
+pub(super) async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
+    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let query = query(&request);
+    let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")) else { return send::bad("thieu thread_type/thread_id"); };
+    let response = tokio::task::spawn_blocking(move || {
+        let rows = receive.ingress.store.m7_attachments(&thread.kind, &thread.id)?;
+        let mut files = Vec::new();
+        for (id, row) in rows {
+            if let Some(file) = Attachment::from_message(&thread.kind, &thread.id, &id, row) {
+                let info = receive.file_inbox.describe(&file);
+                if info["status"] == "downloaded" || info["status"] == "failed" { files.push(info); }
+            }
+        }
+        files.sort_by(|a,b| b["downloaded_at"].as_f64().unwrap_or(0.0).total_cmp(&a["downloaded_at"].as_f64().unwrap_or(0.0)));
+        Ok::<_,crate::store::Error>(json!({"files":files,"thread_id":thread.id,"type":thread.kind}))
+    }).await.unwrap();
+    match response {
+        Ok(body) => Json(body).into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"),
+    }
+}
+
+fn mime_for_name(name: &str) -> Option<&'static str> {
+    Some(match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg", "png" => "image/png", "gif" => "image/gif", "webp" => "image/webp",
+        "mp4" | "m4v" => "video/mp4", "webm" => "video/webm", "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg", "aac" => "audio/aac", "m4a" => "audio/mp4", "ogg" => "audio/ogg", "wav" => "audio/wav",
+        _ => return None,
+    })
+}
+
+fn range(header: Option<&HeaderValue>, size: usize) -> Result<Option<(usize,usize)>, ()> {
+    let Some(spec) = header.and_then(|v| v.to_str().ok()).map(str::trim)
+        .and_then(|s| s.split_once('=')).filter(|(unit, values)| unit.eq_ignore_ascii_case("bytes") && !values.contains(','))
+        .and_then(|(_, values)| values.trim().split_once('-')) else { return Ok(None); };
+    if size == 0 { return Ok(None); }
+    let (first, last) = spec;
+    if first.is_empty() {
+        let Ok(n) = last.parse::<usize>() else { return Ok(None); };
+        return if n == 0 { Err(()) } else { Ok(Some((size.saturating_sub(n), size - 1))) };
+    }
+    let Ok(first) = first.parse::<usize>() else { return Ok(None); };
+    let last = if last.is_empty() { size - 1 } else {
+        let Ok(last) = last.parse::<usize>() else { return Ok(None); };
+        last.min(size - 1)
+    };
+    if first > last { Err(()) } else { Ok(Some((first,last))) }
+}
+
+fn bytes_headers(mime: &str, disposition: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+    headers.insert(header::CONTENT_DISPOSITION, disposition.parse().unwrap());
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers
+}
+
+pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Response {
+    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let query = query(&request);
+    let id = get(&query,"msg_id");
+    let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")).filter(|_| !id.is_empty()) else { return missing_keys(); };
+    let file = match lookup(&receive, thread, id).await { Ok(file) => file, Err(error) => return error };
+    let Some(file) = file else { return error(StatusCode::NOT_FOUND, "tin khong co anh/video de xem"); };
+    let source = file.view_url(get(&query,"thumb") == "1");
+    if source.is_empty() { return error(StatusCode::NOT_FOUND, "tin khong co anh/video de xem"); }
+    let fetched = match receive.file_inbox.fetch(source, request.headers().get(header::RANGE).cloned(), LOCAL_TIMEOUT).await {
+        Ok(value) => value,
+        Err(err) => return error(match err { Error::Blocked => StatusCode::FORBIDDEN, Error::Upstream(400..=499) => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_GATEWAY }, &err.message()),
+    };
+    if fetched.status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return (fetched.status, fetched.headers.get(header::CONTENT_RANGE).cloned().map(|value| [(header::CONTENT_RANGE,value)])
+            .into_iter().flatten().collect::<HeaderMap>()).into_response();
+    }
+    let upstream = fetched.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let mime = upstream.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = if matches!(mime.as_str(), "" | "application/octet-stream" | "binary/octet-stream") {
+        mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" })
+    } else { &mime };
+    if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong phai anh/video/am thanh");
+    }
+    let mut headers = bytes_headers(mime, "inline");
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    if let Some(value) = fetched.headers.get(header::CONTENT_RANGE) { headers.insert(header::CONTENT_RANGE, value.clone()); }
+    (fetched.status, headers, Bytes::from(fetched.data)).into_response()
+}
+
+async fn local(receive: &Receive, file: Attachment) -> Option<Vec<u8>> {
+    let inbox = receive.file_inbox.clone();
+    tokio::time::timeout(LOCAL_TIMEOUT, tokio::task::spawn_blocking(move || inbox.read(&file)))
+        .await.ok()?.ok()?.ok()
+}
+
+fn absent_download(status: &str, id: &str, reason: &str) -> Response {
+    let message = match status {
+        "missing" | "downloaded" => "file da tai khong con o dia".into(),
+        "failed" => format!("file tai ve that bai: {reason}"),
+        _ => format!("file chua tai ve (msg {id})"),
+    };
+    let status = if status == "downloaded" { "missing" } else { status };
+    (StatusCode::NOT_FOUND, Json(json!({"error":message,"status":status}))).into_response()
+}
+
+pub(super) async fn download(State(app): State<Arc<App>>, request: Request) -> Response {
+    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let query = query(&request);
+    let id = get(&query,"msg_id");
+    let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")).filter(|_| !id.is_empty()) else { return missing_keys(); };
+    let file = match lookup(&receive, thread, id).await { Ok(file) => file, Err(error) => return error };
+    let Some(file) = file else { return absent_download("pending", id, ""); };
+    let Some(data) = local(&receive, file.clone()).await else {
+        let inbox = receive.file_inbox.clone();
+        let info = tokio::task::spawn_blocking(move || inbox.describe(&file)).await.unwrap();
+        return absent_download(info["status"].as_str().unwrap(), id, info["error"].as_str().unwrap());
+    };
+    let ascii: String = file.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "._- ".contains(ch) { ch } else { '_' }).collect();
+    let utf8 = percent_encoding::utf8_percent_encode(&file.name, percent_encoding::NON_ALPHANUMERIC);
+    let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{utf8}");
+    let mut headers = bytes_headers(mime_for_name(&file.name).unwrap_or("application/octet-stream"), &disposition);
+    let size = data.len();
+    let data = Bytes::from(data);
+    match range(request.headers().get(header::RANGE), size) {
+        Ok(Some((first,last))) => {
+            headers.insert(header::CONTENT_RANGE, format!("bytes {first}-{last}/{size}").parse().unwrap());
+            (StatusCode::PARTIAL_CONTENT, headers, data.slice(first..=last)).into_response()
+        }
+        Ok(None) => (headers, data).into_response(),
+        Err(()) => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response(),
+    }
+}
+
+pub(super) async fn redownload(State(app): State<Arc<App>>, request: Request) -> Response {
+    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let body = match send::body(request).await { Ok(body) => body, Err(error) => return error };
+    let id = text(&body["msg_id"]);
+    let Some(thread) = Thread::parse(&text(&body["thread_type"]), &text(&body["thread_id"])).filter(|_| !id.is_empty()) else { return missing_keys(); };
+    let file = match lookup(&receive, thread, &id).await { Ok(file) => file, Err(error) => return error };
+    let Some(file) = file.filter(|file| !file.url.is_empty()) else { return error(StatusCode::NOT_FOUND, &format!("khong co URL goc de tai lai (msg {id})")); };
+    let name = file.name.clone();
+    match receive.file_inbox.download(file).await {
+        Ok(size) => Json(json!({"ok":true,"file_name":name,"size_bytes":size,"status":"downloaded"})).into_response(),
+        Err(err) => error(StatusCode::BAD_GATEWAY, &err.message()),
+    }
+}
+
+pub(super) async fn forward(State(app): State<Arc<App>>, request: Request) -> Response {
+    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let body = match send::body(request).await { Ok(body) => body, Err(error) => return error };
+    let id = text(&body["msg_id"]);
+    let src = Thread::parse(&text(&body["thread_type"]), &text(&body["thread_id"]));
+    let dest = Thread::parse(&text(&body["to_thread_type"]), &text(&body["to_thread_id"]));
+    let Some((src,dest)) = src.zip(dest).filter(|_| !id.is_empty()) else { return send::bad("thieu thread_id/msg_id/to_thread_id"); };
+    let absent = || error(StatusCode::NOT_FOUND, &format!("tin khong co tep de chuyen tiep (msg {id})"));
+    let file = match lookup(&receive, src, &id).await { Ok(Some(file)) => file, Ok(None) => return absent(), Err(error) => return error };
+    let data = match local(&receive, file.clone()).await {
+        Some(data) => data,
+        None if file.view_url(false).is_empty() => return absent(),
+        None => match receive.file_inbox.fetch_full(&file).await { Ok(data) => data, Err(err) => return error(StatusCode::NOT_FOUND,&err.message()) },
+    };
+    let name = &file.name;
+    let ttl = receive.chat.conversation_ttl(&dest.id).await;
+    let sent = tokio::time::timeout(Duration::from_secs(120), async {
+        let chat = &receive.chat;
+        if matches!(mime_for_name(name), Some("image/jpeg" | "image/png" | "image/webp"))
+            && matches!(image_size::format(&data), Some("jpg" | "png" | "webp")) {
+            let (width,height) = image_size::image_size(&data);
+            return chat.send_photo(&dest.kind, &dest.id, name, mime_for_name(name).unwrap(), &data,
+                json!({"width":width,"height":height,"ttl":ttl})).await.map(|sent| (sent,"photo"));
+        }
+        if name.rsplit_once('.').is_some_and(|(_,ext)| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v" | "webm" | "mkv" | "3gp")) {
+            let (params,thumb) = receive.file_inbox.probe_video(data.clone()).await;
+            let size = |key: &str| crate::zalo::chat::integer(&params[key]).unwrap_or(0);
+            if let Ok(sent) = chat.send_video_file(&dest.kind, &dest.id, name, &data, ttl, "", size("width"), size("height"), size("duration"), thumb.as_deref()).await {
+                return Ok((sent,"video"));
+            }
+        }
+        chat.send_file(&dest.kind, &dest.id, name, &data, ttl).await.map(|sent| (sent,"file"))
+    }).await;
+    let (sent, kind) = match sent {
+        Ok(Ok(value)) => value, Ok(Err(err)) => return send::upstream(err),
+        Err(_) => return error(StatusCode::BAD_GATEWAY,"het_thoi_gian_gui_tep"),
+    };
+    let client_id = sent.client_id;
+    if let Err(error) = send::record(&receive, &dest.kind, &dest.id, sent, kind, name, name).await { return error; }
+    Json(json!({"ok":true,"file_name":name,"size_bytes":data.len(),"client_id":client_id,
+        "to_thread_id":dest.id,"to_thread_type":dest.kind})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{os::unix::fs::symlink, sync::atomic::{AtomicUsize, Ordering}};
+
+    use axum::{Router, body::{Body, to_bytes}, http::Request as HttpRequest, response::Redirect, routing::{get, post}};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{accounts::Accounts, rest::{router_with_endpoints, tests::{login_ok, send}}, storage::write_private_atomic,
+        test_support::{FakeZalo, Fixture}, zalo::http::ZaloEndpoints};
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x02\0\0\0\x02";
+
+    async fn bytes(app: &Router, uri: &str, cookie: &str, range: &str) -> (StatusCode, HeaderMap, Bytes) {
+        let request = HttpRequest::builder().uri(uri).header(header::COOKIE,cookie).header(header::RANGE,range).body(Body::empty()).unwrap();
+        let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+        (parts.status, parts.headers, to_bytes(body, 4096).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn stored_attachments_are_scoped_downloadable_and_forwardable_with_safe_local_and_remote_paths() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/msg/", get(|headers:HeaderMap| async move {
+                let data = if headers[header::COOKIE] == "zpw_sek=fake-two" {
+                    json!({"msgs":[{"uidFrom":"peer","idTo":"two","msgId":"automatic","msgType":"share.file",
+                        "content":{"title":"automatic.txt","href":format!("http://{}/asset", headers[header::HOST].to_str().unwrap()),
+                            "params":{"fileSize":9}}}]})
+                } else { json!({}) };
+                Json(json!({"error_code":0,"data":data}))
+            }))
+            .route("/asset", get(|headers:HeaderMap| async move {
+                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-two");
+                b"fake data".as_slice()
+            }))
+            .route("/asset.png", get(|headers:HeaderMap| async move {
+                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-two");
+                if headers.get(header::RANGE).is_some_and(|h| h == "bytes=0-7") {
+                    (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_TYPE,"image/png"), (header::CONTENT_RANGE,"bytes 0-7/24")], &PNG[..8]).into_response()
+                } else { ([(header::CONTENT_TYPE, "image/png")], PNG).into_response() }
+            }))
+            .route("/redirect", get(|| async { Redirect::temporary("/redirect-target") }))
+            .route("/redirect-target", get({ let hits=hits.clone(); move || { let hits=hits.clone(); async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                "unexpected"
+            }}}))
+            .route("/api/conv/autodelete/getConvers", get(|| async { Json(json!({"error_code":0,"data":{"convers":[]}})) }))
+            .route("/api/group/sendpt", post(|headers:HeaderMap, body:Bytes| async move {
+                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-two");
+                assert!(body.windows(b"fake.png".len()).any(|slice| slice == b"fake.png"));
+                assert!(body.windows(PNG.len()).any(|slice| slice == PNG));
+                Json(json!({"error_code":0,"data":{"msgId":"forwarded-fake"}}))
+            }))).await;
+        let root = Fixture::new();
+        let second = Accounts::open(&root.0,None).prepare_additional("two").unwrap();
+        for (dir, uid) in [(&root.0,"one"), (&second,"two")] {
+            let data = json!({"uid":uid,"zpw_sek":format!("fake-{uid}"),"client":"pc","device_id":"fake-device",
+                "zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg==","poll_msg_urls":[format!("http://{}/msg",fake.addr)]});
+            write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
+        }
+        let store = crate::store::Store::open(&second,"two").unwrap();
+        let base = format!("http://{}",fake.addr);
+        for (id, kind, name, url, size) in [
+            ("doc","file","fake-tệp.txt",format!("{base}/asset"),9),
+            ("picture","photo","fake.png",format!("{base}/asset.png"),PNG.len()),
+            ("redirect","file","redirect.bin",format!("{base}/redirect"),1),
+            ("blocked","file","blocked.bin","http://169.254.169.254/fake".into(),1),
+        ] {
+            assert!(store.record("user","peer",&json!({"id":id,"global_msg_id":format!("global-{id}"),
+                "kind":kind,"file_name":name,"file_url":url,"file_size":size})).unwrap());
+        }
+        drop(store);
+        let app = router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(), ZaloEndpoints::loopback(fake.addr));
+        let cookie = login_ok(&app).await;
+        let automatic = "/api/file/download?thread_id=peer&msg_id=automatic&account=two";
+        tokio::time::timeout(Duration::from_secs(5),async {
+            loop {
+                let (code,_,body) = bytes(&app,automatic,&cookie,"").await;
+                if code == 200 { assert_eq!(body,"fake data"); break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let params = "thread_id=peer&msg_id=doc";
+        for (method, route) in [("GET","list"),("GET","view"),("GET","download"),("POST","forward"),("POST","redownload")] {
+            let path = format!("/api/file/{route}?{params}");
+            assert_eq!(send(&app,method,&path,"","{}").await.0,401);
+            assert_eq!(send(&app,method,&format!("{path}&account=unknown"),&cookie,"{}").await.0,404);
+        }
+        let redownload = "/api/file/redownload?account=two";
+        assert_eq!(send(&app,"POST","/api/file/redownload?account=one",&cookie,r#"{"thread_id":"peer","msg_id":"doc"}"#).await.0,404);
+        for msg_id in ["../fake-outside.txt", "/session.json"] {
+            let body = json!({"thread_id":"peer","msg_id":msg_id,"url":format!("{base}/asset"),"path":msg_id});
+            assert_eq!(send(&app,"POST",redownload,&cookie,body.to_string()).await.0,404);
+        }
+        let (code,_, downloaded) = send(&app,"POST",redownload,&cookie,r#"{"thread_id":"peer","msg_id":"doc","path":"../../fake-out"}"#).await;
+        assert_eq!((code,downloaded.clone()),(200,json!({"ok":true,"file_name":"fake-tệp.txt","size_bytes":9,"status":"downloaded"})));
+        let (code,_,list) = send(&app,"GET","/api/file/list?thread_id=peer&account=two",&cookie,"").await;
+        assert_eq!(code,200);
+        assert!(list["files"].as_array().unwrap().iter().any(|file| file["msg_id"] == "doc"));
+        assert!(list["files"].as_array().unwrap().iter().all(|file| file.get("local_path").is_none()));
+        assert_eq!(send(&app,"GET","/api/file/list?thread_id=peer&account=one",&cookie,"").await.2["files"],json!([]));
+
+        let local = format!("/api/file/download?{params}&account=two");
+        let (code,headers,data) = bytes(&app,&local,&cookie,"bytes=0-3").await;
+        assert_eq!(code,206);
+        assert_eq!(headers[header::CONTENT_RANGE],"bytes 0-3/9");
+        assert!(headers[header::CONTENT_DISPOSITION].to_str().unwrap().contains("filename*=UTF-8''"));
+        assert_eq!(data,"fake");
+        let download_headers = json!({"status":code.as_u16(),"content_type":headers[header::CONTENT_TYPE].to_str().unwrap(),
+            "content_range":headers[header::CONTENT_RANGE].to_str().unwrap(),"disposition":headers[header::CONTENT_DISPOSITION].to_str().unwrap()});
+        assert_eq!(bytes(&app,"/api/file/download?thread_id=peer&msg_id=global-doc&account=two",&cookie,"").await.2,"fake data");
+        assert_eq!(bytes(&app,&local,&cookie,"bytes=-4").await.2,"data");
+        assert_eq!(bytes(&app,&local,&cookie,"bytes=9-").await.0,416);
+        assert_eq!(send(&app,"GET",&format!("/api/file/download?{params}&account=one"),&cookie,"").await.0,404);
+        assert_eq!(send(&app,"GET",&format!("/api/file/download?{params}&account=two&thread_type=group"),&cookie,"").await.0,404);
+        let path = "/api/file/view?thread_id=peer&msg_id=picture&account=two";
+        let (code,headers,data) = bytes(&app,path,&cookie,"bytes=0-7").await;
+        assert_eq!(code,206);
+        assert_eq!(headers[header::CONTENT_DISPOSITION],"inline");
+        assert_eq!(data,&PNG[..8]);
+        assert_eq!(send(&app,"GET","/api/file/view?thread_id=peer&msg_id=picture&account=one",&cookie,"").await.0,404);
+
+        let forward = r#"{"thread_id":"peer","msg_id":"picture","to_thread_type":"group","to_thread_id":"dest"}"#;
+        assert_eq!(send(&app,"POST","/api/file/forward?account=one",&cookie,forward).await.0,404);
+        let (code,_,body) = send(&app,"POST","/api/file/forward?account=two",&cookie,forward).await;
+        assert_eq!(code,200);
+        assert_eq!(body["file_name"],"fake.png");
+        assert_eq!(body["to_thread_id"],"dest");
+        let snapshot = json!({"redownload":downloaded,
+            "list":list,"forward":body,"download":download_headers});
+        std::fs::create_dir_all("target").unwrap();
+        std::fs::write("target/m7-file-contract.json", snapshot.to_string()).unwrap();
+        assert_eq!(send(&app,"POST",redownload,&cookie,r#"{"thread_id":"peer","msg_id":"redirect"}"#).await.0,502);
+        assert_eq!(hits.load(Ordering::Relaxed),0);
+        assert_eq!(send(&app,"POST",redownload,&cookie,r#"{"thread_id":"peer","msg_id":"blocked"}"#).await.0,502);
+
+        let store = crate::store::Store::open(&second,"two").unwrap();
+        store.change_message("user","peer",&json!({"globalMsgId":"picture"}),false).unwrap();
+        assert_eq!(send(&app,"GET",path,&cookie,"").await.0,404);
+        assert_eq!(send(&app,"POST","/api/file/forward?account=two",&cookie,forward).await.0,404);
+
+        let cache = std::fs::read_dir(&second).unwrap().map(Result::unwrap)
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("m7-downloads-")).unwrap().path();
+        let doc_key = crate::auth::digest(&json!(["user","peer","doc",format!("{base}/asset")]).to_string());
+        let stored = cache.join(doc_key);
+        let outside = root.0.join("fake-outside.txt");
+        std::fs::write(&outside,b"not an attachment").unwrap();
+        std::fs::remove_file(&stored).unwrap();
+        symlink(&outside,&stored).unwrap();
+        let (code,_,body) = send(&app,"GET",&local,&cookie,"").await;
+        assert_eq!(code,404);
+        assert_eq!(body["status"],"missing");
+        assert_eq!(send(&app,"POST",redownload,&cookie,r#"{"thread_id":"peer","msg_id":"doc"}"#).await.0,502);
+        assert_eq!(std::fs::read(outside).unwrap(),b"not an attachment");
+        assert!(send(&app,"GET","/api/file/list?thread_id=peer&account=two",&cookie,"").await.2["files"]
+            .as_array().unwrap().iter().all(|file| file["msg_id"] != "doc"));
+    }
+}
