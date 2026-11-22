@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Thẻ phát hành đã tồn tại, ví dụ v0.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Kiểm thẻ khớp Cargo.toml và Add-on
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+      version: ${{ steps.t.outputs.version }}
+    steps:
+      - name: Đọc và kiểm thẻ phát hành
+        id: t
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Thẻ không đúng khuôn dạng vX.Y.Z: $TAG"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.t.outputs.tag }}
+
+      - name: Đối chiếu version với Cargo.toml và addon/zalo-rs/config.yaml
+        env:
+          TAG_VER: ${{ steps.t.outputs.version }}
+        run: |
+          python3 -c '
+          import os, pathlib, re
+          tag_ver = os.environ["TAG_VER"]
+          cargo = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"^\[package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", cargo, re.M)
+          assert m, "Không tìm thấy version trong Cargo.toml"
+          cargo_ver = m.group(1)
+          assert cargo_ver == tag_ver, f"Cargo.toml={cargo_ver} khác tag={tag_ver}"
+
+          addon_cfg = pathlib.Path("addon/zalo-rs/config.yaml").read_text(encoding="utf-8")
+          m2 = re.search(r"^version\s*:\s*\"?([^\s\"]+)\"?", addon_cfg, re.M)
+          assert m2, "Không tìm thấy version trong addon/zalo-rs/config.yaml"
+          addon_ver = m2.group(1)
+          assert addon_ver == tag_ver, f"addon config.yaml={addon_ver} khác tag={tag_ver}"
+          print(f"RELEASE_VERSION_OK={tag_ver}")
+          '
+
+  macos:
+    needs: check
+    uses: ./.github/workflows/macos.yml
+    with:
+      ref: ${{ needs.check.outputs.tag }}
+      version: ${{ needs.check.outputs.version }}
+    secrets: inherit
+
+  publish:
+    name: Tạo GitHub Release
+    needs: [check, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.macos.outputs.artifact_name }}
+          path: release-assets
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.dmg
+            release-assets/*.sha256
+          body: |
+            **Nhị phân macOS Universal (`arm64` + `x86_64`)**: giải nén `.tar.gz` hoặc mở `.dmg`.
+            Nếu chưa ký số Apple Developer, macOS có thể cảnh báo Gatekeeper: chọn chuột phải → Mở (hoặc kiểm `xattr`) khi chạy lần đầu.
+            **Ảnh Docker**: `ghcr.io/tritue2011/zalo-rs:${{ needs.check.outputs.tag }}`
+            (cùng thẻ `:${{ needs.check.outputs.version }}` và `:latest`, đa kiến trúc `amd64`/`arm64`).
+            **Add-on Home Assistant**: cập nhật trực tiếp từ kho add-on `https://github.com/TriTue2011/zalo-rs` khi phiên bản mới sẵn sàng.

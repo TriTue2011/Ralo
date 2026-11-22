@@ -1,0 +1,179 @@
+name: Image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Thẻ phát hành (tuỳ chọn), ví dụ v0.1.0'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Dựng thử và kiểm khói ảnh Docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      ref: ${{ steps.meta.outputs.ref }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Xác định ref, phiên bản và danh sách thẻ ảnh
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            REF="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            REF="$REF_NAME"
+          else
+            REF="$SHA"
+          fi
+
+          if [ -n "$TAG" ]; then
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Thẻ không đúng khuôn dạng vX.Y.Z: $TAG"
+              exit 1
+            fi
+            VER="${TAG#v}"
+          else
+            VER="sha-${SHA:0:7}"
+          fi
+
+          IMAGE="ghcr.io/tritue2011/zalo-rs"
+          TAGS="${IMAGE}:sha-${SHA:0:7}"
+          if [ -n "$TAG" ] || [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            TAGS="${TAGS}"$'\n'"${IMAGE}:latest"
+          fi
+          if [ -n "$TAG" ]; then
+            TAGS="${TAGS}"$'\n'"${IMAGE}:${TAG}"$'\n'"${IMAGE}:${VER}"
+          fi
+
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${VER}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Kiểm thẻ v* khớp version trong Cargo.toml
+        if: startsWith(steps.meta.outputs.app_version, 'sha-') == false
+        env:
+          VER: ${{ steps.meta.outputs.app_version }}
+        run: |
+          python3 -c '
+          import os, re, pathlib
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"^\[package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", text, re.M)
+          assert m, "Không tìm thấy version trong Cargo.toml"
+          crate_ver = m.group(1)
+          tag_ver = os.environ["VER"]
+          assert crate_ver == tag_ver, f"Cargo.toml={crate_ver} khác tag={tag_ver}"
+          print(f"VERSION_MATCH={crate_ver}")
+          '
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.app_version }}
+          tags: zalo-rs:verify
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Kiểm chạy không-root, FFmpeg và API sức khoẻ
+        run: |
+          set -euo pipefail
+          UID_NUM="$(docker run --rm --entrypoint id zalo-rs:verify -u)"
+          test "$UID_NUM" != "0"
+          docker run --rm --entrypoint ffmpeg zalo-rs:verify -version >/dev/null
+
+          docker rm -f zalo-rs-smoke >/dev/null 2>&1 || true
+          trap 'docker rm -f zalo-rs-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name zalo-rs-smoke -p 127.0.0.1:18080:8080 \
+            -e ZALO_PC_APP_USER=ci-user \
+            -e ZALO_PC_APP_PASSWORD=ci-fake-password-only \
+            zalo-rs:verify
+
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/api/app/status >/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ok" -eq 1
+          if docker logs zalo-rs-smoke 2>&1 | grep -qF "ci-fake-password-only"; then
+            echo "::error::Phát hiện mật khẩu trong log container"
+            exit 1
+          fi
+
+  publish:
+    name: Đẩy ảnh đa kiến trúc lên GHCR
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.ref }}
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            APP_VERSION=${{ needs.verify.outputs.app_version }}
+          tags: ${{ needs.verify.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.app_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Dựng và kiểm thử zalo-rs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cài công cụ hệ thống (cmake, g++, zlib, ffmpeg, libopus)
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update \
+              && sudo apt-get install -y --no-install-recommends \
+                cmake make pkg-config g++ zlib1g-dev ffmpeg libopus0 libopus-dev \
+              && exit 0
+            sleep 10
+          done
+          exit 1
+
+      - name: Cài Rust 1.90
+        run: |
+          rustup toolchain install 1.90 --profile minimal
+          rustup default 1.90
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # Bỏ cargo clippy: builder trước đây chưa cài clippy nên chưa xác minh sạch cảnh báo trên mã có sẵn;
+      # thay bằng cargo check --release --all-targets và sẽ bật clippy sau khi dọn cảnh báo ở phiếu riêng.
+      - name: Kiểm tra biên dịch mọi target
+        run: cargo check --release --all-targets --locked
+
+      - name: Dựng bản phát hành
+        run: cargo build --release --locked
+
+      - name: Chạy toàn bộ test (bắt buộc có FFmpeg)
+        env:
+          FFMPEG_REQUIRED: "1"
+        run: cargo test --release --locked
+
+      - name: Quét tĩnh tài nguyên giao diện web
+        run: python3 tests/contract/quet_ui.py

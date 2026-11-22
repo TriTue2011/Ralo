@@ -1,0 +1,261 @@
+name: macOS
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Ref hoặc thẻ cần dựng'
+        required: false
+        type: string
+      version:
+        description: 'Phiên bản đóng gói (mặc định đọc từ Cargo.toml)'
+        required: false
+        type: string
+    secrets:
+      APPLE_SIGNING_IDENTITY:
+        required: false
+      APPLE_CERTIFICATE_P12:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_NOTARY_APPLE_ID:
+        required: false
+      APPLE_NOTARY_TEAM_ID:
+        required: false
+      APPLE_NOTARY_PASSWORD:
+        required: false
+    outputs:
+      artifact_name:
+        description: 'Tên artifact macOS đã tải lên'
+        value: ${{ jobs.build.outputs.artifact_name }}
+      version:
+        description: 'Phiên bản đóng gói'
+        value: ${{ jobs.build.outputs.version }}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Phiên bản đóng gói (mặc định đọc từ Cargo.toml)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+
+jobs:
+  build:
+    name: Dựng nhị phân universal macOS (arm64 + x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    outputs:
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Xác định phiên bản đóng gói
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_VERSION" ]; then
+            if [[ ! "$INPUT_VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Phiên bản không hợp lệ: $INPUT_VERSION"
+              exit 1
+            fi
+            VER="$INPUT_VERSION"
+          else
+            VER="$(python3 -c '
+          import re, pathlib
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"^\[package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", text, re.M)
+          assert m, "Không tìm thấy version trong Cargo.toml"
+          print(m.group(1))
+          ')"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=zalo-rs-${VER}-macos-universal" >> "$GITHUB_OUTPUT"
+
+      - name: Cài cmake nếu thiếu (không cài opus Homebrew để liên kết tĩnh)
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+
+      - name: Cài Rust 1.90 và target Apple Silicon + Intel
+        run: |
+          rustup toolchain install 1.90 --profile minimal
+          rustup default 1.90
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Dựng aarch64-apple-darwin
+        env:
+          CMAKE_OSX_ARCHITECTURES: arm64
+          CFLAGS: -mmacosx-version-min=12.0
+          CXXFLAGS: -mmacosx-version-min=12.0
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=. --remap-path-prefix=$PWD=."
+          cargo build --release --locked --target aarch64-apple-darwin --bin zalo-rs
+
+      - name: Dựng x86_64-apple-darwin
+        env:
+          CMAKE_OSX_ARCHITECTURES: x86_64
+          CC_x86_64_apple_darwin: clang
+          CXX_x86_64_apple_darwin: clang++
+          CFLAGS: -arch x86_64 -mmacosx-version-min=12.0
+          CXXFLAGS: -arch x86_64 -mmacosx-version-min=12.0
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=. --remap-path-prefix=$PWD=."
+          cargo build --release --locked --target x86_64-apple-darwin --bin zalo-rs
+
+      - name: Ghép nhị phân universal bằng lipo
+        run: |
+          mkdir -p dist/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/zalo-rs \
+            target/x86_64-apple-darwin/release/zalo-rs \
+            -output dist/universal/zalo-rs
+          chmod 0755 dist/universal/zalo-rs
+
+      - name: Kiểm kiến trúc, liên kết động, dấu vết đường dẫn và chạy thử
+        run: |
+          set -euo pipefail
+          ARCHS="$(lipo -archs dist/universal/zalo-rs)"
+          echo "lipo -archs: $ARCHS"
+          echo "$ARCHS" | grep -q "x86_64"
+          echo "$ARCHS" | grep -q "arm64"
+
+          otool -L dist/universal/zalo-rs
+          if otool -L dist/universal/zalo-rs | grep -qE '/opt/|/usr/local/'; then
+            echo "::error::Nhị phân dính thư viện động ngoài hệ thống"
+            exit 1
+          fi
+
+          OPT_HITS="$(strings dist/universal/zalo-rs | grep -c '/opt/' || true)"
+          echo "strings /opt/ hits: $OPT_HITS"
+          test "$OPT_HITS" -eq 0
+
+          set +e
+          ./dist/universal/zalo-rs >/dev/null 2>&1
+          RC=$?
+          set -e
+          test "$RC" -eq 64
+
+          SMOKE_DIR="$RUNNER_TEMP/zalo-rs-smoke"
+          mkdir -p "$SMOKE_DIR"
+          ZALO_PC_HOST=127.0.0.1 \
+          ZALO_PC_PORT=18099 \
+          ZALO_PC_DATA_DIR="$SMOKE_DIR" \
+          ZALO_PC_APP_USER=ci-user \
+          ZALO_PC_APP_PASSWORD=ci-fake-password-only \
+          ./dist/universal/zalo-rs serve >"$RUNNER_TEMP/smoke.log" 2>&1 &
+          PID=$!
+          trap 'kill "$PID" >/dev/null 2>&1 || true; rm -rf "$SMOKE_DIR"' EXIT
+
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18099/api/app/status >/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ok" -eq 1
+
+      - name: Ký số nhị phân (tuỳ chọn khi có APPLE_*)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_SIGNING_IDENTITY" ] || [ -z "$APPLE_CERTIFICATE_P12" ]; then
+            echo "Bỏ qua ký số: chưa cấu hình APPLE_SIGNING_IDENTITY / APPLE_CERTIFICATE_P12."
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          P12="$RUNNER_TEMP/cert.p12"
+          cleanup() {
+            security delete-keychain "$KC" >/dev/null 2>&1 || true
+            rm -f "$P12"
+          }
+          trap cleanup EXIT
+          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$P12"
+          KC_PASS="tmp-signing-keychain"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$P12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security list-keychains -d user -s "$KC" login.keychain-db
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" dist/universal/zalo-rs
+
+      - name: Đóng gói tar.gz, dmg và sha256
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          NAME="zalo-rs-${VER}-macos-universal"
+          STAGE="dist/stage/${NAME}"
+          mkdir -p "$STAGE"
+          cp dist/universal/zalo-rs "$STAGE/zalo-rs"
+          cp README.md LICENSE NOTICE.md "$STAGE/"
+          tar -C dist/stage -czf "dist/${NAME}.tar.gz" "$NAME"
+
+          hdiutil create -volname "zalo-rs ${VER}" -srcfolder "$STAGE" \
+            -ov -format UDZO "dist/${NAME}.dmg"
+
+          if [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_CERTIFICATE_P12" ]; then
+            KC="$RUNNER_TEMP/dmg-signing.keychain-db"
+            P12="$RUNNER_TEMP/dmg-cert.p12"
+            cleanup() {
+              security delete-keychain "$KC" >/dev/null 2>&1 || true
+              rm -f "$P12"
+            }
+            trap cleanup EXIT
+            printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$P12"
+            KC_PASS="tmp-signing-keychain"
+            security create-keychain -p "$KC_PASS" "$KC"
+            security set-keychain-settings -lut 21600 "$KC"
+            security unlock-keychain -p "$KC_PASS" "$KC"
+            security import "$P12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+            security list-keychains -d user -s "$KC" login.keychain-db
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dist/${NAME}.dmg"
+
+            if [ -n "$APPLE_NOTARY_APPLE_ID" ] && [ -n "$APPLE_NOTARY_TEAM_ID" ] && [ -n "$APPLE_NOTARY_PASSWORD" ]; then
+              xcrun notarytool submit "dist/${NAME}.dmg" \
+                --apple-id "$APPLE_NOTARY_APPLE_ID" \
+                --team-id "$APPLE_NOTARY_TEAM_ID" \
+                --password "$APPLE_NOTARY_PASSWORD" \
+                --wait
+              xcrun stapler staple "dist/${NAME}.dmg"
+            fi
+          fi
+
+          (cd dist && shasum -a 256 "${NAME}.tar.gz" "${NAME}.dmg" > "${NAME}.sha256")
+          ls -lh "dist/${NAME}.tar.gz" "dist/${NAME}.dmg" "dist/${NAME}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: |
+            dist/zalo-rs-*-macos-universal.tar.gz
+            dist/zalo-rs-*-macos-universal.dmg
+            dist/zalo-rs-*-macos-universal.sha256
+          if-no-files-found: error

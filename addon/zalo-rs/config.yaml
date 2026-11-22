@@ -1,0 +1,57 @@
+name: "Zalo RS"
+description: "Gateway Zalo viết bằng Rust chạy nền, API HTTP/SSE cho Home Assistant và giao diện web nhúng"
+version: "0.1.0"
+slug: "zalo_rs"
+url: "https://github.com/TriTue2011/zalo-rs"
+arch:
+  - amd64
+  - aarch64
+image: "ghcr.io/tritue2011/zalo-rs"
+init: false
+startup: "application"
+boot: "auto"
+webui: "http://[HOST]:[PORT:8080]"
+ports:
+  "8080/tcp": 8080
+ports_description:
+  "8080/tcp": "Cổng HTTP API và giao diện web zalo-rs"
+map:
+  - data:rw
+options:
+  app_user: ""
+  app_password: ""
+  app_password_hash: ""
+  ui: true
+  udp_port: 0
+  session_hours: 8
+  login_max_fails: 5
+  cookie_secure: false
+  app_pin: ""
+  app_pin_hash: ""
+  app_pin_minutes: 10
+  webhook_url: ""
+  ws_enabled: true
+  ws_ping_seconds: 30
+  computer_name: ""
+  save_photos: false
+  p2p: "auto"
+  p2p_hosts: ""
+schema:
+  app_user: str
+  app_password: password?
+  app_password_hash: password?
+  ui: bool
+  udp_port: int(0,65535)?
+  session_hours: float(0.1,8760)?
+  login_max_fails: int(1,100)?
+  cookie_secure: bool
+  app_pin: password?
+  app_pin_hash: password?
+  app_pin_minutes: float(1,1440)?
+  webhook_url: str?
+  ws_enabled: bool
+  ws_ping_seconds: int(5,3600)?
+  computer_name: str?
+  save_photos: bool
+  p2p: list(auto|1|0)
+  p2p_hosts: str?

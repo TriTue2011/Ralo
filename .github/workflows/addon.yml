@@ -1,0 +1,57 @@
+name: Add-on
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'addon/**'
+      - 'repository.yaml'
+      - 'Cargo.toml'
+      - 'Dockerfile'
+      - 'docker/entrypoint.sh'
+      - 'tests/contract/kiem_addon_ci.py'
+      - '.github/workflows/addon.yml'
+  pull_request:
+    paths:
+      - 'addon/**'
+      - 'repository.yaml'
+      - 'Cargo.toml'
+      - 'Dockerfile'
+      - 'docker/entrypoint.sh'
+      - 'tests/contract/kiem_addon_ci.py'
+      - '.github/workflows/addon.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Kiểm cấu trúc Add-on, YAML và tài liệu
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cài yamllint và PyYAML
+        run: python3 -m pip install --no-cache-dir yamllint pyyaml
+
+      - name: Kiểm cú pháp YAML bằng yamllint
+        run: >
+          yamllint -d "{extends: relaxed, rules: {line-length: {max: 160},
+          truthy: {allowed-values: ['true', 'false', 'on']}}}"
+          repository.yaml addon/zalo-rs/config.yaml .github/workflows/
+
+      - name: Kiểm cấu trúc add-on, khớp Cargo.toml, Dockerfile và tài liệu
+        run: python3 tests/contract/kiem_addon_ci.py
+
+      - name: Kiểm cú pháp entrypoint Docker
+        run: bash -n docker/entrypoint.sh
