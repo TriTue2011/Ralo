@@ -28,6 +28,6 @@ for host in hosts:
     if host not in allowed:
         print("REVIEW: host ngoài danh sách công khai/placeholder")
         hits += 1
-assert len(files) == 11
+assert files, "không thấy tệp giao diện nào trong static/"   # không ghim số tệp: thêm tệp (sse.js, hình nền…) không phải lỗi
 print(f"UI_SCAN_FILES={len(files)}; UI_BYTES={sum(p.stat().st_size for p in root.rglob('*') if p.is_file())}; REVIEW_HITS={hits}")
 raise SystemExit(bool(hits))
