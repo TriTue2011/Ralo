@@ -128,8 +128,6 @@ jobs:
       - name: Kiểm chạy không-root, FFmpeg và API sức khoẻ
         run: |
           set -euo pipefail
-          UID_NUM="$(docker run --rm --entrypoint id zalo-rs:verify -u)"
-          test "$UID_NUM" != "0"
           docker run --rm --entrypoint ffmpeg zalo-rs:verify -version >/dev/null
 
           docker rm -f zalo-rs-smoke >/dev/null 2>&1 || true
@@ -151,6 +149,13 @@ jobs:
             echo "::error::API sức khoẻ không trả lời sau 60 giây — nhật ký container:"
             docker ps -a --filter name=zalo-rs-smoke --format '{{.Status}}'
             docker logs zalo-rs-smoke 2>&1 | sed 's/ci-fake-password-only/***/g' | tail -50
+            exit 1
+          fi
+          # Image khởi động bằng root (entrypoint chown /data rồi hạ quyền bằng setpriv) — kiểm TIẾN TRÌNH máy chủ (PID 1 sau exec) chạy không-root,
+          # không kiểm `id -u` của image (luôn 0, 27/11 làm Image v0.2.1–v0.2.4 đỏ dù máy chủ vẫn chạy đúng).
+          SRV_UID="$(docker exec zalo-rs-smoke awk '/^Uid:/{print $2}' /proc/1/status)"
+          if [ "$SRV_UID" = "0" ]; then
+            echo "::error::Tiến trình zalo-rs chạy bằng root (Uid=$SRV_UID)"
             exit 1
           fi
           if docker logs zalo-rs-smoke 2>&1 | grep -qF "ci-fake-password-only"; then
