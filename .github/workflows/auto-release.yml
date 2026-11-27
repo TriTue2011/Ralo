@@ -52,3 +52,5 @@ jobs:
         run: |
           VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           gh workflow run image.yml --ref main -f tag="v${VER}"
+          # Release dựng macOS (.dmg/.tar.gz) và gắn vào bản phát hành — cũng bị chặn cascade như image.yml (27/11: v0.2.0 không có .dmg).
+          gh workflow run release.yml --ref main -f tag="v${VER}"
