@@ -433,3 +433,16 @@ async fn b4_5_recall_after_auto_undo_retry_restart_and_account_isolation() {
         }
     }).await.unwrap();
 }
+
+#[test]
+fn album_gui_di_giu_vi_tri_album_trong_ban_ghi_tu_gui() {
+    // Bên nhận nhận từ Zalo raw.content.params {group_layout_id,id_in_group,total_item_in_group,is_group_layout};
+    // bản ghi tự gửi phải có đúng các khoá đó thì giao diện bên gửi mới gom thành album (albumOf trong app.js).
+    let bundle=json!({"groupLayoutId":"1795700000000","totalItemInGroup":3,"isGroupLayout":1,"idInGroup":2,"width":640,"height":480});
+    let content=super::send::album_params_for_test(&bundle).unwrap();
+    assert_eq!(content["params"]["group_layout_id"],"1795700000000");
+    assert_eq!(content["params"]["id_in_group"],2);
+    assert_eq!(content["params"]["total_item_in_group"],3);
+    assert_eq!(content["params"]["is_group_layout"],1);
+    assert!(super::send::album_params_for_test(&json!({"width":640})).is_none(), "ảnh lẻ không có dấu album");
+}

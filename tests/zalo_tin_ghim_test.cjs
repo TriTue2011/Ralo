@@ -6,7 +6,7 @@ const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
 const appSrc = fs.readFileSync(path.join(ROOT, "static/zalo/app.js"), "utf8");
-const sampleData = JSON.parse(fs.readFileSync(path.join(ROOT, "MAU-get_list_pin_topics.json"), "utf8"));
+const sampleData = JSON.parse(fs.readFileSync(path.join(__dirname, "MAU-get_list_pin_topics.json"), "utf8"));
 
 // Trích xuất mã chính xác từ static/zalo/app.js
 const hs = appSrc.indexOf("function h(tag, props, ...kids)");
@@ -444,4 +444,22 @@ test("7. Đột biến: bỏ bước parse params khiến test đỏ", async () 
     }
     assert.match(first.parsed.title, /token cho zalo bot/);
   }, /AssertionError/);
+});
+
+test("8. Nhớ kết quả tin ghim 5 phút: mở lại / hồi phục kết nối không hỏi Zalo lại; sự kiện ghim (force) thì hỏi lại", async () => {
+  let calls = 0;
+  const customApi = async (url) => {
+    if (url === "/api/svc/get_list_pin_topics") { calls += 1; return sampleData; }
+    return { ok: true };
+  };
+  const { S, loadGroupPins } = createTestEnvironment(customApi);
+  const group = { id: "4455563318823150085", type: "group", name: "Smarthome" };
+  S.cur = group;
+  await loadGroupPins(group);
+  await loadGroupPins(group);
+  await loadGroupPins(group);
+  assert.equal(calls, 1, "3 lần mở/hồi phục chỉ hỏi Zalo 1 lần");
+  assert.equal(S.groupPins.length, 3, "vẫn hiện đủ tin ghim từ bộ nhớ tạm");
+  await loadGroupPins(group, true);
+  assert.equal(calls, 2, "sự kiện ghim/bỏ ghim buộc hỏi lại");
 });

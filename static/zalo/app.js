@@ -456,7 +456,11 @@ function hidePinBar() {
     put(bar);
   }
 }
-async function loadGroupPins(row) {
+// Nhớ kết quả tin ghim từng nhóm 5 phút (cả khi lỗi): mở nhóm + mỗi lần hồi phục kết nối (bật màn, đổi tab) gọi lại
+// làm một nhóm bị hỏi 4 lần liền (console 27/11). Chỉ sự kiện ghim/bỏ ghim/bảng tin mới buộc hỏi lại (force).
+const PIN_CACHE_MS = 5 * 60 * 1000;
+S.pinCache = new Map();
+async function loadGroupPins(row, force) {
   if (!row || row.type !== "group") {
     hidePinBar();
     return;
@@ -464,8 +468,12 @@ async function loadGroupPins(row) {
   const reqId = ++pinReqId;
   const targetId = String(row.id);
   const cleanId = targetId.replace(/^g/, "");
+  const key = (S.uid || "") + ":" + cleanId;
   try {
-    const res = await api("/api/svc/get_list_pin_topics", "POST", { confirm: true, groupId: cleanId });
+    const hit = S.pinCache.get(key);
+    const res = (!force && hit && Date.now() - hit.at < PIN_CACHE_MS) ? hit.res
+      : await api("/api/svc/get_list_pin_topics", "POST", { confirm: true, groupId: cleanId });
+    if (!hit || force || Date.now() - hit.at >= PIN_CACHE_MS) S.pinCache.set(key, { at: Date.now(), res });
     if (reqId !== pinReqId || !S.cur || String(S.cur.id) !== targetId || S.cur.type !== "group") return;
     if (!res || res.error || !res.data) {
       hidePinBar();
@@ -3213,7 +3221,7 @@ function onMessageEvent(ev) {
     if (type === "group") {
       const raw = msg.raw || {};
       if (raw.msgType === "chat.topic" || raw.msgType === "chat.pin" || (msg.kind === "system" && msg.text && msg.text.toLowerCase().includes("ghim"))) {
-        loadGroupPins(S.cur);
+        loadGroupPins(S.cur, true);
       }
     }
   } else if (!m._out) {
@@ -3252,9 +3260,9 @@ function connectSse() {
     },
     listeners: {
       call: () => { loadCalls(); },         // cuộc gọi vừa đến/đổi trạng thái: hiện popup ngay, không chờ vòng hỏi 2 giây
-      board: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur); },
-      pin: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur); },
-      pin_topic: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur); },
+      board: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
+      pin: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
+      pin_topic: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
       history_imported: () => { loadConversations(); if (S.cur) loadHistory(); },
       recall: (e) => {            // tin bị thu hồi ở nơi khác (điện thoại/Zalo khác): đổi ngay thành «Tin nhắn đã được thu hồi»
         try {

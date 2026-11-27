@@ -31,11 +31,21 @@ pub(super) async fn record(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,mes
     record_with_recall(receive,kind,id,sent,message_kind,text,filename,0).await
 }
 async fn record_with_recall(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,message_kind:&str,text:&str,filename:&str,recall_after:u64)->Result<Value,Response> {
+    record_full(receive,kind,id,sent,message_kind,text,filename,recall_after,None).await
+}
+/// Như Zalo gửi cho bên NHẬN (raw.content.params): ảnh gửi theo album phải giữ vị trí album trong bản ghi tự gửi, không thì
+/// giao diện bên GỬI hiện từng ảnh rời (đo 27/11: 3 ảnh go2rtc HA gửi — bên nhận có group_layout_id, bên gửi raw chỉ 4 khoá).
+fn album_params(bundle:&Value)->Option<Value>{
+    bundle.get("groupLayoutId").filter(|v|v.as_str().is_some_and(|s|!s.is_empty())).map(|gid|json!({"params":{
+        "group_layout_id":gid,"id_in_group":bundle["idInGroup"],"total_item_in_group":bundle["totalItemInGroup"],"is_group_layout":bundle["isGroupLayout"]}}))
+}
+async fn record_full(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,message_kind:&str,text:&str,filename:&str,recall_after:u64,content:Option<Value>)->Result<Value,Response> {
     let mid=crate::store::first(&sent.data,&["msgId","msgID","messageId","globalMsgId"]);
     let mut local=json!({"id":mid,"client_id":sent.client_id.to_string(),"sender_id":receive.chat.own(),"sender_name":"Tôi","text":text,
         "time":crate::auth::now() as u64,"kind":message_kind,"direction":"out","is_self":true,"file_name":filename,"file_url":sent.file_url.clone().map_or(Value::Null,|u|json!(u)),
         "raw":{"msgId":mid,"cliMsgId":sent.client_id.to_string(),"uidFrom":receive.chat.own(),"ts":sent.client_id}});
     if let Some(thumb)=&sent.thumb_url { local["thumb_url"]=json!(thumb); }
+    if let Some(content)=content { local["raw"]["content"]=content; }
     let store=receive.ingress.store.clone();let k=kind.to_owned();let t=id.to_owned();let m=local.clone();
     if !matches!(tokio::task::spawn_blocking(move ||store.record(&k,&t,&m)).await,Ok(Ok(_))){return Err(error(StatusCode::SERVICE_UNAVAILABLE,"da_gui_nhung_khong_luu_duoc_tin"));}
     receive.ingress.events.publish_for(&receive.chat.own(),json!({"type":"message","thread_type":kind,"thread_id":id,"msg":local,"stranger":false,"received_at":crate::auth::now()}));
@@ -107,6 +117,8 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
         Err(e)=>upstream(e),
     }
 }
+#[cfg(test)]
+pub(super) fn album_params_for_test(bundle:&Value)->Option<Value>{album_params(bundle)}
 fn photo_bundle(fields:&std::collections::HashMap<String,String>)->Result<Value,Response>{
     let keys=["groupLayoutId","totalItemInGroup","isGroupLayout","idInGroup"];
     if !keys.iter().any(|k|fields.contains_key(*k)){return Ok(json!({}));}
@@ -133,6 +145,7 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
         if !matches!(crate::zalo::image_size::format(&file.data),Some("jpg"|"png"|"webp")){return bad("file khong phai anh that (JPEG/PNG/WebP)");}
     }
     let mut params=match photo_bundle(&attachment.fields){Ok(v)=>v,Err(e)=>return e};
+    let album=if photo{album_params(&params)}else{None};
     let number=|key:&str|attachment.fields.get(key).and_then(|v|v.parse::<u64>().ok()).unwrap_or(0);
     let (mut width,mut height)=(number("width"),number("height"));
     if photo&&(width==0||height==0){let size=crate::zalo::image_size::image_size(&file.data);width=size.0 as u64;height=size.1 as u64;}
@@ -164,7 +177,7 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
             let canonical_id=if mid.is_empty(){sent.client_id.to_string()}else{mid.clone()};
             let url=sent.file_url.as_deref().unwrap_or("");
             let _ = receive.file_inbox.save(kind, &id, &canonical_id, url, &file.data);
-            match record_with_recall(&receive,kind,&id,sent,if photo{"photo"}else if video{"video"}else{"file"},if (photo||video)&&!caption.is_empty(){&caption}else{&file.filename},&file.filename,recall_after).await{Ok(v)=>Json(v).into_response(),Err(e)=>e}
+            match record_full(&receive,kind,&id,sent,if photo{"photo"}else if video{"video"}else{"file"},if (photo||video)&&!caption.is_empty(){&caption}else{&file.filename},&file.filename,recall_after,album).await{Ok(v)=>Json(v).into_response(),Err(e)=>e}
         },
         Err(e)=>upstream(e),
     }
