@@ -19,7 +19,7 @@ pub(super) async fn revoke(State(app): State<Arc<App>>, request: Request) -> Res
         _ => return error(StatusCode::BAD_REQUEST, "action khong hop le"),
     };
     let mut auth = app.auth.lock().unwrap();
-    if !auth.validate(&token, &app.config.username, auth::now()) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    if app.ingress_prefix.is_none() && !auth.validate(&token, &app.config.username, auth::now()) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
     let n = auth.revoke_all(if all { "" } else { &token }, &app.config);
     let mut response = Json(json!({"ok":true,"revoked":n})).into_response();
     if all { response.headers_mut().insert(header::SET_COOKIE, cookie(&app, "", 0).parse().unwrap()); }
@@ -33,7 +33,7 @@ pub(super) async fn password(State(app): State<Arc<App>>, ConnectInfo(peer): Con
     tokio::task::spawn_blocking(move || {
         let mut auth = app.auth.lock().unwrap();
         let at = auth::now();
-        if !auth.validate(&token, &app.config.username, at) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+        if app.ingress_prefix.is_none() && !auth.validate(&token, &app.config.username, at) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
         if auth.blocked(peer.ip(), at, app.config.max_fails) {
             return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"qua_nhieu_lan_sai","retry_after_seconds":900}))).into_response();
         }
@@ -58,11 +58,11 @@ pub(super) async fn autologin(State(app): State<Arc<App>>, uri: Uri) -> Response
     let result = app.auth.lock().unwrap().autologin(&candidate, auth::now(), &app.config);
     match result {
         Ok(Some(token)) => {
-            let mut response = webui::redirect("/");
+            let mut response = webui::redirect_for(&app, "/");
             response.headers_mut().insert(header::SET_COOKIE, cookie(&app, &token, app.config.session_seconds as u64).parse().unwrap());
             response
         },
-        Ok(None) => webui::redirect("/login"),
+        Ok(None) => webui::redirect_for(&app, "/login"),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "khong_tao_duoc_phien"),
     }
 }

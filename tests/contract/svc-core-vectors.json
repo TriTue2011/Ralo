@@ -1,0 +1,353 @@
+[
+ {
+  "action": "undo_message",
+  "captured": [
+   {
+    "host": "https://chat-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "cliMsgIdUndo": 222,
+     "clientId": "<ngau nhien>",
+     "msgId": "111",
+     "toid": "peer-1"
+    },
+    "path": "/api/message/undo"
+   }
+  ],
+  "input": {
+   "cli_msg_id": "222",
+   "msg_id": "111",
+   "thread_id": "peer-1",
+   "type": "user"
+  },
+  "kind": "user"
+ },
+ {
+  "action": "undo_message",
+  "captured": [
+   {
+    "host": "https://group-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "cliMsgIdUndo": 222,
+     "clientId": "<ngau nhien>",
+     "grid": "grp-1",
+     "imei": "fake-device",
+     "msgId": "111",
+     "visibility": 0
+    },
+    "path": "/api/group/undomsg"
+   }
+  ],
+  "input": {
+   "cli_msg_id": "222",
+   "msg_id": "111",
+   "thread_id": "grp-1",
+   "type": "group"
+  },
+  "kind": "group"
+ },
+ {
+  "action": "undo_message",
+  "captured": [
+   {
+    "host": "https://chat-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "clientId": "<ngau nhien>",
+     "msgId": "111",
+     "toid": "peer-1"
+    },
+    "path": "/api/message/undo"
+   }
+  ],
+  "input": {
+   "msg_id": "111",
+   "thread_id": "peer-1",
+   "type": "user"
+  },
+  "kind": "user"
+ },
+ {
+  "action": "delete_message",
+  "captured": [
+   {
+    "host": "https://chat-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "cliMsgId": "1795451330443",
+     "imei": "fake-device",
+     "msgs": [
+      {
+       "cliMsgId": "222",
+       "destId": "peer-1",
+       "globalMsgId": "111",
+       "ownerId": "fake-own"
+      }
+     ],
+     "onlyMe": 1,
+     "toid": "peer-1"
+    },
+    "path": "/api/message/delete"
+   }
+  ],
+  "input": {
+   "cli_msg_id": "222",
+   "msg_id": "111",
+   "thread_id": "peer-1",
+   "type": "user"
+  },
+  "kind": "user"
+ },
+ {
+  "action": "delete_message",
+  "captured": [
+   {
+    "host": "https://group-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "cliMsgId": "1795451330443",
+     "grid": "grp-1",
+     "imei": "fake-device",
+     "msgs": [
+      {
+       "cliMsgId": "222",
+       "destId": "grp-1",
+       "globalMsgId": "111",
+       "ownerId": "own-9"
+      }
+     ],
+     "onlyMe": 0
+    },
+    "path": "/api/group/deletemsg"
+   }
+  ],
+  "input": {
+   "cli_msg_id": "222",
+   "msg_id": "111",
+   "only_me": false,
+   "owner_id": "own-9",
+   "thread_id": "grp-1",
+   "type": "group"
+  },
+  "kind": "group"
+ },
+ {
+  "action": "quote_message",
+  "captured": [
+   {
+    "host": "https://chat-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "clientId": "<ngau nhien>",
+     "imei": "fake-device",
+     "message": "tra loi",
+     "qmsg": "noi dung goc",
+     "qmsgCliId": 222,
+     "qmsgId": "111",
+     "qmsgOwner": "peer-1",
+     "qmsgTs": 1700000000000,
+     "qmsgType": 1,
+     "toid": "peer-1"
+    },
+    "path": "/api/message/quote"
+   }
+  ],
+  "input": {
+   "msg_id": "111",
+   "qmsg": "noi dung goc",
+   "qmsg_cli_id": "222",
+   "qmsg_owner": "peer-1",
+   "qmsg_ts": 1700000000000,
+   "qmsg_type": 1,
+   "text": "tra loi",
+   "thread_id": "peer-1",
+   "type": "user"
+  },
+  "kind": "user"
+ },
+ {
+  "action": "quote_message",
+  "captured": [
+   {
+    "host": "https://group-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "clientId": "<ngau nhien>",
+     "grid": "grp-1",
+     "language": "vi",
+     "message": "tra loi",
+     "qmsg": "noi dung goc",
+     "qmsgCliId": 0,
+     "qmsgId": "111",
+     "qmsgOwner": "peer-1",
+     "qmsgTs": 0,
+     "qmsgType": 1,
+     "visibility": 0
+    },
+    "path": "/api/group/quote"
+   }
+  ],
+  "input": {
+   "msg_id": "111",
+   "qmsg": "noi dung goc",
+   "qmsg_owner": "peer-1",
+   "text": "tra loi",
+   "thread_id": "grp-1",
+   "type": "group"
+  },
+  "kind": "group"
+ },
+ {
+  "action": "add_reaction",
+  "captured": [
+   {
+    "host": "https://reaction.example",
+    "method": "POST",
+    "params": {
+     "react_list": [
+      {
+       "clientId": "<ngau nhien>",
+       "message": "{\"rIcon\": \"/-heart\", \"rMsg\": [{\"cMsgID\": 222, \"gMsgID\": \"111\", \"msgType\": 1}], \"rType\": 5, \"source\": 6}"
+      }
+     ],
+     "toid": "peer-1"
+    },
+    "path": "/api/message/reaction"
+   }
+  ],
+  "input": {
+   "cli_msg_id": "222",
+   "icon": "heart",
+   "msg_id": "111",
+   "thread_id": "peer-1",
+   "type": "user"
+  },
+  "kind": "user"
+ },
+ {
+  "action": "add_reaction",
+  "captured": [
+   {
+    "host": "https://reaction.example",
+    "method": "POST",
+    "params": {
+     "grid": "grp-1",
+     "imei": "fake-device",
+     "react_list": [
+      {
+       "clientId": "<ngau nhien>",
+       "message": "{\"rIcon\": \"/-strong\", \"rMsg\": [{\"cMsgID\": 222, \"gMsgID\": \"111\", \"msgType\": 2}], \"rType\": 3, \"source\": 6}"
+      }
+     ]
+    },
+    "path": "/api/group/reaction"
+   }
+  ],
+  "input": {
+   "cli_msg_id": "222",
+   "icon": "like",
+   "msg_id": "111",
+   "msg_type": 2,
+   "thread_id": "grp-1",
+   "type": "group"
+  },
+  "kind": "group"
+ },
+ {
+  "action": "forward_message",
+  "captured": [
+   {
+    "host": "https://files-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "decorLog": "null",
+     "imei": "fake-device",
+     "msgInfo": "{\"message\": \"chuyen tiep\"}",
+     "msgType": "1",
+     "toIds": [
+      {
+       "clientId": "<ngau nhien>",
+       "toUid": "peer-2",
+       "ttl": 0
+      }
+     ],
+     "totalIds": 1,
+     "ttl": 0
+    },
+    "path": "/api/message/mforward"
+   }
+  ],
+  "input": {
+   "dest_thread_ids": [
+    "peer-2"
+   ],
+   "message": "chuyen tiep",
+   "type": "user"
+  },
+  "kind": "user"
+ },
+ {
+  "action": "forward_message",
+  "captured": [
+   {
+    "host": "https://files-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "decorLog": "null",
+     "grids": [
+      {
+       "clientId": "<ngau nhien>",
+       "grid": "g-2",
+       "ttl": 5000
+      },
+      {
+       "clientId": "<ngau nhien>",
+       "grid": "g-3",
+       "ttl": 5000
+      }
+     ],
+     "msgInfo": "{\"message\": \"chuyen tiep\"}",
+     "msgType": "1",
+     "totalIds": 2,
+     "ttl": 5000
+    },
+    "path": "/api/group/mforward"
+   }
+  ],
+  "input": {
+   "dest_thread_ids": [
+    "g-2",
+    "g-3"
+   ],
+   "message": "chuyen tiep",
+   "ttl": 5000,
+   "type": "group"
+  },
+  "kind": "group"
+ },
+ {
+  "action": "mark_seen",
+  "captured": [
+   {
+    "host": "https://chat-wpa.zalo.me",
+    "method": "POST",
+    "params": {
+     "msg_ids": [
+      111
+     ],
+     "senderId": "peer-1"
+    },
+    "path": "/api/message/seen"
+   }
+  ],
+  "input": {
+   "msg_ids": [
+    "111"
+   ],
+   "thread_id": "peer-1",
+   "type": "user"
+  },
+  "kind": "user"
+ }
+]

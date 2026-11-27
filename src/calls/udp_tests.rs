@@ -1,14 +1,14 @@
 use super::*;
 use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD};
 
-fn config()->UdpConfig {UdpConfig {allow_loopback:true,ping_interval:Duration::from_millis(25),probe_delay:Duration::from_millis(5),..Default::default()}}
+fn config()->UdpConfig {UdpConfig {allow_loopback:true,ping_interval:Duration::from_millis(25),connected_ping_interval:Duration::from_millis(100),probe_delay:Duration::from_millis(5),..Default::default()}}
 fn fake()->UdpSocket {let s=UdpSocket::bind("127.0.0.1:0").unwrap();s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();s}
 fn info(a:&UdpSocket,b:Option<&UdpSocket>)->RelayInfo {RelayInfo {rtp_address:a.local_addr().unwrap().to_string(),rtcp_address:a.local_addr().unwrap().to_string(),
     session_id:URL_SAFE_NO_PAD.encode([42;115]),token:URL_SAFE_NO_PAD.encode([42;115]),local_session:Some(0x11111111),peer_session:Some(0x22222222),codec:"opus".into(),
     srtp_key:Some(URL_SAFE_NO_PAD.encode([42;115]).as_bytes()[..30].to_vec()),
     backup_relays:b.map(|b|vec![RelayEndpoint {rtp_address:b.local_addr().unwrap().to_string(),rtcp_address:b.local_addr().unwrap().to_string()}]).unwrap_or_default()}}
 fn next(s:&UdpSocket,predicate:impl Fn(&[u8])->bool)->(Vec<u8>,SocketAddr) {
-    let start=Instant::now();let mut buf=[0;4096];loop {match s.recv_from(&mut buf){Ok((n,a)) if predicate(&buf[..n])=>return (buf[..n].to_vec(),a),Ok(_)=>(),Err(e)=>panic!("fake relay timeout: {e}")};assert!(start.elapsed()<Duration::from_secs(2));}
+    let start=Instant::now();let mut buf=[0;4096];loop {match s.recv_from(&mut buf){Ok((n,a)) if predicate(&buf[..n])=>return (buf[..n].to_vec(),a),Ok(_)=>(),Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>(),Err(e)=>panic!("fake relay timeout: {e}")};assert!(start.elapsed()<Duration::from_secs(2));}   // EINTR (tín hiệu làm ngắt recv trên máy nặng) KHÔNG phải hết giờ: thử lại; hết giờ thật vẫn panic + trần 2 s giữ nguyên
 }
 fn accept(s:&UdpSocket,init:&[u8],client:SocketAddr,session:[u8;4]) {
     let tail=b"127.0.0.1|9999";let mut p=vec![0;35];p[..2].copy_from_slice(&[2,0x7e]);p[10..14].copy_from_slice(&init[10..14]);p[18..20].copy_from_slice(&init[18..20]);p[20]=2;
@@ -185,6 +185,21 @@ fn follows_phone_only_after_backup_init_never_own_echo_or_bad_packet() {
     next(&b,|p|p.len()==25&&p[18]==3);next(&b,|p|p.len()==25&&p[18]==3);
 }
 
+/// Như Python `_maybe_follow_phone`: một gói RTP âm thanh THÔ từ relay chính (kể cả gói hỏng, loại ở bước kiểm sau) đã đủ để KHÓA relay chính;
+/// relay dự phòng gửi media điện thoại sau đó KHÔNG được kéo cuộc gọi sang (trước đây Rust chỉ khóa sau khi giải mã được tiếng).
+#[test]
+fn primary_raw_media_locks_the_relay_so_a_backup_cannot_pull_the_call_away() {
+    let a=fake();let b=fake();let info=info(&a,Some(&b));let media=UdpMedia::new(config());let (tx,mut rx)=mpsc::unbounded_channel();
+    media.start(11,&info,CallRole::Callee,options(true,true),tx).unwrap();media.send_init(11).unwrap();
+    let (ia,client)=next(&a,|p|p.len()>31&&p[1]==0x7e);let (ib,_)=next(&b,|p|p.len()>31&&p[1]==0x7e);
+    accept(&a,&ia,client,[1;4]);accept(&b,&ib,client,[2;4]);next(&b,|p|p.len()==45);
+    a.send_to(&[4,0x80,0,0,0,0,0,0,0,0,0,0,0],client).unwrap();thread::sleep(Duration::from_millis(60));      // RTP thô từ relay chính (không giải mã được)
+    phone(&b,client,&info,false);thread::sleep(Duration::from_millis(150));
+    assert_eq!(media.snapshot(11).unwrap().counters["relay_selected"],0,"relay chính đã có media ⇒ không chuyển");
+    assert!(!std::iter::from_fn(||rx.try_recv().ok()).any(|e|e==MediaEvent::RelayDropped {index:0}));
+    media.stop(11).unwrap();
+}
+
 #[test]
 fn peer_end_early_probes_backup_immediately_and_late_peer_end_ends_call() {
     let a=fake();let b=fake();let info=info(&a,Some(&b));let media=UdpMedia::new(config());let (tx,mut rx)=mpsc::unbounded_channel();
@@ -324,11 +339,14 @@ fn caller_uses_first_accepted_relay_and_preferred_only_before_phone_media() {
 }
 
 #[test]
-fn dual_family_advertisement_retains_primary_socket_and_still_checks_all_ips() {
+fn dual_family_advertisement_retains_primary_socket_and_filters_bad_backups() {
     let a=fake();let mut info=info(&a,None);info.backup_relays.push(RelayEndpoint {rtp_address:"[2001:4860:4860::8888]:14200".into(),rtcp_address:"[2001:4860:4860::8888]:14201".into()});
     let media=UdpMedia::new(config());let (tx,_)=mpsc::unbounded_channel();media.start(27,&info,CallRole::Callee,options(true,true),tx).unwrap();media.send_init(27).unwrap();
     let (init,client)=next(&a,|p|p.len()>31&&p[1]==0x7e);assert!(client.is_ipv4());accept(&a,&init,client,[1;4]);next(&a,|p|p.len()==45);media.stop(27).unwrap();
-    info.backup_relays[0].rtp_address="[fc00::1]:14200".into();let (tx,_)=mpsc::unbounded_channel();assert_eq!(media.start(27,&info,CallRole::Caller,options(true,true),tx),Err(MediaError::Start));
+    info.backup_relays[0].rtp_address="[fc00::1]:14200".into();
+    let (tx,_)=mpsc::unbounded_channel();media.start(27,&info,CallRole::Caller,options(true,true),tx).unwrap();media.send_init(27).unwrap();
+    let (init,client)=next(&a,|p|p.len()>31&&p[1]==0x7e);accept(&a,&init,client,[1;4]);media.stop(27).unwrap();
+    info.rtp_address="[fc00::1]:14200".into();let (tx,_)=mpsc::unbounded_channel();assert_eq!(media.start(27,&info,CallRole::Caller,options(true,true),tx),Err(MediaError::Start));
 }
 
 #[test]
@@ -421,4 +439,359 @@ fn camera_three_retries_match_timing_and_off_cancels_pending_on() {
     media.camera_state(31,true).unwrap();next(&relay,|p|p.len()==29&&p[20]==7);media.camera_state(31,false).unwrap();next(&relay,|p|p.len()==29&&p[20]==8);
     let end=Instant::now()+Duration::from_millis(220);relay.set_read_timeout(Some(Duration::from_millis(25))).unwrap();let mut offs=1;
     while Instant::now()<end {if let Ok((n,_))=relay.recv_from(&mut buffer){if n==29 {assert_eq!(buffer[20],8);offs+=1;}}}assert_eq!(offs,3);media.stop(31).unwrap();
+}
+
+#[test]
+fn rtcp_sr_emits_receiver_report_with_lsr_dlsr_and_video_bye_never_ends_voice_call() {
+    let relay=fake();relay.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let info=info(&relay,None);let media=UdpMedia::new(config());let (tx,mut events)=mpsc::unbounded_channel();
+    media.start(41,&info,CallRole::Callee,options(false,false),tx).unwrap();media.send_init(41).unwrap();
+    let (init,client)=next(&relay,|p|p.len()>31&&p[..2]==[1,0x7e]);accept(&relay,&init,client,[1;4]);next(&relay,|p|p.len()==45);
+
+    // Send 2 peer audio RTP frames skipping seq=11 so cum_lost=1 and fraction>0
+    let mut crypto=Srtp::new(info.srtp_key.as_ref().unwrap()).unwrap();
+    for (seq,ts) in [(10u16,3200u32),(12,3840)] {
+        let rtp=wire::rtp(seq,ts,0x22222222,&[0xf8,0xff,0xfe],true,0);
+        let mut p=vec![4];p.extend(crypto.protect(&rtp).unwrap());relay.send_to(&p,client).unwrap();
+    }
+    // Send peer audio RTCP SR with known NTP timestamp so middle NTP = LSR
+    let sr_pkt=wire::rtcp(0x22222222,3840,2,6,[1;4],1700000000.25,false);
+    let expected_lsr=wire::parse_sr_middle_ntp(&sr_pkt[5..]).unwrap();
+    relay.send_to(&sr_pkt,client).unwrap();
+    wait_until(|| media.snapshot(41).unwrap().counters["rtp_rx"] == 2 && media.snapshot(41).unwrap().counters["rtcp_rx"] == 1);
+
+    // Wait for outgoing RTCP SR with RC=1 carrying Receiver Report block
+    let (rr,_)=next(&relay,|p|p[0]==5 && p.len()>=69 && (p[5]&0x1f)==1 && p[6]==200 && p[49..53]==expected_lsr.to_be_bytes());
+    assert_eq!(&rr[33..37],&0x22222222u32.to_be_bytes());
+    assert_eq!(&rr[38..41],&[0,0,1]); // cum_lost = 1
+    assert!(rr[37]>0); // fraction lost > 0
+    assert_eq!(&rr[49..53],&expected_lsr.to_be_bytes());
+
+    // Video RTCP BYE (0x0f) must NOT end voice call
+    let mut vbye=wire::rtcp(0x22222222,0,0,0,[1;4],1700000000.5,true);vbye[0]=15;
+    relay.send_to(&vbye,client).unwrap();
+    thread::sleep(Duration::from_millis(60));
+    let mut seen=Vec::new();while let Ok(ev)=events.try_recv(){seen.push(ev);}
+    assert!(!seen.contains(&MediaEvent::PeerEnded));
+    assert!(media.snapshot(41).is_some());
+
+    // Audio RTCP BYE (0x05) ends voice call
+    let abye=wire::rtcp(0x22222222,0,0,0,[1;4],1700000000.5,true);
+    relay.send_to(&abye,client).unwrap();
+    wait_until(||events.try_recv().is_ok_and(|e|e==MediaEvent::PeerEnded));
+    media.stop(41).unwrap();
+}
+
+#[test]
+fn non_public_and_excess_backup_relays_do_not_crash_start_and_primary_still_enforced() {
+    let primary=fake();let mut info=info(&primary,None);
+    for addr in ["10.0.0.1:4200","192.168.1.5:4200","[::ffff:1.1.1.1]:4200","[fc00::1]:4200","bad-addr"] {
+        info.backup_relays.push(RelayEndpoint {rtp_address:addr.into(),rtcp_address:addr.into()});
+    }
+    for port in 50001..=50018u16 {
+        let addr=format!("127.0.0.1:{port}");
+        info.backup_relays.push(RelayEndpoint {rtp_address:addr.clone(),rtcp_address:addr});
+    }
+    assert!(info.backup_relays.len()>15);
+    let media=UdpMedia::new(config());let (tx,_)=mpsc::unbounded_channel();
+    media.start(42,&info,CallRole::Callee,options(true,false),tx).unwrap();
+    media.send_init(42).unwrap();
+    let (init,client)=next(&primary,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&primary,&init,client,[3;4]);
+    next(&primary,|p|p.len()==45);
+    media.stop(42).unwrap();
+
+    // Non-public primary still fails Start
+    info.rtp_address="10.0.0.1:4200".into();info.rtcp_address="10.0.0.1:4201".into();
+    let (tx,_)=mpsc::unbounded_channel();
+    assert_eq!(media.start(42,&info,CallRole::Callee,options(true,false),tx),Err(MediaError::Start));
+}
+
+#[test]
+fn outgoing_caller_is_not_killed_by_dead_media_after_sync_answer() {
+    let relay=fake();let info=info(&relay,None);
+    let mut cfg=config();cfg.dead_media=Duration::from_millis(60);
+    let media=UdpMedia::new(cfg);let (tx,mut rx)=mpsc::unbounded_channel();
+    media.start(43,&info,CallRole::Caller,options(true,false),tx).unwrap();
+    media.send_init(43).unwrap();
+    let (init,client)=next(&relay,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&relay,&init,client,[4;4]);
+    media.mark_answered(43);
+    thread::sleep(Duration::from_millis(140));
+    assert!(rx.try_recv().is_err());
+    assert!(media.snapshot(43).is_some());
+    media.stop(43).unwrap();
+}
+
+#[test]
+fn audio_jitter_buffer_strips_padding_reorders_and_voice_hold_suppresses_silence_gap() {
+    let relay=fake();relay.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+    let info=info(&relay,None);
+    let mut cfg=config();cfg.voice_hold=Duration::from_millis(350);   // 350 (không phải 180): cửa sổ đo 100 ms bắt đầu khi LUỒNG TEST nhận gói thật, còn đồng hồ giữ chạy từ lúc gửi — máy nặng làm luồng test chậm >80 ms thì cửa sổ chạm hết hạn giữ (lỗi giả, đã gặp 2 lần ở b23/b31). Ngưỡng khẳng định (0 gói im lặng trong 100 ms) giữ nguyên.
+    let media=UdpMedia::new(cfg);let (tx,_)=mpsc::unbounded_channel();
+    media.start(44,&info,CallRole::Callee,options(false,false),tx).unwrap();
+    media.send_init(44).unwrap();
+    let (init,client)=next(&relay,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&relay,&init,client,[5;4]);next(&relay,|p|p.len()==45);
+
+    let token=media.snapshot(44).unwrap().audio_token.unwrap();
+    let mut out=media.subscribe_audio(&token).unwrap();
+
+    // Build 3 valid Opus frames; packet seq=1 carries RFC 3550 padding (P=1, 4 padding bytes)
+    let mut enc=opus::Encoder::new(16000,opus::Channels::Mono,opus::Application::Voip).unwrap();
+    let mut encoded=[0u8;256];
+    let n1=enc.encode(&[1000i16;320],&mut encoded).unwrap();
+    let mut rtp1=wire::rtp(1,320,0x22222222,&encoded[..n1],true,0);
+    rtp1[0]|=0x20;
+    rtp1.extend_from_slice(&[0xaa,0xbb,0xcc,4]);
+    let n2=enc.encode(&[2000i16;320],&mut encoded).unwrap();
+    let rtp2=wire::rtp(2,640,0x22222222,&encoded[..n2],true,0);
+    let n3=enc.encode(&[3000i16;320],&mut encoded).unwrap();
+    let rtp3=wire::rtp(3,960,0x22222222,&encoded[..n3],true,0);
+
+    let mut crypto=Srtp::new(info.srtp_key.as_ref().unwrap()).unwrap();
+    for pkt in [rtp1,rtp3,rtp2] {
+        let mut p=vec![4];p.extend(crypto.protect(&pkt).unwrap());relay.send_to(&p,client).unwrap();
+    }
+    wait_until(||media.snapshot(44).unwrap().counters["rtp_rx"]==3);
+    assert_eq!(media.snapshot(44).unwrap().counters["jitter_reordered"],1);
+    for _ in 0..3 {assert_eq!(out.try_recv().unwrap().len(),640);}
+
+    // Drain any prior silence frames, send 1 real PCM frame, verify hold suppresses silence for >90ms, then resumes
+    relay.set_nonblocking(true).unwrap();
+    let mut buf=[0u8;4096];while relay.recv_from(&mut buf).is_ok(){}
+    relay.set_nonblocking(false).unwrap();
+    let pcm:Vec<u8>=(0..320).flat_map(|i|(((i as f64*0.2).sin()*3000.0) as i16).to_le_bytes()).collect();
+    media.send_pcm(44,&pcm).unwrap();
+    let _=next(&relay,|p|p[0]==3 && p.len()>45);
+    let hold_check=Instant::now();
+    relay.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut early_audio=0usize;
+    while hold_check.elapsed()<Duration::from_millis(100) {
+        if let Ok((n,_))=relay.recv_from(&mut buf) {
+            if n>0&&buf[0]==3 {early_audio+=1;}
+        }
+    }
+    assert_eq!(early_audio,0,"voice_hold must suppress keepalive silence gap after real PCM");
+    relay.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let (resumed,_)=next(&relay,|p|p[0]==3);
+    assert_eq!(resumed[0],3);
+    media.stop(44).unwrap();
+}
+
+#[test]
+fn ping_cadence_slows_after_first_phone_packet() {
+    let relay=fake();let info=info(&relay,None);
+    let mut cfg=config();cfg.ping_interval=Duration::from_millis(20);cfg.connected_ping_interval=Duration::from_millis(140);
+    let media=UdpMedia::new(cfg);let (tx,_)=mpsc::unbounded_channel();
+    media.start(45,&info,CallRole::Callee,options(true,false),tx).unwrap();
+    media.send_init(45).unwrap();
+    let (init,client)=next(&relay,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&relay,&init,client,[6;4]);
+
+    let t0=Instant::now();let mut before=0usize;
+    relay.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+    let mut buf=[0u8;4096];
+    while t0.elapsed()<Duration::from_millis(110) {
+        if let Ok((n,_))=relay.recv_from(&mut buf) {if n==45{before+=1;}}
+    }
+    assert!(before>=3,"expected ~10Hz cadence before first media, got {before}");
+
+    phone(&relay,client,&info,false);
+    wait_until(||media.snapshot(45).unwrap().counters["rtp_rx"]==1);
+    relay.set_nonblocking(true).unwrap();while relay.recv_from(&mut buf).is_ok(){}
+    relay.set_nonblocking(false).unwrap();relay.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+
+    let t1=Instant::now();let mut after=0usize;
+    while t1.elapsed()<Duration::from_millis(210) {
+        if let Ok((n,_))=relay.recv_from(&mut buf) {if n==45{after+=1;}}
+    }
+    assert!(after<=2,"expected slowed connected cadence after first media, got {after}");
+    media.stop(45).unwrap();
+}
+
+#[test]
+fn pcm_queue_drains_without_filling_when_unheld_before_relay_session() {
+    let relay=fake();let info=info(&relay,None);
+    let media=UdpMedia::new(config());let (tx,_)=mpsc::unbounded_channel();
+    // Chưa gọi accept(): relays[0].session vẫn None trong khi hold_media=false.
+    media.start(101,&info,CallRole::Caller,options(false,false),tx).unwrap();
+    let batch=vec![7u8;640*40];
+    for _ in 0..4 {
+        media.send_pcm(101,&batch).unwrap();
+        thread::sleep(Duration::from_millis(30));
+    }
+    media.stop(101).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_mute_gain_survives_subsequent_mic_start() {
+    let relay=fake();let info=info(&relay,None);
+    let media=UdpMedia::new(config());let (tx,_)=mpsc::unbounded_channel();
+    media.start(102,&info,CallRole::Caller,options(false,false),tx).unwrap();
+    media.send_init(102).unwrap();
+    let (init,client)=next(&relay,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&relay,&init,client,[5;4]);
+
+    media.control(102,&MediaCommand {action:"gain".into(),target:"mic".into(),settings:json!({"mic_gain":0})}).unwrap();
+    media.control(102,&MediaCommand {action:"start".into(),target:"mic".into(),settings:json!({"mic_url":"test","mic_gain":0,"speaker_gain":0})}).unwrap();
+    media.control(102,&MediaCommand {action:"start".into(),target:"mic".into(),settings:json!({"mic_url":"test","mic_gain":120,"speaker_gain":0})}).unwrap();
+    let (mic_gain,speaker_gain)=media.with(102,|s|Ok((*s.mic_gain.lock().unwrap(),*s.speaker_gain.lock().unwrap()))).unwrap();
+    assert_eq!(mic_gain,0.0);
+    assert_eq!(speaker_gain,100.0);
+    media.stop(102).unwrap();
+}
+
+#[tokio::test]
+async fn allow_loopback_config_controls_local_media_sources_while_blocking_metadata() {
+    assert!(crate::calls::source::Source::parse("http://localhost:8090/mic",None,false).is_err());
+    assert!(crate::calls::source::Source::parse("http://localhost:8090/mic",None,true).is_ok());
+    assert!(crate::calls::source::Source::parse("http://169.254.169.254/latest/meta-data",None,true).is_err());
+
+    let relay_off=fake();let info_off=info(&relay_off,None);
+    let cfg_off=UdpConfig {allow_loopback:false,allow_loopback_relays:true,..config()};
+    let media_off=UdpMedia::new(cfg_off);let (tx1,_)=mpsc::unbounded_channel();
+    media_off.start(103,&info_off,CallRole::Caller,options(false,false),tx1).unwrap();
+    assert!(media_off.control(103,&MediaCommand {action:"start".into(),target:"mic".into(),settings:json!({"mic_url":"http://127.0.0.1:9999/mic"})}).is_err());
+    media_off.stop(103).unwrap();
+
+    let relay_on=fake();let info_on=info(&relay_on,None);
+    let cfg_on=UdpConfig {allow_loopback:true,allow_loopback_relays:true,..config()};
+    let media_on=UdpMedia::new(cfg_on);let (tx2,_)=mpsc::unbounded_channel();
+    media_on.start(104,&info_on,CallRole::Caller,options(false,false),tx2).unwrap();
+    assert!(media_on.control(104,&MediaCommand {action:"start".into(),target:"mic".into(),settings:json!({"mic_url":"http://127.0.0.1:9999/mic"})}).is_ok());
+    assert!(media_on.control(104,&MediaCommand {action:"start".into(),target:"mic".into(),settings:json!({"mic_url":"http://169.254.169.254/latest/meta-data"})}).is_err());
+    media_on.stop(104).unwrap();
+}
+
+#[test]
+fn b7_silent_relay_records_probe_tx_local_bind_family_and_zero_rx() {
+    let silent=fake();
+    let info=info(&silent,None);
+    let media=UdpMedia::new(config());
+    let (tx,_rx)=mpsc::unbounded_channel();
+    media.start(201,&info,CallRole::Callee,options(true,false),tx).unwrap();
+    media.send_init(201).unwrap();
+    wait_until(||media.diagnostics(201).is_some_and(|d|d["probe_tx"].as_u64().unwrap_or(0)>=21));
+    let live_diag=media.diagnostics(201).unwrap();
+    assert!(live_diag["probe_tx"].as_u64().unwrap()>=21);
+    assert_eq!(live_diag["setup_init_tx"],1);
+    assert_eq!(live_diag["type02_rx"],0);
+    assert_eq!(live_diag["unknown_rx"],0);
+    assert_eq!(live_diag["recv_errors"],0);
+    assert_eq!(live_diag["send_errors"],0);
+    assert_eq!(live_diag["rx_total"],0);
+    assert_eq!(live_diag["relay_addr_family"],json!(["v4"]));
+    let lb=live_diag["local_bind"].as_str().unwrap();
+    assert!(lb.starts_with("0.0.0.0:")&&lb.len()>8,"{lb}");
+    assert!(live_diag["bind_error"].is_null());
+    assert_eq!(live_diag["relays"][0]["family"],"v4");
+    assert!(live_diag["relays"][0]["probe_tx"].as_u64().unwrap()>=21);
+    media.stop(201).unwrap();
+    let stopped_diag=media.diagnostics(201).unwrap();
+    assert!(stopped_diag["probe_tx"].as_u64().unwrap()>=21);
+    let srtp_b64=base64::engine::general_purpose::STANDARD.encode(info.srtp_key.as_ref().unwrap());
+    let diag_text=stopped_diag.to_string();
+    for secret in [&info.token,&info.session_id,&info.rtp_address,&srtp_b64] {
+        assert!(!diag_text.contains(secret),"{secret} leaked in {diag_text}");
+    }
+}
+
+#[test]
+fn b7_type02_reply_selects_relay_and_tracks_unknown_and_counters() {
+    let relay=fake();
+    let info_ok=info(&relay,None);
+    let media=UdpMedia::new(config());
+    let (tx,_rx)=mpsc::unbounded_channel();
+    media.start(202,&info_ok,CallRole::Callee,options(true,false),tx).unwrap();
+    let sel_rx=media.relay_selected(202).unwrap();
+    media.send_init(202).unwrap();
+    let (init,client)=next(&relay,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&relay,&init,client,[7;4]);
+    relay.send_to(&[0x55,1,2,3],client).unwrap();
+    wait_until(||media.diagnostics(202).is_some_and(|d|d["type02_rx"].as_u64().unwrap_or(0)>=1&&d["unknown_rx"].as_u64().unwrap_or(0)>=1));
+    assert!(sel_rx.borrow().is_some());
+    let d_ok=media.diagnostics(202).unwrap();
+    assert!(d_ok["probe_tx"].as_u64().unwrap()>=21);
+    assert_eq!(d_ok["type02_rx"],1);
+    assert!(d_ok["unknown_rx"].as_u64().unwrap()>=1);
+    assert!(d_ok["rx_total"].as_u64().unwrap()>=2);
+    assert!(d_ok["bind_error"].is_null());
+    assert!(d_ok["local_bind"].as_str().unwrap().starts_with("0.0.0.0:"));
+    media.stop(202).unwrap();
+
+    // type-02 với call_id sai -> type02_rx==1 nhưng không chọn được relay
+    let bad_relay=fake();
+    let info_bad=info(&bad_relay,None);
+    let (tx2,_rx2)=mpsc::unbounded_channel();
+    media.start(203,&info_bad,CallRole::Callee,options(true,false),tx2).unwrap();
+    let sel_rx2=media.relay_selected(203).unwrap();
+    media.send_init(203).unwrap();
+    let (mut bad_init,client2)=next(&bad_relay,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    bad_init[21..25].copy_from_slice(&[9,9,9,9]);
+    accept(&bad_relay,&bad_init,client2,[8;4]);
+    wait_until(||media.diagnostics(203).is_some_and(|d|d["type02_rx"].as_u64().unwrap_or(0)>=1));
+    assert!(sel_rx2.borrow().is_none());
+    let d_bad=media.diagnostics(203).unwrap();
+    assert_eq!(d_bad["type02_rx"],1);
+    assert_eq!(d_bad["last_recv_error"],"type-02 rejected by parser");
+    media.stop(203).unwrap();
+}
+
+#[test]
+fn b7_bind_busy_port_records_bind_error_in_diagnostics_without_leaking_secrets() {
+    let occupant=UdpSocket::bind("0.0.0.0:0").unwrap();
+    let busy_port=occupant.local_addr().unwrap().port();
+    let relay=fake();
+    let info=info(&relay,None);
+    let mut cfg=config();
+    cfg.port=busy_port;
+    let media=UdpMedia::new(cfg);
+    let (tx,_rx)=mpsc::unbounded_channel();
+    assert_eq!(media.start(204,&info,CallRole::Callee,options(true,false),tx),Err(MediaError::Start));
+    let diag=media.diagnostics(204).unwrap();
+    assert_eq!(diag["bind_error"],"Address in use");
+    assert!(diag["local_bind"].is_null());
+    assert_eq!(diag["probe_tx"],0);
+    assert_eq!(diag["relay_addr_family"],json!(["v4"]));
+    let srtp_b64=base64::engine::general_purpose::STANDARD.encode(info.srtp_key.as_ref().unwrap());
+    let diag_text=diag.to_string();
+    for secret in [&info.token,&info.session_id,&info.rtp_address,&srtp_b64] {
+        assert!(!diag_text.contains(secret),"{secret} leaked in {diag_text}");
+    }
+}
+
+/// Mỗi điều kiện đầu vào làm media_start thất bại phải để lại LÝ DO riêng (trước đây đều là «media_start_failed» trơn, không biết cái nào sai).
+#[test]
+fn media_start_rejections_leave_a_specific_reason_in_the_diagnostics() {
+    let relay=fake();
+    let cases:Vec<(&str,Box<dyn Fn(&mut RelayInfo)>)>=vec![
+        ("thieu_local_session",Box::new(|i|i.local_session=None)),
+        ("token_khong_hop_le",Box::new(|i|i.token="khong+phai/base64url=".into())),
+        ("session_id_khong_hop_le",Box::new(|i|i.session_id="ngan".into())),
+        ("khoa_srtp_sai_do_dai",Box::new(|i|i.srtp_key=Some(vec![1;29]))),
+        ("codec_khong_phai_opus",Box::new(|i|i.codec="pcmu".into())),
+        ("rtp_address_sai",Box::new(|i|i.rtp_address="khong-phai-dia-chi".into())),
+    ];
+    for (why,mutate) in cases {
+        let media=UdpMedia::new(config());let (tx,_events)=mpsc::unbounded_channel();
+        let mut bad=info(&relay,None);mutate(&mut bad);
+        assert!(media.start(7,&bad,CallRole::Callee,options(false,false),tx).is_err(),"{why}");
+        let diag=media.diagnostics(7).unwrap_or_else(||panic!("không có chẩn đoán cho {why}"));
+        assert_eq!(diag["bind_error"],format!("khoi_dong_media:{why}"),"{why}: {diag}");
+    }
+}
+
+/// Độ trễ mic trình duyệt bị chặn: gửi dồn 5 giây âm thanh liên tục, hàng đợi không bao giờ vượt 160 ms, phần dư được đếm, không báo lỗi.
+#[test]
+fn browser_mic_backlog_is_bounded_to_160ms_and_never_errors() {
+    assert_eq!(browser_pcm_room(0,2),2);assert_eq!(browser_pcm_room(7,2),1,"chỉ còn chỗ cho 1 khung");assert_eq!(browser_pcm_room(8,5),0);assert_eq!(browser_pcm_room(100,5),0,"đã vượt: không nhận thêm, không tràn số");
+    let relay=fake();let info=info(&relay,None);let media=UdpMedia::new(config());let (tx,_events)=mpsc::unbounded_channel();
+    media.start(31,&info,CallRole::Callee,options(true,false),tx).unwrap();
+    // Gửi 250 khung (5 giây) mà KHÔNG ai rút: trước đây 100 khung nằm hàng đợi (2 s trễ), giờ tối đa 8.
+    for _ in 0..125 {assert!(media.send_pcm(31,&[1u8;1280]).is_ok(),"dư thì bỏ êm, không trả lỗi");}
+    let diag=media.snapshot(31).unwrap().counters;
+    assert_eq!(diag["mic_skipped"],250-8,"đúng 8 khung được giữ, còn lại đếm là bỏ: {diag}");
+    assert!(diag["mic_level_db"].is_number()&&diag["echo_blocked"].is_number(),"có chỉ số chẩn đoán mic: {diag}");
+    media.stop(31).unwrap();
 }

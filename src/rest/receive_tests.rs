@@ -33,6 +33,14 @@ async fn socket(State(state):State<FakeState>,upgrade:WebSocketUpgrade)->axum::r
 }
 async fn until(mut condition:impl FnMut()->bool){tokio::time::timeout(Duration::from_secs(5),async{while !condition(){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();}
 
+async fn next_sse_event<S,B,E>(stream:&mut S)->(String,Value) where S:futures_util::Stream<Item=Result<B,E>>+Unpin,B:AsRef<[u8]>,E:std::fmt::Debug {
+    let chunk=tokio::time::timeout(Duration::from_secs(3),stream.next()).await.unwrap().unwrap().unwrap();
+    let text=String::from_utf8(chunk.as_ref().to_vec()).unwrap();
+    let event=text.lines().find_map(|line|line.strip_prefix("event: ")).unwrap_or("").to_owned();
+    let data=text.lines().find_map(|line|line.strip_prefix("data: ")).unwrap();
+    (event,serde_json::from_str(data).unwrap())
+}
+
 #[tokio::test]
 async fn same_event_ws_and_both_polls_one_sqlite_row_one_webhook_one_sse_restart_and_logout() {
     let state=FakeState{armed:Arc::new(AtomicBool::new(false)),ready:Arc::new(AtomicUsize::new(0)),gate:Arc::new(Notify::new()),msg:Arc::new(AtomicUsize::new(0)),ctrl:Arc::new(AtomicUsize::new(0))};
@@ -64,6 +72,9 @@ async fn same_event_ws_and_both_polls_one_sqlite_row_one_webhook_one_sse_restart
     until(||crate::zalo::cursor::CursorStore::open(&root.0).load(crate::zalo::cursor::Channel::Ctrl,"fake-own").param().starts_with("fake-ctrl-cursor,")).await;
     let (_,_,history)=send(&app,"GET","/api/thread/fake-peer/history?count=1",&cookie,"").await;
     assert_eq!(history["returned"],1);assert_eq!(history["messages"][0]["id"],"fake-message-id");assert_eq!(history["source"],"db");
+    let (ev,seen)=next_sse_event(&mut stream).await;
+    assert_eq!((ev.as_str(),seen["type"].as_str(),seen["account"].as_str(),seen["thread_type"].as_str(),seen["thread_id"].as_str(),seen["unread"].as_u64()),( "mark_seen",Some("mark_seen"),Some("fake-own"),Some("user"),Some("fake-peer"),Some(0) ));
+    assert!(seen["at"].as_f64().is_some_and(|n|n>0.0));
     assert_eq!(send(&app,"GET","/api/thread/fake-peer/history?count=1001",&cookie,"").await.0,400);
     assert_eq!(send(&app,"GET","/api/thread/fake-peer/history?type=other",&cookie,"").await.0,400);
     assert_eq!(send(&app,"GET","/api/thread/fake-peer/updates?after=0",&cookie,"").await.2["has_new"],true);
@@ -103,4 +114,82 @@ async fn poll_stop_or_repeated_auth_invalidates_only_zalo_session_and_stops_work
         assert_eq!(send(&app,"GET","/api/app/status",&cookie,"").await.2["logged_in"],true);
         assert_eq!(hits.load(Ordering::Relaxed),if code==-69{1}else{2});
     }
+}
+
+#[tokio::test]
+async fn history_and_updates_emit_mark_seen_only_when_unread_changes_per_account() {
+    let armed=Arc::new(AtomicBool::new(false));
+    let sent=Arc::new(AtomicBool::new(false));
+    let gate=Arc::new(Notify::new());
+    let (a,s,g)=(armed.clone(),sent.clone(),gate.clone());
+    let upstream=FakeZalo::spawn(Router::new().route("/poll/",get(move ||{
+        let (a,s,g)=(a.clone(),s.clone(),g.clone());
+        async move {
+            while !a.load(Ordering::Acquire) { tokio::select!{_=g.notified()=>(),_=tokio::time::sleep(Duration::from_millis(10))=>()} }
+            let mut data=if !s.swap(true,Ordering::AcqRel) {
+                json!({"groupMsgs":[{"msgId":"g1","uidFrom":"peer-2","dName":"Ban B","idTo":"grp-1","content":"chao nhom","ts":1700000001000i64}]})
+            } else {
+                json!({})
+            };
+            data["lastActionId"]=json!("c1");
+            Json(envelope(&data))
+        }
+    }))).await;
+
+    let root=Fixture::new();
+    let store=crate::store::Store::open(&root.0,"one").unwrap();
+    store.record("user","peer-1",&json!({
+        "id":"m1","sender_id":"peer-1","sender_name":"Nguoi Gui","text":"xin chao","time":1700000000.0,"is_self":false,
+        "raw":{"msgId":"m1","uidFrom":"peer-1","idTo":"one","ts":1700000000}
+    })).unwrap();
+    drop(store);
+
+    let extra=crate::accounts::Accounts::open(&root.0,None).prepare_additional("two").unwrap();
+    let s_one:Session=serde_json::from_value(json!({
+        "uid":"one","zpw_sek":"fake-cookie-one","zpw_enk":fake_key(),"device_id":"device-one","client":"pc",
+        "poll_msg_urls":[format!("http://{}/poll",upstream.addr)]
+    })).unwrap();
+    let s_two:Session=serde_json::from_value(json!({
+        "uid":"two","zpw_sek":"fake-cookie-two","zpw_enk":fake_key(),"device_id":"device-two","client":"pc"
+    })).unwrap();
+    SessionStore::new(&root.0).save(&s_one).unwrap();
+    SessionStore::new(&extra).save(&s_two).unwrap();
+
+    let app=router_with_endpoints(
+        root.config(&[("ZALO_PC_WS","0"),("ZALO_PC_CONTACTS_WARM_DELAY_MS","60000")]).unwrap(),
+        ZaloEndpoints::loopback(upstream.addr),
+    );
+    let cookie=login_ok(&app).await;
+
+    let r1=app.clone().oneshot(Request::builder().uri("/api/events?account=one").header("Cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+    let r2=app.clone().oneshot(Request::builder().uri("/api/events?account=two").header("Cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!((r1.status().as_u16(),r2.status().as_u16()),(200,200));
+    let (mut s1,mut s2)=(r1.into_body().into_data_stream(),r2.into_body().into_data_stream());
+    assert!(String::from_utf8(s1.next().await.unwrap().unwrap().to_vec()).unwrap().contains("retry: 2000"));
+    assert!(String::from_utf8(s2.next().await.unwrap().unwrap().to_vec()).unwrap().contains("retry: 2000"));
+
+    // 1) Đọc lịch sử lần đầu khi còn tin chưa đọc -> phát mark_seen đúng cho tài khoản "one".
+    let (code,_,hist)=send(&app,"GET","/api/thread/peer-1/history?account=one",&cookie,"").await;
+    assert_eq!((code,hist["returned"].as_u64()),(200,Some(1)));
+    let (ev,seen)=next_sse_event(&mut s1).await;
+    assert_eq!((ev.as_str(),seen["type"].as_str(),seen["account"].as_str(),seen["thread_type"].as_str(),seen["thread_id"].as_str(),seen["unread"].as_u64()),("mark_seen",Some("mark_seen"),Some("one"),Some("user"),Some("peer-1"),Some(0)));
+    assert!(seen["at"].as_f64().is_some_and(|n|n>0.0));
+    assert!(tokio::time::timeout(Duration::from_millis(80),s2.next()).await.is_err());
+
+    // 2) Đọc lại history / updates khi đã đọc rồi -> không phát trùng mark_seen.
+    assert_eq!(send(&app,"GET","/api/thread/peer-1/history?account=one",&cookie,"").await.0,200);
+    assert_eq!(send(&app,"GET","/api/thread/peer-1/updates?account=one&after=0",&cookie,"").await.0,200);
+    assert!(tokio::time::timeout(Duration::from_millis(80),s1.next()).await.is_err());
+
+    // 3) Có tin nhóm mới tới qua poll -> gọi /updates đánh dấu đã đọc và phát mark_seen cho group.
+    armed.store(true,Ordering::Release);
+    gate.notify_waiters();
+    let (ev_msg,msg_ev)=next_sse_event(&mut s1).await;
+    assert_eq!((ev_msg.as_str(),msg_ev["thread_type"].as_str(),msg_ev["thread_id"].as_str()),("message",Some("group"),Some("grp-1")));
+    let (code,_,upd)=send(&app,"GET","/api/thread/grp-1/updates?type=group&account=one&after=0",&cookie,"").await;
+    assert_eq!((code,upd["has_new"].as_bool()),(200,Some(true)));
+    let (ev_grp,seen_grp)=next_sse_event(&mut s1).await;
+    assert_eq!((ev_grp.as_str(),seen_grp["type"].as_str(),seen_grp["account"].as_str(),seen_grp["thread_type"].as_str(),seen_grp["thread_id"].as_str(),seen_grp["unread"].as_u64()),("mark_seen",Some("mark_seen"),Some("one"),Some("group"),Some("grp-1"),Some(0)));
+    assert!(seen_grp["at"].as_f64().is_some_and(|n|n>0.0));
+    assert!(tokio::time::timeout(Duration::from_millis(80),s2.next()).await.is_err());
 }

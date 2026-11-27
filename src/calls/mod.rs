@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub mod media;
+pub(crate) mod browser_cam;
 pub(crate) mod account_media;
 pub mod service;
 pub mod answer_mode;

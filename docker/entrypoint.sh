@@ -61,8 +61,56 @@ if [ -f "$OPTIONS_FILE" ] && [ -r "$OPTIONS_FILE" ] && command -v jq >/dev/null 
   fi
 fi
 
+# Add-on Home Assistant (có options.json): bật Ingress như bản Python (docker-entrypoint.py `_apply_addon_extras`).
+if [ -f "$OPTIONS_FILE" ] && [ -z "${ZALO_PC_INGRESS:-}" ]; then
+  export ZALO_PC_INGRESS=1
+fi
+
+LOGIN_INFO_NAME="THONG-TIN-DANG-NHAP.txt"
+DATA_DIR="${ZALO_PC_DATA_DIR:-/data}"
+
+# Không đặt tài khoản app ⇒ TỰ SINH như Python (`_auto_credentials`): biến rỗng = chưa đặt; có HASH hoặc đủ USER+PASSWORD thì giữ nguyên.
+# Mật khẩu lưu ở THONG-TIN-DANG-NHAP.txt (0600) để khởi động lại không đổi; in ra log đúng một lần lúc sinh.
+auto_credentials() {
+  [ -n "${ZALO_PC_APP_PASSWORD_HASH:-}" ] && return 0
+  local user="${ZALO_PC_APP_USER:-}" password="${ZALO_PC_APP_PASSWORD:-}"
+  if [ -n "$user" ] && [ -n "$password" ]; then return 0; fi
+  user="${user:-admin}"
+  local info="$DATA_DIR/$LOGIN_INFO_NAME" generated=""
+  if [ -z "$password" ]; then
+    if [ -r "$info" ]; then
+      password="$(sed -n 's/^Mat khau: //p' "$info" | head -n1)"
+    fi
+    if [ -z "$password" ]; then
+      password="$(head -c 24 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n' | head -c 16)"
+      generated=1
+      if mkdir -p "$DATA_DIR" 2>/dev/null && (umask 077; printf 'Ten dang nhap: %s\nMat khau: %s\n' "$user" "$password" > "$info") 2>/dev/null; then :; else
+        echo "entrypoint: khong luu duoc $info" >&2
+      fi
+    fi
+  fi
+  export ZALO_PC_APP_USER="$user" ZALO_PC_APP_PASSWORD="$password"
+  if [ -n "$generated" ]; then
+    echo "Zalo RS: khong dat ZALO_PC_APP_USER/PASSWORD nen TU SINH tai khoan app: $user / $password (luu o $info; doi duoc trong WebUI hoac dich vu HA)"
+  fi
+}
+auto_credentials
+
 if [ "$#" -eq 0 ]; then
   set -- serve
+fi
+
+# Khởi động bằng root để chown thư mục dữ liệu (ổ gắn từ máy chủ thường thuộc root) rồi HẠ QUYỀN xuống user zalo như Python (`_fix_data_dir`,
+# `_drop_privileges`): chỉ chown chính thư mục (không đệ quy) và chỉ khi khác chủ; chown lỗi (ổ chỉ đọc) chỉ cảnh báo, máy chủ sẽ báo rõ nếu không ghi được.
+if [ "$(id -u)" = "0" ]; then
+  mkdir -p "$DATA_DIR" 2>/dev/null || echo "entrypoint: khong tao duoc $DATA_DIR" >&2
+  if [ "$(stat -c %u:%g "$DATA_DIR" 2>/dev/null)" != "10001:10001" ]; then
+    chown 10001:10001 "$DATA_DIR" 2>/dev/null || echo "entrypoint: khong chown duoc $DATA_DIR" >&2
+  fi
+  if command -v setpriv >/dev/null 2>&1; then
+    exec setpriv --reuid=10001 --regid=10001 --clear-groups -- zalo-rs "$@"
+  fi
+  echo "entrypoint: thieu setpriv, chay bang root" >&2
 fi
 
 exec zalo-rs "$@"

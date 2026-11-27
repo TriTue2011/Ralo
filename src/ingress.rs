@@ -1,9 +1,68 @@
 use std::{collections::HashMap, sync::{Arc,Mutex}, time::{Duration,Instant}};
 use serde_json::{Value,json};
-use crate::{auth, events::EventHub, store::{self,Store,first}, webhooks::Webhooks, zalo::cursor::text};
+use crate::{auth, events::EventHub, store::{self,Store,first}, webhooks::Webhooks, zalo::{contacts::{ContactBook, is_valid_display_name, placeholder_for}, cursor::text}};
 
 pub fn parsed(value: &Value) -> Value {
     value.as_str().and_then(|s|serde_json::from_str(s).ok()).unwrap_or_else(||value.clone())
+}
+
+/// Chữ giữ chỗ của tin hệ thống (chat.py `_PLACEHOLDER_TEXT`).
+fn placeholder_text(msg_type: &str) -> Option<&'static str> {
+    match msg_type { "chat.sticker" => Some("[Sticker]"), "chat.undo" => Some("Một tin nhắn đã được thu hồi"), _ => None }
+}
+
+/// Chữ hiển thị cho tin hệ thống theo mẫu `params.msg` của Zalo («%1$s tạo cuộc bình chọn mới: %2$s»); "" nếu không phải (không đoán).
+/// Port nguyên văn `_system_text` của chat.py: %1$s = người thực hiện (dName), %2$s = đối tượng (câu hỏi/tên nhóm/…).
+pub fn system_text(msg_type: &str, content: &Value, item: &Value) -> String {
+    if let Some(t) = placeholder_text(msg_type) { return t.to_owned(); }
+    let params = parsed(&content["params"]);
+    let Some(msg) = params.get("msg").filter(|m| m.is_object()) else { return String::new(); };
+    let template = ["vi","en"].iter().filter_map(|k| msg.get(*k).and_then(Value::as_str)).find(|s| !s.is_empty()).map(str::to_owned)
+        .or_else(|| msg.as_object().into_iter().flat_map(|o| o.values()).filter_map(Value::as_str).find(|s| !s.is_empty()).map(str::to_owned))
+        .unwrap_or_default();
+    if template.is_empty() { return String::new(); }
+    let actor = [text(&params["dName"]), text(&item["dName"])].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "Ai đó".into());
+    let object = ["question","groupName","title","name","text"].iter().map(|k| text(&params[*k])).find(|s| !s.is_empty()).unwrap_or_default();
+    template.replace("%1$s", &actor).replace("%2$s", &object).trim().to_owned()
+}
+
+/// Bản ghi cuộc gọi Zalo tự tạo: `chat.recommended` + content {action: «recommened.calltime»|«recommened.misscall», params{callId, duration, isCaller}}.
+/// `title` của Zalo chỉ là chữ giữ chỗ «sendBubbleMessage»; chữ hiển thị do CLIENT dựng từ action + duration (port `call_record_info`).
+pub fn call_record_info(msg_type: &str, content: &Value) -> Option<Value> {
+    if msg_type != "chat.recommended" || !content.is_object() { return None; }
+    let action = text(&content["action"]);
+    if action != "recommened.calltime" && action != "recommened.misscall" { return None; }
+    let params = parsed(&content["params"]);
+    let missed = action == "recommened.misscall";
+    let duration = params["duration"].as_i64().or_else(|| text(&params["duration"]).parse::<i64>().ok()).unwrap_or(0).max(0);
+    let label = if missed { "Cuộc gọi nhỡ".to_owned() } else if duration > 0 { format!("Cuộc gọi · {}:{:02}", duration / 60, duration % 60) } else { "Cuộc gọi".to_owned() };
+    Some(json!({"call_id":text(&params["callId"]),"duration":duration,"missed":missed,"is_caller":params["isCaller"].as_bool().unwrap_or(false)
+        || text(&params["isCaller"]) == "1" || text(&params["isCaller"]).eq_ignore_ascii_case("true"),"text":label}))
+}
+
+/// (poll_id, câu hỏi) của tin bình chọn `group.poll` (port `_poll_ref`).
+pub fn poll_ref(msg_type: &str, content: &Value) -> (String, String) {
+    if msg_type != "group.poll" || !content.is_object() { return (String::new(), String::new()); }
+    let params = parsed(&content["params"]);
+    let id = text(&params["pollId"]);
+    if id.is_empty() { return (String::new(), String::new()); }
+    (id, text(&params["question"]))
+}
+
+/// Tin đã lưu TRƯỚC khi app biết loại tin hệ thống (chữ giữ chỗ «sendBubbleMessage», chữ rỗng): tính lại từ `raw` (port `_heal` của message_store.py).
+pub fn heal(message: &Value, own: &str) -> Value {
+    let kind = message["kind"].as_str().unwrap_or("text");
+    if kind != "text" && kind != "system" { return message.clone(); }
+    let placeholder = message["text"] == "sendBubbleMessage";
+    if (!text(&message["text"]).is_empty() && !placeholder) || (kind == "system" && !placeholder) { return message.clone(); }
+    let raw = &message["raw"];
+    if !raw.is_object() { return message.clone(); }
+    let key = if message["thread_type"] == "group" { "groupMsgs" } else { "msgs" };
+    let data = json!({ key: [raw.clone()] });
+    match messages(&data, own).into_iter().next() {
+        Some(n) if n["kind"] == "system" => { let mut out = message.clone(); out["text"] = n["text"].clone(); out["kind"] = json!("system"); out["call_record"] = n["call_record"].clone(); out }
+        _ => message.clone(),
+    }
 }
 
 pub fn messages(data: &Value, own: &str) -> Vec<Value> {
@@ -36,16 +95,43 @@ pub fn messages(data: &Value, own: &str) -> Vec<Value> {
             }
             if msg_type=="chat.undo" { text_value="Một tin nhắn đã được thu hồi".into(); }
             if msg_type=="chat.sticker" && text_value.is_empty() { text_value="[Sticker]".into(); }
+            // Bản ghi cuộc gọi (chat.recommended): chữ do CLIENT dựng («Cuộc gọi nhỡ», «Cuộc gọi · 1:02»), KHÔNG dùng `title` giữ chỗ «sendBubbleMessage».
+            let content_dict=if content.is_object(){content.clone()}else{json!({})};
+            let call_record=call_record_info(&msg_type,&content_dict);
+            let mut message_kind=message_kind;
+            if let Some(record)=&call_record { message_kind="system"; text_value=text(&record["text"]); }
+            // Tin hệ thống khác (bình chọn mới, đổi tên nhóm…): theo mẫu params.msg; không có chữ + không đoán thì giữ nguyên.
+            if text_value.is_empty() && message_kind=="text" {
+                let sys=if content.is_object()||placeholder_text(&msg_type).is_some(){system_text(&msg_type,&content_dict,&raw)}else{String::new()};
+                if !sys.is_empty() { text_value=sys; message_kind="system"; }
+            }
+            let (poll_id,poll_question)=if message_kind=="system" { poll_ref(&msg_type,&content_dict) } else { (String::new(),String::new()) };
+            // Chủ đề trò chuyện (chat.sync.theme, mã 29 trên điện thoại): dòng thông báo + thông tin chủ đề để tự áp hình nền (xem theme_sync.rs).
+            let theme=if msg_type=="chat.sync.theme" { crate::theme_sync::parse(&content) } else { None };
+            if theme.is_some() && text_value.is_empty() { text_value="Đã đổi chủ đề trò chuyện".into(); message_kind="system"; }
             let ts=first(&raw,&["timestamp","createdAt","time","sentAt","ts"]).parse::<f64>().ok().filter(|n|n.is_finite());
             let time=ts.map(|n|if n>1e12 { (n/1000.0) as i64 } else { n as i64 });
             let is_self=!sender.is_empty() && sender==own;
             let url=first(content,&["href"]); let url=if url.is_empty() { first(&raw,&["fileUrl","file_url","href"]) } else { url };
+            let thumb=first(content,&["thumb"]); let thumb=if thumb.is_empty() { first(&raw,&["thumbUrl","thumb"]) } else { thumb };
+            // Trả lời trích dẫn (raw["quote"], khớp TQuote thật của Zalo — ownerId/globalMsgId/cliMsgId/msg) và nhắc tên (raw["mentions"],
+            // khớp TMention — uid/pos/len/type) đi THẲNG trong gói gửi về từ Zalo, không phải tự dựng: chỉ cần trích ra cho web dùng
+            // (quoteBlock()/renderText() ở app.js vốn đã chờ đúng hai trường này, chỉ chưa ai cấp dữ liệu).
+            let quote=&raw["quote"];
+            let reply_to=if quote.is_object() { json!({
+                "owner":text(&quote["ownerId"]),"text":text(&quote["msg"]),
+                "global_msg_id":text(&quote["globalMsgId"]),"client_id":first(quote,&["cliMsgId","cliMsgID"]),
+            }) } else { Value::Null };
+            let mentions=if raw["mentions"].is_array() { raw["mentions"].clone() } else { Value::Null };
             let msg=json!({"id":first(&raw,&["msgId","msgID","messageId","cliMsgId","cliMsgID","id","msg_id"]),
                 "client_id":first(&raw,&["cliMsgId","cliMsgID"]),"global_msg_id":text(&raw["globalMsgId"]),
                 "sender_id":sender,"sender_name":text(&raw["dName"]),"text":text_value,"time":time,"kind":message_kind,
                 "file_name":file_name,"file_url":if url.is_empty(){Value::Null}else{json!(url)},
+                "thumb_url":if thumb.is_empty(){Value::Null}else{json!(thumb)},
                 "file_size":params.get("fileSize").cloned().unwrap_or(Value::Null),"file_ext":file_ext,
                 "file_checksum":params.get("checksum").cloned().unwrap_or(Value::Null),"f_type":params.get("fType").cloned().unwrap_or(Value::Null),
+                "poll_id":poll_id,"poll_question":poll_question,"theme":theme.unwrap_or(Value::Null),"call_record":call_record.clone().unwrap_or(Value::Null),
+                "reply_to":reply_to,"mentions":mentions,
                 "direction":if is_self{"out"}else{"in"},"is_self":is_self,"thread_type":kind,"thread_id":thread,"raw":raw});
             out.push(msg);
         }
@@ -63,12 +149,16 @@ pub struct Ingress {
     call_service: Mutex<Option<Arc<crate::calls::service::CallService>>>,
     // None: chưa lấy được danh bạ. Không khẳng định người lạ trong trạng thái này.
     pub friends: Mutex<Option<std::collections::HashSet<String>>>,
+    contacts: Mutex<Option<Arc<ContactBook>>>,
+    receipts: Mutex<Option<tokio::sync::mpsc::Sender<(String,String,Value)>>>,
 }
 
 impl Ingress {
+    /// Mã tài khoản Zalo của luồng nhận này (dùng để phát sự kiện đúng tài khoản).
+    pub fn account(&self) -> &str { &self.own }
     pub fn new(store: Arc<Store>,events: Arc<EventHub>,hooks: Arc<Webhooks>,own: String) -> Self {
         Self {store,events,hooks,own,files:Arc::new(crate::zalo::file_async::FileAsync::default()),gate:tokio::sync::Mutex::new(()),seen:Mutex::new(HashMap::new()),
-            call_service:Mutex::new(None),friends:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
+            call_service:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),receipts:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
     }
     pub(crate) fn with_reactions(mut self, dir: &std::path::Path) -> Self {
         self.reactions = Arc::new(crate::zalo::reaction::Reactions::open(dir, &self.own));
@@ -79,6 +169,23 @@ impl Ingress {
         self
     }
     pub fn set_call_service(&self, service:Arc<crate::calls::service::CallService>) { *self.call_service.lock().unwrap()=Some(service); }
+    pub fn set_receipts(&self, sender: tokio::sync::mpsc::Sender<(String,String,Value)>) { *self.receipts.lock().unwrap()=Some(sender); }
+    pub fn set_contacts(&self, book:Arc<ContactBook>) { *self.contacts.lock().unwrap()=Some(book); }
+    pub fn contacts_ready(&self) -> bool {
+        self.friends.lock().unwrap().is_some() || self.contacts.lock().unwrap().as_ref().is_some_and(|book|book.ready())
+    }
+    pub fn contact_status(&self, kind: &str, thread: &str) -> &'static str {
+        if kind == "group" { return "group"; }
+        if thread.is_empty() { return "unknown"; }
+        if let Some(book) = self.contacts.lock().unwrap().as_ref()
+            && book.ready() {
+            return book.contact_status(kind, thread, &self.own);
+        }
+        if let Some(ids) = self.friends.lock().unwrap().as_ref() {
+            return if thread == self.own || ids.contains(thread) { "friend" } else { "stranger" };
+        }
+        "unknown"
+    }
     fn known(&self,key: &str) -> bool {
         self.seen.lock().unwrap().get(key).is_some_and(|t|t.elapsed()<Duration::from_secs(120))
     }
@@ -88,16 +195,34 @@ impl Ingress {
         seen.insert(key,Instant::now());
     }
     pub fn stranger(&self,kind: &str,thread: &str) -> bool {
-        kind=="user" && thread!=self.own && self.friends.lock().unwrap().as_ref().is_some_and(|ids|!ids.contains(thread))
+        self.contact_status(kind, thread) == "stranger"
     }
 
     pub async fn handle(&self,data: Value) -> Result<usize,store::Error> {
+        self.handle_from(data, "ingress").await
+    }
+
+    pub async fn handle_from(&self,data: Value, via: &str) -> Result<usize,store::Error> {
         self.files.handle(&data);
         let call_service=self.call_service.lock().unwrap().clone();
-        if let Some(service)=call_service { service.handle_batch(&data); }
+        if let Some(service)=call_service { service.handle_batch_from(&data, via); }
         let _gate=self.gate.lock().await;
+        let book=self.contacts.lock().unwrap().clone();
         let mut count=0;
-        for msg in messages(&data,&self.own) {
+        for mut msg in messages(&data,&self.own) {
+            if msg["is_self"] != true {
+                let sid = text(&msg["sender_id"]);
+                let cur_name = text(&msg["sender_name"]);
+                if is_valid_display_name(&cur_name, &sid) {
+                    if let Some(b) = &book {
+                        b.remember_profile(&sid, &cur_name);
+                    }
+                } else if let Some(b) = &book {
+                    msg["sender_name"] = json!(b.display_name("user", &sid, &self.own, &cur_name));
+                } else {
+                    msg["sender_name"] = json!(placeholder_for("user", self.contact_status("user", &sid)));
+                }
+            }
             let kind=text(&msg["thread_type"]); let thread=text(&msg["thread_id"]);
             let digest=auth::digest(&format!("{kind}|{thread}|{}|{}",store::dedup_key(&msg),text(&msg["raw"]["msgType"])));
             if self.known(&digest) { continue; }
@@ -113,17 +238,31 @@ impl Ingress {
             if !changed.is_empty(){self.events.publish_for(&self.own,json!({"type":if msg["raw"]["msgType"]=="chat.delete"{"delete"}else{"recall"},"thread_type":kind,"thread_id":thread,"msg_ids":changed,"at":auth::now()}));}
             if !fresh { continue; }
             count+=1;
+            // Chủ đề mới của hội thoại: tải ảnh (chỉ từ máy chủ ảnh Zalo) và đặt làm hình nền, rồi báo trình duyệt tải lại hình nền ngay.
+            if msg["theme"].is_object() {
+                let (dir,events,own,k,t,info)=(self.store.dir().to_path_buf(),self.events.clone(),self.own.clone(),kind.clone(),thread.clone(),msg["theme"].clone());
+                tokio::spawn(async move {
+                    if let Ok(true)=crate::theme_sync::apply(&dir,&k,&t,&info).await { events.publish_for(&own,json!({"type":"wallpaper","thread_type":k,"thread_id":t})); }
+                });
+            }
             if let Some(sender) = &self.file_downloads
                 && let Some(file) = crate::zalo::file_inbox::Attachment::from_message(&kind, &thread, &text(&msg["id"]), msg.clone())
-                && file.auto_download() {
+                && file.auto_download(&self.store.retention()) {
                 let _ = sender.try_send(file);
             }
-            let stranger=self.stranger(&kind,&thread);
-            self.events.publish_for(&self.own,json!({"type":"message","thread_type":kind,"thread_id":thread,"msg":msg,"stranger":stranger,"received_at":auth::now()}));
-            if msg["is_self"]!=true {
+            // «Đã nhận» như Zalo PC / bản Python (_ReceiptBatcher): tin đến từ người khác, có đủ msgId + cliMsgId. ZALO_PC_AUTO_DELIVERED=0 tắt.
+            if msg["is_self"]!=true && (msg["raw"]["msgId"].is_string() || msg["raw"]["msgId"].is_number()) && !msg["raw"]["cliMsgId"].is_null()
+                && std::env::var("ZALO_PC_AUTO_DELIVERED").map_or(true,|v|v!="0") {
+                if let Some(tx)=self.receipts.lock().unwrap().as_ref() { let _=tx.try_send((kind.clone(),thread.clone(),msg["raw"].clone())); }
+            }
+            let contact_status = self.contact_status(&kind, &thread);
+            let stranger = contact_status == "stranger";
+            self.events.publish_for(&self.own,json!({"type":"message","thread_type":kind,"thread_id":thread,"msg":msg,"stranger":stranger,"contact_status":contact_status,"received_at":auth::now()}));
+            // Bản ghi cuộc gọi đã có sự kiện call.*; đẩy sang HA sẽ khiến trợ lý AI «trả lời» nó (server.py:2334 của bản Python).
+            if msg["is_self"]!=true && msg["call_record"].is_null() {
                 let mut payload=json!({"event":"message","type":"message.received","account_id":self.own,"account":self.own,"sent_at":auth::now() as u64,
                     "thread_id":thread,"thread_type":if kind=="group"{1}else{0},"sender_id":msg["sender_id"],"message_id":msg["id"],
-                    "content":msg["text"],"is_self":false,"sender_name":msg["sender_name"],"zalo_time":msg["time"],"received_at":auth::now(),"is_stranger":stranger,"kind":msg["kind"]});
+                    "content":msg["text"],"is_self":false,"sender_name":msg["sender_name"],"zalo_time":msg["time"],"received_at":auth::now(),"is_stranger":stranger,"contact_status":contact_status,"kind":msg["kind"]});
                 for (from,to) in [("cliMsgId","cli_msg_id"),("uidFrom","uid_from"),("ts","msg_ts"),("msgType","zalo_msg_type")] {
                     if !msg["raw"][from].is_null() { payload[to]=json!(text(&msg["raw"][from])); }
                 }
@@ -132,6 +271,7 @@ impl Ingress {
                 self.hooks.enqueue("message",payload);
             }
         }
+        if count>0 { eprintln!("[tin] {} nhận {count} tin mới (tài khoản {})", auth::now() as u64, self.own); }
         for ctrl in data["controls"].as_array().into_iter().flatten() {
             let content=&ctrl["content"];
             if content["act_type"] == "voice2text" {
@@ -197,6 +337,104 @@ mod tests {
         assert_eq!(msgs[1]["thread_id"],"fake-page");assert_eq!(msgs[2]["thread_type"],"group"); assert_eq!(msgs[2]["file_name"],"fake-file.txt");
     }
 
+    fn call_record(action: &str, duration: i64) -> Value {
+        json!({"msgs":[{"uidFrom":"fake-peer","idTo":"fake-own","msgId":"rec-1","msgType":"chat.recommended","ts":1700000000,
+            "content":{"action":action,"title":"sendBubbleMessage","params":json!({"callId":"1304883739","calltype":0,"duration":duration,"isCaller":0}).to_string()}}]})
+    }
+
+    /// Bản ghi cuộc gọi (chat.recommended) KHÔNG hiện chữ giữ chỗ «sendBubbleMessage» (chủ máy 22/11: WebUI hiện chữ thô + AI của HA trả lời nó).
+    #[test]
+    fn call_records_show_client_built_text_not_the_placeholder_title() {
+        let missed = messages(&call_record("recommened.misscall", 0), "fake-own").remove(0);
+        assert_eq!((missed["kind"].as_str(), missed["text"].as_str()), (Some("system"), Some("Cuộc gọi nhỡ")), "{missed}");
+        assert_eq!(missed["call_record"]["missed"], true);
+        assert_eq!(missed["call_record"]["call_id"], "1304883739");
+        let done = messages(&call_record("recommened.calltime", 62), "fake-own").remove(0);
+        assert_eq!((done["kind"].as_str(), done["text"].as_str()), (Some("system"), Some("Cuộc gọi · 1:02")), "{done}");
+        let short = messages(&call_record("recommened.calltime", 0), "fake-own").remove(0);
+        assert_eq!(short["text"], "Cuộc gọi");
+        // Hành động lạ ⇒ không đoán: vẫn là tin thường với chữ của Zalo.
+        let other = messages(&call_record("recommened.khac", 5), "fake-own").remove(0);
+        assert_eq!((other["kind"].as_str(), other["call_record"].is_null()), (Some("text"), true));
+    }
+
+    #[test]
+    fn system_messages_use_the_params_msg_template_and_polls_expose_their_id() {
+        let data = json!({"groupMsgs":[
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"p1","msgType":"group.poll","dName":"An","content":{"params":
+                json!({"msg":{"vi":"%1$s tạo cuộc bình chọn mới: %2$s","en":"%1$s created a poll: %2$s"},"question":"Ăn gì?","pollId":"9"}).to_string()}},
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"p2","msgType":"group.undo-x","content":{"params":json!({"msg":{"en":"Only English %1$s"},"dName":"Bình"}).to_string()}},
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"p3","msgType":"chat.sticker","content":{}},
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"p4","content":{"msg":"tin thường"}},
+        ]});
+        let msgs = messages(&data, "fake-own");
+        assert_eq!((msgs[0]["kind"].as_str(), msgs[0]["text"].as_str()), (Some("system"), Some("An tạo cuộc bình chọn mới: Ăn gì?")), "{}", msgs[0]);
+        assert_eq!((msgs[0]["poll_id"].as_str(), msgs[0]["poll_question"].as_str()), (Some("9"), Some("Ăn gì?")));
+        assert_eq!((msgs[1]["kind"].as_str(), msgs[1]["text"].as_str()), (Some("system"), Some("Only English Bình")));
+        assert_eq!((msgs[2]["kind"].as_str(), msgs[2]["text"].as_str()), (Some("system"), Some("[Sticker]")));
+        assert_eq!((msgs[3]["kind"].as_str(), msgs[3]["text"].as_str()), (Some("text"), Some("tin thường")), "tin thường không bị đổi");
+    }
+
+    /// quote/mentions đi THẲNG trong gói Zalo thật (khớp TQuote/TMention của zca-js) — chỉ cần trích ra làm reply_to/mentions
+    /// cho web, không tự dựng field lạ. Tin không trả lời/không nhắc tên thì cả hai phải là null, không phải mảng/object rỗng.
+    #[test]
+    fn quote_and_mentions_pass_through_from_the_raw_zalo_packet() {
+        let data = json!({"groupMsgs":[
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"m1","dName":"An","content":{"msg":"@Bình xem cái này"},
+                "mentions":[{"uid":"fake-binh","pos":0,"len":5,"type":0}],
+                "quote":{"ownerId":"fake-binh","globalMsgId":"g9","cliMsgId":"c9","msg":"Tin gốc","cliMsgType":1,"ts":1,"attach":"","fromD":"","ttl":0}},
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"m2","content":{"msg":"không trả lời ai"}},
+        ]});
+        let msgs = messages(&data, "fake-own");
+        assert_eq!(msgs[0]["mentions"], json!([{"uid":"fake-binh","pos":0,"len":5,"type":0}]));
+        assert_eq!(msgs[0]["reply_to"], json!({"owner":"fake-binh","text":"Tin gốc","global_msg_id":"g9","client_id":"c9"}));
+        assert!(msgs[1]["mentions"].is_null(), "{}", msgs[1]);
+        assert!(msgs[1]["reply_to"].is_null(), "{}", msgs[1]);
+    }
+
+    /// Tin đã LƯU trước khi app biết loại tin này («sendBubbleMessage» trong kho): đọc lại phải tự sửa, kể cả bản xem trước của danh sách hội thoại.
+    #[test]
+    fn stored_placeholder_messages_heal_on_read_including_the_thread_preview() {
+        let root = crate::test_support::Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let mut old = messages(&call_record("recommened.misscall", 0), "fake-own").remove(0);
+        old["kind"] = json!("text"); old["text"] = json!("sendBubbleMessage"); old["call_record"] = Value::Null;      // dạng đã lưu bởi bản cũ
+        store.record("user", "fake-peer", &old).unwrap();
+        let (history, _) = store.history("user", "fake-peer", 10, 0, None).unwrap();
+        assert_eq!((history[0]["kind"].as_str(), history[0]["text"].as_str()), (Some("system"), Some("Cuộc gọi nhỡ")), "{}", history[0]);
+        let threads = store.threads().unwrap();
+        assert_eq!(threads[0]["last_text"], "Cuộc gọi nhỡ", "bản xem trước hội thoại cũng phải sửa");
+        // Tin thường không bị đụng.
+        let plain = json!({"id":"x","kind":"text","text":"xin chào","thread_type":"user","raw":{}});
+        assert_eq!(heal(&plain, "fake-own"), plain);
+    }
+
+    /// Bản ghi cuộc gọi vẫn tới WebUI (sự kiện «message») nhưng KHÔNG đẩy sang HA qua webhook (nếu không trợ lý AI «trả lời» nó).
+    #[tokio::test]
+    async fn call_records_reach_the_ui_but_not_the_home_assistant_webhook() {
+        use axum::{Json, Router, routing::post};
+        use crate::test_support::{FakeZalo, Fixture};
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec = received.clone();
+        let sink = FakeZalo::spawn(Router::new().route("/hook", post(move |Json(body): Json<Value>| {
+            let rec = rec.clone();
+            async move { rec.lock().unwrap().push(body); Json(json!({"ok":true})) }
+        }))).await;
+        let root = Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(EventHub::default()); let sub = hub.subscribe(None).unwrap();
+        let hooks = Webhooks::open(&root.0, &json!({"message_webhook_url": format!("http://{}/hook", sink.addr)}));
+        let ingress = Ingress::new(store, hub, hooks, "fake-own".into());
+        ingress.handle(call_record("recommened.misscall", 0)).await.unwrap();
+        let event = sub.next().await;
+        assert_eq!((event["type"].as_str(), event["msg"]["text"].as_str()), (Some("message"), Some("Cuộc gọi nhỡ")), "{event}");
+        ingress.handle(json!({"msgs":[{"uidFrom":"fake-peer","idTo":"fake-own","msgId":"normal-1","content":"xin chào","ts":1700000001}]})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let bodies = received.lock().unwrap().clone();
+        assert!(bodies.iter().all(|b| b["content"] != "Cuộc gọi nhỡ" && b["zalo_msg_type"] != "chat.recommended"), "bản ghi cuộc gọi bị đẩy sang HA: {bodies:?}");
+        assert!(bodies.iter().any(|b| b["content"] == "xin chào"), "tin thường vẫn phải tới HA: {bodies:?}");
+    }
+
     #[tokio::test]
     async fn recall_delete_control_and_reaction_dedup_preserve_python_events() {
         let root=crate::test_support::Fixture::new();let store=Arc::new(Store::open(&root.0,"fake-own").unwrap());
@@ -216,5 +454,85 @@ mod tests {
         for _ in 0..3{ingress.handle(controls.clone()).await.unwrap();}
         assert_eq!(sub.next().await["type"],"group_event");assert_eq!(sub.next().await["type"],"reaction");
         assert!(tokio::time::timeout(Duration::from_millis(30),sub.next()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn message_webhook_carries_real_contact_status_friend_stranger_group_and_unknown() {
+        use axum::{Json, Router, routing::post};
+        use crate::test_support::{FakeZalo, Fixture};
+
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec = received.clone();
+        let sink = FakeZalo::spawn(Router::new().route("/hook", post(move |Json(body): Json<Value>| {
+            let rec = rec.clone();
+            async move { rec.lock().unwrap().push(body); Json(json!({"ok":true})) }
+        }))).await;
+
+        let root = Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({"message_webhook_url": format!("http://{}/hook", sink.addr)}));
+        let ingress = Ingress::new(store, hub, hooks, "fake-own".into());
+        let book = Arc::new(ContactBook::default());
+        ingress.set_contacts(book.clone());
+
+        // Chưa nạp danh bạ -> "unknown"
+        ingress.handle(json!({"msgs":[{"msgId":"m0","uidFrom":"fake-u0","idTo":"fake-own","content":"hi0","ts":1700000001}]})).await.unwrap();
+        // Nạp danh bạ gồm friend và group
+        book.update_contacts(&json!({
+            "friends": {"rows": [{"id": "fake-friend", "name": "Ban Be A"}]},
+            "groups": {"rows": [{"id": "fake-group", "name": "Nhom Chung"}]}
+        }));
+        ingress.handle(json!({
+            "msgs": [
+                {"msgId":"m1","uidFrom":"fake-friend","idTo":"fake-own","content":"hi1","ts":1700000002},
+                {"msgId":"m2","uidFrom":"fake-stranger","idTo":"fake-own","content":"hi2","ts":1700000003}
+            ],
+            "groupMsgs": [
+                {"msgId":"m3","uidFrom":"fake-friend","idTo":"fake-group","content":"hi3","ts":1700000004}
+            ]
+        })).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while received.lock().unwrap().len() < 4 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+
+        let payloads = received.lock().unwrap();
+        assert_eq!(payloads[0]["contact_status"], "unknown");
+        assert_eq!(payloads[0]["sender_name"], "Người dùng Zalo");
+        assert_eq!(payloads[1]["contact_status"], "friend");
+        assert_eq!(payloads[1]["sender_name"], "Ban Be A");
+        assert_eq!(payloads[2]["contact_status"], "stranger");
+        assert_eq!(payloads[2]["sender_name"], "Người lạ");
+        assert_eq!(payloads[3]["contact_status"], "group");
+        drop(payloads);
+
+        book.remember_profile("fake-stranger", "Khach La Mau");
+        ingress.handle(json!({
+            "msgs": [{"msgId":"m4","uidFrom":"fake-stranger","idTo":"fake-own","content":"hi4","ts":1700000005}]
+        })).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while received.lock().unwrap().len() < 5 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        assert_eq!(received.lock().unwrap()[4]["sender_name"], "Khach La Mau");
+    }
+
+    #[tokio::test]
+    async fn receipts_channel_is_bounded_and_drops_on_full() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let events = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store, events, hooks, "fake-own".into());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        ingress.set_receipts(tx);
+
+        ingress.handle(json!({"msgs":[{"msgId":"m1","cliMsgId":101,"uidFrom":"sender1","idTo":"fake-own","content":"c1","ts":1700000001}]})).await.unwrap();
+        ingress.handle(json!({"msgs":[{"msgId":"m2","cliMsgId":102,"uidFrom":"sender2","idTo":"fake-own","content":"c2","ts":1700000002}]})).await.unwrap();
+
+        let rec1 = rx.recv().await.unwrap();
+        assert_eq!(rec1.0, "user");
+        assert_eq!(rec1.1, "sender1");
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -116,10 +116,18 @@ async fn multipart_rest_file_via_ctrl_poll_photo_dimensions_album_and_video(){
     let session=session(json!({"poll_ctl_urls":[format!("http://{}/ctrl",server.addr)]}));write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session).unwrap()).unwrap();
     let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(server.addr));let cookie=login_ok(&app).await;
     let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-peer/sendfile",&[],Some(("fake.txt","text/plain",b"fake-content")))).await.unwrap();
-    assert_eq!(result.0,200);assert_eq!(result.1["message"]["kind"],"file");assert_eq!(state.calls.lock().unwrap().last().unwrap().1["ttl"],86400000);
+    assert_eq!(result.0,200);assert_eq!(result.1["message"]["kind"],"file");assert_eq!(result.1["message"]["file_url"],*state.event_url.lock().unwrap());assert_eq!(state.calls.lock().unwrap().last().unwrap().1["ttl"],86400000);
     let mut png=b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();png.extend(640u32.to_be_bytes());png.extend(360u32.to_be_bytes());
     let result=upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","photo"),("type","group"),("ttl","1000"),("desc","fake-caption"),("groupLayoutId","fake-album"),("totalItemInGroup","2"),("isGroupLayout","1"),("idInGroup","0")],Some(("fake.png","image/png",&png))).await;
     assert_eq!(result.0,200);let wire=state.calls.lock().unwrap().last().unwrap().1.clone();assert_eq!(wire["width"],640);assert_eq!(wire["height"],360);assert_eq!(wire["groupLayoutId"],"fake-album");assert_eq!(wire["ttl"],1000);
+    // Automation HA (vd. zalo_call.send_video) không biết kích thước/thời lượng video thật, chỉ gửi tệp — gateway phải tự đo
+    // bằng ffprobe như đường chuyển tiếp tệp nhận được, nếu không Zalo từ chối gửi (error_code=114 "Tham số không hợp lệ").
+    let real_mp4=tokio::process::Command::new("ffmpeg").args(["-hide_banner","-loglevel","error","-threads","1",
+        "-f","lavfi","-i","color=c=black:s=64x48:r=5","-t","0.4","-an","-c:v","mpeg4",
+        "-movflags","frag_keyframe+empty_moov","-f","mp4","pipe:1"]).output().await.unwrap().stdout;
+    let result=tokio::time::timeout(Duration::from_secs(10),upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","video"),("type","group"),("ttl","1000")],Some(("real.mp4","video/mp4",real_mp4.as_slice())))).await.unwrap();
+    assert_eq!(result.0,200);let info:Value=serde_json::from_str(state.calls.lock().unwrap().last().unwrap().1["msgInfo"].as_str().unwrap()).unwrap();
+    assert_eq!(info["width"],64);assert_eq!(info["height"],48);assert!(info["duration"].as_u64().is_some_and(|d|(300..=500).contains(&d)),"duration tu do thuc: {info}");
     let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","video"),("type","group"),("ttl","1000"),("width","320"),("height","240"),("duration","1200")],Some(("fake.mp4","video/mp4",b"fake-synthetic-video")))).await.unwrap();
     assert_eq!(result.0,200);let wire=state.calls.lock().unwrap().last().unwrap().1.clone();assert_eq!(wire["msgType"],5);assert!(wire["clientId"].is_string());let info:Value=serde_json::from_str(wire["msgInfo"].as_str().unwrap()).unwrap();assert_eq!(info["width"],320);assert_eq!(info["duration"],1200);
     assert_eq!(send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2["messages"].as_array().unwrap().len(),1);
@@ -160,7 +168,7 @@ async fn voice_rest_envelope_ttl_and_local_storage(){
     let (server,state)=fake_media(None,true,false).await;let root=Fixture::new();let session=session(json!({"poll_ctl_urls":[format!("http://{}/ctrl",server.addr)]}));
     write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session).unwrap()).unwrap();let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(server.addr));let cookie=login_ok(&app).await;
     let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-peer/sendvoice",&[],Some(("fake.aac","audio/aac",&aac)))).await.unwrap();
-    assert_eq!(result.0,200);assert_eq!(result.1["converted_to_aac"],false);assert!(result.1["voice_url"].is_string());assert!(result.1["note"].is_string());assert_eq!(result.1["message"]["kind"],"voice");assert_eq!(result.1.as_object().unwrap().len(),7);
+    assert_eq!(result.0,200);assert_eq!(result.1["converted_to_aac"],false);assert!(result.1["voice_url"].is_string());assert_eq!(result.1["message"]["file_url"],result.1["voice_url"]);assert!(result.1["note"].is_string());assert_eq!(result.1["message"]["kind"],"voice");assert_eq!(result.1.as_object().unwrap().len(),7);
     assert_eq!(state.calls.lock().unwrap().last().unwrap().1["ttl"],86400000);assert_eq!(send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2["messages"].as_array().unwrap().len(),1);
     send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
 }

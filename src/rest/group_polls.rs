@@ -67,7 +67,7 @@ impl Poll {
     }
 }
 
-async fn load(chat: &Chat, id: &str) -> Result<(Group, Vec<Poll>), Response> {
+async fn load(chat: &Chat, book: &crate::zalo::contacts::ContactBook, id: &str) -> Result<(Group, Vec<Poll>), Response> {
     let data = chat.request(true, GROUP, "/api/group/getmg", json!({"grids":[id],"avatar_size":160,
         "member_avatar_size":160,"mpage":1,"mcount":50,"imei":chat.device()})).await
         .map_err(|e| send::bad(&e.to_string()))?;
@@ -77,14 +77,22 @@ async fn load(chat: &Chat, id: &str) -> Result<(Group, Vec<Poll>), Response> {
     }
     let named: Vec<_> = array(&g["currentMems"]).iter().filter_map(|m| {
         let id = text(&m["id"]);
-        (!id.is_empty()).then(|| (id, first(m, &["dName", "zaloName", "id"])))
+        (!id.is_empty()).then(|| {
+            let name = first(m, &["dName", "zaloName"]);
+            let name = if !name.is_empty() && name != id { name } else { book.name("user", &id).unwrap_or_else(|| id.clone()) };
+            (id, name)
+        })
     }).collect();
     let names: HashMap<_, _> = named.iter().map(|(id, name)| (id.as_str(), name.as_str())).collect();
     let ids = array(&g["memberIds"]);
     let members = if ids.is_empty() { named.clone() } else {
         ids.iter().map(|member| {
             let id = text(member);
-            let name = names.get(id.as_str()).copied().unwrap_or(&id).to_owned();
+            let name = names.get(id.as_str())
+                .filter(|n| !n.is_empty() && **n != id.as_str())
+                .map(|n| (*n).to_owned())
+                .or_else(|| book.name("user", &id))
+                .unwrap_or_else(|| id.clone());
             (id, name)
         }).collect()
     };
@@ -168,7 +176,7 @@ fn validate_id(id: &str) -> Result<(), Response> {
 pub(super) async fn polls(State(app): State<Arc<App>>, Path(id): Path<String>, request: Request) -> Response {
     let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(response) => return response };
     if let Err(response) = validate_id(&id) { return response; }
-    match load(&receive.chat, &id).await {
+    match load(&receive.chat, &receive.contacts.book(), &id).await {
         Ok((group, polls)) => Json(json!({"group":{"name":group.name,"members":group.members.len(),
             "total":group.total,"complete":group.complete},"polls":polls.iter().map(Poll::summary).collect::<Vec<_>>()})).into_response(),
         Err(response) => response,
@@ -192,7 +200,7 @@ pub(super) async fn non_voters(State(app): State<Arc<App>>, Path(id): Path<Strin
         body["poll_ids"] = json!(ids);
         body
     } else { match send::body(request).await { Ok(body) => body, Err(response) => return response } };
-    match load(&receive.chat, &id).await.and_then(|(group, polls)| filters(&polls, &body, &group, &receive.chat.own())) {
+    match load(&receive.chat, &receive.contacts.book(), &id).await.and_then(|(group, polls)| filters(&polls, &body, &group, &receive.chat.own())) {
         Ok(value) => Json(value).into_response(), Err(response) => response,
     }
 }
@@ -202,7 +210,7 @@ pub(super) async fn remove_members(State(app): State<Arc<App>>, Path(id): Path<S
     if let Err(response) = validate_id(&id) { return response; }
     let body = match send::body(request).await { Ok(body) => body, Err(response) => return response };
     let chat = &receive.chat;
-    let (group, polls) = match load(chat, &id).await { Ok(value) => value, Err(response) => return response };
+    let (group, polls) = match load(chat, &receive.contacts.book(), &id).await { Ok(value) => value, Err(response) => return response };
     let result = match filters(&polls, &body, &group, &chat.own()) { Ok(value) => value, Err(response) => return response };
     if body["confirm"] != true { return send::bad("Cần confirm: true để xoá thành viên (không hoàn tác được)"); }
     if !group.complete { return send::bad("Danh sách thành viên của nhóm chưa đủ (nhóm lớn): không xoá theo danh sách thiếu"); }

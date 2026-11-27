@@ -5,10 +5,19 @@ use serde_json::{Value,json};
 pub fn defaults()->Value {json!({"mic_url":"","mic_format":"auto","camera_url":"","speaker_url":"","echo_guard":false,
     "mic_gain":0,"speaker_gain":0,"echo_delay_min_ms":null,"echo_delay_max_ms":null,"echo_ratio":null,
     "video":{"width":640,"height":360,"fps":15,"bitrate_kbps":300},"auto_mic":true,"auto_video_on_request":false,"auto_video_delay":0})}
+pub fn defaults_personal()->Value {json!({"mic_url":"browser","mic_format":"auto","camera_url":"browser","speaker_url":"","echo_guard":false,
+    "mic_gain":0,"speaker_gain":0,"echo_delay_min_ms":null,"echo_delay_max_ms":null,"echo_ratio":null,
+    "video":{"width":640,"height":360,"fps":15,"bitrate_kbps":300},"auto_mic":false,"auto_video_on_request":false,"auto_video_delay":0})}
 pub fn number(value:&Value)->Option<f64> {value.as_f64().or_else(||value.as_str()?.parse().ok()).filter(|n|n.is_finite())}
 pub fn valid_source(raw:&str,speaker:bool)->bool {
     if raw.is_empty(){return true;}
-    if !speaker&&(raw=="test"||(raw.starts_with('/')&&!raw.contains("..")&&!raw.contains(['\n','\r','\0']))){return true;}
+    if !speaker&&(raw=="test"||raw=="browser"||(raw.starts_with('/')&&!raw.contains("..")&&!raw.contains(['\n','\r','\0']))){return true;}
+    if raw.chars().any(char::is_whitespace)||raw.contains('\0'){return false;}
+    reqwest::Url::parse(raw).ok().is_some_and(|u|u.host_str().is_some()&&if speaker{matches!(u.scheme(),"http"|"https")}else{matches!(u.scheme(),"http"|"https"|"rtsp"|"rtsps"|"rtmp"|"rtmps")})
+}
+pub fn valid_source_personal(raw:&str,speaker:bool)->bool {
+    if raw.is_empty(){return true;}
+    if !speaker&&raw=="browser"{return true;}
     if raw.chars().any(char::is_whitespace)||raw.contains('\0'){return false;}
     reqwest::Url::parse(raw).ok().is_some_and(|u|u.host_str().is_some()&&if speaker{matches!(u.scheme(),"http"|"https")}else{matches!(u.scheme(),"http"|"https"|"rtsp"|"rtsps"|"rtmp"|"rtmps")})
 }
@@ -33,12 +42,16 @@ pub fn public(mut data:Value)->Value {
     for key in ["mic_url","camera_url","speaker_url"]{data[key]=json!(mask_url(data[key].as_str().unwrap_or("")));}data
 }
 pub fn merge(data:&mut Value,patch:&Value)->Result<(),String> {
+    merge_mode(data, patch, false)
+}
+pub fn merge_mode(data:&mut Value,patch:&Value,personal:bool)->Result<(),String> {
     if !patch.is_object(){return Err("thieu noi dung".into());}
     for key in ["mic_url","camera_url","speaker_url"] {
         if let Some(val)=patch.get(key) {
             let val=if val.is_null(){""}else{val.as_str().ok_or_else(||format!("{key} phai la chuoi"))?}.trim();
             if val.contains("***@")||val.contains("=***"){continue;}
-            if !valid_source(val,key=="speaker_url"){return Err(if key=="speaker_url"{"speaker_url phai la URL http(s)".into()}else{format!("{key} khong hop le")});}
+            let valid = if personal { valid_source_personal(val, key=="speaker_url") } else { valid_source(val, key=="speaker_url") };
+            if !valid {return Err(if key=="speaker_url"{"speaker_url phai la URL http(s)".into()}else{format!("{key} khong hop le")});}
             data[key]=json!(val);
         }
     }
@@ -75,23 +88,41 @@ pub fn merge(data:&mut Value,patch:&Value)->Result<(),String> {
         }
     }Ok(())
 }
-pub struct Devices {path:PathBuf,sets:Mutex<Value>,ha_path:PathBuf,ha:Mutex<Value>}
+pub struct Devices {path:PathBuf,sets:Mutex<Value>,ha_path:PathBuf,ha:Mutex<Value>,pub personal_mode:bool}
 impl Devices {
     pub fn open(dir:&Path)->Self {
-        let path=dir.join("devices.json");let mut sets=json!({"version":2,"web":defaults(),"pc":defaults()});
+        Self::open_mode(dir, false)
+    }
+    pub fn open_mode(dir:&Path, personal_mode:bool)->Self {
+        let path=dir.join("devices.json");
+        let initial_def = if personal_mode { defaults_personal() } else { defaults() };
+        let mut sets=json!({"version":2,"web":initial_def.clone(),"pc":initial_def});
         if let Some(raw)=std::fs::read(&path).ok().and_then(|v|serde_json::from_slice::<Value>(&v).ok()).filter(Value::is_object) {
             for client in ["web","pc"] {
                 let patch=if raw["version"]==2{&raw[client]}else{&raw};
                 // A malformed individual field must not discard the other legacy settings.
                 if let Some(obj)=patch.as_object(){
-                    for (key,val) in obj {if matches!(key.as_str(),"echo_delay_min_ms"|"echo_delay_max_ms"){continue;}let mut one=json!({});one[key]=val.clone();let _=merge(&mut sets[client],&one);}
-                    let mut window=json!({});for key in ["echo_delay_min_ms","echo_delay_max_ms"]{if let Some(value)=obj.get(key){window[key]=value.clone();}}
-                    let _=merge(&mut sets[client],&window);
+                    for (key,val) in obj {
+                        if matches!(key.as_str(),"echo_delay_min_ms"|"echo_delay_max_ms"){continue;}
+                        let mut one=json!({});
+                        one[key]=val.clone();
+                        let _=merge_mode(&mut sets[client],&one,personal_mode);
+                    }
+                    let mut window=json!({});
+                    for key in ["echo_delay_min_ms","echo_delay_max_ms"]{
+                        if let Some(value)=obj.get(key){window[key]=value.clone();}
+                    }
+                    let _=merge_mode(&mut sets[client],&window,personal_mode);
                 }
             }
         }
-        let ha_path=dir.join("ha_devices.json");let ha=std::fs::read(&ha_path).ok().and_then(|v|serde_json::from_slice::<Value>(&v).ok()).map(|v|filter_catalog(&v)).unwrap_or_else(||json!({"mic":[],"speaker":[],"camera":[]}));
-        Self {path,sets:Mutex::new(sets),ha_path,ha:Mutex::new(ha)}
+        let ha_path=dir.join("ha_devices.json");
+        let ha=if personal_mode {
+            json!({"mic":[],"speaker":[],"camera":[]})
+        } else {
+            std::fs::read(&ha_path).ok().and_then(|v|serde_json::from_slice::<Value>(&v).ok()).map(|v|filter_catalog(&v)).unwrap_or_else(||json!({"mic":[],"speaker":[],"camera":[]}))
+        };
+        Self {path,sets:Mutex::new(sets),ha_path,ha:Mutex::new(ha),personal_mode}
     }
     pub fn which<'a>(active:&'a str,client:Option<&'a str>)->Result<&'a str,&'static str>{
         let client=client.filter(|v|!v.is_empty()).unwrap_or(active);
@@ -100,19 +131,24 @@ impl Devices {
     pub fn get(&self,client:&str)->Value {self.sets.lock().unwrap()[client].clone()}
     pub fn public_all(&self,active:&str)->Value {json!({"active":active,"web":public(self.get("web")),"pc":public(self.get("pc"))})}
     pub fn update(&self,client:&str,patch:&Value)->Result<Value,String> {
-        let mut sets=self.sets.lock().unwrap();let mut next=sets.clone();merge(&mut next[client],patch)?;
+        let mut sets=self.sets.lock().unwrap();let mut next=sets.clone();merge_mode(&mut next[client],patch,self.personal_mode)?;
         crate::storage::write_private_atomic(&self.path,&serde_json::to_vec(&next).unwrap()).map_err(|_|"khong_luu_duoc_thiet_bi")?;
         *sets=next;Ok(public(sets[client].clone()))
     }
     pub fn replace_ha(&self,body:&Value)->Result<usize,&'static str> {
+        if self.personal_mode { return Err("che_do_may_ca_nhan_khong_dung_ha"); }
         if !body.is_object(){return Err("thieu noi dung");}
         if ["mic","speaker","camera"].iter().any(|k|body.get(*k).is_some_and(|v|!v.is_null()&&!v.is_array())){return Err("danh_sach_thiet_bi_khong_hop_le");}
         let mut ha=self.ha.lock().unwrap();let next=filter_catalog(body);
         crate::storage::write_private_atomic(&self.ha_path,&serde_json::to_vec(&next).unwrap()).map_err(|_|"khong_luu_duoc_thiet_bi")?;
         let count=["mic","speaker","camera"].iter().map(|k|next[*k].as_array().unwrap().len()).sum();*ha=next;Ok(count)
     }
-    pub fn lookup(&self,kind:&str,id:&str)->Option<Value>{self.ha.lock().unwrap()[kind].as_array()?.iter().find(|v|v["id"]==id).cloned()}
+    pub fn lookup(&self,kind:&str,id:&str)->Option<Value>{
+        if self.personal_mode { return None; }
+        self.ha.lock().unwrap()[kind].as_array()?.iter().find(|v|v["id"]==id).cloned()
+    }
     pub fn catalog(&self)->Value {
+        if self.personal_mode { return json!({"mic":[],"speaker":[],"camera":[]}); }
         let ha=self.ha.lock().unwrap();let mut out=json!({});
         for kind in ["mic","speaker","camera"]{out[kind]=json!(ha[kind].as_array().unwrap().iter().map(|v|json!({"id":v["id"],"name":v["name"]})).collect::<Vec<_>>());}out
     }
@@ -150,5 +186,27 @@ mod tests {
         let restarted=Devices::open(&root.0);assert_eq!(restarted.get("pc"),before);assert!(restarted.lookup("mic","sensor.fake").is_some());
         use std::os::unix::fs::PermissionsExt;
         for file in ["devices.json","ha_devices.json"]{assert_eq!(std::fs::metadata(root.0.join(file)).unwrap().permissions().mode()&0o777,0o600);}
+    }
+
+    #[test]
+    fn personal_mode_devices_behavior() {
+        let root = crate::test_support::Fixture::new();
+        let devices = Devices::open_mode(&root.0, true);
+        assert!(devices.personal_mode);
+
+        let pc = devices.get("pc");
+        assert_eq!(pc["mic_url"], "browser");
+        assert_eq!(pc["camera_url"], "browser");
+        assert_eq!(pc["auto_mic"], false);
+        assert_eq!(pc["auto_video_on_request"], false);
+
+        assert_eq!(devices.catalog(), json!({"mic":[],"speaker":[],"camera":[]}));
+        assert!(devices.replace_ha(&json!({"mic":[]})).is_err());
+        assert!(devices.lookup("mic", "sensor.fake").is_none());
+
+        assert!(devices.update("pc", &json!({"mic_url":"browser"})).is_ok());
+        assert!(devices.update("pc", &json!({"mic_url":"http://127.0.0.1:8080/audio"})).is_ok());
+        assert!(devices.update("pc", &json!({"mic_url":"/dev/audio"})).is_err());
+        assert!(devices.update("pc", &json!({"mic_url":"test"})).is_err());
     }
 }

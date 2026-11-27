@@ -20,7 +20,7 @@
   };
   try { const t = localStorage.getItem("zalo-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* riêng tư */ }
 
-  const S = { call: null, cm: { mic: false, speaker: false, video: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false };
+  const S = { call: null, friends: [], groups: [], cm: { mic: false, speaker: false, video: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false };
   const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra" };
   const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
   let toastT = null;
@@ -31,7 +31,36 @@
     try { return await r.json(); } catch (e) { return { error: "HTTP " + r.status }; }
   }
   const fmtDur = (s) => { s = Math.max(0, Math.floor(s)); const m = Math.floor(s / 60); return String(m).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
-  const peerName = (a) => a.peer || a.name || String(a.thread_id || "");
+  const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Zalo", "Nhóm Zalo"]);
+  const isRealName = (v, id) => {
+    const s = String(v == null ? "" : v).trim();
+    return !!s && s !== String(id || "") && !NAME_PLACEHOLDERS.has(s);
+  };
+  const placeholderName = (type, stranger) => (type === "group" ? "Nhóm Zalo" : stranger ? "Người lạ" : "Người dùng Zalo");
+  const contactName = (a) => {
+    const tid = String((a && a.thread_id) || "");
+    const list = a && a.type === "group" ? S.groups : S.friends;
+    const hit = (list || []).find((r) => String(r.id) === tid);
+    return (hit && isRealName(hit.name, tid)) ? String(hit.name).trim() : "";
+  };
+  const peerName = (a) => {
+    const tid = String((a && a.thread_id) || "");
+    if (a && isRealName(a.peer, tid)) return String(a.peer).trim();
+    const fromContacts = contactName(a);
+    if (fromContacts) return fromContacts;
+    if (a && isRealName(a.name, tid)) return String(a.name).trim();
+    return placeholderName(a && a.type, Boolean(a && a.contact_status === "stranger"));
+  };
+  async function loadContacts() {
+    try {
+      const d = await api("/api/contacts", "GET");
+      if (d && !d.error) {
+        S.friends = (d.friends && d.friends.rows) || [];
+        S.groups = (d.groups && d.groups.rows) || [];
+        if (S.call) render();
+      }
+    } catch (e) { /* thử lại sau */ }
+  }
 
   // ---- hình đối tác: luồng liên tục, tự chuyển sang ảnh mới nhất nếu luồng không lên (proxy/tunnel gom bộ đệm) ----
   function startVideo(a) {
@@ -74,8 +103,9 @@
   function opsReady(a) { return S.cm.id === String(a.call_id) && S.cm.loaded && !!a.media && !a.media.settling && (mediaConnected(a) || performance.now() - (S.cm.t0 || 0) > CONNECT_FALLBACK_MS); }
   function applyCm(r) {
     const on = (x) => !!x && x.alive !== false && !x.idle;      // bộ gửi im lặng chỉ giữ luồng, không phải mic đang bật
+    const normGain = (v) => v == null ? 100 : (Number.isFinite(Number(v)) ? Number(v) : 100);
     S.cm = Object.assign(S.cm, { mic: on(r.mic), speaker: on(r.speaker), video: on(r.video) });
-    if (r.gain && typeof r.gain === "object") S.cm.gain = { mic: Number(r.gain.mic) || 0, speaker: Number(r.gain.speaker) || 0 };
+    if (r.gain && typeof r.gain === "object") S.cm.gain = { mic: normGain(r.gain.mic), speaker: normGain(r.gain.speaker) };
     renderPanel();
   }
   async function toggleMedia(target) {
@@ -144,12 +174,18 @@
     renderPanel();
   }
   async function loadCalls() {
-    try { const d = await api("/api/calls", "GET"); if (d.error) return; S.call = d.active || null; render(); } catch (e) { /* mạng: lần sau */ }
+    try {
+      const d = await api("/api/calls", "GET");
+      if (d.error) return;
+      S.call = d.active || null;
+      if (S.call && !S.friends.length && !S.groups.length) await loadContacts();
+      else render();
+    } catch (e) { /* mạng: lần sau */ }
   }
   $("cw-vbox").addEventListener("click", () => $("cw-vbox").classList.toggle("fill"));
   setInterval(() => { const a = S.call; if (a) { const since = (a.answered_at || a.started_at); $("cw-tm").textContent = (a.status === "answered" || a.answered_at) ? fmtDur(Date.now() / 1000 - since) : ""; } }, 1000);
   setInterval(loadCalls, 1500);
   setInterval(() => { const a = S.call; if (a && (a.status === "answered" || a.answered_at)) refreshMedia(); }, 3000);
-  loadCalls();
-  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, render, loadCalls, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm });   // chỉ để kiểm thử giao diện (jsdom)
+  loadContacts(); loadCalls();
+  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm });   // chỉ để kiểm thử giao diện (jsdom)
 })();

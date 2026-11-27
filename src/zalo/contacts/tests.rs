@@ -150,3 +150,33 @@ async fn profile_lookup_has_a_deadline_and_the_cache_never_exceeds_5000_entries(
     assert_eq!(contacts.profiles(&["fake-new".into()]).await["rows"],json!([]));
     let cache=contacts.profiles.lock().await;assert_eq!(cache.entries.len(),5000);assert!(cache.entries.contains_key("fake-new"));
 }
+
+#[tokio::test]
+async fn fetch_profile_v2_uses_getprofiles_post_contract() {
+    let seen = Arc::new(tokio::sync::Mutex::new(None::<Value>));
+    let cap = seen.clone();
+    let fake = FakeZalo::spawn(Router::new().route("/api/social/friend/getprofiles/v2", post(move |request: Request| {
+        let cap = cap.clone();
+        async move {
+            let raw = to_bytes(request.into_body(), 4096).await.unwrap();
+            let form = std::str::from_utf8(&raw).unwrap();
+            let fields: std::collections::HashMap<_, _> = Url::parse(&format!("http://fake.invalid/?{form}")).unwrap().query_pairs().into_owned().collect();
+            let body = crypto::postlogin(&json!({"data": fields["params"]}), &key()).unwrap();
+            *cap.lock().await = Some(body);
+            Json(response(json!({"changed_profiles": {"99999": {"displayName": "Khach La V2", "userId": "99999"}}})))
+        }
+    }))).await;
+    let endpoints = ZaloEndpoints::loopback(fake.addr);
+    let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+    let contacts = Contacts::new(http, endpoints, session(), (24, 697));
+    let name = contacts.fetch_profile_v2("99999").await.unwrap();
+    assert_eq!(name, "Khach La V2");
+    assert_eq!(seen.lock().await.clone().unwrap(), json!({
+        "phonebook_version": 0,
+        "friend_pversion_map": ["99999_0"],
+        "avatar_size": 160,
+        "language": "vi",
+        "show_online_status": 1,
+        "imei": "fake-device"
+    }));
+}

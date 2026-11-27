@@ -299,8 +299,9 @@ def run(base, username, password, start_qr=False):
     anonymous = Client(base)
     status, headers, result = anonymous.request("GET", "/api/app/status")
     require(status == 200, "app/status công khai phải trả 200")
-    shape(result, {"logged_in": bool, "username": str}, "app/status chưa đăng nhập")
-    require(result == {"logged_in": False, "username": ""}, "app/status rò tên tài khoản")
+    shape(result, {"logged_in": bool, "username": str}, "app/status chưa đăng nhập",
+          {"personal_mode": bool})
+    require(result["logged_in"] is False and result["username"] == "", "app/status rò tên tài khoản")
     require("Set-Cookie" not in headers, "app/status không được đặt cookie")
     print("PASS app/status công khai: 200, đúng khóa/kiểu")
 
@@ -351,7 +352,7 @@ def run(base, username, password, start_qr=False):
     status, headers, result = client.request("GET", "/api/app/status")
     require(status == 200, "app/status có cookie phải trả 200")
     shape(result, {"logged_in": bool, "username": str}, "app/status đã đăng nhập",
-          {"can_change_password": bool})
+          {"can_change_password": bool, "personal_mode": bool})
     require(result["logged_in"] and result["username"] == username, "cookie không xác thực được")
     require("Set-Cookie" not in headers, "app/status không được gia hạn cookie")
     print("PASS app/status có cookie: 200, đúng khóa/kiểu")

@@ -3,7 +3,7 @@ use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
 use crate::ingress::Ingress;
-use super::{crypto, cursor::{Channel,Cursor,CursorStore},http::{self,ZaloEndpoints,ZaloHttp}};
+use super::{crypto, cursor::{Channel,Cursor,CursorStore}, health, http::{self,ZaloEndpoints,ZaloHttp}};
 
 #[derive(Debug,PartialEq)]
 pub enum Outcome { Batch(Value), Empty, Rotated }
@@ -16,16 +16,35 @@ impl std::fmt::Display for Error {
 }
 
 #[derive(Serialize)]
-pub struct Status { pub state: &'static str,pub last_error:String,pub polls:u64,pub errors:usize,pub auth_failed:bool,pub rotations:u64 }
-impl Default for Status { fn default()->Self {Self {state:"idle",last_error:String::new(),polls:0,errors:0,auth_failed:false,rotations:0}} }
+pub struct Status { pub state: &'static str,pub last_error:String,pub polls:u64,pub errors:usize,pub auth_failed:bool,pub kicked_out:bool,pub rotations:u64 }
+impl Default for Status { fn default()->Self {Self {state:"idle",last_error:String::new(),polls:0,errors:0,auth_failed:false,kicked_out:false,rotations:0}} }
+
+type RevokeCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 pub struct Poller {
     pub cursor:Cursor, pub index:usize, urls:Vec<String>, timeout:Duration, endpoints:ZaloEndpoints,
     http:Arc<ZaloHttp>, key:String, identity:(i64,i64),
+    base_backoff:Duration, max_backoff:Duration, poll_pause:Duration,
+    on_revoke: Option<RevokeCallback>,
 }
 impl Poller {
     pub fn new(urls:Vec<String>,seconds:u64,endpoints:ZaloEndpoints,http:Arc<ZaloHttp>,key:String,identity:(i64,i64),cursor:Cursor)->Self {
-        Self {cursor,index:0,urls,timeout:Duration::from_secs(seconds.clamp(1,3600)+5),endpoints,http,key,identity}
+        Self {cursor,index:0,urls,timeout:Duration::from_secs(seconds.clamp(1,3600)+5),endpoints,http,key,identity,
+            base_backoff:Duration::from_secs(3),max_backoff:Duration::from_secs(60),poll_pause:Duration::from_secs(1),
+            on_revoke:None}
+    }
+    pub fn with_on_revoke(mut self, callback: RevokeCallback) -> Self {
+        self.on_revoke = Some(callback);
+        self
+    }
+    pub fn with_backoff(mut self, base: Duration, max: Duration) -> Self {
+        self.base_backoff = base;
+        self.max_backoff = max.max(base);
+        self
+    }
+    pub(crate) fn backoff_delay(base:Duration,max:Duration,errors:usize)->Duration {
+        let shift=errors.saturating_sub(1).min(5) as u32;
+        base.saturating_mul(1u32<<shift).min(max)
     }
     pub async fn once(&mut self)->Result<Outcome,Error> {
         let base=self.urls.get(self.index % self.urls.len().max(1)).ok_or(Error::Decode)?;
@@ -49,13 +68,17 @@ impl Poller {
     }
 
     pub async fn run(mut self,channel:Channel,uid:String,cursors:Arc<CursorStore>,ingress:Arc<Ingress>,status:Arc<Mutex<Status>>,valid:Arc<AtomicBool>) {
-        if self.urls.is_empty(){status.lock().unwrap().state="disabled";return;}
+        if self.urls.is_empty(){status.lock().unwrap().state="no_endpoints";return;}
         let mut auth_errors=0;
+        {
+            let mut st=status.lock().unwrap();
+            if st.state=="idle"{st.state="running";}
+        }
         loop {
-            status.lock().unwrap().state="running";
             let mut result=self.once().await;
             if let Ok(Outcome::Batch(data))=&result {
-                if ingress.handle(data.clone()).await.is_err(){result=Err(Error::Storage);}
+                let via = match channel { Channel::Msg => "msg_poll", Channel::Ctrl => "ctrl_poll" };
+                if ingress.handle_from(data.clone(), via).await.is_err(){result=Err(Error::Storage);}
                 else {
                     let mut next=self.cursor.clone();next.update(data);
                     if next!=self.cursor {
@@ -66,19 +89,43 @@ impl Poller {
                     }
                 }
             }
-            let mut delay=Duration::from_secs(1);
+            if !valid.load(Ordering::Acquire){return;}
+            let mut delay=self.poll_pause;
+            let mut revoked_reason: Option<&'static str> = None;
             {
                 let mut state=status.lock().unwrap();state.polls+=1;
                 match result {
-                    Ok(outcome)=>{if outcome==Outcome::Rotated{state.rotations+=1;}state.errors=0;state.auth_failed=false;state.last_error.clear();auth_errors=0;}
+                    Ok(outcome)=>{
+                        state.state="running";
+                        if outcome==Outcome::Rotated{state.rotations+=1;}
+                        state.errors=0;state.auth_failed=false;state.kicked_out=false;state.last_error.clear();auth_errors=0;
+                    }
                     Err(error)=>{
-                        state.errors+=1;state.auth_failed=error==Error::Auth;state.last_error=error.to_string();
-                        auth_errors=if state.auth_failed{auth_errors+1}else{0};
-                        if error==Error::Stop || auth_errors>=2{state.state="auth_failed";valid.store(false,Ordering::Release);return;}
-                        if state.errors>=5 {state.state="persistent_errors";return;}
-                        state.state="backoff";delay=Duration::from_secs((3<<((state.errors-1).min(5))).min(60));
+                        state.errors+=1;state.last_error=error.to_string();
+                        if error==Error::Stop {
+                            state.state="kicked_out";state.kicked_out=true;state.auth_failed=false;
+                            revoked_reason=Some(health::REASON_REMOTE_REVOKED);
+                        } else if error==Error::Auth {
+                            state.auth_failed=true;auth_errors+=1;
+                            if auth_errors>=2 {
+                                state.state="auth_failed";
+                                revoked_reason=Some(health::REASON_SESSION_REJECTED);
+                            } else {
+                                self.index=self.index.wrapping_add(1);
+                                state.state="backoff";delay=Self::backoff_delay(self.base_backoff,self.max_backoff,state.errors);
+                            }
+                        } else {
+                            state.auth_failed=false;auth_errors=0;
+                            self.index=self.index.wrapping_add(1);
+                            state.state="backoff";delay=Self::backoff_delay(self.base_backoff,self.max_backoff,state.errors);
+                        }
                     }
                 }
+            }
+            if let Some(reason)=revoked_reason {
+                if let Some(cb)=&self.on_revoke { cb(reason); }
+                valid.store(false,Ordering::Release);
+                return;
             }
             tokio::time::sleep(delay).await;
         }
@@ -116,5 +163,83 @@ mod tests {
         assert_eq!(poll.once().await,Ok(Outcome::Rotated));assert_eq!(poll.index,1);
         let mut poll=make("/batch");poll.urls=vec!["https://evil.invalid/".into()];
         assert_eq!(poll.once().await,Err(Error::Http(http::Error::BlockedUrl)));
+    }
+
+    #[tokio::test]
+    async fn poller_recovers_after_more_than_five_transient_errors_and_still_stops_on_auth_failed() {
+        use std::sync::atomic::AtomicUsize;
+        assert_eq!(Poller::backoff_delay(Duration::from_secs(3), Duration::from_secs(60), 1), Duration::from_secs(3));
+        assert_eq!(Poller::backoff_delay(Duration::from_secs(3), Duration::from_secs(60), 10), Duration::from_secs(60));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/recover/", get(move || {
+                let h = h.clone();
+                async move {
+                    let n = h.fetch_add(1, Ordering::Relaxed);
+                    if n < 7 {
+                        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error_code":500})))
+                    } else {
+                        (StatusCode::OK, Json(json!({"error_code":0,"data":{"msgs":[],"lastActionId":"recovered"}})))
+                    }
+                }
+            }))
+            .route("/auth/", get(|| async { Json(json!({"error_code":600,"data":{}})) }))
+            .route("/kick/", get(|| async { Json(json!({"error_code":-69,"data":{}})) }))
+        ).await;
+
+        let root = crate::test_support::Fixture::new();
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let store = Arc::new(crate::store::Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(store, Arc::new(crate::events::EventHub::default()), crate::webhooks::Webhooks::open(&root.0, &json!({})), "fake-own".into()));
+        let cursors = Arc::new(CursorStore::open(&root.0));
+        let mut poller = Poller::new(vec![format!("http://{}/recover", fake.addr)], 1, endpoints.clone(), http.clone(), String::new(), (30, 695), Cursor::default());
+        poller.base_backoff = Duration::from_millis(2);
+        poller.max_backoff = Duration::from_millis(10);
+        poller.poll_pause = Duration::from_millis(2);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let valid = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(poller.run(Channel::Msg, "fake-own".into(), cursors.clone(), ingress.clone(), status.clone(), valid.clone()));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(cursors.load(Channel::Msg, "fake-own").param().starts_with("recovered,") && status.lock().unwrap().errors == 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        valid.store(false, Ordering::Release);
+        task.abort();
+        assert!(hits.load(Ordering::Relaxed) >= 8);
+        assert_eq!(status.lock().unwrap().errors, 0);
+
+        let auth_reasons = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let ar = auth_reasons.clone();
+        let mut auth_poller = Poller::new(vec![format!("http://{}/auth", fake.addr)], 1, endpoints.clone(), http.clone(), String::new(), (30, 695), Cursor::default())
+            .with_on_revoke(Arc::new(move |r| ar.lock().unwrap().push(r)));
+        auth_poller.base_backoff = Duration::from_millis(2);
+        auth_poller.max_backoff = Duration::from_millis(10);
+        let auth_status = Arc::new(Mutex::new(Status::default()));
+        let auth_valid = Arc::new(AtomicBool::new(true));
+        tokio::time::timeout(Duration::from_secs(2), auth_poller.run(Channel::Msg, "fake-own".into(), cursors.clone(), ingress.clone(), auth_status.clone(), auth_valid.clone())).await.unwrap();
+        assert_eq!(auth_status.lock().unwrap().state, "auth_failed");
+        assert!(!auth_valid.load(Ordering::Acquire));
+        assert_eq!(*auth_reasons.lock().unwrap(), vec![health::REASON_SESSION_REJECTED]);
+
+        let kick_reasons = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let kr = kick_reasons.clone();
+        let kick_poller = Poller::new(vec![format!("http://{}/kick", fake.addr)], 1, endpoints.clone(), http.clone(), String::new(), (30, 695), Cursor::default())
+            .with_on_revoke(Arc::new(move |r| kr.lock().unwrap().push(r)));
+        let kick_status = Arc::new(Mutex::new(Status::default()));
+        let kick_valid = Arc::new(AtomicBool::new(true));
+        tokio::time::timeout(Duration::from_secs(2), kick_poller.run(Channel::Msg, "fake-own".into(), cursors.clone(), ingress.clone(), kick_status.clone(), kick_valid.clone())).await.unwrap();
+        assert_eq!(kick_status.lock().unwrap().state, "kicked_out");
+        assert!(kick_status.lock().unwrap().kicked_out);
+        assert!(!kick_valid.load(Ordering::Acquire));
+        assert_eq!(*kick_reasons.lock().unwrap(), vec![health::REASON_REMOTE_REVOKED]);
+
+        let empty_poller = Poller::new(Vec::new(), 1, endpoints, http, String::new(), (30, 695), Cursor::default());
+        let empty_status = Arc::new(Mutex::new(Status::default()));
+        empty_poller.run(Channel::Msg, "fake-own".into(), cursors, ingress, empty_status.clone(), Arc::new(AtomicBool::new(true))).await;
+        assert_eq!(empty_status.lock().unwrap().state, "no_endpoints");
     }
 }

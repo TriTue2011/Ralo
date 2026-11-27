@@ -147,43 +147,104 @@ impl Pictures {
     pub fn subscribe(&self)->Option<tokio::sync::watch::Receiver<Option<VideoPicture>>>{
         if self.closed.load(Ordering::Acquire)||self.output.receiver_count()>=2{return None;}Some(self.output.subscribe())
     }
+    fn publish_if_empty(&self,jpeg:Vec<u8>,generation:u64){
+        let empty=self.latest.lock().unwrap().is_none();if empty{self.publish(jpeg,generation);}
+    }
     fn publish(&self,jpeg:Vec<u8>,generation:u64){
         let mut latest=self.latest.lock().unwrap();if self.closed.load(Ordering::Acquire)||self.generation.load(Ordering::Acquire)!=generation{return;}
         let picture=VideoPicture {jpeg:Arc::new(jpeg),at:Instant::now()};*latest=Some(picture.clone());self.output.send_replace(Some(picture));
     }
 }
-struct Job {bytes:Vec<u8>,index:usize,generation:u64,codec:h264::Codec}
-pub struct Decoder {tx:mpsc::SyncSender<Job>,stop:Arc<AtomicBool>,worker:Option<thread::JoinHandle<()>>,gop:Vec<u8>,frames:usize,last:Option<Instant>,pictures:Arc<Pictures>}
+/// Bộ giải mã LIÊN TỤC: một tiến trình ffmpeg sống suốt cuộc gọi, nhận từng khung H.264/HEVC qua ống và nhả JPEG khi giải mã xong
+/// (trước đây mỗi ảnh gọi một ffmpeg phát lại cả GOP, trần 5 ảnh/giây). Khung nào không kịp (hàng đợi đầy) ⇒ bỏ, đòi khung khoá mới.
+struct Msg {bytes:Vec<u8>,key:bool,generation:u64,codec:h264::Codec}
+const QUEUE:usize=8;
+const MIN_PICTURE_GAP:Duration=Duration::from_millis(40);
+pub struct Decoder {tx:mpsc::SyncSender<Msg>,stop:Arc<AtomicBool>,worker:Option<thread::JoinHandle<()>>,started:bool,pictures:Arc<Pictures>}
+struct Running {child:tokio::process::Child,stdin:tokio::process::ChildStdin,codec:h264::Codec,generation:u64,reader:tokio::task::JoinHandle<()>}
+impl Running {
+    async fn stop(self){let Running{mut child,stdin,reader,..}=self;drop(stdin);reader.abort();let _=child.kill().await;let _=child.wait().await;}
+}
+/// Tách các JPEG liền nhau (SOI FFD8 … EOI FFD9) khỏi bộ đệm; phần dở dang để lại.
+fn split_jpegs(buffer:&mut Vec<u8>)->Vec<Vec<u8>> {
+    let mut out=Vec::new();let mut start=0;
+    while let Some(soi)=buffer[start..].windows(2).position(|w|w==[0xff,0xd8]).map(|n|start+n) {
+        let Some(eoi)=buffer[soi+2..].windows(2).position(|w|w==[0xff,0xd9]).map(|n|soi+2+n+2) else {start=soi;break;};
+        out.push(buffer[soi..eoi].to_vec());start=eoi;
+        if start>=buffer.len(){break;}
+    }
+    if start>=buffer.len(){buffer.clear();}else{buffer.drain(..start);}
+    out
+}
+fn spawn_decoder(codec:h264::Codec,generation:u64,pictures:Arc<Pictures>)->Result<Running,()> {
+    let binary=std::env::var_os("FFMPEG_BIN").unwrap_or_else(||"ffmpeg".into());
+    let mut child=tokio::process::Command::new(binary).args(stream_args(codec)).stdin(Stdio::piped()).stdout(Stdio::piped())
+        .stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|_|())?;
+    let stdin=child.stdin.take().ok_or(())?;let mut output=child.stdout.take().ok_or(())?;
+    let reader=tokio::spawn(async move {
+        let mut buffer=Vec::with_capacity(65536);let mut chunk=[0u8;32768];let mut last:Option<Instant>=None;
+        loop {
+            let n=match output.read(&mut chunk).await {Ok(0)|Err(_)=>break,Ok(n)=>n};
+            buffer.extend_from_slice(&chunk[..n]);
+            for jpeg in split_jpegs(&mut buffer) {
+                if jpeg.len()>MAX_JPEG {pictures.errors.fetch_add(1,Ordering::Relaxed);continue;}
+                if last.is_some_and(|at|at.elapsed()<MIN_PICTURE_GAP){continue;}   // trần ~25 ảnh/giây: không bơm ảnh dư cho trình duyệt
+                last=Some(Instant::now());pictures.publish(jpeg,generation);
+            }
+            if buffer.len()>MAX_JPEG*2 {buffer.clear();pictures.errors.fetch_add(1,Ordering::Relaxed);}
+        }
+        pictures.need_key.store(true,Ordering::Release);   // ffmpeg thoát/đứt ống ⇒ lần sau phải bắt đầu lại từ khung khoá
+    });
+    Ok(Running {child,stdin,codec,generation,reader})
+}
 impl Decoder {
     pub fn new(pictures:Arc<Pictures>)->Result<Self,()> {
-        let (tx,rx)=mpsc::sync_channel::<Job>(1);let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();let images=pictures.clone();
+        let (tx,rx)=mpsc::sync_channel::<Msg>(QUEUE);let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();let shared=pictures.clone();
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|())?;
         let worker=thread::Builder::new().name("zrs-video".into()).spawn(move||runtime.block_on(async move {
+            let mut running:Option<Running>=None;
             while !cancelled.load(Ordering::Acquire) {
                 match rx.try_recv() {
-                    Ok(job)=>match decode(job.bytes,job.index,job.codec,&cancelled).await {Ok(jpeg)=>images.publish(jpeg,job.generation),Err(())=>{images.errors.fetch_add(1,Ordering::Relaxed);images.need_key.store(true,Ordering::Release);}},
-                    Err(mpsc::TryRecvError::Disconnected)=>break,Err(mpsc::TryRecvError::Empty)=>tokio::time::sleep(Duration::from_millis(10)).await,
+                    Ok(msg)=>{
+                        if running.as_ref().is_some_and(|r|r.codec!=msg.codec||r.generation!=msg.generation||r.reader.is_finished()) {
+                            if let Some(old)=running.take(){old.stop().await;}
+                        }
+                        if running.is_none() {
+                            if !msg.key {shared.need_key.store(true,Ordering::Release);continue;}
+                            {   // Hình đầu tiên: giải mã riêng khung khoá này ngay, không chờ tiến trình liên tục dò luồng; ảnh của luồng (mới hơn) luôn thắng.
+                                let (bytes,codec,generation,pictures,stop)=(msg.bytes.clone(),msg.codec,msg.generation,shared.clone(),cancelled.clone());
+                                tokio::spawn(async move {if let Ok(jpeg)=decode(bytes,0,codec,&stop).await {pictures.publish_if_empty(jpeg,generation);}});
+                            }
+                            match spawn_decoder(msg.codec,msg.generation,shared.clone()) {Ok(r)=>running=Some(r),Err(())=>{shared.errors.fetch_add(1,Ordering::Relaxed);shared.need_key.store(true,Ordering::Release);continue;}}
+                        }
+                        let r=running.as_mut().unwrap();
+                        let wrote=tokio::time::timeout(Duration::from_millis(500),r.stdin.write_all(&msg.bytes)).await;
+                        if !matches!(wrote,Ok(Ok(()))) {
+                            shared.errors.fetch_add(1,Ordering::Relaxed);shared.need_key.store(true,Ordering::Release);
+                            if let Some(old)=running.take(){old.stop().await;}
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected)=>break,
+                    Err(mpsc::TryRecvError::Empty)=>tokio::time::sleep(Duration::from_millis(4)).await,
                 }
             }
+            if let Some(old)=running.take(){old.stop().await;}
         })).map_err(|_|())?;
-        Ok(Self {tx,stop,worker:Some(worker),gop:Vec::new(),frames:0,last:None,pictures})
+        Ok(Self {tx,stop,worker:Some(worker),started:false,pictures})
     }
-    pub fn reset(&mut self){self.gop.clear();self.frames=0;self.pictures.clear();}
-    /// Replay at most 60 frames / 2 MiB to get the newest dependent P frame.
-    /// One queued job and one child; at most five new jobs per second.
+    pub fn reset(&mut self){self.started=false;self.pictures.clear();}
+    /// Nhận một khung; false = cần khung khoá mới (chưa bắt đầu, khung quá lớn, hoặc hàng đợi đầy nên đã bỏ khung ⇒ tham chiếu hỏng).
     pub fn frame(&mut self,frame:h264::Frame)->bool {
-        if frame.key {self.gop.clear();self.frames=0;}
-        if !frame.key&&self.frames==0{return false;}
-        if self.frames>=60||self.gop.len()+frame.bytes.len()>MAX_GOP{self.gop.clear();self.frames=0;return false;}
-        self.gop.extend(frame.bytes);self.frames+=1;
-        if self.last.is_none_or(|at|at.elapsed()>=Duration::from_millis(200)) {
-            let job=Job {bytes:self.gop.clone(),index:self.frames-1,generation:self.pictures.generation.load(Ordering::Acquire),codec:frame.codec};
-            if self.tx.try_send(job).is_ok(){self.last=Some(Instant::now());}
-        }true
+        if frame.key {self.started=true;}
+        if !self.started||frame.bytes.len()>MAX_GOP {self.started=false;return false;}
+        let msg=Msg {bytes:frame.bytes,key:frame.key,generation:self.pictures.generation.load(Ordering::Acquire),codec:frame.codec};
+        if self.tx.try_send(msg).is_err() {self.started=false;return false;}
+        true
     }
 }
 impl Drop for Decoder {fn drop(&mut self){self.stop.store(true,Ordering::Release);self.pictures.close();if let Some(worker)=self.worker.take(){let _=worker.join();}}}
 
+/// Giải mã MỘT khung khoá thành JPEG ngay (ffmpeg một lần): hiện hình đầu tiên tức thì trong lúc tiến trình liên tục còn đang dò luồng (~1 giây).
 pub fn decode_args(index:usize,codec:h264::Codec)->Vec<String> {
     ["-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1","-max_alloc","16777216",
         "-protocol_whitelist","pipe","-max_pixels","2073600","-f",codec.demuxer(),"-i","pipe:0","-an","-vf"].into_iter().map(str::to_owned)
@@ -208,6 +269,15 @@ async fn decode(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&AtomicBool)->R
     if result.is_err(){let _=child.kill().await;let _=child.wait().await;}result
 }
 
+/// ffmpeg đọc luồng Annex-B từ stdin (chỉ `pipe`), ra JPEG 640×360 liên tiếp; không đệm, giải mã một luồng.
+pub fn stream_args(codec:h264::Codec)->Vec<String> {
+    ["-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1","-max_alloc","16777216",
+        "-fflags","nobuffer+discardcorrupt","-flags","low_delay","-probesize","4096","-analyzeduration","1",
+        "-protocol_whitelist","pipe","-max_pixels","2073600","-f",codec.demuxer(),"-i","pipe:0","-an","-vf",
+        "scale=640:360:force_original_aspect_ratio=decrease,format=yuvj420p",
+        "-q:v","7","-c:v","mjpeg","-threads","1","-flush_packets","1","-f","image2pipe","pipe:1"].into_iter().map(str::to_owned).collect()
+}
+
 #[cfg(test)]
 pub fn synthetic()->Vec<u8> {
     // Generated in the isolated builder from lavfi; no image or network input.
@@ -225,16 +295,38 @@ pub fn synthetic_frames()->Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn real_synthetic_i_p_frames_decode_to_different_jpegs_pipe_only(){
-        let bytes=synthetic();let stop=AtomicBool::new(false);
-        let first=decode(bytes.clone(),0,h264::Codec::H264,&stop).await.unwrap();let last=decode(bytes,3,h264::Codec::H264,&stop).await.unwrap();assert_ne!(first,last);
-        assert!(first.len()<MAX_JPEG);assert!(decode(b"#EXTM3U\nhttp://127.0.0.1/never".to_vec(),0,h264::Codec::H264,&stop).await.is_err());
-        assert!(decode_args(0,h264::Codec::H264).windows(2).any(|p|p==["-protocol_whitelist","pipe"]));
-        let pictures=Pictures::new();pictures.publish(first,0);assert!(pictures.latest().is_some());let a=pictures.subscribe().unwrap();let b=pictures.subscribe().unwrap();assert!(pictures.subscribe().is_none());drop((a,b));pictures.close();assert!(pictures.latest().is_none());assert!(pictures.subscribe().is_none());
+    /// Đợi tới khi ảnh mới nhất thỏa điều kiện (giải mã chạy ở luồng riêng).
+    fn wait_picture(pictures:&Pictures,mut ok:impl FnMut(&[u8])->bool)->Vec<u8> {
+        let start=Instant::now();
+        loop {
+            if let Some(p)=pictures.latest(){if ok(&p){return p;}}
+            assert!(start.elapsed()<Duration::from_secs(8),"không có ảnh giải mã sau 8 giây");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[test]
+    fn persistent_decoder_streams_i_p_frames_to_different_jpegs_with_one_process() {
+        let frames=synthetic_frames();let pictures=Pictures::new();let mut decoder=Decoder::new(pictures.clone()).unwrap();
+        assert!(!decoder.frame(h264::Frame {key:false,bytes:frames[1].clone(),codec:h264::Codec::H264}),"khung P khi chưa có khung khoá ⇒ đòi khoá");
+        assert!(decoder.frame(h264::Frame {key:true,bytes:frames[0].clone(),codec:h264::Codec::H264}));
+        let first=wait_picture(&pictures,|p|p.starts_with(&[0xff,0xd8])&&p.ends_with(&[0xff,0xd9]));   // hình đầu tiên đến ngay từ lần giải mã riêng
+        assert!(first.len()<MAX_JPEG);
+        // Luồng liên tục: lặp GOP 4 khung đủ lâu để ffmpeg dò xong (probe 4 KB) ⇒ ảnh khác ảnh đầu, mọi ảnh là JPEG hợp lệ.
+        for _ in 0..12 {for (i,f) in frames.iter().enumerate(){assert!(decoder.frame(h264::Frame {key:i==0,bytes:f.clone(),codec:h264::Codec::H264}));thread::sleep(Duration::from_millis(30));}}
+        let last=wait_picture(&pictures,|p|p!=first.as_slice());
+        assert_ne!(first,last);assert!(last.starts_with(&[0xff,0xd8])&&last.ends_with(&[0xff,0xd9]));
+        assert!(stream_args(h264::Codec::H264).windows(2).any(|p|p==["-protocol_whitelist","pipe"]));
+        let a=pictures.subscribe().unwrap();let b=pictures.subscribe().unwrap();assert!(pictures.subscribe().is_none());drop((a,b));
     }
     #[tokio::test]
-    async fn hevc_annexb_fragments_decode_to_jpeg() {
+    async fn one_shot_key_frame_decode_gives_a_jpeg_and_is_pipe_only() {
+        let bytes=synthetic();let stop=AtomicBool::new(false);
+        let first=decode(bytes.clone(),0,h264::Codec::H264,&stop).await.unwrap();let last=decode(bytes,3,h264::Codec::H264,&stop).await.unwrap();assert_ne!(first,last);
+        assert!(decode(b"#EXTM3U\nhttp://127.0.0.1/never".to_vec(),0,h264::Codec::H264,&stop).await.is_err());
+        assert!(decode_args(0,h264::Codec::H264).windows(2).any(|p|p==["-protocol_whitelist","pipe"]));
+    }
+    #[test]
+    fn hevc_annexb_fragments_decode_to_jpeg() {
         let output=std::process::Command::new("ffmpeg").args(["-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=64x48:rate=5",
             "-frames:v","1","-c:v","libx265","-threads","1","-x265-params","pools=none:frame-threads=1:log-level=error","-f","hevc","pipe:1"])
             .output().unwrap();
@@ -250,8 +342,28 @@ mod tests {
         let [frame]:[h264::Frame;1]=frames.try_into().ok().unwrap();
         assert_eq!(frame.codec,h264::Codec::Hevc);
         assert!(frame.key);
-        let image=decode(frame.bytes,0,frame.codec,&AtomicBool::new(false)).await.unwrap();
+        let pictures=Pictures::new();let mut decoder=Decoder::new(pictures.clone()).unwrap();
+        assert!(decoder.frame(frame));
+        let image=wait_picture(&pictures,|_|true);
         assert!(image.starts_with(&[0xff,0xd8]));
+    }
+    #[test]
+    fn split_jpegs_separates_concatenated_images_and_keeps_the_partial_tail() {
+        let mut buf=vec![0xff,0xd8,1,2,0xff,0xd9, 0xff,0xd8,3,0xff,0xd9, 0xff,0xd8,9];
+        let got=split_jpegs(&mut buf);
+        assert_eq!(got,vec![vec![0xff,0xd8,1,2,0xff,0xd9],vec![0xff,0xd8,3,0xff,0xd9]]);
+        assert_eq!(buf,vec![0xff,0xd8,9],"phần dở dang giữ lại chờ đủ");
+        buf.extend_from_slice(&[4,0xff,0xd9]);assert_eq!(split_jpegs(&mut buf),vec![vec![0xff,0xd8,9,4,0xff,0xd9]]);assert!(buf.is_empty());
+    }
+    #[test]
+    fn queue_overflow_drops_frames_and_demands_a_new_key_frame() {
+        let pictures=Pictures::new();let mut decoder=Decoder::new(pictures.clone()).unwrap();
+        // Khung rác: ffmpeg không giải mã được nhưng đường ống không được kẹt; nhồi nhanh vượt hàng đợi ⇒ có lúc frame() trả false.
+        assert!(decoder.frame(h264::Frame {key:true,bytes:vec![1;1000],codec:h264::Codec::H264}));
+        let mut refused=false;
+        for _ in 0..2000 {if !decoder.frame(h264::Frame {key:false,bytes:vec![1;1000],codec:h264::Codec::H264}){refused=true;break;}}
+        assert!(refused||pictures.need_key.load(Ordering::Acquire)||pictures.errors.load(Ordering::Relaxed)>0,"không có tín hiệu quá tải/hỏng");
+        assert!(!decoder.frame(h264::Frame {key:false,bytes:vec![1],codec:h264::Codec::H264}),"sau khi bỏ khung phải đòi khung khoá");
     }
     #[test]
     fn encoder_adaptation_ignores_startup_then_recovers_after_quiet() {
@@ -280,8 +392,8 @@ mod tests {
     fn decoder_cancel_reaps_worker_and_gop_is_bounded(){
         let pictures=Pictures::new();let mut decoder=Decoder::new(pictures.clone()).unwrap();
         assert!(decoder.frame(h264::Frame {key:true,bytes:vec![1;h264::MAX_FRAME],codec:h264::Codec::H264}));
-        assert!(decoder.frame(h264::Frame {key:false,bytes:vec![1;h264::MAX_FRAME],codec:h264::Codec::H264}));
-        assert!(!decoder.frame(h264::Frame {key:false,bytes:vec![1],codec:h264::Codec::H264}));
+        assert!(!decoder.frame(h264::Frame {key:false,bytes:vec![1;MAX_GOP+1],codec:h264::Codec::H264}),"khung quá lớn bị từ chối");
+        assert!(!decoder.frame(h264::Frame {key:false,bytes:vec![1],codec:h264::Codec::H264}),"và sau đó phải đợi khung khoá");
         let start=Instant::now();drop(decoder);assert!(start.elapsed()<Duration::from_secs(1));assert!(pictures.latest().is_none());
     }
 }

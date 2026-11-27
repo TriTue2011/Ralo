@@ -1,0 +1,78 @@
+//! Webcam của trình duyệt (USB hoặc có sẵn) → cuộc gọi video. Trình duyệt đẩy từng khung JPEG (`POST /api/call/video/in/<call_id>`);
+//! máy chủ giữ khung MỚI NHẤT và phát lại thành luồng MJPEG đúng nhịp cho ffmpeg qua ống `pipe:0` (ffmpeg không chạm mạng). Chưa có khung ⇒ hình đen.
+use std::{collections::VecDeque, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::watch};
+
+pub const MAX_JPEG: usize = 256 * 1024;
+const MAX_FRAMES_PER_SECOND: usize = 20;
+const FEED_FPS: u64 = 15;
+static BLACK: &[u8] = include_bytes!("black.jpg");
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FeedError { TooLarge, BadFrame, TooFast, NoSource }
+
+pub struct BrowserFeed {
+    frame: watch::Sender<Arc<Vec<u8>>>,
+    pushes: Mutex<VecDeque<Instant>>,
+}
+
+impl BrowserFeed {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { frame: watch::Sender::new(Arc::new(BLACK.to_vec())), pushes: Mutex::new(VecDeque::new()) })
+    }
+
+    /// Nhận một khung JPEG hoàn chỉnh. Khung cũ bị thay (không xếp hàng); quá nhanh ⇒ từ chối.
+    pub fn push(&self, jpeg: &[u8]) -> Result<(), FeedError> {
+        if jpeg.len() > MAX_JPEG { return Err(FeedError::TooLarge); }
+        if jpeg.len() < 4 || jpeg[..2] != [0xFF, 0xD8] || jpeg[jpeg.len() - 2..] != [0xFF, 0xD9] { return Err(FeedError::BadFrame); }
+        let now = Instant::now();
+        let mut pushes = self.pushes.lock().unwrap();
+        while pushes.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1)) { pushes.pop_front(); }
+        if pushes.len() >= MAX_FRAMES_PER_SECOND { return Err(FeedError::TooFast); }
+        pushes.push_back(now);
+        self.frame.send_replace(Arc::new(jpeg.to_vec()));
+        Ok(())
+    }
+
+    /// Ghi khung mới nhất vào ffmpeg mỗi 1/15 s cho tới khi ffmpeg đóng ống (lỗi ghi ⇒ dừng, không phải lỗi cuộc gọi).
+    pub async fn feed(self: Arc<Self>, mut stdin: ChildStdin) -> Result<(), ()> {
+        let mut tick = tokio::time::interval(Duration::from_millis(1000 / FEED_FPS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let frame = self.frame.borrow().clone();
+            if stdin.write_all(&frame).await.is_err() { return Ok(()); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jpeg(tag: u8) -> Vec<u8> { vec![0xFF, 0xD8, tag, 0xFF, 0xD9] }
+
+    #[test]
+    fn frames_are_validated_replace_each_other_and_are_rate_limited() {
+        let feed = BrowserFeed::new();
+        assert_eq!(&feed.frame.borrow()[..2], &[0xFF, 0xD8], "mặc định là hình đen JPEG hợp lệ");
+        assert_eq!(feed.push(&[1, 2, 3]), Err(FeedError::BadFrame));
+        assert_eq!(feed.push(&vec![0xFF; MAX_JPEG + 1]), Err(FeedError::TooLarge));
+        feed.push(&jpeg(1)).unwrap();
+        feed.push(&jpeg(2)).unwrap();
+        assert_eq!(feed.frame.borrow().as_slice(), jpeg(2).as_slice(), "khung mới thay khung cũ, không xếp hàng");
+        for _ in 0..40 { let _ = feed.push(&jpeg(3)); }
+        assert_eq!(feed.push(&jpeg(3)), Err(FeedError::TooFast), "quá 20 khung/giây bị chặn");
+    }
+
+    #[tokio::test]
+    async fn feed_writes_the_latest_frame_at_the_set_pace_until_the_pipe_closes() {
+        let mut child = tokio::process::Command::new("sh").args(["-c", "head -c 40 > /dev/null"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let feed = BrowserFeed::new();
+        feed.push(&jpeg(9)).unwrap();
+        let stdin = child.stdin.take().unwrap();
+        // `head` thoát sau 40 byte ⇒ ống đóng ⇒ feed phải kết thúc (không treo).
+        tokio::time::timeout(Duration::from_secs(5), feed.clone().feed(stdin)).await.expect("feed không dừng khi ống đóng").unwrap();
+        let _ = child.wait().await;
+    }
+}

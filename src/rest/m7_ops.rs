@@ -6,13 +6,23 @@ use serde_json::json;
 use super::{App, error, m7_account, send};
 
 pub(super) async fn call_answered(State(app):State<Arc<App>>,request:Request)->axum::response::Response {
-    let receive=match send::receiving(&app,&request){Ok(receive)=>receive,Err(error)=>return error};
-    let body=match send::body(request).await{Ok(body)=>body,Err(error)=>return error};
+    let caller = super::call_api::caller_kind(&app, request.headers());
+    let path = request.uri().path().to_owned();
+    let receive=match super::call_api::receiving_traced(&app, &request, caller, &path, None){Ok(receive)=>receive,Err(error)=>return error};
+    let body=match super::call_api::body_traced(&app.zalo.trace, request, caller, &path).await{Ok(body)=>body,Err(error)=>return error};
     let requested=body.get("call_id").and_then(|value|value.as_u64().or_else(||value.as_str()?.trim().parse::<u64>().ok()))
         .filter(|id|(1..=u32::MAX as u64).contains(id)).map(|id|id as u32);
     match receive.calls.mark_answered_api(requested) {
-        Some(value)=>Json(value).into_response(),
-        None=>Json(json!({"ok":false,"error":"no_live_call"})).into_response(),
+        Some(value)=>{
+            let cid = value["call_id"].as_u64().map(|n| n as u32);
+            super::call_api::trace_rest_call(&app.zalo.trace, cid, caller, &path, StatusCode::OK, None, "");
+            Json(value).into_response()
+        }
+        None=>{
+            let existing = super::call_api::existing_call_id(&receive, requested);
+            super::call_api::trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::OK, Some("no_live_call"), "");
+            Json(json!({"ok":false,"error":"no_live_call"})).into_response()
+        }
     }
 }
 
@@ -23,8 +33,11 @@ pub(super) async fn retry_sync(State(app): State<Arc<App>>, request: Request) ->
     }
     let Some(receive) = account.receive() else {
         let status = account.receive_status();
-        if status["sync"] == "auth_failed" || status["ctrl"] == "auth_failed" {
-            return Json(json!({"ok":false,"sync":"kicked_out","sync_error":status["sync_error"]})).into_response();
+        let sync = status["sync"].as_str().unwrap_or("");
+        let ctrl = status["ctrl"].as_str().unwrap_or("");
+        if matches!(sync, "auth_failed" | "kicked_out") || matches!(ctrl, "auth_failed" | "kicked_out") {
+            let reported = if sync == "auth_failed" || ctrl == "auth_failed" { "auth_failed" } else { "kicked_out" };
+            return Json(json!({"ok":false,"sync":reported,"sync_error":status["sync_error"]})).into_response();
         }
         return error(StatusCode::SERVICE_UNAVAILABLE, "kho_nhan_tin_chua_san_sang");
     };
@@ -34,7 +47,7 @@ pub(super) async fn retry_sync(State(app): State<Arc<App>>, request: Request) ->
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok":false,"sync":status["sync"],
             "sync_error":status["sync_error"],"retry_after_seconds":wait}))).into_response();
     }
-    Json(receive.retry_sync()).into_response()
+    Json(receive.retry_sync_with_refresh().await).into_response()
 }
 
 #[cfg(test)]

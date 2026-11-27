@@ -40,6 +40,34 @@ async fn catalog_auth_unknown_deferred_validation_and_wire_methods(){
     }
 }
 
+/// ĐỐI CHIẾU CẤP TRƯỜNG với Python THẬT cho các dịch vụ nhắn tin cốt lõi (thu hồi, xoá, trích dẫn, thả cảm xúc, chuyển tiếp, đã xem).
+/// Vector sinh bằng `tools/sinh_svc_core_vectors.py` (chặn mã hoá của bản Python trong tham-khao-py/ và ghi tham số thật). Trường ngẫu nhiên
+/// (clientId, cliMsgId cấp ngoài) được thay bằng «<ngau nhien>»; chuỗi JSON lồng nhau so theo GIÁ TRỊ đã phân tích.
+#[tokio::test]
+async fn core_messaging_services_send_exactly_what_python_sends(){
+    fn parsed(v:&Value,top:bool)->Value{
+        match v {
+            Value::Object(m)=>Value::Object(m.iter().map(|(k,x)|(k.clone(),if k=="clientId"||k=="imei"||(top&&k=="cliMsgId"){json!("<ngau nhien>")}else{parsed(x,false)})).collect()),
+            Value::Array(a)=>Value::Array(a.iter().map(|x|parsed(x,false)).collect()),
+            Value::String(s)=>match serde_json::from_str::<Value>(s){Ok(j) if j.is_object()||j.is_array()=>parsed(&j,false),_=>v.clone()},
+            _=>v.clone(),
+        }
+    }
+    let vectors:Vec<Value>=serde_json::from_str(include_str!("../../tests/contract/svc-core-vectors.json")).unwrap();
+    assert!(vectors.len()>=12);
+    let (app,_root,_fake,state,cookie)=setup().await;
+    for case in vectors {
+        let action=case["action"].as_str().unwrap();let want=&case["captured"][0];
+        let before=state.calls.lock().unwrap().len();
+        let result=send(&app,"POST",&format!("/api/svc/{action}"),&cookie,case["input"].to_string()).await;
+        assert_eq!(result.0,200,"{action} {}: {}",case["kind"],result.2);
+        let calls=state.calls.lock().unwrap();assert!(calls.len()>before,"{action}: không có lời gọi tới Zalo");
+        let (method,path,body)=calls.last().unwrap();
+        assert_eq!((method.as_str(),path.as_str()),(want["method"].as_str().unwrap(),want["path"].as_str().unwrap()),"{action} {}",case["kind"]);
+        assert_eq!(parsed(body,true),parsed(&want["params"],true),"{action} {} lệch Python\n  Rust : {body}\n  Python: {}",case["kind"],want["params"]);
+    }
+}
+
 #[path = "svc_oracle_tests.rs"]
 mod oracle;
 #[path = "svc_transport_tests.rs"]
@@ -58,6 +86,20 @@ async fn recall_delete_local_rows_and_seen_v2_use_original_message(){
     assert_eq!(send(&app,"POST","/api/svc/mark_seen",&cookie,r#"{"thread_id":"fake-peer","msg_ids":["12345"]}"#).await.0,200);
     let calls=state.calls.lock().unwrap();let (_,path,body)=calls.last().unwrap();assert_eq!(path,"/api/message/seenv2");
     let infos:Value=serde_json::from_str(body["msgInfos"].as_str().unwrap()).unwrap();assert_eq!(infos["senderId"],"fake-peer");assert_eq!(infos["data"][0]["cmi"],"777");assert_eq!(infos["data"][0]["di"],"0");assert_eq!(infos["data"][0]["mt"],"webchat");
+    drop(calls);
+    assert_eq!(send(&app,"POST","/api/thread/fake-peer/seen","","{}").await.0,401);
+    let seen_res=send(&app,"POST","/api/thread/fake-peer/seen",&cookie,r#"{"type":"user","msg_ids":["12345"]}"#).await;
+    assert_eq!(seen_res.0,200);
+    assert_eq!(seen_res.2["ok"],true);
+    let calls=state.calls.lock().unwrap();let (_,path,body)=calls.last().unwrap();assert_eq!(path,"/api/message/seenv2");
+    let infos:Value=serde_json::from_str(body["msgInfos"].as_str().unwrap()).unwrap();assert_eq!(infos["senderId"],"fake-peer");assert_eq!(infos["data"][0]["cmi"],"777");
+    drop(calls);
+    let seen_grp=send(&app,"POST","/api/thread/fake-group/seen",&cookie,r#"{"type":"group","msg_ids":["12345"]}"#).await;
+    assert_eq!(seen_grp.0,200);
+    assert_eq!(seen_grp.2["ok"],true);
+    let calls=state.calls.lock().unwrap();let (_,path,body)=calls.last().unwrap();assert_eq!(path,"/api/group/seen");
+    assert_eq!(body["grid"],"fake-group");
+    assert_eq!(body["msg_ids"],json!([12345]));
 }
 #[tokio::test]
 async fn service_map_reaction_ssrf_is_blocked_before_network_and_logout_keeps_app_cookie(){

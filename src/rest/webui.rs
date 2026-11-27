@@ -27,6 +27,12 @@ const ASSETS: &[Asset] = &[
     asset!("/ui/call.js", "zalo/call.js", "text/javascript", Script),
     asset!("/ui/app.css", "zalo/app.css", "text/css", Public),
     asset!("/ui/sse.js", "zalo/sse.js", "text/javascript", Script),
+    asset!("/ui/lowlat.js", "zalo/lowlat.js", "text/javascript", Script),
+    asset!("/ui/look.js", "zalo/look.js", "text/javascript", Script),
+    asset!("/ui/emoji-data.js", "zalo/emoji-data.js", "text/javascript", Script),
+    asset!("/ui/emoji.js", "zalo/emoji.js", "text/javascript", Script),
+    asset!("/ui/wallpaper-art.js", "zalo/wallpaper-art.js", "text/javascript", Script),
+    asset!("/ui/wallpaper.js", "zalo/wallpaper.js", "text/javascript", Script),
     asset!("/ui/app.js", "zalo/app.js", "text/javascript", Script),
     asset!("/app.js", "app.js", "text/javascript", Script),
     asset!("/style.css", "style.css", "text/css", Public),
@@ -48,9 +54,17 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/fonts/{*path}", get(serve))
 }
 
-pub(super) fn redirect(location: &'static str) -> Response {
-    (StatusCode::FOUND, [(header::LOCATION, location), (header::CACHE_CONTROL, "no-store"),
-        (header::REFERRER_POLICY, "no-referrer")]).into_response()
+pub(super) fn redirect_for(app: &App, location: &str) -> Response {
+    let target = match app.ingress_prefix.as_deref() {
+        Some(prefix) if location.starts_with('/') && !location.starts_with("//") => format!("{prefix}{location}"),
+        _ => location.to_owned(),
+    };
+    let value = axum::http::HeaderValue::from_str(&target).unwrap_or_else(|_| axum::http::HeaderValue::from_static("/"));
+    (StatusCode::FOUND, [
+        (header::LOCATION, value),
+        (header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store")),
+        (header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer")),
+    ]).into_response()
 }
 
 async fn serve(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
@@ -66,25 +80,79 @@ async fn serve(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Res
         return error(StatusCode::NOT_FOUND, "not_found");
     };
     if access != Access::Public {
-        let logged_in = authenticated(&app, &headers);
+        let mut query_token = "";
+        if app.config.personal_mode {
+            if let Some(q) = uri.query() {
+                for pair in q.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if (k == "token" || k == "t") && !v.is_empty() {
+                            let auth = app.auth.lock().unwrap();
+                            if auth.validate(v, &app.config.username, auth::now()) {
+                                query_token = v;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let logged_in = !query_token.is_empty() || authenticated(&app, &headers);
         match access {
-            Access::Login if logged_in => return redirect("/"),
-            Access::Page if !logged_in => return redirect("/login"),
+            Access::Login if logged_in || app.config.personal_mode => return redirect_for(&app, "/"),
+            Access::Page if !logged_in => return redirect_for(&app, "/login"),
             Access::Script if !logged_in => return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"),
             _ => {}
         }
     }
-    let mime = if mime == "text/html" { "text/html; charset=utf-8" } else { mime };
-    let mut response = ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache"),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::REFERRER_POLICY, "no-referrer"),
-        (header::X_FRAME_OPTIONS, "SAMEORIGIN")], data).into_response();
-    if mime.starts_with("text/html") {
-        // Hash của script inline duy nhất, trong static/login.html.
-        response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, concat!(
-            "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; ",
-            "script-src 'self' 'sha256-jdkLzze7t0Wpn9k4kvVeFZLxiKbrKUZ1vqniZqe7UBM='; ",
-            "style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' https: blob:"
-        ).parse().unwrap());
+    let mime_ct = if mime == "text/html" { "text/html; charset=utf-8" } else { mime };
+    let body = if let Some(prefix) = app.ingress_prefix.as_deref() {
+        if mime == "text/html" {
+            let text = std::str::from_utf8(data).unwrap_or("");
+            axum::body::Body::from(crate::ha_ingress::rewrite_html(text, prefix).into_bytes())
+        } else if mime == "text/css" {
+            let text = std::str::from_utf8(data).unwrap_or("");
+            axum::body::Body::from(crate::ha_ingress::rewrite_css(text, prefix).into_bytes())
+        } else {
+            axum::body::Body::from(data)
+        }
+    } else {
+        axum::body::Body::from(data)
+    };
+    let mut response = ([(header::CONTENT_TYPE, mime_ct), (header::CACHE_CONTROL, "no-cache"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::REFERRER_POLICY, "no-referrer")], body).into_response();
+    if app.config.personal_mode {
+        if let Some(q) = uri.query() {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if (k == "token" || k == "t") && !v.is_empty() {
+                        let auth = app.auth.lock().unwrap();
+                        if auth.validate(v, &app.config.username, auth::now()) {
+                            if let Ok(val) = cookie(&app, v, app.config.session_seconds as u64).parse() {
+                                response.headers_mut().insert(header::SET_COOKIE, val);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if app.ingress_prefix.is_none() {
+        response.headers_mut().insert(header::X_FRAME_OPTIONS, "SAMEORIGIN".parse().unwrap());
+    }
+    if mime == "text/html" {
+        let extra = app.ingress_prefix.as_deref()
+            .map(|p| crate::ha_ingress::shim_csp_hash(p))
+            .filter(|h| !h.is_empty())
+            .map(|h| format!(" 'sha256-{h}'"))
+            .unwrap_or_default();
+        // Hash của script inline duy nhất trong static/login.html (+ hash shim khi qua HA Ingress).
+        let csp = format!(
+            "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; \
+             script-src 'self' 'sha256-jdkLzze7t0Wpn9k4kvVeFZLxiKbrKUZ1vqniZqe7UBM='{extra}; \
+             style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' https: blob:"
+        );
+        response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, csp.parse().unwrap());
     }
     response
 }

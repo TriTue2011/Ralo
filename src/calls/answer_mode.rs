@@ -24,7 +24,11 @@ impl AnswerModes {
     }
     /// Only -101 from answer/11303 counts as a bad result; media loss does not.
     pub fn record(&self,mode:AnswerMode,minus101:bool) {
-        let Some(step)=mode.step else{return;};
+        let _ = self.record_next(mode, minus101);
+    }
+
+    pub(crate) fn record_next(&self,mode:AnswerMode,minus101:bool)->Option<(usize,usize)> {
+        let step=mode.step?;
         let _guard=self.gate.lock().unwrap();let mut data=self.load();let key=step.to_string();
         if !data["stats"][&key].is_object(){data["stats"][&key]=json!({"ok":0,"minus101":0});}
         let stat=if minus101{"minus101"}else{"ok"};
@@ -39,7 +43,9 @@ impl AnswerModes {
                 if good>=8 {data["step"]=json!(0);data["good_since_step"]=json!(0);}
             }
         }
+        let next_step = data["step"].as_u64().unwrap_or(step as u64) as usize;
         let _=crate::storage::write_private_atomic(&self.path,&serde_json::to_vec(&data).unwrap());
+        Some((step, next_step))
     }
 }
 

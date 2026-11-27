@@ -185,6 +185,7 @@ impl ZaloHttp {
         let jar = Arc::new(Jar::default());
         let client = Client::builder().user_agent(user_agent).cookie_provider(jar.clone())
             .https_only(https_only).no_proxy().dns_resolver(Arc::new(PublicDns))
+            .connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(60))
             .referer(false).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
             .build().map_err(|_| Error::Client)?;
         Ok(Self { client, jar, endpoints, session_cookie: None,proxy_client:Mutex::new(None),user_agent:user_agent.into() })
@@ -225,11 +226,15 @@ impl ZaloHttp {
     }
 
     pub async fn get_json(&self, url: Url, timeout: Duration) -> Result<(StatusCode, Value), Error> {
-        tokio::time::timeout(timeout, self.request_json(url, None, false)).await.map_err(|_| Error::Timeout)?
+        self.get_json_with_options(url, timeout, None, true).await
+    }
+
+    pub async fn get_json_with_options(&self, url: Url, timeout: Duration, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
+        tokio::time::timeout(timeout, self.request_json(url, None, false, user_agent, send_origin)).await.map_err(|_| Error::Timeout)?
     }
 
     pub async fn poll_json(&self, url: Url, timeout: Duration) -> Result<(StatusCode, Value), Error> {
-        tokio::time::timeout(timeout, self.request_json(url, None, true)).await.map_err(|_| Error::Timeout)?
+        tokio::time::timeout(timeout, self.request_json(url, None, true, None, true)).await.map_err(|_| Error::Timeout)?
     }
 
     pub async fn post_form(&self, url: Url, form: String, timeout: Duration) -> Result<(StatusCode, Value), Error> {
@@ -237,17 +242,27 @@ impl ZaloHttp {
     }
 
     pub async fn post_body(&self,url:Url,content_type:String,body:Vec<u8>,timeout:Duration)->Result<(StatusCode,Value),Error>{
-        tokio::time::timeout(timeout,self.request_json(url,Some((content_type,body)),false)).await.map_err(|_|Error::Timeout)?
+        self.post_body_with_options(url, content_type, body, timeout, None, true).await
     }
 
-    async fn request_json(&self, mut url: Url, form: Option<(String,Vec<u8>)>, allow_empty: bool) -> Result<(StatusCode, Value), Error> {
+    pub async fn post_body_with_options(&self,url:Url,content_type:String,body:Vec<u8>,timeout:Duration,user_agent:Option<&str>,send_origin:bool)->Result<(StatusCode,Value),Error>{
+        tokio::time::timeout(timeout,self.request_json(url,Some((content_type,body)),false,user_agent,send_origin)).await.map_err(|_|Error::Timeout)?
+    }
+
+    async fn request_json(&self, mut url: Url, form: Option<(String,Vec<u8>)>, allow_empty: bool, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
         for hop in 0..=MAX_REDIRECTS {
             self.endpoints.check(&url)?;
             let client=self.request_client(&url).await?;
             let mut request = if let Some((content_type,body)) = &form {
                 client.post(url.clone()).header(header::CONTENT_TYPE,content_type).body(body.clone())
             } else { client.get(url.clone()) };
-            request = request.header(header::ORIGIN,"https://chat.zalo.me");
+            if let Some(agent) = user_agent {
+                let value = header::HeaderValue::from_str(agent).map_err(|_| Error::Client)?;
+                request = request.header(header::USER_AGENT, value);
+            }
+            if send_origin && !url.path().contains("/api/voicecall/") {
+                request = request.header(header::ORIGIN,"https://chat.zalo.me");
+            }
             if let Some(cookie) = &self.session_cookie { request = request.header(header::COOKIE,cookie); }
             let mut reply = request.send().await.map_err(|_| Error::Network)?;
             let status = reply.status();
@@ -282,6 +297,7 @@ fn proxy_client(proxy:&str,agent:&str,jar:Arc<Jar>)->Result<Client,Error> {
     Client::builder().user_agent(agent).cookie_provider(jar).no_proxy()
         .proxy(reqwest::Proxy::all(proxy).map_err(|_|Error::Client)?)
         .dns_resolver(Arc::new(ProxyDns(host))).referer(false)
+        .connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
         .build().map_err(|_|Error::Client)
 }
@@ -396,5 +412,28 @@ mod tests {
         assert_eq!(http.get_json(endpoints.auth_url("/",""),TIMEOUT).await.unwrap().1,json!({"via":"direct"}));
         store.update(&json!({"action":"activate","id":id})).unwrap();
         assert_eq!(http.get_json(endpoints.auth_url("/",""),TIMEOUT).await,Err(Error::Network));
+    }
+
+    #[tokio::test]
+    async fn voicecall_path_overrides_user_agent_and_omits_origin_header() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let rec = seen.clone();
+        let server = FakeZalo::spawn(Router::new().fallback(move |request: axum::extract::Request| {
+            let rec = rec.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let ua = request.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                let origin = request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                rec.lock().unwrap().push((path, ua, origin));
+                Json(json!({"ok": true}))
+            }
+        })).await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let http = ZaloHttp::new(endpoints.clone(), "zalo-pc-qr/1.0").unwrap();
+        http.get_json(endpoints.auth_url("/api/message/sms", ""), TIMEOUT).await.unwrap();
+        http.get_json_with_options(endpoints.auth_url("/api/voicecall/answer", ""), TIMEOUT, Some("ZaloPC-win32-24v697"), false).await.unwrap();
+        let captured = seen.lock().unwrap().clone();
+        assert_eq!(captured[0], ("/api/message/sms".into(), "zalo-pc-qr/1.0".into(), Some("https://chat.zalo.me".into())));
+        assert_eq!(captured[1], ("/api/voicecall/answer".into(), "ZaloPC-win32-24v697".into(), None));
     }
 }

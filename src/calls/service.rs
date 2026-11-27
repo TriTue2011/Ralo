@@ -3,8 +3,11 @@ use std::{collections::HashMap, path::Path, sync::{Arc, Mutex, atomic::{AtomicU3
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{CallRole, CallStore, MediaEvent, MediaOptions, MediaTransport, RelayInfo,answer_mode::AnswerModes,trace::CallTrace};
-use crate::{events::EventHub, webhooks::Webhooks, zalo::chat::{self, Chat}};
+use super::{CallRole, CallStore, MediaEvent, MediaOptions, MediaTransport, RelayInfo, answer_mode::AnswerModes, trace::{self, CallTrace}};
+use crate::{events::EventHub, webhooks::Webhooks, zalo::{chat::{self, Chat}, contacts::{self, ContactBook}}};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoViewError { NoLiveCall, NoVideo, TooManyViewers }
 
 const CODEC: &str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]";
 const MAX_INCOMING_AGE: f64 = 120.0;
@@ -56,6 +59,7 @@ pub struct CallService {
     media: Option<Arc<dyn MediaTransport>>,
     min_ring: Duration,
     connect_wait:Duration,
+    select_timeout:Duration,
     ring_timeout:Duration,
     answer_order:u8,
     answer_retry:bool,
@@ -66,29 +70,73 @@ pub struct CallService {
     connected:Mutex<HashMap<u32,tokio::sync::watch::Sender<bool>>>,
     device_options:Mutex<HashMap<u32,Value>>,
     media_state:Mutex<HashMap<u32,super::media::MediaState>>,
+    contacts:Mutex<Option<Arc<ContactBook>>>,
+    call_gains:Mutex<HashMap<u32,(Option<u64>,Option<u64>)>>,
+    pcm_rem:Mutex<HashMap<u32,Vec<u8>>>,
 }
 
 impl CallService {
-    pub fn new(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>,dir:&Path) -> Arc<Self> {
+    pub fn new(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>, dir: &Path) -> Arc<Self> {
+        Self::new_with_trace(chat, hooks, events, media, dir, Arc::new(CallTrace::new(dir)))
+    }
+
+    pub fn new_with_trace(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>, dir: &Path, trace: Arc<CallTrace>) -> Arc<Self> {
         Arc::new(Self { own: chat.own(), chat, hooks, events, store: Arc::new(CallStore::default()),
             offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()),
             answer_gate: AsyncMutex::new(()), answered_results: Mutex::new(HashMap::new()), media,
-            min_ring:env_seconds("ZALO_PC_INCOMING_MIN_RING_SECONDS",3.0,15.0),connect_wait:env_seconds("ZALO_PC_INCOMING_CONNECT_WAIT",3.0,30.0),ring_timeout:Duration::from_secs(super::RING_TIMEOUT_SECONDS),
+            min_ring:env_seconds("ZALO_PC_INCOMING_MIN_RING_SECONDS",3.0,15.0),connect_wait:env_seconds("ZALO_PC_INCOMING_CONNECT_WAIT",3.0,30.0),
+            select_timeout:env_seconds("ZALO_PC_RELAY_SELECT_TIMEOUT",5.0,30.0),ring_timeout:Duration::from_secs(super::RING_TIMEOUT_SECONDS),
             answer_order:[("ZALO_PC_INCOMING_ANSWER_FIRST",1),("ZALO_PC_INCOMING_ANSWER_PARALLEL",2),("ZALO_PC_INCOMING_ANSWER_AFTER_INIT",3)]
                 .into_iter().find_map(|(flag,mode)|(std::env::var(flag).as_deref()==Ok("1")).then_some(mode)).unwrap_or(0),
             answer_retry:std::env::var("ZALO_PC_INCOMING_ANSWER_RETRY").as_deref()==Ok("1"),
             early_p2p:std::env::var("ZALO_PC_INCOMING_EARLY_P2P").as_deref()==Ok("1"),
-            modes:Arc::new(AnswerModes::new(dir)),trace:Arc::new(CallTrace::new(dir)),media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()) })
+            modes:Arc::new(AnswerModes::new(dir)),trace,media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()),
+            contacts:Mutex::new(None),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()) })
     }
+
+    pub fn trace(&self) -> &Arc<CallTrace> { &self.trace }
 
     #[cfg(test)]
     pub fn with_min_ring(self: &Arc<Self>, duration: Duration) -> Arc<Self> {
         Arc::new(Self { own: self.own.clone(), chat: self.chat.clone(), hooks: self.hooks.clone(), events: self.events.clone(),
             store: self.store.clone(), offers: Mutex::new(self.offers.lock().unwrap().clone()),incoming_raw:Mutex::new(self.incoming_raw.lock().unwrap().clone()),
             event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answered_results: Mutex::new(HashMap::new()),
-            media: self.media.clone(), min_ring: duration,connect_wait:Duration::ZERO,ring_timeout:self.ring_timeout,
+            media: self.media.clone(), min_ring: duration,connect_wait:Duration::ZERO,select_timeout:self.select_timeout,ring_timeout:self.ring_timeout,
             answer_order:self.answer_order,answer_retry:self.answer_retry,early_p2p:self.early_p2p,
-            modes:self.modes.clone(),trace:self.trace.clone(),media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()) })
+            modes:self.modes.clone(),trace:self.trace.clone(),media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()),
+            contacts:Mutex::new(self.contacts.lock().unwrap().clone()),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()) })
+    }
+
+    pub fn set_contacts(&self, book: Arc<ContactBook>) {
+        *self.contacts.lock().unwrap() = Some(book);
+    }
+
+    fn contact_status(&self, call_type: &str, thread_id: &str) -> &'static str {
+        if call_type == "group" { return "group"; }
+        self.contacts.lock().unwrap().as_ref()
+            .map_or("unknown", |book| book.contact_status("user", thread_id, &self.own))
+    }
+
+    fn resolve_peer(&self, call_type: &str, thread_id: &str, candidate: &str) -> String {
+        if contacts::is_valid_display_name(candidate, thread_id) {
+            return candidate.trim().to_owned();
+        }
+        let kind = if call_type == "group" { "group" } else { "user" };
+        let book = self.contacts.lock().unwrap().clone();
+        if let Some(book) = book {
+            return book.display_name(kind, thread_id, &self.own, candidate);
+        }
+        contacts::placeholder_for(kind, "unknown").to_owned()
+    }
+
+    pub fn effective_gain(&self, call_id: u32, settings: &Value) -> (u64, u64) {
+        let explicit = self.call_gains.lock().unwrap().get(&call_id).copied().unwrap_or((None, None));
+        let pick = |explicit_val: Option<u64>, key: &str| -> u64 {
+            if let Some(v) = explicit_val { return v; }
+            let raw = settings[key].as_u64().unwrap_or(0);
+            if raw == 0 { 100 } else { raw }
+        };
+        (pick(explicit.0, "mic_gain"), pick(explicit.1, "speaker_gain"))
     }
 
     pub fn parse_events(batch: &Value) -> Vec<CallEvent> {
@@ -121,35 +169,143 @@ impl CallService {
 
     /// Process call controls identically whether they arrived through WS or either poll.
     pub fn handle_batch(self: &Arc<Self>, batch: &Value) {
-        if !self.chat.is_active(){return;}
-        let _batch=self.batch_gate.lock().unwrap();
-        for event in Self::parse_events(batch) {
+        self.handle_batch_from(batch, "ingress");
+    }
+
+    pub fn handle_batch_from(self: &Arc<Self>, batch: &Value, via: &str) {
+        if !self.chat.is_active() { return; }
+        let _batch = self.batch_gate.lock().unwrap();
+        let parsed = Self::parse_events(batch);
+        if parsed.is_empty()
+            && let Some(controls) = batch["controls"].as_array()
+        {
+            for control in controls {
+                let content = &control["content"];
+                if content.is_object() && content["act_type"] == "voip" {
+                    let raw_act = as_object(&content["data"])
+                        .and_then(|root| field(&super::relay::layers(&root), &["act", "type"]))
+                        .or_else(|| Some(content["act"].clone()))
+                        .and_then(|v| value_text(&v))
+                        .unwrap_or_else(|| "unknown".into());
+                    self.trace.note_general("signal_rx", &format!("via={via} act={} parsed=false", safe_act(&raw_act)));
+                }
+            }
+        }
+        for event in parsed {
             if self.duplicate(&event) { continue; }
-            match event.action.replace('_', "").replace('-', "").to_ascii_lowercase().as_str() {
-                "request" => self.incoming_request(event),
-                "grouprequest"=>{
-                    let layers=super::relay::layers(&event.raw);
-                    let group=field(&layers,&["groupId","group_id","grid","gid"]).and_then(|value|value_text(&value)).unwrap_or_else(||event.caller_id.clone());
-                    if let Some(entry)=self.store.group_incoming(event.call_id,&event.caller_name,&group,crate::auth::now()){self.changed(&entry,"incoming");}
-                },
-                "answer" => self.peer_answer(event.call_id),
-                "onoffcamera"=>{
-                    let layers=super::relay::layers(&event.raw);
-                    if let Some(on)=layers.iter().rev().find_map(|v|v["type"].as_i64().or_else(||v["type"].as_str()?.parse().ok())).filter(|n|matches!(n,0|1)) {
-                        self.peer_video(event.call_id,on==1,true);
-                        if let Some(media)=&self.media {
-                            let on=media.snapshot(event.call_id).and_then(|state|state.video).is_some_and(|video|video["alive"]==true);
-                            let _=media.camera_state(event.call_id,on);
+            let norm = event.action.replace('_', "").replace('-', "").to_ascii_lowercase();
+            match norm.as_str() {
+                "request" => self.incoming_request(event, via),
+                "grouprequest" => {
+                    let layers = super::relay::layers(&event.raw);
+                    let group = field(&layers, &["groupId", "group_id", "grid", "gid"])
+                        .and_then(|value| value_text(&value))
+                        .unwrap_or_else(|| event.caller_id.clone());
+                    let peer = self.resolve_peer("group", &group, &event.caller_name);
+                    if let Some(entry) = self.store.group_incoming(event.call_id, &peer, &group, crate::auth::now()) {
+                        self.trace.note(
+                            event.call_id,
+                            "incoming_request",
+                            &format!("via={via} call_type=group peer={} unsupported=group", trace::mask_middle(&peer)),
+                        );
+                        self.changed(&entry, "incoming");
+                    }
+                }
+                "ringring" => {
+                    self.trace.note(event.call_id, "ringring", &format!("via={via} direction=rx"));
+                }
+                "answer" | "accept" => {
+                    let cur_status = self.store.find(event.call_id).map(|c| c.status).unwrap_or_else(|| "none".into());
+                    if cur_status == "incoming" {
+                        self.trace.note(
+                            event.call_id,
+                            "accepted_elsewhere",
+                            &format!("via={via} act={} status=incoming", safe_act(&event.action)),
+                        );
+                    } else {
+                        self.trace.note(
+                            event.call_id,
+                            "signal_rx",
+                            &format!("via={via} act={} status={cur_status}", safe_act(&event.action)),
+                        );
+                    }
+                    if norm == "answer" {
+                        self.peer_answer(event.call_id);
+                    }
+                }
+                "answerack" => {
+                    let cur_status = self.store.find(event.call_id).map(|c| c.status).unwrap_or_else(|| "none".into());
+                    if cur_status == "incoming" {
+                        self.trace.note(
+                            event.call_id,
+                            "accepted_elsewhere",
+                            &format!("via={via} act=answerack status=incoming"),
+                        );
+                    } else {
+                        self.trace.note(
+                            event.call_id,
+                            "answer_ack",
+                            &format!("via={via} direction=rx status={cur_status}"),
+                        );
+                    }
+                }
+                "busy" | "callbusy" | "busycall" => {
+                    let cur_status = self.store.find(event.call_id).map(|c| c.status).unwrap_or_else(|| "none".into());
+                    self.trace.note(
+                        event.call_id,
+                        "busy",
+                        &format!("via={via} direction=rx act={} status={cur_status}", safe_act(&event.action)),
+                    );
+                }
+                "onoffcamera" => {
+                    let layers = super::relay::layers(&event.raw);
+                    if let Some(on) = layers.iter().rev().find_map(|v| v["type"].as_i64().or_else(|| v["type"].as_str()?.parse().ok())).filter(|n| matches!(n, 0 | 1)) {
+                        self.trace.note(event.call_id, "video_signal", &format!("via={via} act=onoffcamera on={}", on == 1));
+                        self.peer_video(event.call_id, on == 1, true);
+                        if let Some(media) = &self.media {
+                            let on = media.snapshot(event.call_id).and_then(|state| state.video).is_some_and(|video| video["alive"] == true);
+                            let _ = media.camera_state(event.call_id, on);
                         }
                     }
-                },
-                "audiotovideo"|"requestaudio2video"=>{
-                    let layers=super::relay::layers(&event.raw);
-                    let status=field(&layers,&["status"]).and_then(|v|v.as_i64().or_else(||v.as_str()?.parse().ok())).unwrap_or(1);
-                    if status==1{self.video_request(event.call_id);}else if status==2{self.store.diagnostic(event.call_id,json!({"video_accepted":true}));}
-                },
-                "cancel" | "cancelcall" | "end" | "endcall" | "groupcancel" | "groupcancelcall" | "groupend" | "groupendcall" => self.peer_end(event.call_id, &event.action),
-                _ => (),
+                }
+                "audiotovideo" | "requestaudio2video" => {
+                    let layers = super::relay::layers(&event.raw);
+                    let status = field(&layers, &["status"]).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(1);
+                    self.trace.note(event.call_id, "video_signal", &format!("via={via} act={} status={status}", safe_act(&event.action)));
+                    if status == 1 {
+                        self.video_request(event.call_id);
+                    } else if status == 2 {
+                        self.store.diagnostic(event.call_id, json!({"video_accepted": true}));
+                    }
+                }
+                "cancel" | "cancelcall" | "end" | "endcall" | "groupcancel" | "groupcancelcall" | "groupend" | "groupendcall" => {
+                    let before = self.store.find(event.call_id);
+                    let prev_status = before.as_ref().map(|c| c.status.as_str()).unwrap_or("none");
+                    let layers = super::relay::layers(&event.raw);
+                    let code_part = field(&layers, &["status", "reason", "endReason"])
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+                        .map(|c| format!(" status={c}"))
+                        .unwrap_or_default();
+                    let stage = if norm.contains("cancel") || prev_status == "incoming" {
+                        "cancel_remote"
+                    } else {
+                        "signal_rx"
+                    };
+                    self.trace.note(
+                        event.call_id,
+                        stage,
+                        &format!("via={via} act={} prev_status={prev_status}{code_part}", safe_act(&event.action)),
+                    );
+                    self.peer_end(event.call_id, &event.action);
+                }
+                _ => {
+                    let cur_status = self.store.find(event.call_id).map(|c| c.status).unwrap_or_else(|| "none".into());
+                    self.trace.note(
+                        event.call_id,
+                        "signal_rx",
+                        &format!("via={via} act={} status={cur_status} ignored=true", safe_act(&event.action)),
+                    );
+                }
             }
         }
     }
@@ -165,38 +321,105 @@ impl CallService {
         dedup.seen.insert(key, Instant::now()); false
     }
 
-    fn incoming_request(self: &Arc<Self>, event: CallEvent) {
-        if self.store.has_call(event.call_id){return;}
+    fn incoming_request(self: &Arc<Self>, event: CallEvent, via: &str) {
+        if self.store.has_call(event.call_id) {
+            self.trace.note(event.call_id, "incoming_request", &format!("via={via} ignored=true reason=duplicate"));
+            return;
+        }
         if let Some(ts) = event.timestamp {
             let seconds = if ts > 1e11 { ts / 1000.0 } else { ts };
-            let max_age=env_seconds("ZALO_PC_INCOMING_MAX_AGE",MAX_INCOMING_AGE,86400.0).as_secs_f64();
-            if max_age>0.0&&seconds > 1e9 && crate::auth::now() - seconds > max_age { return; }
+            let max_age = env_seconds("ZALO_PC_INCOMING_MAX_AGE", MAX_INCOMING_AGE, 86400.0).as_secs_f64();
+            let age = crate::auth::now() - seconds;
+            if max_age > 0.0 && seconds > 1e9 && age > max_age {
+                self.trace.note(event.call_id, "incoming_request", &format!("via={via} ignored=true reason=stale_event age_s={age:.0}"));
+                return;
+            }
         }
         let now = crate::auth::now();
         let call_type = if event.call_type == 1 { "video" } else { "user" };
-        if let Some(active)=self.store.active() {
-            let active_id=active.call_id.parse::<u32>().unwrap();
-            if matches!(active.status.as_str(),"sent"|"answered")&&self.media_sessions.lock().unwrap().contains_key(&active_id) {
-                if let Some(entry)=self.store.busy(event.call_id,&event.caller_name,&event.caller_id,call_type,now) {
-                    self.changed(&entry,"ended");let chat=self.chat.clone();
-                    tokio::spawn(async move {let _=chat.voicecall("cancel",json!({"callerId":event.caller_id,"callId":event.call_id,"callType":1,"status":0,"imei":chat.device()})).await;let _=chat.voicecall("endcall",json!({"uidTo":event.caller_id,"callId":event.call_id,"status":3,"imei":chat.device()})).await;});
-                }return;
+        if contacts::is_valid_display_name(&event.caller_name, &event.caller_id) {
+            let book = self.contacts.lock().unwrap().clone();
+            if let Some(book) = book {
+                book.remember_profile(&event.caller_id, &event.caller_name);
             }
-            self.finish(active_id,"superseded_by_new_call");
         }
-        let Some(entry) = self.store.incoming(event.call_id, &if event.caller_name.is_empty() { event.caller_id.clone() } else { event.caller_name.clone() }, &event.caller_id, call_type, now) else { return; };
+        let peer = self.resolve_peer(call_type, &event.caller_id, &event.caller_name);
+        if let Some(active) = self.store.active() {
+            let active_id = active.call_id.parse::<u32>().unwrap();
+            if matches!(active.status.as_str(), "sent" | "answered") && self.media_sessions.lock().unwrap().contains_key(&active_id) {
+                if let Some(entry) = self.store.busy(event.call_id, &peer, &event.caller_id, call_type, now) {
+                    self.trace.note(
+                        event.call_id,
+                        "busy",
+                        &format!("via={via} active_call_id={active_id} call_type={call_type}"),
+                    );
+                    self.changed(&entry, "ended");
+                    let chat = self.chat.clone();
+                    let trace = self.trace.clone();
+                    tokio::spawn(async move {
+                        let r1 = chat.voicecall("cancel", json!({"callerId":event.caller_id,"callId":event.call_id,"callType":if call_type == "video" { 3 } else { 1 },"status":0,"imei":chat.device()})).await;
+                        let r2 = chat.voicecall("endcall", json!({"uidTo":event.caller_id,"callId":event.call_id,"status":3,"imei":chat.device()})).await;
+                        let detail = match (&r1, &r2) {
+                            (Ok(_), Ok(_)) => "async=true signal=cancel_endcall ok=true".into(),
+                            (Err(e), _) | (_, Err(e)) => format!("async=true signal=cancel_endcall ok=false {}", chat_error_detail(e)),
+                        };
+                        trace.note(event.call_id, "busy", &detail);
+                    });
+                }
+                return;
+            }
+            self.trace.note(active_id, "supersede", &format!("by_call_id={} via={via}", event.call_id));
+            self.trace.note(event.call_id, "supersede", &format!("replaced_call_id={active_id} via={via}"));
+            self.finish(active_id, "superseded_by_new_call");
+        }
+        let Some(entry) = self.store.incoming(event.call_id, &peer, &event.caller_id, call_type, now) else { return; };
+        self.trace.note(
+            event.call_id,
+            "incoming_request",
+            &format!(
+                "via={via} call_type={call_type} peer={} has_rtp={} rtp={} has_session={} session_len={}",
+                trace::mask_middle(&peer),
+                !event.rtp_address.is_empty(),
+                trace::safe_relay_addr(&event.rtp_address),
+                !event.session_id.is_empty(),
+                event.session_id.len(),
+            ),
+        );
         self.answered_results.lock().unwrap().remove(&event.call_id);
-        self.incoming_raw.lock().unwrap().insert(event.call_id,event.raw.clone());
-        self.offers.lock().unwrap().insert(event.call_id, IncomingOffer { caller_id: event.caller_id.clone(), session_id: event.session_id,
-            codec: if event.codec.is_empty() { CODEC.into() } else { event.codec }, rtp_address: event.rtp_address, rtcp_address: event.rtcp_address,
-            call_type: event.call_type, received_at: now, ringring_sent: false });
+        self.incoming_raw.lock().unwrap().insert(event.call_id, event.raw.clone());
+        self.offers.lock().unwrap().insert(event.call_id, IncomingOffer {
+            caller_id: event.caller_id.clone(),
+            session_id: event.session_id,
+            codec: if event.codec.is_empty() { CODEC.into() } else { event.codec },
+            rtp_address: event.rtp_address,
+            rtcp_address: event.rtcp_address,
+            call_type: event.call_type,
+            received_at: now,
+            ringring_sent: false,
+        });
         self.changed(&entry, "incoming");
         let chat = self.chat.clone();
         let caller_id = event.caller_id;
         let call_id = event.call_id;
         let imei = chat.device().to_owned();
-        let weak=Arc::downgrade(self);
-        tokio::spawn(async move { if chat.voicecall("ringring", json!({"callerId":caller_id,"callId":call_id,"status":0,"imei":imei})).await.is_ok(){if let Some(service)=weak.upgrade(){if let Some(offer)=service.offers.lock().unwrap().get_mut(&call_id){offer.ringring_sent=true;}}} });
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            match chat.voicecall("ringring", json!({"callerId":caller_id,"callId":call_id,"status":0,"imei":imei})).await {
+                Ok(_) => {
+                    if let Some(service) = weak.upgrade() {
+                        if let Some(offer) = service.offers.lock().unwrap().get_mut(&call_id) {
+                            offer.ringring_sent = true;
+                        }
+                        service.trace.note(call_id, "ringring", "async=true ok=true");
+                    }
+                }
+                Err(err) => {
+                    if let Some(service) = weak.upgrade() {
+                        service.trace.note(call_id, "ringring", &format!("async=true ok=false {}", chat_error_detail(&err)));
+                    }
+                }
+            }
+        });
     }
 
     fn peer_answer(self:&Arc<Self>, call_id: u32) {
@@ -212,13 +435,20 @@ impl CallService {
         if before.status!="sent"&&!(allow_incoming&&before.status=="incoming") { return; }
         let Some((entry,changed)) = self.store.transition_answered(call_id, source, crate::auth::now()) else { return; };
         if !changed{return;}
+        self.trace.note(call_id, "peer_answer", &format!("source={source} direction={} prev_status={}", before.direction, before.status));
         if let Some(media)=&self.media {media.mark_answered(call_id);}
         self.auto_media_devices(call_id);
         self.changed(&entry, "answered");
         if !allow_incoming||before.direction=="out" {
             let chat = self.chat.clone(); let peer = before.thread_id;
             let imei = chat.device().to_owned();
-            tokio::spawn(async move { let _ = chat.voicecall("answerack", json!({"calleeId":peer,"callId":call_id,"status":0,"imei":imei})).await; });
+            let trace = self.trace.clone();
+            tokio::spawn(async move {
+                match chat.voicecall("answerack", json!({"calleeId":peer,"callId":call_id,"status":0,"imei":imei})).await {
+                    Ok(_) => trace.note(call_id, "answer_ack", "ok=true"),
+                    Err(err) => trace.note(call_id, "answer_ack", &format!("ok=false {}", chat_error_detail(&err))),
+                }
+            });
         }
     }
 
@@ -244,15 +474,26 @@ impl CallService {
         self.offers.lock().unwrap().remove(&call_id);self.incoming_raw.lock().unwrap().remove(&call_id);
         self.media_sessions.lock().unwrap().remove(&call_id);self.connected.lock().unwrap().remove(&call_id);
         self.device_options.lock().unwrap().remove(&call_id);self.media_state.lock().unwrap().remove(&call_id);
+        self.call_gains.lock().unwrap().remove(&call_id);self.pcm_rem.lock().unwrap().remove(&call_id);
         if let Some(media)=&self.media {let _=media.stop(call_id);}
         self.changed(&entry,"ended");
         if let Some(status)=logend_status(&entry) {
             let chat=self.chat.clone();let partner=entry.thread_id.clone();let role=entry.direction!="in";
             let duration=entry.answered_at.map(|at|(entry.ended_at.unwrap_or(at)-at).max(0.0).round() as u64).unwrap_or(0);
             let state=final_media.unwrap_or_default();
-            let logdata=json!({"Codec":["opus/16000/1","20"],"NewZRTC":1,"RxTotalPkt":state.counters["rtp_rx"].as_u64().unwrap_or(0),
-                "TxTotalPkt":state.counters["rtp_tx"].as_u64().unwrap_or(0),"SrtpMode":u8::from(state.srtp_wired),"sysInfo":"zalo-rs"}).to_string();
-            if let Ok(runtime)=tokio::runtime::Handle::try_current(){runtime.spawn(async move {let _=chat.voicecall("logendcall",json!({"call_id":call_id,"partner_id":partner,"status":status,"logdata":logdata,"duration":duration,"role":role,"imei":chat.device()})).await;});}
+            let rx_pkts=state.counters["rtp_rx"].as_u64().unwrap_or(0);
+            let tx_pkts=state.counters["rtp_tx"].as_u64().unwrap_or(0);
+            let logdata=json!({"Codec":["opus/16000/1","20"],"NewZRTC":1,"RxTotalPkt":rx_pkts,
+                "TxTotalPkt":tx_pkts,"SrtpMode":u8::from(state.srtp_wired),"sysInfo":"zalo-rs"}).to_string();
+            let trace=self.trace.clone();
+            if let Ok(runtime)=tokio::runtime::Handle::try_current(){runtime.spawn(async move {
+                let res=chat.voicecall("logendcall",json!({"call_id":call_id,"partner_id":partner,"status":status,"logdata":logdata,"duration":duration,"role":role,"imei":chat.device()})).await;
+                let detail=match res {
+                    Ok(_) => format!("status={status} duration={duration} rx={rx_pkts} tx={tx_pkts} ok=true"),
+                    Err(ref err) => format!("status={status} duration={duration} rx={rx_pkts} tx={tx_pkts} ok=false {}", chat_error_detail(err)),
+                };
+                trace.note(call_id, "logendcall", &detail);
+            });}
         }
         Some(entry)
     }
@@ -269,6 +510,10 @@ impl CallService {
     pub fn snapshot(&self)->Value {
         let mut value=self.store.snapshot();
         if let Some(calls)=value["calls"].as_array_mut(){for call in calls {
+            let tid=call["thread_id"].as_str().unwrap_or("").to_owned();
+            let kind=call["type"].as_str().unwrap_or("user").to_owned();
+            let cur_peer=call["peer"].as_str().unwrap_or("").to_owned();
+            call["peer"]=json!(self.resolve_peer(&kind,&tid,&cur_peer));
             if call["status"]=="incoming" {
                 let remaining=(call["started_at"].as_f64().unwrap_or(0.0)+self.min_ring.as_secs_f64()-crate::auth::now()).max(0.0);
                 call["answer_wait"]=json!((remaining*10.0).round()/10.0);
@@ -277,8 +522,9 @@ impl CallService {
                 if self.media_sessions.lock().unwrap().contains_key(&id) {
                     let state=self.media.as_ref().and_then(|m|m.snapshot(id)).unwrap_or_else(||self.media_state.lock().unwrap().get(&id).cloned().unwrap_or_default());
                     let settings=self.call_devices(id,super::devices::defaults());
+                    let (mic_gain,speaker_gain)=self.effective_gain(id,&settings);
                     call["media"]=json!({"srtp":if state.srtp_wired{"wired"}else{"not-wired"},"mic":state.mic,"speaker":state.speaker,"video":state.video,
-                        "gain":{"mic":settings["mic_gain"],"speaker":settings["speaker_gain"]},"settling":false});
+                        "gain":{"mic":mic_gain,"speaker":speaker_gain},"settling":false});
                     if let Some(token)=state.audio_token {call["media"]["audio_token"]=json!(token);}
                     if let Some(token)=state.video_token {call["media"]["video_token"]=json!(token);}
                     if let Some(video)=state.peer_video {call["media"]["peer_video"]=video;}
@@ -297,11 +543,12 @@ impl CallService {
         self.trace.record(entry,suffix);
         let now = crate::auth::now();
         self.events.publish_for(&self.own,json!({"type":"call","at":now}));
+        let peer = self.resolve_peer(&entry.call_type, &entry.thread_id, &entry.peer);
         let mut payload = json!({"event":"call","type":format!("call.{suffix}"),"account_id":self.own,"account":self.own,"sent_at":now as u64,
-            "call_id":entry.call_id,"thread_id":entry.thread_id,"peer":entry.peer,"call_type":entry.call_type,
+            "call_id":entry.call_id,"thread_id":entry.thread_id,"peer":peer,"call_type":entry.call_type,
             "status":entry.status,"started_at":entry.started_at,"ended_at":entry.ended_at});
         if !entry.detail.is_empty() { payload["detail"]=json!(entry.detail);payload["end_reason"] = json!(entry.detail); }
-        if suffix=="incoming" {payload["contact_status"]=json!("unknown");payload["call_type_raw"]=json!(if entry.call_type=="video"{1}else{0});}
+        if suffix=="incoming" {payload["contact_status"]=json!(self.contact_status(&entry.call_type,&entry.thread_id));payload["call_type_raw"]=json!(if entry.call_type=="video"{1}else{0});}
         if entry.call_type=="group"{payload["group"]=json!(true);payload["group_id"]=json!(entry.thread_id);}
         if !entry.answer_source.is_empty() { payload["answer_source"] = json!(entry.answer_source); }
         self.hooks.enqueue("call", payload);
@@ -317,19 +564,27 @@ impl CallService {
     fn video_request(self:&Arc<Self>,id:u32) {
         let Some(call)=self.store.find(id).filter(|call|call.status=="answered")else{return;};
         self.events.publish_for(&self.own,json!({"type":"call","at":crate::auth::now()}));
-        self.hooks.enqueue("call",json!({"event":"call","type":"call.answered","account_id":self.own,"sent_at":crate::auth::now() as u64,
-            "call_id":call.call_id,"thread_id":call.thread_id,"peer":call.peer,"call_type":call.call_type,"status":"video_request",
-            "started_at":call.started_at,"ended_at":call.ended_at,"answer_source":call.answer_source,"contact_status":"unknown"}));
+        let peer=self.resolve_peer(&call.call_type,&call.thread_id,&call.peer);
+        let contact_status=self.contact_status(&call.call_type,&call.thread_id);
+        self.hooks.enqueue("call",json!({"event":"call","type":"call.answered","account_id":self.own,"account":self.own,"sent_at":crate::auth::now() as u64,
+            "call_id":call.call_id,"thread_id":call.thread_id,"peer":peer,"call_type":call.call_type,"status":"video_request",
+            "started_at":call.started_at,"ended_at":call.ended_at,"answer_source":call.answer_source,"contact_status":contact_status}));
         let settings=self.call_devices(id,Value::Null);
-        if settings["auto_video_on_request"]==true {
+        let enabled = settings["auto_video_on_request"] == true;
+        let delay_s = settings["auto_video_delay"].as_u64().unwrap_or(0);
+        self.trace.note(id, "auto_rule_eval", &format!("rule=auto_video_on_request enabled={enabled} delay_s={delay_s}"));
+        if enabled {
             let at=call.answered_at;
             let weak=Arc::downgrade(self);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(settings["auto_video_delay"].as_u64().unwrap_or(0))).await;
+                tokio::time::sleep(Duration::from_secs(delay_s)).await;
                 let Some(service)=weak.upgrade() else{return;};
                 if service.store.find(id).is_some_and(|entry|entry.status=="answered"&&entry.answered_at==at) {
                     let settings=service.call_devices(id,Value::Null);
-                    let _=service.control_media(id,"start","accept_video",settings).await;
+                    let res=service.control_media(id,"start","accept_video",settings).await;
+                    service.trace.note(id, "auto_answer_decision", &format!("rule=auto_video_on_request action=accept_video ok={}", res.is_ok()));
+                } else {
+                    service.trace.note(id, "auto_answer_decision", "rule=auto_video_on_request action=skip reason=call_ended");
                 }
             });
         }
@@ -337,45 +592,91 @@ impl CallService {
 
     pub async fn request(self: &Arc<Self>, body: &Value) -> Result<Value, CallServiceError> {
         let callee = body.get("callee_id").and_then(Value::as_str).unwrap_or("").trim();
-        if callee.is_empty() { return Err(CallServiceError::Bad("thieu callee_id")); }
-        if body.get("type").and_then(Value::as_str).is_some_and(|kind| kind != "user") { return Err(CallServiceError::Unsupported("group_call_unsupported")); }
+        if callee.is_empty() {
+            self.trace.note_general("outgoing_request", "ok=false reason=thieu_callee_id");
+            return Err(CallServiceError::Bad("thieu callee_id"));
+        }
+        let req_type = body.get("type").filter(|v| !v.is_null()).and_then(Value::as_str).unwrap_or("user");
+        if req_type == "group" {
+            self.trace.note_general("outgoing_request", "ok=false call_type=group reason=group_call_unsupported");
+            return Err(CallServiceError::Unsupported("group_call_unsupported"));
+        }
+        if !matches!(req_type, "user" | "video") {
+            self.trace.note_general("outgoing_request", "ok=false reason=loi_cau_hinh");
+            return Err(CallServiceError::Bad("type phai la user|video|group"));
+        }
         CALL_COUNTER.fetch_max(crate::auth::now() as u32,Ordering::Relaxed);
         let call_id=loop {
             let id=CALL_COUNTER.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|old|old.checked_add(1)).map_err(|_|CallServiceError::BadGateway("call_id_exhausted"))?+1;
             if !self.store.has_call(id){break id;}
         };
-        let peer = body.get("peer_name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(callee);
-        let call_type = if body["video"] == true { "video" } else { "user" };
+        let call_type = if body["video"] == true || req_type == "video" { "video" } else { "user" };
         let type_request = if call_type == "video" { 3 } else { 1 };
+        let raw_peer = body.get("peer_name").and_then(Value::as_str).unwrap_or("");
+        let peer = self.resolve_peer(call_type, callee, raw_peer);
+        let has_codec = body.get("codec").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
         let codec = body.get("codec").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(CODEC);
+        self.trace.note(
+            call_id,
+            "outgoing_request",
+            &format!("call_type={call_type} type_request={type_request} peer={} has_codec={has_codec}", trace::mask_middle(&peer)),
+        );
         let request_body = json!({"calleeId":callee,"callId":call_id,"codec":codec,"typeRequest":type_request,"imei":self.chat.device()});
         let allocation = match self.chat.voicecall("requestcall", request_body).await {
             Ok(data) => data,
             Err(error) => {
-                let mut entry = self.store.error(call_id, peer, callee, call_type, public_error(&error), crate::auth::now());
+                let detail = chat_error_detail(&error);
+                self.trace.note(call_id, "outgoing_11300", &format!("ok=false {detail}"));
+                self.trace.note(call_id, "error", &format!("from=outgoing_11300 {detail}"));
+                let mut entry = self.store.error(call_id, &peer, callee, call_type, public_error(&error), crate::auth::now());
                 entry.error_kind=classify_error(&error).into();self.store.error_kind(call_id,&entry.error_kind);
                 self.changed(&entry, "error");
                 return Err(CallServiceError::Upstream(error));
             }
         };
-        if !self.chat.is_active(){return Err(CallServiceError::Upstream(chat::Error::LoggedOut));}
-        if allocation.get("status").and_then(Value::as_i64).is_some_and(|status| status != 0) {
-            let mut entry = self.store.error(call_id, peer, callee, call_type, "server_rejected", crate::auth::now());
+        if !self.chat.is_active(){
+            self.trace.note(call_id, "error", "from=outgoing_11300 reason=chua_dang_nhap");
+            return Err(CallServiceError::Upstream(chat::Error::LoggedOut));
+        }
+        if let Some(status_code) = allocation.get("status").and_then(Value::as_i64).filter(|status| *status != 0) {
+            self.trace.note(call_id, "outgoing_11300", &format!("code={status_code} ok=false reason=server_rejected"));
+            self.trace.note(call_id, "error", &format!("from=outgoing_11300 code={status_code} reason=server_rejected"));
+            let mut entry = self.store.error(call_id, &peer, callee, call_type, "server_rejected", crate::auth::now());
             entry.error_kind="server_rejected".into();self.store.error_kind(call_id,"server_rejected");
             self.changed(&entry, "error");
             return Err(CallServiceError::BadGateway("server_rejected"));
         }
+        let alloc_code = allocation.get("status").and_then(Value::as_i64).unwrap_or(0);
+        let alloc_preview = super::relay::allocation(&allocation);
+        self.trace.note(
+            call_id,
+            "outgoing_11300",
+            &format!(
+                "code={alloc_code} ok=true has_relay={} rtp={} backups={} has_session={} has_local_session={} has_peer_session={}",
+                alloc_preview.is_some(),
+                alloc_preview.as_ref().map_or_else(|| "-".into(), |r| trace::safe_relay_addr(&r.rtp_address)),
+                alloc_preview.as_ref().map_or(0, |r| r.backup_relays.len()),
+                alloc_preview.as_ref().is_some_and(|r| !r.session_id.is_empty()),
+                alloc_preview.as_ref().is_some_and(|r| r.local_session.is_some()),
+                alloc_preview.as_ref().is_some_and(|r| r.peer_session.is_some()),
+            ),
+        );
         for active in self.live_calls(){
-            let old_id=active.call_id.parse().unwrap();self.finish(old_id,"superseded_by_new_call");
+            let old_id=active.call_id.parse().unwrap();
+            self.trace.note(old_id, "supersede", &format!("by_call_id={call_id}"));
+            self.trace.note(call_id, "supersede", &format!("replaced_call_id={old_id}"));
+            self.finish(old_id,"superseded_by_new_call");
             if active.call_type!="group"{let _=self.send_end(&active).await;}
         }
-        let entry = self.store.outgoing(call_id, peer, callee, call_type, crate::auth::now());
+        let entry = self.store.outgoing(call_id, &peer, callee, call_type, crate::auth::now());
         let shape = describe_shape(&allocation);
         let mut request_sent = false;
         let mut request_error = String::new();
         let mut rejected=false;
         if let Some(mut relay) = super::relay::allocation(&allocation) {
             if relay.session_id.is_empty()||relay.local_session.is_none(){
+                self.trace.note(call_id, "relay_info", "has_relay=false reason=thieu_phien_media");
+                self.trace.note(call_id, "outgoing_result", "request_sent=false reason=thieu_phien_media");
                 self.store.request_result(call_id,false,"thieu_phien_media");self.changed(&self.store.find(call_id).unwrap(),"sent");
                 return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":"thieu_phien_media"}));
             }
@@ -384,23 +685,119 @@ impl CallService {
             let env_mode=std::env::var("ZALO_PC_SRTP").unwrap_or_default();let mode=body["srtp"].as_str().filter(|s|!s.is_empty()).unwrap_or(if env_mode.is_empty(){"sess"}else{&env_mode});
             if !server_key&&mode=="off"{relay.srtp_key=None;}
             if !server_key&&mode=="key" {let mut key=vec![0u8;30];getrandom::fill(&mut key).map_err(|_|CallServiceError::BadGateway("khong_tao_duoc_khoa_media"))?;relay.srtp_key=Some(key);}
-            if self.media.is_some() {if let Err(error)=self.start_media(call_id,&relay,CallRole::Caller,false) {
-                self.store.request_result(call_id,false,error.error());self.changed(&self.store.find(call_id).unwrap(),"sent");
-                return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":error.error()}));
-            }}
+            self.trace.note(
+                call_id,
+                "relay_info",
+                &format!(
+                    "role=caller rtp={} rtcp={} backups={} srtp_mode={mode} has_srtp={} has_session=true session_len={}",
+                    trace::safe_relay_addr(&relay.rtp_address),
+                    trace::safe_relay_addr(&relay.rtcp_address),
+                    relay.backup_relays.len(),
+                    relay.srtp_key.is_some(),
+                    relay.session_id.len(),
+                ),
+            );
+            if self.media.is_some() {
+                if let Err(error)=self.start_media(call_id,&relay,CallRole::Caller,true) {
+                    let diag = self.build_relay_diag(call_id, &relay, CallRole::Caller, Some(error.error()));
+                    self.trace.note(
+                        call_id,
+                        "relay_timeout",
+                        &format_relay_timeout_note(0, CallRole::Caller, &relay, false, Some(error.error()), &diag),
+                    );
+                    self.trace.note(call_id, "outgoing_result", &format!("request_sent=false reason={}", trace::safe_reason(error.error())));
+                    self.store.request_result(call_id,false,error.error());self.changed(&self.store.find(call_id).unwrap(),"sent");
+                    return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":error.error()}));
+                }
+                let sel_t0 = Instant::now();
+                match self.wait_relay_selected(call_id, self.select_timeout).await {
+                    Ok(Some(endpoint)) => {
+                        let resolved = super::relay::resolve_11301_addresses(&allocation, &endpoint);
+                        relay.rtp_address = resolved.rtp_address;
+                        relay.rtcp_address = resolved.rtcp_address;
+                        self.trace.note(
+                            call_id,
+                            "relay_selected",
+                            &format!(
+                                "ok=true rtp={} rtcp={} wait_ms={}",
+                                trace::safe_relay_addr(&relay.rtp_address),
+                                trace::safe_relay_addr(&relay.rtcp_address),
+                                sel_t0.elapsed().as_millis(),
+                            ),
+                        );
+                        self.store.diagnostic(call_id, json!({"relay_selected": true, "relay_select_timeout": false}));
+                    }
+                    Ok(None) => {
+                        self.trace.note(
+                            call_id,
+                            "relay_selected",
+                            &format!("ok=true mode=immediate rtp={} wait_ms={}", trace::safe_relay_addr(&relay.rtp_address), sel_t0.elapsed().as_millis()),
+                        );
+                    }
+                    Err(()) => {
+                        let diag = self.build_relay_diag(call_id, &relay, CallRole::Caller, None);
+                        self.trace.note(
+                            call_id,
+                            "relay_timeout",
+                            &format_relay_timeout_note(self.select_timeout.as_millis(), CallRole::Caller, &relay, false, None, &diag),
+                        );
+                        self.trace.note(
+                            call_id,
+                            "fallback",
+                            &format!("action=use_allocated_relay rtp={}", trace::safe_relay_addr(&relay.rtp_address)),
+                        );
+                        self.store.diagnostic(call_id, json!({"relay_selected": false, "relay_select_timeout": true, "relay_diag": diag}));
+                    }
+                }
+            }
             let env_profile=std::env::var("ZALO_PC_EXTEND_PROFILE").unwrap_or_else(|_|"native".into());let profile=body["extend_profile"].as_str().filter(|s|!s.is_empty()).unwrap_or(&env_profile);
             let extend=super::relay::extend(&relay,profile,call_type=="video",false,&Value::Null,!server_key&&mode=="key");
+            self.trace.note(
+                call_id,
+                "outgoing_11301",
+                &format!(
+                    "op=send rtp={} rtcp={} profile={profile} session_len={}",
+                    trace::safe_relay_addr(&relay.rtp_address),
+                    trace::safe_relay_addr(&relay.rtcp_address),
+                    relay.session_id.len(),
+                ),
+            );
             let request = json!({"calleeId":callee,"rtcpAddress":relay.rtcp_address,"rtpAddress":relay.rtp_address,
                 "codec":codec,"session":relay.session_id,"callId":call_id,"imei":self.chat.device(),"extendData":extend,"subCommand":3});
-            match self.chat.voicecall("request", request).await {
-                Ok(response) => {rejected=response.get("status").and_then(Value::as_i64).is_some_and(|status|status!=0);request_sent=!rejected;if rejected{request_error="server_rejected".into();}},
-                Err(error) => {rejected=matches!(error,chat::Error::Crypto(crate::zalo::crypto::Error::Inner(_)|crate::zalo::crypto::Error::Outer(_)));request_error=public_error(&error).into();},
+            let step2 = self.chat.voicecall("request", request).await;
+            if let Some(media)=&self.media {
+                let _=media.set_hold_media(call_id,false);
+                self.trace.note(call_id, "media_hold", "hold=false");
             }
-        } else { request_error = "thieu_relay_info".into(); }
+            match step2 {
+                Ok(response) => {
+                    rejected=Self::request_step_rejected(&response);request_sent=!rejected;if rejected{request_error="server_rejected".into();}
+                    let code = response.get("status").or_else(|| response.get("error_code")).and_then(Value::as_i64).unwrap_or(0);
+                    self.trace.note(call_id, "outgoing_11301", &format!("op=resp code={code} ok={request_sent} rejected={rejected}"));
+                }
+                Err(error) => {
+                    rejected=matches!(error,chat::Error::Crypto(crate::zalo::crypto::Error::Inner(_)|crate::zalo::crypto::Error::Outer(_)));
+                    request_error=public_error(&error).into();
+                    self.trace.note(call_id, "outgoing_11301", &format!("op=resp ok=false rejected={rejected} {}", chat_error_detail(&error)));
+                }
+            }
+        } else {
+            request_error = "thieu_relay_info".into();
+            self.trace.note(call_id, "relay_info", "has_relay=false reason=thieu_relay_info");
+        }
+        self.trace.note(
+            call_id,
+            "outgoing_result",
+            &format!(
+                "request_sent={request_sent} rejected={rejected}{}",
+                if request_error.is_empty() { String::new() } else { format!(" reason={}", trace::safe_reason(&request_error)) }
+            ),
+        );
         self.store.request_result(call_id, request_sent, &request_error);
         self.changed(&self.store.find(call_id).unwrap_or(entry), "sent");
         if rejected {
-            self.finish(call_id,"server_rejected");let before=self.store.find(call_id).unwrap();let _=self.send_cancel(call_id,&before.thread_id).await;
+            self.trace.note(call_id, "error", "from=outgoing_11301 reason=server_rejected");
+            self.finish(call_id,"server_rejected");let _=self.send_cancel(call_id,call_type).await;
             return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":request_error,"ended_reason":"server_rejected"}));
         }
         if request_sent { self.arm_ring_timeout(call_id); }
@@ -415,7 +812,8 @@ impl CallService {
             let Some(service) = weak.upgrade() else { return; };
             if service.store.find(call_id).is_none_or(|entry| entry.status != "sent") { return; }
             if let Some(entry) = service.finish(call_id, "ring_timeout") {
-                let _=service.send_cancel(call_id,&entry.thread_id).await;
+                service.trace.note(call_id, "ring_timeout", &format!("timeout_ms={} call_type={}", delay.as_millis(), entry.call_type));
+                let _=service.send_cancel(call_id,&entry.call_type).await;
             }
         });
     }
@@ -425,32 +823,140 @@ impl CallService {
     }
 
     pub async fn answer_with(self: &Arc<Self>, requested: Option<u32>,body:&Value) -> Result<Value, CallServiceError> {
+        let resolved_id = requested.or_else(|| {
+            self.store.active()
+                .filter(|call| call.direction == "in" && matches!(call.status.as_str(), "incoming" | "answered"))
+                .and_then(|call| call.call_id.parse::<u32>().ok())
+        });
+        let has_codec = body["codec"].as_str().is_some_and(|s| !s.is_empty());
+        if let Some(cid) = resolved_id {
+            self.trace.note(
+                cid,
+                "answer_request",
+                &format!("requested={} has_codec={has_codec}", requested.is_some()),
+            );
+        }
+        let gate_t0 = Instant::now();
         let _guard = self.answer_gate.lock().await;
-        if let Some(call_id) = requested {
-            if let Some(result) = self.answered_results.lock().unwrap().get(&call_id).cloned() {
-                let mut result = result; result["already"] = json!(true); return Ok(result);
+        if let Some(call_id) = resolved_id {
+            let still_incoming = self.store.find(call_id).is_some_and(|call| call.direction == "in" && call.status == "incoming");
+            if !still_incoming {
+                if let Some(mut result) = self.answered_results.lock().unwrap().get(&call_id).cloned() {
+                    self.trace.note(call_id, "answer_gate", &format!("already=true wait_ms={}", gate_t0.elapsed().as_millis()));
+                    result["already"] = json!(true); return Ok(result);
+                }
             }
         }
         let active = self.store.snapshot()["active"].clone();
         let target = requested.and_then(|id| self.store.find(id)).filter(|call| call.status == "incoming")
-            .or_else(|| serde_json::from_value::<super::CallEntry>(active).ok().filter(|call| call.status == "incoming"))
-            .ok_or(CallServiceError::Business("no_incoming_call"))?;
-        if target.call_type == "group" { return Err(CallServiceError::Unsupported("group_call_unsupported")); }
+            .or_else(|| serde_json::from_value::<super::CallEntry>(active).ok().filter(|call| call.status == "incoming"));
+        let Some(target) = target else {
+            let detail = format!(
+                "ok=false wait_ms={} requested={} reason=no_incoming_call",
+                gate_t0.elapsed().as_millis(),
+                requested.map_or_else(|| "-".into(), |id| id.to_string()),
+            );
+            if let Some(cid) = resolved_id.or(requested).filter(|id| self.store.has_call(*id)) {
+                self.trace.note(cid, "answer_gate", &detail);
+            } else {
+                self.trace.note_general("answer_gate", &detail);
+            }
+            return Err(CallServiceError::Business("no_incoming_call"));
+        };
         let call_id = target.call_id.parse::<u32>().map_err(|_| CallServiceError::Business("no_incoming_call"))?;
+        if target.call_type == "group" {
+            self.trace.note(call_id, "answer_gate", &format!("ok=false wait_ms={} call_type=group reason=group_call_unsupported", gate_t0.elapsed().as_millis()));
+            return Err(CallServiceError::Unsupported("group_call_unsupported"));
+        }
+        if resolved_id != Some(call_id) {
+            self.trace.note(
+                call_id,
+                "answer_request",
+                &format!("requested={} has_codec={has_codec}", requested.is_some()),
+            );
+        }
+        if let Some(src) = body.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let rule = body.get("rule").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(src);
+            self.trace.note(call_id, "auto_rule_eval", &format!("rule={} source={}", safe_act(rule), safe_act(src)));
+            self.trace.note(call_id, "auto_answer_decision", &format!("rule={} action=answer accept=true", safe_act(rule)));
+        }
+        self.trace.note(call_id, "answer_gate", &format!("acquired=true wait_ms={} call_type={}", gate_t0.elapsed().as_millis(), target.call_type));
         let remaining = (target.started_at + self.min_ring.as_secs_f64() - crate::auth::now()).max(0.0);
+        self.trace.note(
+            call_id,
+            "min_ring_wait",
+            &format!("wait_ms={} min_ring_ms={}", (remaining * 1000.0).round() as u64, self.min_ring.as_millis()),
+        );
         if remaining > 0.0 { tokio::time::sleep(Duration::from_secs_f64(remaining)).await; }
-        self.require_incoming(call_id)?;
+        if let Err(err) = self.require_incoming(call_id) {
+            self.trace.note(call_id, "min_ring_wait", "aborted=true reason=no_incoming_call");
+            return Err(err);
+        }
         let mut offer = self.offers.lock().unwrap().get(&call_id).cloned().ok_or(CallServiceError::Business("no_incoming_call"))?;
         if let Some(codec)=body["codec"].as_str().filter(|s|!s.is_empty()){offer.codec=codec.into();}
-        if !offer.ringring_sent {let _=self.chat.voicecall("ringring",json!({"callerId":offer.caller_id,"callId":call_id,"status":0,"imei":self.chat.device()})).await;}
+        if !offer.ringring_sent {
+            let rr = self.chat.voicecall("ringring",json!({"callerId":offer.caller_id,"callId":call_id,"status":0,"imei":self.chat.device()})).await;
+            match rr {
+                Ok(_) => self.trace.note(call_id, "ringring", "sync=true ok=true"),
+                Err(ref err) => self.trace.note(call_id, "ringring", &format!("sync=true ok=false {}", chat_error_detail(err))),
+            }
+        } else {
+            self.trace.note(call_id, "ringring", "already_sent=true");
+        }
         let raw=self.incoming_raw.lock().unwrap().get(&call_id).cloned().unwrap_or(Value::Null);
         let mode=self.modes.resolve(std::env::var("ZALO_PC_INCOMING_HOLD_MEDIA").ok().as_deref(),std::env::var("ZALO_PC_INCOMING_ANSWER_EARLY_BODY").ok().as_deref());
+        let mode_src = if mode.step.is_some() { "auto" } else { "env" };
+        self.trace.note(
+            call_id,
+            "answer_mode",
+            &format!(
+                "step={} hold={} early={} source={mode_src} order={} retry={}",
+                mode.step.map_or_else(|| "-".into(), |s| s.to_string()),
+                mode.hold,
+                mode.early,
+                self.answer_order,
+                self.answer_retry,
+            ),
+        );
         let callee_enabled=std::env::var("ZALO_PC_INCOMING_CALLEE").as_deref()!=Ok("0");
         let has_event_relay=callee_enabled&&!offer.rtp_address.is_empty()&&!offer.session_id.is_empty();
         let skip=has_event_relay&&std::env::var("ZALO_PC_INCOMING_SKIP_11300").as_deref()==Ok("1");
-        let allocation=if skip{Value::Null}else{self.chat.voicecall("requestcall", json!({"calleeId":offer.caller_id,"callId":call_id,"codec":offer.codec,"typeRequest":1,"imei":self.chat.device()})).await.map_err(CallServiceError::Upstream)?};
-        if !self.chat.is_active(){return Err(CallServiceError::Upstream(chat::Error::LoggedOut));}
-        self.require_incoming(call_id)?;
+        let mut allocation = if skip {
+            self.trace.note(call_id, "req11300", "skipped=true reason=event_relay");
+            Value::Null
+        } else {
+            match self.chat.voicecall("requestcall", json!({"calleeId":offer.caller_id,"callId":call_id,"codec":offer.codec,"typeRequest":1,"imei":self.chat.device()})).await {
+                Ok(val) => {
+                    let code = val.get("status").and_then(Value::as_i64).unwrap_or(0);
+                    let alloc_preview = super::relay::allocation(&val);
+                    self.trace.note(
+                        call_id,
+                        "req11300",
+                        &format!(
+                            "code={code} ok=true has_relay={} backups={} has_session={}",
+                            alloc_preview.is_some(),
+                            alloc_preview.as_ref().map_or(0, |r| r.backup_relays.len()),
+                            alloc_preview.as_ref().is_some_and(|r| !r.session_id.is_empty()),
+                        ),
+                    );
+                    val
+                }
+                Err(err) => {
+                    let detail = chat_error_detail(&err);
+                    self.trace.note(call_id, "req11300", &format!("ok=false {detail}"));
+                    self.trace.note(call_id, "error", &format!("from=req11300 {detail}"));
+                    return Err(CallServiceError::Upstream(err));
+                }
+            }
+        };
+        if !self.chat.is_active(){
+            self.trace.note(call_id, "error", "from=req11300 reason=chua_dang_nhap");
+            return Err(CallServiceError::Upstream(chat::Error::LoggedOut));
+        }
+        if let Err(err) = self.require_incoming(call_id) {
+            self.trace.note(call_id, "req11300", "aborted=true reason=no_incoming_call");
+            return Err(err);
+        }
         let mut allocated=super::relay::allocation(&allocation).unwrap_or_default();
         // Negotiate the key once, independently of which relay variant starts.
         allocated.srtp_key=super::relay::incoming(&raw,&allocated).srtp_key;
@@ -461,8 +967,28 @@ impl CallService {
         let force=std::env::var("ZALO_PC_INCOMING_SRTP").unwrap_or_default();
         let forced_key=match force.as_str(){"off"=>Some(None),"event"=>Some(super::relay::key_from_session(&offer.session_id)),"alloc"=>Some(super::relay::key_from_session(&allocated.session_id)),_=>None};
         if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
-        if relay.rtp_address.is_empty()||relay.rtcp_address.is_empty()||relay.session_id.is_empty(){return Err(CallServiceError::Business("thieu_relay_info"));}
         let mut role=if has_event_relay&&relay.session_id==offer.session_id{CallRole::Callee}else{CallRole::Caller};
+        self.trace.note(
+            call_id,
+            "relay_info",
+            &format!(
+                "source={} role={} rtp={} rtcp={} backups={} has_session={} session_len={} has_srtp={} has_event_relay={} has_alloc_relay={}",
+                if has_event_relay && relay.session_id == offer.session_id { "event" } else { "alloc" },
+                role_str(role),
+                trace::safe_relay_addr(&relay.rtp_address),
+                trace::safe_relay_addr(&relay.rtcp_address),
+                relay.backup_relays.len(),
+                !relay.session_id.is_empty(),
+                relay.session_id.len(),
+                relay.srtp_key.is_some(),
+                has_event_relay,
+                !allocated.rtp_address.is_empty(),
+            ),
+        );
+        if relay.rtp_address.is_empty()||relay.rtcp_address.is_empty()||relay.session_id.is_empty(){
+            self.trace.note(call_id, "error", "from=relay_info reason=thieu_relay_info");
+            return Err(CallServiceError::Business("thieu_relay_info"));
+        }
         let experiment=if role==CallRole::Callee&&self.media.is_some() {self.answer_order}else{0};
         let make_body=|relay:&RelayInfo,codec:&str,extend:String|json!({"callerId":offer.caller_id,"callId":call_id,"status":0,
             "codec":codec,"rtcpAddress":relay.rtcp_address,"rtpAddress":relay.rtp_address,
@@ -480,41 +1006,245 @@ impl CallService {
             }
             make_body(relay,&codec,extend)
         };
-        let start_transport=|relay:&mut RelayInfo,role:&mut CallRole|->Result<(),CallServiceError>{
-            if self.media.is_none(){return Ok(());}
-            let hold=has_event_relay&&mode.hold&&!matches!(experiment,1|2);
-            if let Err(error)=self.start_media(call_id,relay,*role,hold) {
-                let fallback=if *role==CallRole::Callee {(!allocated.rtp_address.is_empty()).then(||allocated.clone())}else{event_relay.clone()};
-                let Some(fallback)=fallback else{return Err(error);};
-                *role=if fallback.session_id==offer.session_id {CallRole::Callee}else{CallRole::Caller};
-                *relay=fallback;
-                if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
-                self.start_media(call_id,relay,*role,hold)?;
-            }
-            Ok(())
-        };
         let mut early_response=None;
-        match experiment {
-            1=>{
-                early_response=Some(self.experimental_answer(experimental_body(&relay)).await);
-                self.require_incoming(call_id)?;
-                start_transport(&mut relay,&mut role)?;
-            }
-            2=>{
-                let body=experimental_body(&relay);
-                let (early,started)=tokio::join!(self.experimental_answer(body),async{start_transport(&mut relay,&mut role)});
-                started?;
-                early_response=Some(early);
-            }
-            3=>{
-                start_transport(&mut relay,&mut role)?;
-                if let Some(mut sent)=self.media.as_ref().and_then(|m|m.initial_init(call_id)) {
-                    if tokio::time::timeout(Duration::from_secs(2),sent.wait_for(|value|*value)).await.is_ok_and(|r|r.is_ok()) {
-                        early_response=Some(self.experimental_answer(experimental_body(&relay)).await);
+        if experiment == 0 {
+            if self.media.is_some() {
+                let hold = has_event_relay && mode.hold;
+                let mut first_diag: Option<Value> = None;
+                let mut selected = match self.start_media(call_id, &relay, role, hold) {
+                    Ok(()) => {
+                        let sel_t0 = Instant::now();
+                        let res = self.wait_relay_selected(call_id, self.select_timeout).await;
+                        let wait_ms = sel_t0.elapsed().as_millis();
+                        match &res {
+                            Ok(Some(ep)) => self.trace.note(
+                                call_id,
+                                "relay_selected",
+                                &format!(
+                                    "ok=true rtp={} rtcp={} wait_ms={wait_ms}",
+                                    trace::safe_relay_addr(&ep.rtp_address),
+                                    trace::safe_relay_addr(&ep.rtcp_address),
+                                ),
+                            ),
+                            Ok(None) => self.trace.note(
+                                call_id,
+                                "relay_selected",
+                                &format!("ok=true mode=immediate rtp={} wait_ms={wait_ms}", trace::safe_relay_addr(&relay.rtp_address)),
+                            ),
+                            Err(()) => {
+                                let diag = self.build_relay_diag(call_id, &relay, role, None);
+                                self.trace.note(
+                                    call_id,
+                                    "relay_timeout",
+                                    &format_relay_timeout_note(self.select_timeout.as_millis(), role, &relay, false, None, &diag),
+                                );
+                                first_diag = Some(diag);
+                            }
+                        }
+                        res
+                    }
+                    Err(err) => {
+                        self.trace.note(call_id, "media_error", &format!("from=media_start reason={}", err.error()));
+                        let diag = self.build_relay_diag(call_id, &relay, role, Some(err.error()));
+                        self.trace.note(
+                            call_id,
+                            "relay_timeout",
+                            &format_relay_timeout_note(0, role, &relay, false, Some(err.error()), &diag),
+                        );
+                        first_diag = Some(diag);
+                        Err(())
+                    }
+                };
+                if selected.is_err() {
+                    self.stop_media(call_id);
+                    if role == CallRole::Callee && allocated.rtp_address.is_empty() && skip {
+                        if let Err(err) = self.require_incoming(call_id) {
+                            self.trace.note(call_id, "fallback", "aborted=true reason=no_incoming_call");
+                            return Err(err);
+                        }
+                        self.trace.note(call_id, "fallback", "action=lazy_req11300");
+                        allocation = match self.chat.voicecall("requestcall", json!({"calleeId":offer.caller_id,"callId":call_id,"codec":offer.codec,"typeRequest":1,"imei":self.chat.device()})).await {
+                            Ok(val) => {
+                                let code = val.get("status").and_then(Value::as_i64).unwrap_or(0);
+                                self.trace.note(call_id, "req11300", &format!("fallback=true code={code} ok=true"));
+                                val
+                            }
+                            Err(err) => {
+                                let detail = chat_error_detail(&err);
+                                self.trace.note(call_id, "req11300", &format!("fallback=true ok=false {detail}"));
+                                self.trace.note(call_id, "error", &format!("from=fallback_req11300 {detail}"));
+                                return Err(CallServiceError::Upstream(err));
+                            }
+                        };
+                        if !self.chat.is_active() {
+                            self.trace.note(call_id, "error", "from=fallback reason=chua_dang_nhap");
+                            return Err(CallServiceError::Upstream(chat::Error::LoggedOut));
+                        }
+                        if let Err(err) = self.require_incoming(call_id) {
+                            self.trace.note(call_id, "fallback", "aborted=true reason=no_incoming_call");
+                            return Err(err);
+                        }
+                        if let Some(mut next_alloc) = super::relay::allocation(&allocation) {
+                            next_alloc.srtp_key = super::relay::incoming(&raw, &next_alloc).srtp_key;
+                            allocated = next_alloc;
+                        }
+                    }
+                    let fallback = if role == CallRole::Callee {
+                        (!allocated.rtp_address.is_empty() && !allocated.rtcp_address.is_empty() && !allocated.session_id.is_empty()).then(|| allocated.clone())
+                    } else {
+                        event_relay.clone()
+                    };
+                    let Some(fallback) = fallback else {
+                        let diag = first_diag.unwrap_or_else(|| self.build_relay_diag(call_id, &relay, role, None));
+                        self.trace.note(call_id, "fallback", "available=false reason=khong_chon_duoc_relay");
+                        self.trace.note(call_id, "error", "from=fallback reason=khong_chon_duoc_relay");
+                        return Err(CallServiceError::BadGatewayDiag("khong_chon_duoc_relay", diag));
+                    };
+                    role = if fallback.session_id == offer.session_id { CallRole::Callee } else { CallRole::Caller };
+                    relay = fallback;
+                    if let Some(key) = &forced_key {
+                        relay.srtp_key = if force == "alloc" { super::relay::key_from_session(&allocated.session_id) } else { key.clone() };
+                    }
+                    self.trace.note(
+                        call_id,
+                        "fallback",
+                        &format!(
+                            "available=true next_role={} next_rtp={} backups={}",
+                            role_str(role),
+                            trace::safe_relay_addr(&relay.rtp_address),
+                            relay.backup_relays.len(),
+                        ),
+                    );
+                    if let Err(err) = self.require_incoming(call_id) {
+                        self.trace.note(call_id, "fallback", "aborted=true reason=no_incoming_call");
+                        return Err(err);
+                    }
+                    let mut second_diag: Option<Value> = None;
+                    selected = match self.start_media(call_id, &relay, role, hold) {
+                        Ok(()) => {
+                            let sel_t0 = Instant::now();
+                            let res = self.wait_relay_selected(call_id, self.select_timeout).await;
+                            let wait_ms = sel_t0.elapsed().as_millis();
+                            match &res {
+                                Ok(Some(ep)) => self.trace.note(
+                                    call_id,
+                                    "relay_selected",
+                                    &format!(
+                                        "fallback=true ok=true rtp={} rtcp={} wait_ms={wait_ms}",
+                                        trace::safe_relay_addr(&ep.rtp_address),
+                                        trace::safe_relay_addr(&ep.rtcp_address),
+                                    ),
+                                ),
+                                Ok(None) => self.trace.note(
+                                    call_id,
+                                    "relay_selected",
+                                    &format!("fallback=true ok=true mode=immediate rtp={} wait_ms={wait_ms}", trace::safe_relay_addr(&relay.rtp_address)),
+                                ),
+                                Err(()) => {
+                                    let diag = self.build_relay_diag(call_id, &relay, role, None);
+                                    self.trace.note(
+                                        call_id,
+                                        "relay_timeout",
+                                        &format_relay_timeout_note(self.select_timeout.as_millis(), role, &relay, true, None, &diag),
+                                    );
+                                    second_diag = Some(diag);
+                                }
+                            }
+                            res
+                        }
+                        Err(err) => {
+                            self.trace.note(call_id, "media_error", &format!("fallback=true from=media_start reason={}", err.error()));
+                            let diag = self.build_relay_diag(call_id, &relay, role, Some(err.error()));
+                            self.trace.note(
+                                call_id,
+                                "relay_timeout",
+                                &format_relay_timeout_note(0, role, &relay, true, Some(err.error()), &diag),
+                            );
+                            second_diag = Some(diag);
+                            Err(())
+                        }
+                    };
+                    if selected.is_err() {
+                        self.stop_media(call_id);
+                        let mut diag = second_diag.unwrap_or_else(|| self.build_relay_diag(call_id, &relay, role, None));
+                        if let Some(prev) = first_diag {
+                            diag["first_attempt"] = prev;
+                        }
+                        self.trace.note(call_id, "error", "from=fallback reason=khong_chon_duoc_relay");
+                        return Err(CallServiceError::BadGatewayDiag("khong_chon_duoc_relay", diag));
                     }
                 }
+                if let Err(err) = self.require_incoming(call_id) {
+                    self.stop_media(call_id);
+                    self.trace.note(call_id, "answer_gate", "aborted=true after=relay_selected reason=no_incoming_call");
+                    return Err(err);
+                }
+                if let Ok(Some(endpoint)) = selected {
+                    relay.rtp_address = endpoint.rtp_address;
+                    relay.rtcp_address = endpoint.rtcp_address;
+                }
             }
-            _=>start_transport(&mut relay,&mut role)?,
+        } else {
+            let start_transport=|relay:&mut RelayInfo,role:&mut CallRole|->Result<(),CallServiceError>{
+                if self.media.is_none(){return Ok(());}
+                let hold=has_event_relay&&mode.hold&&!matches!(experiment,1|2);
+                if let Err(error)=self.start_media(call_id,relay,*role,hold) {
+                    self.trace.note(call_id, "media_error", &format!("from=media_start order={experiment} reason={}", error.error()));
+                    let diag = self.build_relay_diag(call_id, relay, *role, Some(error.error()));
+                    self.trace.note(
+                        call_id,
+                        "relay_timeout",
+                        &format_relay_timeout_note(0, *role, relay, false, Some(error.error()), &diag),
+                    );
+                    let fallback=if *role==CallRole::Callee {(!allocated.rtp_address.is_empty()).then(||allocated.clone())}else{event_relay.clone()};
+                    let Some(fallback)=fallback else{
+                        self.trace.note(call_id, "fallback", "available=false reason=khong_chon_duoc_relay");
+                        return Err(error);
+                    };
+                    *role=if fallback.session_id==offer.session_id {CallRole::Callee}else{CallRole::Caller};
+                    *relay=fallback;
+                    if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
+                    self.trace.note(call_id, "fallback", &format!("available=true next_role={} next_rtp={}", role_str(*role), trace::safe_relay_addr(&relay.rtp_address)));
+                    if let Err(error2)=self.start_media(call_id,relay,*role,hold) {
+                        let diag2 = self.build_relay_diag(call_id, relay, *role, Some(error2.error()));
+                        self.trace.note(
+                            call_id,
+                            "relay_timeout",
+                            &format_relay_timeout_note(0, *role, relay, true, Some(error2.error()), &diag2),
+                        );
+                        return Err(error2);
+                    }
+                }
+                Ok(())
+            };
+            match experiment {
+                1=>{
+                    let exp_body = experimental_body(&relay);
+                    early_response=Some(self.experimental_answer(call_id, role, true, experiment, &relay.rtp_address, &relay.rtcp_address, relay.session_id.len(), exp_body).await);
+                    self.require_incoming(call_id)?;
+                    start_transport(&mut relay,&mut role)?;
+                }
+                2=>{
+                    let exp_body=experimental_body(&relay);
+                    let (snap_role, snap_rtp, snap_rtcp, snap_slen) = (role, relay.rtp_address.clone(), relay.rtcp_address.clone(), relay.session_id.len());
+                    let (early,started)=tokio::join!(
+                        self.experimental_answer(call_id, snap_role, true, experiment, &snap_rtp, &snap_rtcp, snap_slen, exp_body),
+                        async{start_transport(&mut relay,&mut role)}
+                    );
+                    started?;
+                    early_response=Some(early);
+                }
+                3=>{
+                    start_transport(&mut relay,&mut role)?;
+                    if let Some(mut sent)=self.media.as_ref().and_then(|m|m.initial_init(call_id)) {
+                        if tokio::time::timeout(Duration::from_secs(2),sent.wait_for(|value|*value)).await.is_ok_and(|r|r.is_ok()) {
+                            let exp_body = experimental_body(&relay);
+                            early_response=Some(self.experimental_answer(call_id, role, true, experiment, &relay.rtp_address, &relay.rtcp_address, relay.session_id.len(), exp_body).await);
+                        }
+                    }
+                }
+                _=>start_transport(&mut relay,&mut role)?,
+            }
         }
         let codec=if mode.early&&has_event_relay&&offer.codec.contains("opus") {format!("{CODEC}\n")}else{offer.codec.clone()};
         let early=mode.early&&has_event_relay;
@@ -529,80 +1259,190 @@ impl CallService {
         }
         let response = match early_response {
             Some(response)=>response,
-            None=>self.experimental_answer(make_body(&relay,&codec,extend)).await,
+            None=>self.experimental_answer(call_id, role, early, experiment, &relay.rtp_address, &relay.rtcp_address, relay.session_id.len(), make_body(&relay,&codec,extend)).await,
         };
         // Release on every HTTP result, including errors; Init/ping remain independent.
-        if let Some(media)=&self.media {let _=media.set_hold_media(call_id,false);}
-        let warning = match response { Ok(_) => None, Err(chat::Error::Crypto(crate::zalo::crypto::Error::Inner(Some(-101))) | chat::Error::Crypto(crate::zalo::crypto::Error::Outer(Some(-101)))) => Some("zalo_answer_-101"),
-            Err(error) => {self.stop_media(call_id);return Err(CallServiceError::Upstream(error));} };
-        self.modes.record(mode,warning.is_some());
+        if let Some(media)=&self.media {
+            let _=media.set_hold_media(call_id,false);
+            self.trace.note(call_id, "media_hold", "hold=false");
+        }
+        let warning = match response {
+            Ok(ref val) => {
+                let code = val.get("error_code").or_else(|| val.get("status")).and_then(Value::as_i64).unwrap_or(0);
+                self.trace.note(call_id, "answer_result", &format!("code={code} ok=true"));
+                None
+            }
+            Err(chat::Error::Crypto(crate::zalo::crypto::Error::Inner(Some(-101))) | chat::Error::Crypto(crate::zalo::crypto::Error::Outer(Some(-101)))) => {
+                self.trace.note(call_id, "answer_result", "code=-101 ok=false warning=zalo_answer_-101");
+                self.trace.note(call_id, "error", "from=answer11303 code=-101 reason=zalo_answer_-101");
+                Some("zalo_answer_-101")
+            }
+            Err(error) => {
+                let detail = chat_error_detail(&error);
+                self.trace.note(call_id, "answer_result", &format!("ok=false {detail}"));
+                self.trace.note(call_id, "error", &format!("from=answer11303 {detail}"));
+                self.stop_media(call_id);
+                return Err(CallServiceError::Upstream(error));
+            }
+        };
+        if let Some((prev, next)) = self.modes.record_next(mode, warning.is_some())
+            && prev != next
+        {
+            let reason = if warning.is_some() { "zalo_answer_-101" } else { "recovered" };
+            self.trace.note(call_id, "answer_mode", &format!("step_changed={prev}->{next} reason={reason}"));
+        }
         let start=Instant::now();
         let receiver=self.connected.lock().unwrap().get(&call_id).map(|tx|tx.subscribe());
         let connected=if let Some(mut rx)=receiver {
             if *rx.borrow(){true}else{tokio::time::timeout(self.connect_wait,rx.wait_for(|connected|*connected)).await.is_ok_and(|result|result.is_ok())}
         }else{false};
-        let Some(entry) = self.store.answered(call_id, "api", crate::auth::now()) else { self.stop_media(call_id);return Err(CallServiceError::Business("no_incoming_call")); };
+        let wait_ms = start.elapsed().as_millis() as u64;
+        self.trace.note(call_id, "connect_wait", &format!("connected={connected} wait_ms={wait_ms}"));
+        let Some(entry) = self.store.answered(call_id, "api", crate::auth::now()) else {
+            self.stop_media(call_id);
+            self.trace.note(call_id, "error", "from=answer_complete reason=no_incoming_call");
+            return Err(CallServiceError::Business("no_incoming_call"));
+        };
         if let Some(media)=&self.media {media.mark_answered(call_id);}
         if warning.is_some(){self.trace.record(&entry,"warning");}
         self.changed(&entry, "answered");
         self.offers.lock().unwrap().remove(&call_id);
         let mut result = json!({"ok":true,"call_id":call_id,"status":entry.status,"answered_at":entry.answered_at,
-            "answer_source":entry.answer_source,"connected":connected,"connect_wait_ms":start.elapsed().as_millis() as u64,"answer_mode":mode.step});
+            "answer_source":entry.answer_source,"connected":connected,"connect_wait_ms":wait_ms,"answer_mode":mode.step});
         if let Some(warning) = warning { result["warning"] = json!(warning); }
         let mut answered=self.answered_results.lock().unwrap();if answered.len()>=64{if let Some(id)=answered.keys().copied().min(){answered.remove(&id);}}answered.insert(call_id, result.clone());
         Ok(result)
+    }
+
+    async fn wait_relay_selected(&self, call_id: u32, timeout: Duration) -> Result<Option<super::RelayEndpoint>, ()> {
+        let Some(mut rx) = self.media.as_ref().and_then(|media| media.relay_selected(call_id)) else {
+            return Ok(None);
+        };
+        if let Some(endpoint) = rx.borrow().clone() {
+            return Ok(Some(endpoint));
+        }
+        match tokio::time::timeout(timeout, rx.wait_for(|endpoint| endpoint.is_some())).await {
+            Ok(Ok(value)) => Ok((*value).clone()),
+            _ => Err(()),
+        }
+    }
+
+    fn request_step_rejected(response: &Value) -> bool {
+        response.get("status").and_then(Value::as_i64).is_some_and(|status| status != 0)
+            || response.get("error_code").and_then(Value::as_i64).is_some_and(|code| code != 0)
+            || response.get("ok").and_then(Value::as_bool) == Some(false)
     }
 
     fn require_incoming(&self,call_id:u32)->Result<(),CallServiceError>{
         if self.store.find(call_id).is_some_and(|entry|entry.status=="incoming"){Ok(())}else{Err(CallServiceError::Business("no_incoming_call"))}
     }
 
-    async fn experimental_answer(&self,body:Value)->Result<Value,chat::Error> {
-        match self.chat.voicecall("answer",body.clone()).await {
-            Err(chat::Error::Crypto(crate::zalo::crypto::Error::Inner(Some(-101))|crate::zalo::crypto::Error::Outer(Some(-101)))) if self.answer_retry=>
-                self.chat.voicecall("answer",body).await,
-            response=>response,
+    async fn experimental_answer(
+        &self,
+        call_id: u32,
+        role: CallRole,
+        early: bool,
+        order: u8,
+        rtp: &str,
+        rtcp: &str,
+        session_len: usize,
+        body: Value,
+    ) -> Result<Value, chat::Error> {
+        self.trace.note(
+            call_id,
+            "answer11303",
+            &format!(
+                "role={} early={early} order={order} rtp={} rtcp={} session_len={session_len}",
+                role_str(role),
+                trace::safe_relay_addr(rtp),
+                trace::safe_relay_addr(rtcp),
+            ),
+        );
+        match self.chat.voicecall("answer", body.clone()).await {
+            Err(chat::Error::Crypto(crate::zalo::crypto::Error::Inner(Some(-101)) | crate::zalo::crypto::Error::Outer(Some(-101)))) if self.answer_retry => {
+                self.trace.note(call_id, "answer11303", "retry=1 code=-101");
+                self.chat.voicecall("answer", body).await
+            }
+            response => response,
         }
     }
 
     fn stop_media(&self,call_id:u32) {
         self.media_sessions.lock().unwrap().remove(&call_id);self.connected.lock().unwrap().remove(&call_id);
+        self.call_gains.lock().unwrap().remove(&call_id);self.pcm_rem.lock().unwrap().remove(&call_id);
         if let Some(media)=&self.media{let _=media.stop(call_id);}
     }
 
     pub async fn reject(&self, requested: Option<u32>) -> Result<Value, CallServiceError> {
         let target = requested.and_then(|id| self.store.find(id)).filter(|entry| entry.direction == "in" && entry.status == "incoming")
-            .or_else(|| self.store.snapshot()["active"].as_object().and_then(|_| serde_json::from_value(self.store.snapshot()["active"].clone()).ok()).filter(|entry: &super::CallEntry| entry.direction == "in"&&entry.status=="incoming"))
-            .ok_or(CallServiceError::Business("no_incoming_call"))?;
+            .or_else(|| self.store.snapshot()["active"].as_object().and_then(|_| serde_json::from_value(self.store.snapshot()["active"].clone()).ok()).filter(|entry: &super::CallEntry| entry.direction == "in"&&entry.status=="incoming"));
+        let Some(target) = target else {
+            let detail = format!("ok=false requested={} reason=no_incoming_call", requested.map_or_else(|| "-".into(), |id| id.to_string()));
+            if let Some(cid) = requested.filter(|id| self.store.has_call(*id)) {
+                self.trace.note(cid, "reject_request", &detail);
+            } else {
+                self.trace.note_general("reject_request", &detail);
+            }
+            return Err(CallServiceError::Business("no_incoming_call"));
+        };
         let call_id = target.call_id.parse::<u32>().map_err(|_| CallServiceError::Business("no_incoming_call"))?;
         let offer = self.offers.lock().unwrap().remove(&call_id).unwrap_or_default();
+        self.trace.note(call_id, "reject_request", &format!("call_type={} has_session={}", target.call_type, !offer.session_id.is_empty()));
         self.finish(call_id,"user_rejected").ok_or(CallServiceError::Business("no_incoming_call"))?;
         let answer = self.chat.voicecall("answer", json!({"callerId":offer.caller_id,"callId":call_id,"status":3,"codec":"[]\n",
             "rtcpAddress":"","rtpAddress":"","session_id":offer.session_id,"extendData":"{}\n","subCommand":3})).await;
         let mut zalo_ok = answer.is_ok(); let mut zalo_error = answer.err().map(|err| public_error(&err)).unwrap_or_default();
-        if !zalo_ok {
-            let cancelled = self.chat.voicecall("cancel", json!({"callerId":offer.caller_id,"callId":call_id,"callType":1,"status":0,"imei":self.chat.device()})).await;
+        if zalo_ok {
+            self.trace.note(call_id, "reject_request", "signal=11303_status3 zalo_ok=true");
+        } else {
+            self.trace.note(call_id, "fallback", "from=reject_11303 action=cancel_and_endcall");
+            let cancelled = self.chat.voicecall("cancel", json!({"callerId":offer.caller_id,"callId":call_id,"callType":if target.call_type == "video" { 3 } else { 1 },"status":0,"imei":self.chat.device()})).await;
             let ended_peer = self.chat.voicecall("endcall", json!({"uidTo":offer.caller_id,"callId":call_id,"status":3,"imei":self.chat.device()})).await;
             zalo_ok = cancelled.is_ok() && ended_peer.is_ok();
             if !zalo_ok { zalo_error = public_error(cancelled.as_ref().err().or(ended_peer.as_ref().err()).unwrap()); }
+            self.trace.note(
+                call_id,
+                "reject_request",
+                &format!(
+                    "signal=cancel_endcall zalo_ok={zalo_ok}{}",
+                    if zalo_error.is_empty() { String::new() } else { format!(" reason={}", trace::safe_reason(zalo_error)) }
+                ),
+            );
         }
-        Ok(json!({"ok":true,"call_id":call_id,"ended_call_id":call_id,"zalo_ok":zalo_ok,"zalo_error":zalo_error}))
+        Ok(json!({"ok":true,"ended_call_id":call_id,"zalo_ok":zalo_ok,"zalo_error":zalo_error}))
     }
 
     pub async fn end(&self, requested: Option<u32>) -> Result<Value, CallServiceError> {
         let target = requested.and_then(|id| self.store.find(id)).filter(|entry| matches!(entry.status.as_str(),"sent"|"answered"))
             .or_else(|| serde_json::from_value::<super::CallEntry>(self.store.snapshot()["active"].clone()).ok());
-        let Some(target) = target else { return Ok(json!({"ok":true,"ended_call_id":null,"zalo_endcall_ok":false,"zalo_error":"no_live_call"})); };
+        let Some(target) = target else {
+            let detail = format!("ok=false requested={} reason=no_live_call", requested.map_or_else(|| "-".into(), |id| id.to_string()));
+            if let Some(cid) = requested.filter(|id| self.store.has_call(*id)) {
+                self.trace.note(cid, "hangup_request", &detail);
+            } else {
+                self.trace.note_general("hangup_request", &detail);
+            }
+            return Ok(json!({"ok":true,"ended_call_id":null,"zalo_endcall_ok":false,"zalo_error":"no_live_call"}));
+        };
         let call_id = target.call_id.parse::<u32>().map_err(|_| CallServiceError::Business("no_live_call"))?;
-        if self.finish(call_id,"user_end").is_none(){return Ok(json!({"ok":true,"ended_call_id":null,"zalo_endcall_ok":false,"zalo_error":"no_live_call"}));}
+        self.trace.note(call_id, "hangup_request", &format!("direction={} prev_status={}", target.direction, target.status));
+        if self.finish(call_id,"user_end").is_none(){
+            self.trace.note(call_id, "hangup_request", "ok=false reason=no_live_call");
+            return Ok(json!({"ok":true,"ended_call_id":null,"zalo_endcall_ok":false,"zalo_error":"no_live_call"}));
+        }
         let result=self.send_end(&target).await;
+        let sig_name = if target.status == "sent" { "cancel" } else { "endcall" };
+        match &result {
+            Ok(_) => self.trace.note(call_id, "hangup_request", &format!("signal={sig_name} zalo_ok=true")),
+            Err(err) => self.trace.note(call_id, "hangup_request", &format!("signal={sig_name} zalo_ok=false {}", chat_error_detail(err))),
+        }
         Ok(json!({"ok":true,"ended_call_id":call_id,"zalo_endcall_ok":result.is_ok(),"zalo_error":result.err().map(|err|public_error(&err)).unwrap_or_default()}))
     }
 
-    async fn send_cancel(&self,call_id:u32,peer:&str)->Result<Value,chat::Error>{self.chat.voicecall("cancel",json!({"callerId":peer,"callId":call_id,"callType":1,"status":0,"imei":self.chat.device()})).await}
+    async fn send_cancel(&self,call_id:u32,call_type:&str)->Result<Value,chat::Error>{self.chat.voicecall("cancel",json!({"callerId":self.own,"callId":call_id,"callType":if call_type == "video" { 3 } else { 1 },"status":0,"imei":self.chat.device()})).await}
     async fn send_end(&self,entry:&super::CallEntry)->Result<Value,chat::Error>{
         let call_id=entry.call_id.parse::<u32>().unwrap();
-        if entry.status=="sent"{self.send_cancel(call_id,&entry.thread_id).await}
+        if entry.status=="sent"{self.send_cancel(call_id,&entry.call_type).await}
         else{self.chat.voicecall("endcall",json!({"uidTo":entry.thread_id,"callId":call_id,"status":3,"imei":self.chat.device()})).await}
     }
 
@@ -627,7 +1467,19 @@ impl CallService {
     pub fn auto_media_devices(self:&Arc<Self>,call_id:u32) {
         let Some(call)=self.store.find(call_id).filter(|call|call.status=="answered") else{return;};
         let Some(mut settings)=self.device_options.lock().unwrap().get(&call_id).cloned()else{return;};
-        if call.call_type=="video"&&settings["camera_url"].as_str().is_some_and(|url|!matches!(url,""|"off")) {
+        let has_camera = settings["camera_url"].as_str().is_some_and(|url|!matches!(url,""|"off"|"browser"));
+        let auto_mic = settings["auto_mic"] != false;
+        let has_audio = ["mic_url","speaker_url"].iter().any(|key| {
+            let skip_mic = *key == "mic_url" && !auto_mic;
+            !skip_mic && settings[*key].as_str().is_some_and(|s|!s.is_empty()&&s!="off")
+        });
+        self.trace.note(
+            call_id,
+            "auto_rule_eval",
+            &format!("rule=auto_media_devices call_type={} has_camera={has_camera} auto_mic={auto_mic} has_audio={has_audio}", call.call_type),
+        );
+        if call.call_type=="video"&&has_camera {
+            self.trace.note(call_id, "auto_answer_decision", "rule=auto_video action=schedule_video delay_s=2");
             let camera=settings.clone();
             let at=call.answered_at;
             let weak=Arc::downgrade(self);
@@ -636,27 +1488,63 @@ impl CallService {
                 let Some(service)=weak.upgrade() else{return;};
                 if service.store.find(call_id).is_some_and(|entry|entry.status=="answered"&&entry.answered_at==at)
                     &&service.call_devices(call_id,Value::Null)["camera_url"]==camera["camera_url"] {
-                    let _=service.control_media(call_id,"start","video",camera).await;
+                    let res=service.control_media(call_id,"start","video",camera).await;
+                    service.trace.note(call_id, "auto_answer_decision", &format!("rule=auto_video action=start_video ok={}", res.is_ok()));
                 }
             });
         }
-        if settings["auto_mic"]==false {settings["mic_url"]=json!("");}
+        if !auto_mic {settings["mic_url"]=json!("");}
         settings["camera_url"]=json!(""); // Automatic device activation here is audio-only.
-        if !["mic_url","speaker_url"].iter().any(|key|settings[*key].as_str().is_some_and(|s|!s.is_empty()&&s!="off")){return;}
-        if let Some(media)=&self.media {if let Ok(state)=media.control(call_id,&super::media::MediaCommand {action:"start".into(),target:"both".into(),settings}){self.media_state.lock().unwrap().insert(call_id,state);}}
+        if !["mic_url","speaker_url"].iter().any(|key|settings[*key].as_str().is_some_and(|s|!s.is_empty()&&s!="off")){
+            self.trace.note(call_id, "auto_answer_decision", "rule=auto_media_devices action=skip");
+            return;
+        }
+        if let Some(media)=&self.media {
+            match media.control(call_id,&super::media::MediaCommand {action:"start".into(),target:"both".into(),settings}) {
+                Ok(state) => {
+                    self.media_state.lock().unwrap().insert(call_id,state);
+                    self.trace.note(call_id, "auto_answer_decision", "rule=auto_media_devices action=start_audio ok=true");
+                }
+                Err(_) => {
+                    self.trace.note(call_id, "media_error", "from=auto_media_devices reason=media_control_failed");
+                }
+            }
+        }
     }
     pub async fn control_media(&self,call_id:u32,action:&str,target:&str,settings:Value)->Result<Value,CallServiceError> {
         let call=self.store.find(call_id).filter(|call|matches!(call.status.as_str(),"sent"|"incoming"|"answered")).ok_or(CallServiceError::Business("no_live_call"))?;
-        if action=="start"&&call.status!="answered"{return Err(CallServiceError::Business("chua_nghe_may"));}
+        if action=="start"&&call.status!="answered"{
+            self.trace.note(call_id, "media_control", &format!("action={action} target={target} ok=false reason=chua_nghe_may"));
+            return Err(CallServiceError::Business("chua_nghe_may"));
+        }
         if !matches!(action,"status"|"standby") {
             if let Some(media)=&self.media {
                 let state=media.control(call_id,&super::media::MediaCommand {action:action.into(),target:target.into(),settings:settings.clone()})
-                    .map_err(|_|CallServiceError::Business("media_control_failed"))?;
+                    .map_err(|_| {
+                        self.trace.note(call_id, "media_error", &format!("from=media_control action={action} target={target} reason=media_control_failed"));
+                        CallServiceError::Business("media_control_failed")
+                    })?;
                 self.media_state.lock().unwrap().insert(call_id,state);
-            }else if action=="start"{return Err(CallServiceError::Business("media_transport_chua_san_sang"));}
+            }else if action=="start"{
+                self.trace.note(call_id, "media_error", &format!("from=media_control action={action} target={target} reason=media_transport_chua_san_sang"));
+                return Err(CallServiceError::Business("media_transport_chua_san_sang"));
+            }
         }
         if action=="start"&&matches!(target,"upgrade"|"accept_video") {
-            self.chat.voicecall("requestaudio2video",json!({"uidTo":call.thread_id,"callId":call_id,"status":if target=="upgrade"{1}else{2}})).await.map_err(CallServiceError::Upstream)?;
+            if let Err(err) = self.chat.voicecall("requestaudio2video",json!({"uidTo":call.thread_id,"callId":call_id,"status":if target=="upgrade"{1}else{2}})).await {
+                self.trace.note(call_id, "video_signal", &format!("op=send target={target} ok=false {}", chat_error_detail(&err)));
+                return Err(CallServiceError::Upstream(err));
+            }
+            self.trace.note(call_id, "video_signal", &format!("op=send target={target} ok=true"));
+        }
+        if action=="gain" {
+            let mut gains=self.call_gains.lock().unwrap();
+            let entry=gains.entry(call_id).or_insert((None,None));
+            match target {
+                "mic"=>entry.0=settings["mic_gain"].as_u64(),
+                "speaker"=>entry.1=settings["speaker_gain"].as_u64(),
+                _=>{}
+            }
         }
         let mut remembered=settings.clone();
         if action=="stop"&&matches!(target,"video"|"both") {
@@ -664,9 +1552,11 @@ impl CallService {
             remembered["camera_url"]=json!("");
         }
         self.remember_devices(call_id,remembered);
+        let (mic_gain,speaker_gain)=self.effective_gain(call_id,&settings);
         let state=self.media.as_ref().and_then(|m|m.snapshot(call_id)).unwrap_or_else(||self.media_state.lock().unwrap().get(&call_id).cloned().unwrap_or_default());
+        self.trace.note(call_id, "media_control", &format!("action={action} target={target} ok=true"));
         Ok(json!({"ok":true,"call_id":call_id,"mic":state.mic,"speaker":state.speaker,"video":state.video,
-            "gain":{"mic":settings["mic_gain"],"speaker":settings["speaker_gain"]}}))
+            "gain":{"mic":mic_gain,"speaker":speaker_gain}}))
     }
 
     pub fn media_start(self: &Arc<Self>, call_id: u32) -> Result<(), CallServiceError> {
@@ -678,13 +1568,32 @@ impl CallService {
 
     fn start_media(self: &Arc<Self>, call_id: u32, relay: &RelayInfo, role: CallRole, hold: bool) -> Result<(), CallServiceError> {
         let Some(media) = &self.media else { return Ok(()); };
+        self.trace.note(
+            call_id,
+            "media_start",
+            &format!(
+                "role={} hold={hold} rtp={} backups={} has_srtp={}",
+                role_str(role),
+                trace::safe_relay_addr(&relay.rtp_address),
+                relay.backup_relays.len(),
+                relay.srtp_key.is_some(),
+            ),
+        );
         let (connected,_)=tokio::sync::watch::channel(false);
         self.connected.lock().unwrap().insert(call_id,connected);
         let generation=Arc::new(());
         self.media_sessions.lock().unwrap().insert(call_id,(relay.clone(),role,generation.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        if media.start(call_id, relay, role, MediaOptions { enabled: true, hold_media: hold, init_all_relays: std::env::var("ZALO_PC_INCOMING_INIT_ALL").as_deref()==Ok("1") }, tx).is_err(){self.stop_media(call_id);return Err(CallServiceError::BadGateway("media_start_failed"));}
-        if media.send_init(call_id).is_err(){self.stop_media(call_id);return Err(CallServiceError::BadGateway("media_init_failed"));}
+        if media.start(call_id, relay, role, MediaOptions { enabled: true, hold_media: hold, init_all_relays: std::env::var("ZALO_PC_INCOMING_INIT_ALL").as_deref()==Ok("1") }, tx).is_err(){
+            self.stop_media(call_id);
+            self.trace.note(call_id, "media_error", "from=media_start reason=media_start_failed");
+            return Err(CallServiceError::BadGateway("media_start_failed"));
+        }
+        if media.send_init(call_id).is_err(){
+            self.stop_media(call_id);
+            self.trace.note(call_id, "media_error", "from=media_init reason=media_init_failed");
+            return Err(CallServiceError::BadGateway("media_init_failed"));
+        }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
@@ -692,18 +1601,32 @@ impl CallService {
                 if !service.media_sessions.lock().unwrap().get(&call_id).is_some_and(|(_,_,active)|Arc::ptr_eq(active,&generation)){return;}
                 match event {
                     MediaEvent::FirstPhonePacket => {
+                        service.trace.note(call_id, "first_media", "ok=true");
                         if let Some(tx)=service.connected.lock().unwrap().get(&call_id){tx.send_replace(true);}
                         if service.store.find(call_id).is_some_and(|entry|entry.direction=="out"){service.peer_answer_source(call_id,"media");}
                     },
-                    MediaEvent::PeerEnded => service.peer_end(call_id, "end"),
+                    MediaEvent::PeerEnded => {
+                        service.trace.note(call_id, "signal_rx", "via=media_bye act=end");
+                        service.peer_end(call_id, "end");
+                    }
                     MediaEvent::MediaLost => {
                         let before=service.store.find(call_id);
-                        if service.finish(call_id,"dead_media").is_some(){if let Some(before)=before{let _=service.send_end(&before).await;}}
+                        if before.as_ref().is_some_and(|entry|entry.direction=="in")&&service.finish(call_id,"dead_media").is_some(){
+                            service.trace.note(call_id, "dead_media", "direction=in reason=dead_media");
+                            if let Some(before)=before{let _=service.send_end(&before).await;}
+                        }
                     }
-                    MediaEvent::RelayDropped { index } => { service.store.diagnostic(call_id, json!({"relay_dropped":index})); }
-                    MediaEvent::PeerVideo { enabled } => service.peer_video(call_id,enabled,false),
+                    MediaEvent::RelayDropped { index } => {
+                        service.trace.note(call_id, "media_error", &format!("from=relay_dropped index={index}"));
+                        service.store.diagnostic(call_id, json!({"relay_dropped":index}));
+                    }
+                    MediaEvent::PeerVideo { enabled } => {
+                        service.trace.note(call_id, "video_signal", &format!("via=media peer_video={enabled}"));
+                        service.peer_video(call_id,enabled,false);
+                    }
                     MediaEvent::LocalCamera { enabled } => {
                         let Some(call)=service.store.find(call_id).filter(|entry|entry.status=="answered") else{continue;};
+                        service.trace.note(call_id, "video_signal", &format!("via=media local_camera={enabled}"));
                         let chat=service.chat.clone();
                         tokio::spawn(async move {
                             let _=chat.voicecall("conf",json!({"calleeId":call.thread_id,"callId":call_id,
@@ -723,7 +1646,33 @@ impl CallService {
         Ok(())
     }
     pub fn subscribe_audio(&self,token:&str)->Option<tokio::sync::broadcast::Receiver<Vec<u8>>>{self.media.as_ref()?.subscribe_audio(token)}
-    pub fn send_pcm(&self,id:u32,pcm:&[u8])->Result<(),super::media::MediaError>{self.media.as_ref().ok_or(super::media::MediaError::Control)?.send_pcm(id,pcm)}
+    pub fn send_pcm(&self,id:u32,pcm:&[u8])->Result<usize,super::media::MediaError> {
+        let media=self.media.as_ref().ok_or(super::media::MediaError::Control)?;
+        let active=self.media_sessions.lock().unwrap().contains_key(&id)||media.snapshot(id).is_some();
+        if !active {return Err(super::media::MediaError::Control);}
+        let mut rems=self.pcm_rem.lock().unwrap();
+        let mut buf=rems.remove(&id).unwrap_or_default();
+        buf.extend_from_slice(pcm);
+        let frames=buf.len()/640;
+        let full=frames*640;
+        if full>0 {
+            for piece in buf[..full].chunks(64000) {
+                media.send_pcm(id,piece)?;
+            }
+        }
+        let rem=buf.split_off(full);
+        if !rem.is_empty() && (self.media_sessions.lock().unwrap().contains_key(&id)||media.snapshot(id).is_some()) {
+            rems.insert(id,rem);
+        }
+        Ok(frames)
+    }
+    /// Khung JPEG từ webcam trình duyệt; NoSource ⇒ chưa có cuộc gọi hoặc cuộc gọi không dùng camera trình duyệt (409).
+    pub fn video_in(&self,id:u32,jpeg:&[u8])->Result<(),super::browser_cam::FeedError> {
+        let media=self.media.as_ref().ok_or(super::browser_cam::FeedError::NoSource)?;
+        let active=self.media_sessions.lock().unwrap().contains_key(&id)||media.snapshot(id).is_some();
+        if !active {return Err(super::browser_cam::FeedError::NoSource);}
+        media.video_in(id,jpeg)
+    }
     pub fn video_snapshot(&self,requested:Option<u32>)->Option<Option<Vec<u8>>>{
         let id=self.active_call(requested)?.call_id.parse().unwrap();
         let jpeg=self.media.as_ref().and_then(|media|media.video_snapshot(id)).flatten();
@@ -731,6 +1680,155 @@ impl CallService {
         Some(jpeg)
     }
     pub fn subscribe_video(&self,token:&str)->Option<tokio::sync::watch::Receiver<Option<super::media::VideoPicture>>>{self.media.as_ref()?.subscribe_video(token)}
+    pub fn subscribe_video_for_call(&self,requested:Option<u32>)->Result<tokio::sync::watch::Receiver<Option<super::media::VideoPicture>>,VideoViewError> {
+        let call=self.active_call(requested).ok_or(VideoViewError::NoLiveCall)?;
+        let id:u32=call.call_id.parse().map_err(|_|VideoViewError::NoLiveCall)?;
+        let media=self.media.as_ref().ok_or(VideoViewError::NoVideo)?;
+        let token=media.snapshot(id).and_then(|state|state.video_token).ok_or(VideoViewError::NoVideo)?;
+        media.subscribe_video(&token).ok_or(VideoViewError::TooManyViewers)
+    }
+    fn build_relay_diag(&self, call_id: u32, relay: &RelayInfo, role: CallRole, start_error: Option<&str>) -> Value {
+        let raw = self.media.as_ref().and_then(|m| {
+            m.diagnostics(call_id).or_else(|| m.snapshot(call_id).map(|s| s.counters))
+        });
+        let num = |k: &str| raw.as_ref().and_then(|v| v[k].as_u64()).unwrap_or(0);
+        let opt_str = |k: &str| raw.as_ref().and_then(|v| v[k].as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
+        let families: Vec<String> = raw.as_ref()
+            .and_then(|v| v["relay_addr_family"].as_array())
+            .filter(|arr| !arr.is_empty())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+            .unwrap_or_else(|| {
+                let mut fams = Vec::new();
+                if let Some(addr) = super::wire::address(&relay.rtp_address) {
+                    fams.push(if addr.is_ipv4() { "v4".into() } else { "v6".into() });
+                }
+                for ep in &relay.backup_relays {
+                    if let Some(addr) = super::wire::address(&ep.rtp_address) {
+                        fams.push(if addr.is_ipv4() { "v4".into() } else { "v6".into() });
+                    }
+                }
+                fams
+            });
+        let mut diag = json!({
+            "role": role_str(role),
+            "probe_tx": num("probe_tx"),
+            "setup_init_tx": num("setup_init_tx"),
+            "send_errors": num("send_errors"),
+            "last_send_error": opt_str("last_send_error"),
+            "type02_rx": num("type02_rx"),
+            "unknown_rx": num("unknown_rx"),
+            "recv_errors": num("recv_errors"),
+            "last_recv_error": opt_str("last_recv_error"),
+            "rx_total": num("rx_total"),
+            "relay_addr_family": families,
+            "local_bind": opt_str("local_bind"),
+            "bind_error": opt_str("bind_error"),
+        });
+        if let Some(relays) = raw.as_ref().and_then(|v| v["relays"].as_array()).filter(|a| !a.is_empty()) {
+            diag["relays"] = Value::Array(relays.clone());
+        }
+        if let Some(err) = start_error.filter(|s| !s.is_empty()) {
+            diag["start_error"] = json!(err);
+        }
+        diag["hint"] = json!(classify_relay_diag(&diag));
+        diag
+    }
+}
+
+pub(crate) fn classify_relay_diag(counters: &Value) -> &'static str {
+    if counters["bind_error"].as_str().is_some_and(|s| !s.is_empty()) {
+        return "không mở được cổng UDP";
+    }
+    let probe_tx = counters["probe_tx"].as_u64().unwrap_or(0);
+    let send_errors = counters["send_errors"].as_u64().unwrap_or(0);
+    let type02_rx = counters["type02_rx"].as_u64().unwrap_or(0);
+    let unknown_rx = counters["unknown_rx"].as_u64().unwrap_or(0);
+    let recv_errors = counters["recv_errors"].as_u64().unwrap_or(0);
+    if send_errors > 0 && probe_tx == 0 {
+        return "không gửi được gói UDP ra relay (lỗi mạng/quyền/IPv6)";
+    }
+    if type02_rx > 0 {
+        return "lỗi logic chọn relay";
+    }
+    if unknown_rx > 0 || recv_errors > 0 {
+        return "nhận gói lạ hoặc lỗi đọc từ relay (không phải type-02)";
+    }
+    "đường UDP ra relay không thông (NAT/tường lửa/IPv6)"
+}
+
+fn format_relay_timeout_note(
+    timeout_ms: u128,
+    role: CallRole,
+    relay: &RelayInfo,
+    fallback: bool,
+    start_error: Option<&str>,
+    diag: &Value,
+) -> String {
+    let mut parts = Vec::new();
+    if fallback { parts.push("fallback=true".to_owned()); }
+    parts.push(format!("timeout_ms={timeout_ms}"));
+    parts.push(format!("role={}", role_str(role)));
+    parts.push(format!("rtp={}", trace::safe_relay_addr(&relay.rtp_address)));
+    if let Some(err) = start_error.filter(|s| !s.is_empty()) {
+        parts.push(format!("start_error={}", trace::safe_reason(err)));
+    }
+    parts.push(format!("probe_tx={}", diag["probe_tx"].as_u64().unwrap_or(0)));
+    parts.push(format!("send_errors={}", diag["send_errors"].as_u64().unwrap_or(0)));
+    parts.push(format!("type02_rx={}", diag["type02_rx"].as_u64().unwrap_or(0)));
+    parts.push(format!("unknown_rx={}", diag["unknown_rx"].as_u64().unwrap_or(0)));
+    parts.push(format!("recv_errors={}", diag["recv_errors"].as_u64().unwrap_or(0)));
+    parts.push(format!("rx_total={}", diag["rx_total"].as_u64().unwrap_or(0)));
+    let fam = diag["relay_addr_family"].as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".into());
+    parts.push(format!("relay_addr_family={fam}"));
+    parts.push(format!("local_bind={}", diag["local_bind"].as_str().unwrap_or("-")));
+    if let Some(e) = diag["bind_error"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("bind_error={}", e.replace(' ', "_")));
+    }
+    if let Some(e) = diag["last_send_error"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("last_send_error={}", e.replace(' ', "_")));
+    }
+    if let Some(e) = diag["last_recv_error"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("last_recv_error={}", e.replace(' ', "_")));
+    }
+    parts.push(format!("hint={}", diag["hint"].as_str().unwrap_or("")));
+    parts.join(" ")
+}
+
+fn role_str(role: CallRole) -> &'static str {
+    match role {
+        CallRole::Caller => "caller",
+        CallRole::Callee => "callee",
+    }
+}
+
+fn safe_act(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(32)
+        .collect();
+    if clean.is_empty() { "unknown".into() } else { clean }
+}
+
+fn zalo_error_code(error: &chat::Error) -> Option<i64> {
+    match error {
+        chat::Error::Crypto(crate::zalo::crypto::Error::Inner(code) | crate::zalo::crypto::Error::Outer(code)) => *code,
+        _ => None,
+    }
+}
+
+fn chat_error_detail(error: &chat::Error) -> String {
+    let reason = trace::safe_reason(public_error(error));
+    match error {
+        chat::Error::Status(status) => format!("http_status={status} reason={reason}"),
+        _ => match zalo_error_code(error) {
+            Some(code) => format!("code={code} reason={reason}"),
+            None => format!("reason={reason}"),
+        },
+    }
 }
 
 fn env_seconds(key:&str,default:f64,max:f64)->Duration {
@@ -745,10 +1843,11 @@ fn logend_status(entry:&super::CallEntry)->Option<u16> {
 }
 
 #[derive(Debug)]
-pub enum CallServiceError { Bad(&'static str), Unsupported(&'static str), Business(&'static str), BadGateway(&'static str), Upstream(chat::Error) }
+pub enum CallServiceError { Bad(&'static str), Unsupported(&'static str), Business(&'static str), BadGateway(&'static str), BadGatewayDiag(&'static str, Value), Upstream(chat::Error) }
 
 impl CallServiceError {
-    pub fn error(&self) -> &str { match self { Self::Bad(code)|Self::Unsupported(code)|Self::Business(code)|Self::BadGateway(code)=>code,Self::Upstream(error)=>public_error(error) } }
+    pub fn error(&self) -> &str { match self { Self::Bad(code)|Self::Unsupported(code)|Self::Business(code)|Self::BadGateway(code)|Self::BadGatewayDiag(code, _)=>code,Self::Upstream(error)=>public_error(error) } }
+    pub fn diag(&self) -> Option<&Value> { match self { Self::BadGatewayDiag(_, diag) => Some(diag), _ => None } }
 }
 
 fn public_error(error: &chat::Error) -> &'static str {

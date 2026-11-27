@@ -1,13 +1,22 @@
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration,Instant};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
-use crate::{config::Config, zalo::{http::ZaloEndpoints,
-    qr_login::{self, ClientKind, LoginOptions}, session::{Session, SessionStore}}};
-use crate::{receive::{Receive,Settings},webhooks::Webhooks};
+use crate::{
+    config::Config,
+    receive::{Receive, Settings},
+    webhooks::Webhooks,
+    zalo::{
+        health::{self, AccountHealth},
+        http::ZaloEndpoints,
+        qr_login::{self, ClientKind, LoginOptions},
+        session::{Session, SessionStore},
+        ws,
+    },
+};
 use super::account_registry::AccountRegistry;
 
 struct State {
@@ -17,6 +26,25 @@ struct State {
     receive: Option<Arc<Receive>>,
     receive_error: String,
     monitor: Option<JoinHandle<()>>,
+    last_sync: &'static str,
+    last_ctrl: &'static str,
+    last_sync_error: String,
+    last_ctrl_error: String,
+    last_ws: Option<Value>,
+    session_end_notice: String,
+    keepalive_state: &'static str,
+}
+
+fn notice_for_end_reason(reason: &str) -> String {
+    match reason {
+        health::REASON_REMOTE_REVOKED => {
+            "Phiên Zalo đã bị đá hoặc đăng nhập ở nơi khác (remote_revoked). App đã dừng tự nối lại; hãy quét mã QR để đăng nhập lại.".into()
+        }
+        health::REASON_SESSION_REJECTED => {
+            "Phiên Zalo hết hạn hoặc bị Zalo từ chối (session_rejected). Hãy quét mã QR để đăng nhập lại.".into()
+        }
+        _ => String::new(),
+    }
 }
 
 pub(super) struct AccountRuntime {
@@ -27,102 +55,285 @@ pub(super) struct AccountRuntime {
     cookie_name: String,
     cipher_key: Option<Vec<u8>>,
     settings: Settings,
+    pub(super) health: Arc<AccountHealth>,
     pub(super) hooks: Arc<Webhooks>,
     pub(super) events: Arc<crate::events::EventHub>,
-    media:Option<Arc<dyn crate::calls::MediaTransport>>,
-    media_slot:Arc<tokio::sync::Semaphore>,
-    sync_retry_at:Mutex<Option<Instant>>,
-    pub(super) dir:std::path::PathBuf,
-    pub(super) devices:Arc<crate::calls::devices::Devices>,
+    media: Option<Arc<dyn crate::calls::MediaTransport>>,
+    media_slot: Arc<tokio::sync::Semaphore>,
+    sync_retry_at: Mutex<Option<Instant>>,
+    pub(super) dir: std::path::PathBuf,
+    pub(super) devices: Arc<crate::calls::devices::Devices>,
+    pub(super) trace: Arc<crate::calls::trace::CallTrace>,
 }
 
 impl AccountRuntime {
-    pub(super) fn load(config: &Config, dir:&std::path::Path, expected_uid:Option<&str>, endpoints: ZaloEndpoints,
-        media:Option<Arc<dyn crate::calls::MediaTransport>>,media_slot:Arc<tokio::sync::Semaphore>,
-        events: Arc<crate::events::EventHub>) -> Self {
+    pub(super) fn load(
+        config: &Config,
+        dir: &std::path::Path,
+        expected_uid: Option<&str>,
+        endpoints: ZaloEndpoints,
+        media: Option<Arc<dyn crate::calls::MediaTransport>>,
+        media_slot: Arc<tokio::sync::Semaphore>,
+        events: Arc<crate::events::EventHub>,
+    ) -> Self {
         let store = SessionStore::new(dir);
-        let session = if let Some(uid)=expected_uid {crate::accounts::Accounts::load_session(dir,uid)}else{store.load()}
-            .filter(|session|crate::accounts::valid_uid(&session.uid_text()));
+        let session = if let Some(uid) = expected_uid {
+            crate::accounts::Accounts::load_session(dir, uid)
+        } else {
+            store.load()
+        }
+        .filter(|session| crate::accounts::valid_uid(&session.uid_text()));
         let saved_client = session.as_ref().and_then(Session::client);
         let identity = saved_client.map_or(config.zalo_identity, ClientKind::identity);
         let client = if identity.0 == 24 { ClientKind::Pc } else { ClientKind::Web };
-        let mut settings=Settings::from_config(config);settings.dir=dir.into();
+        let mut settings = Settings::from_config(config);
+        settings.dir = dir.into();
+        let health = AccountHealth::open(dir);
+        health.record("start", if session.is_some() { "restored" } else { "idle" });
+        let (last_sync, last_ctrl, last_sync_error, keepalive_state, session_end_notice) = if session.is_some() {
+            ("idle", "idle", String::new(), "unknown", String::new())
+        } else {
+            match health.last("session_end").map(|ev| ev.detail).as_deref() {
+                Some(health::REASON_REMOTE_REVOKED) => (
+                    "kicked_out",
+                    "kicked_out",
+                    health::REASON_REMOTE_REVOKED.to_owned(),
+                    "expired",
+                    notice_for_end_reason(health::REASON_REMOTE_REVOKED),
+                ),
+                Some(health::REASON_SESSION_REJECTED) => (
+                    "auth_failed",
+                    "auth_failed",
+                    health::REASON_SESSION_REJECTED.to_owned(),
+                    "expired",
+                    notice_for_end_reason(health::REASON_SESSION_REJECTED),
+                ),
+                Some(health::REASON_LOCAL_LOGOUT) => (
+                    "logged_out",
+                    "logged_out",
+                    String::new(),
+                    "unknown",
+                    String::new(),
+                ),
+                _ => ("idle", "idle", String::new(), "unknown", String::new()),
+            }
+        };
         Self {
-            state: Mutex::new(State { session, client, identity,receive:None,receive_error:String::new(),monitor:None }),
-            store, endpoints, computer: config.zalo_computer.clone(),
-            cookie_name: config.zalo_cookie_name.clone(), cipher_key: config.zalo_cipher_key.clone(),
-            settings,hooks:Webhooks::open(dir,&config.webhook_seed),
-            events,media,media_slot,sync_retry_at:Mutex::new(None),dir:dir.into(),
-            devices:Arc::new(crate::calls::devices::Devices::open(dir)),
+            state: Mutex::new(State {
+                session,
+                client,
+                identity,
+                receive: None,
+                receive_error: String::new(),
+                monitor: None,
+                last_sync,
+                last_ctrl,
+                last_sync_error,
+                last_ctrl_error: String::new(),
+                last_ws: None,
+                session_end_notice,
+                keepalive_state,
+            }),
+            store,
+            endpoints,
+            computer: config.zalo_computer.clone(),
+            cookie_name: config.zalo_cookie_name.clone(),
+            cipher_key: config.zalo_cipher_key.clone(),
+            settings,
+            health,
+            hooks: Webhooks::open(dir, &config.webhook_seed),
+            events,
+            media,
+            media_slot,
+            sync_retry_at: Mutex::new(None),
+            dir: dir.into(),
+            devices: Arc::new(crate::calls::devices::Devices::open_mode(dir, config.personal_mode)),
+            trace: Arc::new(crate::calls::trace::CallTrace::new(dir)),
         }
     }
 
-    pub(super) fn start_receiving(self:&Arc<Self>, accounts: Weak<Mutex<AccountRegistry>>) {
-        let mut state=self.state.lock().unwrap();
-        if state.receive.is_some(){return;}
-        let Some(session)=&state.session else{return;};
-        let media=self.media.as_ref().map(|media|Arc::new(crate::calls::account_media::AccountMedia::new(media.clone(),self.media_slot.clone())) as Arc<dyn crate::calls::MediaTransport>);
-        match Receive::start(&self.settings,session,self.endpoints.clone(),state.identity,self.hooks.clone(),self.events.clone(),media) {
-            Ok(receive)=>{
-                let receive=Arc::new(receive);let valid=receive.valid.clone();state.receive=Some(receive.clone());state.receive_error.clear();
-                let weak=Arc::downgrade(self);let receiver=Arc::downgrade(&receive);
-                state.monitor=Some(tokio::spawn(async move {
+    pub(super) fn start_receiving(self: &Arc<Self>, accounts: Weak<Mutex<AccountRegistry>>) {
+        let mut state = self.state.lock().unwrap();
+        if state.receive.is_some() {
+            return;
+        }
+        let Some(session) = &state.session else {
+            return;
+        };
+        let media = self.media.as_ref().map(|media| {
+            Arc::new(crate::calls::account_media::AccountMedia::new(media.clone(), self.media_slot.clone()))
+                as Arc<dyn crate::calls::MediaTransport>
+        });
+        match Receive::start_with_health_and_trace(
+            &self.settings,
+            session,
+            self.endpoints.clone(),
+            state.identity,
+            self.hooks.clone(),
+            self.events.clone(),
+            media,
+            self.health.clone(),
+            self.trace.clone(),
+        ) {
+            Ok(receive) => {
+                let receive = Arc::new(receive);
+                let valid = receive.valid.clone();
+                let revoked = receive.revoked_notifier();
+                state.receive = Some(receive.clone());
+                state.receive_error.clear();
+                let weak = Arc::downgrade(self);
+                let receiver = Arc::downgrade(&receive);
+                state.monitor = Some(tokio::spawn(async move {
                     loop {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        if valid.load(std::sync::atomic::Ordering::Acquire){continue;}
+                        tokio::select! {
+                            _ = revoked.notified() => (),
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => (),
+                        }
+                        if valid.load(std::sync::atomic::Ordering::Acquire) {
+                            continue;
+                        }
                         let (Some(runtime), Some(receive), Some(accounts)) =
-                            (weak.upgrade(), receiver.upgrade(), accounts.upgrade()) else { return; };
-                        let mut accounts = accounts.lock().unwrap();
-                        let mut state = runtime.state.lock().unwrap();
-                        if state.receive.as_ref().is_some_and(|current|Arc::ptr_eq(current,&receive)) {
-                            // A legacy root may have no accounts.json yet. Keep its ownership
-                            // recoverable after removing a revoked session, including after restart.
-                            let saved = if Arc::ptr_eq(&runtime, &accounts.root) {
-                                accounts.metadata.remember_root(&state.session.as_ref().unwrap().uid_text())
-                            } else { Ok(()) };
-                            if saved.is_err() {
-                                state.receive_error = "khong_luu_duoc_tai_khoan".into();
-                            } else if runtime.store.clear().is_err() {
-                                state.receive_error = "khong_xoa_duoc_phien_zalo".into();
+                            (weak.upgrade(), receiver.upgrade(), accounts.upgrade())
+                        else {
+                            return;
+                        };
+                        let final_status = receive.status();
+                        let reason = receive.end_reason().unwrap_or(health::REASON_SESSION_REJECTED);
+                        let mut recorded = false;
+                        {
+                            let mut accounts = accounts.lock().unwrap();
+                            let mut state = runtime.state.lock().unwrap();
+                            if state.receive.as_ref().is_some_and(|current| Arc::ptr_eq(current, &receive)) {
+                                // A legacy root may have no accounts.json yet. Keep its ownership
+                                // recoverable after removing a revoked session, including after restart.
+                                let saved = if Arc::ptr_eq(&runtime, &accounts.root) {
+                                    accounts.metadata.remember_root(&state.session.as_ref().unwrap().uid_text())
+                                } else {
+                                    Ok(())
+                                };
+                                if saved.is_err() {
+                                    state.receive_error = "khong_luu_duoc_tai_khoan".into();
+                                } else if runtime.store.clear().is_err() {
+                                    state.receive_error = "khong_xoa_duoc_phien_zalo".into();
+                                }
+                                let end_state = if reason == health::REASON_REMOTE_REVOKED {
+                                    "kicked_out"
+                                } else {
+                                    "auth_failed"
+                                };
+                                state.last_sync = end_state;
+                                state.last_ctrl = end_state;
+                                state.last_sync_error = final_status["sync_error"].as_str().filter(|s| !s.is_empty()).unwrap_or(reason).to_owned();
+                                state.last_ctrl_error = final_status["ctrl_error"].as_str().unwrap_or("").to_owned();
+                                state.last_ws = Some(final_status["ws"].clone());
+                                state.keepalive_state = "expired";
+                                state.session_end_notice = notice_for_end_reason(reason);
+                                receive.stop();
+                                state.receive = None;
+                                state.session = None;
+                                recorded = true;
                             }
-                            receive.stop();state.receive=None;state.session=None;
+                        }
+                        if recorded {
+                            runtime.health.record("session_end", reason);
                         }
                         return;
                     }
                 }));
             }
-            Err(error)=>state.receive_error=error.into(),
+            Err(error) => state.receive_error = error.into(),
         }
     }
 
-    pub(super) fn receive(&self)->Option<Arc<Receive>> {
-        self.state.lock().unwrap().receive.as_ref().filter(|r|r.valid.load(std::sync::atomic::Ordering::Acquire)).cloned()
+    pub(super) fn receive(&self) -> Option<Arc<Receive>> {
+        self.state
+            .lock()
+            .unwrap()
+            .receive
+            .as_ref()
+            .filter(|r| r.valid.load(std::sync::atomic::Ordering::Acquire))
+            .cloned()
     }
 
-    pub(super) fn sync_retry_cooldown(&self)->Result<(),u64> {
-        const COOLDOWN:Duration=Duration::from_secs(30);
-        let mut last=self.sync_retry_at.lock().unwrap();
-        if let Some(at)=*last {
-            let elapsed=at.elapsed();
-            if elapsed<COOLDOWN{return Err(COOLDOWN.as_secs()-elapsed.as_secs());}
+    pub(super) fn sync_retry_cooldown(&self) -> Result<(), u64> {
+        const COOLDOWN: Duration = Duration::from_secs(30);
+        let mut last = self.sync_retry_at.lock().unwrap();
+        if let Some(at) = *last {
+            let elapsed = at.elapsed();
+            if elapsed < COOLDOWN {
+                return Err(COOLDOWN.as_secs() - elapsed.as_secs());
+            }
         }
-        *last=Some(Instant::now());Ok(())
+        *last = Some(Instant::now());
+        Ok(())
     }
 
-    pub(super) fn receive_status(&self)->Value {
-        let state=self.state.lock().unwrap();
-        state.receive.as_ref().map(|r|r.status()).unwrap_or_else(||json!({"sync":"idle","sync_error":state.receive_error,"ctrl":"idle","ctrl_error":"","ws":{},"health":{}}))
+    pub(super) fn keepalive_state(&self) -> &'static str {
+        let state = self.state.lock().unwrap();
+        if state.session.is_some() && state.receive.as_ref().is_none_or(|r| r.valid.load(std::sync::atomic::Ordering::Acquire)) {
+            "unknown"
+        } else {
+            state.keepalive_state
+        }
     }
 
-    pub(super) fn sibling(&self,config:&Config,dir:&std::path::Path,uid:&str)->Self {
-        Self::load(config,dir,Some(uid),self.endpoints.clone(),self.media.clone(),self.media_slot.clone(),self.events.clone())
+    pub(super) fn session_end_notice(&self) -> String {
+        self.state.lock().unwrap().session_end_notice.clone()
     }
 
-    pub(super) fn uid(&self)->Option<String> {
+    pub(super) fn receive_status(&self) -> Value {
+        let (active_receive, last_sync, last_ctrl, sync_error, ctrl_error, last_ws) = {
+            let state = self.state.lock().unwrap();
+            let err = if !state.receive_error.is_empty() {
+                state.receive_error.clone()
+            } else {
+                state.last_sync_error.clone()
+            };
+            (
+                state.receive.clone(),
+                state.last_sync,
+                state.last_ctrl,
+                err,
+                state.last_ctrl_error.clone(),
+                state.last_ws.clone(),
+            )
+        };
+        if let Some(receive) = active_receive {
+            return receive.status();
+        }
+        let mut health = self.health.summary(8);
+        health["receive_valid"] = json!(false);
+        health["webhook_dropped"] = json!(self.hooks.dropped.load(std::sync::atomic::Ordering::Relaxed));
+        health["webhook_delivered"] = json!(self.hooks.delivered.load(std::sync::atomic::Ordering::Relaxed));
+        health["webhook_failed"] = json!(self.hooks.failed.load(std::sync::atomic::Ordering::Relaxed));
+        health["webhook_last_deliveries"] = json!(self.hooks.last_deliveries());
+        json!({
+            "sync": last_sync,
+            "sync_error": sync_error,
+            "ctrl": last_ctrl,
+            "ctrl_error": ctrl_error,
+            "ws": last_ws.unwrap_or_else(|| ws::Status::off_json(self.settings.ping.as_secs_f64())),
+            "health": health,
+        })
+    }
+
+    pub(super) fn sibling(&self, config: &Config, dir: &std::path::Path, uid: &str) -> Self {
+        Self::load(
+            config,
+            dir,
+            Some(uid),
+            self.endpoints.clone(),
+            self.media.clone(),
+            self.media_slot.clone(),
+            self.events.clone(),
+        )
+    }
+
+    pub(super) fn uid(&self) -> Option<String> {
         self.state.lock().unwrap().session.as_ref().map(Session::uid_text)
     }
 
-    pub(super) fn login_options(&self, chosen: Option<ClientKind>, add: bool)->Result<LoginOptions,qr_login::Error> {
+    pub(super) fn login_options(&self, chosen: Option<ClientKind>, add: bool) -> Result<LoginOptions, qr_login::Error> {
         let state = self.state.lock().unwrap();
         let client = chosen.unwrap_or(state.client);
         let identity = chosen.map_or(state.identity, ClientKind::identity);
@@ -131,44 +342,106 @@ impl AccountRuntime {
             Some(id) => id.clone(),
             None => qr_login::new_device_id()?,
         };
-        let computer = if self.computer.is_empty() { computer_name(&device_id) } else { self.computer.clone() };
+        let computer = if self.computer.is_empty() {
+            computer_name(&device_id)
+        } else {
+            self.computer.clone()
+        };
         let logged_uid = current.map(|s| s.uid.clone());
-        Ok(LoginOptions { client, identity, device_id, computer, logged_uid,
-            cookie_name: self.cookie_name.clone(), cipher_key: self.cipher_key.clone() })
+        Ok(LoginOptions {
+            client,
+            identity,
+            device_id,
+            computer,
+            logged_uid,
+            cookie_name: self.cookie_name.clone(),
+            cipher_key: self.cipher_key.clone(),
+        })
     }
 
-    pub(super) fn install(&self,session:Session,protocol:(i64,i64))->Result<(),&'static str> {
-        if !crate::accounts::valid_uid(&session.uid_text()){return Err("uid_khong_hop_le");}
-        let mut state = self.state.lock().unwrap();
-        self.store.save(&session).map_err(|_|"khong_luu_duoc_phien_zalo")?;
-        if let Some(receive)=&state.receive{receive.stop();}
-        state.receive=None;
-        if let Some(monitor)=state.monitor.take(){monitor.abort();}
-        if let Some(client)=session.client(){state.client=client;}
-        state.identity=protocol;
-        state.session=Some(session);state.receive_error.clear();
+    pub(super) fn install(&self, session: Session, protocol: (i64, i64)) -> Result<(), &'static str> {
+        if !crate::accounts::valid_uid(&session.uid_text()) {
+            return Err("uid_khong_hop_le");
+        }
+        let client_name = {
+            let mut state = self.state.lock().unwrap();
+            self.store.save(&session).map_err(|_| "khong_luu_duoc_phien_zalo")?;
+            if let Some(monitor) = state.monitor.take() {
+                monitor.abort();
+            }
+            if let Some(receive) = &state.receive {
+                receive.stop();
+            }
+            state.receive = None;
+            if let Some(client) = session.client() {
+                state.client = client;
+            }
+            state.identity = protocol;
+            state.session = Some(session);
+            state.receive_error.clear();
+            state.last_sync = "idle";
+            state.last_ctrl = "idle";
+            state.last_sync_error.clear();
+            state.last_ctrl_error.clear();
+            state.last_ws = None;
+            state.session_end_notice.clear();
+            state.keepalive_state = "unknown";
+            state.client.name()
+        };
+        self.health.record("login", client_name);
         Ok(())
     }
 
     pub(super) fn has_session(&self) -> bool {
-        let state=self.state.lock().unwrap();state.session.is_some() && state.receive.as_ref().is_none_or(|r|r.valid.load(std::sync::atomic::Ordering::Acquire))
+        let state = self.state.lock().unwrap();
+        state.session.is_some()
+            && state
+                .receive
+                .as_ref()
+                .is_none_or(|r| r.valid.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub(super) fn summary(&self) -> (bool, String, String, &'static str) {
         let state = self.state.lock().unwrap();
         match &state.session {
-            Some(session) if state.receive.as_ref().is_none_or(|r|r.valid.load(std::sync::atomic::Ordering::Acquire)) => (true, session.uid_text(), session.phonenum.clone(), state.client.name()),
+            Some(session)
+                if state
+                    .receive
+                    .as_ref()
+                    .is_none_or(|r| r.valid.load(std::sync::atomic::Ordering::Acquire)) =>
+            {
+                (true, session.uid_text(), session.phonenum.clone(), state.client.name())
+            }
             _ => (false, String::new(), String::new(), state.client.name()),
         }
     }
 
     pub(super) fn logout(&self) -> std::io::Result<()> {
-        let mut state = self.state.lock().unwrap();
-        self.store.clear()?;
-        if let Some(monitor)=state.monitor.take(){monitor.abort();}
-        if let Some(receive)=&state.receive{receive.stop();}
-        state.receive=None;
-        state.session = None;
+        let had_session = {
+            let mut state = self.state.lock().unwrap();
+            let had = state.session.is_some();
+            if let Some(monitor) = state.monitor.take() {
+                monitor.abort();
+            }
+            if let Some(receive) = &state.receive {
+                receive.stop();
+            }
+            self.store.clear()?;
+            state.receive = None;
+            state.session = None;
+            state.receive_error.clear();
+            state.last_sync = "logged_out";
+            state.last_ctrl = "logged_out";
+            state.last_sync_error.clear();
+            state.last_ctrl_error.clear();
+            state.last_ws = None;
+            state.session_end_notice.clear();
+            state.keepalive_state = "unknown";
+            had
+        };
+        if had_session {
+            self.health.record("session_end", health::REASON_LOCAL_LOGOUT);
+        }
         Ok(())
     }
 }
@@ -176,6 +449,9 @@ impl AccountRuntime {
 fn computer_name(device_id: &str) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ0123456789";
     let digest = Sha256::digest(format!("zalo-pc-qr|{device_id}"));
-    let suffix: String = digest[..7].iter().map(|&b| char::from(ALPHABET[usize::from(b) % ALPHABET.len()])).collect();
+    let suffix: String = digest[..7]
+        .iter()
+        .map(|&b| char::from(ALPHABET[usize::from(b) % ALPHABET.len()]))
+        .collect();
     format!("DESKTOP-{suffix}")
 }

@@ -69,29 +69,38 @@ impl Auth {
         use serde_json::Value;
         let mut auth = Self::default();
         auth.autologin = config.autologin_hash.clone().map(|hash| (hash, now() + 60.0));
-        let record = std::fs::read(config.data_dir.join("app_sessions.json")).ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if let Some(record) = record {
-            let fingerprint = digest(&config.password.encoded);
-            if !record["fp"].as_str().is_some_and(|s| bool::from(s.as_bytes().ct_eq(fingerprint[..16].as_bytes()))) { return auth; }
-            if let Some(sessions) = record["sessions"].as_object() {
-                let at = now();
-                for (key, value) in sessions {
-                    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
-                    if let Some(pair) = value.as_array().filter(|pair| pair.len() == 2) {
-                        if let (Some(user), Some(expires)) = (pair[0].as_str(), pair[1].as_f64()) {
-                            if user == config.username && expires.is_finite() && expires > at {
-                                auth.sessions.insert(key.clone(), (user.into(), expires));
+        if !config.personal_mode {
+            let record = std::fs::read(config.data_dir.join("app_sessions.json")).ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if let Some(record) = record {
+                let fingerprint = digest(&config.password.encoded);
+                if record["fp"].as_str().is_some_and(|s| bool::from(s.as_bytes().ct_eq(fingerprint[..16].as_bytes()))) {
+                    if let Some(sessions) = record["sessions"].as_object() {
+                        let at = now();
+                        for (key, value) in sessions {
+                            if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+                            if let Some(pair) = value.as_array().filter(|pair| pair.len() == 2) {
+                                if let (Some(user), Some(expires)) = (pair[0].as_str(), pair[1].as_f64()) {
+                                    if user == config.username && expires.is_finite() && expires > at {
+                                        auth.sessions.insert(key.clone(), (user.into(), expires));
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        if config.personal_mode {
+            if let Some(ref tok) = config.personal_token {
+                auth.sessions.insert(digest(tok), (config.username.clone(), f64::INFINITY));
+            }
+        }
         auth
     }
 
     pub fn persist(&mut self, config: &crate::config::Config) {
+        if config.personal_mode { return; }
         let at = now();
         self.sessions.retain(|_, (user, expires)| user == &config.username && *expires > at);
         let fingerprint = digest(&self.password(config).encoded);
@@ -255,5 +264,21 @@ mod tests {
         auth.persist(&config);
         assert!(auth.validate("fake-token", &config.username, now()));
         assert_eq!(std::fs::read(path.join("old")).unwrap(), b"old fake data");
+    }
+
+    #[test]
+    fn personal_mode_session_validation_without_app_login() {
+        let root = Fixture::new();
+        let config = crate::config::Config::from_values(|k| match k {
+            "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+            "ZALO_PC_PERSONAL_TOKEN" => Some("personal-secret-test-token".into()),
+            "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+            _ => None,
+        }).unwrap();
+        std::fs::write(root.0.join("app_sessions.json"), r#"{"fp":"0000000000000000","sessions":{}}"#).unwrap();
+        let auth = Auth::load(&config);
+        assert!(auth.validate("personal-secret-test-token", &config.username, now()));
+        assert!(auth.validate("personal-secret-test-token", &config.username, now() + 1_000_000.0));
+        assert!(!auth.validate("wrong-token", &config.username, now()));
     }
 }

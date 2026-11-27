@@ -1,22 +1,38 @@
 # Hướng dẫn cấu hình Add-on Zalo RS
 
-## 1. Thêm kho add-on vào Home Assistant
+> **Điểm khác biệt quan trọng so với `tele-rust`:** Kho `tele-rust` là **công khai** nên Home Assistant kéo thẳng ảnh Docker về chạy mà **không cần token**. Ngược lại, kho **`zalo-rs` là kho RIÊNG TƯ (private)** (cùng mô hình bảo vệ mã nguồn như `zalo_calling`):
+> - Add-on dùng ảnh khởi động ("loader") **công khai, không chứa mã** (`ghcr.io/tritue2011/zalo-rs-loader`), nên Home Assistant cài đặt và nâng cấp add-on không cần `docker login ghcr.io`.
+> - Ở **lần chạy đầu tiên**, add-on dùng tuỳ chọn **`github_token`** (token GitHub chỉ đọc do bạn tạo trên tài khoản đã được mời vào kho `TriTue2011/zalo-rs`) để tải bản chạy từ kho riêng về lưu trong `/data`.
+> - **Sau lần đầu, nếu token hết hạn hoặc bị thu hồi**, add-on **vẫn khởi động và chạy bình thường** bằng bản đã lưu trên đĩa; chỉ khi cần cập nhật lên bản mới mới cần dán token còn hạn.
+
+## 1. Tạo token GitHub và cài add-on vào Home Assistant
+
+### 1.1. Tạo token GitHub (chỉ đọc kho riêng, hạn ngắn được)
+
+1. Đăng nhập GitHub bằng tài khoản **đã được chủ kho mời vào `TriTue2011/zalo-rs`** (quyền *Read*) → mở **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+2. Đặt tên tuỳ ý (ví dụ `ha-zalo-rs`) và chọn thời hạn (*Expiration*) tuỳ ý (token hết hạn add-on vẫn chạy bản đã lưu).
+3. Mục **Repository access**: chọn **Only select repositories** → chọn **`TriTue2011/zalo-rs`**.
+4. Mục **Permissions → Repository permissions**: bật **Contents: Read-only** (không cần quyền nào khác).
+5. Nhấn **Generate token** và sao chép chuỗi token (`github_pat_...` hoặc `ghp_...`, tối thiểu 20 ký tự).
+
+### 1.2. Thêm kho add-on và khởi chạy
 
 1. Mở **Cài đặt → Tiện ích bổ sung (Add-ons) → Cửa hàng tiện ích bổ sung**.
 2. Chọn biểu tượng ba chấm góc trên bên phải → **Kho lưu trữ (Repositories)**.
-3. Thêm URL kho lưu trữ: `https://github.com/TriTue2011/zalo-rs`.
-4. Tìm **Zalo RS**, nhấn **Cài đặt (Install)** và cấu hình các tuỳ chọn bắt buộc trước khi khởi động.
-
-> **Lưu ý khi kho chuyển sang chế độ riêng tư (private):** Home Assistant Supervisor cần quyền kéo ảnh từ GitHub Container Registry (`ghcr.io/tritue2011/zalo-rs`). Hãy tạo GitHub Personal Access Token (classic) chỉ có quyền `read:packages`, sau đó đăng nhập registry trên Home Assistant (ví dụ qua CLI `ha docker registries add ghcr.io --username <github-user> --password <pat>` hoặc `docker login ghcr.io`) trước khi cài đặt hoặc cập nhật add-on.
+3. Thêm URL kho lưu trữ add-on (ví dụ `https://github.com/TriTue2011/has-addons` hoặc kho chứa add-on của bạn).
+4. Tìm **Zalo RS**, nhấn **Cài đặt (Install)**.
+5. Chuyển sang tab **Cấu hình (Configuration)**, dán token vừa tạo vào **`github_token`** (bắt buộc, từ 20 ký tự), nhấn **Lưu** rồi **Khởi động**.
 
 ## 2. Bảng tuỳ chọn cấu hình (`options`)
 
-Mỗi tuỳ chọn trong `config.yaml` được ánh xạ sang biến môi trường `ZALO_PC_*` tương ứng khi khởi động:
+Hai tuỳ chọn đầu dành cho trình nạp kho riêng (`github_token`, `app_version`), các tuỳ chọn còn lại ánh xạ sang biến môi trường `ZALO_PC_*` của `zalo-rs`:
 
-| Tuỳ chọn (`config.yaml`) | Biến môi trường | Mặc định | Mô tả |
+| Tuỳ chọn (`config.yaml`) | Biến môi trường / Vai trò | Mặc định | Mô tả |
 | --- | --- | --- | --- |
-| `app_user` | `ZALO_PC_APP_USER` | `""` (bắt buộc) | Tên đăng nhập lớp ứng dụng. |
-| `app_password` | `ZALO_PC_APP_PASSWORD` | `""` | Mật khẩu khởi tạo (được băm PBKDF2 và lưu riêng vào thư mục dữ liệu). Bắt buộc nếu thiếu `app_password_hash`. |
+| `github_token` | *(loader tải mã kho riêng)* | `""` (**bắt buộc**, 20–255 ký tự) | Token GitHub chỉ đọc kho riêng `TriTue2011/zalo-rs`. Bắt buộc ở lần chạy đầu để tải bản chạy về `/data`; sau đó token hết hạn vẫn chạy bản đã lưu, chỉ không cập nhật được. |
+| `app_version` | *(loader chọn phiên bản)* | `""` | Ghim thẻ phiên bản mã cần tải (ví dụ `v0.1.0`). Để trống = đúng phiên bản đóng gói theo add-on; `"latest"` = bản phát hành mới nhất. |
+| `app_user` | `ZALO_PC_APP_USER` | `"admin"` | Tên đăng nhập lớp ứng dụng. |
+| `app_password` | `ZALO_PC_APP_PASSWORD` | `""` | Mật khẩu khởi tạo (được băm PBKDF2 và lưu riêng vào thư mục dữ liệu). Nếu để trống cả `app_password` lẫn `app_password_hash`, add-on tự sinh mật khẩu lần đầu và lưu ở `/data/state/THONG-TIN-DANG-NHAP.txt`. |
 | `app_password_hash` | `ZALO_PC_APP_PASSWORD_HASH` | `""` | Chuỗi hash `$pbkdf2-sha256$iterations$salt_b64$hash_b64`. Nếu đặt biến này, hệ thống ưu tiên hơn `app_password` và tắt đổi mật khẩu từ giao diện web. |
 | `ui` | `ZALO_PC_UI` | `true` (`1`) | Bật/tắt giao diện web nhúng (`false` sẽ đặt `ZALO_PC_UI=0`). |
 | `udp_port` | `ZALO_PC_UDP_PORT` | `0` | Cổng UDP cho media cuộc gọi (`0` = tự cấp phát cổng tạm). |
@@ -40,18 +56,16 @@ Khi đặt `ui: false`, `entrypoint` truyền `ZALO_PC_UI=0` vào `zalo-rs`. To�
 
 ## 4. Chạy bằng Docker độc lập (không qua Home Assistant)
 
-Container chạy dưới người dùng không đặc quyền UID/GID `10001` (`zalo`). Nếu gắn thư mục máy chủ (bind mount) vào `/data`, cần cấp quyền sở hữu trước cho `10001:10001`.
+Khi chạy trực tiếp bằng ảnh ứng dụng `ghcr.io/tritue2011/zalo-rs:latest` (từ kho riêng, cần `docker login ghcr.io` bằng token có quyền `read:packages`, hoặc tự dựng từ `Dockerfile`), container khởi động bằng `entrypoint` tự `chown 10001:10001` thư mục `/data` rồi hạ quyền xuống UID/GID `10001` (`zalo`).
 
 Ví dụ `docker run`:
 
 ```bash
-mkdir -p ./zalo-rs-data
-chown 10001:10001 ./zalo-rs-data
 docker run -d \
   --name zalo-rs \
   --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
-  -v "$(pwd)/zalo-rs-data:/data" \
+  -v zalo-rs-data:/data \
   -e ZALO_PC_APP_USER=admin \
   -e ZALO_PC_APP_PASSWORD_HASH='<hash-pbkdf2-sha256>' \
   ghcr.io/tritue2011/zalo-rs:latest
@@ -63,23 +77,26 @@ Ví dụ `docker-compose.yml`:
 services:
   zalo-rs:
     image: ghcr.io/tritue2011/zalo-rs:latest
+    container_name: zalo-rs
     restart: unless-stopped
+    init: true
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - zalo_rs_data:/data
+      - zalo-rs-data:/data
     environment:
       ZALO_PC_APP_USER: admin
       ZALO_PC_APP_PASSWORD_HASH: "<hash-pbkdf2-sha256>"
       ZALO_PC_UI: "1"
 
 volumes:
-  zalo_rs_data:
+  zalo-rs-data:
 ```
 
 ## 5. Lưu ý bảo mật
 
+- **Token GitHub chỉ cần quyền đọc tối thiểu:** Chỉ cấp quyền `Contents: Read-only` cho duy nhất kho `TriTue2011/zalo-rs`. Không dùng token có quyền ghi mã hoặc quyền quản trị.
 - **Ưu tiên `app_password_hash` và `app_pin_hash`** thay cho mật khẩu/PIN dạng chữ thường để không lưu bí mật thô trong cấu hình biến môi trường.
 - **Bật `cookie_secure: true`** nếu đưa giao diện hoặc API qua reverse proxy HTTPS (ví dụ Nginx, Caddy, Cloudflare Tunnel). Không mở trực tiếp cổng `8080` ra Internet mà không có lớp HTTPS và kiểm soát truy cập.
-- **Quyền dữ liệu `/data` (UID `10001`):** Khi chạy cùng Home Assistant Supervisor, `entrypoint` tự chuyển `ZALO_PC_DATA_DIR` sang `/data/state` để tiến trình chỉ tạo quyền `0700` trên thư mục trạng thái con, giữ nguyên quyền đọc `/data/options.json`. Khi tự gắn thư mục trên máy chủ Docker ngoài HA, hãy chạy `chown 10001:10001` trên thư mục dữ liệu trước khi khởi chạy container.
+- **Quyền dữ liệu `/data` (UID `10001`):** Khi chạy cùng Home Assistant Supervisor, `entrypoint` tự chuyển `ZALO_PC_DATA_DIR` sang `/data/state` để tiến trình chỉ tạo quyền `0700` trên thư mục trạng thái con, giữ nguyên quyền đọc `/data/options.json`.
 - **Không chia sẻ token hay tệp phiên:** Thư mục dữ liệu lưu khóa phiên và cơ sở dữ liệu tin nhắn; hãy sao lưu an toàn và không đưa vào hệ thống quản lý mã nguồn.

@@ -2,6 +2,8 @@
 
 Gateway Zalo viết bằng Rust chạy nền, cung cấp API HTTP/SSE tương thích tích hợp Home Assistant và giao diện web nhúng.
 
+> **Lưu ý kho riêng tư (private):** Khác với `tele-rust` (kho công khai, kéo ảnh chạy thẳng không cần token), kho **`zalo-rs` là kho RIÊNG TƯ**. Khi cài đặt qua **Add-on Home Assistant**, add-on dùng ảnh khởi động công khai (`ghcr.io/tritue2011/zalo-rs-loader`, không chứa mã) và bắt buộc có **`github_token`** (chỉ đọc kho riêng `TriTue2011/zalo-rs`) ở lần chạy đầu để tải bản chạy về `/data`; sau lần đầu, token hết hạn vẫn chạy bình thường bằng bản đã lưu. Xem chi tiết tại [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md).
+
 > **Cảnh báo:** Đây là **dự án không chính thức, không liên kết, không được tài trợ hay xác nhận bởi Zalo / VNG**. Người dùng tự chịu trách nhiệm khi triển khai, cấu hình và vận hành với tài khoản của mình.
 
 ## Trạng thái hiện tại
@@ -65,6 +67,80 @@ Khởi chạy máy chủ HTTP bằng `zalo-rs serve`. Cần cung cấp `ZALO_PC_
 | `FFMPEG_BIN` | `ffmpeg` | Đường dẫn tệp thực thi FFmpeg do quản trị chỉ định |
 
 Lưu trữ nội bộ tạo thư mục dữ liệu với quyền `0700`, các tệp bí mật/phiên với quyền `0600` theo cơ chế ghi thay thế nguyên tử; cookie phiên ứng dụng sinh ngẫu nhiên 32 byte và chỉ lưu bản băm SHA-256 trên đĩa.
+
+## Chạy bằng Docker / Docker Compose
+
+Container có sẵn `ffmpeg`, `libopus` và `entrypoint` tự động `chown 10001:10001 /data` rồi hạ quyền xuống người dùng không đặc quyền `zalo` (`10001:10001`). Nếu bỏ trống cả `ZALO_PC_APP_PASSWORD` và `ZALO_PC_APP_PASSWORD_HASH`, container tự sinh mật khẩu ngẫu nhiên ở lần khởi chạy đầu tiên, in một lần vào log và lưu tại `/data/THONG-TIN-DANG-NHAP.txt`.
+
+> Vì kho `zalo-rs` là **riêng tư**, trước khi kéo ảnh `ghcr.io/tritue2011/zalo-rs:latest` cần đăng nhập GHCR bằng token có quyền `read:packages` (`docker login ghcr.io`), hoặc tự dựng ảnh cục bộ bằng `docker build -t ghcr.io/tritue2011/zalo-rs:latest .`.
+
+### 1. Chạy bằng `docker run`
+
+```bash
+docker run -d \
+  --name zalo-rs \
+  --restart unless-stopped \
+  --init \
+  -p 127.0.0.1:8080:8080 \
+  -v zalo-rs-data:/data \
+  -e ZALO_PC_HOST=0.0.0.0 \
+  -e ZALO_PC_PORT=8080 \
+  -e ZALO_PC_APP_USER=admin \
+  -e ZALO_PC_APP_PASSWORD_HASH='<hash-pbkdf2-sha256>' \
+  -e ZALO_PC_WEBHOOK_URL='' \
+  -e ZALO_PC_CALL_CLIENT=auto \
+  -e ZALO_PC_UI=1 \
+  ghcr.io/tritue2011/zalo-rs:latest
+```
+
+### 2. Chạy bằng `docker-compose.yml`
+
+Kho đã có sẵn tệp [`docker-compose.yml`](docker-compose.yml) ở thư mục gốc. Cấu hình `docker-compose.yml` cụ thể:
+
+```yaml
+services:
+  zalo-rs:
+    image: ghcr.io/tritue2011/zalo-rs:latest
+    container_name: zalo-rs
+    ports:
+      # Chỉ mở loopback; đổi thành "8080:8080" nếu Home Assistant ở máy khác trong mạng LAN.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - zalo-rs-data:/data
+    environment:
+      ZALO_PC_APP_USER: "${ZALO_PC_APP_USER:-admin}"
+      ZALO_PC_APP_PASSWORD: "${ZALO_PC_APP_PASSWORD:-}"
+      # ZALO_PC_APP_PASSWORD_HASH: "${ZALO_PC_APP_PASSWORD_HASH:-}"
+      ZALO_PC_WEBHOOK_URL: "${ZALO_PC_WEBHOOK_URL:-}"
+      ZALO_PC_HOST: "0.0.0.0"
+      ZALO_PC_PORT: "8080"
+      ZALO_PC_CALL_CLIENT: "auto"
+      ZALO_PC_UI: "1"
+    restart: unless-stopped
+    init: true
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: "1.5"
+    pids_limit: 256
+
+volumes:
+  zalo-rs-data:
+```
+
+Khởi chạy và cập nhật:
+
+```bash
+docker compose up -d
+docker compose logs -f zalo-rs
+```
+
+## Add-on Home Assistant (kho riêng tư + token GitHub)
+
+> **Quan trọng:** Kho `zalo-rs` là **kho RIÊNG TƯ (private)** — khác với `tele-rust` (công khai, không cần token). Để cài đặt và chạy add-on trên Home Assistant, bạn **bắt buộc phải có token GitHub chỉ đọc (`github_token`)** ở lần khởi chạy đầu tiên.
+
+- **Cơ chế hoạt động (giống `zalo_calling`):** Add-on khai báo ảnh khởi động công khai `ghcr.io/tritue2011/zalo-rs-loader` (không chứa mã nguồn/nhị phân riêng). Ở lần khởi động đầu, loader dùng `github_token` (`password(20,255)`, quyền `Contents: Read-only` vào kho `TriTue2011/zalo-rs`) để tải bản chạy về lưu trong `/data` (có thể ghim phiên bản qua `app_version`, để trống = bản theo add-on, `latest` = bản mới nhất).
+- **Khi token hết hạn:** Sau lần tải đầu tiên, nếu token hết hạn hoặc bị thu hồi, add-on **vẫn khởi động và chạy bình thường** bằng bản đã lưu trên đĩa; chỉ khi cần cập nhật lên phiên bản mới mới cần cấp lại token còn hạn.
+- **Hướng dẫn chi tiết:** Xem cách tạo token Fine-grained PAT, cách thêm kho add-on và bảng ánh xạ toàn bộ tuỳ chọn cấu hình trong [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md) và [`addon/zalo-rs/README.md`](addon/zalo-rs/README.md).
 
 ## Kiểm thử hợp đồng
 

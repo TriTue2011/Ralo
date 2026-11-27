@@ -125,7 +125,8 @@ async fn hello_and_pong_deadlines_and_rotating_to_a_validated_fake_endpoint() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
         let (tx,_rx)=mpsc::channel(1);let state=Mutex::new(Status::default());let mut opt=options(addr);opt.hello=Duration::from_millis(20);opt.ping=Duration::from_millis(10);
-        let result=timeout(Duration::from_secs(1),connection(&ZaloEndpoints::loopback(addr),&opt,&opt.urls[0],&tx,&state)).await.unwrap();
+        let noop = StateHook { last: Mutex::new("idle"), callback: |_: &'static str, _: &str| {} };
+        let result=timeout(Duration::from_secs(1),connection(&ZaloEndpoints::loopback(addr),&opt,&opt.urls[0],&tx,&state,&noop)).await.unwrap();
         assert_eq!(result,Err(if hello{Error::PongTimeout}else{Error::HelloTimeout}));fake.abort();
     }
     let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
@@ -133,4 +134,100 @@ async fn hello_and_pong_deadlines_and_rotating_to_a_validated_fake_endpoint() {
     let mut opt=options(addr);opt.urls.insert(0,"wss://zalo.me.evil.invalid/ws".into());let (tx,_rx)=mpsc::channel(1);let state=Arc::new(Mutex::new(Status::default()));
     timeout(Duration::from_secs(1),listen(ZaloEndpoints::loopback(addr),opt,tx,state.clone())).await.unwrap();fake.await.unwrap();
     assert_eq!(state.lock().unwrap().reconnects,1);assert_eq!(state.lock().unwrap().last_error,"ws_bi_da");
+}
+
+#[tokio::test]
+async fn ws_default_options_recover_after_more_than_eight_transient_errors_capped_at_60s() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        for attempt in 0..11 {
+            let (stream, _) = listener.accept().await.unwrap();
+            if attempt < 10 {
+                drop(stream);
+                continue;
+            }
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+            let payload = json!({"data": {"msgs": [{"msgId": "recovered-ws"}]}});
+            ws.send(Message::Binary(encode(501, 1, &packed(&payload, 0, &[7; 32])))).await.unwrap();
+            ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+        }
+    });
+    let mut opt = options(addr);
+    assert_eq!(opt.retries, 0);
+    assert_eq!(opt.max_backoff, Duration::from_secs(60));
+    opt.backoff = Duration::from_millis(2);
+    opt.max_backoff = Duration::from_millis(8);
+    let (tx, mut rx) = mpsc::channel(4);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(3), listen(ZaloEndpoints::loopback(addr), opt, tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+    assert_eq!(state.lock().unwrap().reconnects, 10);
+    assert_eq!(rx.recv().await.unwrap()["msgs"][0]["msgId"], "recovered-ws");
+}
+
+#[tokio::test]
+async fn ws_status_json_exposes_active_events_dict_routed_and_kick_3003_triggers_hook_without_reconnect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let acc = accepts.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        acc.fetch_add(1, Ordering::Relaxed);
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let sync_payload = json!({"data": {"msgs": [{"msgId": "s1"}]}});
+        ws.send(Message::Binary(encode(501, 1, &packed(&sync_payload, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(501, 1, &packed(&sync_payload, 0, &[7; 32])))).await.unwrap();
+        let ctrl_payload = json!({"data": {"controls": []}});
+        ws.send(Message::Binary(encode(601, 1, &packed(&ctrl_payload, 0, &[7; 32])))).await.unwrap();
+        let _ = done_rx.await;
+        ws.close(Some(CloseFrame { code: CloseCode::Library(3003), reason: "kick-test".into() })).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+
+    let opt = options(addr);
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    let transitions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let tr = transitions.clone();
+    let task = tokio::spawn(listen_with_hooks(
+        ZaloEndpoints::loopback(addr),
+        opt,
+        tx,
+        state.clone(),
+        move |st, note| {
+            tr.lock().unwrap().push((st.to_owned(), note.to_owned()));
+        },
+    ));
+
+    for _ in 0..3 {
+        assert!(rx.recv().await.is_some());
+    }
+    let mid_json = state.lock().unwrap().to_status_json();
+    assert_eq!(mid_json["state"], "connected");
+    assert_eq!(mid_json["active"], true);
+    assert_eq!(mid_json["events"]["1"], 1);
+    assert_eq!(mid_json["events"]["501"], 2);
+    assert_eq!(mid_json["events"]["601"], 1);
+    assert_eq!(mid_json["routed"], json!({"sync": 2, "ctrl": 1}));
+
+    let _ = done_tx.send(());
+    timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    fake.await.unwrap();
+
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+    let end_json = serde_json::to_value(&*state.lock().unwrap()).unwrap();
+    assert_eq!(end_json["state"], "disabled");
+    assert_eq!(end_json["active"], false);
+    assert_eq!(end_json["kicked"], true);
+    assert_eq!(end_json["last_close"]["code"], 3003);
+    assert_eq!(end_json["last_error"], "ws_bi_da");
+    let tr = transitions.lock().unwrap();
+    assert!(tr.iter().any(|(s, _)| s == "connected"));
+    assert_eq!(tr.last().unwrap().0, "disabled");
 }

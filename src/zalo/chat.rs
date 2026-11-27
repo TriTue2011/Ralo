@@ -32,7 +32,7 @@ pub struct Chat {
     pub file_timeout:Duration,
     ttl_cache:tokio::sync::Mutex<(Option<std::time::Instant>,std::collections::HashMap<String,u64>)>,
 }
-pub struct Sent {pub data:Value,pub client_id:u64}
+pub struct Sent {pub data:Value,pub client_id:u64,pub file_url:Option<String>,pub thumb_url:Option<String>}
 
 impl Chat {
     pub fn new(http:Arc<ZaloHttp>,endpoints:ZaloEndpoints,session:Session,identity:(i64,i64),valid:Arc<AtomicBool>,files:Arc<super::file_async::FileAsync>)->Self {
@@ -64,23 +64,38 @@ impl Chat {
         self.request_as(post,host,path,body,self.identity).await
     }
     pub async fn request_as(&self,post:bool,host:&str,path:&str,body:Value,identity:(i64,i64))->Result<Value,Error> {
+        self.request_as_with_options(post,host,path,body,identity,None,true).await
+    }
+    pub async fn request_as_with_options(&self,post:bool,host:&str,path:&str,body:Value,identity:(i64,i64),user_agent:Option<&str>,send_origin:bool)->Result<Value,Error> {
         self.active()?;
         let mut url=self.url_with_identity(host,path,identity)?;
         let enc=crypto::session_encrypt(self.session.encryption_key(),&body)?;
         let (status,payload)=if post {
             let form=format!("params={}",percent_encoding::utf8_percent_encode(&enc,percent_encoding::NON_ALPHANUMERIC));
-            self.http.post_form(url,form,Duration::from_secs(30)).await?
+            self.http.post_body_with_options(url,"application/x-www-form-urlencoded".into(),form.into_bytes(),Duration::from_secs(30),user_agent,send_origin).await?
         }else{
             url.query_pairs_mut().append_pair("params",&enc);
-            self.http.get_json(url,Duration::from_secs(30)).await?
+            self.http.get_json_with_options(url,Duration::from_secs(30),user_agent,send_origin).await?
         };
         self.decode(status,payload)
     }
+    pub fn msg_infos(&self,raws:&[Value],group:bool)->Vec<Value> { msg_infos(raws,group,&self.own()) }
+    /// Báo người gửi «đã nhận» (POST /api/message/deliveredv2 hoặc /api/group/deliveredv2) — Zalo PC gửi ngay khi tin đến; Python gộp 150 ms.
+    pub async fn send_delivered(&self,kind:&str,thread:&str,raws:&[Value])->Result<Value,Error> {
+        let group=kind=="group";let mut infos=json!({"seen":0,"data":self.msg_infos(raws,group)});let mut body=json!({});
+        if group{infos["grid"]=json!(thread);body["imei"]=json!(self.device());}
+        body["msgInfos"]=json!(infos.to_string());
+        self.request(true,if group{GROUP}else{CHAT},if group{"/api/group/deliveredv2"}else{"/api/message/deliveredv2"},body).await
+    }
+    /// Hỏi Zalo phiên còn sống không (zca-js auth/keepAlive: GET chat /keepalive, params AES {imei}); Python gọi mỗi 300 giây.
+    pub async fn keep_alive(&self)->Result<Value,Error> {
+        self.request(false,CHAT,"/keepalive",json!({"imei":self.session.device_id})).await
+    }
     pub async fn voicecall(&self,path:&str,body:Value)->Result<Value,Error> {
         let kind=std::env::var("ZALO_PC_CALL_CLIENT").unwrap_or_else(|_|"pc".into());
-        let (ty,version)=match kind.as_str(){"web"=>(30,695),"mobile"=>(25,693),"auto"=>self.identity,_=>(24,697)};
-        let version=std::env::var("ZALO_PC_CALL_VERSION").ok().and_then(|v|v.parse().ok()).unwrap_or(version);
-        self.request_as(false,"https://voicecall-wpa.zalo.me",&format!("/api/voicecall/{path}"),body,(ty,version)).await
+        let version_override=std::env::var("ZALO_PC_CALL_VERSION").ok();
+        let (ty,version,ua)=resolve_voicecall_identity(&kind,version_override.as_deref(),self.identity);
+        self.request_as_with_options(false,"https://voicecall-wpa.zalo.me",&format!("/api/voicecall/{path}"),body,(ty,version),Some(ua),false).await
     }
     pub async fn send_text(&self,kind:&str,id:&str,message:&str,ttl:u64,mentions:Vec<Value>,styles:Option<Value>)->Result<Sent,Error> {
         let client_id=new_client_id();
@@ -94,7 +109,7 @@ impl Chat {
         }else{body["toid"]=json!(id);body["imei"]=json!(self.session.device_id);(CHAT,"/api/message/sms",false)};
         if let Some(styles)=styles {body["textProperties"]=json!(json!({"styles":styles,"ver":0}).to_string());}
         let data=self.request(post,host,path,body).await?;
-        confirmed(&data)?;Ok(Sent {data,client_id})
+        confirmed(&data)?;Ok(Sent {data,client_id,file_url:None,thumb_url:None})
     }
     pub async fn send_link(&self,kind:&str,id:&str,input:&Value,ttl:u64)->Result<Sent,Error> {
         let client_id=new_client_id();
@@ -107,7 +122,20 @@ impl Chat {
             body["grid"]=json!(id);body["mentionInfo"]=json!("[]");body["visibility"]=json!(0);body["imei"]=json!(self.session.device_id);
             (GROUP,"/api/group/sendlink")
         }else{body["toId"]=json!(id);body["mentionInfo"]=json!("");(CHAT,"/api/message/link")};
-        let data=self.request(true,host,path,body).await?;confirmed(&data)?;Ok(Sent {data,client_id})
+        let data=self.request(true,host,path,body).await?;confirmed(&data)?;Ok(Sent {data,client_id,file_url:None,thumb_url:None})
+    }
+    pub async fn undo_message(&self,kind:&str,thread:&str,msg_id:&str,cli_msg_id:Option<u64>)->Result<Value,Error> {
+        let client_id=new_client_id();
+        let mut body=json!({"msgId":msg_id,"clientId":client_id});
+        if let Some(cli)=cli_msg_id {body["cliMsgIdUndo"]=json!(cli);}
+        let (host,path)=if kind=="group" {
+            body["grid"]=json!(thread);body["visibility"]=json!(0);body["imei"]=json!(self.session.device_id);
+            (GROUP,"/api/group/undomsg")
+        } else {
+            body["toid"]=json!(thread);
+            (CHAT,"/api/message/undo")
+        };
+        self.request(true,host,path,body).await
     }
     pub async fn conversation_ttl(&self,id:&str)->u64 {
         let mut cache=self.ttl_cache.lock().await;
@@ -124,6 +152,48 @@ impl Chat {
             if attempt<2&&matches!(result,Err(Error::Crypto(crypto::Error::Inner(Some(112))|crypto::Error::Outer(Some(112))))){tokio::time::sleep(Duration::from_secs(2)).await;}else{return result;}
         }unreachable!()
     }
+}
+
+pub(crate) fn resolve_voicecall_identity(
+    kind: &str,
+    version_override: Option<&str>,
+    login_identity: (i64, i64),
+) -> (i64, i64, &'static str) {
+    let (ty, default_ver, ua) = match kind.trim().to_ascii_lowercase().as_str() {
+        "web" => (30, 695, "zalo-pc-qr/1.0"),
+        "mobile" => (25, 693, "ZaloPC-win32-24v697"),
+        "auto" => {
+            let ua = if login_identity.0 == 30 { "zalo-pc-qr/1.0" } else { "ZaloPC-win32-24v697" };
+            (login_identity.0, login_identity.1, ua)
+        }
+        _ => (24, 697, "ZaloPC-win32-24v697"),
+    };
+    let version = version_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default_ver);
+    (ty, version, ua)
+}
+
+/// Lỗi keepAlive báo PHIÊN HẾT HẠN (600/401/403, kể cả trong lớp ngoài/trong của phong bì mã hoá); mọi lỗi khác (mạng, 5xx, mã lạ) là tạm thời, không được xóa phiên.
+/// `data` của msgInfos (deliveredv2/seenv2) như Zalo PC / bản Python `msg_infos`: mỗi tin {cmi,gmi,si,di,mt,st,at,cmd,ts}; tối đa 50 tin MỚI nhất.
+pub fn msg_infos(raws:&[Value],group:bool,own:&str)->Vec<Value> {
+    let missing=|v:&Value|if v.is_null()||v==""{json!(-1)}else{v.clone()};
+    let skip=raws.len().saturating_sub(50);
+    raws[skip..].iter().map(|raw|{
+        let sender=crate::store::first(raw,&["uidFrom","fromUid"]);let dest=crate::store::first(raw,&["idTo","toUid"]);
+        let dest=if group{dest.strip_prefix('g').unwrap_or(&dest).to_owned()}else{dest};
+        json!({"cmi":raw["cliMsgId"],"gmi":raw["msgId"],"si":sender,"di":if group||(!dest.is_empty()&&dest!=own&&dest!=sender){dest}else{"0".into()},
+            "mt":raw.get("originMsgType").unwrap_or(&raw["msgType"]),"st":missing(&raw["st"]),"at":missing(&raw["at"]),"cmd":missing(&raw["cmd"]),
+            "ts":raw.get("ts").or_else(||raw.get("sendDttm")).cloned().unwrap_or(json!(-1))})
+    }).collect()
+}
+
+pub fn keep_alive_auth_error(error:&Error)->bool {
+    matches!(error,
+        Error::Status(401|403)
+        | Error::Crypto(crypto::Error::Outer(Some(600|401|403)) | crypto::Error::Inner(Some(600|401|403))))
 }
 
 pub fn confirmed(data:&Value)->Result<(),Error> {
@@ -154,6 +224,31 @@ pub fn integer(value:&Value)->Option<u64> {value.as_u64().or_else(||value.as_str
 
 #[cfg(test)]
 mod tests {
+    /// msgInfos của «đã nhận»: 1-1 tin của người khác gửi cho mình ⇒ di="0"; nhóm ⇒ di = mã nhóm bỏ tiền tố g; thiếu st/at/cmd ⇒ -1; tối đa 50 tin mới nhất.
+    #[test]
+    fn delivered_msg_infos_match_the_python_shape() {
+        let raw=json!({"uidFrom":"fake-peer","idTo":"fake-own","msgId":"11","cliMsgId":"22","msgType":"webchat","ts":"1700000000"});
+        let one=msg_infos(&[raw.clone()],false,"fake-own");
+        assert_eq!(one[0],json!({"cmi":"22","gmi":"11","si":"fake-peer","di":"0","mt":"webchat","st":-1,"at":-1,"cmd":-1,"ts":"1700000000"}));
+        let grp=json!({"uidFrom":"fake-peer","idTo":"gGRP9","msgId":"1","cliMsgId":"2","originMsgType":"chat.photo","msgType":"x","st":3,"at":0,"cmd":5});
+        let g=msg_infos(&[grp],true,"fake-own");
+        assert_eq!((g[0]["di"].as_str(),g[0]["mt"].as_str(),g[0]["st"].as_i64(),g[0]["at"].as_i64()),(Some("GRP9"),Some("chat.photo"),Some(3),Some(0)));
+        let many:Vec<Value>=(0..60).map(|n|json!({"uidFrom":"p","idTo":"fake-own","msgId":n.to_string(),"cliMsgId":"c"})).collect();
+        let out=msg_infos(&many,false,"fake-own");
+        assert_eq!((out.len(),out[0]["gmi"].as_str(),out[49]["gmi"].as_str()),(50,Some("10"),Some("59")),"giữ 50 tin MỚI nhất");
+    }
+    /// keepAlive: chỉ 600/401/403 (kể cả trong phong bì mã hoá) là «phiên chết»; lỗi mạng/5xx/mã lạ là tạm thời (đúng bản Python _classify_keepalive_error).
+    #[test]
+    fn keep_alive_errors_classify_auth_versus_transient_like_python() {
+        use super::super::crypto::Error as C;
+        for auth in [Error::Status(401),Error::Status(403),Error::Crypto(C::Outer(Some(600))),Error::Crypto(C::Inner(Some(600))),Error::Crypto(C::Inner(Some(401))),Error::Crypto(C::Outer(Some(403)))] {
+            assert!(keep_alive_auth_error(&auth),"{auth}");
+        }
+        for transient in [Error::Status(500),Error::Status(502),Error::Status(404),Error::Crypto(C::Inner(Some(112))),Error::Crypto(C::Inner(None)),Error::Crypto(C::Decrypt),
+            Error::Http(super::super::http::Error::Network),Error::Http(super::super::http::Error::Timeout),Error::Protocol("x"),Error::LoggedOut] {
+            assert!(!keep_alive_auth_error(&transient),"{transient}");
+        }
+    }
     use super::*;
     #[test]
     fn ids_are_monotonic_in_same_millisecond_and_clock_rollback() {
@@ -167,6 +262,15 @@ mod tests {
     fn utf16_mentions_and_invalid_ranges() {
         assert_eq!(mentions("😀 @Tên",&json!([{"uid":"fake-peer","name":"Tên"}])).unwrap(),vec![json!({"uid":"fake-peer","pos":3,"len":4,"type":0})]);
         for input in [json!({}),json!([{}]),json!([{"uid":"fake","pos":100,"len":1}]),json!([{"uid":"fake","name":"absent"}])]{assert!(mentions("test",&input).is_err());}
+    }
+
+    #[test]
+    fn voicecall_identity_resolves_pc_mobile_web_and_auto() {
+        assert_eq!(resolve_voicecall_identity("pc", None, (30, 695)), (24, 697, "ZaloPC-win32-24v697"));
+        assert_eq!(resolve_voicecall_identity("mobile", None, (30, 695)), (25, 693, "ZaloPC-win32-24v697"));
+        assert_eq!(resolve_voicecall_identity("web", None, (24, 697)), (30, 695, "zalo-pc-qr/1.0"));
+        assert_eq!(resolve_voicecall_identity("auto", None, (30, 695)), (30, 695, "zalo-pc-qr/1.0"));
+        assert_eq!(resolve_voicecall_identity("auto", Some("701"), (24, 697)), (24, 701, "ZaloPC-win32-24v697"));
     }
 }
 

@@ -1,5 +1,10 @@
 //! Codec và vòng nghe viết lại theo ws_events.py/ws_listener.py; không ghi payload.
-use std::{io::Read, sync::{Arc, Mutex}, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{AesGcm, aead::{Aead, KeyInit, Payload, consts::U16}};
@@ -90,64 +95,253 @@ pub fn decode(body: &Value, key: Option<&[u8]>) -> Result<Value, Error> {
 #[derive(Clone)]
 pub struct Options {
     pub urls: Vec<String>, pub cookie: String, pub user_agent: String, pub identity: (i64, i64),
-    pub ping: Duration, pub hello: Duration, pub standdown: Duration, pub backoff: Duration, pub retries: usize,
+    pub ping: Duration, pub hello: Duration, pub standdown: Duration, pub backoff: Duration,
+    pub max_backoff: Duration, pub retries: usize,
 }
 
 impl Options {
     pub fn new(urls: Vec<String>, cookie: String, user_agent: String, identity: (i64, i64), ping: Duration) -> Self {
         Self { urls, cookie, user_agent, identity, ping, hello: Duration::from_secs(20),
-            standdown: Duration::from_secs(1800), backoff: Duration::from_secs(5), retries: 8 }
+            standdown: Duration::from_secs(1800), backoff: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(60), retries: 0 }
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CloseInfo {
+    pub code: u16,
+    pub reason: String,
+    pub at: f64,
+}
+
+fn sanitize_reason(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(60)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 pub struct Status {
-    pub state: &'static str, pub reconnects: usize, pub duplicates: usize, pub decode_errors: usize,
-    pub events: usize, pub last_error: String,
+    pub state: &'static str,
+    pub reconnects: usize,
+    pub duplicates: usize,
+    pub decode_errors: usize,
+    pub events: usize,
+    pub last_error: String,
+    pub counts: BTreeMap<u16, usize>,
+    pub routed_sync: usize,
+    pub routed_ctrl: usize,
+    pub connected_at: Option<f64>,
+    pub last_rx: Option<f64>,
+    pub last_pong: Option<f64>,
+    pub last_event_at: Option<f64>,
+    pub last_close: Option<CloseInfo>,
+    pub ping_seconds: f64,
+    pub kicked: bool,
 }
 
 impl Default for Status {
-    fn default() -> Self { Self { state: "idle", reconnects: 0, duplicates: 0, decode_errors: 0, events: 0, last_error: String::new() } }
+    fn default() -> Self {
+        Self {
+            state: "idle",
+            reconnects: 0,
+            duplicates: 0,
+            decode_errors: 0,
+            events: 0,
+            last_error: String::new(),
+            counts: BTreeMap::new(),
+            routed_sync: 0,
+            routed_ctrl: 0,
+            connected_at: None,
+            last_rx: None,
+            last_pong: None,
+            last_event_at: None,
+            last_close: None,
+            ping_seconds: 30.0,
+            kicked: false,
+        }
+    }
+}
+
+impl Status {
+    pub fn active(&self) -> bool {
+        if self.state != "connected" {
+            return false;
+        }
+        let latest = match (self.last_pong, self.last_rx) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return false,
+        };
+        let window = (self.ping_seconds * 2.5).max(5.0);
+        (crate::auth::now() - latest) < window
+    }
+
+    pub fn to_status_json(&self) -> Value {
+        let now = crate::auth::now();
+        let mut events_map = serde_json::Map::new();
+        for (cmd, count) in &self.counts {
+            events_map.insert(cmd.to_string(), json!(count));
+        }
+        let connected_for = if self.state == "connected" {
+            self.connected_at.map(|t| (now - t).max(0.0) as u64).unwrap_or(0)
+        } else {
+            0
+        };
+        let last_event_ago = self.last_event_at.map(|t| (now - t).max(0.0) as u64);
+        json!({
+            "state": self.state,
+            "active": self.active(),
+            "connected_for": connected_for,
+            "events": Value::Object(events_map),
+            "events_total": self.events,
+            "routed": { "sync": self.routed_sync, "ctrl": self.routed_ctrl },
+            "decode_errors": self.decode_errors,
+            "reconnects": self.reconnects,
+            "duplicates": self.duplicates,
+            "kicked": self.kicked,
+            "last_close": self.last_close,
+            "last_error": self.last_error,
+            "last_event_ago": last_event_ago,
+            "ping_seconds": self.ping_seconds,
+        })
+    }
+
+    pub fn off_json(ping_seconds: f64) -> Value {
+        Self { state: "off", ping_seconds, ..Self::default() }.to_status_json()
+    }
+}
+
+impl Serialize for Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_status_json().serialize(serializer)
+    }
+}
+
+struct StateHook<F> {
+    last: Mutex<&'static str>,
+    callback: F,
+}
+
+impl<F: Fn(&'static str, &str) + Send + Sync> StateHook<F> {
+    fn notify(&self, state: &'static str, note: &str) {
+        let changed = {
+            let mut last = self.last.lock().unwrap();
+            if *last == state && state != "disabled" {
+                false
+            } else {
+                *last = state;
+                true
+            }
+        };
+        // Nhật ký chẩn đoán KẾT NỐI (bản Rust trước đây không ghi gì: tin ngừng về mà không biết WebSocket đứt lúc nào). Chỉ ghi lúc ĐỔI trạng thái,
+        // kèm mã lỗi ngắn (không có URL/khoá/nội dung).
+        if changed { eprintln!("[ws] {} trạng thái={state} ghi_chú={note}", crate::auth::now() as u64); }
+        if changed {
+            (self.callback)(state, note);
+        }
+    }
 }
 
 pub async fn listen(endpoints: ZaloEndpoints, options: Options, events: mpsc::Sender<Value>, status: Arc<Mutex<Status>>) {
-    if options.urls.is_empty() { status.lock().unwrap().state = "disabled"; return; }
+    listen_with_hooks(endpoints, options, events, status, |_, _| {}).await;
+}
+
+pub async fn listen_with_hooks<F>(
+    endpoints: ZaloEndpoints,
+    options: Options,
+    events: mpsc::Sender<Value>,
+    status: Arc<Mutex<Status>>,
+    on_state: F,
+) where
+    F: Fn(&'static str, &str) + Send + Sync + 'static,
+{
+    status.lock().unwrap().ping_seconds = options.ping.as_secs_f64();
+    let hook = StateHook { last: Mutex::new("idle"), callback: on_state };
+    if options.urls.is_empty() {
+        status.lock().unwrap().state = "disabled";
+        hook.notify("disabled", "khong co dia chi ws");
+        return;
+    }
     let mut attempt = 0;
     let mut index = 0;
     let mut duplicates = 0;
     loop {
         status.lock().unwrap().state = "connecting";
+        hook.notify("connecting", "");
         let began = Instant::now();
-        let result = connection(&endpoints, &options, &options.urls[index % options.urls.len()], &events, &status).await;
+        let result = connection(&endpoints, &options, &options.urls[index % options.urls.len()], &events, &status, &hook).await;
         let error = result.err().unwrap_or(Error::Network);
-        { let mut state = status.lock().unwrap(); state.last_error = error.to_string(); }
+        let err_text = error.to_string();
+        { let mut state = status.lock().unwrap(); state.last_error = err_text.clone(); }
         let delay = match error {
-            Error::Kicked => { status.lock().unwrap().state = "disabled"; return; }
+            Error::Kicked => {
+                {
+                    let mut state = status.lock().unwrap();
+                    state.state = "disabled";
+                    state.kicked = true;
+                }
+                hook.notify("disabled", "bi da (3003)");
+                return;
+            }
             Error::Duplicate => {
                 duplicates += 1;
-                let mut state = status.lock().unwrap();
-                state.duplicates += 1;
-                if duplicates >= 3 { state.state = "disabled"; return; }
-                state.state = "standdown";
+                let reached_limit = {
+                    let mut state = status.lock().unwrap();
+                    state.duplicates += 1;
+                    if duplicates >= 3 {
+                        state.state = "disabled";
+                        true
+                    } else {
+                        state.state = "standdown";
+                        false
+                    }
+                };
+                if reached_limit {
+                    hook.notify("disabled", "bi trung ket noi");
+                    return;
+                }
+                hook.notify("standdown", "co ket noi khac");
                 options.standdown
             }
             _ => {
                 duplicates = 0;
                 if began.elapsed() >= Duration::from_secs(120) { attempt = 0; }
                 attempt += 1;
-                let mut state = status.lock().unwrap();
-                if attempt >= options.retries { state.state = "disabled"; return; }
-                state.state = "backoff";
-                state.reconnects += 1;
-                index += 1;
-                (options.backoff * (1 << (attempt - 1).min(6))).min(Duration::from_secs(300))
+                let exhausted = {
+                    let mut state = status.lock().unwrap();
+                    if options.retries > 0 && attempt >= options.retries {
+                        state.state = "disabled";
+                        true
+                    } else {
+                        state.state = "backoff";
+                        state.reconnects += 1;
+                        index += 1;
+                        false
+                    }
+                };
+                if exhausted {
+                    hook.notify("disabled", &err_text);
+                    return;
+                }
+                hook.notify("backoff", &err_text);
+                options.backoff.saturating_mul(1u32 << (attempt - 1).min(6)).min(options.max_backoff)
             }
         };
         tokio::time::sleep(delay).await;
     }
 }
 
-async fn connection(endpoints: &ZaloEndpoints, options: &Options, base: &str, events: &mpsc::Sender<Value>, status: &Mutex<Status>) -> Result<(), Error> {
+async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
+    endpoints: &ZaloEndpoints,
+    options: &Options,
+    base: &str,
+    events: &mpsc::Sender<Value>,
+    status: &Mutex<Status>,
+    hook: &StateHook<F>,
+) -> Result<(), Error> {
     let mut url = endpoints.ws_url(base).map_err(|_| Error::Target)?;
     let has_type = url.query_pairs().any(|(k, _)| k == "zpw_type");
     let has_ver = url.query_pairs().any(|(k, _)| k == "zpw_ver");
@@ -176,6 +370,12 @@ async fn connection(endpoints: &ZaloEndpoints, options: &Options, base: &str, ev
         client_async_tls_with_config(request, stream.ok_or(Error::Network)?, Some(config), None).await.map_err(|_| Error::Network)
     };
     let (mut socket, _) = timeout(Duration::from_secs(10), connect).await.map_err(|_| Error::Network)??;
+    {
+        let now = crate::auth::now();
+        let mut state = status.lock().unwrap();
+        state.last_rx = Some(now);
+        state.last_pong = Some(now);
+    }
     let mut key: Option<Vec<u8>> = None;
     let hello_deadline = Instant::now() + options.hello;
     let mut last_pong = Instant::now();
@@ -193,23 +393,69 @@ async fn connection(endpoints: &ZaloEndpoints, options: &Options, base: &str, ev
             }
             frame = socket.next() => {
                 match frame.ok_or(Error::Network)?.map_err(|_| Error::Network)? {
-                    Message::Pong(_) => last_pong = Instant::now(),
-                    Message::Ping(bytes) => socket.send(Message::Pong(bytes)).await.map_err(|_| Error::Network)?,
-                    Message::Close(close) => return Err(match close.map(|c| u16::from(c.code)) { Some(3000) => Error::Duplicate, Some(3003) => Error::Kicked, _ => Error::Network }),
+                    Message::Pong(_) => {
+                        last_pong = Instant::now();
+                        let now = crate::auth::now();
+                        let mut state = status.lock().unwrap();
+                        state.last_pong = Some(now);
+                        state.last_rx = Some(now);
+                    }
+                    Message::Ping(bytes) => {
+                        status.lock().unwrap().last_rx = Some(crate::auth::now());
+                        socket.send(Message::Pong(bytes)).await.map_err(|_| Error::Network)?;
+                    }
+                    Message::Close(close) => {
+                        let now = crate::auth::now();
+                        let code = close.as_ref().map(|c| u16::from(c.code)).unwrap_or(1000);
+                        let reason = close.as_ref().map(|c| sanitize_reason(&c.reason)).unwrap_or_default();
+                        status.lock().unwrap().last_close = Some(CloseInfo { code, reason, at: now });
+                        return Err(match code { 3000 => Error::Duplicate, 3003 => Error::Kicked, _ => Error::Network });
+                    }
                     Message::Binary(raw) => {
-                        let (cmd, sub, body) = match parse(&raw) { Ok(frame) => frame, Err(_) => { status.lock().unwrap().decode_errors += 1; continue; } };
-                        if cmd == 3000 { return Err(Error::Duplicate); }
-                        if cmd == 3003 { return Err(Error::Kicked); }
+                        let now = crate::auth::now();
+                        status.lock().unwrap().last_rx = Some(now);
+                        let (cmd, sub, body) = match parse(&raw) {
+                            Ok(frame) => frame,
+                            Err(_) => { status.lock().unwrap().decode_errors += 1; continue; }
+                        };
+                        {
+                            let mut state = status.lock().unwrap();
+                            *state.counts.entry(cmd).or_insert(0) += 1;
+                        }
+                        if cmd == 3000 {
+                            status.lock().unwrap().last_close = Some(CloseInfo { code: 3000, reason: "cmd_3000".into(), at: now });
+                            return Err(Error::Duplicate);
+                        }
+                        if cmd == 3003 {
+                            status.lock().unwrap().last_close = Some(CloseInfo { code: 3003, reason: "cmd_3003".into(), at: now });
+                            return Err(Error::Kicked);
+                        }
                         if (cmd, sub) == (1, 1) {
                             let decoded = b64(body["key"].as_str().ok_or(Error::Key)?)?;
                             if !matches!(decoded.len(), 16 | 24 | 32) { return Err(Error::Key); }
                             key = Some(decoded);
-                            let mut state = status.lock().unwrap(); state.state = "connected"; state.last_error.clear();
+                            {
+                                let mut state = status.lock().unwrap();
+                                state.state = "connected";
+                                state.connected_at = Some(now);
+                                state.last_rx = Some(now);
+                                state.last_pong = Some(now);
+                                state.last_error.clear();
+                                state.kicked = false;
+                            }
+                            hook.notify("connected", "");
                         } else if matches!(cmd, 501 | 551 | 521 | 601 | 612) {
                             match decode(&body, key.as_deref()) {
                                 Ok(decoded) if decoded["data"].is_object() => {
                                     events.send(decoded["data"].clone()).await.map_err(|_| Error::Network)?;
-                                    status.lock().unwrap().events += 1;
+                                    let mut state = status.lock().unwrap();
+                                    state.events += 1;
+                                    state.last_event_at = Some(crate::auth::now());
+                                    if matches!(cmd, 501 | 551 | 521) {
+                                        state.routed_sync += 1;
+                                    } else {
+                                        state.routed_ctrl += 1;
+                                    }
                                 }
                                 _ => status.lock().unwrap().decode_errors += 1,
                             }

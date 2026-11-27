@@ -70,6 +70,7 @@ pub trait MediaTransport: Send + Sync {
         events: mpsc::UnboundedSender<MediaEvent>) -> Result<(), MediaError>;
     fn send_init(&self, call_id: u32) -> Result<(), MediaError>;
     fn initial_init(&self,_call_id:u32)->Option<tokio::sync::watch::Receiver<bool>>{None}
+    fn relay_selected(&self, _call_id: u32) -> Option<tokio::sync::watch::Receiver<Option<RelayEndpoint>>> { None }
     fn set_hold_media(&self, call_id: u32, hold: bool) -> Result<(), MediaError>;
     fn send_audio(&self, call_id: u32, audio: &[u8]) -> Result<(), MediaError>;
     fn stop(&self, call_id: u32) -> Result<(), MediaError>;
@@ -77,9 +78,12 @@ pub trait MediaTransport: Send + Sync {
     fn mark_answered(&self,_call_id:u32) {}
     fn configure_p2p(&self,_call_id:u32,_offer:&serde_json::Value,_hosts:&[std::net::Ipv4Addr])->Option<u16>{None}
     fn snapshot(&self,_call_id:u32)->Option<MediaState>{None}
+    fn diagnostics(&self, _call_id: u32) -> Option<serde_json::Value> { None }
     fn subscribe_audio(&self,_token:&str)->Option<tokio::sync::broadcast::Receiver<Vec<u8>>>{None}
     fn send_pcm(&self,_call_id:u32,_pcm:&[u8])->Result<(),MediaError>{Err(MediaError::Control)}
     fn camera_state(&self,_call_id:u32,_on:bool)->Result<(),MediaError>{Err(MediaError::Control)}
+    /// Khung JPEG từ webcam của trình duyệt (cuộc gọi dùng camera_url="browser"); Err(Control) nếu chưa có nguồn.
+    fn video_in(&self,_call_id:u32,_jpeg:&[u8])->Result<(),super::browser_cam::FeedError>{Err(super::browser_cam::FeedError::NoSource)}
     fn video_snapshot(&self,_call_id:u32)->Option<Option<Vec<u8>>>{None}
     fn subscribe_video(&self,_token:&str)->Option<tokio::sync::watch::Receiver<Option<VideoPicture>>>{None}
     fn peer_video_state(&self,_call_id:u32,_enabled:bool){}

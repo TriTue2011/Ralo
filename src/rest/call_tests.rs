@@ -53,6 +53,8 @@ async fn calls_routes_enforce_both_sessions_validate_inputs_and_return_python_bu
     let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(fake.addr));let cookie=login_ok(&app).await;
     let (code,_,body)=send(&app,"GET","/api/calls","","").await;assert_eq!((code,body),(401,json!({"error":"chua_dang_nhap_app"})));
     let (code,_,body)=send(&app,"GET","/api/calls",&cookie,"").await;assert_eq!((code,body),(200,json!({"calls":[],"active":null})));
+    let (code,_,trace_empty)=send(&app,"GET","/api/calltrace",&cookie,"").await;
+    assert_eq!((code,trace_empty),(200,json!({"ok":true,"enabled":true,"keep":3,"calls":[]})));
     for (path,expected) in [("/api/call/answer",json!({"ok":false,"error":"no_incoming_call"})),
         ("/api/call/reject",json!({"ok":false,"error":"no_incoming_call"}))]{
         let (code,_,body)=send(&app,"POST",path,&cookie,"{}").await;assert_eq!((code,body),(200,expected));
@@ -82,7 +84,9 @@ async fn calls_routes_enforce_both_sessions_validate_inputs_and_return_python_bu
     let (code,_,catalog)=send(&app,"GET","/api/settings/ha_devices",&cookie,"").await;
     assert_eq!(code,200);assert_eq!(catalog["devices"]["mic"][0],json!({"id":"sensor.fake","name":"Fake mic"}));assert!(!catalog.to_string().contains("synthetic-secret"));
     let (code,_,trace)=send(&app,"GET","/api/calltrace",&cookie,"").await;
-    assert_eq!((code,trace),(200,json!({"ok":true,"enabled":true,"keep":3,"calls":[]})));
+    assert_eq!(code,200);
+    assert_eq!((trace["ok"].as_bool(),trace["enabled"].as_bool(),trace["keep"].as_u64()),(Some(true),Some(true),Some(3)));
+    assert!(trace["calls"].as_array().unwrap().iter().any(|c|c["call_id"]=="_chung"),"{trace}");
     let (code,headers,body)=send(&app,"GET","/api/calltrace/not-an-id",&cookie,"").await;
     assert_eq!((code,body),(404,json!({"error":"khong_co_nhat_ky"})));assert!(!headers.contains_key(header::CONTENT_DISPOSITION));
     send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
@@ -211,7 +215,7 @@ async fn real_udp_snapshot_audio_routes_and_token_revocation_use_python_peer_vec
         assert_eq!(stream.next().await.unwrap().unwrap().as_ref(),crate::calls::audio::wav_header());
         assert_eq!(tokio::time::timeout(Duration::from_secs(1),stream.next()).await.unwrap().unwrap().unwrap().len(),640);streams.push(stream);
     }
-    for (auth,bytes,expected) in [(false,640,401),(true,640,200),(true,641,409),(true,64001,413)] {
+    for (auth,bytes,expected) in [(false,640,401),(true,640,200),(true,641,200),(true,64001,413)] {
         let mut request=HttpRequest::builder().method("POST").uri(format!("/api/call/audio/in/{id}"));if auth {request=request.header(header::COOKIE,&cookie);}
         assert_eq!(app.clone().oneshot(request.body(Body::from(vec![0;bytes])).unwrap()).await.unwrap().status(),expected);
     }
@@ -246,7 +250,7 @@ async fn real_video_snapshot_mjpeg_tokens_upgrade_and_end_contract() {
     assert_eq!(send(&app,"GET","/api/call/video/view?token=synthetic-invalid","","").await.0,404);
     let requested=send(&app,"POST","/api/call/request",&cookie,r#"{"callee_id":"synthetic-peer","srtp":"off","mic_url":"test","camera_url":"test","standby_camera_url":"test"}"#).await.2;
     let id=requested["call_id"].as_u64().unwrap() as u32;let snap_path=format!("/api/call/video/snapshot?call_id={id}");
-    let (empty_code,_,empty)=send(&app,"GET",&snap_path,&cookie,"").await;assert_eq!(empty_code,409);
+    let (empty_code,_,empty)=send(&app,"GET",&snap_path,&cookie,"").await;assert_eq!(empty_code,204);
     assert_eq!(send(&app,"GET","http://loopback.invalid/api/call/video/snapshot?call_id=-1",&cookie,"").await.0,400);
     assert_eq!(send(&app,"POST","/api/call/media",&cookie,json!({"call_id":id,"target":"accept_video"}).to_string()).await.2["error"],"chua_nghe_may");
     let mut buf=[0;4096];let (init,client)=loop {let (n,addr)=relay.recv_from(&mut buf).unwrap();if n>31&&buf[..2]==[1,0x7e]{break (buf[..n].to_vec(),addr);}};
@@ -274,7 +278,7 @@ async fn real_video_snapshot_mjpeg_tokens_upgrade_and_end_contract() {
     let extra=media.subscribe_video(token).unwrap();drop(extra);
     assert!(tokio::time::timeout(Duration::from_secs(4),streams[0].next()).await.unwrap().is_none());
     drop(streams.remove(0));
-    assert_eq!(send(&app,"GET",&snap_path,&cookie,"").await.0,409);
+    assert_eq!(send(&app,"GET",&snap_path,&cookie,"").await.0,204);
     let ending_view=app.clone().oneshot(HttpRequest::builder().uri(&view_path).body(Body::empty()).unwrap()).await.unwrap();streams.push(ending_view.into_body().into_data_stream());
     let accepted=send(&app,"POST","/api/call/media",&cookie,json!({"call_id":id,"target":"accept_video"}).to_string()).await.2;assert_eq!(accepted["ok"],true);
     let upgraded=send(&app,"POST","/api/call/upgrade_video",&cookie,json!({"call_id":id,"camera_url":"off"}).to_string()).await.2;assert_eq!(upgraded["ok"],true);
@@ -295,4 +299,273 @@ async fn real_video_snapshot_mjpeg_tokens_upgrade_and_end_contract() {
         "empty":{"code":empty_code,"body":empty},"ended":{"code":ended_code,"body":ended_snapshot},"jpeg":{"width":480,"height":360,"bytes":jpeg.len()}});
     std::fs::write("target/m5-contract.json",serde_json::to_vec(&capture).unwrap()).unwrap();
     send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
+}
+
+#[tokio::test]
+async fn b6_rest_call_no_incoming_logs_to_chung_lists_and_enforces_auth_without_leaking_secrets() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let fake = FakeZalo::spawn(Router::new().route("/api/voicecall/{*path}", get(|| async {
+        Json(call_envelope(json!({"ok": true})))
+    }))).await;
+    let root = Fixture::new();
+    session(&root);
+    let cfg = root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_INGRESS", "1")]).unwrap();
+    let app = router_with_endpoints(cfg, ZaloEndpoints::loopback(fake.addr));
+    let cookie = login_ok(&app).await;
+
+    // 1. Bảo mật & kiểm tra đường dẫn calltrace
+    assert_eq!(send(&app, "GET", "/api/calltrace/_chung", "", "").await.0, 401);
+    assert_eq!(send(&app, "GET", "/api/calltrace/not-an-id", &cookie, "").await.0, 404);
+    assert_eq!(send(&app, "GET", "/api/calltrace/..%2Fsession", &cookie, "").await.0, 404);
+
+    // 2. Thiếu auth & bearer giả -> 401, ghi _chung.log với caller=none|bearer không rò giá trị token
+    assert_eq!(send(&app, "POST", "/api/call/answer", "", "{}").await.0, 401);
+    let bearer_req = HttpRequest::builder()
+        .method("POST")
+        .uri("/api/call/answer")
+        .header(header::AUTHORIZATION, "Bearer fake-bearer-secret-999999")
+        .body(Body::from("{}"))
+        .unwrap();
+    let mut bearer_req = bearer_req;
+    bearer_req.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    assert_eq!(app.clone().oneshot(bearer_req).await.unwrap().status(), 401);
+
+    // 3. Có cookie nhưng không có cuộc đến -> 200 no_incoming_call, ghi _chung.log
+    let (code, _, ans_none) = send(&app, "POST", "/api/call/answer", &cookie, "{}").await;
+    assert_eq!((code, ans_none), (200, json!({"ok": false, "error": "no_incoming_call"})));
+
+    // 4. audio_in tới call_id không tồn tại -> 409, ghi _chung.log
+    let mut audio_req = HttpRequest::builder()
+        .method("POST")
+        .uri("/api/call/audio/in/999999")
+        .header(header::COOKIE, &cookie)
+        .body(Body::from(vec![0u8; 640]))
+        .unwrap();
+    audio_req.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    assert_eq!(app.clone().oneshot(audio_req).await.unwrap().status(), 409);
+
+    // 5. Qua HA Ingress -> caller=ingress không rò token ingress
+    let mut ing_req = HttpRequest::builder()
+        .method("POST")
+        .uri("/api/call/answer")
+        .header("X-Ingress-Path", "/api/hassio_ingress/fake_ing_tok_123456")
+        .body(Body::from("{}"))
+        .unwrap();
+    ing_req.extensions_mut().insert(ConnectInfo("172.30.32.2:50000".parse::<SocketAddr>().unwrap()));
+    assert_eq!(app.clone().oneshot(ing_req).await.unwrap().status(), 200);
+
+    // 6. Kiểm tra /api/calltrace liệt kê _chung và /api/calltrace/_chung trả nội dung sạch
+    let (code, _, listed) = send(&app, "GET", "/api/calltrace", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(listed["calls"].as_array().unwrap().iter().any(|c| c["call_id"] == "_chung"), "{listed}");
+
+    let mut read_req = HttpRequest::builder()
+        .method("GET")
+        .uri("/api/calltrace/_chung")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    read_req.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    let read_resp = app.clone().oneshot(read_req).await.unwrap();
+    assert_eq!(read_resp.status(), 200);
+    let chung_text = String::from_utf8(axum::body::to_bytes(read_resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(chung_text.contains("stage=rest_call"), "{chung_text}");
+    assert!(chung_text.contains("caller=none") && chung_text.contains("http_status=401"), "{chung_text}");
+    assert!(chung_text.contains("caller=bearer"), "{chung_text}");
+    assert!(chung_text.contains("caller=cookie") && chung_text.contains("err=no_incoming_call") && chung_text.contains("outcome=no_incoming_call"), "{chung_text}");
+    assert!(chung_text.contains("http_status=409") && chung_text.contains("err=chua_co_media"), "{chung_text}");
+    assert!(chung_text.contains("caller=ingress"), "{chung_text}");
+    for secret in ["fake-bearer-secret-999999", "fake_ing_tok_123456", "fake-cookie", cookie.as_str()] {
+        assert!(!chung_text.contains(secret), "secret `{secret}` leaked in:\n{chung_text}");
+    }
+
+    // 7. Cuộc đến bị cancel từ xa rồi bấm answer -> ghi vào <call_id>.log với outcome=call_ended
+    let server2 = FakeZalo::spawn(Router::new()
+        .route("/99101/", get({
+            let polls = Arc::new(AtomicUsize::new(0));
+            move || {
+                let polls = polls.clone();
+                async move {
+                    let idx = polls.fetch_add(1, Ordering::Relaxed);
+                    let data = if idx == 0 {
+                        call_batch()
+                    } else if idx == 1 {
+                        json!({"controls":[{"content":{"act_type":"voip","data":json!({"act":"cancel_call","callId":777}).to_string()}}]})
+                    } else {
+                        json!({"lastActionId":"done"})
+                    };
+                    Json(call_envelope(data))
+                }
+            }
+        }))
+        .route("/api/voicecall/{*path}", get(|| async { Json(call_envelope(json!({"ok":true}))) }))
+    ).await;
+    let root2 = Fixture::new();
+    write_private_atomic(&root2.0.join("session.json"), &serde_json::to_vec(&json!({
+        "uid":"fake-own","zpw_sek":"fake-cookie","zpw_enk":CALL_KEY,"device_id":"synthetic-device","client":"pc",
+        "poll_ctl_urls":[format!("http://{}/99101",server2.addr)]
+    })).unwrap()).unwrap();
+    let app2 = router_with_endpoints(root2.config(&[("ZALO_PC_WS","0")]).unwrap(), ZaloEndpoints::loopback(server2.addr));
+    let cookie2 = login_ok(&app2).await;
+    until_call(|| std::fs::read_to_string(root2.0.join("calltrace/777.log")).ok().is_some_and(|s| s.contains("stage=cancel_remote"))).await;
+    let (code, _, ans_ended) = send(&app2, "POST", "/api/call/answer", &cookie2, r#"{"call_id":777}"#).await;
+    assert_eq!((code, ans_ended), (200, json!({"ok": false, "error": "no_incoming_call"})));
+    let log_777 = std::fs::read_to_string(root2.0.join("calltrace/777.log")).unwrap();
+    assert!(log_777.contains("stage=cancel_remote"), "{log_777}");
+    assert!(log_777.contains("stage=rest_call") && log_777.contains("err=no_incoming_call") && log_777.contains("outcome=call_ended"), "{log_777}");
+    send(&app2, "POST", "/api/zalo/logout", &cookie2, "{}").await;
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b7_rest_answer_khong_chon_duoc_relay_returns_http_200_with_diag_and_preserves_auth() {
+    use crate::calls::udp::{UdpConfig, UdpMedia};
+    let vectors: Value = serde_json::from_str(include_str!("../../tests/contract/m4b-vectors.json")).unwrap();
+    let valid_token = vectors["token"].as_str().unwrap().to_owned();
+    let tok_poll = valid_token.clone();
+    let tok_alloc = valid_token.clone();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let server = FakeZalo::spawn(Router::new()
+        .route("/99101/", get(move || {
+            let polls = polls.clone();
+            let tok_poll = tok_poll.clone();
+            async move {
+                let idx = polls.fetch_add(1, Ordering::Relaxed);
+                let data = if idx == 0 {
+                    json!({"controls":[{"content":{"act_type":"voip","data":json!({
+                        "act":"request","callId":778,"callerId":"synthetic-peer","callerName":"Synthetic caller",
+                        "uidTo":0x11111111u32,"uidFrom":0x22222222u32,"session":tok_poll,
+                        "rtpAddress":"127.0.0.1:4400","rtcpAddress":"127.0.0.1:4401",
+                        "params":{"ts":crate::auth::now()*1000.0,"extendData":json!({"srtpMode":1}).to_string()}
+                    }).to_string()}}]})
+                } else {
+                    json!({"lastActionId":"synthetic-next"})
+                };
+                Json(call_envelope(data))
+            }
+        }))
+        .route("/api/voicecall/requestcall", get(move || {
+            let tok_alloc = tok_alloc.clone();
+            async move {
+                Json(call_envelope(json!({
+                    "status":0,"sessId":tok_alloc,"fromId":0x11111111u32,"toId":0x22222222u32,
+                    "servers":[{"rtpaddr":"127.0.0.1:4400","rtcpaddr":"127.0.0.1:4401"}]
+                })))
+            }
+        }))
+        .route("/api/voicecall/{*path}", get(|| async { Json(call_envelope(json!({"ok":true}))) }))
+    ).await;
+
+    let occupant = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let busy_port = occupant.local_addr().unwrap().port();
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        port: busy_port,
+        allow_loopback: true,
+        ..Default::default()
+    }));
+    let root = Fixture::new();
+    // Phiên phải có địa chỉ thăm dò điều khiển của Zalo giả: thiếu `poll_ctl_urls` thì bộ nhận cuộc gọi báo ctrl=no_endpoints và cuộc gọi 778 không bao giờ tới.
+    write_private_atomic(&root.0.join("session.json"), &serde_json::to_vec(&json!({
+        "zpw_sek":"fake-cookie","zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg==","uid":"fake-own","client":"pc","device_id":"synthetic-device",
+        "poll_ctl_urls":[format!("http://{}/99101",server.addr)]
+    })).unwrap()).unwrap();
+    let app = super::router_with_call_transport(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(server.addr), Some(media));
+
+    // Bảo mật: thiếu cookie phải 401
+    assert_eq!(send(&app, "POST", "/api/call/answer", "", r#"{"call_id":778}"#).await.0, 401);
+    assert_eq!(send(&app, "GET", "/api/calltrace/778", "", "").await.0, 401);
+
+    let cookie = login_ok(&app).await;
+    let mut seen = false;
+    for _ in 0..200 {
+        if send(&app, "GET", "/api/calls", &cookie, "").await.2["active"]["call_id"] == "778" {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen, "incoming call 778 never became active");
+
+    let (code, _, body) = send(&app, "POST", "/api/call/answer", &cookie, r#"{"call_id":778}"#).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "khong_chon_duoc_relay");
+    let diag = &body["diag"];
+    assert!(diag.is_object(), "{body}");
+    assert_eq!(diag["bind_error"], "Address in use");
+    assert_eq!(diag["probe_tx"], 0);
+    assert_eq!(diag["relay_addr_family"], json!(["v4"]));
+    assert_eq!(diag["hint"], "không mở được cổng UDP");
+
+    let trace = std::fs::read_to_string(root.0.join("calltrace/778.log")).unwrap();
+    assert!(trace.contains("stage=relay_timeout"), "{trace}");
+    assert!(trace.contains("bind_error=Address_in_use"), "{trace}");
+    assert!(trace.contains("hint=không mở được cổng UDP"), "{trace}");
+    let body_text = body.to_string();
+    let srtp_prefix = &valid_token[..30];
+    for secret in [valid_token.as_str(), srtp_prefix, "fake-cookie", CALL_KEY, "synthetic-device", "127.0.0.1:4400"] {
+        assert!(!body_text.contains(secret), "secret `{secret}` leaked in response: {body_text}");
+        assert!(!trace.contains(secret), "secret `{secret}` leaked in trace:\n{trace}");
+    }
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test]
+async fn personal_mode_router_behavior() {
+    let fake = FakeZalo::spawn(Router::new().fallback(|| async { "{}" })).await;
+    let root = Fixture::new();
+    session(&root);
+    let token = "test-token-1234567890abcdef";
+    let config = crate::config::Config::from_values(|k| match k {
+        "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+        "ZALO_PC_PERSONAL_TOKEN" => Some(token.into()),
+        "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+        "ZALO_PC_WS" => Some("0".into()),
+        _ => None,
+    }).unwrap();
+    let app = router_with_endpoints(config, ZaloEndpoints::loopback(fake.addr));
+
+    // 1. Without token:
+    let (status, _, body) = send(&app, "GET", "/api/app/status", "", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["logged_in"], false);
+    assert_eq!(body["personal_mode"], true);
+    let (status, _, body) = send(&app, "GET", "/api/settings/ha_devices", "", "").await;
+    assert_eq!((status, body), (401, json!({"error": "chua_dang_nhap_app"})));
+
+    // 2. With personal token via cookie:
+    let cookie = format!("zalo_pc_app={token}");
+    let (status, _, body) = send(&app, "GET", "/api/app/status", &cookie, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["logged_in"], true);
+    assert_eq!(body["personal_mode"], true);
+    assert_eq!(body["can_change_password"], false);
+
+    // 3. WebUI in personal mode: accessing /login redirects to /
+    let (status, headers, _) = send(&app, "GET", "/login", "", "").await;
+    assert_eq!(status, 302);
+    assert_eq!(headers.get("location").unwrap(), "/");
+
+    // 4. HA devices disabled in personal mode:
+    let (status, _, body) = send(&app, "GET", "/api/settings/ha_devices", &cookie, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"], json!({"mic":[],"speaker":[],"camera":[]}));
+
+    let (status, _, body) = send(&app, "POST", "/api/settings/ha_devices", &cookie, r#"{"mic":[]}"#).await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"], "che_do_may_ca_nhan_khong_dung_ha");
+
+    // 5. Devices in personal mode: defaults to browser
+    let (status, _, body) = send(&app, "GET", "/api/settings/devices", &cookie, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"]["mic_url"], "browser");
+    assert_eq!(body["devices"]["camera_url"], "browser");
+
+    // 6. Clean up Zalo session and confirm Zalo-scoped device routes still require a Zalo session
+    let (status, _, _) = send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+    assert_eq!(status, 200);
+    let (status, _, body) = send(&app, "GET", "/api/settings/ha_devices", &cookie, "").await;
+    assert_eq!((status, body), (401, json!({"error": "chua_dang_nhap"})));
 }

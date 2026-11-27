@@ -16,7 +16,7 @@ async function browserFixture() {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const json = (data, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(data)); };
-    const files = { "/": "static/zalo/index.html", "/ui/app.js": "static/zalo/app.js", "/ui/app.css": "static/zalo/app.css", "/ui/sse.js": "static/zalo/sse.js" };
+    const files = { "/": "static/zalo/index.html", "/ui/app.js": "static/zalo/app.js", "/ui/app.css": "static/zalo/app.css", "/ui/sse.js": "static/zalo/sse.js", "/ui/lowlat.js": "static/zalo/lowlat.js", "/ui/look.js": "static/zalo/look.js", "/ui/wallpaper.js": "static/zalo/wallpaper.js", "/ui/wallpaper-art.js": "static/zalo/wallpaper-art.js", "/ui/emoji.js": "static/zalo/emoji.js", "/ui/emoji-data.js": "static/zalo/emoji-data.js" };
     if (files[url.pathname]) {
       res.writeHead(200, { "Content-Type": url.pathname.endsWith(".js") ? "text/javascript" : url.pathname.endsWith(".css") ? "text/css" : "text/html" });
       res.end(fs.readFileSync(path.join(root, files[url.pathname]))); return;
@@ -128,7 +128,7 @@ test("groups use two to four cells, preserve custom avatars, and update all 322 
     assert.equal(await b.evaluate("document.querySelector('#msgs .who').textContent"), "Thành viên 12");
     assert.ok(await b.evaluate("!!document.querySelector('#msgs .msg.in > .av img')"));
     assert.ok(await b.evaluate("window.originalBubble === document.querySelector('#msgs .bub')"));
-    await b.evaluate("const input = document.getElementById('msg-in'); input.value = '@Thành'; input.setSelectionRange(input.value.length,input.value.length); input.dispatchEvent(new Event('input'));");
+    await b.evaluate("const input = document.getElementById('msg-in'); input.focus(); document.execCommand('insertText', false, '@Thành');");
     assert.ok(await b.evaluate("!document.getElementById('mentions').hidden && document.getElementById('mentions').textContent.includes('Thành viên')"));
     assert.ok(await b.evaluate("!!document.querySelector('#mentions img')"));
     assert.ok(b.state.calls.length >= 7);
@@ -148,6 +148,49 @@ test("groups use two to four cells, preserve custom avatars, and update all 322 
       const shot = await b.cdp("Page.captureScreenshot", { format: "png" });
       fs.writeFileSync(path.join(root, "target/avatar-qa/phone.png"), Buffer.from(shot.data, "base64"));
     }
+    assert.deepEqual(b.errors, []);
+  } finally { await b.close(); }
+});
+
+test("@All gắn thẻ mọi người trong nhóm: hiện đầu danh sách gõ \"@\" trống, chọn thì chèn đúng chữ và ghi uid=\"-1\"", async () => {
+  const b = await browserFixture();
+  try {
+    await b.evaluate("testApp.openThread(testApp.S.groups[0])");
+    await b.until("!!document.getElementById('msg-in')");
+    await b.evaluate("const input = document.getElementById('msg-in'); input.focus(); document.execCommand('insertText', false, '@');");
+    assert.ok(await b.evaluate("!document.getElementById('mentions').hidden"), "bảng gợi ý phải mở khi gõ @");
+    assert.ok(await b.evaluate("document.getElementById('mentions').querySelectorAll('button')[0].textContent.includes('Tất cả')"), "Tất cả phải là lựa chọn đầu tiên");
+    await b.evaluate("document.getElementById('mentions').querySelector('button').click()");
+    assert.equal(await b.evaluate("document.getElementById('msg-in').textContent.trim()"), "@Tất cả");
+    assert.deepEqual(await b.evaluate("testApp.S.mentions"), [{ uid: "-1", name: "Tất cả" }]);
+    // Gõ "@all" (không dấu) cũng phải khớp được "Tất cả" (so sánh không phân biệt dấu/hoa thường qua plain()).
+    await b.evaluate("testApp.clearComposer(); testApp.S.mentions = []; document.execCommand('insertText', false, '@all');");
+    assert.ok(await b.evaluate("!document.getElementById('mentions').hidden && document.getElementById('mentions').textContent.includes('Tất cả')"), "gõ 'all' vẫn khớp Tất cả");
+    assert.deepEqual(b.errors, []);
+  } finally { await b.close(); }
+});
+
+test("tin nhắn: @Tên tô màu + bấm mở hội thoại người đó; trích dẫn trả lời bấm vào cuộn tới + nháy sáng tin gốc", async () => {
+  const b = await browserFixture();
+  try {
+    await b.evaluate("testApp.openThread(testApp.S.groups[0])");
+    await b.until("!!document.getElementById('msg-in')");
+    await b.evaluate(`testApp.mergeMsgs([
+      { id: "g1", sender_id: "fake-1", text: "Tin gốc để trích dẫn", time: Date.now()/1000 - 20, kind: "text", direction: "in", is_self: false, global_msg_id: "g1" },
+      { id: "g2", sender_id: "fake-2", text: "@An Mẫu xem cái này", time: Date.now()/1000 - 10, kind: "text", direction: "in", is_self: false,
+        mentions: [{ uid: "fake-0", pos: 0, len: 7, type: 0 }],
+        reply_to: { owner: "fake-1", text: "Tin gốc để trích dẫn", global_msg_id: "g1", client_id: "" } },
+    ]); testApp.renderMsgs();`);
+    await b.until("document.querySelectorAll('#msgs .msg').length >= 2");
+    const mentionBtn = await b.evaluate("document.querySelector('#msgs button.mention')?.textContent");
+    assert.equal(mentionBtn, "@An Mẫu");
+    assert.ok(await b.evaluate("document.querySelector('#msgs .quote')?.textContent.includes('Tin gốc để trích dẫn')"), "trích dẫn phải hiện tin gốc");
+    await b.evaluate("document.querySelector('#msgs .quote').click()");
+    assert.ok(await b.evaluate('document.querySelector(\'[data-msg-id="g1"]\')?.classList.contains("flash")'), "bấm trích dẫn phải nháy sáng tin gốc");
+    // Bấm @Tên điều hướng sang hội thoại khác (làm cuối, vì nó xoá S.msgs của hội thoại đang xem).
+    await b.evaluate("document.querySelector('#msgs button.mention').click()");
+    assert.equal(await b.evaluate("testApp.S.cur.id"), "fake-0", "bấm @Tên phải mở hội thoại đúng người");
+    assert.equal(await b.evaluate("testApp.S.cur.name"), "An Mẫu");
     assert.deepEqual(b.errors, []);
   } finally { await b.close(); }
 });

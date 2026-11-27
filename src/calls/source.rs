@@ -9,6 +9,8 @@ pub enum Source {
     Test,
     File(std::fs::File),
     Network(Url),
+    /// Webcam của trình duyệt: khung JPEG do `POST /api/call/video/in/<call_id>` đẩy vào (không phải URL; không chạm mạng).
+    Browser(std::sync::Arc<super::browser_cam::BrowserFeed>),
 }
 
 fn blocked(ip: IpAddr, allow_loopback: bool) -> bool {
@@ -31,6 +33,7 @@ impl Source {
             Self::Test => Ok(Self::Test),
             Self::File(file) => file.try_clone().map(Self::File).map_err(|_| ()),
             Self::Network(url) => Ok(Self::Network(url.clone())),
+            Self::Browser(feed) => Ok(Self::Browser(feed.clone())),
         }
     }
 
@@ -68,6 +71,37 @@ fn host_ip(url: &Url) -> Option<IpAddr> {
     url.host_str()?.trim_matches(['[',']']).parse().ok()
 }
 
+/// DNS trong app: nhiều ảnh/video cùng máy CDN mở một lúc thì chỉ hỏi DNS MỘT lần (gộp truy vấn đang bay) và nhớ 60 s.
+/// Đo 27/11: dồn 30 lần tra cùng lúc trong container ⇒ 10 lần mất ≥ 5 s (DNS nội bộ bỏ rơi truy vấn dồn, glibc gửi lại sau 5 s),
+/// trong khi trước đây cắt ở 5 s ⇒ «không tới được Zalo» chập chờn khi mở khung chat nhiều ảnh.
+const DNS_TTL: Duration = Duration::from_secs(60);
+const DNS_MAX: usize = 256;
+const DNS_TIMEOUT: Duration = Duration::from_secs(12);
+type DnsCell = std::sync::Arc<tokio::sync::OnceCell<Option<Vec<IpAddr>>>>;
+static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, DnsCell)>>> = std::sync::OnceLock::new();
+
+async fn lookup_cached(host: &str) -> Option<Vec<IpAddr>> {
+    let cell = {
+        let mut map = DNS_CACHE.get_or_init(Default::default).lock().unwrap();
+        let now = std::time::Instant::now();
+        map.retain(|_, (at, cell)| cell.get().is_none() || now.duration_since(*at) < DNS_TTL);
+        if map.len() >= DNS_MAX && !map.contains_key(host) { map.retain(|_, (_, cell)| cell.get().is_none()); }
+        map.entry(host.to_owned()).or_insert_with(|| (now, DnsCell::default())).1.clone()
+    };
+    let result = cell.get_or_init(|| async {
+        match tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, 0))).await {
+            Ok(Ok(addrs)) => Some(addrs.map(|a| a.ip()).collect::<Vec<_>>()).filter(|v: &Vec<IpAddr>| !v.is_empty()),
+            Ok(Err(e)) => { eprintln!("[tai_tep] dns_loi host={host} loi={e}"); None }
+            Err(_) => { eprintln!("[tai_tep] dns_het_gio host={host}"); None }
+        }
+    }).await.clone();
+    if result.is_none() {      // lỗi không được nhớ: lần sau hỏi lại
+        let mut map = DNS_CACHE.get_or_init(Default::default).lock().unwrap();
+        if map.get(host).is_some_and(|(_, c)| std::sync::Arc::ptr_eq(c, &cell)) { map.remove(host); }
+    }
+    result
+}
+
 async fn addresses(url: &Url, allow_loopback: bool) -> Result<Vec<SocketAddr>, ()> {
     let port = match url.port_or_known_default() {
         Some(port) => port,
@@ -75,12 +109,20 @@ async fn addresses(url: &Url, allow_loopback: bool) -> Result<Vec<SocketAddr>, (
             "rtsp" => 554, "rtsps" => 322, "rtmp" => 1935, "rtmps" => 443, _ => return Err(()),
         },
     };
+    // Nhật ký chẩn đoán (chỉ tên máy + IP, không đường dẫn/token): lỗi tải tệp Zalo chập chờn 26/11 bị gộp thành một «không tới được».
+    let host = url.host_str().unwrap_or("").to_owned();
     let addrs = match host_ip(url) {
-        None => tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((url.host_str().ok_or(())?, port)))
-            .await.map_err(|_| ())?.map_err(|_| ())?.collect::<Vec<_>>(),
+        None => {
+            if host.is_empty() { return Err(()); }
+            lookup_cached(&host).await.ok_or(())?.into_iter().map(|ip| SocketAddr::new(ip, port)).collect::<Vec<_>>()
+        }
         Some(ip) => vec![SocketAddr::new(ip, port)],
     };
-    if addrs.is_empty() || addrs.iter().any(|a| blocked(a.ip(), allow_loopback)) { return Err(()); }
+    if addrs.is_empty() { eprintln!("[tai_tep] dns_rong host={host}"); return Err(()); }
+    if let Some(a) = addrs.iter().find(|a| blocked(a.ip(), allow_loopback)) {
+        eprintln!("[tai_tep] dia_chi_bi_chan host={host} ip={} (trong {} dia chi)", a.ip(), addrs.len());
+        return Err(());
+    }
     Ok(addrs)
 }
 
@@ -97,7 +139,9 @@ pub(crate) async fn http_request(url: Url, allow_loopback: bool, headers: reqwes
         .resolve_to_addrs(url.host_str().ok_or(())?, &addrs)
         .connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(10))
         .build().map_err(|_| ())?;
-    client.get(url).headers(headers).send().await.map_err(|_| ())
+    client.get(url).headers(headers).send().await.map_err(|e| {
+        eprintln!("[tai_tep] gui_loi ket_noi={} het_gio={} loi={}", e.is_connect(), e.is_timeout(), e.without_url());
+    })
 }
 
 /// Native RTSP/RTMP use an IP literal so FFmpeg cannot resolve the name a second time.
@@ -210,15 +254,20 @@ pub struct Input {
     file: Option<std::fs::File>,
     http: Option<reqwest::Response>,
     rtsp: Option<Rtsp>,
+    browser: Option<std::sync::Arc<super::browser_cam::BrowserFeed>>,
 }
 impl Input {
     pub async fn prepare(source: Source, allow_loopback: bool) -> Result<Self, ()> {
-        let mut input = Self { args: Vec::new(), test: false, file: None, http: None, rtsp: None };
+        let mut input = Self { args: Vec::new(), test: false, file: None, http: None, rtsp: None, browser: None };
         let args: &[&str] = match source {
             Source::Test => { input.test = true; &[] }
             Source::File(file) => {
                 input.file = Some(file);
                 &["-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS, "-i", "/proc/self/fd/0"]
+            }
+            Source::Browser(feed) => {
+                input.browser = Some(feed);
+                &["-protocol_whitelist", "pipe", "-f", "mjpeg", "-use_wallclock_as_timestamps", "1", "-i", "pipe:0"]
             }
             Source::Network(url) if matches!(url.scheme(), "http" | "https") => {
                 input.http = Some(http(url, allow_loopback).await?);
@@ -248,7 +297,7 @@ impl Input {
     pub fn spawn(&mut self, args: Vec<String>) -> Result<Child, ()> {
         let binary = std::env::var_os("FFMPEG_BIN").unwrap_or_else(|| "ffmpeg".into());
         let stdin = if let Some(file) = self.file.take() { Stdio::from(file) }
-            else if self.http.is_some() { Stdio::piped() } else { Stdio::null() };
+            else if self.http.is_some() || self.browser.is_some() { Stdio::piped() } else { Stdio::null() };
         Command::new(binary).args(args).env_remove("http_proxy").env_remove("https_proxy")
             .env_remove("HTTP_PROXY").env_remove("HTTPS_PROXY").stdin(stdin)
             .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|_| ())
@@ -256,6 +305,7 @@ impl Input {
 
     pub async fn feed(self, stdin: Option<ChildStdin>) -> Result<(), ()> {
         if let Some(rtsp) = self.rtsp { return rtsp.run().await; }
+        if let Some(feed) = self.browser { return feed.feed(stdin.ok_or(())?).await; }
         let Some(mut response) = self.http else { return Ok(()); };
         let mut stdin = stdin.ok_or(())?;
         while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
@@ -267,6 +317,25 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn dns_cache_gop_truy_van_dong_thoi_va_nho_ket_qua() {
+        let mut tasks = Vec::new();
+        for _ in 0..20 { tasks.push(tokio::spawn(super::lookup_cached("localhost"))); }
+        let mut results = Vec::new();
+        for t in tasks { results.push(t.await.unwrap()); }
+        assert!(results.iter().all(|r| r.as_ref().is_some_and(|v| !v.is_empty())), "mọi lời gọi đồng thời đều có địa chỉ");
+        assert!(results.windows(2).all(|w| w[0] == w[1]), "cùng một kết quả (một truy vấn chung)");
+        let map = super::DNS_CACHE.get().unwrap().lock().unwrap();
+        assert_eq!(map.keys().filter(|k| k.as_str() == "localhost").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn dns_cache_khong_nho_loi() {
+        assert!(super::lookup_cached("khong-ton-tai.invalid").await.is_none());
+        let map = super::DNS_CACHE.get().unwrap().lock().unwrap();
+        assert!(!map.contains_key("khong-ton-tai.invalid"), "lỗi DNS không được nhớ");
+    }
+
     use super::*;
 
     #[tokio::test]

@@ -9,6 +9,7 @@
 
   function createSseRecovery(options) {
     const EventSourceImpl = options.EventSource;
+    const url = options.url || "/api/events";     // KHÔNG mặc định bỏ ?account=: thiếu nó thì server coi là "mọi tài khoản" (xem app.js connectSse).
     const now = options.now || Date.now;
     const setTimer = options.setTimeout || setTimeout;
     const clearTimer = options.clearTimeout || clearTimeout;
@@ -46,7 +47,7 @@
         watchdog = null;
         if (!opened || stopped) return;
         if (isVisible() && now() - seenAt > STALE_MS) {
-          connect();
+          resume();
           return;
         }
         scheduleWatchdog();
@@ -66,7 +67,7 @@
       if (stopped || !EventSourceImpl) return;
       if (retry !== null) { clearTimer(retry); retry = null; }
       closeCurrent();
-      const es = new EventSourceImpl("/api/events");
+      const es = new EventSourceImpl(url);
       source = es;
       es.onopen = () => {
         if (source !== es || stopped) return;
@@ -105,7 +106,14 @@
       closeCurrent();
     }
 
-    return { start, resume, stop, get source() { return source; }, get connected() { return opened; } };
+    return {
+      start,
+      resume,
+      stop,
+      get source() { return source; },
+      get connected() { return opened; },
+      isStale: () => opened && (now() - seenAt > STALE_MS),
+    };
   }
 
   function bindResumeEvents(doc, win, getRecovery) {
@@ -113,10 +121,20 @@
       const recovery = getRecovery();
       if (!doc.hidden && recovery) recovery.resume();
     };
+    const wakeIfStale = () => {
+      const recovery = getRecovery();
+      if (!doc.hidden && recovery && recovery.isStale && recovery.isStale()) {
+        recovery.resume();
+      }
+    };
     doc.addEventListener("visibilitychange", resume);
     win.addEventListener("focus", resume);
     win.addEventListener("online", resume);
     win.addEventListener("pageshow", resume);
+    if (doc && typeof doc.addEventListener === "function") {
+      doc.addEventListener("pointerdown", wakeIfStale);
+      doc.addEventListener("keydown", wakeIfStale);
+    }
   }
 
   async function catchUpThread({ current, lastTime, api, mergeMsgs, loadFiles, renderMsgs }) {

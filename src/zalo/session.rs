@@ -92,6 +92,37 @@ impl Session {
 
     pub fn cookie(&self) -> &str { &self.zpw_sek }
     pub fn encryption_key(&self) -> &str { &self.zpw_enk }
+    pub fn computer_name(&self) -> &str { &self.computer }
+    pub fn apply_login_info(&mut self, config: &serde_json::Map<String, Value>) -> bool {
+        let conf = config.get("zpw_conf");
+        let msg_urls = urls(config.get("zpw_chts_new"));
+        if !msg_urls.is_empty() {
+            self.poll_msg_urls = msg_urls;
+        }
+        let ctl_urls = urls(config.get("zpw_ctrs_new"));
+        if !ctl_urls.is_empty() {
+            self.poll_ctl_urls = ctl_urls;
+        }
+        if conf.and_then(|c| c.get("lp_msg_timeout")).is_some() {
+            self.poll_msg_timeout = poll_timeout(conf, "lp_msg_timeout");
+        }
+        if conf.and_then(|c| c.get("lp_ctl_timeout")).is_some() {
+            self.poll_ctl_timeout = poll_timeout(conf, "lp_ctl_timeout");
+        }
+        if let Some(enk) = config.get("zpw_enk").map(string).filter(|s| !s.is_empty()) {
+            self.zpw_enk = enk;
+        }
+        if let Some(dkey) = config.get("dkey").filter(|v| !v.is_null() && *v != "") {
+            self.dkey = dkey.clone();
+        }
+        if let Some(map) = config.get("zpw_service_map_new").filter(|v| v.is_object()) {
+            self.service_map = map.clone();
+        }
+        if let Some(ws) = config.get("zpw_ws").filter(|v| v.is_string() || v.is_array()) {
+            self.ws_endpoint = ws.clone();
+        }
+        !self.poll_msg_urls.is_empty() || !self.poll_ctl_urls.is_empty()
+    }
     pub(crate) fn service(&self,name:&str)->Option<&str>{
         self.service_map[name].as_str().or_else(||self.service_map[name].as_array()?.first()?.as_str())
     }
@@ -179,5 +210,27 @@ mod tests {
         assert!(store.load().is_none());
         assert_eq!(fs::read(&store.0).unwrap(), bad);
         assert_eq!(live.uid_text(), "fake-uid");
+    }
+
+    #[test]
+    fn apply_login_info_updates_poll_urls_ws_and_enk_without_wiping_non_empty() {
+        let mut session: Session = serde_json::from_value(json!({
+            "uid": "u1", "zpw_sek": "fake-cookie", "client": "pc"
+        })).unwrap();
+        let empty = serde_json::Map::new();
+        assert!(!session.apply_login_info(&empty));
+
+        let info = json!({
+            "zpw_enk": "new-enk",
+            "zpw_chts_new": ["https://msg.zalo.me/99100"],
+            "zpw_ctrs_new": ["https://ctrl.zalo.me/99101"],
+            "zpw_ws": ["wss://ws1-msg.chat.zalo.me/ws"],
+            "zpw_conf": {"lp_msg_timeout": 45, "lp_ctl_timeout": 25}
+        }).as_object().unwrap().clone();
+        assert!(session.apply_login_info(&info));
+        assert_eq!(session.encryption_key(), "new-enk");
+        assert_eq!(session.poll(super::super::cursor::Channel::Msg), (&["https://msg.zalo.me/99100".into()][..], 45));
+        assert_eq!(session.poll(super::super::cursor::Channel::Ctrl), (&["https://ctrl.zalo.me/99101".into()][..], 25));
+        assert_eq!(session.ws_urls(), vec!["wss://ws1-msg.chat.zalo.me/ws".to_owned()]);
     }
 }

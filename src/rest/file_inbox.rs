@@ -102,12 +102,40 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
     let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")).filter(|_| !id.is_empty()) else { return missing_keys(); };
     let file = match lookup(&receive, thread, id).await { Ok(file) => file, Err(error) => return error };
     let Some(file) = file else { return error(StatusCode::NOT_FOUND, "tin khong co anh/video de xem"); };
+    if let Some(data) = local(&receive, file.clone()).await {
+        let mime = mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" });
+        if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
+            return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong phai anh/video/am thanh");
+        }
+        let size = data.len();
+        let mut headers = bytes_headers(mime, "inline");
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+        let data = Bytes::from(data);
+        return match range(request.headers().get(header::RANGE), size) {
+            Ok(Some((first,last))) => {
+                headers.insert(header::CONTENT_RANGE, format!("bytes {first}-{last}/{size}").parse().unwrap());
+                (StatusCode::PARTIAL_CONTENT, headers, data.slice(first..=last)).into_response()
+            }
+            Ok(None) => (headers, data).into_response(),
+            Err(()) => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response(),
+        };
+    }
     let source = file.view_url(get(&query,"thumb") == "1");
     if source.is_empty() { return error(StatusCode::NOT_FOUND, "tin khong co anh/video de xem"); }
     let fetched = match receive.file_inbox.fetch(source, request.headers().get(header::RANGE).cloned(), LOCAL_TIMEOUT).await {
         Ok(value) => value,
-        Err(err) => return error(match err { Error::Blocked => StatusCode::FORBIDDEN, Error::Upstream(400..=499) => StatusCode::NOT_FOUND,
-            _ => StatusCode::BAD_GATEWAY }, &err.message()),
+        Err(err) => {
+            eprintln!("[file_view] thread={}:{} msg_id={} loi={}", file.kind, file.thread, id, err.message());
+            let status = match err {
+                Error::Blocked => StatusCode::FORBIDDEN,
+                Error::Upstream(410) => StatusCode::GONE,
+                Error::Upstream(400..=499) => StatusCode::NOT_FOUND,
+                Error::Upstream(_) | Error::Network => StatusCode::NOT_FOUND,
+                Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                Error::Integrity | Error::Local => StatusCode::BAD_GATEWAY,
+            };
+            return error(status, &err.message());
+        }
     };
     if fetched.status == StatusCode::RANGE_NOT_SATISFIABLE {
         return (fetched.status, fetched.headers.get(header::CONTENT_RANGE).cloned().map(|value| [(header::CONTENT_RANGE,value)])
@@ -270,6 +298,7 @@ mod tests {
                 } else { ([(header::CONTENT_TYPE, "image/png")], PNG).into_response() }
             }))
             .route("/redirect", get(|| async { Redirect::temporary("/redirect-target") }))
+            .route("/expired.png", get(|| async { (StatusCode::GONE, "het han") }))
             .route("/redirect-target", get({ let hits=hits.clone(); move || { let hits=hits.clone(); async move {
                 hits.fetch_add(1, Ordering::Relaxed);
                 "unexpected"
@@ -289,16 +318,24 @@ mod tests {
             write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
         }
         let store = crate::store::Store::open(&second,"two").unwrap();
+        let uploads_dir = second.join("uploads");
+        std::fs::create_dir_all(&uploads_dir).unwrap();
+        std::fs::write(uploads_dir.join("camera_upload.png"), PNG).unwrap();
         let base = format!("http://{}",fake.addr);
         for (id, kind, name, url, size) in [
             ("doc","file","fake-tệp.txt",format!("{base}/asset"),9),
             ("picture","photo","fake.png",format!("{base}/asset.png"),PNG.len()),
+            ("expired","photo","expired.png",format!("{base}/expired.png"),7),
             ("redirect","file","redirect.bin",format!("{base}/redirect"),1),
             ("blocked","file","blocked.bin","http://169.254.169.254/fake".into(),1),
         ] {
             assert!(store.record("user","peer",&json!({"id":id,"global_msg_id":format!("global-{id}"),
                 "kind":kind,"file_name":name,"file_url":url,"file_size":size})).unwrap());
         }
+        assert!(store.record("user","peer",&json!({"id":"self-no-url","global_msg_id":"global-self-no-url",
+            "kind":"photo","is_self":true,"direction":"out","file_name":"camera.jpg","file_url":serde_json::Value::Null,"file_size":100})).unwrap());
+        assert!(store.record("user","peer",&json!({"id":"self-upload","global_msg_id":"global-self-upload",
+            "kind":"photo","is_self":true,"direction":"out","file_name":"camera_upload.png","file_url":serde_json::Value::Null,"file_size":PNG.len()})).unwrap());
         drop(store);
         let app = router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(), ZaloEndpoints::loopback(fake.addr));
         let cookie = login_ok(&app).await;
@@ -349,6 +386,13 @@ mod tests {
         assert_eq!(headers[header::CONTENT_DISPOSITION],"inline");
         assert_eq!(data,&PNG[..8]);
         assert_eq!(send(&app,"GET","/api/file/view?thread_id=peer&msg_id=picture&account=one",&cookie,"").await.0,404);
+        assert_eq!(send(&app,"GET","/api/file/view?thread_id=peer&msg_id=redirect&account=two",&cookie,"").await.0,404);
+        assert_eq!(send(&app,"GET","/api/file/view?thread_id=peer&msg_id=expired&account=two",&cookie,"").await.0,410);
+        assert_eq!(send(&app,"GET","/api/file/view?thread_id=peer&msg_id=blocked&account=two",&cookie,"").await.0,403);
+        assert_eq!(send(&app,"GET","/api/file/view?thread_id=peer&msg_id=self-no-url&account=two",&cookie,"").await.0,404);
+        // Tên tệp trong tin do người gửi đặt: không được dùng nó để đọc tệp bất kỳ trong thư mục cục bộ.
+        assert_eq!(bytes(&app,"/api/file/view?thread_id=peer&msg_id=self-upload&account=two",&cookie,"").await.0,404);
+        assert_eq!(send(&app,"POST","/api/thread/peer/seen","","{}").await.0,401);
 
         let forward = r#"{"thread_id":"peer","msg_id":"picture","to_thread_type":"group","to_thread_id":"dest"}"#;
         assert_eq!(send(&app,"POST","/api/file/forward?account=one",&cookie,forward).await.0,404);

@@ -124,7 +124,7 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,R
         "delete_message"=>{
             let msg=id(input,"msg_id")?;let cli=id(input,"cli_msg_id")?;let owner=if input.get("owner_id").is_none(){chat.own()}else{id(input,"owner_id")?};
             let only_me=match input.get("only_me"){None|Some(Value::Null)=>true,Some(Value::Bool(v))=>*v,Some(Value::String(v))=>match v.to_lowercase().as_str(){"true"|"1"|"yes"|"on"=>true,"false"|"0"|"no"|"off"=>false,_=>return Err(bad("only_me phai la bool"))},_=>return Err(bad("only_me phai la bool"))};
-            body["cliMsgId"]=json!(new_client_id().to_string());body["msgs"]=json!([{"cliMsgId":cli,"globalMsgId":msg,"ownerId":owner,"destId":thread}]);body["onlyMe"]=json!(if only_me{1}else{0});body["imei"]=json!(chat.device());
+            body["cliMsgId"]=json!(new_client_id().to_string());body["msgs"]=json!([{"cliMsgId":cli,"globalMsgId":msg,"ownerId":owner,"destId":thread}]);body["onlyMe"]=json!(if only_me{1}else{0});body["imei"]=json!(chat.device());      // Python gửi imei ở cả 1-1 lẫn nhóm (vector thật xác nhận; bản sửa «bỏ imei ở nhóm» trước đó là đọc nhầm)
         },
         "send_typing_event"=>{body["imei"]=json!(chat.device());if kind!="group"{body["destType"]=json!("USER");}},
         "quote_message"=>{
@@ -169,4 +169,15 @@ async fn seen(receive:&Arc<Receive>,kind:&str,thread:&str,ids:Vec<String>)->Resu
         (if group{"/api/group/seenv2"}else{"/api/message/seenv2"},json!({"msgInfos":infos.to_string(),"imei":receive.chat.device()}))
     };
     receive.chat.request(true,host,path,body).await.map_err(send::upstream)
+}
+
+pub(super) async fn seen_route(State(app): State<Arc<App>>, Path(id): Path<String>, request: Request) -> Response {
+    let receive = match send::receiving(&app, &request) { Ok(r) => r, Err(e) => return e };
+    let body = match send::body(request).await { Ok(v) => v, Err(e) => return e };
+    let kind = match send::kind(&body) { Ok(v) => v, Err(e) => return e };
+    let msg_ids = match ids(&body["msg_ids"]) { Ok(v) => v, Err(e) => return e };
+    match seen(&receive, kind, &id, msg_ids).await {
+        Ok(data) => Json(json!({"ok": true, "data": data})).into_response(),
+        Err(e) => e,
+    }
 }

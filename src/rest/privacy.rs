@@ -41,38 +41,48 @@ impl Gate {
     pub(super) fn lock(&mut self, token: &str) { self.unlocked.remove(&auth::digest(token)); }
 }
 
+fn has_query_token(uri: &axum::http::Uri) -> bool {
+    let mut url = reqwest::Url::parse("http://loopback.invalid/").unwrap();
+    url.set_query(uri.query());
+    url.query_pairs().any(|(k, v)| k == "token" && !v.is_empty())
+}
+
 pub(super) async fn middleware(State(app): State<Arc<App>>, request: Request, next: axum::middleware::Next) -> Response {
     let path = request.uri().path();
     // Các nhánh public của Python rẽ trước _require_app_login.
     let public = matches!(path, "/style.css" | "/ui/app.css" | "/ui/call.css" | "/api/app/autologin")
-        || path.starts_with("/fonts/") || path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/") || path == "/api/call/video/view";
+        || path.starts_with("/fonts/") || path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/")
+        || (path == "/api/call/video/view" && has_query_token(request.uri()));
+    let ingress_active = request.extensions().get::<IngressPrefix>().is_some_and(|p| p.0.is_some());
+    let tok = auth_token_with_ingress(request.headers(), ingress_active);
     let blocked = !public && app.config.pin.is_some() && !Gate::allowed(path)
-        && authenticated(&app, request.headers())
-        && !app.privacy.lock().unwrap().is_unlocked(token(request.headers()), app.config.pin_seconds, auth::now());
+        && (ingress_active || authenticated(&app, request.headers()))
+        && !app.privacy.lock().unwrap().is_unlocked(tok, app.config.pin_seconds, auth::now());
     if blocked { return error(StatusCode::LOCKED, "privacy_locked"); }
     next.run(request).await
 }
 
 pub(super) async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
-    Json(app.privacy.lock().unwrap().status(&app.config, token(&headers), auth::now())).into_response()
+    Json(app.privacy.lock().unwrap().status(&app.config, auth_token(&app, &headers), auth::now())).into_response()
 }
 
 pub(super) async fn lock(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    let tok = auth_token(&app, &headers);
     let mut gate = app.privacy.lock().unwrap();
-    gate.lock(token(&headers));
-    let mut status = gate.status(&app.config, token(&headers), auth::now()); status["ok"] = json!(true);
+    gate.lock(tok);
+    let mut status = gate.status(&app.config, tok, auth::now()); status["ok"] = json!(true);
     Json(status).into_response()
 }
 
 pub(super) async fn unlock(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     if !authenticated(&app, request.headers()) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
-    let token = token(request.headers()).to_owned();
+    let token = auth_token(&app, request.headers()).to_owned();
     let body = match super::send::body(request).await { Ok(body) => body, Err(error) => return error };
     tokio::task::spawn_blocking(move || {
         // Kiểm lại sau khi chờ blocking pool để không dùng phiên vừa bị thu hồi.
-        if !app.auth.lock().unwrap().validate(&token, &app.config.username, auth::now()) {
+        if app.ingress_prefix.is_none() && !app.auth.lock().unwrap().validate(&token, &app.config.username, auth::now()) {
             return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
         }
         let mut gate = app.privacy.lock().unwrap();

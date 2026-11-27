@@ -4,18 +4,202 @@ use serde_json::{Value,json};
 use super::{crypto,http::{ZaloEndpoints,ZaloHttp},session::Session,cursor::text};
 use crate::store::first;
 mod profiles;
+pub mod profile_names;
+pub use profile_names::{FILENAME as PROFILE_NAMES_FILE, ProfileNames, find_name as find_profile_name};
+
+pub const PLACEHOLDER_STRANGER: &str = "Người lạ";
+pub const PLACEHOLDER_USER: &str = "Người dùng Zalo";
+pub const PLACEHOLDER_GROUP: &str = "Nhóm Zalo";
+
+pub fn is_placeholder_name(name: &str) -> bool {
+    matches!(name.trim(), "" | "Tôi" | PLACEHOLDER_STRANGER | PLACEHOLDER_USER | PLACEHOLDER_GROUP)
+}
+
+pub fn is_valid_display_name(name: &str, id: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty() && trimmed != id && !is_placeholder_name(trimmed)
+}
+
+pub fn placeholder_for(kind: &str, status: &str) -> &'static str {
+    if kind == "group" || status == "group" {
+        PLACEHOLDER_GROUP
+    } else if status == "stranger" {
+        PLACEHOLDER_STRANGER
+    } else {
+        PLACEHOLDER_USER
+    }
+}
 
 struct Cache { data:Option<Value>,at:Option<Instant>,fetched:u64,init:bool,retry:Option<Instant>,backoff:u64 }
+
+#[derive(Default)]
+struct BookInner {
+    ready: bool,
+    friends: std::collections::HashMap<String, String>,
+    groups: std::collections::HashMap<String, String>,
+    profiles: std::collections::HashMap<String, String>,
+    ensurer: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
+}
+
+/// Bảng tra tên bạn/nhóm/hồ sơ và trạng thái kết bạn dùng chung trong phiên.
+#[derive(Default)]
+pub struct ContactBook(std::sync::RwLock<BookInner>);
+
+impl ContactBook {
+    pub fn ready(&self) -> bool { self.0.read().unwrap().ready }
+
+    pub fn set_ensurer(&self, ensurer: Arc<dyn Fn(&[String]) + Send + Sync>) {
+        self.0.write().unwrap().ensurer = Some(ensurer);
+    }
+
+    pub fn ensure_profiles(&self, ids: &[String]) {
+        if ids.is_empty() { return; }
+        let ensurer = self.0.read().unwrap().ensurer.clone();
+        if let Some(ensurer) = ensurer {
+            ensurer(ids);
+        }
+    }
+
+    pub fn remember_profile(&self, id: &str, name: &str) {
+        let name = name.trim();
+        if !profiles::valid_id(id) || !is_valid_display_name(name, id) { return; }
+        let mut inner = self.0.write().unwrap();
+        if inner.profiles.len() >= 10000 && !inner.profiles.contains_key(id) {
+            if let Some(oldest) = inner.profiles.keys().next().cloned() { inner.profiles.remove(&oldest); }
+        }
+        inner.profiles.insert(id.to_owned(), name.to_owned());
+    }
+
+    pub fn update_contacts(&self, data: &Value) {
+        let mut friends = std::collections::HashMap::new();
+        for row in data["friends"]["rows"].as_array().into_iter().flatten() {
+            let id = text(&row["id"]);
+            if !id.is_empty() { friends.insert(id, text(&row["name"])); }
+        }
+        let mut groups = std::collections::HashMap::new();
+        let mut top_member_names = Vec::new();
+        for row in data["groups"]["rows"].as_array().into_iter().flatten() {
+            let id = text(&row["id"]);
+            if !id.is_empty() { groups.insert(id, text(&row["name"])); }
+            for m in row["top_members"].as_array().into_iter().flatten() {
+                let mid = text(&m["id"]);
+                let mname = text(&m["name"]);
+                if profiles::valid_id(&mid) && is_valid_display_name(&mname, &mid) {
+                    top_member_names.push((mid, mname));
+                }
+            }
+        }
+        let mut inner = self.0.write().unwrap();
+        inner.ready = true;
+        inner.friends = friends;
+        inner.groups = groups;
+        for (mid, mname) in top_member_names {
+            if inner.profiles.len() >= 10000 && !inner.profiles.contains_key(&mid) { continue; }
+            inner.profiles.entry(mid).or_insert(mname);
+        }
+    }
+
+    pub fn update_profiles(&self, rows: &[Value]) {
+        let mut inner = self.0.write().unwrap();
+        for row in rows {
+            let id = text(&row["id"]);
+            let name = text(&row["name"]);
+            if profiles::valid_id(&id) && is_valid_display_name(&name, &id) {
+                if inner.profiles.len() >= 10000 && !inner.profiles.contains_key(&id) {
+                    if let Some(oldest) = inner.profiles.keys().next().cloned() { inner.profiles.remove(&oldest); }
+                }
+                inner.profiles.insert(id, name);
+            }
+        }
+    }
+
+    pub fn contact_status(&self, kind: &str, id: &str, own: &str) -> &'static str {
+        if kind == "group" { return "group"; }
+        if id.is_empty() { return "unknown"; }
+        let inner = self.0.read().unwrap();
+        if !inner.ready { return "unknown"; }
+        if id == own || inner.friends.contains_key(id) { "friend" } else { "stranger" }
+    }
+
+    pub fn friend_ids(&self) -> Option<std::collections::HashSet<String>> {
+        let inner = self.0.read().unwrap();
+        if !inner.ready { return None; }
+        Some(inner.friends.keys().cloned().collect())
+    }
+
+    pub fn has_known_name(&self, kind: &str, id: &str) -> bool {
+        self.name(kind, id).is_some()
+    }
+
+    pub fn name(&self, kind: &str, id: &str) -> Option<String> {
+        if id.is_empty() { return None; }
+        let inner = self.0.read().unwrap();
+        if kind == "group" {
+            return inner.groups.get(id).filter(|s| is_valid_display_name(s, id)).cloned();
+        }
+        inner.friends.get(id)
+            .or_else(|| inner.profiles.get(id))
+            .filter(|s| is_valid_display_name(s, id))
+            .cloned()
+    }
+
+    pub fn display_name(&self, kind: &str, id: &str, own: &str, candidate: &str) -> String {
+        if is_valid_display_name(candidate, id) {
+            return candidate.trim().to_owned();
+        }
+        if let Some(name) = self.name(kind, id) {
+            return name;
+        }
+        let status = self.contact_status(kind, id, own);
+        if kind != "group" && !id.is_empty() && id != own && id != "0" {
+            self.ensure_profiles(&[id.to_owned()]);
+        }
+        placeholder_for(kind, status).to_owned()
+    }
+}
+
 pub struct Contacts {
     http:Arc<ZaloHttp>, endpoints:ZaloEndpoints, session:Session, identity:(i64,i64),cache:tokio::sync::Mutex<Cache>,
     profiles:tokio::sync::Mutex<profiles::ProfileCache>,
+    book:Arc<ContactBook>,
 }
 #[derive(Debug)]
 pub enum Error { RateLimited(u64),Upstream }
 
 impl Contacts {
     pub fn new(http:Arc<ZaloHttp>,endpoints:ZaloEndpoints,session:Session,identity:(i64,i64))->Self {
-        Self {http,endpoints,session,identity,cache:tokio::sync::Mutex::new(Cache {data:None,at:None,fetched:0,init:true,retry:None,backoff:60}),profiles:Default::default()}
+        Self {http,endpoints,session,identity,cache:tokio::sync::Mutex::new(Cache {data:None,at:None,fetched:0,init:true,retry:None,backoff:60}),profiles:Default::default(),book:Arc::default()}
+    }
+    pub fn book(&self)->Arc<ContactBook> { self.book.clone() }
+    pub async fn fetch_profile_v2(&self, uid: &str) -> Result<String, String> {
+        let uid = uid.trim();
+        if !profiles::valid_id(uid) { return Ok(String::new()); }
+        let ver = if uid.contains('_') { uid.to_owned() } else { format!("{uid}_0") };
+        let url = self.url("https://profile-wpa.zalo.me", "/api/social/friend/getprofiles/v2")
+            .map_err(|_| "url_loi".to_owned())?;
+        let body = json!({
+            "phonebook_version": 0,
+            "friend_pversion_map": [ver],
+            "avatar_size": 160,
+            "language": "vi",
+            "show_online_status": 1,
+            "imei": self.session.device_id
+        });
+        let raw = tokio::time::timeout(Duration::from_secs(10), self.request(url, Some(body)))
+            .await
+            .map_err(|_| "timeout".to_owned())?
+            .map_err(|_| "upstream".to_owned())?;
+        Ok(profile_names::find_name(&raw, uid))
+    }
+    pub fn profile_lookup_v2(self: &Arc<Self>) -> profile_names::LookupFn {
+        let weak = Arc::downgrade(self);
+        Arc::new(move |uid: String| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(contacts) = weak.upgrade() else { return Err("dropped".into()); };
+                contacts.fetch_profile_v2(&uid).await
+            })
+        })
     }
     fn url(&self,host:&str,path:&str)->Result<Url,Error> {
         let mut url=self.endpoints.service_url(host,path).map_err(|_|Error::Upstream)?;
@@ -57,7 +241,7 @@ impl Contacts {
             return Err(Error::RateLimited(retry));
         }
         match self.fetch(cache.init).await {
-            Ok(data)=>{cache.data=Some(data.clone());cache.at=Some(Instant::now());cache.fetched=crate::auth::now() as u64;cache.init=false;cache.retry=None;cache.backoff=60;
+            Ok(data)=>{self.book.update_contacts(&data);cache.data=Some(data.clone());cache.at=Some(Instant::now());cache.fetched=crate::auth::now() as u64;cache.init=false;cache.retry=None;cache.backoff=60;
                 Ok(metadata(data,false,cache.fetched,cache.at,0,false))}
             Err(error)=>{
                 let limited=matches!(error,Error::RateLimited(_));let wait=if limited{cache.backoff}else{0};

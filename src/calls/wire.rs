@@ -1,6 +1,7 @@
 //! Relay wire format, written against the patched Python transport.
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(test)] use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use super::CallRole;
 
 pub fn address(raw: &str) -> Option<SocketAddr> {
@@ -36,7 +37,8 @@ pub fn public_address(addr: SocketAddr) -> bool {
 pub fn token(raw: &str) -> bool {
     (100..=400).contains(&raw.len()) && raw.len() % 4 != 1
         && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && URL_SAFE_NO_PAD.decode(raw).is_ok()
+    // KHÔNG giải mã base64 nghiêm ngặt: token thật của Zalo (154 ký tự) thường có bit thừa ở ký tự cuối nên giải mã chặt từ chối hết,
+    // làm mọi cuộc gọi hỏng ngay ở media_start (Python `is_token_string` cũng chỉ xét độ dài + bảng ký tự; token gửi đi là chuỗi ASCII nguyên văn).
 }
 pub fn init(ssrc: u32, command: u16, call: u32, peer: u32, token: &str) -> Vec<u8> {
     let mut p = vec![0;31]; p[0]=1;p[1]=0x7e;
@@ -130,22 +132,282 @@ pub fn rtp_payload(p:&[u8])->Option<&[u8]> {
     if p[0]&32!=0 {let pad=usize::from(*p.last()?);if pad==0||pad>=end-header{return None;}end-=pad;}
     (end>header).then_some(&p[header..end])
 }
-pub fn rtcp(ssrc:u32, timestamp:u32, packets:u32, octets:u32, session:[u8;4], now:f64, bye:bool)->Vec<u8> {
-    let mut p=vec![5];p.extend(session);p.extend([0x80,200,0,6]);p.extend(ssrc.to_be_bytes());
-    p.extend(((now as u64+2208988800) as u32).to_be_bytes());p.extend(((now.fract()*4294967296.0) as u32).to_be_bytes());
-    p.extend(timestamp.to_be_bytes());p.extend(packets.to_be_bytes());p.extend(octets.to_be_bytes());
-    p.extend([0x81,202,0,2]);p.extend(ssrc.to_be_bytes());p.extend([1,0,0,0]);
-    if bye {p.extend([0x81,203,0,1]);p.extend(ssrc.to_be_bytes());}p
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportBlock {
+    pub ssrc: u32,
+    pub fraction: u8,
+    pub cum_lost: i32,
+    pub ext_high: u32,
+    pub jitter: u32,
+    pub lsr: u32,
+    pub dlsr: u32,
 }
+
+/// RFC 3550 RX stats (loss, jitter, LSR/DLSR), ported from Python udp_transport.RxStats.
+pub struct RxStats {
+    clock_hz: u32,
+    pub ssrc: u32,
+    pub started: bool,
+    pub base_seq: u32,
+    pub max_seq: u16,
+    pub cycles: u64,
+    pub received: u64,
+    expected_prior: u64,
+    received_prior: u64,
+    pub jitter: f64,
+    transit: Option<f64>,
+    pub lsr: u32,
+    lsr_at: Option<f64>,
+    seen: VecDeque<u64>,
+    seen_set: HashSet<u64>,
+}
+
+impl RxStats {
+    pub fn new(clock_hz: u32) -> Self {
+        Self {
+            clock_hz,
+            ssrc: 0,
+            started: false,
+            base_seq: 0,
+            max_seq: 0,
+            cycles: 0,
+            received: 0,
+            expected_prior: 0,
+            received_prior: 0,
+            jitter: 0.0,
+            transit: None,
+            lsr: 0,
+            lsr_at: None,
+            seen: VecDeque::with_capacity(512),
+            seen_set: HashSet::with_capacity(512),
+        }
+    }
+
+    pub fn on_packet(&mut self, seq: u16, ts: u32, ssrc: u32, now_ms: f64) {
+        if !self.started {
+            self.started = true;
+            self.ssrc = ssrc;
+            self.base_seq = u32::from(seq);
+            self.max_seq = seq;
+        } else {
+            let d = seq.wrapping_sub(self.max_seq);
+            if d != 0 && d < 0x8000 {
+                if seq < self.max_seq {
+                    self.cycles += 0x1_0000;
+                }
+                self.max_seq = seq;
+            }
+        }
+        let ext = self.cycles + u64::from(seq);
+        if self.seen_set.contains(&ext) {
+            return;
+        }
+        if self.seen.len() == 512 {
+            if let Some(old) = self.seen.pop_front() {
+                self.seen_set.remove(&old);
+            }
+        }
+        self.seen.push_back(ext);
+        self.seen_set.insert(ext);
+        self.received += 1;
+        let transit = now_ms * f64::from(self.clock_hz) / 1000.0 - f64::from(ts);
+        if let Some(prev) = self.transit {
+            self.jitter += ((transit - prev).abs() - self.jitter) / 16.0;
+        }
+        self.transit = Some(transit);
+    }
+
+    pub fn on_sr_middle_ntp(&mut self, mid: u32, now_ms: f64) {
+        self.lsr = mid;
+        self.lsr_at = Some(now_ms);
+    }
+
+    pub fn block(&mut self, now_ms: f64) -> Option<ReportBlock> {
+        if !self.started {
+            return None;
+        }
+        let ext_high = self.cycles + u64::from(self.max_seq);
+        let expected = ext_high + 1 - u64::from(self.base_seq);
+        let lost = expected as i64 - self.received as i64;
+        let exp_int = expected.saturating_sub(self.expected_prior);
+        let rec_int = self.received.saturating_sub(self.received_prior);
+        self.expected_prior = expected;
+        self.received_prior = self.received;
+        let lost_int = exp_int as i64 - rec_int as i64;
+        let frac = if exp_int == 0 || lost_int <= 0 {
+            0u8
+        } else {
+            ((lost_int as u64 * 256) / exp_int).min(255) as u8
+        };
+        let cum_lost = lost.clamp(-0x80_0000, 0x7f_ffff) as i32;
+        let dlsr = self.lsr_at.map_or(0, |at| {
+            let delta = (now_ms - at).max(0.0) * 65536.0 / 1000.0;
+            (delta as u64) as u32
+        });
+        Some(ReportBlock {
+            ssrc: self.ssrc,
+            fraction: frac,
+            cum_lost,
+            ext_high: ext_high as u32,
+            jitter: self.jitter.round().max(0.0) as u32,
+            lsr: self.lsr,
+            dlsr,
+        })
+    }
+}
+
+fn seq_diff(a: u16, b: u16) -> i32 {
+    let d = a.wrapping_sub(b);
+    if d >= 0x8000 { i32::from(d) - 0x1_0000 } else { i32::from(d) }
+}
+
+/// Minimal in-order RTP jitter buffer, ported from Python udp_transport.JitterBuffer.
+pub struct JitterBuffer<T> {
+    max_size: usize,
+    buf: HashMap<u16, T>,
+    expected: Option<u16>,
+    pub dropped_late: u32,
+    pub reordered: u32,
+}
+
+impl<T> JitterBuffer<T> {
+    pub fn new(max_size: usize) -> Self {
+        Self {
+            max_size: max_size.max(1),
+            buf: HashMap::new(),
+            expected: None,
+            dropped_late: 0,
+            reordered: 0,
+        }
+    }
+
+    pub fn push(&mut self, seq: u16, item: T) -> Vec<T> {
+        let exp = *self.expected.get_or_insert(seq);
+        if seq_diff(seq, exp) < 0 {
+            self.dropped_late = self.dropped_late.saturating_add(1);
+            return Vec::new();
+        }
+        if self.buf.contains_key(&seq) {
+            return Vec::new();
+        }
+        if seq != exp {
+            self.reordered = self.reordered.saturating_add(1);
+        }
+        self.buf.insert(seq, item);
+        let mut ready = Vec::new();
+        while let Some(cur) = self.expected {
+            let Some(frame) = self.buf.remove(&cur) else { break; };
+            ready.push(frame);
+            self.expected = Some(cur.wrapping_add(1));
+        }
+        while self.buf.len() > self.max_size {
+            let base = self.expected.unwrap_or(0);
+            let Some(lowest) = self.buf.keys().copied().min_by_key(|&s| seq_diff(s, base)) else { break; };
+            if let Some(frame) = self.buf.remove(&lowest) {
+                ready.push(frame);
+            }
+            self.expected = Some(lowest.wrapping_add(1));
+            while let Some(cur) = self.expected {
+                let Some(frame) = self.buf.remove(&cur) else { break; };
+                ready.push(frame);
+                self.expected = Some(cur.wrapping_add(1));
+            }
+        }
+        ready
+    }
+}
+
+pub fn rtcp(ssrc:u32, timestamp:u32, packets:u32, octets:u32, session:[u8;4], now:f64, bye:bool)->Vec<u8> {
+    rtcp_with_report(ssrc, timestamp, packets, octets, session, now, bye, None, None, 0, 0, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rtcp_with_report(
+    ssrc: u32,
+    timestamp: u32,
+    packets: u32,
+    octets: u32,
+    session: [u8; 4],
+    now: f64,
+    bye: bool,
+    block: Option<ReportBlock>,
+    peer_ssrc: Option<u32>,
+    highest_seq: u16,
+    last_sr_mid: u32,
+    dlsr: u32,
+) -> Vec<u8> {
+    let rc: u8 = if block.is_some() || peer_ssrc.is_some() { 1 } else { 0 };
+    let len_words: u16 = if rc == 1 { 12 } else { 6 };
+    let ntp_sec = (now as u64 + 2_208_988_800) as u32;
+    let ntp_frac = (now.fract() * 4_294_967_296.0) as u32;
+    let mut p = vec![5];
+    p.extend(session);
+    p.extend([0x80 | rc, 200]);
+    p.extend(len_words.to_be_bytes());
+    p.extend(ssrc.to_be_bytes());
+    p.extend(ntp_sec.to_be_bytes());
+    p.extend(ntp_frac.to_be_bytes());
+    p.extend(timestamp.to_be_bytes());
+    p.extend(packets.to_be_bytes());
+    p.extend(octets.to_be_bytes());
+    if let Some(b) = block {
+        p.extend(b.ssrc.to_be_bytes());
+        p.push(b.fraction);
+        p.extend(&b.cum_lost.to_be_bytes()[1..4]);
+        p.extend(b.ext_high.to_be_bytes());
+        p.extend(b.jitter.to_be_bytes());
+        p.extend(b.lsr.to_be_bytes());
+        p.extend(b.dlsr.to_be_bytes());
+    } else if let Some(peer) = peer_ssrc {
+        let mid_now = ((ntp_sec & 0xFFFF) << 16) | (ntp_frac >> 16);
+        let (lsr, dl) = if last_sr_mid != 0 {
+            (last_sr_mid, dlsr.max(65))
+        } else {
+            (mid_now.wrapping_sub(1638), 1638)
+        };
+        p.extend(peer.to_be_bytes());
+        p.extend(0u32.to_be_bytes());
+        p.extend(u32::from(highest_seq).to_be_bytes());
+        p.extend(10u32.to_be_bytes());
+        p.extend(lsr.to_be_bytes());
+        p.extend(dl.to_be_bytes());
+    }
+    p.extend([0x81, 202, 0, 2]);
+    p.extend(ssrc.to_be_bytes());
+    p.extend([1, 0, 0, 0]);
+    if bye {
+        p.extend([0x81, 203, 0, 1]);
+        p.extend(ssrc.to_be_bytes());
+    }
+    p
+}
+
+pub fn parse_sr_middle_ntp(mut p: &[u8]) -> Option<u32> {
+    while p.len() >= 4 {
+        if p[0] >> 6 != 2 { return None; }
+        let n = (usize::from(u16::from_be_bytes([p[2], p[3]])) + 1) * 4;
+        if n == 0 || n > p.len() { return None; }
+        if p[1] == 200 && n >= 16 {
+            let sec = u32::from_be_bytes(p[8..12].try_into().ok()?);
+            let frac = u32::from_be_bytes(p[12..16].try_into().ok()?);
+            return Some(((sec & 0xFFFF) << 16) | (frac >> 16));
+        }
+        p = &p[n..];
+    }
+    None
+}
+
 /// Validate the entire compound before treating any SSRC as peer evidence.
 pub fn parse_rtcp(mut p:&[u8], own:u32)->Option<(u32,bool)> {
     let mut peer=None;let mut bye=false;
     while !p.is_empty() {
-        if p.len()<8 || p[0]>>6!=2 || !(200..=206).contains(&p[1]) {return None;}
+        if p.len()<4 || p[0]>>6!=2 || !(200..=207).contains(&p[1]) {return None;}
         let n=(u16::from_be_bytes([p[2],p[3]]) as usize+1)*4;
-        if n<8 || n>p.len(){return None;}
-        let id=u32::from_be_bytes(p[4..8].try_into().ok()?);
+        if n<4 || n>p.len(){return None;}
         let count=(p[0]&31) as usize;
+        if matches!(p[1],202|203) && count==0 && n==4 {p=&p[n..];continue;}
+        if n<8 {return None;}
+        let id=u32::from_be_bytes(p[4..8].try_into().ok()?);
         if (p[1]==200 && n<28+24*count)||(p[1]==201 && n<8+24*count)
             ||(p[1]==203 && n<4+4*count){return None;}
         if id!=own {peer=Some(id);bye|=p[1]==203;}p=&p[n..];
@@ -270,6 +532,72 @@ mod tests {
             assert!(!public_address(s.parse().unwrap()),"{s}");
         }
         assert!(public_address("8.8.8.8:4200".parse().unwrap()));
-        assert!(token(&URL_SAFE_NO_PAD.encode([42;115])));assert!(!token(&"x".repeat(101)));assert!(!token("short"));
+        assert!(token(&URL_SAFE_NO_PAD.encode([42;115])));
+        // Token thật: 154 ký tự, ký tự cuối có bit thừa khác 0 (không «chuẩn») — phải được chấp nhận như bản Python.
+        let mut real="A".repeat(153);real.push('B');assert_eq!(real.len(),154);assert!(URL_SAFE_NO_PAD.decode(&real).is_err(),"giả định của test: giải mã chặt từ chối");assert!(token(&real));
+        assert!(!token(&"A".repeat(101)),"độ dài ≡ 1 (mod 4) vẫn bị loại");assert!(!token(&format!("{}+",&"A".repeat(120))),"ký tự ngoài bảng base64url vẫn bị loại");assert!(!token(&"x".repeat(101)));assert!(!token("short"));
+    }
+
+    #[test]
+    fn rtcp_sr_with_receiver_report_rx_stats_lsr_dlsr_and_xr_sdes4_parsing() {
+        let mut rx = RxStats::new(16000);
+        rx.on_packet(100, 1600, 0x22222222, 1000.0);
+        rx.on_packet(102, 2240, 0x22222222, 1040.0);
+        rx.on_packet(102, 2240, 0x22222222, 1045.0);
+        rx.on_packet(103, 2560, 0x22222222, 1065.0);
+        rx.on_sr_middle_ntp(0x12345678, 1050.0);
+        let blk = rx.block(1150.0).unwrap();
+        assert_eq!((blk.ssrc, blk.ext_high, blk.cum_lost, blk.fraction, blk.lsr), (0x22222222, 103, 1, 64, 0x12345678));
+        assert_eq!(blk.dlsr, (0.1 * 65536.0) as u32);
+        assert!(blk.jitter > 0);
+
+        let pkt = rtcp_with_report(0x11111111, 640, 4, 48, [0xaa, 0xbb, 0xcc, 0xdd], 1700000000.25, false, Some(blk), Some(0x22222222), 103, 0, 0);
+        assert_eq!(pkt.len(), 69);
+        assert_eq!(&pkt[5..9], &[0x81, 200, 0, 12]);
+        assert_eq!(&pkt[33..37], &0x22222222u32.to_be_bytes());
+        assert_eq!(pkt[37], 64);
+        assert_eq!(&pkt[38..41], &[0, 0, 1]);
+        assert_eq!(&pkt[49..53], &0x12345678u32.to_be_bytes());
+        assert_eq!(parse_sr_middle_ntp(&pkt[5..]), Some(((0xe8fe6f80u32 & 0xFFFF) << 16) | (0x40000000u32 >> 16)));
+
+        let fallback_rr = rtcp_with_report(0x11111111, 320, 1, 10, [1; 4], 1700000000.25, false, None, Some(0x22222222), 77, 0, 0);
+        assert_eq!(fallback_rr.len(), 69);
+        assert_eq!(fallback_rr[5], 0x81);
+        assert_eq!(&fallback_rr[53..57], &1638u32.to_be_bytes());
+
+        // Compound containing RR + 4-byte empty SDES + RTCP XR (PT 207)
+        let mut compound = vec![0x80, 201, 0, 1];
+        compound.extend(0x22222222u32.to_be_bytes());
+        compound.extend([0x80, 202, 0, 0]);
+        compound.extend([0x80, 207, 0, 1]);
+        compound.extend(0x22222222u32.to_be_bytes());
+        assert_eq!(parse_rtcp(&compound, 0x11111111), Some((0x22222222, false)));
+    }
+
+    #[test]
+    fn jitter_buffer_reorders_drops_late_wraps_and_releases_on_overflow() {
+        let mut jb = JitterBuffer::new(8);
+        assert_eq!(jb.push(1, "a"), vec!["a"]);
+        assert!(jb.push(3, "c").is_empty());
+        assert_eq!(jb.push(2, "b"), vec!["b", "c"]);
+        assert!(jb.push(1, "late").is_empty());
+        assert!(jb.push(3, "dup").is_empty());
+        // Theo bản Python gốc: gói 3 đã giải phóng nên bản trùng đến sau cũng tính là trễ.
+        assert_eq!((jb.dropped_late, jb.reordered), (2, 1));
+
+        // Wraparound 65535 -> 0 -> 1
+        let mut wrap = JitterBuffer::new(4);
+        assert_eq!(wrap.push(65535, 1), vec![1]);
+        assert!(wrap.push(1, 3).is_empty());
+        assert_eq!(wrap.push(0, 2), vec![2, 3]);
+
+        // Overflow max_size=8 drains lowest buffered seq and contiguous chain
+        let mut ov = JitterBuffer::new(8);
+        assert_eq!(ov.push(3, 3u16), vec![3]);
+        let mut out = Vec::new();
+        for s in 5..14u16 {
+            out = ov.push(s, s);
+        }
+        assert_eq!(out, (5..14).collect::<Vec<u16>>());
     }
 }

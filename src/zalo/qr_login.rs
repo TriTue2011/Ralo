@@ -119,6 +119,17 @@ impl From<crypto::Error> for Error {
     fn from(error: crypto::Error) -> Self { Self::Crypto(error) }
 }
 
+impl Error {
+    pub fn is_auth_error(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus(_, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                | Self::Code(_, Some(600 | 102))
+                | Self::Crypto(crypto::Error::Outer(Some(600 | 102)) | crypto::Error::Inner(Some(600 | 102)))
+        )
+    }
+}
+
 pub struct LoginResult {
     pub options: LoginOptions,
     pub grant: Value,
@@ -295,16 +306,48 @@ impl Flow<'_> {
     }
 
     async fn login_info(&self) -> Result<serde_json::Map<String, Value>, Error> {
-        let params = [("imei", json!(self.options.device_id)), ("computer_name", json!(self.options.computer)),
-            ("language", json!("vi")), ("ts", json!(now_ms()))];
-        let (envelope, payload) = self.request("getlogininfo", "/api/login/getLoginInfo", &params,
-            self.options.cipher_key.as_deref(), 30).await?;
-        let mut data = envelope.decode(&payload)?;
-        let data = data.as_object_mut().ok_or(Error::Protocol("getLoginInfo_thieu_data"))?;
-        let mut config = data.remove("config").and_then(|value| value.as_object().cloned()).unwrap_or_default();
-        config.extend(std::mem::take(data));
-        Ok(config)
+        fetch_login_info(
+            self.endpoints,
+            &self.http,
+            self.options.identity,
+            &self.options.device_id,
+            &self.options.computer,
+            self.options.cipher_key.as_deref(),
+        ).await
     }
+}
+
+pub async fn fetch_login_info(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    identity: (i64, i64),
+    device_id: &str,
+    computer: &str,
+    cipher_key: Option<&[u8]>,
+) -> Result<serde_json::Map<String, Value>, Error> {
+    let params = [
+        ("imei", json!(device_id)),
+        ("computer_name", json!(computer)),
+        ("language", json!("vi")),
+        ("ts", json!(now_ms())),
+    ];
+    let envelope = crypto::envelope(
+        "getlogininfo",
+        &params,
+        identity,
+        cipher_key.map(|k| (k, device_id, now_ms())),
+    )?;
+    let (status, payload) = http
+        .get_json(endpoints.auth_url("/api/login/getLoginInfo", &envelope.query), Duration::from_secs(30))
+        .await?;
+    if status != StatusCode::OK {
+        return Err(Error::HttpStatus("getlogininfo", status));
+    }
+    let mut data = envelope.decode(&payload)?;
+    let data = data.as_object_mut().ok_or(Error::Protocol("getLoginInfo_thieu_data"))?;
+    let mut config = data.remove("config").and_then(|value| value.as_object().cloned()).unwrap_or_default();
+    config.extend(std::mem::take(data));
+    Ok(config)
 }
 
 pub async fn login(endpoints: &ZaloEndpoints, options: LoginOptions,

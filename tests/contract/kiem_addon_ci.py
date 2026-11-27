@@ -9,7 +9,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED_WORKFLOWS = {"addon.yml", "ci.yml", "image.yml", "macos.yml", "release.yml"}
+EXPECTED_WORKFLOWS = {"addon.yml", "auto-release.yml", "ci.yml", "image.yml", "macos.yml", "release.yml"}
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -82,7 +82,7 @@ def check_addon(cargo_ver: str, src_vars: set[str]) -> dict:
     assert str(cfg["version"]) == cargo_ver, f"addon version {cfg['version']} != Cargo.toml {cargo_ver}"
     assert re.fullmatch(r"[a-z0-9_]+", cfg["slug"]), f"slug không hợp lệ: {cfg['slug']}"
     assert {"amd64", "aarch64"}.issubset(set(cfg["arch"])), f"arch thiếu amd64/aarch64: {cfg['arch']}"
-    assert cfg["image"] == "ghcr.io/tritue2011/zalo-rs", f"image không khớp: {cfg['image']}"
+    assert cfg["image"] == "ghcr.io/tritue2011/zalo-rs-loader", f"image không khớp: {cfg['image']}"
     assert "8080/tcp" in cfg["ports"], "ports thiếu 8080/tcp"
     map_entries = {str(item).split(":", 1)[0] for item in cfg["map"]}
     assert "data" in map_entries, f"map thiếu data: {cfg['map']}"
@@ -93,6 +93,13 @@ def check_addon(cargo_ver: str, src_vars: set[str]) -> dict:
     assert set(options.keys()) == set(schema.keys()), (
         f"options và schema lệch khoá: {set(options) ^ set(schema)}"
     )
+    assert options.get("github_token") == "", "options.github_token phải mặc định chuỗi rỗng"
+    assert schema.get("github_token") == "password(20,255)", (
+        f"schema.github_token phải là password(20,255): {schema.get('github_token')}"
+    )
+    assert options.get("app_version") == "", "options.app_version phải mặc định chuỗi rỗng"
+    assert schema.get("app_version") == "str?", f"schema.app_version phải là str?: {schema.get('app_version')}"
+    loader_only_opts = {"github_token", "app_version"}
 
     entrypoint_text = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
     mapped = {}
@@ -101,8 +108,8 @@ def check_addon(cargo_ver: str, src_vars: set[str]) -> dict:
     if 'has("p2p")' in entrypoint_text and "ZALO_PC_P2P" in entrypoint_text:
         mapped["p2p"] = "ZALO_PC_P2P"
 
-    assert set(mapped.keys()) == set(options.keys()), (
-        f"entrypoint.sh ánh xạ {set(mapped)} khác options {set(options)}"
+    assert set(mapped.keys()) | loader_only_opts == set(options.keys()), (
+        f"entrypoint.sh ánh xạ {set(mapped)} + loader {loader_only_opts} khác options {set(options)}"
     )
     exported_vars = set(re.findall(r'\b(ZALO_PC_[A-Z0-9_]+)\b', entrypoint_text)) - {"ZALO_PC_OPTIONS_FILE"}
     missing_in_src = exported_vars - src_vars
@@ -110,8 +117,12 @@ def check_addon(cargo_ver: str, src_vars: set[str]) -> dict:
 
     readme_addon = (addon_dir / "README.md").read_text(encoding="utf-8")
     docs_addon = (addon_dir / "DOCS.md").read_text(encoding="utf-8")
+    changelog_addon = (addon_dir / "CHANGELOG.md").read_text(encoding="utf-8")
     assert len(readme_addon.strip()) > 50, "addon/zalo-rs/README.md quá ngắn hoặc rỗng"
     assert len(docs_addon.strip()) > 100, "addon/zalo-rs/DOCS.md quá ngắn hoặc rỗng"
+    assert len(changelog_addon.strip()) > 50, "addon/zalo-rs/CHANGELOG.md quá ngắn hoặc rỗng"
+    for opt in loader_only_opts:
+        assert f"`{opt}`" in docs_addon, f"DOCS.md thiếu mô tả tuỳ chọn {opt}"
     for opt, env_var in mapped.items():
         assert f"`{opt}`" in docs_addon, f"DOCS.md thiếu mô tả tuỳ chọn {opt}"
         assert f"`{env_var}`" in docs_addon, f"DOCS.md thiếu biến môi trường {env_var}"
@@ -131,9 +142,17 @@ def check_dockerfile() -> None:
     text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     stages = re.findall(r"^FROM\s+\S+(?:\s+AS\s+(\S+))?", text, re.M)
     assert len(stages) >= 2, f"Dockerfile phải là multi-stage, thấy {len(stages)} stage"
+    # Tiến trình CUỐI CÙNG phải KHÔNG chạy bằng root. Hai cách được chấp nhận: (1) lệnh USER không phải root; (2) như bản Python — khởi động bằng root
+    # để chown thư mục dữ liệu (ổ gắn từ máy chủ, options.json của add-on) rồi entrypoint HẠ QUYỀN bằng setpriv xuống uid không phải 0 trước khi exec.
     user_matches = re.findall(r"^USER\s+(\S+)", text, re.M)
-    assert user_matches, "Dockerfile thiếu lệnh USER không phải root"
-    assert user_matches[-1].split(":")[0] not in ("root", "0"), f"USER cuối cùng vẫn là root: {user_matches[-1]}"
+    if user_matches:
+        assert user_matches[-1].split(":")[0] not in ("root", "0"), f"USER cuối cùng vẫn là root: {user_matches[-1]}"
+    else:
+        entry = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        drop = re.search(r"exec\s+setpriv\s+--reuid=(\d+)\s+--regid=(\d+)\s+--clear-groups\b", entry)
+        assert drop, "Dockerfile không có USER và entrypoint không hạ quyền bằng setpriv --reuid/--regid/--clear-groups"
+        assert int(drop.group(1)) != 0 and int(drop.group(2)) != 0, "entrypoint hạ quyền xuống uid/gid 0"
+        assert "util-linux" in text, "Dockerfile phải cài util-linux (có setpriv) để entrypoint hạ quyền"
     assert re.search(r"^VOLUME\b", text, re.M), "Dockerfile thiếu VOLUME"
     assert re.search(r"^EXPOSE\s+8080\b", text, re.M), "Dockerfile thiếu EXPOSE 8080"
     assert re.search(r"^HEALTHCHECK\b", text, re.M), "Dockerfile thiếu HEALTHCHECK"

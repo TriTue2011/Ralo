@@ -38,6 +38,7 @@ RUN apt-get update \
         ffmpeg \
         jq \
         libopus0 \
+        util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --system --gid 10001 zalo \
@@ -55,7 +56,7 @@ ENV ZALO_PC_HOST=0.0.0.0 \
     ZALO_PC_DATA_DIR=/data \
     ZALO_PC_VERSION=${APP_VERSION}
 
-USER zalo:zalo
+# Không đặt USER: khởi động bằng root để entrypoint chown thư mục dữ liệu rồi hạ quyền xuống zalo (10001) — như docker-entrypoint.py của bản Python.
 WORKDIR /data
 
 VOLUME ["/data"]

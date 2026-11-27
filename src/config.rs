@@ -14,6 +14,7 @@ pub struct Config {
     pub version: String,
     pub ui: bool,
     pub native_app: bool,
+    pub ingress: bool,
     pub pin: Option<Password>,
     pub pin_seconds: f64,
     pub autologin_hash: Option<String>,
@@ -23,8 +24,19 @@ pub struct Config {
     pub zalo_computer: String,
     pub ws_enabled: bool,
     pub ws_ping_seconds: u64,
+    pub contacts_warm_delay_ms: u64,
+    pub profile_lookup_pause_ms: u64,
+    pub sync_retry_check_ms: u64,
+    pub sync_retry_interval_ms: u64,
+    pub poll_backoff_ms: u64,
+    pub poll_max_backoff_ms: u64,
+    pub ws_backoff_ms: u64,
+    pub ws_max_backoff_ms: u64,
+    pub recall_poll_ms: u64,
     pub webhook_seed: serde_json::Value,
     pub media:crate::calls::udp::UdpConfig,
+    pub personal_mode: bool,
+    pub personal_token: Option<String>,
 }
 
 impl Config {
@@ -34,12 +46,31 @@ impl Config {
 
     pub fn from_values(get: impl Fn(&str) -> Option<String>) -> Result<Self, &'static str> {
         let value = |key: &str, default: &str| get(key).filter(|s| !s.is_empty()).unwrap_or_else(|| default.into());
-        let username = value("ZALO_PC_APP_USER", "").trim().to_owned();
-        if username.is_empty() { return Err("Thiếu ZALO_PC_APP_USER; không có tài khoản mặc định."); }
+        let personal_mode = crate::ha_ingress::env_enabled(get("ZALO_PC_PERSONAL_MODE").as_deref())
+            || crate::ha_ingress::env_enabled(get("ZALO_PC_DESKTOP_MODE").as_deref());
+        let host = value("ZALO_PC_HOST", "127.0.0.1");
+        if personal_mode && !is_loopback_host(&host) {
+            return Err("Chế độ máy cá nhân chỉ chấp nhận địa chỉ loopback (127.0.0.1 hoặc ::1).");
+        }
+        let mut username = value("ZALO_PC_APP_USER", "").trim().to_owned();
+        if username.is_empty() {
+            if personal_mode {
+                username = "personal".to_owned();
+            } else {
+                return Err("Thiếu ZALO_PC_APP_USER; không có tài khoản mặc định.");
+            }
+        }
         let hash = value("ZALO_PC_APP_PASSWORD_HASH", "");
         let managed_by_hash = !hash.is_empty();
-        let plain = value("ZALO_PC_APP_PASSWORD", "");
-        if !managed_by_hash && plain.is_empty() { return Err("Thiếu ZALO_PC_APP_PASSWORD hoặc ZALO_PC_APP_PASSWORD_HASH."); }
+        let mut plain = value("ZALO_PC_APP_PASSWORD", "");
+        if !managed_by_hash && plain.is_empty() {
+            if personal_mode {
+                // Máy cá nhân xác thực bằng khoá phiên trao cho cửa sổ app; mật khẩu chỉ để không rỗng — NGẪU NHIÊN, không hằng số đoán được.
+                plain = random_hex().ok_or("Không sinh được số ngẫu nhiên cho chế độ máy cá nhân.")?;
+            } else {
+                return Err("Thiếu ZALO_PC_APP_PASSWORD hoặc ZALO_PC_APP_PASSWORD_HASH.");
+            }
+        }
         let hours = value("ZALO_PC_APP_SESSION_HOURS", "8").parse::<f64>()
             .ok().filter(|n| n.is_finite() && *n > 0.0 && (*n * 3600.0).is_finite() && *n * 3600.0 <= u64::MAX as f64)
             .ok_or("ZALO_PC_APP_SESSION_HOURS phải là số hữu hạn > 0 (giờ).")?;
@@ -52,6 +83,8 @@ impl Config {
         let dead=value("ZALO_PC_DEAD_MEDIA_SECONDS","8").parse::<f64>().ok().filter(|n|n.is_finite()&&(0.0..=300.0).contains(n)).ok_or("ZALO_PC_DEAD_MEDIA_SECONDS phải từ 0 đến 300.")?;
         let retries=value("ZALO_PC_SETUP_RETRY","3").parse::<usize>().ok().filter(|n|*n<=10).ok_or("ZALO_PC_SETUP_RETRY phải từ 0 đến 10.")?;
         let agc=!matches!(value("ZALO_PC_MIC_AGC","1").trim().to_ascii_lowercase().as_str(),"0"|"false"|"no"|"off");
+        let allow_loopback=personal_mode || crate::ha_ingress::env_enabled(get("ZALO_PC_ALLOW_LOOPBACK").as_deref());
+        let ingress=crate::ha_ingress::env_enabled(get("ZALO_PC_INGRESS").as_deref());
         let agc_max_db=value("ZALO_PC_MIC_AGC_MAX_DB","18").parse::<f64>().ok().filter(|n|n.is_finite()&&(0.0..=30.0).contains(n)).ok_or("ZALO_PC_MIC_AGC_MAX_DB phải từ 0 đến 30.")?;
         let echo_delay=value("ZALO_PC_ECHO_DELAY_MS","300-750");
         let echo_delay=echo_delay.trim().split_once('-').and_then(|(lo,hi)|lo.parse::<u64>().ok().zip(hi.parse::<u64>().ok()))
@@ -76,14 +109,25 @@ impl Config {
             let url = value(&format!("ZALO_PC_WEBHOOK_{}_URL",kind.to_uppercase()),&common_webhook);
             if !url.is_empty() { webhook_seed[format!("{kind}_webhook_url")] = serde_json::json!(url); }
         }
+        let personal_token = if personal_mode {
+            // KHÔNG có khoá dự phòng hằng số: không sinh được ngẫu nhiên thì dừng (khoá đoán được = ai cũng vào được).
+            let token = match get("ZALO_PC_PERSONAL_TOKEN").filter(|s| !s.is_empty()) {
+                Some(token) => token,
+                None => random_hex().ok_or("Không sinh được khoá phiên ngẫu nhiên cho chế độ máy cá nhân.")?,
+            };
+            Some(token)
+        } else {
+            None
+        };
         Ok(Self {
             username, password, managed_by_hash, session_seconds: hours * 3600.0, max_fails,
             cookie_secure: value("ZALO_PC_APP_COOKIE_SECURE", "") == "1",
-            host: value("ZALO_PC_HOST", "127.0.0.1"), port,
+            host, port,
             data_dir:data_dir.clone(),
             version: value("ZALO_PC_VERSION", env!("CARGO_PKG_VERSION")),
             ui: !matches!(value("ZALO_PC_UI", "1").trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
             native_app: value("ZALO_PC_NATIVE_APP", "") == "1",
+            ingress,
             pin, pin_seconds,
             autologin_hash: get("ZALO_PC_AUTOLOGIN_TOKEN").filter(|s| !s.is_empty()).map(|s| crate::auth::digest(&s)),
             zalo_identity: (value("ZALO_PC_API_TYPE", "30").parse().unwrap_or(30),
@@ -93,8 +137,19 @@ impl Config {
             zalo_computer: value("ZALO_PC_COMPUTER_NAME", "").trim().chars().take(40).collect(),
             ws_enabled: !matches!(value("ZALO_PC_WS","1").trim().to_ascii_lowercase().as_str(),"0"|"false"|"no"|"off"),
             ws_ping_seconds: value("ZALO_PC_WS_PING_SECONDS","30").parse::<u64>().unwrap_or(30).clamp(5,3600),
+            contacts_warm_delay_ms: value("ZALO_PC_CONTACTS_WARM_DELAY_MS","3000").parse::<u64>().unwrap_or(3000).min(60_000),
+            profile_lookup_pause_ms: value("ZALO_PC_PROFILE_LOOKUP_PAUSE_MS","400").parse::<u64>().unwrap_or(400).min(5_000),
+            sync_retry_check_ms: value("ZALO_PC_SYNC_RETRY_CHECK_MS","60000").parse::<u64>().unwrap_or(60_000).clamp(10,3_600_000),
+            sync_retry_interval_ms: value("ZALO_PC_SYNC_RETRY_INTERVAL_MS","300000").parse::<u64>().unwrap_or(300_000).clamp(10,3_600_000),
+            poll_backoff_ms: value("ZALO_PC_POLL_BACKOFF_MS","3000").parse::<u64>().unwrap_or(3_000).clamp(2,60_000),
+            poll_max_backoff_ms: value("ZALO_PC_POLL_MAX_BACKOFF_MS","60000").parse::<u64>().unwrap_or(60_000).clamp(5,300_000),
+            ws_backoff_ms: value("ZALO_PC_WS_BACKOFF_MS","5000").parse::<u64>().unwrap_or(5_000).clamp(2,60_000),
+            ws_max_backoff_ms: value("ZALO_PC_WS_MAX_BACKOFF_MS","60000").parse::<u64>().unwrap_or(60_000).clamp(5,300_000),
+            recall_poll_ms: value("ZALO_PC_RECALL_POLL_MS","1000").parse::<u64>().unwrap_or(1_000).clamp(10,60_000),
             webhook_seed,
-            media:crate::calls::udp::UdpConfig {port:udp_port,dead_media:std::time::Duration::from_secs_f64(dead),setup_retries:retries,mic_agc:agc,mic_agc_max_db:agc_max_db,echo_delay,echo_ratio,source_root:Some(data_dir),..Default::default()},
+            media:crate::calls::udp::UdpConfig {port:udp_port,dead_media:std::time::Duration::from_secs_f64(dead),setup_retries:retries,mic_agc:agc,mic_agc_max_db:agc_max_db,echo_delay,echo_ratio,source_root:Some(data_dir),allow_loopback,..Default::default()},
+            personal_mode,
+            personal_token,
         })
     }
 }
@@ -115,6 +170,23 @@ fn load_password(dir: &std::path::Path, plain: &str) -> Result<Password, &'stati
     let bytes = serde_json::to_vec(&json!({"password_hash":password.encoded,"source":"env","env_hash":password.encoded})).unwrap();
     storage::write_private_atomic(&path, &bytes).map_err(|_| "Không lưu được bộ kiểm mật khẩu riêng tư.")?;
     Ok(password)
+}
+
+fn random_hex() -> Option<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed == "localhost" || trimmed == "::1" || trimmed == "127.0.0.1" || trimmed.starts_with("127.") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -197,6 +269,67 @@ mod tests {
         assert!(config.pin.unwrap().verify("fake-pin-hash")); assert_eq!(config.pin_seconds,60.0);
         for (key,value) in [("ZALO_PC_APP_PIN_HASH","fake-secret-hash"),("ZALO_PC_APP_PIN","abc"),("ZALO_PC_APP_PIN","fake-secret-pin-longer-than-thirty-two-chars")] {
             let error=root.config(&[(key,value)]).err().unwrap();assert!(error.contains(key));assert!(!error.contains(value));
+        }
+    }
+
+    #[test]
+    fn b55_ingress_and_allow_loopback_flags_default_off_and_parse_env() {
+        let root = Fixture::new();
+        let def = root.config(&[]).unwrap();
+        assert!(!def.ingress);
+        assert!(!def.media.allow_loopback);
+        let on = root.config(&[("ZALO_PC_INGRESS", "1"), ("ZALO_PC_ALLOW_LOOPBACK", "true")]).unwrap();
+        assert!(on.ingress);
+        assert!(on.media.allow_loopback);
+        let off = root.config(&[("ZALO_PC_INGRESS", "0"), ("ZALO_PC_ALLOW_LOOPBACK", "false")]).unwrap();
+        assert!(!off.ingress);
+        assert!(!off.media.allow_loopback);
+    }
+
+    #[test]
+    fn personal_mode_defaults_and_host_enforcement() {
+        let root = Fixture::new();
+        let def = root.config(&[]).unwrap();
+        assert!(!def.personal_mode);
+        assert!(def.personal_token.is_none());
+
+        let personal = Config::from_values(|k| match k {
+            "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+            "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+            _ => None,
+        }).unwrap();
+        assert!(personal.personal_mode);
+        assert_eq!(personal.username, "personal");
+        assert!(personal.personal_token.is_some());
+        assert!(personal.media.allow_loopback);
+        assert_eq!(personal.host, "127.0.0.1");
+
+        let custom_tok = Config::from_values(|k| match k {
+            "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+            "ZALO_PC_PERSONAL_TOKEN" => Some("my-secret-session-token".into()),
+            "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(custom_tok.personal_token.as_deref(), Some("my-secret-session-token"));
+
+        for bad_host in ["0.0.0.0", "192.168.1.50", "10.0.0.1", "example.com"] {
+            let err = Config::from_values(|k| match k {
+                "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+                "ZALO_PC_HOST" => Some(bad_host.into()),
+                "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+                _ => None,
+            }).err().unwrap();
+            assert!(err.contains("loopback"), "Phải từ chối host không phải loopback: {bad_host}");
+        }
+
+        for ok_host in ["127.0.0.1", "localhost", "::1", "127.0.0.2"] {
+            let cfg = Config::from_values(|k| match k {
+                "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+                "ZALO_PC_HOST" => Some(ok_host.into()),
+                "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+                _ => None,
+            }).unwrap();
+            assert_eq!(cfg.host, ok_host);
         }
     }
 }

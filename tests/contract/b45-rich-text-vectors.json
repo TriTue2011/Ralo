@@ -1,0 +1,2020 @@
+{
+  "emoji_count": 67,
+  "reaction_count": 54,
+  "render_cases": [
+    {
+      "name": "basic_markdown",
+      "input": {
+        "text": "**đậm** *nghiêng* __gạch__ ~~xóa~~",
+        "fmt": "markdown"
+      },
+      "plain": "đậm nghiêng gạch xóa",
+      "styles": [
+        {
+          "start": 0,
+          "len": 3,
+          "st": "b"
+        },
+        {
+          "start": 4,
+          "len": 7,
+          "st": "i"
+        },
+        {
+          "start": 12,
+          "len": 4,
+          "st": "u"
+        },
+        {
+          "start": 17,
+          "len": 3,
+          "st": "s"
+        }
+      ]
+    },
+    {
+      "name": "utf16_surrogate_tags",
+      "input": {
+        "text": "😀 **chào** {red}đỏ{/} {big}to{/}",
+        "fmt": "markdown"
+      },
+      "plain": "😀 chào đỏ to",
+      "styles": [
+        {
+          "start": 3,
+          "len": 4,
+          "st": "b"
+        },
+        {
+          "start": 8,
+          "len": 2,
+          "st": "c_db342e"
+        },
+        {
+          "start": 11,
+          "len": 2,
+          "st": "f_18"
+        }
+      ]
+    },
+    {
+      "name": "headings_and_lists",
+      "input": {
+        "text": "# Tiêu đề\n## Phụ\n### Nhỏ hơn\n- mục 1\n* mục **2**\n• mục 3\n1. bước một\n2) bước hai",
+        "fmt": "markdown"
+      },
+      "plain": "Tiêu đề\nPhụ\nNhỏ hơn\nmục 1\nmục 2\nmục 3\nbước một\nbước hai",
+      "styles": [
+        {
+          "start": 0,
+          "len": 7,
+          "st": "f_18,b"
+        },
+        {
+          "start": 8,
+          "len": 3,
+          "st": "f_18,b"
+        },
+        {
+          "start": 12,
+          "len": 7,
+          "st": "f_18,b"
+        },
+        {
+          "start": 30,
+          "len": 1,
+          "st": "b"
+        },
+        {
+          "start": 20,
+          "len": 5,
+          "st": "lst_1"
+        },
+        {
+          "start": 26,
+          "len": 5,
+          "st": "lst_1"
+        },
+        {
+          "start": 32,
+          "len": 5,
+          "st": "lst_1"
+        },
+        {
+          "start": 38,
+          "len": 8,
+          "st": "lst_2"
+        },
+        {
+          "start": 47,
+          "len": 8,
+          "st": "lst_2"
+        }
+      ]
+    },
+    {
+      "name": "plain_numbers_no_emphasis",
+      "input": {
+        "text": "Nhiệt độ 29°C độ ẩm 75% lúc 15:30 ngày 10/11",
+        "fmt": "markdown"
+      },
+      "plain": "Nhiệt độ 29°C độ ẩm 75% lúc 15:30 ngày 10/11",
+      "styles": []
+    },
+    {
+      "name": "shortcodes_markdown",
+      "input": {
+        "text": ":foo:ok: :ok: :temp: :unknown:",
+        "fmt": "markdown"
+      },
+      "plain": ":foo:ok: ✅ 🌡️ :unknown:",
+      "styles": []
+    },
+    {
+      "name": "underscore_word_and_unclosed",
+      "input": {
+        "text": "a_b_c _nghiêng_ *a b* *unclosed __unclosed ~~unclosed {red}unclosed",
+        "fmt": "markdown"
+      },
+      "plain": "a_b_c nghiêng a b *unclosed __unclosed ~~unclosed {red}unclosed",
+      "styles": [
+        {
+          "start": 6,
+          "len": 7,
+          "st": "i"
+        },
+        {
+          "start": 14,
+          "len": 3,
+          "st": "i"
+        }
+      ]
+    },
+    {
+      "name": "escaped_chars",
+      "input": {
+        "text": "\\*literal\\* \\_u\\_ \\~s\\~ \\{red\\}no\\{/} \\#head \\-item",
+        "fmt": "markdown"
+      },
+      "plain": "*literal* _u_ ~s~ {red}no{/} #head -item",
+      "styles": []
+    },
+    {
+      "name": "nested_tags_and_named_close",
+      "input": {
+        "text": "{red}{orange}cam{/} lại đỏ{/} {đỏ}{to}A{/đỏ}B{/}",
+        "fmt": "markdown"
+      },
+      "plain": "cam lại đỏ AB",
+      "styles": [
+        {
+          "start": 0,
+          "len": 3,
+          "st": "c_f27806"
+        },
+        {
+          "start": 3,
+          "len": 7,
+          "st": "c_db342e"
+        },
+        {
+          "start": 11,
+          "len": 1,
+          "st": "f_18,c_db342e"
+        },
+        {
+          "start": 12,
+          "len": 1,
+          "st": "f_18"
+        }
+      ]
+    },
+    {
+      "name": "vietnamese_color_size_aliases",
+      "input": {
+        "text": "{do}1{/} {vang}2{/} {vàng}3{/} {xanh}4{/} {nho}5{/} {nhỏ}6{/} {to}7{/}",
+        "fmt": "markdown"
+      },
+      "plain": "1 2 3 4 5 6 7",
+      "styles": [
+        {
+          "start": 0,
+          "len": 1,
+          "st": "c_db342e"
+        },
+        {
+          "start": 2,
+          "len": 1,
+          "st": "c_f7b503"
+        },
+        {
+          "start": 4,
+          "len": 1,
+          "st": "c_f7b503"
+        },
+        {
+          "start": 6,
+          "len": 1,
+          "st": "c_15a85f"
+        },
+        {
+          "start": 8,
+          "len": 1,
+          "st": "f_13"
+        },
+        {
+          "start": 10,
+          "len": 1,
+          "st": "f_13"
+        },
+        {
+          "start": 12,
+          "len": 1,
+          "st": "f_18"
+        }
+      ]
+    },
+    {
+      "name": "backtick_code_literal",
+      "input": {
+        "text": "chạy `cargo test` **ngay**",
+        "fmt": "markdown"
+      },
+      "plain": "chạy `cargo test` ngay",
+      "styles": [
+        {
+          "start": 18,
+          "len": 4,
+          "st": "b"
+        }
+      ]
+    },
+    {
+      "name": "auto_emphasis_markdown",
+      "input": {
+        "text": "Nhiệt độ 29°C độ ẩm 75% lúc 15:30 ngày 10/11 và **quan trọng** {green}xanh{/}",
+        "fmt": "markdown",
+        "emphasis": "red"
+      },
+      "plain": "Nhiệt độ 29°C độ ẩm 75% lúc 15:30 ngày 10/11 và quan trọng xanh",
+      "styles": [
+        {
+          "start": 9,
+          "len": 4,
+          "st": "c_db342e,b"
+        },
+        {
+          "start": 20,
+          "len": 3,
+          "st": "c_db342e,b"
+        },
+        {
+          "start": 28,
+          "len": 5,
+          "st": "c_db342e,b"
+        },
+        {
+          "start": 39,
+          "len": 5,
+          "st": "c_db342e,b"
+        },
+        {
+          "start": 48,
+          "len": 10,
+          "st": "c_db342e,b"
+        },
+        {
+          "start": 59,
+          "len": 4,
+          "st": "c_15a85f"
+        }
+      ]
+    },
+    {
+      "name": "auto_emphasis_boundaries",
+      "input": {
+        "text": "giá 5meters 5kg 5m2 5đ -29.5°C +12% --5 http://example.invalid/a2",
+        "fmt": "plain",
+        "emphasis": "cam"
+      },
+      "plain": "giá 5meters 5kg 5m2 5đ -29.5°C +12% --5 http://example.invalid/a2",
+      "styles": [
+        {
+          "start": 4,
+          "len": 1,
+          "st": "c_f27806,b"
+        },
+        {
+          "start": 12,
+          "len": 3,
+          "st": "c_f27806,b"
+        },
+        {
+          "start": 16,
+          "len": 1,
+          "st": "c_f27806,b"
+        },
+        {
+          "start": 20,
+          "len": 2,
+          "st": "c_f27806,b"
+        },
+        {
+          "start": 23,
+          "len": 7,
+          "st": "c_f27806,b"
+        },
+        {
+          "start": 31,
+          "len": 4,
+          "st": "c_f27806,b"
+        }
+      ]
+    },
+    {
+      "name": "auto_emphasis_bool_and_vietnamese",
+      "input": {
+        "text": "Số 42 và **chữ đậm**",
+        "fmt": "markdown",
+        "emphasis": true
+      },
+      "plain": "Số 42 và chữ đậm",
+      "styles": [
+        {
+          "start": 3,
+          "len": 2,
+          "st": "c_db342e,b"
+        },
+        {
+          "start": 9,
+          "len": 7,
+          "st": "c_db342e,b"
+        }
+      ]
+    },
+    {
+      "name": "emoji_prefix_and_shortcode",
+      "input": {
+        "text": "Cửa đã mở :ok:",
+        "fmt": "plain",
+        "emoji": ":warn:"
+      },
+      "plain": "⚠️ Cửa đã mở ✅",
+      "styles": []
+    },
+    {
+      "name": "emoji_raw_char",
+      "input": {
+        "text": "Thông báo mới",
+        "fmt": "plain",
+        "emoji": "🔔"
+      },
+      "plain": "🔔 Thông báo mới",
+      "styles": []
+    },
+    {
+      "name": "zalo_emoji_heart_and_angry_face",
+      "input": {
+        "text": "Chào bạn",
+        "fmt": "plain",
+        "zalo_emoji": "heart",
+        "emoji": "ok"
+      },
+      "plain": "/-heart ✅ Chào bạn",
+      "styles": []
+    },
+    {
+      "name": "zalo_emoji_angry_face",
+      "input": {
+        "text": "Chú ý",
+        "fmt": "plain",
+        "zalo_emoji": "angry_face"
+      },
+      "plain": ">-| Chú ý",
+      "styles": []
+    },
+    {
+      "name": "auto_emoji_multiline",
+      "input": {
+        "text": "# Cảnh báo nhiệt độ\n- Đèn đã bật :ok:\n- Cửa mở\n😀 Đã có emoji\nLỗi mất kết nối",
+        "fmt": "markdown",
+        "auto_emoji": true
+      },
+      "plain": "🚨 Cảnh báo nhiệt độ\n✅ Đèn đã bật ✅\n🚪 Cửa mở\n😀 Đã có emoji\n❌ Lỗi mất kết nối",
+      "styles": [
+        {
+          "start": 0,
+          "len": 20,
+          "st": "f_18,b"
+        },
+        {
+          "start": 21,
+          "len": 14,
+          "st": "lst_1"
+        },
+        {
+          "start": 36,
+          "len": 9,
+          "st": "lst_1"
+        }
+      ]
+    },
+    {
+      "name": "style_auto_full",
+      "input": {
+        "text": "Báo cáo sáng\nChi tiết:\n\"trích\" “kép” ‘đơn’ (ghi chú) (a (b))\nXem https://example.invalid/x hoặc a.b+1@test-1.example.invalid\n(dòng nhỏ)\nNhiệt 29°C",
+        "fmt": "plain",
+        "style": {
+          "heading": "auto",
+          "size": "auto",
+          "color": "auto",
+          "bold": "auto",
+          "italic": "auto",
+          "underline": "auto",
+          "auto_color": "xanh"
+        }
+      },
+      "plain": "Báo cáo sáng\nChi tiết:\n\"trích\" “kép” ‘đơn’ (ghi chú) (a (b))\nXem https://example.invalid/x hoặc a.b+1@test-1.example.invalid\n(dòng nhỏ)\nNhiệt 29°C",
+      "styles": [
+        {
+          "start": 0,
+          "len": 12,
+          "st": "f_18,b"
+        },
+        {
+          "start": 13,
+          "len": 9,
+          "st": "b"
+        },
+        {
+          "start": 23,
+          "len": 7,
+          "st": "i"
+        },
+        {
+          "start": 31,
+          "len": 5,
+          "st": "i"
+        },
+        {
+          "start": 37,
+          "len": 5,
+          "st": "i"
+        },
+        {
+          "start": 43,
+          "len": 9,
+          "st": "i"
+        },
+        {
+          "start": 56,
+          "len": 3,
+          "st": "i"
+        },
+        {
+          "start": 65,
+          "len": 25,
+          "st": "u"
+        },
+        {
+          "start": 96,
+          "len": 28,
+          "st": "u"
+        },
+        {
+          "start": 125,
+          "len": 10,
+          "st": "f_13,i"
+        },
+        {
+          "start": 142,
+          "len": 4,
+          "st": "c_15a85f,b"
+        }
+      ]
+    },
+    {
+      "name": "style_fixed_no_override",
+      "input": {
+        "text": "{small}bé{/} {green}xanh{/} to\ndòng 2",
+        "fmt": "markdown",
+        "style": {
+          "heading": "on",
+          "size": "big",
+          "color": "red",
+          "bold": "on",
+          "italic": "on",
+          "underline": "on"
+        }
+      },
+      "plain": "bé xanh to\ndòng 2",
+      "styles": [
+        {
+          "start": 0,
+          "len": 2,
+          "st": "f_13,c_db342e,b,i,u"
+        },
+        {
+          "start": 2,
+          "len": 1,
+          "st": "f_18,c_db342e,b,i,u"
+        },
+        {
+          "start": 3,
+          "len": 4,
+          "st": "f_18,c_15a85f,b,i,u"
+        },
+        {
+          "start": 7,
+          "len": 3,
+          "st": "f_18,c_db342e,b,i,u"
+        },
+        {
+          "start": 11,
+          "len": 6,
+          "st": "f_18,c_db342e,b,i,u"
+        }
+      ]
+    },
+    {
+      "name": "style_heading_long_and_punct",
+      "input": {
+        "text": "Đây là câu kết thúc bằng dấu chấm.\nDòng hai",
+        "fmt": "plain",
+        "style": {
+          "heading": "auto"
+        }
+      },
+      "plain": "Đây là câu kết thúc bằng dấu chấm.\nDòng hai",
+      "styles": []
+    },
+    {
+      "name": "surrogate_style_auto",
+      "input": {
+        "text": "🚀 29°C \"😀\" https://ex.invalid",
+        "fmt": "plain",
+        "style": {
+          "color": "auto",
+          "bold": "auto",
+          "italic": "auto",
+          "underline": "auto"
+        }
+      },
+      "plain": "🚀 29°C \"😀\" https://ex.invalid",
+      "styles": [
+        {
+          "start": 3,
+          "len": 4,
+          "st": "c_db342e,b"
+        },
+        {
+          "start": 8,
+          "len": 4,
+          "st": "i"
+        },
+        {
+          "start": 13,
+          "len": 18,
+          "st": "u"
+        }
+      ]
+    },
+    {
+      "name": "explicit_styles_plain",
+      "input": {
+        "text": "😀 fake",
+        "fmt": "plain",
+        "styles": [
+          {
+            "start": "0",
+            "len": "2",
+            "st": " b, i "
+          },
+          {
+            "start": 3,
+            "len": 4,
+            "st": "c_db342e, f_18"
+          }
+        ]
+      },
+      "plain": "😀 fake",
+      "styles": [
+        {
+          "start": 0,
+          "len": 2,
+          "st": "b,i"
+        },
+        {
+          "start": 3,
+          "len": 4,
+          "st": "c_db342e,f_18"
+        }
+      ]
+    },
+    {
+      "name": "combined_markdown_emoji_emphasis_style",
+      "input": {
+        "text": "# Báo cáo\nNhiệt độ 35°C **cao**\n(cần kiểm tra)",
+        "fmt": "markdown",
+        "emphasis": "orange",
+        "emoji": "temp",
+        "auto_emoji": true,
+        "style": {
+          "italic": "auto",
+          "size": "auto"
+        }
+      },
+      "plain": "🌡️ Báo cáo\n🌡️ Nhiệt độ 35°C cao\n(cần kiểm tra)",
+      "styles": [
+        {
+          "start": 0,
+          "len": 11,
+          "st": "f_18,c_f27806,b"
+        },
+        {
+          "start": 25,
+          "len": 4,
+          "st": "c_f27806,b"
+        },
+        {
+          "start": 30,
+          "len": 3,
+          "st": "c_f27806,b"
+        },
+        {
+          "start": 34,
+          "len": 14,
+          "st": "f_13,i"
+        }
+      ]
+    }
+  ],
+  "error_cases": [
+    {
+      "name": "bad_format",
+      "input": {
+        "text": "hi",
+        "fmt": "html"
+      },
+      "error": "format phải là plain hoặc markdown"
+    },
+    {
+      "name": "styles_with_markdown",
+      "input": {
+        "text": "**hi**",
+        "fmt": "markdown",
+        "styles": [
+          {
+            "start": 0,
+            "len": 2,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "styles tự tính không dùng chung với format=markdown, style, auto_emphasis, emoji hay auto_emoji (chữ bị đổi thì khoảng tự tính không còn khớp)"
+    },
+    {
+      "name": "styles_with_emphasis",
+      "input": {
+        "text": "hi 1",
+        "fmt": "plain",
+        "emphasis": "red",
+        "styles": [
+          {
+            "start": 0,
+            "len": 2,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "styles tự tính không dùng chung với format=markdown, style, auto_emphasis, emoji hay auto_emoji (chữ bị đổi thì khoảng tự tính không còn khớp)"
+    },
+    {
+      "name": "styles_with_emoji",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "emoji": "ok",
+        "styles": [
+          {
+            "start": 0,
+            "len": 2,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "styles tự tính không dùng chung với format=markdown, style, auto_emphasis, emoji hay auto_emoji (chữ bị đổi thì khoảng tự tính không còn khớp)"
+    },
+    {
+      "name": "styles_with_zalo_emoji",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "zalo_emoji": "heart",
+        "styles": [
+          {
+            "start": 0,
+            "len": 2,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "styles tự tính không dùng chung với format=markdown, style, auto_emphasis, emoji hay auto_emoji (chữ bị đổi thì khoảng tự tính không còn khớp)"
+    },
+    {
+      "name": "styles_with_auto_emoji",
+      "input": {
+        "text": "đèn bật",
+        "fmt": "plain",
+        "auto_emoji": true,
+        "styles": [
+          {
+            "start": 0,
+            "len": 2,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "styles tự tính không dùng chung với format=markdown, style, auto_emphasis, emoji hay auto_emoji (chữ bị đổi thì khoảng tự tính không còn khớp)"
+    },
+    {
+      "name": "styles_with_style",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "style": {
+          "bold": "on"
+        },
+        "styles": [
+          {
+            "start": 0,
+            "len": 2,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "styles tự tính không dùng chung với format=markdown, style, auto_emphasis, emoji hay auto_emoji (chữ bị đổi thì khoảng tự tính không còn khớp)"
+    },
+    {
+      "name": "styles_bad_token",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "styles": [
+          {
+            "start": 0,
+            "len": 1,
+            "st": "invented"
+          }
+        ]
+      },
+      "error": "mã style không hợp lệ: 'invented' (hợp lệ: b i u s f_13 f_18 c_db342e c_f27806 c_f7b503 c_15a85f lst_1 lst_2 ind_10..ind_40)"
+    },
+    {
+      "name": "styles_out_of_bounds_utf16",
+      "input": {
+        "text": "😀",
+        "fmt": "plain",
+        "styles": [
+          {
+            "start": 0,
+            "len": 3,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "style vượt ngoài nội dung (start=0 len=3, nội dung dài 2 đơn vị UTF-16)"
+    },
+    {
+      "name": "styles_zero_len",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "styles": [
+          {
+            "start": 0,
+            "len": 0,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "style vượt ngoài nội dung (start=0 len=0, nội dung dài 2 đơn vị UTF-16)"
+    },
+    {
+      "name": "styles_too_many",
+      "input": {
+        "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "fmt": "plain",
+        "styles": [
+          {
+            "start": 0,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 1,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 2,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 3,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 4,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 5,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 6,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 7,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 8,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 9,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 10,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 11,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 12,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 13,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 14,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 15,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 16,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 17,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 18,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 19,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 20,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 21,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 22,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 23,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 24,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 25,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 26,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 27,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 28,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 29,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 30,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 31,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 32,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 33,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 34,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 35,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 36,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 37,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 38,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 39,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 40,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 41,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 42,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 43,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 44,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 45,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 46,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 47,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 48,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 49,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 50,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 51,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 52,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 53,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 54,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 55,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 56,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 57,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 58,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 59,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 60,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 61,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 62,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 63,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 64,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 65,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 66,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 67,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 68,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 69,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 70,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 71,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 72,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 73,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 74,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 75,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 76,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 77,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 78,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 79,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 80,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 81,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 82,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 83,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 84,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 85,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 86,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 87,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 88,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 89,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 90,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 91,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 92,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 93,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 94,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 95,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 96,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 97,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 98,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 99,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 100,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 101,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 102,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 103,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 104,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 105,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 106,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 107,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 108,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 109,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 110,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 111,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 112,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 113,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 114,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 115,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 116,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 117,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 118,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 119,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 120,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 121,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 122,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 123,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 124,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 125,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 126,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 127,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 128,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 129,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 130,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 131,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 132,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 133,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 134,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 135,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 136,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 137,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 138,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 139,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 140,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 141,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 142,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 143,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 144,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 145,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 146,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 147,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 148,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 149,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 150,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 151,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 152,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 153,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 154,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 155,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 156,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 157,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 158,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 159,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 160,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 161,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 162,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 163,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 164,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 165,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 166,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 167,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 168,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 169,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 170,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 171,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 172,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 173,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 174,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 175,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 176,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 177,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 178,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 179,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 180,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 181,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 182,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 183,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 184,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 185,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 186,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 187,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 188,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 189,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 190,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 191,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 192,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 193,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 194,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 195,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 196,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 197,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 198,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 199,
+            "len": 1,
+            "st": "b"
+          },
+          {
+            "start": 200,
+            "len": 1,
+            "st": "b"
+          }
+        ]
+      },
+      "error": "styles phải là danh sách (tối đa 200 mục)"
+    },
+    {
+      "name": "bad_emphasis_color",
+      "input": {
+        "text": "1",
+        "fmt": "plain",
+        "emphasis": "purple"
+      },
+      "error": "auto_emphasis phải là red/orange/yellow/green (hoặc đỏ/cam/vàng/xanh), true hoặc để trống"
+    },
+    {
+      "name": "bad_emoji_ascii",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "emoji": "abc"
+      },
+      "error": "emoji phải là biểu tượng hoặc một tên trong bảng: alert, battery, bell, calendar, camera, canhbao, car, chay, check, chucmung, chuong, clap, cua, dem, den, dien, doam, door, error, fire, gio, goi, heart, hoi, home, idea, info, khancap, khoa, lich, like, lock, loi, mokhoa, money, moon, mua, music, nang, nha, nhac, nhietdo, nuoc, ok, party, phone, pin, power, question, rain, star, sun, temp, thich, thongtin, tien, tim, time, tv, unlock, video, warn, water, wifi, x, xe, xong"
+    },
+    {
+      "name": "bad_emoji_unknown_colon",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "emoji": ":khong_co:"
+      },
+      "error": "emoji phải là biểu tượng hoặc một tên trong bảng: alert, battery, bell, calendar, camera, canhbao, car, chay, check, chucmung, chuong, clap, cua, dem, den, dien, doam, door, error, fire, gio, goi, heart, hoi, home, idea, info, khancap, khoa, lich, like, lock, loi, mokhoa, money, moon, mua, music, nang, nha, nhac, nhietdo, nuoc, ok, party, phone, pin, power, question, rain, star, sun, temp, thich, thongtin, tien, tim, time, tv, unlock, video, warn, water, wifi, x, xe, xong"
+    },
+    {
+      "name": "bad_zalo_emoji",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "zalo_emoji": "khong_co"
+      },
+      "error": "zalo_emoji phai la mot ten trong bang: afraid, angry, angry_face, anguish, bad, beer, big_laugh, big_smile, birthday, bomb, broken_heart, bye, confused, cool, cry, dig, dislike, embarrassed, f_chair, fade, haha, handclap, heart, kiss, l_chair, like, love, love_you, nerd, neutral, no, ok, peace, pray, punch, r_chair, rich, rose, sad, sad2, sad_face, share, shit, silent, sleepy, sun, sunglasses, surprise, tears_of_joy, thanks, very_sad, wink, wipe, wow"
+    },
+    {
+      "name": "bad_style_unknown_key",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "style": {
+          "font": "arial"
+        }
+      },
+      "error": "style không có khoá: font"
+    },
+    {
+      "name": "bad_style_bad_value",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "style": {
+          "size": "huge"
+        }
+      },
+      "error": "size phải là một trong: off, small, big, auto"
+    },
+    {
+      "name": "bad_style_not_dict",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "style": "bold"
+      },
+      "error": "style phải là một đối tượng {size, color, bold, italic, underline, heading, auto_color}"
+    },
+    {
+      "name": "bad_style_auto_color_auto",
+      "input": {
+        "text": "hi",
+        "fmt": "plain",
+        "style": {
+          "auto_color": "auto"
+        }
+      },
+      "error": "auto_color phải là một trong: red, orange, yellow, green"
+    }
+  ],
+  "ai_markup_cases": [
+    {
+      "name": "valid_plain_orig",
+      "original": "Nhiệt độ 29°C",
+      "ai_markup": "🌡️ Nhiệt độ **{red}29°C{/}**",
+      "style": {
+        "bold": "auto",
+        "color": "green",
+        "heading": "auto"
+      },
+      "auto_emoji": true,
+      "original_markdown": false,
+      "accepted": true,
+      "out_text": "🌡️ Nhiệt độ **{red}29°C{/}**",
+      "out_format": "markdown",
+      "out_style": {
+        "size": "off",
+        "color": "green",
+        "bold": "off",
+        "italic": "off",
+        "underline": "off",
+        "heading": "off",
+        "auto_color": "red"
+      },
+      "out_auto_emoji": false
+    },
+    {
+      "name": "rejected_changed_number",
+      "original": "Nhiệt độ 29°C",
+      "ai_markup": "Nhiệt độ 30°C",
+      "style": {
+        "bold": "auto",
+        "color": "green",
+        "heading": "auto"
+      },
+      "auto_emoji": true,
+      "original_markdown": false,
+      "accepted": false,
+      "out_text": "Nhiệt độ 29°C",
+      "out_format": "plain",
+      "out_style": {
+        "bold": "auto",
+        "color": "green",
+        "heading": "auto"
+      },
+      "out_auto_emoji": true
+    },
+    {
+      "name": "valid_markdown_orig",
+      "original": "**Báo cáo** 29°C",
+      "ai_markup": "# 🌡️ Báo cáo {red}29°C{/}",
+      "style": {
+        "heading": "auto",
+        "bold": "on"
+      },
+      "auto_emoji": true,
+      "original_markdown": true,
+      "accepted": true,
+      "out_text": "# 🌡️ Báo cáo {red}29°C{/}",
+      "out_format": "markdown",
+      "out_style": {
+        "size": "off",
+        "color": "off",
+        "bold": "on",
+        "italic": "off",
+        "underline": "off",
+        "heading": "off",
+        "auto_color": "red"
+      },
+      "out_auto_emoji": false
+    },
+    {
+      "name": "invalid_markdown_orig_keeps_hash",
+      "original": "**Báo cáo** 29°C",
+      "ai_markup": "🌡️ # Báo cáo {red}29°C{/}",
+      "style": {
+        "bold": "auto"
+      },
+      "auto_emoji": true,
+      "original_markdown": true,
+      "accepted": false,
+      "out_text": "**Báo cáo** 29°C",
+      "out_format": "markdown",
+      "out_style": {
+        "bold": "auto"
+      },
+      "out_auto_emoji": true
+    },
+    {
+      "name": "rejected_empty",
+      "original": "Xin chào",
+      "ai_markup": "   ",
+      "style": {
+        "bold": "auto"
+      },
+      "auto_emoji": true,
+      "original_markdown": false,
+      "accepted": false,
+      "out_text": "Xin chào",
+      "out_format": "plain",
+      "out_style": {
+        "bold": "auto"
+      },
+      "out_auto_emoji": true
+    },
+    {
+      "name": "rejected_too_long",
+      "original": "a",
+      "ai_markup": "a********************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************",
+      "style": {
+        "bold": "auto"
+      },
+      "auto_emoji": false,
+      "original_markdown": false,
+      "accepted": false,
+      "out_text": "a",
+      "out_format": "plain",
+      "out_style": {
+        "bold": "auto"
+      },
+      "out_auto_emoji": false
+    }
+  ]
+}

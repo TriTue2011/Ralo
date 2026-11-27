@@ -142,11 +142,12 @@ async fn zca_raw_confirmation_and_type_validation_do_not_send() {
 #[tokio::test]
 async fn svc_boundary_auth_types_and_upstream_error_codes() {
     let (app,_root,_fake,state,cookie)=setup().await;
-    for action in ["export_session","get_cookie","scan_u_r_l","parse_link"] {
+    for action in ["export_session","get_cookie","scan_u_r_l"] {
         if !include_str!("svc_catalog.json").contains(&format!("\"{action}\":{{")){continue;}
         let response=send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await;
         assert_eq!(response.0,409);let body=response.2.to_string();assert!(!body.contains("fake-cookie"));assert!(!body.contains(KEY));
     }
+    assert_eq!(send(&app,"POST","/api/svc/parse_link",&cookie,"{}").await.0,400,"parse_link đã mở: thiếu link là lỗi 400, không còn 409 manual");
     for action in ["Bad","a-b","a.b","a%20b"] {assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,404);}
     for body in ["[]","{",r#"{"user_id":{}}"#,r#"{"user_id":[]}"#,r#"{"user_id":true}"#] {
         assert_eq!(send(&app,"POST","/api/svc/block_user",&cookie,body).await.0,400);

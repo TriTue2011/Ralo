@@ -45,11 +45,12 @@ impl Attachment {
 
     fn key(&self) -> String { crate::auth::digest(&json!([self.kind,self.thread,self.id,self.url]).to_string()) }
 
-    pub(crate) fn auto_download(&self) -> bool {
-        let photos = std::env::var("ZALO_PC_SAVE_PHOTOS").is_ok_and(|value|
-            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
-        self.message["is_self"] != true && !self.url.is_empty()
-            && (self.message["kind"] == "file" || photos && self.message["kind"] == "photo")
+    /// Tự tải về máy chủ chỉ khi chế độ «local», loại tệp này được bật và (nếu biết) không vượt ngưỡng `max_mb`; chế độ «stream» không tự tải gì.
+    pub(crate) fn auto_download(&self, settings: &Value) -> bool {
+        let kind = self.message["kind"].as_str().unwrap_or("");
+        let rule = &settings["auto_download"][kind];
+        settings["mode"] != "stream" && self.message["is_self"] != true && !self.url.is_empty() && rule["on"] == true
+            && self.expected_size().zip(rule["max_mb"].as_u64()).is_none_or(|(size, mb)| size <= mb * 1024 * 1024)
     }
 }
 
@@ -101,7 +102,8 @@ impl FileInbox {
         if url.fragment().is_some() { return Err(Error::Blocked); }
         let mut headers = self.headers.clone();
         if let Some(range) = range { headers.insert(header::RANGE, range); }
-        tokio::time::timeout(timeout, async {
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(timeout, async {
             let _slot = self.slots.acquire().await.map_err(|_| Error::Network)?;
             if !self.valid.load(std::sync::atomic::Ordering::Acquire) { return Err(Error::Network); }
             // Test endpoints require their exact synthetic loopback origin before this call.
@@ -117,7 +119,9 @@ impl FileInbox {
                 data.extend_from_slice(&chunk);
             }
             Ok(Fetched { data, status, headers })
-        }).await.map_err(|_| Error::Network)?
+        }).await;
+        if result.is_err() { eprintln!("[tai_tep] het_gio_tong sau {:.1}s (gom ca cho slot)", started.elapsed().as_secs_f64()); }
+        result.map_err(|_| Error::Network)?
     }
 
     pub(crate) async fn fetch_full(&self, file: &Attachment) -> Result<Vec<u8>, Error> {
@@ -152,8 +156,75 @@ impl FileInbox {
         }).await.map_err(|_| Error::Local)?
     }
 
+    /// Tổng dung lượng thư mục tệp đã tải (chỉ tệp thường).
+    pub(crate) fn cache_bytes(&self) -> u64 {
+        let Ok(dir) = self.directory(false) else { return 0 };
+        fs::read_dir(&dir.descriptor).into_iter().flatten().flatten()
+            .filter_map(|e| fs::symlink_metadata(e.path()).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+    }
+
+    /// Áp chính sách lưu trữ: «stream» giữ tệp `stream_ttl_s` giây; «local» giữ `files_days` ngày (0 = mãi); thêm trần `max_cache_mb` (0 = không trần).
+    pub(crate) fn apply_policy(&self, settings: &Value) -> (usize, u64) { self.apply_policy_run(settings, true) }
+    /// Xem trước: cùng phép tính như `apply_policy` nhưng KHÔNG xóa tệp nào.
+    pub(crate) fn apply_policy_preview(&self, settings: &Value) -> (usize, u64) { self.apply_policy_run(settings, false) }
+    fn apply_policy_run(&self, settings: &Value, apply: bool) -> (usize, u64) {
+        let age = if settings["mode"] == "stream" { settings["stream_ttl_s"].as_u64().map(Duration::from_secs) }
+            else { settings["files_days"].as_u64().filter(|d| *d > 0).map(|d| Duration::from_secs(d * 86400)) };
+        let cap = settings["max_cache_mb"].as_u64().filter(|m| *m > 0).map(|m| m * 1024 * 1024);
+        self.sweep_run(age, cap, std::time::SystemTime::now(), apply)
+    }
+
+    /// Dọn tệp đã tải: xóa tệp cũ hơn `max_age`, rồi xóa tệp cũ nhất tới khi tổng ≤ `max_bytes`. Trả (số tệp đã xóa, byte giải phóng).
+    #[cfg(test)]
+    pub(crate) fn sweep(&self, max_age: Option<Duration>, max_bytes: Option<u64>, now: std::time::SystemTime) -> (usize, u64) { self.sweep_run(max_age, max_bytes, now, true) }
+    fn sweep_run(&self, max_age: Option<Duration>, max_bytes: Option<u64>, now: std::time::SystemTime, apply: bool) -> (usize, u64) {
+        let Ok(dir) = self.directory(false) else { return (0, 0) };
+        let mut files: Vec<(PathBuf, std::time::SystemTime, u64)> = fs::read_dir(&dir.descriptor).into_iter().flatten().flatten()
+            .filter_map(|e| { let m = fs::symlink_metadata(e.path()).ok()?; (m.is_file() && !e.file_name().to_string_lossy().starts_with("probe-"))
+                .then(|| (e.path(), m.modified().unwrap_or(now), m.len())) }).collect();
+        files.sort_by_key(|f| f.1);
+        let (mut deleted, mut freed, mut total) = (0usize, 0u64, files.iter().map(|f| f.2).sum::<u64>());
+        for (path, modified, size) in files {
+            let too_old = max_age.is_some_and(|age| now.duration_since(modified).unwrap_or_default() > age);
+            let too_big = max_bytes.is_some_and(|cap| total > cap);
+            if !(too_old || too_big) { continue; }
+            if !apply || fs::remove_file(&path).is_ok() { deleted += 1; freed += size; total = total.saturating_sub(size); }
+        }
+        (deleted, freed)
+    }
+
+    pub(crate) fn save(&self, kind: &str, thread: &str, id: &str, url: &str, data: &[u8]) -> io::Result<()> {
+        let key = crate::auth::digest(&json!([kind, thread, id, url]).to_string());
+        let dir = self.directory(true)?;
+        dir.write(&key, data)?;
+        let _ = dir.write(&format!("{key}.ready"), b"1");
+        if !url.is_empty() {
+            let key_no_url = crate::auth::digest(&json!([kind, thread, id, ""]).to_string());
+            let _ = dir.write(&key_no_url, data);
+            let _ = dir.write(&format!("{key_no_url}.ready"), b"1");
+        }
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            let _ = dir.write(&format!("id-{id}"), data);
+        }
+        Ok(())
+    }
+
     pub(crate) fn read(&self, file: &Attachment) -> io::Result<Vec<u8>> {
-        self.directory(false)?.read(&file.key(), MAX_BYTES)
+        if let Ok(dir) = self.directory(false) {
+            if let Ok(data) = dir.read(&file.key(), MAX_BYTES) {
+                return Ok(data);
+            }
+            let key_no_url = crate::auth::digest(&json!([file.kind, file.thread, file.id, ""]).to_string());
+            if let Ok(data) = dir.read(&key_no_url, MAX_BYTES) {
+                return Ok(data);
+            }
+            if !file.id.is_empty() {
+                if let Ok(data) = dir.read(&format!("id-{}", file.id), MAX_BYTES) {
+                    return Ok(data);
+                }
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, "khong tim thay tep cuc bo"))
     }
 
     pub(crate) fn probe_file(&self, data: &[u8]) -> io::Result<File> {
@@ -176,12 +247,13 @@ impl FileInbox {
 
     pub(crate) fn describe(&self, file: &Attachment) -> Value {
         let key = file.key();
+        let key_no_url = crate::auth::digest(&json!([file.kind, file.thread, file.id, ""]).to_string());
         let dir = self.directory(false).ok();
-        let meta = dir.as_ref().and_then(|dir| dir.open_file(&key).ok()?.metadata().ok());
+        let meta = dir.as_ref().and_then(|dir| dir.open_file(&key).or_else(|_| dir.open_file(&key_no_url)).ok()?.metadata().ok());
         let error = if meta.is_none() {
             dir.as_ref().and_then(|dir| String::from_utf8(dir.read(&format!("{key}.error"), 256).ok()?).ok()).unwrap_or_default()
         } else { String::new() };
-        let saved = dir.as_ref().is_some_and(|dir| dir.open_file(&format!("{key}.ready")).is_ok());
+        let saved = dir.as_ref().is_some_and(|dir| dir.open_file(&format!("{key}.ready")).is_ok() || dir.open_file(&format!("{key_no_url}.ready")).is_ok());
         let status = if meta.is_some() { "downloaded" } else if saved { "missing" } else if error.is_empty() { "pending" } else { "failed" };
         let downloaded_at = meta.as_ref().and_then(|meta| meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_secs_f64());
         json!({"thread_type":file.kind,"thread_id":file.thread,"msg_id":file.id,"sender_id":super::cursor::text(&file.message["sender_id"]),
@@ -243,6 +315,79 @@ mod tests {
     use super::*;
     use crate::test_support::{FakeZalo, Fixture};
     use axum::{Router, body::{Body, Bytes}, response::IntoResponse, routing::get};
+
+    fn inbox_with(root: &Fixture) -> FileInbox {
+        FileInbox::new(&root.0, "fake-own", ZaloEndpoints::loopback("127.0.0.1:9".parse().unwrap()), "zpw_sek=fake-cookie", "fake-agent",
+            Arc::new(std::sync::atomic::AtomicBool::new(true)))
+    }
+
+    /// Tải tự động theo LOẠI tệp + ngưỡng MB; «stream» không tự tải gì; tin của chính mình không bao giờ tự tải; thiếu cấu hình loại ⇒ không tải.
+    #[test]
+    fn auto_download_follows_mode_kind_switch_and_size_limit() {
+        let file = |kind: &str, own: bool, size: Option<u64>| {
+            let mut m = json!({"kind":kind,"is_self":own,"file_url":"http://x/y","file_name":"a.bin","text":""});
+            if let Some(n) = size { m["file_size"] = json!(n); }
+            Attachment::from_message("user", "fake-peer", "m1", m).unwrap()
+        };
+        let local = json!({"mode":"local","auto_download":{"file":{"on":true,"max_mb":50},"photo":{"on":false,"max_mb":20},"video":{"on":true,"max_mb":10},"voice":{"on":false,"max_mb":10}}});
+        assert!(file("file", false, None).auto_download(&local), "tệp bật, không biết cỡ ⇒ tải");
+        assert!(!file("photo", false, None).auto_download(&local), "ảnh tắt");
+        assert!(!file("voice", false, None).auto_download(&local), "thoại tắt");
+        assert!(file("video", false, Some(10 * 1024 * 1024)).auto_download(&local), "đúng ngưỡng 10 MB ⇒ tải");
+        assert!(!file("video", false, Some(10 * 1024 * 1024 + 1)).auto_download(&local), "vượt ngưỡng 10 MB ⇒ không tải");
+        assert!(file("file", false, Some(50 * 1024 * 1024)).auto_download(&local));
+        let photos = json!({"mode":"local","auto_download":{"photo":{"on":true,"max_mb":5}}});
+        assert!(file("photo", false, Some(5 * 1024 * 1024)).auto_download(&photos)); assert!(!file("photo", false, Some(6 * 1024 * 1024)).auto_download(&photos));
+        assert!(!file("file", false, None).auto_download(&photos), "loại không có trong cấu hình ⇒ không tải");
+        let stream = json!({"mode":"stream","auto_download":{"file":{"on":true,"max_mb":50},"photo":{"on":true,"max_mb":50}}});
+        assert!(!file("file", false, None).auto_download(&stream), "xem trực tuyến: không tự tải gì dù bật loại");
+        assert!(!file("file", true, None).auto_download(&local), "tin của mình không tự tải");
+        assert!(!file("file", false, None).auto_download(&json!({})), "cài đặt rỗng ⇒ không tải");
+    }
+
+    /// Xem trước «Dọn ngay»: cùng con số như dọn thật nhưng KHÔNG xóa tệp nào.
+    #[test]
+    fn sweep_preview_counts_exactly_what_a_real_sweep_removes_without_deleting() {
+        let root = Fixture::new();
+        let inbox = inbox_with(&root);
+        let dir = inbox.directory(true).unwrap();
+        for (name, secs_old) in [("a", 5000u64), ("b", 3000), ("c", 100)] {
+            dir.write(name, &[7u8; 1000]).unwrap();
+            File::options().write(true).open(dir.descriptor.join(name)).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(secs_old)).unwrap();
+        }
+        let policy = json!({"mode":"local","files_days":0,"max_cache_mb":0});
+        assert_eq!(inbox.apply_policy_preview(&policy), (0, 0));
+        let now = std::time::SystemTime::now();
+        let preview = inbox.sweep_run(Some(Duration::from_secs(2000)), None, now, false);
+        assert_eq!(preview, (2, 2000), "a và b quá 2000 s");
+        assert_eq!(inbox.cache_bytes(), 3000, "xem trước không xóa gì");
+        assert_eq!(inbox.sweep(Some(Duration::from_secs(2000)), None, now), preview, "dọn thật cho đúng số đã xem trước");
+        assert_eq!(inbox.cache_bytes(), 1000);
+    }
+
+    /// Dọn tệp: theo tuổi (stream_ttl_s hoặc files_days), theo trần dung lượng (xóa cũ nhất trước), không đụng tệp probe-.
+    #[test]
+    fn sweep_removes_by_age_and_by_cap_oldest_first() {
+        let root = Fixture::new();
+        let inbox = inbox_with(&root);
+        let dir = inbox.directory(true).unwrap();
+        for (name, secs_old) in [("a", 5000u64), ("b", 3000), ("c", 100), ("probe-x", 9000)] {
+            dir.write(name, &[7u8; 1000]).unwrap();
+            let t = std::time::SystemTime::now() - Duration::from_secs(secs_old);
+            File::options().write(true).open(dir.descriptor.join(name)).unwrap().set_modified(t).unwrap();
+        }
+        assert_eq!(inbox.cache_bytes(), 4000);
+        let now = std::time::SystemTime::now();
+        assert_eq!(inbox.sweep(Some(Duration::from_secs(4000)), None, now), (1, 1000), "chỉ «a» quá 4000 s (probe- được giữ)");
+        assert_eq!(inbox.sweep(None, Some(1500), now), (1, 1000), "trần 1500 B: bỏ tệp cũ nhất còn lại (b); probe- không bị đụng");
+        assert!(inbox.directory(false).unwrap().open_file("c").is_ok());
+        assert!(inbox.directory(false).unwrap().open_file("b").is_err());
+        assert!(inbox.directory(false).unwrap().open_file("probe-x").is_ok());
+        // Chính sách: stream giữ theo stream_ttl_s, local giữ theo files_days (0 = mãi).
+        assert_eq!(inbox.apply_policy(&json!({"mode":"stream","stream_ttl_s":10,"files_days":0})).0, 1, "tệp «c» 100 s tuổi > 10 s");
+        dir.write("d", b"x").unwrap();
+        assert_eq!(inbox.apply_policy(&json!({"mode":"local","files_days":0,"max_cache_mb":0})), (0, 0), "files_days=0 và không trần: giữ hết");
+    }
 
     #[tokio::test]
     async fn download_limits_integrity_and_cache_directory_symlinks_are_rejected() {

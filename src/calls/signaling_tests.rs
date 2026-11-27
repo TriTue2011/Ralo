@@ -306,3 +306,739 @@ async fn delayed_video_activation_respects_manual_camera_stop() {
         service.shutdown();
     }
 }
+
+#[tokio::test]
+async fn incoming_call_and_video_request_resolve_contact_name_and_status() {
+    let (service, _media, wire, _root, _server) = setup(0, 0, false, true).await;
+    let book = Arc::new(crate::zalo::contacts::ContactBook::default());
+    book.update_contacts(&json!({
+        "friends": {"rows": [{"id": "fake-friend", "name": "Nguyen Thi Friend"}]},
+        "groups": {"rows": [{"id": "fake-group", "name": "Nhom Hop"}]}
+    }));
+    service.set_contacts(book);
+
+    let batch = json!({"controls":[{"content":{"act_type":"voip","data":json!({"act":"request","callId":201,"uidN":"fake-friend","callType":0,"sessId":"fake-s","rtpAddress":"127.0.0.1:4200","rtcpAddress":"127.0.0.1:4201"}).to_string()}}]});
+    service.handle_batch(&batch);
+    let snap = service.snapshot();
+    assert_eq!(snap["active"]["peer"], "Nguyen Thi Friend");
+    service.answer(Some(201)).await.unwrap();
+    service.video_request(201);
+
+    let group_batch = json!({"controls":[{"content":{"act_type":"voip","data":json!({"act":"grouprequest","callId":202,"uidN":"fake-host","groupId":"fake-group"}).to_string()}}]});
+    service.handle_batch(&group_batch);
+    service.end(Some(201)).await.unwrap();
+    let stranger_batch = json!({"controls":[{"content":{"act_type":"voip","data":json!({"act":"request","callId":203,"uidN":"fake-stranger","callType":0,"sessId":"fake-s2","rtpAddress":"127.0.0.1:4200","rtcpAddress":"127.0.0.1:4201"}).to_string()}}]});
+    service.handle_batch(&stranger_batch);
+    assert_eq!(service.snapshot()["active"]["peer"], "Người lạ");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while wire.hooks.lock().unwrap().len() < 4 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let hooks = wire.hooks.lock().unwrap();
+    let incoming_friend = hooks.iter().find(|h| h["type"] == "call.incoming" && h["call_id"] == "201").unwrap();
+    assert_eq!(incoming_friend["peer"], "Nguyen Thi Friend");
+    assert_eq!(incoming_friend["contact_status"], "friend");
+    let vreq = hooks.iter().find(|h| h["status"] == "video_request" && h["call_id"] == "201").unwrap();
+    assert_eq!(vreq["peer"], "Nguyen Thi Friend");
+    assert_eq!(vreq["contact_status"], "friend");
+    assert_eq!(vreq["account"], "fake-own");
+    let incoming_group = hooks.iter().find(|h| h["type"] == "call.incoming" && h["call_id"] == "202").unwrap();
+    assert_eq!(incoming_group["peer"], "Nhom Hop");
+    assert_eq!(incoming_group["contact_status"], "group");
+    let incoming_stranger = hooks.iter().find(|h| h["type"] == "call.incoming" && h["call_id"] == "203").unwrap();
+    assert_eq!(incoming_stranger["contact_status"], "stranger");
+    assert_eq!(incoming_stranger["peer"], "Người lạ");
+    drop(hooks);
+
+    service.contacts.lock().unwrap().as_ref().unwrap().remember_profile("fake-stranger", "Nguoi La Da Tra");
+    assert_eq!(service.snapshot()["active"]["peer"], "Nguoi La Da Tra");
+    service.shutdown();
+}
+
+#[derive(Clone)]
+struct B35Wire {
+    requests: Arc<Mutex<Vec<(String, Value, String, Option<String>, String, String)>>>,
+    timeline: Arc<Mutex<Vec<String>>>,
+    alloc_addrs: Vec<String>,
+    alloc_token: String,
+    step2_override: Option<Value>,
+    answer_delay_ms: u64,
+    request_delay_ms: u64,
+}
+
+async fn b35_signal(State(wire): State<B35Wire>, request: Request) -> Json<Value> {
+    let path = request.uri().path().to_owned();
+    let ua = request.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let origin = request.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let url = reqwest::Url::parse(&format!("http://fixture.invalid{}", request.uri())).unwrap();
+    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let zpw_type = query.get("zpw_type").cloned().unwrap_or_default();
+    let zpw_ver = query.get("zpw_ver").cloned().unwrap_or_default();
+    let body = crypto::postlogin(&json!({"data": query["params"]}), KEY).unwrap();
+    wire.requests.lock().unwrap().push((path.clone(), body, ua, origin, zpw_type, zpw_ver));
+    if path.ends_with("/requestcall") {
+        wire.timeline.lock().unwrap().push("11300".into());
+        let servers: Vec<Value> = wire.alloc_addrs.iter().map(|addr| json!({"rtpaddr": addr, "rtcpaddr": addr})).collect();
+        return Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": {
+            "status": 0, "sessId": wire.alloc_token, "fromId": 21, "toId": 22, "servers": servers
+        }})).unwrap()}));
+    }
+    if path.ends_with("/answer") {
+        wire.timeline.lock().unwrap().push("11303_start".into());
+        if wire.answer_delay_ms > 0 { tokio::time::sleep(Duration::from_millis(wire.answer_delay_ms)).await; }
+        wire.timeline.lock().unwrap().push("11303_done".into());
+        return Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": {"ok": true}})).unwrap()}));
+    }
+    if path.ends_with("/request") {
+        wire.timeline.lock().unwrap().push("11301_start".into());
+        if wire.request_delay_ms > 0 { tokio::time::sleep(Duration::from_millis(wire.request_delay_ms)).await; }
+        wire.timeline.lock().unwrap().push("11301_done".into());
+        let data = wire.step2_override.clone().unwrap_or_else(|| json!({"status": 0}));
+        return Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": data})).unwrap()}));
+    }
+    Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": {"ok": true}})).unwrap()}))
+}
+
+async fn setup_b35(
+    wire: B35Wire,
+    media: Option<Arc<dyn MediaTransport>>,
+    select_timeout: Duration,
+) -> (Arc<CallService>, B35Wire, Fixture, FakeZalo) {
+    let root = Fixture::new();
+    let server = FakeZalo::spawn(Router::new().route("/api/voicecall/{*path}", get(b35_signal)).with_state(wire.clone())).await;
+    let endpoints = ZaloEndpoints::loopback(server.addr);
+    let mut http = ZaloHttp::new(endpoints.clone(), "zalo-pc-qr/1.0").unwrap();
+    http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+    let session: Session = serde_json::from_value(json!({
+        "zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "synthetic-device", "uid": "fake-own", "client": "web"
+    })).unwrap();
+    let chat = Arc::new(Chat::new(
+        Arc::new(http), endpoints, session, (30, 695),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        Arc::new(crate::zalo::file_async::FileAsync::default()),
+    ));
+    let hooks = Webhooks::open(&root.0, &json!({}));
+    let mut service = CallService::new(chat, hooks, Arc::new(EventHub::default()), media, &root.0);
+    let inner = Arc::get_mut(&mut service).unwrap();
+    inner.min_ring = Duration::ZERO;
+    inner.connect_wait = Duration::from_millis(50);
+    inner.select_timeout = select_timeout;
+    (service, wire, root, server)
+}
+
+async fn spawn_fake_relay(
+    timeline: Arc<Mutex<Vec<String>>>,
+    label: &'static str,
+    reply_init: bool,
+    session_bytes: [u8; 4],
+) -> (String, tokio::task::JoinHandle<()>) {
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap().to_string();
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let mut probe_seen = false;
+        let mut init11_seen = false;
+        let mut init12_seen = false;
+        let mut rtp_seen = false;
+        loop {
+            let Ok((n, client)) = sock.recv_from(&mut buf).await else { break; };
+            let pkt = &buf[..n];
+            if !probe_seen && n >= 26 && pkt[..2] == [1, 1] && pkt[18] == 5 {
+                probe_seen = true;
+                timeline.lock().unwrap().push(format!("{label}:probe"));
+            } else if n > 31 && pkt[..2] == [1, 0x7e] {
+                let cmd = u16::from_le_bytes([pkt[18], pkt[19]]);
+                if cmd == 11 && !init11_seen {
+                    init11_seen = true;
+                    timeline.lock().unwrap().push(format!("{label}:init_11"));
+                } else if cmd == 12 && !init12_seen {
+                    init12_seen = true;
+                    timeline.lock().unwrap().push(format!("{label}:init_12"));
+                }
+                if reply_init && matches!(cmd, 11 | 12) {
+                    let tail = b"127.0.0.1|9999";
+                    let mut reply = vec![0u8; 35];
+                    reply[..2].copy_from_slice(&[2, 0x7e]);
+                    reply[10..14].copy_from_slice(&pkt[10..14]);
+                    reply[18..20].copy_from_slice(&pkt[18..20]);
+                    reply[20] = 2;
+                    reply[25..29].copy_from_slice(&pkt[21..25]);
+                    reply[29..33].copy_from_slice(&session_bytes);
+                    reply[33..35].copy_from_slice(&(tail.len() as u16).to_le_bytes());
+                    reply.extend_from_slice(tail);
+                    timeline.lock().unwrap().push(format!("{label}:type02"));
+                    let _ = sock.send_to(&reply, client).await;
+                }
+            } else if n > 5 && pkt[0] == 3 && !rtp_seen {
+                rtp_seen = true;
+                timeline.lock().unwrap().push(format!("{label}:rtp_tx"));
+            }
+        }
+    });
+    (addr, handle)
+}
+
+fn b35_incoming_event(id: u32, addr: &str, token: &str) -> Value {
+    json!({"controls":[{"content":{"act_type":"voip","data":json!({
+        "act": "request", "callId": id, "callerId": "fake-peer", "callerName": "Fake Peer",
+        "uidTo": 11, "uidFrom": 12, "session": token, "codec": CODEC,
+        "rtpAddress": addr, "rtcpAddress": addr,
+        "params": json!({"ts": crate::auth::now() * 1000.0, "extendData": json!({"srtpMode": 0}).to_string()}).to_string()
+    }).to_string()}}]})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b35_incoming_signaling_order_waits_for_init12_and_type02_and_holds_media_until_11303_completes() {
+    use super::super::udp::{UdpConfig, UdpMedia};
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let (good_addr, good_task) = spawn_fake_relay(timeline.clone(), "good", true, [7; 4]).await;
+    let event_token = URL_SAFE_NO_PAD.encode([11u8; 115]);
+    let alloc_token = URL_SAFE_NO_PAD.encode([22u8; 115]);
+    let wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: timeline.clone(),
+        alloc_addrs: vec![good_addr.clone()],
+        alloc_token: alloc_token.clone(),
+        step2_override: None,
+        answer_delay_ms: 80,
+        request_delay_ms: 0,
+    };
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true, probe_delay: Duration::from_millis(10), ping_interval: Duration::from_millis(20), ..Default::default()
+    }));
+    let (service, wire, _root, _server) = setup_b35(wire, Some(media), Duration::from_millis(800)).await;
+    service.handle_batch(&b35_incoming_event(301, &good_addr, &event_token));
+    let answered = service.answer(Some(301)).await.unwrap();
+    assert_eq!(answered["ok"], true);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !timeline.lock().unwrap().iter().any(|e| e == "good:rtp_tx") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    {
+        let log = timeline.lock().unwrap();
+        let pos = |k: &str| log.iter().position(|e| e == k).unwrap_or_else(|| panic!("missing {k} in {log:?}"));
+        assert!(pos("good:probe") < pos("good:init_12"), "{log:?}");
+        assert!(pos("good:init_12") < pos("good:type02"), "{log:?}");
+        assert!(pos("good:type02") < pos("11303_start"), "{log:?}");
+        assert!(pos("11303_start") < pos("11303_done"), "{log:?}");
+        assert!(pos("11303_done") < pos("good:rtp_tx"), "{log:?}");
+    }
+    for (path, _body, ua, origin, zpw_type, zpw_ver) in wire.requests.lock().unwrap().iter() {
+        assert_eq!(ua, "ZaloPC-win32-24v697", "{path}");
+        assert!(origin.is_none(), "Origin must be omitted on {path}");
+        assert_eq!((zpw_type.as_str(), zpw_ver.as_str()), ("24", "697"), "{path}");
+    }
+    service.shutdown();
+    good_task.abort();
+
+    // Fallback from silent event relay to responsive allocated relay
+    let fb_timeline = Arc::new(Mutex::new(Vec::new()));
+    let (silent_addr, silent_task) = spawn_fake_relay(fb_timeline.clone(), "silent_ev", false, [1; 4]).await;
+    let (alloc_addr, alloc_task) = spawn_fake_relay(fb_timeline.clone(), "good_alloc", true, [8; 4]).await;
+    let fb_wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: fb_timeline,
+        alloc_addrs: vec![alloc_addr.clone()],
+        alloc_token: alloc_token.clone(),
+        step2_override: None,
+        answer_delay_ms: 10,
+        request_delay_ms: 0,
+    };
+    let fb_media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true, probe_delay: Duration::from_millis(10), ping_interval: Duration::from_millis(20), ..Default::default()
+    }));
+    let (fb_service, fb_wire, _root, _server) = setup_b35(fb_wire, Some(fb_media), Duration::from_millis(120)).await;
+    fb_service.handle_batch(&b35_incoming_event(302, &silent_addr, &event_token));
+    assert_eq!(fb_service.answer(Some(302)).await.unwrap()["ok"], true);
+    {
+        let reqs = fb_wire.requests.lock().unwrap();
+        let ans = &reqs.iter().find(|r| r.0.ends_with("/answer")).unwrap().1;
+        assert_eq!(ans["rtpAddress"], alloc_addr);
+        assert_eq!(ans["rtcpAddress"], alloc_addr);
+        assert_eq!(ans["session_id"], alloc_token);
+    }
+    fb_service.shutdown();
+    silent_task.abort();
+    alloc_task.abort();
+
+    // Total timeout on both relays returns khong_chon_duoc_relay without sending 11303
+    let dead_timeline = Arc::new(Mutex::new(Vec::new()));
+    let (dead_ev_addr, dead_ev_task) = spawn_fake_relay(dead_timeline.clone(), "dead_ev", false, [1; 4]).await;
+    let (dead_al_addr, dead_al_task) = spawn_fake_relay(dead_timeline, "dead_al", false, [2; 4]).await;
+    let dead_wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: Arc::new(Mutex::new(Vec::new())),
+        alloc_addrs: vec![dead_al_addr],
+        alloc_token,
+        step2_override: None,
+        answer_delay_ms: 0,
+        request_delay_ms: 0,
+    };
+    let dead_media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true, probe_delay: Duration::from_millis(10), ping_interval: Duration::from_millis(20), ..Default::default()
+    }));
+    let (dead_service, dead_wire, _root, _server) = setup_b35(dead_wire, Some(dead_media), Duration::from_millis(80)).await;
+    dead_service.handle_batch(&b35_incoming_event(303, &dead_ev_addr, &event_token));
+    let err = dead_service.answer(Some(303)).await.unwrap_err();
+    assert_eq!(err.error(), "khong_chon_duoc_relay");
+    assert!(!dead_wire.requests.lock().unwrap().iter().any(|r| r.0.ends_with("/answer")));
+    dead_service.shutdown();
+    dead_ev_task.abort();
+    dead_al_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b35_outgoing_signaling_order_waits_for_init11_and_type02_holds_media_and_cancel_uses_own_caller_id() {
+    use super::super::udp::{UdpConfig, UdpMedia};
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let (silent0_addr, silent0_task) = spawn_fake_relay(timeline.clone(), "silent0", false, [1; 4]).await;
+    let (good1_addr, good1_task) = spawn_fake_relay(timeline.clone(), "good1", true, [9; 4]).await;
+    let alloc_token = URL_SAFE_NO_PAD.encode([31u8; 115]);
+    let wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: timeline.clone(),
+        alloc_addrs: vec![silent0_addr, good1_addr.clone()],
+        alloc_token: alloc_token.clone(),
+        step2_override: None,
+        answer_delay_ms: 0,
+        request_delay_ms: 80,
+    };
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true, probe_delay: Duration::from_millis(10), ping_interval: Duration::from_millis(20), ..Default::default()
+    }));
+    let (service, wire, _root, _server) = setup_b35(wire, Some(media), Duration::from_millis(800)).await;
+    let requested = service.request(&json!({"callee_id": "fake-peer", "type": "video"})).await.unwrap();
+    assert_eq!(requested["request_sent"], true);
+    let call_id = requested["call_id"].as_u64().unwrap() as u32;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !timeline.lock().unwrap().iter().any(|e| e == "good1:rtp_tx") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    {
+        let log = timeline.lock().unwrap();
+        let pos = |k: &str| log.iter().position(|e| e == k).unwrap_or_else(|| panic!("missing {k} in {log:?}"));
+        assert!(pos("11300") < pos("good1:probe"), "{log:?}");
+        assert!(pos("good1:probe") < pos("good1:init_11"), "{log:?}");
+        assert!(pos("good1:init_11") < pos("good1:type02"), "{log:?}");
+        assert!(pos("good1:type02") < pos("11301_start"), "{log:?}");
+        assert!(pos("11301_start") < pos("11301_done"), "{log:?}");
+        assert!(pos("11301_done") < pos("good1:rtp_tx"), "{log:?}");
+    }
+    service.end(Some(call_id)).await.unwrap();
+    {
+        let reqs = wire.requests.lock().unwrap();
+        for (path, _body, ua, origin, zpw_type, zpw_ver) in reqs.iter() {
+            assert_eq!(ua, "ZaloPC-win32-24v697", "{path}");
+            assert!(origin.is_none(), "Origin must be omitted on {path}");
+            assert_eq!((zpw_type.as_str(), zpw_ver.as_str()), ("24", "697"), "{path}");
+        }
+        let step2 = &reqs.iter().find(|r| r.0.ends_with("/request")).unwrap().1;
+        assert_eq!(step2["rtpAddress"], good1_addr);
+        assert_eq!(step2["rtcpAddress"], good1_addr);
+        let cancel = &reqs.iter().find(|r| r.0.ends_with("/cancel")).unwrap().1;
+        assert_eq!(cancel["callerId"], "fake-own");
+        assert_eq!(cancel["callType"], 3);
+    }
+    service.shutdown();
+    silent0_task.abort();
+    good1_task.abort();
+
+    // Audio outgoing rejected via {ok: false} triggers cancel with callerId=fake-own & callType=1
+    let rej_wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: Arc::new(Mutex::new(Vec::new())),
+        alloc_addrs: vec!["127.0.0.1:4200".into()],
+        alloc_token,
+        step2_override: Some(json!({"ok": false})),
+        answer_delay_ms: 0,
+        request_delay_ms: 0,
+    };
+    let fake_media = Arc::new(FakeMedia::default());
+    let (rej_service, rej_wire, _root, _server) = setup_b35(rej_wire, Some(fake_media), Duration::from_millis(80)).await;
+    let rejected = rej_service.request(&json!({"callee_id": "fake-peer"})).await.unwrap();
+    assert_eq!(rejected["ended_reason"], "server_rejected");
+    {
+        let reqs = rej_wire.requests.lock().unwrap();
+        let cancel = &reqs.iter().find(|r| r.0.ends_with("/cancel")).unwrap().1;
+        assert_eq!(cancel["callerId"], "fake-own");
+        assert_eq!(cancel["callType"], 1);
+    }
+    rej_service.shutdown();
+}
+
+#[tokio::test]
+async fn b35_concurrent_answer_without_call_id_returns_already_and_single_11303() {
+    let (service, _media, wire, _root, _server) = setup(0, 0, false, true).await;
+    service.handle_batch(&event("request", 303));
+    let (r1, r2) = tokio::join!(service.answer(None), service.answer(None));
+    let r3 = service.answer(None).await.unwrap();
+    let results = [r1.unwrap(), r2.unwrap(), r3];
+    let already_count = results.iter().filter(|r| r.get("already") == Some(&json!(true))).count();
+    assert_eq!(already_count, 2, "{results:?}");
+    let answers = wire.requests.lock().unwrap().iter().filter(|(p, _)| p.ends_with("/answer")).count();
+    assert_eq!(answers, 1);
+    service.shutdown();
+}
+
+fn assert_stages_in_order(log: &str, markers: &[&str]) {
+    let lines: Vec<&str> = log.lines().collect();
+    let mut prev: Option<usize> = None;
+    for marker in markers {
+        let pos = lines
+            .iter()
+            .position(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("missing marker `{marker}` in:\n{log}"));
+        if let Some(p) = prev {
+            assert!(p < pos, "marker `{marker}` at line {pos} did not follow previous line {p} in:\n{log}");
+        }
+        prev = Some(pos);
+    }
+}
+
+#[tokio::test]
+async fn b6_answer_success_records_ordered_lifecycle_stages_without_secrets() {
+    let (service, _media, wire, root, _server) = setup(0, 0, false, true).await;
+    service.handle_batch(&event("request", 601));
+    let res = service.answer(Some(601)).await.unwrap();
+    assert_eq!(res["ok"], true);
+    let log = std::fs::read_to_string(root.0.join("calltrace/601.log")).unwrap();
+    assert_stages_in_order(
+        &log,
+        &[
+            "stage=answer_request",
+            "stage=min_ring_wait",
+            "stage=req11300",
+            "stage=media_start",
+            "stage=relay_selected",
+            "stage=answer11303",
+            "stage=answer_result code=0",
+            "event=answered",
+        ],
+    );
+    for secret in [wire.token.as_str(), "synthetic-phone-must-not-log", "fake-cookie", "127.0.0.1:4400", "synthetic-device"] {
+        assert!(!log.contains(secret), "secret `{secret}` leaked in:\n{log}");
+    }
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn b6_answer_11303_minus101_records_code_and_error_and_marks_loi() {
+    let (service, _media, _wire, root, _server) = setup(-101, 0, false, true).await;
+    service.handle_batch(&event("request", 602));
+    let res = service.answer(Some(602)).await.unwrap();
+    assert_eq!(res["warning"], "zalo_answer_-101");
+    let log = std::fs::read_to_string(root.0.join("calltrace/602.log")).unwrap();
+    assert!(log.contains("stage=answer_result code=-101"), "{log}");
+    assert!(log.contains("stage=error") && log.contains("code=-101"), "{log}");
+    let loi = std::fs::read_to_string(root.0.join("calltrace/602.loi")).unwrap();
+    assert_eq!(loi.trim(), "zalo_answer_-101");
+    service.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b6_relay_timeout_records_timeout_and_fallback_then_succeeds() {
+    use super::super::udp::{UdpConfig, UdpMedia};
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let (silent_addr, silent_task) = spawn_fake_relay(timeline.clone(), "b6_silent", false, [1; 4]).await;
+    let (alloc_addr, alloc_task) = spawn_fake_relay(timeline, "b6_alloc", true, [8; 4]).await;
+    let event_token = URL_SAFE_NO_PAD.encode([11u8; 115]);
+    let alloc_token = URL_SAFE_NO_PAD.encode([22u8; 115]);
+    let wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: Arc::new(Mutex::new(Vec::new())),
+        alloc_addrs: vec![alloc_addr],
+        alloc_token,
+        step2_override: None,
+        answer_delay_ms: 5,
+        request_delay_ms: 0,
+    };
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true,
+        probe_delay: Duration::from_millis(10),
+        ping_interval: Duration::from_millis(20),
+        ..Default::default()
+    }));
+    let (service, _wire, root, _server) = setup_b35(wire, Some(media), Duration::from_millis(100)).await;
+    service.handle_batch(&b35_incoming_event(603, &silent_addr, &event_token));
+    assert_eq!(service.answer(Some(603)).await.unwrap()["ok"], true);
+    let log = std::fs::read_to_string(root.0.join("calltrace/603.log")).unwrap();
+    assert_stages_in_order(
+        &log,
+        &[
+            "stage=media_start",
+            "stage=relay_timeout",
+            "stage=fallback",
+            "stage=relay_selected",
+            "stage=answer11303",
+            "stage=answer_result code=0",
+        ],
+    );
+    service.shutdown();
+    silent_task.abort();
+    alloc_task.abort();
+}
+
+#[tokio::test]
+async fn b6_remote_cancel_accepted_elsewhere_busy_and_outgoing_trace_stages() {
+    let (service, _media, _wire, root, _server) = setup(0, 0, false, true).await;
+    // (v) Tín hiệu cancel từ xa khi đang đổ chuông -> cancel_remote
+    service.handle_batch(&event("request", 604));
+    service.handle_batch(&event("cancel_call", 604));
+    let log_604 = std::fs::read_to_string(root.0.join("calltrace/604.log")).unwrap();
+    assert!(log_604.contains("stage=incoming_request"), "{log_604}");
+    assert!(log_604.contains("stage=cancel_remote"), "{log_604}");
+
+    // Thiết bị khác nghe khi đang đổ chuông -> accepted_elsewhere
+    service.handle_batch(&event("request", 605));
+    service.handle_batch(&event("answer", 605));
+    let log_605 = std::fs::read_to_string(root.0.join("calltrace/605.log")).unwrap();
+    assert!(log_605.contains("stage=accepted_elsewhere"), "{log_605}");
+    service.reject(Some(605)).await.unwrap();
+    assert!(std::fs::read_to_string(root.0.join("calltrace/605.log")).unwrap().contains("stage=reject_request"));
+
+    // Gọi đi + bận + hangup
+    let out = service.request(&json!({"callee_id": "fake-peer", "peer_name": "Ban B6"})).await.unwrap();
+    let out_id = out["call_id"].as_u64().unwrap() as u32;
+    service.handle_batch(&event("request", 606));
+    let log_606 = std::fs::read_to_string(root.0.join("calltrace/606.log")).unwrap();
+    assert!(log_606.contains("stage=busy"), "{log_606}");
+    service.end(Some(out_id)).await.unwrap();
+    let log_out = std::fs::read_to_string(root.0.join(format!("calltrace/{out_id}.log"))).unwrap();
+    assert_stages_in_order(
+        &log_out,
+        &[
+            "stage=outgoing_request",
+            "stage=outgoing_11300",
+            "stage=media_start",
+            "stage=relay_selected",
+            "stage=outgoing_11301",
+            "stage=outgoing_result",
+            "stage=hangup_request",
+        ],
+    );
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn b6_no_secret_leak_in_trace_for_srtpkey_imei_and_token() {
+    let (service, _media, wire, root, _server) = setup(0, 0, false, true).await;
+    let fake_srtp = "FAKE_SRTP_KEY_SECRET_32CHARS_0001";
+    *wire.allocation_key.lock().unwrap() = Some(base64::engine::general_purpose::STANDARD.encode([23u8; 30]));
+    service.handle_batch(&event("request", 607));
+    service.answer(Some(607)).await.unwrap();
+    service.trace().note(
+        607,
+        "answer11303",
+        &format!(
+            "srtpKey={fake_srtp} imei=86123456789012345 token=synthetic-token-secret-must-not-leak-001 \
+             cookie=zpw_sek=synthetic-cookie-val peer=Nguyen_Van_Bi_Mat phone=0901234567 rtp=127.0.0.1:4400 server=8.8.8.8:4200"
+        ),
+    );
+    let log = std::fs::read_to_string(root.0.join("calltrace/607.log")).unwrap();
+    assert!(log.contains("server=8.8.8.8:4200"), "{log}");
+    for secret in [
+        fake_srtp,
+        "86123456789012345",
+        "synthetic-token-secret-must-not-leak-001",
+        "zpw_sek=synthetic-cookie-val",
+        "Nguyen_Van_Bi_Mat",
+        "0901234567",
+        "127.0.0.1:4400",
+        "synthetic-phone-must-not-log",
+        "synthetic-device",
+        wire.token.as_str(),
+    ] {
+        assert!(!log.contains(secret), "secret `{secret}` leaked in:\n{log}");
+    }
+    service.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b7_silent_relay_timeout_logs_counters_and_hint_and_returns_diag_without_secrets() {
+    use super::super::udp::{UdpConfig, UdpMedia};
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let (dead_ev_addr, dead_ev_task) = spawn_fake_relay(timeline.clone(), "b7_ev_silent", false, [1; 4]).await;
+    let (dead_al_addr, dead_al_task) = spawn_fake_relay(timeline, "b7_al_silent", false, [2; 4]).await;
+    let event_token = URL_SAFE_NO_PAD.encode([11u8; 115]);
+    let alloc_token = URL_SAFE_NO_PAD.encode([22u8; 115]);
+    let wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: Arc::new(Mutex::new(Vec::new())),
+        alloc_addrs: vec![dead_al_addr.clone()],
+        alloc_token: alloc_token.clone(),
+        step2_override: None,
+        answer_delay_ms: 0,
+        request_delay_ms: 0,
+    };
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true,
+        probe_delay: Duration::from_millis(5),
+        ping_interval: Duration::from_millis(20),
+        ..Default::default()
+    }));
+    let (service, _wire, root, _server) = setup_b35(wire, Some(media), Duration::from_millis(80)).await;
+    let incoming = json!({"controls":[{"content":{"act_type":"voip","data":json!({
+        "act": "request", "callId": 701, "callerId": "fake-peer", "callerName": "FAKE_SRTP_KEY_SECRET_32CHARS_0001",
+        "uidTo": 11, "uidFrom": 12, "session": event_token, "codec": CODEC,
+        "rtpAddress": dead_ev_addr, "rtcpAddress": dead_ev_addr,
+        "params": json!({"ts": crate::auth::now() * 1000.0, "extendData": json!({"srtpMode": 1}).to_string()}).to_string()
+    }).to_string()}}]});
+    service.handle_batch(&incoming);
+    let err = service.answer(Some(701)).await.unwrap_err();
+    assert_eq!(err.error(), "khong_chon_duoc_relay");
+    let diag = err.diag().expect("khong_chon_duoc_relay phải trả kèm diag");
+    assert!(diag["probe_tx"].as_u64().unwrap() >= 20, "{diag}");
+    assert_eq!(diag["type02_rx"], 0);
+    assert_eq!(diag["unknown_rx"], 0);
+    assert_eq!(diag["recv_errors"], 0);
+    assert_eq!(diag["relay_addr_family"], json!(["v4"]));
+    assert!(diag["local_bind"].as_str().unwrap().starts_with("0.0.0.0:"));
+    assert_eq!(diag["hint"], "đường UDP ra relay không thông (NAT/tường lửa/IPv6)");
+    assert!(diag["first_attempt"].is_object());
+
+    let log = std::fs::read_to_string(root.0.join("calltrace/701.log")).unwrap();
+    assert!(log.contains("stage=relay_timeout"), "{log}");
+    assert!(log.contains("probe_tx="), "{log}");
+    assert!(log.contains("type02_rx=0"), "{log}");
+    assert!(log.contains("relay_addr_family=v4"), "{log}");
+    assert!(log.contains("local_bind=0.0.0.0:"), "{log}");
+    assert!(log.contains("hint=đường UDP ra relay không thông (NAT/tường lửa/IPv6)"), "{log}");
+    let ev_key = &event_token[..30];
+    let al_key = &alloc_token[..30];
+    let diag_text = diag.to_string();
+    for secret in [
+        event_token.as_str(),
+        alloc_token.as_str(),
+        ev_key,
+        al_key,
+        "FAKE_SRTP_KEY_SECRET_32CHARS_0001",
+        "fake-cookie",
+        "synthetic-device",
+        dead_ev_addr.as_str(),
+        dead_al_addr.as_str(),
+    ] {
+        assert!(!diag_text.contains(secret), "secret `{secret}` leaked in diag: {diag_text}");
+        assert!(!log.contains(secret), "secret `{secret}` leaked in log:\n{log}");
+    }
+    service.shutdown();
+    dead_ev_task.abort();
+    dead_al_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b7_type02_unselected_and_bind_busy_produce_distinct_hints_and_diag() {
+    use super::super::udp::{UdpConfig, UdpMedia};
+    // Ca (ii-b): relay trả gói type-02 nhưng sai call_id -> type02_rx>=1 -> lỗi logic chọn relay
+    let bad_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = bad_sock.local_addr().unwrap().to_string();
+    let bad_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, client)) = bad_sock.recv_from(&mut buf).await else { break; };
+            if n > 31 && buf[..2] == [1, 0x7e] {
+                let tail = b"127.0.0.1|9999";
+                let mut reply = vec![0u8; 35];
+                reply[..2].copy_from_slice(&[2, 0x7e]);
+                reply[10..14].copy_from_slice(&buf[10..14]);
+                reply[18..20].copy_from_slice(&buf[18..20]);
+                reply[20] = 2;
+                reply[25..29].copy_from_slice(&9999u32.to_le_bytes());
+                reply[29..33].copy_from_slice(&[7; 4]);
+                reply[33..35].copy_from_slice(&(tail.len() as u16).to_le_bytes());
+                reply.extend_from_slice(tail);
+                let _ = bad_sock.send_to(&reply, client).await;
+            }
+        }
+    });
+    let event_token = URL_SAFE_NO_PAD.encode([15u8; 115]);
+    let alloc_token = URL_SAFE_NO_PAD.encode([25u8; 115]);
+    let wire_logic = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: Arc::new(Mutex::new(Vec::new())),
+        alloc_addrs: Vec::new(),
+        alloc_token: alloc_token.clone(),
+        step2_override: None,
+        answer_delay_ms: 0,
+        request_delay_ms: 0,
+    };
+    let media_logic = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true,
+        probe_delay: Duration::from_millis(5),
+        ping_interval: Duration::from_millis(20),
+        ..Default::default()
+    }));
+    let (svc_logic, _wire, root_logic, _srv_logic) = setup_b35(wire_logic, Some(media_logic), Duration::from_millis(90)).await;
+    svc_logic.handle_batch(&b35_incoming_event(702, &bad_addr, &event_token));
+    let err_logic = svc_logic.answer(Some(702)).await.unwrap_err();
+    assert_eq!(err_logic.error(), "khong_chon_duoc_relay");
+    let diag_logic = err_logic.diag().unwrap();
+    assert!(diag_logic["type02_rx"].as_u64().unwrap() >= 1, "{diag_logic}");
+    assert_eq!(diag_logic["last_recv_error"], "type-02 rejected by parser");
+    assert_eq!(diag_logic["hint"], "lỗi logic chọn relay");
+    let log_logic = std::fs::read_to_string(root_logic.0.join("calltrace/702.log")).unwrap();
+    assert!(log_logic.contains("type02_rx="), "{log_logic}");
+    assert!(log_logic.contains("last_recv_error=type-02_rejected_by_parser"), "{log_logic}");
+    assert!(log_logic.contains("hint=lỗi logic chọn relay"), "{log_logic}");
+    svc_logic.shutdown();
+    bad_task.abort();
+
+    // Ca (iii): cổng UDP bị chiếm sẵn -> bind_error + hint "không mở được cổng UDP"
+    let occupant = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let busy_port = occupant.local_addr().unwrap().port();
+    let wire_bind = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: Arc::new(Mutex::new(Vec::new())),
+        alloc_addrs: Vec::new(),
+        alloc_token,
+        step2_override: None,
+        answer_delay_ms: 0,
+        request_delay_ms: 0,
+    };
+    let media_bind = Arc::new(UdpMedia::new(UdpConfig {
+        port: busy_port,
+        allow_loopback: true,
+        ..Default::default()
+    }));
+    let (svc_bind, _wire2, root_bind, _srv_bind) = setup_b35(wire_bind, Some(media_bind), Duration::from_millis(80)).await;
+    svc_bind.handle_batch(&b35_incoming_event(703, "127.0.0.1:4400", &event_token));
+    let err_bind = svc_bind.answer(Some(703)).await.unwrap_err();
+    assert_eq!(err_bind.error(), "khong_chon_duoc_relay");
+    let diag_bind = err_bind.diag().unwrap();
+    assert_eq!(diag_bind["bind_error"], "Address in use");
+    assert_eq!(diag_bind["probe_tx"], 0);
+    assert!(diag_bind["local_bind"].is_null());
+    assert_eq!(diag_bind["hint"], "không mở được cổng UDP");
+    let log_bind = std::fs::read_to_string(root_bind.0.join("calltrace/703.log")).unwrap();
+    assert!(log_bind.contains("stage=relay_timeout"), "{log_bind}");
+    assert!(log_bind.contains("bind_error=Address_in_use"), "{log_bind}");
+    assert!(log_bind.contains("hint=không mở được cổng UDP"), "{log_bind}");
+    svc_bind.shutdown();
+}
+
+#[test]
+fn b7_classify_relay_diag_unit_matrix() {
+    assert_eq!(
+        classify_relay_diag(&json!({"bind_error": "Address in use", "probe_tx": 0, "type02_rx": 1})),
+        "không mở được cổng UDP"
+    );
+    assert_eq!(
+        classify_relay_diag(&json!({"probe_tx": 0, "send_errors": 2, "type02_rx": 0, "unknown_rx": 0, "recv_errors": 0})),
+        "không gửi được gói UDP ra relay (lỗi mạng/quyền/IPv6)"
+    );
+    assert_eq!(
+        classify_relay_diag(&json!({"probe_tx": 20, "send_errors": 0, "type02_rx": 1, "unknown_rx": 0, "recv_errors": 0})),
+        "lỗi logic chọn relay"
+    );
+    assert_eq!(
+        classify_relay_diag(&json!({"probe_tx": 20, "send_errors": 0, "type02_rx": 0, "unknown_rx": 3, "recv_errors": 0})),
+        "nhận gói lạ hoặc lỗi đọc từ relay (không phải type-02)"
+    );
+    assert_eq!(
+        classify_relay_diag(&json!({"probe_tx": 20, "send_errors": 0, "type02_rx": 0, "unknown_rx": 0, "recv_errors": 0})),
+        "đường UDP ra relay không thông (NAT/tường lửa/IPv6)"
+    );
+}

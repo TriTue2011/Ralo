@@ -1,0 +1,468 @@
+//! Tên hiển thị của NGƯỜI LẠ (không có trong danh bạ), khớp `profile_names.py`.
+//! Tra hồ sơ nền qua `/api/social/friend/getprofiles/v2`, lưu bền `profile_names.json` (0600),
+//! nhớ cả lần miss trong `RETRY_SECONDS` để tránh gọi Zalo lặp lại, không ghi tên vào log.
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    future::Future,
+    io::Read,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::{ContactBook, is_valid_display_name, profiles::valid_id};
+use crate::{auth, events::EventHub, storage, zalo::cursor::text};
+
+pub const FILENAME: &str = "profile_names.json";
+pub const RETRY_SECONDS: f64 = 6.0 * 3600.0;
+pub const BATCH: usize = 10;
+const MAX_ENTRIES: usize = 10_000;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub type LookupFn =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredName {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    at: f64,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<String, StoredName>,
+    pending: HashSet<String>,
+}
+
+/// Tìm tên hiển thị trong phản hồi `getprofiles/v2` (`changed_profiles` / `unchanged_profiles` / ...).
+/// Quét đệ quy mọi object có `displayName`/`zaloName`/`dName`; ưu tiên hồ sơ khớp `uid`,
+/// nếu không khớp chỉ nhận khi phản hồi có đúng một hồ sơ.
+pub fn find_name(data: &Value, uid: &str) -> String {
+    fn walk<'a>(val: &'a Value, key: &str, found: &mut Vec<(String, &'a Map<String, Value>)>) {
+        match val {
+            Value::Object(map) => {
+                if map.contains_key("displayName")
+                    || map.contains_key("zaloName")
+                    || map.contains_key("dName")
+                {
+                    found.push((key.to_owned(), map));
+                    return;
+                }
+                for (k, v) in map {
+                    walk(v, k, found);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    walk(v, key, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract(map: &Map<String, Value>, uid: &str) -> String {
+        for key in ["displayName", "zaloName", "dName"] {
+            if let Some(val) = map.get(key) {
+                let cleaned: String = text(val)
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect();
+                let trimmed = cleaned.trim();
+                if is_valid_display_name(trimmed, uid) {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+        String::new()
+    }
+
+    let uid = uid.trim();
+    if uid.is_empty() {
+        return String::new();
+    }
+    let mut found = Vec::new();
+    walk(data, "", &mut found);
+
+    for (k, map) in &found {
+        let base_key = k.split('_').next().unwrap_or("");
+        let uid_field = map.get("userId").map(text).unwrap_or_default();
+        let u_field = map.get("uid").map(text).unwrap_or_default();
+        let id_field = map.get("id").map(text).unwrap_or_default();
+        if k == uid || base_key == uid || uid_field == uid || u_field == uid || id_field == uid {
+            let name = extract(map, uid);
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    if found.len() == 1 {
+        return extract(found[0].1, uid);
+    }
+    String::new()
+}
+
+pub struct ProfileNames {
+    path: PathBuf,
+    state: Mutex<State>,
+    book: Arc<ContactBook>,
+    events: Arc<EventHub>,
+    own: String,
+    valid: Arc<AtomicBool>,
+    lookup: LookupFn,
+    pause: Duration,
+    retry_seconds: f64,
+}
+
+impl ProfileNames {
+    pub fn open(
+        dir: &Path,
+        own: String,
+        book: Arc<ContactBook>,
+        events: Arc<EventHub>,
+        valid: Arc<AtomicBool>,
+        lookup: LookupFn,
+        pause: Duration,
+    ) -> Arc<Self> {
+        let path = dir.join(FILENAME);
+        let mut entries = HashMap::new();
+        if let Ok(file) = File::open(&path) {
+            let mut raw = Vec::new();
+            if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw).is_ok()
+                && raw.len() as u64 <= MAX_FILE_BYTES
+                && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&raw)
+            {
+                for (uid, val) in map {
+                    if entries.len() >= MAX_ENTRIES {
+                        break;
+                    }
+                    if !valid_id(&uid) || !val.is_object() {
+                        continue;
+                    }
+                    let raw_name: String = val
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(256)
+                        .collect();
+                    let trimmed = raw_name.trim();
+                    let name = if is_valid_display_name(trimmed, &uid) {
+                        trimmed.to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let at = val
+                        .get("at")
+                        .and_then(Value::as_f64)
+                        .filter(|n| n.is_finite())
+                        .unwrap_or(0.0);
+                    if !name.is_empty() {
+                        book.remember_profile(&uid, &name);
+                    }
+                    entries.insert(uid, StoredName { name, at });
+                }
+            }
+        }
+        Arc::new(Self {
+            path,
+            state: Mutex::new(State {
+                entries,
+                pending: HashSet::new(),
+            }),
+            book,
+            events,
+            own,
+            valid,
+            lookup,
+            pause,
+            retry_seconds: RETRY_SECONDS,
+        })
+    }
+
+    pub fn name(&self, uid: &str) -> String {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(uid)
+            .map(|e| e.name.clone())
+            .filter(|n| is_valid_display_name(n, uid))
+            .unwrap_or_default()
+    }
+
+    pub fn all_names(&self) -> HashMap<String, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|(k, v)| is_valid_display_name(&v.name, k))
+            .map(|(k, v)| (k.clone(), v.name.clone()))
+            .collect()
+    }
+
+    pub fn ensurer(self: &Arc<Self>) -> Arc<dyn Fn(&[String]) + Send + Sync> {
+        let weak: Weak<Self> = Arc::downgrade(self);
+        Arc::new(move |ids: &[String]| {
+            if let Some(this) = weak.upgrade() {
+                this.ensure(ids);
+            }
+        })
+    }
+
+    pub fn ensure(self: &Arc<Self>, uids: &[String]) {
+        if !self.valid.load(Ordering::Acquire) || uids.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let now = auth::now();
+        let todo: Vec<String> = {
+            let mut st = self.state.lock().unwrap();
+            let mut seen = HashSet::new();
+            let mut batch = Vec::new();
+            for raw in uids {
+                let u = raw.trim();
+                if u.is_empty()
+                    || u == "0"
+                    || u == self.own
+                    || !valid_id(u)
+                    || !seen.insert(u.to_owned())
+                {
+                    continue;
+                }
+                if self.book.has_known_name("user", u) || st.pending.contains(u) {
+                    continue;
+                }
+                let needs = match st.entries.get(u) {
+                    None => true,
+                    Some(entry) if !entry.name.is_empty() => false,
+                    Some(entry) => now - entry.at >= self.retry_seconds,
+                };
+                if needs {
+                    batch.push(u.to_owned());
+                    if batch.len() >= BATCH {
+                        break;
+                    }
+                }
+            }
+            for u in &batch {
+                st.pending.insert(u.clone());
+            }
+            batch
+        };
+        if !todo.is_empty() {
+            handle.spawn(self.clone().work(todo));
+        }
+    }
+
+    async fn work(self: Arc<Self>, todo: Vec<String>) {
+        let mut changed = false;
+        let len = todo.len();
+        for (idx, uid) in todo.iter().enumerate() {
+            if !self.valid.load(Ordering::Acquire) {
+                let mut st = self.state.lock().unwrap();
+                for rem in &todo[idx..] {
+                    st.pending.remove(rem);
+                }
+                break;
+            }
+            let res = (self.lookup)(uid.clone()).await;
+            let raw_name = res.unwrap_or_default();
+            let cleaned: String = raw_name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect();
+            let trimmed = cleaned.trim();
+            let name = if is_valid_display_name(trimmed, uid) {
+                trimmed.to_owned()
+            } else {
+                String::new()
+            };
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.entries.len() >= MAX_ENTRIES && !st.entries.contains_key(uid) {
+                    if let Some(oldest) = st
+                        .entries
+                        .iter()
+                        .min_by(|a, b| a.1.at.total_cmp(&b.1.at))
+                        .map(|(k, _)| k.clone())
+                    {
+                        st.entries.remove(&oldest);
+                    }
+                }
+                st.entries.insert(
+                    uid.clone(),
+                    StoredName {
+                        name: name.clone(),
+                        at: auth::now(),
+                    },
+                );
+                st.pending.remove(uid);
+            }
+            if !name.is_empty() {
+                self.book.remember_profile(uid, &name);
+                changed = true;
+            }
+            if !self.pause.is_zero() && idx + 1 < len {
+                tokio::time::sleep(self.pause).await;
+            }
+        }
+        let blob = {
+            let st = self.state.lock().unwrap();
+            serde_json::to_vec(&st.entries)
+        };
+        if let Ok(bytes) = blob {
+            let path = self.path.clone();
+            let _ = tokio::task::spawn_blocking(move || storage::write_private_atomic(&path, &bytes)).await;
+        }
+        if changed && self.valid.load(Ordering::Acquire) {
+            self.events
+                .publish_for(&self.own, json!({"type": "names", "at": auth::now()}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use crate::test_support::Fixture;
+
+    #[test]
+    fn find_name_handles_all_getprofiles_v2_shapes_and_rejects_id_or_self() {
+        assert_eq!(
+            find_name(
+                &json!({"changed_profiles": {"12345_0": {"displayName": "Khach A", "userId": "12345"}}}),
+                "12345"
+            ),
+            "Khach A"
+        );
+        assert_eq!(
+            find_name(
+                &json!({"unchanged_profiles": {"12345": {"zaloName": "Khach B"}}}),
+                "12345"
+            ),
+            "Khach B"
+        );
+        assert_eq!(
+            find_name(
+                &json!({"changed_profiles": {"other": {"displayName": "Ten Duy Nhat"}}}),
+                "99999"
+            ),
+            "Ten Duy Nhat"
+        );
+        assert_eq!(
+            find_name(
+                &json!({"changed_profiles": {"a": {"displayName": "A"}, "b": {"displayName": "B"}}}),
+                "99999"
+            ),
+            ""
+        );
+        assert_eq!(
+            find_name(
+                &json!({"changed_profiles": {"12345": {"displayName": "12345"}}}),
+                "12345"
+            ),
+            ""
+        );
+        assert_eq!(
+            find_name(
+                &json!({"changed_profiles": {"12345": {"displayName": "Tôi"}}}),
+                "12345"
+            ),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_names_persists_0600_updates_book_emits_sse_and_caches_misses() {
+        let root = Fixture::new();
+        let book = Arc::new(ContactBook::default());
+        let events = Arc::new(EventHub::default());
+        let sub = events.subscribe(Some("fake-own".into())).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let lookup: LookupFn = Arc::new(move |uid: String| {
+            let c = c.clone();
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::Relaxed);
+                if uid == "stranger-1" {
+                    Ok("Khach La 1".into())
+                } else {
+                    Ok(String::new())
+                }
+            })
+        });
+
+        let pn = ProfileNames::open(
+            &root.0,
+            "fake-own".into(),
+            book.clone(),
+            events.clone(),
+            valid.clone(),
+            lookup.clone(),
+            Duration::ZERO,
+        );
+        book.set_ensurer(pn.ensurer());
+
+        pn.ensure(&["stranger-1".into(), "stranger-miss".into(), "fake-own".into(), "0".into()]);
+        let ev = tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .unwrap();
+        assert_eq!(ev["type"], "names");
+        assert_eq!(pn.name("stranger-1"), "Khach La 1");
+        assert_eq!(book.name("user", "stranger-1").as_deref(), Some("Khach La 1"));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        let file_path = root.0.join(FILENAME);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !file_path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Miss không gọi lại trong RETRY_SECONDS và cũng không tự phát thêm SSE
+        pn.ensure(&["stranger-miss".into(), "stranger-1".into()]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(tokio::time::timeout(Duration::from_millis(30), sub.next()).await.is_err());
+
+        // Reload từ đĩa vẫn nạp sẵn vào ContactBook mới
+        let book2 = Arc::new(ContactBook::default());
+        let pn2 = ProfileNames::open(
+            &root.0,
+            "fake-own".into(),
+            book2.clone(),
+            events,
+            valid,
+            lookup,
+            Duration::ZERO,
+        );
+        assert_eq!(pn2.name("stranger-1"), "Khach La 1");
+        assert_eq!(book2.name("user", "stranger-1").as_deref(), Some("Khach La 1"));
+    }
+}

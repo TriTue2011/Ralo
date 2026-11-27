@@ -43,13 +43,16 @@ impl Chat {
         if ttl>0{item["ttl"]=json!(ttl);}
         item[if kind=="group"{"grid"}else{"toid"}]=json!(id);if kind!="group"{item["imei"]=json!(self.session.device_id);}
         let data=self.post_retry(FILES,if kind=="group"{"/api/group/asyncfile/msg"}else{"/api/message/asyncfile/msg"},item).await?;
-        confirmed(&data)?;Ok(Sent {data,client_id:up.client_id})
+        confirmed(&data)?;Ok(Sent {data,client_id:up.client_id,file_url:Some(up.url),thumb_url:None})
     }
     pub async fn send_photo(&self,kind:&str,id:&str,name:&str,mime:&str,data:&[u8],mut params:Value)->Result<Sent,Error>{
         let client_id=new_client_id();params["clientId"]=json!(client_id);params[if kind=="group"{"grid"}else{"toid"}]=json!(id);
         if kind=="group"{params["visibility"]=json!(0);}
         let data=self.multipart(kind,if kind=="group"{"/api/group/sendpt"}else{"/api/message/photo"},params,"fileContent",name,mime,data).await?;
-        confirmed(&data)?;Ok(Sent {data,client_id})
+        confirmed(&data)?;
+        let url=crate::store::first(&data,&["normalUrl","hdUrl","fileUrl","url","href"]);
+        let thumb=crate::store::first(&data,&["thumbUrl","thumb","normalUrl"]);
+        Ok(Sent {data,client_id,file_url:if url.is_empty(){None}else{Some(url)},thumb_url:if thumb.is_empty(){None}else{Some(thumb)}})
     }
     pub async fn send_video_file(&self,kind:&str,id:&str,name:&str,data:&[u8],ttl:u64,caption:&str,width:u64,height:u64,duration:u64,thumb:Option<&[u8]>)->Result<Sent,Error>{
         let up=self.upload(kind,id,name,data).await?;
@@ -59,7 +62,7 @@ impl Chat {
         let client_id=new_client_id();let mut body=json!({"clientId":client_id.to_string(),"ttl":ttl,"zsource":704,"msgType":5,"msgInfo":info.to_string(),"imei":self.session.device_id});
         body[if kind=="group"{"grid"}else{"toId"}]=json!(id);if kind=="group"{body["visibility"]=json!(0);}
         let data=self.post_retry(FILES,if kind=="group"{"/api/group/forward"}else{"/api/message/forward"},body).await?;
-        confirmed(&data)?;Ok(Sent {data,client_id})
+        confirmed(&data)?;Ok(Sent {data,client_id,file_url:Some(up.url),thumb_url:Some(thumb_url)})
     }
     pub async fn send_voice(&self,kind:&str,id:&str,data:&[u8],ttl:u64)->Result<(Sent,String),Error>{
         let up=self.upload(kind,id,"voice.aac",data).await?;
@@ -67,6 +70,6 @@ impl Chat {
         let mut body=json!({"ttl":ttl,"zsource":-1,"msgType":3,"clientId":up.client_id.to_string(),"msgInfo":info.to_string(),"imei":self.session.device_id});
         body[if kind=="group"{"grid"}else{"toId"}]=json!(id);if kind=="group"{body["visibility"]=json!(0);}
         let data=self.post_retry(FILES,if kind=="group"{"/api/group/forward"}else{"/api/message/forward"},body).await?;
-        confirmed(&data)?;Ok((Sent {data,client_id:up.client_id},up.url))
+        confirmed(&data)?;Ok((Sent {data,client_id:up.client_id,file_url:Some(up.url.clone()),thumb_url:None},up.url))
     }
 }

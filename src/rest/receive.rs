@@ -48,6 +48,36 @@ fn thread_type(params:&HashMap<String,String>)->Result<String,Response>{
     let kind=params.get("type").filter(|s|!s.is_empty()).map(String::as_str).unwrap_or("user");
     if !matches!(kind,"user"|"group"){return Err(error(StatusCode::BAD_REQUEST,"type phai la user|group"));}Ok(kind.into())
 }
+fn enrich_messages(book:&crate::zalo::contacts::ContactBook,own:&str,messages:&mut [Value]) {
+    let mut missing=Vec::new();
+    for msg in messages {
+        if msg["is_self"]==true { continue; }
+        let sid=msg["sender_id"].as_str().unwrap_or("").to_owned();
+        let name=msg["sender_name"].as_str().unwrap_or("");
+        if crate::zalo::contacts::is_valid_display_name(name,&sid) {
+            book.remember_profile(&sid,name);
+            continue;
+        }
+        if let Some(resolved)=book.name("user",&sid) {
+            msg["sender_name"]=json!(resolved);
+        } else {
+            if !sid.is_empty() && sid!=own && sid!="0" && !missing.contains(&sid) {
+                missing.push(sid.clone());
+            }
+            let status=book.contact_status("user",&sid,own);
+            msg["sender_name"]=json!(crate::zalo::contacts::placeholder_for("user",status));
+        }
+    }
+    if !missing.is_empty() {
+        book.ensure_profiles(&missing);
+    }
+}
+fn mark_read_and_publish(store:&Store,events:&crate::events::EventHub,own:&str,kind:&str,id:&str)->Result<(),crate::store::Error>{
+    if store.mark_read(kind,id)? {
+        events.publish_for(own,json!({"type":"mark_seen","thread_type":kind,"thread_id":id,"unread":0,"at":crate::auth::now()}));
+    }
+    Ok(())
+}
 pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id):Path<String>,uri:Uri)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};let params=query(&uri);
     let kind=match thread_type(&params){Ok(k)=>k,Err(e)=>return e};
@@ -55,8 +85,12 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
         Ok(n) if (1..=1000).contains(&n)=>n,_=>return error(StatusCode::BAD_REQUEST,"count phai la so nguyen tu 1 den 1000"),
     };
     let offset=match params.get("offset").map_or(Ok(0),|v|v.parse::<usize>()) {Ok(n) if n<=1000000=>n,_=>return error(StatusCode::BAD_REQUEST,"offset_khong_hop_le")};
+    let book=receive.contacts.book();
+    let own=receive.chat.own();
+    let events=receive.ingress.events.clone();
     database(receive.ingress.store.clone(),move |store|{
-        let (messages,more)=store.history(&kind,&id,count,offset,None)?;store.mark_read(&kind,&id)?;
+        let (mut messages,more)=store.history(&kind,&id,count,offset,None)?;mark_read_and_publish(store,&events,&own,&kind,&id)?;
+        enrich_messages(&book,&own,&mut messages);
         Ok(json!({"returned":messages.len(),"messages":messages,"has_more":more,"unavailable":false,"notice":"Lịch sử cục bộ từ khi app bắt đầu lưu; chưa phải toàn bộ lịch sử điện thoại.",
             "thread_id":id,"type":kind,"source":"db","requested":count,"fromCache":0,"next_offset":if more{Some(offset+count)}else{None}}))
     }).await
@@ -64,8 +98,12 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
 pub(super) async fn updates(State(app):State<Arc<App>>,headers:HeaderMap,Path(id):Path<String>,uri:Uri)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};let params=query(&uri);let kind=match thread_type(&params){Ok(k)=>k,Err(e)=>return e};
     let after=params.get("after").and_then(|v|v.parse::<f64>().ok()).filter(|n|n.is_finite()).unwrap_or(0.0);
+    let book=receive.contacts.book();
+    let own=receive.chat.own();
+    let events=receive.ingress.events.clone();
     database(receive.ingress.store.clone(),move |store|{
-        let (messages,_)=store.history(&kind,&id,1000,0,Some(after))?;if !messages.is_empty(){store.mark_read(&kind,&id)?;}
+        let (mut messages,_)=store.history(&kind,&id,1000,0,Some(after))?;if !messages.is_empty(){mark_read_and_publish(store,&events,&own,&kind,&id)?;}
+        enrich_messages(&book,&own,&mut messages);
         Ok(json!({"has_new":!messages.is_empty(),"messages":messages,"thread_id":id,"type":kind,"server_time":crate::auth::now()}))
     }).await
 }
@@ -73,8 +111,31 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,mode:&'static str)->Response
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};let store=receive.ingress.store.clone();
     let rows=tokio::task::spawn_blocking(move ||store.threads()).await;
     let Ok(Ok(mut rows))=rows else{return error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin");};
-    let ready=receive.ingress.friends.lock().unwrap().is_some();
-    for row in &mut rows {row["stranger"]=json!(receive.ingress.stranger(row["thread_type"].as_str().unwrap_or(""),row["thread_id"].as_str().unwrap_or("")));}
+    let ready=receive.ingress.contacts_ready();
+    let book=receive.contacts.book();
+    let own=receive.chat.own();
+    let mut missing=Vec::new();
+    for row in &mut rows {
+        let kind=row["thread_type"].as_str().unwrap_or("").to_owned();
+        let kind=kind.as_str();
+        let tid=row["thread_id"].as_str().unwrap_or("").to_owned();
+        let status=receive.ingress.contact_status(kind,&tid);
+        row["stranger"]=json!(status=="stranger");
+        let cur=row["name"].as_str().unwrap_or("");
+        if !crate::zalo::contacts::is_valid_display_name(cur,&tid) {
+            if let Some(resolved)=book.name(kind,&tid) {
+                row["name"]=json!(resolved);
+            } else {
+                if kind=="user" && !tid.is_empty() && tid!=own && tid!="0" && !missing.contains(&tid) {
+                    missing.push(tid);
+                }
+                row["name"]=json!(crate::zalo::contacts::placeholder_for(kind,status));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        book.ensure_profiles(&missing);
+    }
     let unread:u64=rows.iter().filter_map(|r|r["unread"].as_u64()).sum();
     if mode=="watch" {Json(json!({"ready":ready,"strangers":rows.into_iter().filter(|r|r["stranger"]==true&&r["incoming_count"].as_u64().unwrap_or(0)>0).collect::<Vec<_>>()})).into_response()}
     else if mode=="inbox" {Json(json!({"threads":rows})).into_response()}
@@ -118,21 +179,116 @@ pub(super) async fn save_webhooks(State(app):State<Arc<App>>,request:Request)->R
 pub(super) async fn test_webhook(State(app):State<Arc<App>>,request:Request)->Response {
     if let Err(e)=require(&app,request.headers()){return e;}let value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
     let kind=value["kind"].as_str().unwrap_or("");if !crate::webhooks::KINDS.contains(&kind){return error(StatusCode::BAD_REQUEST,"kind_khong_hop_le");}
-    let (_,uid,_,_)=app.zalo.summary();Json(app.zalo.hooks.send(kind,&json!({"event":kind,"type":format!("{kind}.test"),"account_id":uid,"account":uid,"sent_at":crate::auth::now() as u64,"test":true,"message":"Gui thu webhook tu Zalo PC"}),1).await).into_response()
+    let (_,uid,_,_)=app.zalo.summary();let payload=crate::webhooks::Webhooks::test_payload(kind,&uid);
+    Json(app.zalo.hooks.send(kind,&payload,1).await).into_response()
 }
 pub(super) async fn retention(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
-    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};database(receive.ingress.store.clone(),|store|Ok(json!({"settings":store.retention(),"usage":store.usage()?,"last_report":null}))).await
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};let inbox=receive.file_inbox.clone();database(receive.ingress.store.clone(),move|store|{let mut usage=store.usage()?;usage["files_bytes"]=json!(inbox.cache_bytes());Ok(json!({"settings":store.retention(),"usage":usage,"last_report":null}))}).await
 }
 pub(super) async fn save_retention(State(app):State<Arc<App>>,request:Request)->Response {
     let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
-    let store=receive.ingress.store.clone();
-    match tokio::task::spawn_blocking(move ||{let settings=store.update_retention(&value)?;let usage=store.usage().map_err(|_|"loi_kho_tin")?;Ok::<_,&'static str>(json!({"ok":true,"settings":settings,"usage":usage,"report":null}))}).await {
+    let store=receive.ingress.store.clone();let inbox=receive.file_inbox.clone();
+    match tokio::task::spawn_blocking(move ||{let settings=store.update_retention(&value)?;inbox.apply_policy(&settings);let mut usage=store.usage().map_err(|_|"loi_kho_tin")?;usage["files_bytes"]=json!(inbox.cache_bytes());Ok::<_,&'static str>(json!({"ok":true,"settings":settings,"usage":usage,"report":null}))}).await {
         Ok(Ok(value))=>Json(value).into_response(),Ok(Err(code))=>error(StatusCode::BAD_REQUEST,code),_=>error(StatusCode::SERVICE_UNAVAILABLE,"loi_luu_retention"),
     }
 }
+pub(super) async fn appearance(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
+    Json(json!({"settings":receive.ingress.store.appearance()})).into_response()
+}
+pub(super) async fn save_appearance(State(app):State<Arc<App>>,request:Request)->Response {
+    let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
+    match receive.ingress.store.update_appearance(&value){Ok(settings)=>Json(json!({"ok":true,"settings":settings})).into_response(),Err(code)=>error(StatusCode::BAD_REQUEST,code)}
+}
+/// Hình nền khung chat theo từng hội thoại + mặc định (màu, chuyển màu, mẫu, ảnh tự gán) — xem `crate::wallpaper`.
+pub(super) async fn wallpapers(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
+    Json(json!({"settings":crate::wallpaper::load(receive.ingress.store.dir()),"presets":&crate::wallpaper::PRESETS[..],"max_image_bytes":crate::wallpaper::MAX_IMAGE})).into_response()
+}
+pub(super) async fn save_wallpaper(State(app):State<Arc<App>>,request:Request)->Response {
+    let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
+    let Some(key)=value["chat"].as_str().map(str::to_owned) else {return error(StatusCode::BAD_REQUEST,"thieu_chat");};
+    let entry=if value.get("wallpaper").is_none_or(Value::is_null){None}else{Some(value["wallpaper"].clone())};
+    let dir=receive.ingress.store.dir().to_path_buf();
+    match tokio::task::spawn_blocking(move||crate::wallpaper::set(&dir,&key,entry.as_ref())).await {
+        Ok(Ok(settings))=>{
+            // Báo mọi trình duyệt đang mở app tải lại hình nền ngay (không phải chờ tải lại trang).
+            receive.ingress.events.publish_for(receive.ingress.account(),json!({"type":"wallpaper"}));
+            Json(json!({"ok":true,"settings":settings})).into_response()
+        },
+        Ok(Err(code))=>error(StatusCode::BAD_REQUEST,code),
+        Err(_)=>error(StatusCode::SERVICE_UNAVAILABLE,"loi_luu_hinh_nen"),
+    }
+}
+/// Bật/tắt «tự áp chủ đề khi bạn bè đổi trên điện thoại» (chiều NHẬN của đồng bộ chủ đề, xem `crate::theme_sync`).
+pub(super) async fn theme_sync(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
+    Json(json!({"ok":true,"enabled":crate::theme_sync::enabled(receive.ingress.store.dir())})).into_response()
+}
+pub(super) async fn save_theme_sync(State(app):State<Arc<App>>,request:Request)->Response {
+    let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
+    let Some(on)=value["enabled"].as_bool() else {return error(StatusCode::BAD_REQUEST,"enabled_phai_la_bool");};
+    match crate::theme_sync::set_enabled(receive.ingress.store.dir(),on) {
+        Ok(())=>Json(json!({"ok":true,"enabled":on})).into_response(),
+        Err(code)=>error(StatusCode::INTERNAL_SERVER_ERROR,code),
+    }
+}
+pub(super) async fn upload_wallpaper(State(app):State<Arc<App>>,request:Request)->Response {
+    let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};
+    let attachment=match super::attachment::read(request).await{Ok(a)=>a,Err(e)=>return e};
+    let Some(file)=attachment.files.get("file") else {return error(StatusCode::BAD_REQUEST,"thieu_file");};
+    let (dir,data)=(receive.ingress.store.dir().to_path_buf(),file.data.clone());
+    match tokio::task::spawn_blocking(move||crate::wallpaper::save_image(&dir,&data)).await {
+        Ok(Ok(name))=>Json(json!({"ok":true,"file":name})).into_response(),
+        Ok(Err(code))=>error(if code=="anh_qua_lon_toi_da_3mb"{StatusCode::PAYLOAD_TOO_LARGE}else{StatusCode::BAD_REQUEST},code),
+        Err(_)=>error(StatusCode::SERVICE_UNAVAILABLE,"loi_luu_anh"),
+    }
+}
+pub(super) async fn wallpaper_image(State(app):State<Arc<App>>,Path(name):Path<String>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
+    let Some(path)=crate::wallpaper::image_path(receive.ingress.store.dir(),&name) else {return error(StatusCode::NOT_FOUND,"khong_co_anh");};
+    match tokio::fs::read(&path).await {
+        Ok(bytes)=>([(axum::http::header::CONTENT_TYPE,crate::wallpaper::mime(&name)),(axum::http::header::CACHE_CONTROL,"private, max-age=31536000, immutable"),
+            (axum::http::HeaderName::from_static("x-content-type-options"),"nosniff")],bytes).into_response(),
+        Err(_)=>error(StatusCode::NOT_FOUND,"khong_co_anh"),
+    }
+}
+/// Gói ảnh ngoài (nhập từ APK Zalo bằng scripts/nhap_hinh_nen_apk.py): danh sách + phục vụ từng ảnh. Rỗng nếu chưa nhập.
+pub(super) async fn wallpaper_pack(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
+    Json(json!({"ok":true,"files":crate::wallpaper::pack_list(receive.ingress.store.dir())})).into_response()
+}
+pub(super) async fn wallpaper_pack_image(State(app):State<Arc<App>>,Path(name):Path<String>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
+    let Some(path)=crate::wallpaper::pack_path(receive.ingress.store.dir(),&name) else {return error(StatusCode::NOT_FOUND,"khong_co_anh");};
+    match tokio::fs::read(&path).await {
+        Ok(bytes)=>([(axum::http::header::CONTENT_TYPE,crate::wallpaper::mime(&name)),(axum::http::header::CACHE_CONTROL,"private, max-age=86400"),
+            (axum::http::HeaderName::from_static("x-content-type-options"),"nosniff")],bytes).into_response(),
+        Err(_)=>error(StatusCode::NOT_FOUND,"khong_co_anh"),
+    }
+}
+/// Bộ sưu tập hình nền Telegram (xuất từ Telegram gateway bằng tools/xuat_hinh_nen_tele.py): danh sách + phục vụ từng ảnh.
+pub(super) async fn wallpaper_tele(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
+    Json(json!({"ok":true,"items":crate::wallpaper::tele_list(receive.ingress.store.dir())})).into_response()
+}
+pub(super) async fn wallpaper_tele_image(State(app):State<Arc<App>>,Path(name):Path<String>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
+    let Some(path)=crate::wallpaper::tele_path(receive.ingress.store.dir(),&name) else {return error(StatusCode::NOT_FOUND,"khong_co_anh");};
+    match tokio::fs::read(&path).await {
+        Ok(bytes)=>([(axum::http::header::CONTENT_TYPE,crate::wallpaper::mime(&name)),(axum::http::header::CACHE_CONTROL,"private, max-age=86400"),
+            (axum::http::HeaderName::from_static("x-content-type-options"),"nosniff")],bytes).into_response(),
+        Err(_)=>error(StatusCode::NOT_FOUND,"khong_co_anh"),
+    }
+}
 pub(super) async fn prune(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
-    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};database(receive.ingress.store.clone(),|store|{
-        let deleted=store.prune(crate::auth::now())?;Ok(json!({"ok":true,"settings":store.retention(),"usage":store.usage()?,"report":{"at":crate::auth::now() as u64,"messages_deleted":deleted,"files_deleted":0,"sync_dirs_deleted":0,"freed_bytes":0}}))
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};let inbox=receive.file_inbox.clone();database(receive.ingress.store.clone(),move|store|{
+        let deleted=store.prune(crate::auth::now())?;let settings=store.retention();let (files,freed)=inbox.apply_policy(&settings);let mut usage=store.usage()?;usage["files_bytes"]=json!(inbox.cache_bytes());Ok(json!({"ok":true,"settings":settings,"usage":usage,"report":{"at":crate::auth::now() as u64,"messages_deleted":deleted,"files_deleted":files,"sync_dirs_deleted":0,"freed_bytes":freed}}))
+    }).await
+}
+pub(super) async fn prune_preview(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
+    let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};let inbox=receive.file_inbox.clone();database(receive.ingress.store.clone(),move|store|{
+        let deleted=store.prune_preview(crate::auth::now())?;let settings=store.retention();let (files,freed)=inbox.apply_policy_preview(&settings);let mut usage=store.usage()?;usage["files_bytes"]=json!(inbox.cache_bytes());Ok(json!({"ok":true,"settings":settings,"usage":usage,"report":{"at":crate::auth::now() as u64,"messages_deleted":deleted,"files_deleted":files,"sync_dirs_deleted":0,"freed_bytes":freed}}))
     }).await
 }
 pub(super) async fn history_sync_status(State(app):State<Arc<App>>,headers:HeaderMap)->Response {

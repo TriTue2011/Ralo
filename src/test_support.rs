@@ -16,13 +16,19 @@ impl Fixture {
                 "ZALO_PC_APP_USER" => Some("nguoi-thu".into()),
                 "ZALO_PC_APP_PASSWORD" => Some("mat-khau-gia-de-thu".into()),
                 "ZALO_PC_DATA_DIR" => Some(self.0.to_str().unwrap().into()),
+                "ZALO_PC_CONTACTS_WARM_DELAY_MS" => Some("60000".into()),
                 _ => None,
             }
         })
     }
 }
 impl Drop for Fixture {
-    fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+    // Tác vụ nền của test có thể còn ghi vào thư mục lúc xóa (DirectoryNotEmpty): thử lại vài lần; thư mục tạm còn sót không làm hỏng phép kiểm.
+    fn drop(&mut self) {
+        for _ in 0..10 {
+            match std::fs::remove_dir_all(&self.0) { Ok(()) => return, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return, Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)) }
+        }
+    }
 }
 
 pub struct FakeZalo {

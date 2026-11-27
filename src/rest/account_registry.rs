@@ -59,7 +59,7 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
     if !scoped || token_audio { return Ok((app, request)); }
     if !authenticated(&app, request.headers()) { return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app")); }
     let mut selector = query_account(request.uri());
-    let raw_audio = path.starts_with("/api/call/audio/in/");
+    let raw_audio = path.starts_with("/api/call/audio/in/") || path.starts_with("/api/call/video/in/");
     let multipart = request.headers().get("content-type").and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("multipart/"));
     if request.method() == "POST" && !raw_audio && !multipart {
@@ -82,6 +82,6 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
     };
     let scoped_app = Arc::new(App { config: app.config.clone(), auth: app.auth.clone(), devices: zalo.devices.clone(),
         zalo, accounts: app.accounts.clone(), qr: app.qr.clone(),
-        privacy: app.privacy.clone(), proxy: app.proxy.clone() });
+        privacy: app.privacy.clone(), proxy: app.proxy.clone(), ingress_prefix: app.ingress_prefix.clone() });
     Ok((scoped_app, request))
 }

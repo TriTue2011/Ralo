@@ -50,6 +50,7 @@ impl Contacts {
             match tokio::time::timeout(Duration::from_secs(5),fetch).await {
                 Ok(Ok(raw))=>{
                     let fetched=rows(&raw);
+                    self.book.update_profiles(&fetched);
                     for id in missing {
                         if cache.entries.len()>=LIMIT {
                             let oldest=cache.entries.iter().min_by_key(|(_,v)|v.at).map(|(id,_)|id.clone());

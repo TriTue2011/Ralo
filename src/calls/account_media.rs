@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 
-use super::media::{CallRole, MediaCommand, MediaError, MediaEvent, MediaOptions, MediaState, MediaTransport, RelayInfo, VideoPicture};
+use super::media::{CallRole, MediaCommand, MediaError, MediaEvent, MediaOptions, MediaState, MediaTransport, RelayEndpoint, RelayInfo, VideoPicture};
 
 /// Each receive generation gets its own view of the process-wide UDP transport.
 /// An upstream call ID is scoped to its account and may collide with another one.
@@ -10,11 +10,12 @@ pub(crate) struct AccountMedia {
     transport: Arc<dyn MediaTransport>,
     slot: Arc<Semaphore>,
     owned: Mutex<Option<(u32, OwnedSemaphorePermit)>>,
+    last_diag: Mutex<Option<(u32, serde_json::Value)>>,
 }
 
 impl AccountMedia {
     pub(crate) fn new(transport: Arc<dyn MediaTransport>, slot: Arc<Semaphore>) -> Self {
-        Self { transport, slot, owned: Mutex::new(None) }
+        Self { transport, slot, owned: Mutex::new(None), last_diag: Mutex::new(None) }
     }
 
     fn with<T>(&self, call: u32, operation: impl FnOnce(&dyn MediaTransport) -> T) -> Option<T> {
@@ -29,7 +30,12 @@ impl MediaTransport for AccountMedia {
              events: mpsc::UnboundedSender<MediaEvent>) -> Result<(), MediaError> {
         let mut owned = self.owned.lock().unwrap();
         let permit = self.slot.clone().try_acquire_owned().map_err(|_| MediaError::Start)?;
-        self.transport.start(call, relay, role, options, events)?;
+        if let Err(err) = self.transport.start(call, relay, role, options, events) {
+            let diag = self.transport.diagnostics(call);
+            *self.last_diag.lock().unwrap() = diag.map(|v| (call, v));
+            return Err(err);
+        }
+        *self.last_diag.lock().unwrap() = None;
         *owned = Some((call, permit));
         Ok(())
     }
@@ -38,6 +44,8 @@ impl MediaTransport for AccountMedia {
         let mut owned = self.owned.lock().unwrap();
         if owned.as_ref().is_none_or(|(id, _)| *id != call) { return Ok(()); }
         let result = self.transport.stop(call);
+        let diag = self.transport.diagnostics(call);
+        *self.last_diag.lock().unwrap() = diag.map(|v| (call, v));
         *owned = None;
         result
     }
@@ -66,6 +74,13 @@ impl MediaTransport for AccountMedia {
         self.with(call, |media| media.snapshot(call)).flatten()
     }
 
+    fn diagnostics(&self, call: u32) -> Option<serde_json::Value> {
+        if let Some(diag) = self.with(call, |media| media.diagnostics(call)).flatten() {
+            return Some(diag);
+        }
+        self.last_diag.lock().unwrap().as_ref().filter(|(id, _)| *id == call).map(|(_, v)| v.clone())
+    }
+
     fn subscribe_audio(&self, token: &str) -> Option<broadcast::Receiver<Vec<u8>>> {
         let owned = self.owned.lock().unwrap();
         owned.as_ref()?;
@@ -74,6 +89,10 @@ impl MediaTransport for AccountMedia {
 
     fn send_pcm(&self, call: u32, pcm: &[u8]) -> Result<(), MediaError> {
         self.with(call, |media| media.send_pcm(call, pcm)).ok_or(MediaError::Control)?
+    }
+
+    fn video_in(&self, call: u32, jpeg: &[u8]) -> Result<(), super::browser_cam::FeedError> {
+        self.with(call, |media| media.video_in(call, jpeg)).ok_or(super::browser_cam::FeedError::NoSource)?
     }
 
     // QUY TẮC: mọi phương thức của `MediaTransport` có cài đặt mặc định (trả None/Err) PHẢI được chuyển tiếp ở đây,
@@ -98,6 +117,10 @@ impl MediaTransport for AccountMedia {
 
     fn initial_init(&self, call: u32) -> Option<watch::Receiver<bool>> {
         self.with(call, |media| media.initial_init(call)).flatten()
+    }
+
+    fn relay_selected(&self, call: u32) -> Option<watch::Receiver<Option<RelayEndpoint>>> {
+        self.with(call, |media| media.relay_selected(call)).flatten()
     }
 
     fn configure_p2p(&self, call: u32, offer: &serde_json::Value, hosts: &[std::net::Ipv4Addr]) -> Option<u16> {
@@ -135,7 +158,11 @@ mod tests {
             Ok(())
         }
         fn snapshot(&self, _: u32) -> Option<MediaState> { Some(MediaState::default()) }
+        fn diagnostics(&self, _: u32) -> Option<serde_json::Value> { Some(serde_json::json!({"probe_tx": 1})) }
         fn initial_init(&self, _: u32) -> Option<watch::Receiver<bool>> { Some(watch::channel(false).1) }
+        fn relay_selected(&self, _: u32) -> Option<watch::Receiver<Option<RelayEndpoint>>> {
+            Some(watch::channel(Some(RelayEndpoint { rtp_address: "127.0.0.1:4200".into(), rtcp_address: "127.0.0.1:4201".into() })).1)
+        }
         fn configure_p2p(&self, _: u32, _: &serde_json::Value, _: &[std::net::Ipv4Addr]) -> Option<u16> { Some(4242) }
         fn video_snapshot(&self, _: u32) -> Option<Option<Vec<u8>>> { Some(Some(vec![1])) }
     }
@@ -150,10 +177,16 @@ mod tests {
         let offer = serde_json::json!({});
         let hosts = ["127.0.0.1".parse().unwrap()];
         assert!(owner.initial_init(5).is_some() && owner.configure_p2p(5, &offer, &hosts) == Some(4242));
+        assert!(owner.relay_selected(5).is_some());
         assert_eq!(owner.video_snapshot(5), Some(Some(vec![1])));
+        assert_eq!(owner.diagnostics(5), Some(serde_json::json!({"probe_tx": 1})));
         assert!(owner.initial_init(6).is_none() && owner.configure_p2p(6, &offer, &hosts).is_none());
+        assert!(owner.relay_selected(6).is_none());
+        assert!(owner.diagnostics(6).is_none());
         assert!(other.initial_init(5).is_none() && other.configure_p2p(5, &offer, &hosts).is_none());
+        assert!(other.relay_selected(5).is_none());
         assert!(other.video_snapshot(5).is_none());
+        assert!(other.diagnostics(5).is_none());
     }
 
     #[test]
@@ -167,6 +200,7 @@ mod tests {
         start(&one).unwrap();
         assert_eq!(start(&two), Err(MediaError::Start));
         assert!(two.snapshot(777).is_none());
+        assert!(two.diagnostics(777).is_none());
         assert_eq!(two.send_audio(777, &[0]), Err(MediaError::Control));
         two.stop(777).unwrap();
         assert_eq!(*fake.0.lock().unwrap(), Some(777));
@@ -179,5 +213,36 @@ mod tests {
         assert_eq!(*fake.0.lock().unwrap(), Some(777));
         drop(three);
         assert!(fake.0.lock().unwrap().is_none());
+    }
+
+    #[derive(Default)]
+    struct FakeFailBind(Mutex<Option<(u32, serde_json::Value)>>);
+    impl MediaTransport for FakeFailBind {
+        fn start(&self, id: u32, _: &RelayInfo, _: CallRole, _: MediaOptions, _: mpsc::UnboundedSender<MediaEvent>) -> Result<(), MediaError> {
+            *self.0.lock().unwrap() = Some((id, serde_json::json!({
+                "probe_tx": 0, "bind_error": "Address in use", "relay_addr_family": ["v4"]
+            })));
+            Err(MediaError::Start)
+        }
+        fn send_init(&self, _: u32) -> Result<(), MediaError> { Ok(()) }
+        fn set_hold_media(&self, _: u32, _: bool) -> Result<(), MediaError> { Ok(()) }
+        fn send_audio(&self, _: u32, _: &[u8]) -> Result<(), MediaError> { Ok(()) }
+        fn stop(&self, _: u32) -> Result<(), MediaError> { Ok(()) }
+        fn diagnostics(&self, id: u32) -> Option<serde_json::Value> {
+            self.0.lock().unwrap().as_ref().filter(|(cid, _)| *cid == id).map(|(_, v)| v.clone())
+        }
+    }
+
+    #[test]
+    fn failed_bind_diagnostics_are_exposed_only_to_calling_account() {
+        let fake = Arc::new(FakeFailBind::default());
+        let slot = Arc::new(Semaphore::new(1));
+        let owner = AccountMedia::new(fake.clone(), slot.clone());
+        let other = AccountMedia::new(fake, slot);
+        assert_eq!(owner.start(888, &RelayInfo::default(), CallRole::Callee,
+            MediaOptions { enabled: true, hold_media: false, init_all_relays: false }, mpsc::unbounded_channel().0), Err(MediaError::Start));
+        let diag = owner.diagnostics(888).unwrap();
+        assert_eq!(diag["bind_error"], "Address in use");
+        assert!(other.diagnostics(888).is_none());
     }
 }

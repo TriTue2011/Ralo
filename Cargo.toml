@@ -25,12 +25,33 @@ sha2 = "=0.10.9"
 subtle = "=2.6.1"
 tokio-tungstenite = { version = "=0.24.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+# HTTPS tự ký trên cùng cổng HTTP (mic/webcam của trình duyệt cần ngữ cảnh an toàn): xem src/tls_serve.rs
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring"] }
+hyper-util = { version = "=0.1.19", features = ["server-auto", "tokio", "service", "http1", "http2"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "=1.0.12"
 futures-util = { version = "=0.3.31", default-features = false, features = ["sink", "std", "async-await"] }
 aes-gcm = "=0.10.3"
 flate2 = "=1.1.5"
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 tower = { version = "=0.5.2", features = ["util"] }
+
+[features]
+default = []
+macos-app = ["dep:tao", "dep:wry"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tao = { version = "0.31", optional = true }
+wry = { version = "0.47", optional = true }
+
+[[bin]]
+name = "zalo-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "zalo-rs-macos"
+path = "src/bin/macos_app.rs"
+required-features = ["macos-app"]
 
 [dev-dependencies]
 axum = { version = "=0.8.6", default-features = false, features = ["ws"] }

@@ -219,6 +219,30 @@ function allRows() {
   const g = (contacts.groups.rows || []).map((r) => ({ ...r, type: "group" }));
   return { f, g, all: f.concat(g) };
 }
+const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Zalo", "Nhóm Zalo"]);
+function isRealName(v, id) {
+  const s = String(v == null ? "" : v).trim();
+  return !!s && s !== String(id || "") && !NAME_PLACEHOLDERS.has(s);
+}
+function placeholderName(type, stranger) {
+  return type === "group" ? "Nhóm Zalo" : stranger ? "Người lạ" : "Người dùng Zalo";
+}
+function displayName(c) {
+  if (!c) return placeholderName("user", false);
+  const tid = String(c.thread_id || c.id || c.sender_id || "");
+  const type = c.type || c.thread_type || "user";
+  if (isRealName(c.peer, tid)) return String(c.peer).trim();
+  const rows = type === "group" ? (contacts.groups.rows || []) : allRows().all;
+  const hit = tid ? rows.find((r) => String(r.id) === tid) : null;
+  if (hit && isRealName(hit.name, tid)) return String(hit.name).trim();
+  if (isRealName(c.name, tid)) return String(c.name).trim();
+  if (isRealName(c.sender_name, tid)) return String(c.sender_name).trim();
+  const stranger = Boolean(c.stranger || c.contact_status === "stranger");
+  return placeholderName(type, stranger);
+}
+function callPeerName(c) {
+  return c ? displayName(c) : "";
+}
 function renderList() {
   const { f, g, all } = allRows();
   $("count-all").textContent = all.length;
@@ -243,7 +267,7 @@ function renderList() {
     main.className = "row-main";
     const name = document.createElement("div");
     name.className = "row-name";
-    name.textContent = r.name || r.id;
+    name.textContent = displayName(r);
     const sub = document.createElement("div");
     sub.className = "row-sub";
     const tid = document.createElement("span");
@@ -270,7 +294,7 @@ function renderList() {
     if (info && info.last && info.last.text) {
       const last = document.createElement("div");
       last.className = "row-last";
-      const who = info.last.sender_name || info.last.sender_id || "";
+      const who = displayName({ id: info.last.sender_id, name: info.last.sender_name, type: "user" });
       last.textContent = (who ? who + ": " : "")
         + info.last.text
         + (info.last.time ? " · " + fmtTime(info.last.time) : "");
@@ -356,7 +380,7 @@ async function refreshInboxSummary() {
 }
 function startInboxTimer() {
   if (!inboxTimer) {
-    inboxTimer = setInterval(refreshInboxSummary, 15000);
+    inboxTimer = setInterval(refreshInboxSummary, 6000);
     refreshInboxSummary();
   }
 }
@@ -383,8 +407,16 @@ function syncNoteText(sync) {
              showRetry: true };
   }
   if (sync === "kicked_out") {
-    return { text: "Kênh nhận tin (sync) đã bị Zalo dừng — cần đăng nhập lại (quét QR) để nhận tin đến.",
+    return { text: "Kênh nhận tin (sync) đã bị Zalo đá hoặc thu hồi từ xa (remote_revoked) — cần đăng nhập lại (quét QR) để nhận tin đến.",
              showRetry: false };
+  }
+  if (sync === "auth_failed") {
+    return { text: "Phiên Zalo đã hết hạn hoặc bị từ chối (session_rejected) — cần đăng nhập lại (quét QR).",
+             showRetry: false };
+  }
+  if (sync === "backoff") {
+    return { text: "Kênh nhận tin (sync) đang tự động nối lại sau lỗi tạm thời…",
+             showRetry: true };
   }
   if (sync === "stopped") {
     return { text: "Kênh nhận tin (sync) đang dừng — bấm “Thử kết nối lại” để mở lại.",
@@ -521,7 +553,7 @@ async function loadMain(force) {
     return;
   }
   $("who").textContent = st.login
-    ? ("Đã đăng nhập: " + (st.phonenum || st.uid)) : "Chưa đăng nhập";
+    ? ("Đã đăng nhập: " + (st.phonenum || "tài khoản Zalo")) : "Chưa đăng nhập";
   // Chan khung chat phan anh dung trang thai sync that tu /api/status
   // (st.sync) — khong de text tinh "chua co" cu hien mai.
   updateSyncNote(st.sync);
@@ -530,7 +562,21 @@ async function loadMain(force) {
   if (st.version) $("app-version").textContent = "Phiên bản: " + st.version;
   $("engine-note").textContent = st.engine && st.engine.detail
     ? ("Tiếng: " + st.engine.detail) : "";
-  if (!st.login) { show("view-login"); stopCallsTimers(); return; }
+  if (!st.login) {
+    const end = st.health && st.health.last_session_end;
+    const detail = end && end.detail;
+    const qrSt = $("qr-status");
+    if (qrSt) {
+      if (detail === "remote_revoked" || st.sync === "kicked_out" || (st.ws && st.ws.kicked)) {
+        qrSt.textContent = "Phiên Zalo đã bị đá hoặc đăng nhập ở nơi khác (remote_revoked). App không tự đăng nhập lại; hãy bấm “Lấy mã QR” khi sẵn sàng.";
+      } else if (detail === "session_rejected" || st.sync === "auth_failed") {
+        qrSt.textContent = "Phiên Zalo đã hết hạn hoặc bị từ chối (session_rejected). Hãy bấm “Lấy mã QR” để đăng nhập lại.";
+      }
+    }
+    show("view-login");
+    stopCallsTimers();
+    return;
+  }
   // force=true only from an intentional "Tải lại" tap: the server
   // skips the TTL then, but still honours the 429 backoff. Every
   // other loadMain() call (tab switch, back from a call, end call)
@@ -613,7 +659,7 @@ function renderSvcThreadOptions() {
     const o = document.createElement("option");
     o.value = r.id;
     o.dataset.type = r.type;
-    o.textContent = (r.name || r.id) + " · " + r.id;
+    o.textContent = displayName(r) + " · " + r.id;
     sel.appendChild(o);
   });
   if (keep) sel.value = keep;
@@ -635,7 +681,7 @@ function syncSvcThreadBox() {
 }
 
 function openServices(row) {
-  svcThread = { id: row.id, type: row.type, name: row.name || row.id };
+  svcThread = { id: row.id, type: row.type, name: displayName(row) };
   $("svc-thread-id").value = "";
   renderSvcThreadOptions();
   if ($("svc-thread")) $("svc-thread").value = row.id;
@@ -1090,7 +1136,7 @@ function renderCalls() {
       ? "Đang gọi: "
       : active.request_sent === true
         ? "Đang đổ chuông: "
-        : "Đang gọi: ") + (active.peer || active.thread_id);
+        : "Đang gọi: ") + callPeerName(active);
   } else {
     pill.hidden = true;
   }
@@ -1099,7 +1145,7 @@ function renderCalls() {
   railActive.innerHTML = "";
   if (active) railActive.appendChild(activeCard(active));
   const shown = callsData.calls.filter((c) =>
-    !q || (c.peer || "").toLowerCase().includes(q)
+    !q || callPeerName(c).toLowerCase().includes(q)
     || String(c.thread_id || "").toLowerCase().includes(q));
   const feed = $("rail-history");
   feed.innerHTML = "";
@@ -1122,7 +1168,7 @@ function activeCard(c) {
   div.className = "call-card";
   const peer = document.createElement("div");
   peer.className = "call-peer";
-  peer.textContent = c.peer || c.thread_id;
+  peer.textContent = callPeerName(c);
   const meta = document.createElement("div");
   meta.className = "call-meta";
   const tid = document.createElement("span");
@@ -1182,7 +1228,7 @@ function feedRow(c) {
   main.className = "feed-main";
   const name = document.createElement("div");
   name.className = "feed-name";
-  name.textContent = c.peer || c.thread_id;
+  name.textContent = callPeerName(c);
   // Rail tracking must show the thread ID (same as the active card
   // and the history table): the rail is the view the user watches
   // while a call is live, and feed rows previously showed only the
@@ -1213,7 +1259,7 @@ function historyRow(c) {
   tdTime.className = "num";
   tdTime.textContent = fmtTime(c.started_at);
   const tdPeer = document.createElement("td");
-  tdPeer.textContent = c.peer || c.thread_id;
+  tdPeer.textContent = callPeerName(c);
   const tdTid = document.createElement("td");
   const tid = document.createElement("span");
   tid.className = "mono";
@@ -1268,7 +1314,7 @@ async function loadCalls() {
 }
 
 function startCallsTimers() {
-  if (!callsTimer) callsTimer = setInterval(loadCalls, 5000);
+  if (!callsTimer) callsTimer = setInterval(loadCalls, 3000);
   if (!clockTimer) {
     clockTimer = setInterval(() => {
       document.querySelectorAll("[data-timer]").forEach((el) => {
@@ -1300,7 +1346,7 @@ function openThread(row) {
   const av = $("chat-avatar");
   av.className = "avatar " + tintFor(row.id);
   av.textContent = initials(row.name, row.id);
-  $("chat-name").textContent = row.name || row.id;
+  $("chat-name").textContent = displayName(row);
   $("chat-type").textContent = typePill(row.type || "user");
   $("chat-thread").textContent = row.id;
   // Member count: only show when known (>0). The group rows' member
@@ -1327,33 +1373,56 @@ let chatLastTime = 0;
 function stopChatPoll() {
   if (chatPollTimer) { clearInterval(chatPollTimer); chatPollTimer = null; }
 }
+const CHAT_POLL_MS = 2500;       // truoc day 5000: tin den hien cham
+let chatPollBusy = false;
+async function pollChatOnce() {
+  if (!currentThread || $("view-chat").style.display === "none") {
+    stopChatPoll();
+    return;
+  }
+  if (chatPollBusy) return;
+  chatPollBusy = true;
+  try {
+    // after = moc moi nhat - 1 giay: tin den cung giay voi tin
+    // moi nhat da ve van khong lot (dedup theo id o duoi lo
+    // trung lap).
+    const data = await api("/api/thread/" + encodeURIComponent(currentThread.id)
+      + "/updates" + chatThreadParam() + "&after=" + Math.max(0, chatLastTime - 1));
+    if (data.error || !data.messages || !data.messages.length) return;
+    const cur = chatRenderedMessages();
+    const seen = new Set(cur.map((m) => String(m.id || m.client_id || "")));
+    const fresh = data.messages.filter(
+      (m) => !seen.has(String(m.id || m.client_id || "")));
+    if (fresh.length) {
+      // File moi den co the da tai xong o server: lay lai
+      // trang thai file truoc khi ve de nut Tai xuong hien dung.
+      await refreshThreadFiles();
+      renderMessages([...cur, ...fresh]);
+    }
+  } catch (e) { /* tick sau thu lai; khong bao gio pha khung chat */ }
+  finally { chatPollBusy = false; }
+}
 function startChatPoll() {
   stopChatPoll();
-  chatPollTimer = setInterval(async () => {
-    if (!currentThread || $("view-chat").style.display === "none") {
-      stopChatPoll();
-      return;
-    }
-    try {
-      // after = moc moi nhat - 1 giay: tin den cung giay voi tin
-      // moi nhat da ve van khong lot (dedup theo id o duoi lo
-      // trung lap).
-      const data = await api("/api/thread/" + encodeURIComponent(currentThread.id)
-        + "/updates" + chatThreadParam() + "&after=" + Math.max(0, chatLastTime - 1));
-      if (data.error || !data.messages || !data.messages.length) return;
-      const cur = chatRenderedMessages();
-      const seen = new Set(cur.map((m) => String(m.id || m.client_id || "")));
-      const fresh = data.messages.filter(
-        (m) => !seen.has(String(m.id || m.client_id || "")));
-      if (fresh.length) {
-        // File moi den co the da tai xong o server: lay lai
-        // trang thai file truoc khi ve de nut Tai xuong hien dung.
-        await refreshThreadFiles();
-        renderMessages([...cur, ...fresh]);
-      }
-    } catch (e) { /* tick sau thu lai; khong bao gio pha khung chat */ }
-  }, 5000);
+  chatPollTimer = setInterval(pollChatOnce, CHAT_POLL_MS);
 }
+
+// -- mo lai man hinh / tab quay lai / co mang lai: LAM TUOI NGAY ------
+// Tat man hinh hoac tab bi an thi trinh duyet ham timer (tick 5-15 giay
+// thanh phut), nen tin moi khong hien cho toi lan tick sau. Khi quay lai
+// (visibilitychange, pageshow, focus, online) hoi ngay: hop thu, cuoc goi,
+// va tin cua thread dang mo (the Tele: «tin moi co ngay khi mo man hinh»).
+function resumeRefresh() {
+  try {
+    if (typeof refreshInboxSummary === "function") refreshInboxSummary();
+    if (typeof loadCalls === "function" && callsTimer) loadCalls();
+    if (currentThread && $("view-chat").style.display !== "none") pollChatOnce();
+  } catch (e) { /* lan sau thu lai */ }
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) resumeRefresh(); });
+window.addEventListener("pageshow", resumeRefresh);
+window.addEventListener("focus", resumeRefresh);
+window.addEventListener("online", resumeRefresh);
 
 // -- file den: tai ve + gui lai (file_inbox.py) ----------------------
 // _threadFiles: msg_id -> ban ghi registry (tu /api/file/list) cua
@@ -1467,7 +1536,7 @@ async function _loadForwardThreads() {
     for (const t of (data.threads || [])) {
       const opt = document.createElement("option");
       opt.value = (t.type === "group" ? "group" : "user") + ":" + t.thread_id;
-      opt.textContent = (t.thread_id || "")
+      opt.textContent = displayName({ thread_id: t.thread_id, type: t.thread_type || t.type, name: t.name, stranger: t.stranger })
         + ((t.last && t.last.text) ? " — " + t.last.text.slice(0, 40) : "");
       sel.appendChild(opt);
     }
@@ -1637,10 +1706,10 @@ function renderMessages(messages) {
     const out = m.direction === "out" || m.sender_id === "me";
     const div = document.createElement("div");
     div.className = "bubble " + (out ? "bubble-out" : "bubble-in");
-    if (!out && currentThread.type === "group" && (m.sender_name || m.sender_id)) {
+    if (!out && currentThread.type === "group" && (Boolean(m.sender_name) || Boolean(m.sender_id))) {
       const who = document.createElement("div");
       who.className = "bubble-who";
-      who.textContent = m.sender_name || m.sender_id;
+      who.textContent = displayName({ id: m.sender_id, name: m.sender_name, type: "user" });
       div.appendChild(who);
     }
     const rec = fileRecord(m);
@@ -2176,9 +2245,11 @@ async function toggleRecord() {
     mediaRecorder.stop();
     return;
   }
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+  if (window.isSecureContext === false || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     state.hidden = false;
-    state.textContent = "Trình duyệt này không hỗ trợ ghi âm (cần micro + HTTPS/localhost).";
+    state.textContent = window.isSecureContext === false
+      ? "Trình duyệt chặn micro trên HTTP thường — chỉ cho phép qua HTTPS (Home Assistant Ingress / reverse proxy) hoặc localhost."
+      : "Trình duyệt này không hỗ trợ ghi âm (cần micro + HTTPS/localhost).";
     return;
   }
   try {
@@ -2290,7 +2361,7 @@ function startQr() {
 function showCallDetail(c) {
   // c is a call record ({peer, thread_id, type, started_at, call_id,
   // request_sent, request_detail}) or a contact row ({name, id, type}).
-  const peer = c.peer || c.name || c.thread_id || c.id;
+  const peer = callPeerName(c);
   const threadId = c.thread_id || c.id;
   const type = c.type || "user";
   $("call-peer").textContent = peer;
@@ -2357,7 +2428,7 @@ async function startCall(peer, kind) {
   const callId = Math.floor(Date.now() / 1000);
   currentCall = { peer, callId, started_at: Date.now() / 1000 };
   detailCall = currentCall;
-  $("call-peer").textContent = peer.name || peer.id;
+  $("call-peer").textContent = callPeerName(peer);
   $("call-type").textContent = typePill(peer.type || "user");
   $("call-thread").textContent = peer.id;
   $("call-state").textContent = "Đang gửi yêu cầu gọi...";
@@ -2377,7 +2448,7 @@ async function startCall(peer, kind) {
     { callee_id: peer.id, call_id: callId,
       type_request: peer.type === "group" ? 5 : 1,
       type: peer.type === "group" ? "group" : (kind === "video" ? "video" : "user"),
-      peer_name: peer.name || peer.id,
+      peer_name: isRealName(peer.name, peer.id) ? peer.name : "",
       partners: peer.members || [] });
   if (r.call_id != null) {
     currentCall.callId = r.call_id;
@@ -2688,7 +2759,7 @@ async function openPolls() {
   groups.forEach((g) => {
     const o = document.createElement("option");
     o.value = g.id;
-    o.textContent = g.name || g.id;
+    o.textContent = displayName({ ...g, type: "group" });
     sel.appendChild(o);
   });
   if (prev) sel.value = prev;
@@ -2739,7 +2810,7 @@ function renderMembers(ul, list, withBox) {
       li.appendChild(cb);
     }
     const box = document.createElement("div");
-    const name = document.createElement("strong"); name.textContent = m.name || m.id;
+    const name = document.createElement("strong"); name.textContent = displayName({ ...m, type: "user" });
     const sub = document.createElement("small");
     sub.textContent = m.id + (m.why ? " · " + m.why : "") + " · đã bình chọn " + m.voted + " cuộc";
     box.appendChild(name); box.appendChild(sub);
@@ -2830,9 +2901,10 @@ function renderCallMedia(rec) {
   const m = rec.media || {};
   const mic = m.mic, vid = m.video, spk = m.speaker;
   const parts = [];
-  parts.push("Mic: " + (mic ? (mic.alive ? "đang phát (" + mic.frames + " khung)" : "đã dừng") : "tắt"));
-  parts.push("Hình: " + (vid ? (vid.alive ? "đang phát (" + vid.frames + " khung, " + vid.keys + " khung khoá)" : "đã dừng") : "tắt"));
-  parts.push("Loa trực tiếp: " + (spk ? (spk.alive ? "đang phát (" + spk.frames + " khung" + (spk.echo_guard ? ", chống vọng: đã chặn mic " + spk.mic_suppressed + " lần" : "") + ")" : "đã dừng") : "tắt"));
+  const n0 = (v) => (v == null ? 0 : v);
+  parts.push("Mic: " + (mic ? (mic.alive ? "đang phát (" + n0(mic.frames) + " khung)" : "đã dừng") : "tắt"));
+  parts.push("Hình: " + (vid ? (vid.alive ? "đang phát (" + n0(vid.frames) + " khung, " + n0(vid.keys) + " khung khoá)" : "đã dừng") : "tắt"));
+  parts.push("Loa trực tiếp: " + (spk ? (spk.alive ? "đang phát (" + n0(spk.frames) + " khung" + (spk.echo_guard ? ", chống vọng: đã chặn mic " + n0(spk.mic_suppressed) + " lần" : "") + ")" : "đã dừng") : "tắt"));
   if (m.srtp) parts.push("SRTP: " + m.srtp);
   $("call-media-state").textContent = parts.join(" · ");
   const audio = $("call-audio");
@@ -2904,7 +2976,7 @@ $("btn-listen").onclick = () => {
   const a = $("call-audio");
   if (!a.dataset.src) { $("call-media-state").textContent = "Chưa có luồng tiếng (cuộc gọi chưa nối media)."; return; }
   a.src = a.dataset.src;
-  a.play().catch(() => {});
+  a.play().catch((e) => { $("call-media-state").textContent = "Trình duyệt chặn tự phát âm thanh — bấm Nghe lại hoặc cho phép âm thanh (" + ((e && e.message) || e) + ")."; });
 };
 
 // Mic trinh duyet: getUserMedia -> PCM16 16 kHz -> POST moi 100 ms.
@@ -2912,16 +2984,28 @@ let browserMic = null;
 async function startBrowserMic() {
   const id = liveCallId();
   if (!id) return;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    $("call-media-state").textContent = "Trình duyệt không cho dùng mic (cần HTTPS hoặc localhost).";
+  if (window.isSecureContext === false || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    $("call-media-state").textContent = window.isSecureContext === false
+      ? "Trình duyệt chặn micro trên HTTP thường — chỉ cho phép qua HTTPS (Home Assistant Ingress / reverse proxy) hoặc localhost."
+      : "Trình duyệt không cho dùng mic (cần HTTPS hoặc localhost).";
     return;
   }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
     const ctx = new AudioContext();
+    if (ctx.state === "suspended") await ctx.resume().catch(() => {});
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(4096, 1, 1);
     let pending = new Int16Array(0);
+    let micErrs = 0, micLastWarn = 0, lastErrKey = "";
+    const reportMicErr = (key, msg, fatal) => {
+      const now = Date.now();
+      if (fatal || key !== lastErrKey || now - micLastWarn > 4000) {
+        $("call-media-state").textContent = msg;
+        micLastWarn = now; lastErrKey = key;
+      }
+      if (fatal || micErrs >= 5) stopBrowserMic();
+    };
     proc.onaudioprocess = (ev) => {
       const input = ev.inputBuffer.getChannelData(0);
       const ratio = ctx.sampleRate / 16000;
@@ -2937,7 +3021,21 @@ async function startBrowserMic() {
       while (merged.length - off >= 1600) {          // 100 ms = 1600 mau
         const chunk = merged.slice(off, off + 1600);
         off += 1600;
-        fetch("/api/call/audio/in/" + id, { method: "POST", body: chunk.buffer }).catch(() => {});
+        fetch("/api/call/audio/in/" + id, { method: "POST", body: chunk.buffer })
+          .then(async (r) => {
+            if (!browserMic) return;
+            if (r.ok) { micErrs = 0; lastErrKey = ""; return; }
+            micErrs++;
+            const d = await r.json().catch(() => ({}));
+            const code = d.error || ("HTTP " + r.status);
+            const fatal = r.status === 401 || r.status === 404;
+            reportMicErr("http:" + r.status + ":" + code, fatal ? "Mic đã dừng (" + code + ")." : "Lỗi gửi tiếng mic (" + code + ")", fatal);
+          })
+          .catch((e) => {
+            if (!browserMic) return;
+            micErrs++;
+            reportMicErr("net", "Mất kết nối gửi tiếng mic: " + ((e && e.message) || "lỗi mạng"), false);
+          });
       }
       pending = merged.slice(off);
     };

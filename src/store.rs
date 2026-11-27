@@ -1,8 +1,8 @@
 //! Schema và khóa chống trùng tương thích message_store.py (Python).
-use std::{fs::{self, OpenOptions}, path::{Path, PathBuf}, sync::Mutex, time::Duration};
+use std::{fs::{self, OpenOptions}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use crate::{auth, zalo::cursor::text};
+use crate::{auth, zalo::{contacts::{ContactBook, is_valid_display_name, placeholder_for}, cursor::text}};
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
@@ -38,9 +38,13 @@ impl std::fmt::Display for Error {
 }
 impl From<rusqlite::Error> for Error { fn from(_: rusqlite::Error) -> Self { Self::Database } }
 
-pub struct Store { conn: Mutex<Connection>, path: PathBuf, uid: String, dir: PathBuf }
+pub struct Store { conn: Mutex<Connection>, path: PathBuf, uid: String, dir: PathBuf, contacts: Mutex<Option<Arc<ContactBook>>> }
+
+const RETENTION_NUMBERS: [(&str,u64);8] = [("messages_days",3650),("max_per_thread",500000),("files_days",3650),("sync_days",365),("stream_ttl_s",86400),("max_cache_mb",1_048_576),("keep_user_days",3650),("keep_group_days",3650)];
 
 impl Store {
+    pub fn set_contacts(&self, book: Arc<ContactBook>) { *self.contacts.lock().unwrap() = Some(book); }
+    pub fn dir(&self) -> &Path { &self.dir }
     pub fn open(dir: &Path, uid: &str) -> Result<Self, Error> {
         let path = dir.join("messages.db");
         match Self::at(dir, path, uid) {
@@ -70,7 +74,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         if !had_reads { conn.execute("INSERT OR REPLACE INTO reads SELECT thread_type,thread_id,MAX(ts) FROM messages GROUP BY thread_type,thread_id",[])?; }
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('account_uid',?)",[uid])?;
-        Ok(Self { conn: Mutex::new(conn), path, uid: uid.into(), dir: dir.into() })
+        Ok(Self { conn: Mutex::new(conn), path, uid: uid.into(), dir: dir.into(), contacts: Mutex::new(None) })
     }
 
     pub fn record(&self, kind: &str, thread: &str, message: &Value) -> Result<bool, Error> {
@@ -81,6 +85,33 @@ impl Store {
         let tx = conn.transaction()?;
         let inserted = tx.execute("INSERT OR IGNORE INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![kind,thread,dedup_key(message),text(&message["sender_id"]),first(message,&["id","client_id"]),text(&message["global_msg_id"]),first(message,&["msg_type","kind"]),first(message,&["text","file_name"]),message["time"].as_f64().unwrap_or(0.0),raw])?;
+        if inserted == 0 && message.get("file_url").is_some_and(|u| !u.is_null() && u != "") {
+            let key = dedup_key(message);
+            let old_raw: Option<String> = tx.query_row(
+                "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+                params![kind, thread, key], |r| r.get(0)).optional()?;
+            if let Some(old_s) = old_raw {
+                if let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s) {
+                    let old_url = old_json.get("file_url").and_then(Value::as_str).unwrap_or("");
+                    if old_url.is_empty() {
+                        old_json["file_url"] = message["file_url"].clone();
+                        if let Some(thumb) = message.get("thumb_url").filter(|v| !v.is_null()) {
+                            old_json["thumb_url"] = thumb.clone();
+                        }
+                        if let Some(content) = message.get("raw").and_then(|r| r.get("content")) {
+                            if let Some(raw_obj) = old_json.get_mut("raw").and_then(Value::as_object_mut) {
+                                raw_obj.insert("content".to_string(), content.clone());
+                            }
+                        }
+                        if let Ok(updated_raw) = serde_json::to_string(&old_json) {
+                            let _ = tx.execute(
+                                "UPDATE messages SET raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+                                params![updated_raw, kind, thread, key]);
+                        }
+                    }
+                }
+            }
+        }
         if inserted > 0 && max > 0 {
             tx.execute("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT -1 OFFSET ?)", params![kind,thread,max])?;
         }
@@ -93,14 +124,20 @@ impl Store {
         let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (? IS NULL OR ts>?) ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?")?;
         let raw = stmt.query_map(params![kind,thread,after,after,count + 1,offset], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
         let more = raw.len() > count;
-        let mut out: Vec<Value> = raw.into_iter().take(count).filter_map(|s| serde_json::from_str(&s).ok()).filter(Value::is_object).collect();
+        let mut out: Vec<Value> = raw.into_iter().take(count).filter_map(|s| serde_json::from_str(&s).ok()).filter(Value::is_object).map(|m| crate::ingress::heal(&m, &self.uid)).collect();
         out.reverse();
         Ok((out,more))
     }
 
-    pub fn mark_read(&self, kind: &str, thread: &str) -> Result<(), Error> {
-        self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO reads(thread_type,thread_id,ts) VALUES(?,?,MAX(?,COALESCE((SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=?),0)))",params![kind,thread,auth::now(),kind,thread])?;
-        Ok(())
+    pub fn mark_read(&self, kind: &str, thread: &str) -> Result<bool, Error> {
+        let conn = self.conn.lock().unwrap();
+        let had_unread: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_type=? AND thread_id=? AND ts>COALESCE((SELECT ts FROM reads WHERE thread_type=? AND thread_id=?),0) AND ((?='group' AND sender_id NOT IN (?,'me','')) OR (?='user' AND sender_id=?)))",
+            params![kind,thread,kind,thread,kind,self.uid,kind,thread],
+            |r| r.get(0),
+        )?;
+        conn.execute("INSERT OR REPLACE INTO reads(thread_type,thread_id,ts) VALUES(?,?,MAX(?,COALESCE((SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=?),0)))",params![kind,thread,auth::now(),kind,thread])?;
+        Ok(had_unread)
     }
 
     pub fn change_message(&self, kind: &str, thread: &str, content: &Value, delete: bool) -> Result<Vec<String>, Error> {
@@ -127,6 +164,7 @@ impl Store {
     }
 
     pub fn threads(&self) -> Result<Vec<Value>, Error> {
+        let book = self.contacts.lock().unwrap().clone();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts) FROM messages WHERE thread_id NOT IN ('','0') GROUP BY thread_type,thread_id ORDER BY MAX(ts) DESC LIMIT 300")?;
         let mut rows = stmt.query([])?;
@@ -135,21 +173,129 @@ impl Store {
             let kind: String = row.get(0)?; let thread: String = row.get(1)?;
             let (incoming,unread): (u64,u64) = conn.query_row("SELECT COUNT(*),COALESCE(SUM(ts>COALESCE((SELECT ts FROM reads WHERE thread_type=? AND thread_id=?),0)),0) FROM messages WHERE thread_type=? AND thread_id=? AND ((?='group' AND sender_id NOT IN (?,'me','')) OR (?='user' AND sender_id=?))",params![kind,thread,kind,thread,kind,self.uid,kind,thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
             let latest: String = conn.query_row("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",params![kind,thread],|r|r.get(0))?;
-            let last: Value = serde_json::from_str(&latest).unwrap_or(json!({}));
+            let last: Value = crate::ingress::heal(&serde_json::from_str(&latest).unwrap_or(json!({})), &self.uid);
+            let contact_name = book.as_ref().and_then(|b| b.name(&kind, &thread));
+            let incoming_name = if contact_name.is_none() && kind == "user" {
+                conn.query_row(
+                    "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND sender_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",
+                    params![kind, thread, thread], |r| r.get::<_, String>(0),
+                ).optional()?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| {
+                    let name = first(&v, &["sender_name"]);
+                    let name = if name.is_empty() { first(&v["raw"], &["dName", "displayName", "zaloName"]) } else { name };
+                    is_valid_display_name(&name, &thread).then_some(name)
+                })
+            } else {
+                None
+            };
+            let raw_sender = text(&last["sender_name"]);
+            let last_out = last["is_self"].as_bool().unwrap_or(false);
+            let sid = text(&last["sender_id"]);
+            let resolved_sender = if !last_out && !sid.is_empty() && !is_valid_display_name(&raw_sender, &sid) {
+                let status = book.as_ref().map_or("unknown", |b| b.contact_status("user", &sid, &self.uid));
+                book.as_ref()
+                    .and_then(|b| b.name("user", &sid))
+                    .unwrap_or_else(|| placeholder_for("user", status).to_owned())
+            } else {
+                raw_sender
+            };
+            let last_fallback = if kind == "user" && !last_out && is_valid_display_name(&resolved_sender, &thread) {
+                Some(resolved_sender.clone())
+            } else {
+                None
+            };
+            let status = book.as_ref().map_or("unknown", |b| b.contact_status(&kind, &thread, &self.uid));
+            let display_name = contact_name
+                .or(incoming_name)
+                .or(last_fallback)
+                .unwrap_or_else(|| placeholder_for(&kind, status).to_owned());
             out.push(json!({"thread_type":kind,"thread_id":thread,"count":row.get::<_,u64>(2)?,"incoming_count":incoming,"unread":unread,
                 "first_ts":row.get::<_,f64>(3)?,"last_ts":row.get::<_,f64>(4)?,"last_text":first(&last,&["text","file_name"]),
-                "last_out":last["is_self"].as_bool().unwrap_or(false),"last_sender_name":text(&last["sender_name"]),"name":text(&last["sender_name"])}));
+                "last_out":last_out,"last_sender_name":resolved_sender,"name":display_name}));
         }
         Ok(out)
     }
 
+    /// Tải tự động theo loại tệp: {file|photo|video|voice: {on:bool, max_mb:1..=2048}}; loại thiếu giữ giá trị hiện có, loại lạ bị từ chối.
+    fn auto_checked(current: &Value, patch: &Value) -> Result<Value, &'static str> {
+        let object = patch.as_object().ok_or("tai_tu_dong_khong_hop_le")?;
+        let mut out = current.clone();
+        for (kind, cfg) in object {
+            if !matches!(kind.as_str(), "file"|"photo"|"video"|"voice") { return Err("tai_tu_dong_khong_hop_le"); }
+            let cfg = cfg.as_object().ok_or("tai_tu_dong_khong_hop_le")?;
+            for (k, v) in cfg {
+                match k.as_str() {
+                    "on" => out[kind]["on"] = json!(v.as_bool().ok_or("tai_tu_dong_khong_hop_le")?),
+                    "max_mb" => out[kind]["max_mb"] = json!(v.as_u64().filter(|n| (1..=2048).contains(n)).ok_or("tai_tu_dong_khong_hop_le")?),
+                    _ => return Err("tai_tu_dong_khong_hop_le"),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Ngoại lệ giữ tin theo từng hội thoại: [{thread_type:"user"|"group", thread_id, days}] (days 0 = không bao giờ xóa); tối đa 200, không trùng.
+    fn exceptions_checked(value: &Value) -> Result<Value, &'static str> {
+        if value.is_null() { return Ok(json!([])); }
+        let list = value.as_array().filter(|l| l.len() <= 200).ok_or("ngoai_le_khong_hop_le")?;
+        let mut seen = std::collections::HashSet::new(); let mut out = Vec::new();
+        for item in list {
+            let kind = item["thread_type"].as_str().filter(|k| matches!(*k,"user"|"group")).ok_or("ngoai_le_khong_hop_le")?;
+            let id = item["thread_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')).ok_or("ngoai_le_khong_hop_le")?;
+            let days = item["days"].as_u64().filter(|d| *d <= 3650).ok_or("ngoai_le_khong_hop_le")?;
+            if seen.insert((kind, id)) { out.push(json!({"thread_type":kind,"thread_id":id,"days":days})); }
+        }
+        Ok(json!(out))
+    }
+
+    /// Giao diện theo tài khoản (đồng bộ giữa các trình duyệt, như Tele). Mọi trường đều tùy chọn; giá trị lạ bị từ chối.
+    pub fn appearance(&self) -> Value {
+        fs::read(self.dir.join("appearance.json")).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|v| Self::appearance_checked(&v).ok()).unwrap_or_else(|| json!({}))
+    }
+
+    pub fn update_appearance(&self, value: &Value) -> Result<Value, &'static str> {
+        let settings = Self::appearance_checked(value)?;
+        crate::storage::write_private_atomic(&self.dir.join("appearance.json"), &serde_json::to_vec(&settings).unwrap()).map_err(|_| "khong_luu_duoc_giao_dien")?;
+        Ok(settings)
+    }
+
+    fn appearance_checked(value: &Value) -> Result<Value, &'static str> {
+        const CHOICES: [(&str, &[&str]); 7] = [
+            ("theme", &["auto","light","dark","midnight","contrast","sepia","forest","amoled","rose","ocean"]), ("font", &["zalo","system","sans","serif","mono","arial","times","georgia","verdana","tahoma","trebuchet","segoe","roboto","calibri","cambria","palatino","garamond","couriernew","consolas","comic","dejavu","noto","liberation"]), ("fscope", &["chat","all"]),
+            ("accent", &["blue","green","purple","orange","pink","teal"]), ("bubble", &["classic","rounded","compact"]),
+            ("lh", &["compact","normal","relaxed"]), ("bg", &["plain","pattern","gradient"]),
+        ];
+        let object = value.as_object().ok_or("giao_dien_phai_la_object")?;
+        let mut out = serde_json::Map::new();
+        for (key, v) in object {
+            if let Some((_, allowed)) = CHOICES.iter().find(|(k, _)| k == key) {
+                out.insert(key.clone(), json!(v.as_str().filter(|s| allowed.contains(s)).ok_or("giao_dien_khong_hop_le")?));
+            } else if key == "size" {
+                out.insert(key.clone(), json!(v.as_u64().filter(|n| *n == 0 || (12..=22).contains(n)).ok_or("giao_dien_khong_hop_le")?));
+            } else { return Err("giao_dien_khong_hop_le"); }
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+
+    fn photos_env_default() -> bool {
+        std::env::var("ZALO_PC_SAVE_PHOTOS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1"|"true"|"yes"|"on"))
+    }
+
     pub fn retention(&self) -> Value {
-        let mut settings = json!({"messages_days":365,"max_per_thread":20000,"files_days":30,"sync_days":7});
+        // `mode`: "local" = tự tải tệp về máy chủ và giữ theo `files_days`; "stream" = chỉ xem trực tuyến (không tự tải; tệp tải tay chỉ giữ `stream_ttl_s` giây).
+        let mut settings = json!({"messages_days":365,"max_per_thread":20000,"files_days":30,"sync_days":7,
+            "mode":"local","stream_ttl_s":600,"max_cache_mb":0,
+            "auto_download":{"file":{"on":true,"max_mb":50},"photo":{"on":Self::photos_env_default(),"max_mb":20},"video":{"on":false,"max_mb":50},"voice":{"on":false,"max_mb":10}},
+            "keep_user_days":0,"keep_group_days":0,"exceptions":[]});
         if let Ok(raw) = fs::read(self.dir.join("retention.json")) {
             if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
-                for (key,max) in [("messages_days",3650),("max_per_thread",500000),("files_days",3650),("sync_days",365)] {
+                for (key,max) in RETENTION_NUMBERS {
                     if let Some(n) = value[key].as_u64() { settings[key] = json!(n.min(max)); }
                 }
+                if matches!(value["mode"].as_str(),Some("local"|"stream")) { settings["mode"] = value["mode"].clone(); }
+                if let Ok(a) = Self::auto_checked(&settings["auto_download"], &value["auto_download"]) { settings["auto_download"] = a; }
+                else if let Some(b) = value["auto_photo"].as_bool() { settings["auto_download"]["photo"]["on"] = json!(b); }      // tệp cũ (bản trước có auto_photo)
+                if let Ok(list) = Self::exceptions_checked(&value["exceptions"]) { settings["exceptions"] = list; }
             }
         }
         settings
@@ -158,21 +304,48 @@ impl Store {
     pub fn update_retention(&self, value: &Value) -> Result<Value, &'static str> {
         if !value.is_object() { return Err("cai_dat_phai_la_object"); }
         let mut settings = self.retention();
-        for (key,max) in [("messages_days",3650),("max_per_thread",500000),("files_days",3650),("sync_days",365)] {
+        for (key,max) in RETENTION_NUMBERS {
             if let Some(v) = value.get(key) { settings[key] = json!(v.as_u64().filter(|n| *n <= max).ok_or("cai_dat_retention_khong_hop_le")?); }
         }
+        if let Some(v) = value.get("mode") { settings["mode"] = json!(v.as_str().filter(|m| matches!(*m,"local"|"stream")).ok_or("che_do_luu_tru_khong_hop_le")?); }
+        if let Some(v) = value.get("exceptions") { settings["exceptions"] = Self::exceptions_checked(v)?; }
+        if let Some(v) = value.get("auto_download") { settings["auto_download"] = Self::auto_checked(&settings["auto_download"], v)?; }
+        if settings["stream_ttl_s"].as_u64().is_some_and(|n| n < 10) { return Err("stream_ttl_s_toi_thieu_10"); }
         crate::storage::write_private_atomic(&self.dir.join("retention.json"),&serde_json::to_vec(&settings).unwrap()).map_err(|_|"khong_luu_duoc_retention")?;
         Ok(settings)
     }
 
-    pub fn prune(&self, now: f64) -> Result<usize, Error> {
+    /// Xóa tin theo chính sách: hạn riêng cho hội thoại 1-1 / nhóm (0 = dùng `messages_days`), trần số tin mỗi hội thoại, và NGOẠI LỆ theo từng hội thoại
+    /// (days=0 ⇒ không bao giờ xóa; days>0 ⇒ hạn riêng). Hội thoại có ngoại lệ không bị áp hạn chung.
+    pub fn prune(&self, now: f64) -> Result<usize, Error> { self.prune_run(now, true) }
+
+    /// Xem trước «Dọn ngay»: chạy ĐÚNG các lệnh xóa của `prune` trong một giao dịch rồi hủy giao dịch ⇒ số tin sẽ bị xóa, không xóa gì thật.
+    pub fn prune_preview(&self, now: f64) -> Result<usize, Error> { self.prune_run(now, false) }
+
+    fn prune_run(&self, now: f64, apply: bool) -> Result<usize, Error> {
         let settings = self.retention(); let days = settings["messages_days"].as_u64().unwrap(); let max = settings["max_per_thread"].as_u64().unwrap();
+        let per = |key: &str| settings[key].as_u64().filter(|d| *d > 0).unwrap_or(days);
+        let (user_days, group_days) = (per("keep_user_days"), per("keep_group_days"));
+        let exceptions: Vec<(String, String, u64)> = settings["exceptions"].as_array().into_iter().flatten()
+            .map(|e| (e["thread_type"].as_str().unwrap_or("").to_owned(), e["thread_id"].as_str().unwrap_or("").to_owned(), e["days"].as_u64().unwrap_or(0))).collect();
+        let skip = exceptions.iter().map(|_| " AND NOT (thread_type=? AND thread_id=?)").collect::<String>();
         let mut conn = self.conn.lock().unwrap(); let tx = conn.transaction()?; let mut deleted = 0;
-        if days > 0 { deleted += tx.execute("DELETE FROM messages WHERE ts>0 AND ts<?",[now - days as f64 * 86400.0])?; }
-        if max > 0 {
-            deleted += tx.execute("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY thread_type,thread_id ORDER BY ts DESC,rowid DESC) AS n FROM messages) WHERE n>?)",[max])?;
+        let exc_params = || exceptions.iter().flat_map(|(k, t, _)| [rusqlite::types::Value::from(k.clone()), rusqlite::types::Value::from(t.clone())]).collect::<Vec<_>>();
+        for (kind, d) in [("user", user_days), ("group", group_days)] {
+            if d == 0 { continue; }
+            let mut params = vec![rusqlite::types::Value::from(kind.to_owned()), rusqlite::types::Value::from(now - d as f64 * 86400.0)];
+            params.extend(exc_params());
+            deleted += tx.execute(&format!("DELETE FROM messages WHERE ts>0 AND thread_type=? AND ts<?{skip}"), rusqlite::params_from_iter(params))?;
         }
-        tx.commit()?; Ok(deleted)
+        for (kind, thread, d) in &exceptions {
+            if *d > 0 { deleted += tx.execute("DELETE FROM messages WHERE ts>0 AND thread_type=? AND thread_id=? AND ts<?", rusqlite::params![kind, thread, now - *d as f64 * 86400.0])?; }
+        }
+        if max > 0 {
+            let mut params = vec![rusqlite::types::Value::from(max as i64)]; params.extend(exc_params());
+            deleted += tx.execute(&format!("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM (SELECT rowid, thread_type, thread_id, ROW_NUMBER() OVER (PARTITION BY thread_type,thread_id ORDER BY ts DESC,rowid DESC) AS n FROM messages) WHERE n>?{skip})"), rusqlite::params_from_iter(params))?;
+        }
+        if apply { tx.commit()?; }      // không apply: tx bị bỏ ⇒ hoàn tác
+        Ok(deleted)
     }
 
     pub fn usage(&self) -> Result<Value, Error> {
@@ -188,6 +361,89 @@ mod tests {
     use super::*;
     use crate::test_support::Fixture;
     fn message(id: usize, at: f64) -> Value { json!({"id":id.to_string(),"sender_id":"fake-peer","text":"fake-message","time":at,"raw":{"msgId":id.to_string()}}) }
+    /// Giữ tin theo loại hội thoại + ngoại lệ theo từng hội thoại; hội thoại có ngoại lệ không bị áp hạn chung hay trần số tin.
+    #[test]
+    fn prune_keeps_per_chat_kind_and_per_thread_exceptions() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let day = 86400.0; let now = 1_000_000.0 * day;
+        for (kind, thread) in [("user","u-old"),("user","u-keep"),("user","u-short"),("group","g-old"),("group","g-forever")] {
+            for (n, age_days) in [(1, 100.0), (2, 20.0), (3, 1.0)] {
+                store.record(kind, thread, &json!({"id":format!("{thread}-{n}"),"sender_id":"fake-peer","text":"x","time":now - age_days * day,"raw":{"msgId":format!("{thread}-{n}")}})).unwrap();
+            }
+        }
+        store.update_retention(&json!({"messages_days":365,"max_per_thread":0,"keep_user_days":30,"keep_group_days":10,
+            "exceptions":[{"thread_type":"user","thread_id":"u-keep","days":0},{"thread_type":"group","thread_id":"g-forever","days":0},{"thread_type":"user","thread_id":"u-short","days":5}]})).unwrap();
+        let removed = store.prune(now).unwrap();
+        let count = |kind: &str, thread: &str| store.history(kind, thread, 50, 0, None).unwrap().0.len();
+        assert_eq!(count("user","u-old"), 2, "1-1: hạn 30 ngày ⇒ mất tin 100 ngày tuổi");
+        assert_eq!(count("group","g-old"), 1, "nhóm: hạn 10 ngày ⇒ chỉ còn tin 1 ngày tuổi");
+        assert_eq!(count("user","u-keep"), 3, "ngoại lệ days=0 ⇒ không bao giờ xóa");
+        assert_eq!(count("group","g-forever"), 3);
+        assert_eq!(count("user","u-short"), 1, "ngoại lệ days=5 ⇒ hạn riêng 5 ngày");
+        assert_eq!(removed, 1 + 2 + 2, "u-old 1 + g-old 2 + u-short 2");
+        // Ngoại lệ không trùng, sai kiểu bị từ chối, giá trị sai không làm hỏng cài đặt.
+        assert!(store.update_retention(&json!({"exceptions":[{"thread_type":"channel","thread_id":"x","days":1}]})).is_err());
+        assert!(store.update_retention(&json!({"exceptions":[{"thread_type":"user","thread_id":"a b","days":1}]})).is_err());
+        assert!(store.update_retention(&json!({"exceptions":[{"thread_type":"user","thread_id":"a","days":99999}]})).is_err());
+        let dup = store.update_retention(&json!({"exceptions":[{"thread_type":"user","thread_id":"a","days":1},{"thread_type":"user","thread_id":"a","days":2}]})).unwrap();
+        assert_eq!(dup["exceptions"].as_array().unwrap().len(), 1);
+    }
+
+    /// Xem trước «Dọn ngay»: số tin sẽ xóa đúng bằng số `prune` xóa thật, và xem trước không làm mất tin nào.
+    #[test]
+    fn prune_preview_reports_the_real_count_and_deletes_nothing() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let day = 86400.0; let now = 1_000_000.0 * day;
+        for (n, age_days) in [(1, 100.0), (2, 50.0), (3, 1.0)] {
+            store.record("user", "u1", &json!({"id":format!("m{n}"),"sender_id":"fake-peer","text":"x","time":now - age_days * day,"raw":{"msgId":format!("m{n}")}})).unwrap();
+        }
+        store.update_retention(&json!({"messages_days":30,"max_per_thread":0})).unwrap();
+        let count = || store.history("user", "u1", 50, 0, None).unwrap().0.len();
+        assert_eq!(store.prune_preview(now).unwrap(), 2);
+        assert_eq!(count(), 3, "xem trước không xóa");
+        assert_eq!(store.prune_preview(now).unwrap(), 2, "xem lại vẫn cùng số");
+        assert_eq!(store.prune(now).unwrap(), 2, "dọn thật xóa đúng số đã xem trước");
+        assert_eq!(count(), 1);
+        assert_eq!(store.prune_preview(now).unwrap(), 0);
+    }
+
+    #[test]
+    fn appearance_is_validated_persisted_per_account_and_rejects_unknown_values() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        assert_eq!(store.appearance(), json!({}), "chưa lưu ⇒ rỗng (trình duyệt dùng bản cục bộ)");
+        let saved = store.update_appearance(&json!({"theme":"midnight","font":"times","fscope":"all","size":17,"accent":"teal","bubble":"rounded","lh":"relaxed","bg":"gradient"})).unwrap();
+        assert_eq!((saved["theme"].as_str(), saved["font"].as_str(), saved["fscope"].as_str()), (Some("midnight"), Some("times"), Some("all")));
+        assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance()["size"], 17, "lưu bền qua khởi động lại");
+        for theme in ["sepia","forest","amoled","rose","ocean"] { assert_eq!(store.update_appearance(&json!({"theme":theme})).unwrap()["theme"], theme, "chủ đề mới phải lưu được"); }
+        store.update_appearance(&json!({"theme":"midnight"})).unwrap();
+        for bad in [json!({"font":"wingdings"}), json!({"fscope":"world"}), json!({"theme":"neon"}), json!({"size":99}), json!({"size":"15"}), json!({"font":3}), json!({"extra":1}), json!([1])] {
+            assert!(store.update_appearance(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(store.appearance()["theme"], "midnight", "giá trị sai không làm hỏng bản đang lưu");
+        assert_eq!(store.update_appearance(&json!({"accent":"pink"})).unwrap(), json!({"accent":"pink"}), "một phần cũng được lưu");
+    }
+
+    #[test]
+    fn storage_mode_settings_validate_persist_and_default_to_local() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let d = store.retention();
+        assert_eq!((d["mode"].as_str(), d["stream_ttl_s"].as_u64(), d["max_cache_mb"].as_u64()), (Some("local"), Some(600), Some(0)));
+        let saved = store.update_retention(&json!({"mode":"stream","stream_ttl_s":120,"auto_download":{"photo":{"on":true,"max_mb":5}},"max_cache_mb":500})).unwrap();
+        assert_eq!((saved["mode"].as_str(), saved["auto_download"]["photo"]["on"].as_bool(), saved["auto_download"]["photo"]["max_mb"].as_u64(), saved["auto_download"]["file"]["on"].as_bool()), (Some("stream"), Some(true), Some(5), Some(true)));
+        assert_eq!(Store::open(&root.0, "fake-own").unwrap().retention()["stream_ttl_s"], 120, "lưu bền qua khởi động lại");
+        assert_eq!(store.update_retention(&json!({"mode":"cloud"})), Err("che_do_luu_tru_khong_hop_le"));
+        assert_eq!(store.update_retention(&json!({"auto_download":{"photo":{"on":"yes"}}})), Err("tai_tu_dong_khong_hop_le"));
+        assert_eq!(store.update_retention(&json!({"auto_download":{"gif":{"on":true}}})), Err("tai_tu_dong_khong_hop_le"));
+        assert_eq!(store.update_retention(&json!({"auto_download":{"video":{"max_mb":0}}})), Err("tai_tu_dong_khong_hop_le"));
+        assert_eq!(store.update_retention(&json!({"stream_ttl_s":3})), Err("stream_ttl_s_toi_thieu_10"));
+        assert_eq!(store.update_retention(&json!({"max_cache_mb":2_000_000})), Err("cai_dat_retention_khong_hop_le"));
+        assert_eq!(store.retention()["mode"], "stream", "giá trị sai không làm hỏng cài đặt đang có");
+    }
+
     #[test]
     fn python_schema_restart_dedup_retention_and_account_isolation() {
         let root = Fixture::new();
@@ -217,6 +473,58 @@ mod tests {
         assert_eq!(store.record("user","fake-peer",&big),Err(Error::TooLarge)); assert_eq!(store.usage().unwrap()["messages"],1); drop(store);
         let corrupt = root.0.join("messages.db"); fs::write(&corrupt,b"fake-corrupt-db-keep-me").unwrap();
         assert!(Store::open(&root.0,"fake-own").is_err()); assert_eq!(fs::read(corrupt).unwrap(),b"fake-corrupt-db-keep-me");
+    }
+
+    #[test]
+    fn threads_uses_contact_name_or_latest_incoming_never_self_or_thread_id() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        store.record("user", "fake-peer-a", &json!({"id":"1","sender_id":"fake-peer-a","sender_name":"Tran Van A","text":"chao","time":1.0,"is_self":false})).unwrap();
+        store.record("user", "fake-peer-a", &json!({"id":"2","sender_id":"fake-own","sender_name":"Tôi","text":"ok","time":2.0,"is_self":true})).unwrap();
+        store.record("user", "fake-peer-b", &json!({"id":"3","sender_id":"fake-own","sender_name":"Tôi","text":"hi","time":3.0,"is_self":true})).unwrap();
+        store.record("group", "fake-grp-1", &json!({"id":"4","sender_id":"fake-peer-a","sender_name":"Tran Van A","text":"hello group","time":4.0,"is_self":false})).unwrap();
+        store.record("user", "fake-stranger-1", &json!({"id":"5","sender_id":"fake-stranger-1","sender_name":"","text":"xin chao","time":5.0,"is_self":false})).unwrap();
+        store.record("user", "fake-stranger-2", &json!({"id":"6","sender_id":"fake-stranger-2","sender_name":"","text":"hi2","time":6.0,"is_self":false})).unwrap();
+
+        let rows = store.threads().unwrap();
+        let find = |id: &str| rows.iter().find(|r| r["thread_id"] == id).unwrap().clone();
+        assert_eq!(find("fake-peer-a")["name"], "Tran Van A");
+        assert_eq!(find("fake-peer-b")["name"], "Người dùng Zalo");
+        assert_eq!(find("fake-grp-1")["name"], "Nhóm Zalo");
+        assert_eq!(find("fake-stranger-1")["name"], "Người dùng Zalo");
+
+        let book = Arc::new(ContactBook::default());
+        book.update_contacts(&json!({
+            "friends": {"rows": [{"id": "fake-peer-b", "name": "Le Thi B"}]},
+            "groups": {"rows": [{"id": "fake-grp-1", "name": "Nhom Du An"}]}
+        }));
+        book.remember_profile("fake-stranger-2", "Khach La");
+        store.set_contacts(book);
+        let rows = store.threads().unwrap();
+        let find = |id: &str| rows.iter().find(|r| r["thread_id"] == id).unwrap().clone();
+        assert_eq!(find("fake-peer-a")["name"], "Tran Van A");
+        assert_eq!(find("fake-peer-b")["name"], "Le Thi B");
+        assert_eq!(find("fake-grp-1")["name"], "Nhom Du An");
+        assert_eq!(find("fake-stranger-1")["name"], "Người lạ");
+        assert_eq!(find("fake-stranger-2")["name"], "Khach La");
+    }
+
+    #[test]
+    fn mark_read_reports_whether_unread_changed() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        assert!(!store.mark_read("user", "empty-peer").unwrap());
+        store.record("user", "self-only", &json!({"id":"s1","sender_id":"fake-own","text":"out","time":100.0,"is_self":true})).unwrap();
+        assert!(!store.mark_read("user", "self-only").unwrap());
+        store.record("user", "fake-peer", &json!({"id":"m1","sender_id":"fake-peer","text":"hi","time":100.0,"is_self":false})).unwrap();
+        assert!(store.mark_read("user", "fake-peer").unwrap());
+        assert!(!store.mark_read("user", "fake-peer").unwrap());
+        store.record("user", "fake-peer", &json!({"id":"m2","sender_id":"fake-peer","text":"hi2","time":auth::now() + 10.0,"is_self":false})).unwrap();
+        assert!(store.mark_read("user", "fake-peer").unwrap());
+        assert!(!store.mark_read("user", "fake-peer").unwrap());
+        store.record("group", "fake-group", &json!({"id":"g1","sender_id":"fake-peer","text":"grp","time":100.0,"is_self":false})).unwrap();
+        assert!(store.mark_read("group", "fake-group").unwrap());
+        assert!(!store.mark_read("group", "fake-group").unwrap());
     }
 }
 

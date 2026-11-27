@@ -39,7 +39,7 @@ pub(super) fn catalog_value() -> Value {
     let total = services.len();
     json!({"services":services,"counts":{"supported":svc::IMPLEMENTED.len(),"manual":total-svc::IMPLEMENTED.len(),"total_96":0},
         "groups":[{"id":"tin_nhan","label":"Tác động tin nhắn"},{"id":"nhan","label":"Nhãn / đang gõ"},{"id":"hoi_thoai","label":"Hội thoại / trạng thái"},{"id":"khac","label":"Tài khoản / hệ thống"}],
-        "zca":{"apis":[]},"ui":{"emoji":{},"reactions":["like","heart","haha","wow","cry","angry"],"style":{"size":[],"color":[],"toggle":[],"auto_color":[]}}})
+        "zca":{"apis":[]},"ui":crate::zalo::rich_text::ui_catalog()})
 }
 
 pub(super) async fn catalog(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -65,6 +65,9 @@ mod tests {
         let services=catalog["services"].as_array().unwrap();
         assert_eq!(services.len(),include_str!("svc_actions.txt").split_whitespace().count());
         assert_eq!(services.iter().filter(|s|s["status"]=="supported").count(),9);
+        assert_eq!(catalog["ui"]["emoji"].as_object().unwrap().len(), 67);
+        assert_eq!(catalog["ui"]["reactions"].as_array().unwrap().len(), 54);
+        assert_eq!(catalog["ui"]["style"]["size"].as_array().unwrap().len(), 4);
         for action in svc::IMPLEMENTED {
             assert!(services.iter().any(|s|s["action"]==*action&&s["status"]=="supported"));
         }

@@ -106,7 +106,8 @@ jobs:
           CXXFLAGS: -mmacosx-version-min=12.0
         run: |
           export RUSTFLAGS="--remap-path-prefix=$HOME=. --remap-path-prefix=$PWD=."
-          cargo build --release --locked --target aarch64-apple-darwin --bin zalo-rs
+          cargo build --release --target aarch64-apple-darwin --bin zalo-rs
+          cargo build --release --target aarch64-apple-darwin --bin zalo-rs-macos --features macos-app
 
       - name: Dựng x86_64-apple-darwin
         env:
@@ -117,7 +118,8 @@ jobs:
           CXXFLAGS: -arch x86_64 -mmacosx-version-min=12.0
         run: |
           export RUSTFLAGS="--remap-path-prefix=$HOME=. --remap-path-prefix=$PWD=."
-          cargo build --release --locked --target x86_64-apple-darwin --bin zalo-rs
+          cargo build --release --target x86_64-apple-darwin --bin zalo-rs
+          cargo build --release --target x86_64-apple-darwin --bin zalo-rs-macos --features macos-app
 
       - name: Ghép nhị phân universal bằng lipo
         run: |
@@ -128,23 +130,31 @@ jobs:
             -output dist/universal/zalo-rs
           chmod 0755 dist/universal/zalo-rs
 
+          lipo -create \
+            target/aarch64-apple-darwin/release/zalo-rs-macos \
+            target/x86_64-apple-darwin/release/zalo-rs-macos \
+            -output dist/universal/zalo-rs-macos
+          chmod 0755 dist/universal/zalo-rs-macos
+
       - name: Kiểm kiến trúc, liên kết động, dấu vết đường dẫn và chạy thử
         run: |
           set -euo pipefail
-          ARCHS="$(lipo -archs dist/universal/zalo-rs)"
-          echo "lipo -archs: $ARCHS"
-          echo "$ARCHS" | grep -q "x86_64"
-          echo "$ARCHS" | grep -q "arm64"
+          for BIN in dist/universal/zalo-rs dist/universal/zalo-rs-macos; do
+            ARCHS="$(lipo -archs "$BIN")"
+            echo "$BIN lipo -archs: $ARCHS"
+            echo "$ARCHS" | grep -q "x86_64"
+            echo "$ARCHS" | grep -q "arm64"
 
-          otool -L dist/universal/zalo-rs
-          if otool -L dist/universal/zalo-rs | grep -qE '/opt/|/usr/local/'; then
-            echo "::error::Nhị phân dính thư viện động ngoài hệ thống"
-            exit 1
-          fi
+            otool -L "$BIN"
+            if otool -L "$BIN" | grep -qE '/opt/|/usr/local/'; then
+              echo "::error::Nhị phân $BIN dính thư viện động ngoài hệ thống"
+              exit 1
+            fi
 
-          OPT_HITS="$(strings dist/universal/zalo-rs | grep -c '/opt/' || true)"
-          echo "strings /opt/ hits: $OPT_HITS"
-          test "$OPT_HITS" -eq 0
+            OPT_HITS="$(strings "$BIN" | grep -c '/opt/' || true)"
+            echo "$BIN strings /opt/ hits: $OPT_HITS"
+            test "$OPT_HITS" -eq 0
+          done
 
           set +e
           ./dist/universal/zalo-rs >/dev/null 2>&1
@@ -173,34 +183,7 @@ jobs:
           done
           test "$ok" -eq 1
 
-      - name: Ký số nhị phân (tuỳ chọn khi có APPLE_*)
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "$APPLE_SIGNING_IDENTITY" ] || [ -z "$APPLE_CERTIFICATE_P12" ]; then
-            echo "Bỏ qua ký số: chưa cấu hình APPLE_SIGNING_IDENTITY / APPLE_CERTIFICATE_P12."
-            exit 0
-          fi
-          KC="$RUNNER_TEMP/signing.keychain-db"
-          P12="$RUNNER_TEMP/cert.p12"
-          cleanup() {
-            security delete-keychain "$KC" >/dev/null 2>&1 || true
-            rm -f "$P12"
-          }
-          trap cleanup EXIT
-          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$P12"
-          KC_PASS="tmp-signing-keychain"
-          security create-keychain -p "$KC_PASS" "$KC"
-          security set-keychain-settings -lut 21600 "$KC"
-          security unlock-keychain -p "$KC_PASS" "$KC"
-          security import "$P12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
-          security list-keychains -d user -s "$KC" login.keychain-db
-          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" dist/universal/zalo-rs
-
-      - name: Đóng gói tar.gz, dmg và sha256
+      - name: Đóng gói app macOS (.app), tar.gz, dmg và sha256
         env:
           VER: ${{ steps.meta.outputs.version }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -214,13 +197,29 @@ jobs:
           NAME="zalo-rs-${VER}-macos-universal"
           STAGE="dist/stage/${NAME}"
           mkdir -p "$STAGE"
+
+          # 1. Đóng gói app macOS thực thụ: Zalo.app
+          APP_BUNDLE="$STAGE/Zalo.app"
+          mkdir -p "$APP_BUNDLE/Contents/MacOS"
+          mkdir -p "$APP_BUNDLE/Contents/Resources"
+
+          cp dist/universal/zalo-rs-macos "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
+          chmod 0755 "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
+
+          # Cập nhật Info.plist và chèn phiên bản thực
+          sed "s/0.1.0/${VER}/g" deploy/macos/Info.plist > "$APP_BUNDLE/Contents/Info.plist"
+
+          # Sao chép biểu tượng ứng dụng
+          cp deploy/macos/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+
+          # 2. Nhị phân CLI & tài liệu
           cp dist/universal/zalo-rs "$STAGE/zalo-rs"
           cp README.md LICENSE NOTICE.md "$STAGE/"
-          tar -C dist/stage -czf "dist/${NAME}.tar.gz" "$NAME"
 
-          hdiutil create -volname "zalo-rs ${VER}" -srcfolder "$STAGE" \
-            -ov -format UDZO "dist/${NAME}.dmg"
+          # 3. Tạo symlink /Applications để kéo-thả cài đặt trong DMG chuẩn macOS
+          ln -s /Applications "$STAGE/Applications"
 
+          # 4. Ký số bundle và nhị phân
           if [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_CERTIFICATE_P12" ]; then
             KC="$RUNNER_TEMP/dmg-signing.keychain-db"
             P12="$RUNNER_TEMP/dmg-cert.p12"
@@ -236,6 +235,33 @@ jobs:
             security unlock-keychain -p "$KC_PASS" "$KC"
             security import "$P12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
             security list-keychains -d user -s "$KC" login.keychain-db
+
+            codesign --force --options runtime --timestamp \
+              --entitlements deploy/macos/entitlements.plist \
+              --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
+
+            codesign --force --options runtime --timestamp \
+              --entitlements deploy/macos/entitlements.plist \
+              --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
+
+            codesign --force --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/zalo-rs"
+          else
+            # Ký ad-hoc để Gatekeeper không báo file hỏng
+            codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos" || true
+            codesign --force --sign - "$APP_BUNDLE" || true
+            codesign --force --sign - "$STAGE/zalo-rs" || true
+          fi
+
+          # 5. Đóng gói tar.gz
+          tar -C dist/stage -czf "dist/${NAME}.tar.gz" "$NAME"
+
+          # 6. Tạo DMG chứa Zalo.app và link Applications
+          hdiutil create -volname "Zalo ${VER}" -srcfolder "$STAGE" \
+            -ov -format UDZO "dist/${NAME}.dmg"
+
+          # 7. Ký số & công chứng DMG nếu có Apple Notary
+          if [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_CERTIFICATE_P12" ]; then
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dist/${NAME}.dmg"
 
             if [ -n "$APPLE_NOTARY_APPLE_ID" ] && [ -n "$APPLE_NOTARY_TEAM_ID" ] && [ -n "$APPLE_NOTARY_PASSWORD" ]; then

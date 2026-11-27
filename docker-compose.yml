@@ -1,0 +1,49 @@
+# Zalo RS — chạy bằng ảnh dựng sẵn trên GHCR (không cần build, không cài thêm gì). Tương đương docker-compose.yml của bản Python (zalo-calling).
+#
+#   1) (Không bắt buộc) tạo file .env cạnh file này. KHÔNG có .env thì vẫn chạy: app TỰ SINH tài khoản, in một lần trong log và lưu ở
+#      /data/THONG-TIN-DANG-NHAP.txt; mật khẩu đổi tiếp trong WebUI.
+#   2) docker compose up -d
+#   3) Cập nhật bản mới: docker compose pull && docker compose up -d   (hoặc để Watchtower tự kéo :latest; ghim bản thì đổi :latest thành :vX.Y.Z)
+#
+# Image có sẵn ffmpeg, libopus. Kiểm bản đang chạy: GET /api/status -> version.
+services:
+  zalo-rs:
+    image: ghcr.io/tritue2011/zalo-rs:latest
+    container_name: zalo-rs
+    ports:
+      # Chỉ mở loopback; truy cập từ xa qua reverse proxy. Đổi thành "8080:8080" nếu HA ở máy khác cần gọi trực tiếp trong LAN.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # Tên volume (mặc định) hoặc đường dẫn máy chủ (vd /opt/zalo:/data): entrypoint tự chown thư mục dữ liệu cho user zalo rồi hạ quyền.
+      - zalo-rs-data:/data
+    environment:
+      # TÙY CHỌN: để trống = app TỰ SINH tài khoản lần đầu. KHÔNG ghi mật khẩu thật vào file này (đặt trong .env).
+      ZALO_PC_APP_USER: "${ZALO_PC_APP_USER:-}"
+      ZALO_PC_APP_PASSWORD: "${ZALO_PC_APP_PASSWORD:-}"
+      # Thay cho PASSWORD: hash tính sẵn.
+      # ZALO_PC_APP_PASSWORD_HASH: "${ZALO_PC_APP_PASSWORD_HASH:-}"
+      # Webhook ban đầu (chỉ khi CHƯA có cấu hình): một địa chỉ cho cả bốn loại.
+      ZALO_PC_WEBHOOK_URL: "${ZALO_PC_WEBHOOK_URL:-}"
+      ZALO_PC_HOST: "0.0.0.0"
+      ZALO_PC_PORT: "8080"
+      # Danh tính cuộc gọi theo kiểu đăng nhập (như bản Python chạy thật); bỏ dòng này sẽ mặc định kiểu PC.
+      ZALO_PC_CALL_CLIENT: "auto"
+    # Cuộc gọi dùng cổng UDP tạm thời đi RA tới relay Zalo: KHÔNG ánh xạ cổng UDP cố định (cổng cố định làm hỏng chọn relay).
+    restart: unless-stopped
+    init: true                # dọn ffmpeg mồ côi
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: "1.5"
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+
+volumes:
+  zalo-rs-data:

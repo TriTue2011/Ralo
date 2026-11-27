@@ -1,149 +1,1234 @@
-use std::{path::PathBuf,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
-use serde_json::{Value,json};
-use tokio::{sync::mpsc,task::JoinHandle};
-use crate::{config::Config,events::EventHub,ingress::Ingress,store::Store,webhooks::Webhooks,
-    zalo::{contacts::Contacts,cursor::{Channel,CursorStore},http::{ZaloEndpoints,ZaloHttp},poll::{self,Poller},session::Session,ws}};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
+};
+use serde_json::{Value, json};
+use tokio::{sync::{Notify, mpsc}, task::JoinHandle};
+use crate::{
+    config::Config,
+    events::EventHub,
+    ingress::Ingress,
+    store::Store,
+    webhooks::Webhooks,
+    zalo::{
+        contacts::{Contacts, ProfileNames},
+        cursor::{Channel, CursorStore},
+        health::{self, AccountHealth},
+        http::{ZaloEndpoints, ZaloHttp},
+        poll::{self, Poller},
+        qr_login,
+        session::{Session, SessionStore},
+        ws,
+    },
+};
 
 #[derive(Clone)]
-pub struct Settings { pub dir:PathBuf,pub cookie_name:String,pub ws_enabled:bool,pub ping:Duration }
-impl Settings {pub fn from_config(config:&Config)->Self {Self {dir:config.data_dir.clone(),cookie_name:config.zalo_cookie_name.clone(),ws_enabled:config.ws_enabled,ping:Duration::from_secs(config.ws_ping_seconds)}}}
+pub struct Settings {
+    pub dir: PathBuf,
+    pub cookie_name: String,
+    pub ws_enabled: bool,
+    pub ping: Duration,
+    pub contacts_warm_delay: Duration,
+    pub profile_lookup_pause: Duration,
+    pub sync_retry_check: Duration,
+    pub sync_retry_interval: Duration,
+    pub poll_backoff: Duration,
+    pub poll_max_backoff: Duration,
+    pub ws_backoff: Duration,
+    pub ws_max_backoff: Duration,
+    pub recall_poll: Duration,
+    pub computer: String,
+    pub cipher_key: Option<Vec<u8>>,
+}
+
+impl Settings {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            dir: config.data_dir.clone(),
+            cookie_name: config.zalo_cookie_name.clone(),
+            ws_enabled: config.ws_enabled,
+            ping: Duration::from_secs(config.ws_ping_seconds),
+            contacts_warm_delay: Duration::from_millis(config.contacts_warm_delay_ms),
+            profile_lookup_pause: Duration::from_millis(config.profile_lookup_pause_ms),
+            sync_retry_check: Duration::from_millis(config.sync_retry_check_ms),
+            sync_retry_interval: Duration::from_millis(config.sync_retry_interval_ms),
+            poll_backoff: Duration::from_millis(config.poll_backoff_ms),
+            poll_max_backoff: Duration::from_millis(config.poll_max_backoff_ms),
+            ws_backoff: Duration::from_millis(config.ws_backoff_ms),
+            ws_max_backoff: Duration::from_millis(config.ws_max_backoff_ms),
+            recall_poll: Duration::from_millis(config.recall_poll_ms),
+            computer: config.zalo_computer.clone(),
+            cipher_key: config.zalo_cipher_key.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PollConfig {
+    urls: Vec<String>,
+    seconds: u64,
+    endpoints: ZaloEndpoints,
+    http: Arc<ZaloHttp>,
+    key: String,
+    identity: (i64, i64),
+    uid: String,
+    cursors: Arc<CursorStore>,
+}
+
+struct SyncCoordinator {
+    dir: PathBuf,
+    session: Mutex<Session>,
+    identity: (i64, i64),
+    endpoints: ZaloEndpoints,
+    http: Arc<ZaloHttp>,
+    ingress: Arc<Ingress>,
+    health: Arc<AccountHealth>,
+    valid: Arc<AtomicBool>,
+    revoked: Arc<Notify>,
+    end_reason: Mutex<Option<&'static str>>,
+    ws: Arc<Mutex<ws::Status>>,
+    msg: Arc<Mutex<poll::Status>>,
+    ctrl: Arc<Mutex<poll::Status>>,
+    msg_config: Mutex<PollConfig>,
+    ctrl_config: Mutex<PollConfig>,
+    msg_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    ctrl_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    ws_worker: Mutex<Option<JoinHandle<()>>>,
+    ws_consumer: Mutex<Option<JoinHandle<()>>>,
+    ws_urls: Mutex<Vec<String>>,
+    ws_enabled: bool,
+    ws_ping: Duration,
+    ws_backoff: Duration,
+    ws_max_backoff: Duration,
+    poll_backoff: Duration,
+    poll_max_backoff: Duration,
+    cookie_header: String,
+    user_agent: String,
+    computer: String,
+    cipher_key: Option<Vec<u8>>,
+    msg_restart: Mutex<()>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    refresh_error: Mutex<String>,
+    refresh_auth_fails: Mutex<usize>,
+    sync_retry_last: Mutex<Option<Instant>>,
+    sync_retry_interval: Duration,
+}
+
+impl SyncCoordinator {
+    fn revoke(&self, poll_state: &'static str, reason: &'static str, err_text: &str) {
+        {
+            let mut end = self.end_reason.lock().unwrap();
+            if end.is_none() {
+                *end = Some(reason);
+            }
+        }
+        for st in [&self.msg, &self.ctrl] {
+            let mut s = st.lock().unwrap();
+            if !matches!(s.state, "kicked_out" | "auth_failed") {
+                s.state = poll_state;
+            }
+            if poll_state == "kicked_out" {
+                s.kicked_out = true;
+            } else {
+                s.auth_failed = true;
+            }
+            if s.last_error.is_empty() && !err_text.is_empty() {
+                s.last_error = err_text.to_owned();
+            }
+        }
+        self.valid.store(false, Ordering::Release);
+        for worker in [&self.msg_worker, &self.ctrl_worker] {
+            if let Some(task) = worker.lock().unwrap().as_ref() {
+                task.abort();
+            }
+        }
+        if !self.ws.lock().unwrap().kicked
+            && let Some(task) = self.ws_worker.lock().unwrap().as_ref()
+        {
+            task.abort();
+        }
+        self.revoked.notify_waiters();
+    }
+
+    fn channel_parts(&self, channel: Channel) -> (&Mutex<PollConfig>, &Arc<Mutex<poll::Status>>, &Arc<Mutex<Option<JoinHandle<()>>>>) {
+        match channel {
+            Channel::Msg => (&self.msg_config, &self.msg, &self.msg_worker),
+            Channel::Ctrl => (&self.ctrl_config, &self.ctrl, &self.ctrl_worker),
+        }
+    }
+
+    fn spawn_poll(self: &Arc<Self>, channel: Channel) -> Option<JoinHandle<()>> {
+        let (cfg_lock, status, _) = self.channel_parts(channel);
+        let config = cfg_lock.lock().unwrap().clone();
+        if config.urls.is_empty() {
+            let mut st = status.lock().unwrap();
+            if !matches!(st.state, "kicked_out" | "auth_failed" | "refresh_failed") {
+                st.state = "no_endpoints";
+            }
+            return None;
+        }
+        let coord = Arc::downgrade(self);
+        let poller = Poller::new(
+            config.urls,
+            config.seconds,
+            config.endpoints,
+            config.http,
+            config.key,
+            config.identity,
+            config.cursors.load(channel, &config.uid),
+        )
+        .with_backoff(self.poll_backoff, self.poll_max_backoff)
+        .with_on_revoke(Arc::new(move |reason| {
+            if let Some(c) = coord.upgrade() {
+                let state = if reason == health::REASON_REMOTE_REVOKED {
+                    "kicked_out"
+                } else {
+                    "auth_failed"
+                };
+                c.revoke(state, reason, "");
+            }
+        }));
+        self.health.record(
+            "channel_open",
+            match channel {
+                Channel::Msg => "sync",
+                Channel::Ctrl => "ctrl",
+            },
+        );
+        Some(tokio::spawn(poller.run(
+            channel,
+            config.uid,
+            config.cursors,
+            self.ingress.clone(),
+            status.clone(),
+            self.valid.clone(),
+        )))
+    }
+
+    fn ensure_poll_worker(self: &Arc<Self>, channel: Channel, force_restart: bool) -> bool {
+        if !self.valid.load(Ordering::Acquire) {
+            return false;
+        }
+        let (cfg_lock, status_arc, worker_arc) = self.channel_parts(channel);
+        if cfg_lock.lock().unwrap().urls.is_empty() {
+            return false;
+        }
+        let mut state = status_arc.lock().unwrap();
+        if state.auth_failed || state.kicked_out || matches!(state.state, "auth_failed" | "kicked_out") {
+            return false;
+        }
+        let mut worker = worker_arc.lock().unwrap();
+        let alive = worker.as_ref().is_some_and(|task| !task.is_finished());
+        if alive && !force_restart && state.state != "persistent_errors" && state.errors < 5 {
+            return true;
+        }
+        if let Some(task) = worker.as_ref().filter(|task| !task.is_finished()) {
+            task.abort();
+        }
+        state.state = "running";
+        state.last_error.clear();
+        state.errors = 0;
+        state.auth_failed = false;
+        state.kicked_out = false;
+        drop(state);
+        drop(worker);
+        let spawned = self.spawn_poll(channel);
+        *worker_arc.lock().unwrap() = spawned;
+        true
+    }
+
+    fn spawn_ws(self: &Arc<Self>) {
+        if !self.ws_enabled {
+            self.ws.lock().unwrap().state = "disabled";
+            return;
+        }
+        {
+            let ws = self.ws.lock().unwrap();
+            if ws.kicked || ws.duplicates >= 3 {
+                return;
+            }
+        }
+        let urls = self.ws_urls.lock().unwrap().clone();
+        if urls.is_empty() {
+            self.ws.lock().unwrap().state = "disabled";
+            return;
+        }
+        let mut worker = self.ws_worker.lock().unwrap();
+        if worker.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let (sender, mut receiver) = mpsc::channel(200);
+        let mut options = ws::Options::new(
+            urls,
+            self.cookie_header.clone(),
+            self.user_agent.clone(),
+            self.identity,
+            self.ws_ping,
+        );
+        options.backoff = self.ws_backoff;
+        options.max_backoff = self.ws_max_backoff.max(self.ws_backoff);
+        let coord = Arc::downgrade(self);
+        let ws_status = self.ws.clone();
+        *worker = Some(tokio::spawn(ws::listen_with_hooks(
+            self.endpoints.clone(),
+            options,
+            sender,
+            ws_status,
+            move |state, note| {
+                let Some(c) = coord.upgrade() else { return; };
+                if matches!(state, "connected" | "standdown" | "disabled" | "backoff") {
+                    let detail = if note.is_empty() {
+                        state.to_owned()
+                    } else {
+                        format!("{state}: {note}")
+                    };
+                    c.health.record("ws", &detail);
+                    if state == "connected" {
+                        c.health.record("channel_open", "ws");
+                    }
+                }
+                if state == "disabled" && c.ws.lock().unwrap().kicked {
+                    c.revoke("kicked_out", health::REASON_REMOTE_REVOKED, "ws_bi_da");
+                }
+            },
+        )));
+        drop(worker);
+
+        let mut consumer = self.ws_consumer.lock().unwrap();
+        if let Some(old) = consumer.take() {
+            old.abort();
+        }
+        let ingress = self.ingress.clone();
+        let ws_err = self.ws.clone();
+        *consumer = Some(tokio::spawn(async move {
+            while let Some(data) = receiver.recv().await {
+                if ingress.handle_from(data, "ws").await.is_err() {
+                    ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
+                }
+            }
+        }));
+    }
+
+    fn needs_sync_recovery(&self) -> bool {
+        if !self.valid.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.ws.lock().unwrap().kicked {
+            return false;
+        }
+        for (cfg_lock, st_lock, worker_lock) in [
+            (&self.msg_config, &self.msg, &self.msg_worker),
+            (&self.ctrl_config, &self.ctrl, &self.ctrl_worker),
+        ] {
+            let st = st_lock.lock().unwrap();
+            if st.kicked_out || st.auth_failed || matches!(st.state, "kicked_out" | "auth_failed") {
+                return false;
+            }
+            if cfg_lock.lock().unwrap().urls.is_empty()
+                || st.errors >= 5
+                || matches!(st.state, "no_endpoints" | "refresh_failed" | "stopped" | "persistent_errors")
+                || worker_lock.lock().unwrap().as_ref().is_none_or(JoinHandle::is_finished)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn sync_retry_due(&self) -> bool {
+        let mut last = self.sync_retry_last.lock().unwrap();
+        if let Some(at) = *last
+            && at.elapsed() < self.sync_retry_interval
+        {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    pub async fn refresh_poll_endpoints(self: &Arc<Self>) -> Result<bool, &'static str> {
+        let _guard = self.refresh_lock.lock().await;
+        if !self.valid.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let (device_id, computer) = {
+            let s = self.session.lock().unwrap();
+            let comp = if s.computer_name().is_empty() {
+                self.computer.clone()
+            } else {
+                s.computer_name().to_owned()
+            };
+            (s.device_id.clone(), comp)
+        };
+        let computer = if computer.is_empty() { "ZaloPC".to_owned() } else { computer };
+        let result = qr_login::fetch_login_info(
+            &self.endpoints,
+            &self.http,
+            self.identity,
+            &device_id,
+            &computer,
+            self.cipher_key.as_deref(),
+        )
+        .await;
+        match result {
+            Err(err) => {
+                let text = err.to_string();
+                *self.refresh_error.lock().unwrap() = text.clone();
+                if err.is_auth_error() {
+                    let fails = {
+                        let mut count = self.refresh_auth_fails.lock().unwrap();
+                        *count += 1;
+                        *count
+                    };
+                    if fails >= 2 {
+                        self.revoke("auth_failed", health::REASON_SESSION_REJECTED, &text);
+                        return Err(health::REASON_SESSION_REJECTED);
+                    }
+                } else {
+                    *self.refresh_auth_fails.lock().unwrap() = 0;
+                }
+                if self.msg_config.lock().unwrap().urls.is_empty() {
+                    let mut st = self.msg.lock().unwrap();
+                    if !matches!(st.state, "kicked_out" | "auth_failed") {
+                        st.state = "refresh_failed";
+                        st.last_error = text;
+                    }
+                }
+                Ok(false)
+            }
+            Ok(config) => {
+                *self.refresh_auth_fails.lock().unwrap() = 0;
+                if !self.valid.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let (saved, has_endpoints, key, msg_urls, msg_sec, ctl_urls, ctl_sec, ws_urls) = {
+                    let mut sess = self.session.lock().unwrap();
+                    let has_any = sess.apply_login_info(&config);
+                    let (m_urls, m_sec) = sess.poll(Channel::Msg);
+                    let (c_urls, c_sec) = sess.poll(Channel::Ctrl);
+                    (
+                        sess.clone(),
+                        has_any,
+                        sess.encryption_key().to_owned(),
+                        m_urls.to_vec(),
+                        m_sec,
+                        c_urls.to_vec(),
+                        c_sec,
+                        sess.ws_urls(),
+                    )
+                };
+                if !has_endpoints {
+                    *self.refresh_error.lock().unwrap() = "no_endpoints_from_server".into();
+                    if self.msg_config.lock().unwrap().urls.is_empty() {
+                        let mut st = self.msg.lock().unwrap();
+                        if !matches!(st.state, "kicked_out" | "auth_failed") {
+                            st.state = "no_endpoints";
+                            st.last_error = "no_endpoints_from_server".into();
+                        }
+                    }
+                    return Ok(false);
+                }
+                let dir = self.dir.clone();
+                let valid = self.valid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if valid.load(Ordering::Acquire) {
+                        let _ = SessionStore::new(&dir).save(&saved);
+                    }
+                })
+                .await;
+                if !self.valid.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                {
+                    let mut mc = self.msg_config.lock().unwrap();
+                    mc.urls = msg_urls;
+                    mc.seconds = msg_sec;
+                    mc.key = key.clone();
+                }
+                {
+                    let mut cc = self.ctrl_config.lock().unwrap();
+                    cc.urls = ctl_urls;
+                    cc.seconds = ctl_sec;
+                    cc.key = key;
+                }
+                if !ws_urls.is_empty() {
+                    *self.ws_urls.lock().unwrap() = ws_urls;
+                }
+                self.refresh_error.lock().unwrap().clear();
+                Ok(true)
+            }
+        }
+    }
+
+    pub async fn retry_sync_with_refresh(self: &Arc<Self>) -> Value {
+        {
+            let msg = self.msg.lock().unwrap();
+            let ctrl = self.ctrl.lock().unwrap();
+            if msg.kicked_out || ctrl.kicked_out || msg.state == "kicked_out" || ctrl.state == "kicked_out" {
+                return json!({"ok": false, "sync": "kicked_out", "sync_error": msg.last_error});
+            }
+            if msg.auth_failed || ctrl.auth_failed || msg.state == "auth_failed" || ctrl.state == "auth_failed" {
+                return json!({"ok": false, "sync": "auth_failed", "sync_error": msg.last_error});
+            }
+        }
+        let need_refresh = {
+            let mc = self.msg_config.lock().unwrap();
+            let cc = self.ctrl_config.lock().unwrap();
+            let msg = self.msg.lock().unwrap();
+            let ctrl = self.ctrl.lock().unwrap();
+            mc.urls.is_empty()
+                || cc.urls.is_empty()
+                || msg.errors >= 5
+                || ctrl.errors >= 5
+                || matches!(msg.state, "no_endpoints" | "refresh_failed" | "persistent_errors")
+                || matches!(ctrl.state, "no_endpoints" | "refresh_failed" | "persistent_errors")
+        };
+        let refreshed = if need_refresh {
+            match self.refresh_poll_endpoints().await {
+                Ok(ok) => ok,
+                Err(_) => {
+                    let msg = self.msg.lock().unwrap();
+                    return json!({"ok": false, "sync": msg.state, "sync_error": msg.last_error});
+                }
+            }
+        } else {
+            false
+        };
+        let sync = {
+            let _restart = self.msg_restart.lock().unwrap();
+            let sync = self.ensure_poll_worker(Channel::Msg, refreshed);
+            if sync || !self.ctrl_config.lock().unwrap().urls.is_empty() {
+                self.ensure_poll_worker(Channel::Ctrl, refreshed);
+            }
+            sync
+        };
+        if refreshed {
+            self.spawn_ws();
+        }
+        let status = self.msg.lock().unwrap();
+        json!({"ok": sync && status.state == "running", "sync": status.state, "sync_error": status.last_error})
+    }
+
+    pub fn retry_sync_local(self: &Arc<Self>) -> Value {
+        let _restart = self.msg_restart.lock().unwrap();
+        let sync = self.ensure_poll_worker(Channel::Msg, false);
+        if sync {
+            self.ensure_poll_worker(Channel::Ctrl, false);
+        }
+        let status = self.msg.lock().unwrap();
+        json!({"ok": sync && status.state == "running", "sync": status.state, "sync_error": status.last_error})
+    }
+}
 
 pub struct Receive {
-    pub ingress:Arc<Ingress>,pub contacts:Contacts,pub valid:Arc<AtomicBool>,
-    pub chat:Arc<crate::zalo::chat::Chat>,pub calls:Arc<crate::calls::service::CallService>,
+    pub ingress: Arc<Ingress>,
+    pub contacts: Arc<Contacts>,
+    pub profile_names: Arc<ProfileNames>,
+    pub valid: Arc<AtomicBool>,
+    pub chat: Arc<crate::zalo::chat::Chat>,
+    pub calls: Arc<crate::calls::service::CallService>,
     pub(crate) file_inbox: Arc<crate::zalo::file_inbox::FileInbox>,
-    ws:Arc<Mutex<ws::Status>>,msg:Arc<Mutex<poll::Status>>,ctrl:Arc<Mutex<poll::Status>>,workers:Vec<JoinHandle<()>>,
-    msg_worker:Mutex<Option<JoinHandle<()>>>,ctrl_worker:Mutex<Option<JoinHandle<()>>>,msg_restart:Mutex<()>,
-    msg_config:PollConfig,ctrl_config:PollConfig,
+    pub recall: Arc<crate::zalo::recall::RecallQueue>,
+    coordinator: Arc<SyncCoordinator>,
+    ws: Arc<Mutex<ws::Status>>,
+    msg: Arc<Mutex<poll::Status>>,
+    ctrl: Arc<Mutex<poll::Status>>,
+    msg_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    ctrl_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
-struct PollConfig {
-    urls:Vec<String>,seconds:u64,endpoints:ZaloEndpoints,http:Arc<ZaloHttp>,key:String,identity:(i64,i64),
-    uid:String,cursors:Arc<CursorStore>,
-}
-
-fn spawn_poll_worker(config:&PollConfig,channel:Channel,ingress:Arc<Ingress>,status:Arc<Mutex<poll::Status>>,valid:Arc<AtomicBool>)->JoinHandle<()> {
-    let poll=Poller::new(config.urls.clone(),config.seconds,config.endpoints.clone(),config.http.clone(),config.key.clone(),
-        config.identity,config.cursors.load(channel,&config.uid));
-    tokio::spawn(poll.run(channel,config.uid.clone(),config.cursors.clone(),ingress,status,valid))
-}
-
-fn ensure_poll_worker(config:&PollConfig,channel:Channel,ingress:Arc<Ingress>,status:Arc<Mutex<poll::Status>>,
-    valid:Arc<AtomicBool>,worker:&Mutex<Option<JoinHandle<()>>>)->bool {
-    if !valid.load(Ordering::Acquire){return false;}
-    if config.urls.is_empty(){return false;}
-    let mut state=status.lock().unwrap();
-    if state.auth_failed||state.state=="auth_failed"{return false;}
-    let mut worker=worker.lock().unwrap();
-    if worker.as_ref().is_some_and(|task|!task.is_finished())&&state.state!="persistent_errors" {
-        return true;
-    }
-    if let Some(task)=worker.as_ref().filter(|task|!task.is_finished()){task.abort();}
-    state.state="running";state.last_error.clear();state.errors=0;state.auth_failed=false;
-    drop(state);
-    *worker=Some(spawn_poll_worker(config,channel,ingress,status,valid));
-    true
-}
 impl Receive {
-    pub fn start(settings:&Settings,session:&Session,endpoints:ZaloEndpoints,identity:(i64,i64),hooks:Arc<Webhooks>,events:Arc<EventHub>,media:Option<Arc<dyn crate::calls::MediaTransport>>)->Result<Self,&'static str> {
-        let store=Arc::new(Store::open(&settings.dir,&session.uid_text()).map_err(|_|"khong_mo_duoc_kho_tin")?);
-        let mut http=ZaloHttp::new(endpoints.clone(),&session.client().unwrap_or_default().user_agent(identity)).map_err(|_|"khong_tao_duoc_http_nhan")?;
-        http.session_cookie(&settings.cookie_name,session.cookie()).map_err(|_|"cookie_zalo_khong_hop_le")?;
-        let http=Arc::new(http);let cursors=Arc::new(CursorStore::open(&settings.dir));
-        let ws=Arc::new(Mutex::new(ws::Status::default()));let msg=Arc::new(Mutex::new(poll::Status::default()));let ctrl=Arc::new(Mutex::new(poll::Status::default()));
-        let valid=Arc::new(AtomicBool::new(true));let mut workers=Vec::new();
-        let file_inbox = Arc::new(crate::zalo::file_inbox::FileInbox::new(&settings.dir, &session.uid_text(), endpoints.clone(),
-            &format!("{}={}", settings.cookie_name, session.cookie()), &session.client().unwrap_or_default().user_agent(identity), valid.clone()));
+    pub fn start(
+        settings: &Settings,
+        session: &Session,
+        endpoints: ZaloEndpoints,
+        identity: (i64, i64),
+        hooks: Arc<Webhooks>,
+        events: Arc<EventHub>,
+        media: Option<Arc<dyn crate::calls::MediaTransport>>,
+    ) -> Result<Self, &'static str> {
+        Self::start_with_health(
+            settings,
+            session,
+            endpoints,
+            identity,
+            hooks,
+            events,
+            media,
+            AccountHealth::open(&settings.dir),
+        )
+    }
+
+    pub fn start_with_health(
+        settings: &Settings,
+        session: &Session,
+        endpoints: ZaloEndpoints,
+        identity: (i64, i64),
+        hooks: Arc<Webhooks>,
+        events: Arc<EventHub>,
+        media: Option<Arc<dyn crate::calls::MediaTransport>>,
+        health: Arc<AccountHealth>,
+    ) -> Result<Self, &'static str> {
+        Self::start_with_health_and_trace(
+            settings,
+            session,
+            endpoints,
+            identity,
+            hooks,
+            events,
+            media,
+            health,
+            Arc::new(crate::calls::trace::CallTrace::new(&settings.dir)),
+        )
+    }
+
+    pub fn start_with_health_and_trace(
+        settings: &Settings,
+        session: &Session,
+        endpoints: ZaloEndpoints,
+        identity: (i64, i64),
+        hooks: Arc<Webhooks>,
+        events: Arc<EventHub>,
+        media: Option<Arc<dyn crate::calls::MediaTransport>>,
+        health: Arc<AccountHealth>,
+        trace: Arc<crate::calls::trace::CallTrace>,
+    ) -> Result<Self, &'static str> {
+        let store = Arc::new(Store::open(&settings.dir, &session.uid_text()).map_err(|_| "khong_mo_duoc_kho_tin")?);
+        let fallback_client = if identity.0 == 24 {
+            qr_login::ClientKind::Pc
+        } else {
+            qr_login::ClientKind::Web
+        };
+        let user_agent = session.client().unwrap_or(fallback_client).user_agent(identity);
+        let mut http = ZaloHttp::new(endpoints.clone(), &user_agent).map_err(|_| "khong_tao_duoc_http_nhan")?;
+        http.session_cookie(&settings.cookie_name, session.cookie()).map_err(|_| "cookie_zalo_khong_hop_le")?;
+        let http = Arc::new(http);
+        let cursors = Arc::new(CursorStore::open(&settings.dir));
+        let ws = Arc::new(Mutex::new(ws::Status {
+            ping_seconds: settings.ping.as_secs_f64(),
+            ..ws::Status::default()
+        }));
+        let msg = Arc::new(Mutex::new(poll::Status::default()));
+        let ctrl = Arc::new(Mutex::new(poll::Status::default()));
+        let valid = Arc::new(AtomicBool::new(true));
+        let mut workers = Vec::new();
+        let file_inbox = Arc::new(crate::zalo::file_inbox::FileInbox::new(
+            &settings.dir,
+            &session.uid_text(),
+            endpoints.clone(),
+            &format!("{}={}", settings.cookie_name, session.cookie()),
+            &user_agent,
+            valid.clone(),
+        ));
         let (file_sender, mut file_receiver) = mpsc::channel::<crate::zalo::file_inbox::Attachment>(32);
         let downloads = file_inbox.clone();
         workers.push(tokio::spawn(async move {
-            while let Some(file) = file_receiver.recv().await { let _ = downloads.download(file).await; }
+            while let Some(file) = file_receiver.recv().await {
+                let _ = downloads.download(file).await;
+            }
         }));
-        let ingress=Arc::new(Ingress::new(store,events.clone(),hooks.clone(),session.uid_text()).with_reactions(&settings.dir).with_file_downloads(file_sender));
-        let chat=Arc::new(crate::zalo::chat::Chat::new(http.clone(),endpoints.clone(),session.clone(),identity,valid.clone(),ingress.files.clone()));
-        let calls=crate::calls::service::CallService::new(chat.clone(),hooks,events,media,&settings.dir);
+        let ingress = Arc::new(
+            Ingress::new(store, events.clone(), hooks.clone(), session.uid_text())
+                .with_reactions(&settings.dir)
+                .with_file_downloads(file_sender),
+        );
+        let chat = Arc::new(crate::zalo::chat::Chat::new(
+            http.clone(),
+            endpoints.clone(),
+            session.clone(),
+            identity,
+            valid.clone(),
+            ingress.files.clone(),
+        ));
+        let calls = crate::calls::service::CallService::new_with_trace(chat.clone(), hooks, events, media, &settings.dir, trace);
         ingress.set_call_service(calls.clone());
-        let poll_config=|channel|{let (urls,seconds)=session.poll(channel);PollConfig {urls:urls.to_vec(),seconds,endpoints:endpoints.clone(),http:http.clone(),
-            key:session.encryption_key().into(),identity,uid:session.uid_text(),cursors:cursors.clone()}};
-        let msg_config=poll_config(Channel::Msg);let ctrl_config=poll_config(Channel::Ctrl);
-        let msg_worker=Mutex::new(Some(spawn_poll_worker(&msg_config,Channel::Msg,ingress.clone(),msg.clone(),valid.clone())));
-        let ctrl_worker=Mutex::new(Some(spawn_poll_worker(&ctrl_config,Channel::Ctrl,ingress.clone(),ctrl.clone(),valid.clone())));
-        if settings.ws_enabled {
-            let (sender,mut receiver)=mpsc::channel(200);
-            let options=ws::Options::new(session.ws_urls(),format!("{}={}",settings.cookie_name,session.cookie()),session.client().unwrap_or_default().user_agent(identity),identity,settings.ping);
-            workers.push(tokio::spawn(ws::listen(endpoints.clone(),options,sender,ws.clone())));
-            let ingress=ingress.clone();let ws=ws.clone();
+        {
+            // Gộp «đã nhận» theo hội thoại trong 150 ms, tối đa 50 tin mỗi lần (như _ReceiptBatcher của Python); lỗi chỉ bỏ qua, không ảnh hưởng nhận tin.
+            let (tx, mut rx) = mpsc::channel::<(String,String,Value)>(512);
+            ingress.set_receipts(tx);
+            let (chat, valid) = (chat.clone(), valid.clone());
             workers.push(tokio::spawn(async move {
-                while let Some(data)=receiver.recv().await {
-                    if ingress.handle(data).await.is_err(){ws.lock().unwrap().last_error="khong_luu_duoc_batch_ws".into();}
+                while let Some(first) = rx.recv().await {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let mut pending: std::collections::HashMap<(String,String),Vec<Value>> = std::collections::HashMap::new();
+                    pending.entry((first.0, first.1)).or_default().push(first.2);
+                    while let Ok((kind, thread, raw)) = rx.try_recv() { pending.entry((kind, thread)).or_default().push(raw); }
+                    if !valid.load(Ordering::Acquire) { break; }
+                    for ((kind, thread), raws) in pending {
+                        for part in raws.chunks(50) { let _ = chat.send_delivered(&kind, &thread, part).await; }
+                    }
                 }
             }));
-        }else{ws.lock().unwrap().state="disabled";}
-        let prune_store=ingress.store.clone();
+        }
+        let poll_config = |channel| {
+            let (urls, seconds) = session.poll(channel);
+            PollConfig {
+                urls: urls.to_vec(),
+                seconds,
+                endpoints: endpoints.clone(),
+                http: http.clone(),
+                key: session.encryption_key().into(),
+                identity,
+                uid: session.uid_text(),
+                cursors: cursors.clone(),
+            }
+        };
+        let contacts = Arc::new(Contacts::new(http.clone(), endpoints.clone(), session.clone(), identity));
+        let book = contacts.book();
+        let profile_names = ProfileNames::open(
+            &settings.dir,
+            session.uid_text(),
+            book.clone(),
+            ingress.events.clone(),
+            valid.clone(),
+            contacts.profile_lookup_v2(),
+            settings.profile_lookup_pause,
+        );
+        book.set_ensurer(profile_names.ensurer());
+        ingress.store.set_contacts(book.clone());
+        ingress.set_contacts(book.clone());
+        calls.set_contacts(book);
+
+        let msg_config = poll_config(Channel::Msg);
+        let ctrl_config = poll_config(Channel::Ctrl);
+        let msg_worker = Arc::new(Mutex::new(None));
+        let ctrl_worker = Arc::new(Mutex::new(None));
+        let coordinator = Arc::new(SyncCoordinator {
+            dir: settings.dir.clone(),
+            session: Mutex::new(session.clone()),
+            identity,
+            endpoints,
+            http,
+            ingress: ingress.clone(),
+            health,
+            valid: valid.clone(),
+            revoked: Arc::new(Notify::new()),
+            end_reason: Mutex::new(None),
+            ws: ws.clone(),
+            msg: msg.clone(),
+            ctrl: ctrl.clone(),
+            msg_config: Mutex::new(msg_config),
+            ctrl_config: Mutex::new(ctrl_config),
+            msg_worker: msg_worker.clone(),
+            ctrl_worker: ctrl_worker.clone(),
+            ws_worker: Mutex::new(None),
+            ws_consumer: Mutex::new(None),
+            ws_urls: Mutex::new(session.ws_urls()),
+            ws_enabled: settings.ws_enabled,
+            ws_ping: settings.ping,
+            ws_backoff: settings.ws_backoff,
+            ws_max_backoff: settings.ws_max_backoff,
+            poll_backoff: settings.poll_backoff,
+            poll_max_backoff: settings.poll_max_backoff,
+            cookie_header: format!("{}={}", settings.cookie_name, session.cookie()),
+            user_agent,
+            computer: settings.computer.clone(),
+            cipher_key: settings.cipher_key.clone(),
+            msg_restart: Mutex::new(()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_error: Mutex::new(String::new()),
+            refresh_auth_fails: Mutex::new(0),
+            sync_retry_last: Mutex::new(None),
+            sync_retry_interval: settings.sync_retry_interval,
+        });
+
+        *msg_worker.lock().unwrap() = coordinator.spawn_poll(Channel::Msg);
+        *ctrl_worker.lock().unwrap() = coordinator.spawn_poll(Channel::Ctrl);
+        coordinator.spawn_ws();
+
+        if !session.cookie().is_empty() && !session.encryption_key().is_empty() {
+            let warm_contacts = contacts.clone();
+            let warm_ingress = ingress.clone();
+            let warm_valid = valid.clone();
+            let warm_delay = settings.contacts_warm_delay;
+            workers.push(tokio::spawn(async move {
+                tokio::time::sleep(warm_delay).await;
+                let mut backoff = Duration::from_secs(15);
+                while warm_valid.load(Ordering::Acquire) {
+                    match warm_contacts.get(false).await {
+                        Ok(data) => {
+                            let ids = data["friends"]["rows"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v["id"].as_str().map(str::to_owned))
+                                .collect();
+                            *warm_ingress.friends.lock().unwrap() = Some(ids);
+                            backoff = Duration::from_secs(15);
+                            tokio::time::sleep(Duration::from_secs(600)).await;
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(300));
+                        }
+                    }
+                }
+            }));
+        }
+
+        {
+            // keepAlive như Python (server.py check_keepalive): hỏi Zalo sau 20 giây rồi mỗi 300 giây; lỗi xác thực HAI lần liên tiếp ⇒ phiên đã chết
+            // (kết thúc để UI hiện lại QR); lỗi mạng chỉ bỏ qua. Trước đây Rust không gọi keepAlive nên phiên có thể chết âm thầm.
+            let (coord, chat) = (coordinator.clone(), chat.clone());
+            workers.push(tokio::spawn(async move {
+                let mut auth_fails = 0u32;
+                tokio::time::sleep(Duration::from_secs(20)).await;      // lần đầu sau 20 s (không chen vào lúc khởi động/đồng bộ ban đầu), rồi mỗi 300 s
+                loop {
+                    if !coord.valid.load(Ordering::Acquire) { break; }
+                    match chat.keep_alive().await {
+                        Ok(_) => auth_fails = 0,
+                        Err(error) if crate::zalo::chat::keep_alive_auth_error(&error) => {
+                            auth_fails += 1;
+                            if auth_fails >= 2 { coord.revoke("auth_failed", health::REASON_SESSION_REJECTED, "keepalive_auth"); break; }
+                        }
+                        Err(_) => {}
+                    }
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                }
+            }));
+        }
+
+        {
+            let coord = coordinator.clone();
+            let check_interval = settings.sync_retry_check;
+            workers.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(check_interval).await;
+                    if !coord.valid.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if coord.needs_sync_recovery() && coord.sync_retry_due() {
+                        let _ = coord.retry_sync_with_refresh().await;
+                    }
+                }
+            }));
+        }
+
+        {
+            let (store, inbox, valid) = (ingress.store.clone(), file_inbox.clone(), valid.clone());
+            workers.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    if !valid.load(Ordering::Acquire) { break; }
+                    let (store, inbox) = (store.clone(), inbox.clone());
+                    let _ = tokio::task::spawn_blocking(move || inbox.apply_policy(&store.retention())).await;
+                }
+            }));
+        }
+        let (prune_store, prune_valid) = (ingress.store.clone(), valid.clone());
         workers.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(120)).await;
-            loop {let store=prune_store.clone();let _=tokio::task::spawn_blocking(move ||store.prune(crate::auth::now())).await;
-                tokio::time::sleep(Duration::from_secs(6*3600)).await;}
+            loop {
+                if !prune_valid.load(Ordering::Acquire) { break; }
+                let store = prune_store.clone();
+                let _ = tokio::task::spawn_blocking(move || store.prune(crate::auth::now())).await;
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
         }));
-        let contacts=Contacts::new(http,endpoints,session.clone(),identity);
-        Ok(Self {ingress,contacts,chat,calls,file_inbox,valid,ws,msg,ctrl,workers,msg_worker,ctrl_worker,msg_restart:Mutex::new(()),msg_config,ctrl_config})
+
+        let recall = Arc::new(crate::zalo::recall::RecallQueue::open(
+            settings.dir.join("recall_queue.json"),
+        ));
+        {
+            let recall_worker = recall.clone();
+            let recall_chat = chat.clone();
+            let recall_ingress = ingress.clone();
+            let recall_valid = valid.clone();
+            let recall_interval = settings.recall_poll;
+            workers.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(recall_interval).await;
+                    if !recall_valid.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let chat = recall_chat.clone();
+                    let ingress = recall_ingress.clone();
+                    let _ = recall_worker
+                        .run_due(move |item| {
+                            let chat = chat.clone();
+                            let ingress = ingress.clone();
+                            async move { execute_recall_undo(&chat, &ingress, &item).await }
+                        })
+                        .await;
+                }
+            }));
+        }
+
+        Ok(Self {
+            ingress,
+            contacts,
+            profile_names,
+            chat,
+            calls,
+            file_inbox,
+            recall,
+            valid,
+            coordinator,
+            ws,
+            msg,
+            ctrl,
+            msg_worker,
+            ctrl_worker,
+            workers,
+        })
     }
 
-    pub fn retry_sync(&self)->Value {
-        let _restart=self.msg_restart.lock().unwrap();
-        let sync=ensure_poll_worker(&self.msg_config,Channel::Msg,self.ingress.clone(),self.msg.clone(),self.valid.clone(),&self.msg_worker);
-        if sync {ensure_poll_worker(&self.ctrl_config,Channel::Ctrl,self.ingress.clone(),self.ctrl.clone(),self.valid.clone(),&self.ctrl_worker);}
-        let status=self.msg.lock().unwrap();
-        json!({"ok":sync&&status.state=="running","sync":status.state,"sync_error":status.last_error})
+    pub fn retry_sync(&self) -> Value {
+        self.coordinator.retry_sync_local()
     }
-    pub fn status(&self)->Value {
-        let msg=self.msg.lock().unwrap();let ctrl=self.ctrl.lock().unwrap();let ws=self.ws.lock().unwrap();
-        json!({"sync":msg.state,"sync_error":msg.last_error,"ctrl":ctrl.state,"ctrl_error":ctrl.last_error,"ws":*ws,
-            "health":{"receive_valid":self.valid.load(Ordering::Acquire),"webhook_dropped":self.ingress.hooks.dropped.load(Ordering::Relaxed),
-                "webhook_delivered":self.ingress.hooks.delivered.load(Ordering::Relaxed),"webhook_failed":self.ingress.hooks.failed.load(Ordering::Relaxed)}})
+
+    pub async fn retry_sync_with_refresh(&self) -> Value {
+        self.coordinator.retry_sync_with_refresh().await
     }
-    pub fn stop(&self){self.valid.store(false,Ordering::Release);self.calls.shutdown();self.ingress.files.close();
-        if let Some(worker)=self.msg_worker.lock().unwrap().as_ref(){worker.abort();}
-        if let Some(worker)=self.ctrl_worker.lock().unwrap().as_ref(){worker.abort();}
-        for worker in &self.workers{worker.abort();}}
+
+    pub fn revoked_notifier(&self) -> Arc<Notify> {
+        self.coordinator.revoked.clone()
+    }
+
+    pub fn end_reason(&self) -> Option<&'static str> {
+        *self.coordinator.end_reason.lock().unwrap()
+    }
+
+    pub fn status(&self) -> Value {
+        let msg = self.msg.lock().unwrap();
+        let ctrl = self.ctrl.lock().unwrap();
+        let ws = self.ws.lock().unwrap();
+        let mut health = self.coordinator.health.summary(8);
+        health["receive_valid"] = json!(self.valid.load(Ordering::Acquire));
+        health["webhook_dropped"] = json!(self.ingress.hooks.dropped.load(Ordering::Relaxed));
+        health["webhook_delivered"] = json!(self.ingress.hooks.delivered.load(Ordering::Relaxed));
+        health["webhook_failed"] = json!(self.ingress.hooks.failed.load(Ordering::Relaxed));
+        health["webhook_last_deliveries"] = json!(self.ingress.hooks.last_deliveries());
+        json!({
+            "sync": msg.state,
+            "sync_error": msg.last_error,
+            "ctrl": ctrl.state,
+            "ctrl_error": ctrl.last_error,
+            "ws": ws.to_status_json(),
+            "health": health,
+        })
+    }
+
+    pub fn stop(&self) {
+        self.valid.store(false, Ordering::Release);
+        self.calls.shutdown();
+        self.ingress.files.close();
+        if let Some(worker) = self.msg_worker.lock().unwrap().as_ref() {
+            worker.abort();
+        }
+        if let Some(worker) = self.ctrl_worker.lock().unwrap().as_ref() {
+            worker.abort();
+        }
+        if let Some(worker) = self.coordinator.ws_worker.lock().unwrap().as_ref() {
+            worker.abort();
+        }
+        if let Some(worker) = self.coordinator.ws_consumer.lock().unwrap().as_ref() {
+            worker.abort();
+        }
+        for worker in &self.workers {
+            worker.abort();
+        }
+    }
 }
+
 impl Drop for Receive {
-    fn drop(&mut self){self.stop();}
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn execute_recall_undo(
+    chat: &crate::zalo::chat::Chat,
+    ingress: &Ingress,
+    item: &crate::zalo::recall::RecallItem,
+) -> Result<(), crate::zalo::recall::UndoError> {
+    use crate::zalo::{chat::Error as ChatError, recall::UndoError};
+    if !chat.is_active() {
+        return Err(UndoError::NotReady);
+    }
+    let cli = item.cli_msg_id.trim().parse::<u64>().ok();
+    match chat
+        .undo_message(&item.thread_type, &item.thread_id, &item.msg_id, cli)
+        .await
+    {
+        Ok(_) => {
+            let store = ingress.store.clone();
+            let kind = item.thread_type.clone();
+            let thread = item.thread_id.clone();
+            let ids = json!({"msgId": item.msg_id, "cliMsgId": item.cli_msg_id});
+            if let Ok(Ok(changed)) =
+                tokio::task::spawn_blocking(move || store.change_message(&kind, &thread, &ids, false)).await
+                && !changed.is_empty()
+            {
+                ingress.events.publish_for(
+                    &chat.own(),
+                    json!({
+                        "type": "recall",
+                        "thread_type": item.thread_type,
+                        "thread_id": item.thread_id,
+                        "msg_ids": changed,
+                        "at": crate::auth::now(),
+                    }),
+                );
+            }
+            Ok(())
+        }
+        Err(ChatError::LoggedOut) => Err(UndoError::NotReady),
+        Err(err) => Err(UndoError::Failed(err.to_string())),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json,Router,extract::State,routing::get};
+    use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
-    use crate::{test_support::{FakeZalo,Fixture},zalo::{crypto,http::ZaloEndpoints,session::Session}};
+    use crate::{
+        test_support::{FakeZalo, Fixture},
+        zalo::{crypto, http::ZaloEndpoints, session::Session},
+    };
 
-    const KEY:&str="MDEyMzQ1Njc4OWFiY2RlZg==";
+    const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
 
-    async fn poll(State(hits):State<Arc<AtomicUsize>>,headers:axum::http::HeaderMap)->Json<Value>{
-        assert_eq!(headers[axum::http::header::COOKIE],"zpw_sek=fake-cookie");
-        hits.fetch_add(1,Ordering::Relaxed);
+    async fn poll(State(hits): State<Arc<AtomicUsize>>, headers: axum::http::HeaderMap) -> Json<Value> {
+        assert_eq!(headers[axum::http::header::COOKIE], "zpw_sek=fake-cookie");
+        hits.fetch_add(1, Ordering::Relaxed);
         Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":{"lastActionId":"2"}})).unwrap()}))
     }
 
     #[tokio::test]
-    async fn sync_retry_restarts_stopped_message_poller_without_replacing_call_state(){
-        let hits=Arc::new(AtomicUsize::new(0));
-        let fake=FakeZalo::spawn(Router::new().route("/msg/",get(poll)).with_state(hits.clone())).await;
-        let root=Fixture::new();let config=root.config(&[("ZALO_PC_WS","0")]).unwrap();
-        let session:Session=serde_json::from_value(json!({"uid":"fake-own","zpw_sek":"fake-cookie","zpw_enk":KEY,
-            "poll_msg_urls":[format!("http://{}/msg",fake.addr)]})).unwrap();
-        let receive=Receive::start(&Settings::from_config(&config),&session,ZaloEndpoints::loopback(fake.addr),(24,697),
-            Webhooks::open(&root.0,&json!({})),Arc::new(EventHub::default()),None).unwrap();
-        tokio::time::timeout(Duration::from_secs(2),async{while hits.load(Ordering::Relaxed)==0{tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap();
-        let calls=receive.calls.clone();let before=hits.load(Ordering::Relaxed);
+    async fn sync_retry_restarts_stopped_message_poller_without_replacing_call_state() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fake = FakeZalo::spawn(Router::new().route("/msg/", get(poll)).with_state(hits.clone())).await;
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "0")]).unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": KEY,
+            "poll_msg_urls": [format!("http://{}/msg", fake.addr)]
+        })).unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        ).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hits.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let calls = receive.calls.clone();
+        let before = hits.load(Ordering::Relaxed);
         receive.msg_worker.lock().unwrap().as_ref().unwrap().abort();
-        tokio::time::timeout(Duration::from_secs(2),async{while !receive.msg_worker.lock().unwrap().as_ref().unwrap().is_finished(){tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap();
-        receive.msg.lock().unwrap().state="persistent_errors";
-        assert_eq!(receive.retry_sync(),json!({"ok":true,"sync":"running","sync_error":""}));
-        tokio::time::timeout(Duration::from_secs(2),async{while hits.load(Ordering::Relaxed)<=before{tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap();
-        assert!(Arc::ptr_eq(&calls,&receive.calls));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !receive.msg_worker.lock().unwrap().as_ref().unwrap().is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        receive.msg.lock().unwrap().state = "persistent_errors";
+        assert_eq!(receive.retry_sync(), json!({"ok": true, "sync": "running", "sync_error": ""}));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hits.load(Ordering::Relaxed) <= before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert!(Arc::ptr_eq(&calls, &receive.calls));
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn warm_contacts_loop_populates_book_and_contact_status_without_manual_api_call() {
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/api/social/friend/getfriends", get(|| async {
+                Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":[{"userId":"friend-1","displayName":"Ban Warm A"}]})).unwrap()}))
+            }))
+            .route("/api/group/getlg/v4", get(|| async {
+                Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":{"gridVerMap":{}}})).unwrap()}))
+            }))
+        ).await;
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "20")]).unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "fake-dev", "client": "pc"
+        })).unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        ).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !receive.ingress.contacts_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(receive.ingress.contact_status("user", "friend-1"), "friend");
+        assert_eq!(receive.ingress.contact_status("user", "stranger-1"), "stranger");
+        assert_eq!(receive.contacts.book().name("user", "friend-1").as_deref(), Some("Ban Warm A"));
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn sync_retry_loop_refreshes_empty_and_stale_poll_urls_via_get_login_info() {
+        let login_hits = Arc::new(AtomicUsize::new(0));
+        let lh = login_hits.clone();
+        let msg_v1_hits = Arc::new(AtomicUsize::new(0));
+        let m1 = msg_v1_hits.clone();
+        let msg_v2_hits = Arc::new(AtomicUsize::new(0));
+        let m2 = msg_v2_hits.clone();
+        let stage = Arc::new(AtomicUsize::new(0));
+        let st = stage.clone();
+
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/api/login/getLoginInfo", get(move |headers: axum::http::HeaderMap| {
+                let lh = lh.clone();
+                let st = st.clone();
+                async move {
+                    let host = headers[axum::http::header::HOST].to_str().unwrap();
+                    let n = lh.fetch_add(1, Ordering::Relaxed);
+                    let cur_stage = st.load(Ordering::Acquire);
+                    let msg_url = if cur_stage == 0 && n == 0 {
+                        format!("http://{host}/msg-v1")
+                    } else {
+                        format!("http://{host}/msg-v2")
+                    };
+                    Json(json!({"error_code": 0, "data": {
+                        "zpw_enk": KEY,
+                        "zpw_chts_new": [msg_url],
+                        "zpw_ctrs_new": [format!("http://{host}/ctrl")]
+                    }}))
+                }
+            }))
+            .route("/msg-v1/", get(move || {
+                let m1 = m1.clone();
+                async move {
+                    m1.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error_code": 500})))
+                }
+            }))
+            .route("/msg-v2/", get(move || {
+                let m2 = m2.clone();
+                async move {
+                    m2.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({
+                        "error_code": 0,
+                        "data": {"lastActionId": "v2-ok", "msgs": [{"msgId": "m-refreshed", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-phuc-hoi", "ts": 1700000000}]}
+                    })).unwrap()}))
+                }
+            }))
+            .route("/ctrl/", get(|| async {
+                Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": {"lastActionId": "c1"}})).unwrap()}))
+            }))
+        ).await;
+
+        let root = Fixture::new();
+        let config = root.config(&[
+            ("ZALO_PC_WS", "0"),
+            ("ZALO_PC_SYNC_RETRY_CHECK_MS", "20"),
+            ("ZALO_PC_SYNC_RETRY_INTERVAL_MS", "20"),
+            ("ZALO_PC_POLL_BACKOFF_MS", "5"),
+            ("ZALO_PC_POLL_MAX_BACKOFF_MS", "15"),
+        ]).unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "fake-dev", "client": "pc"
+        })).unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        ).unwrap();
+
+        // Chờ vòng _sync_retry_loop gọi getLoginInfo nạp /msg-v1 rồi lỗi liên tiếp -> đổi sang /msg-v2.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while msg_v1_hits.load(Ordering::Relaxed) < 5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        stage.store(1, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while msg_v2_hits.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+
+        let (msgs, _) = receive.ingress.store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert!(!msgs.is_empty());
+        assert_eq!(msgs[0]["text"], "tin-phuc-hoi");
+        assert!(login_hits.load(Ordering::Relaxed) >= 2);
+        let restored = SessionStore::new(&root.0).load().unwrap();
+        assert!(restored.poll(Channel::Msg).0[0].ends_with("/msg-v2"));
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_close_3003_revokes_receive_and_stops_all_channels_immediately() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::protocol::{CloseFrame, frame::coding::CloseCode}};
+        use futures_util::SinkExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let acc = accepts.clone();
+        let fake_ws = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acc.fetch_add(1, Ordering::Relaxed);
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.close(Some(CloseFrame { code: CloseCode::Library(3003), reason: "kicked".into() })).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "1")]).unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{ws_addr}/ws")]
+        })).unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(ws_addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        ).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let revoked = receive.revoked_notifier();
+            while receive.valid.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = revoked.notified() => (),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => (),
+                }
+            }
+        }).await.unwrap();
+        fake_ws.await.unwrap();
+
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(receive.end_reason(), Some(health::REASON_REMOTE_REVOKED));
+        let st = receive.status();
+        assert_eq!(st["sync"], "kicked_out");
+        assert_eq!(st["ws"]["kicked"], true);
+        assert_eq!(st["ws"]["active"], false);
+        assert_eq!(st["ws"]["last_close"]["code"], 3003);
         receive.stop();
     }
 }

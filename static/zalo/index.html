@@ -24,6 +24,7 @@
 
   <section class="listcol" id="listcol" aria-label="Danh sách">
     <div class="list-head">
+      <div class="acc-quick-row" id="acc-quick-row" hidden><label class="sr" for="acc-quick">Tài khoản đang dùng</label><select id="acc-quick" aria-label="Chọn tài khoản Zalo"></select></div>
       <div class="searchbar">
         <div class="search"><span data-i="search"></span><label class="sr" for="q">Tìm kiếm</label><input id="q" type="search" placeholder="Tìm kiếm" autocomplete="off"></div>
         <button class="icon-btn" id="btn-reload" aria-label="Tải lại danh bạ" title="Tải lại danh bạ"><span data-i="refresh"></span></button>
@@ -51,10 +52,10 @@
       <div class="selbar" id="selbar" hidden></div>
       <div class="composer" id="composer">
         <input type="file" id="file-in" multiple hidden>
-        <input type="file" id="img-in" accept="image/*" multiple hidden>
+        <input type="file" id="img-in" accept="image/*,video/*" multiple hidden>
         <div class="ctools">
           <button class="icon-btn phone-only" id="btn-more" aria-label="Thêm" aria-haspopup="menu" title="Thêm" data-pop="1"><span data-i="more"></span></button>
-          <button class="icon-btn" id="btn-img" aria-label="Gửi ảnh" title="Gửi ảnh"><span data-i="image"></span></button>
+          <button class="icon-btn" id="btn-img" aria-label="Ảnh/Video" title="Ảnh/Video"><span data-i="image"></span></button>
           <button class="icon-btn" id="btn-attach" aria-label="Đính kèm tệp" title="Đính kèm tệp"><span data-i="clip"></span></button>
           <button class="icon-btn" id="btn-sticker" aria-label="Gửi nhãn dán" title="Nhãn dán"><span data-i="sticker"></span></button>
           <button class="icon-btn" id="btn-rec" aria-label="Ghi âm tin nhắn thoại" title="Ghi âm"><span data-i="mic"></span></button>
@@ -62,7 +63,8 @@
         </div>
         <div class="cinput">
           <label class="sr" for="msg-in">Soạn tin nhắn</label>
-          <textarea id="msg-in" rows="1" placeholder="Nhập tin nhắn…"></textarea>
+          <button class="icon-btn font-btn" id="btn-font" type="button" aria-label="Định dạng chữ" aria-haspopup="dialog" aria-expanded="false" title="Định dạng chữ (đậm, nghiêng, gạch chân, màu) và phông đọc">Aa</button>
+          <div id="msg-in" class="msg-in is-empty" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Soạn tin nhắn" data-placeholder="Nhập tin nhắn…"></div>
           <button class="icon-btn" id="btn-emoji" aria-label="Chọn biểu tượng cảm xúc" title="Biểu tượng cảm xúc"><span data-i="smile"></span></button>
           <button class="icon-btn send" id="btn-send" aria-label="Gửi" hidden><span data-i="send"></span></button>
           <button class="icon-btn" id="btn-like" aria-label="Gửi 👍" title="Gửi 👍"><span data-i="thumb"></span></button>
@@ -102,6 +104,7 @@
           <span class="kd">Cần cho cuộc gọi thoại và video. Mở Zalo PC cùng tài khoản sẽ đá app ra</span>
         </button>
       </div>
+      <div id="qr-switch" hidden></div>
     </div>
     <div id="qr-scan" hidden>
       <p style="margin:0 0 14px;color:var(--muted)">Mở Zalo trên điện thoại → <b>Quét mã QR</b>.</p>
@@ -116,6 +119,12 @@
 </div>
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/ui/sse.js" defer></script>
+<script src="/ui/look.js"></script>
+<script src="/ui/emoji-data.js"></script>
+<script src="/ui/emoji.js"></script>
+<script src="/ui/wallpaper-art.js"></script>
+<script src="/ui/wallpaper.js"></script>
+<script src="/ui/lowlat.js" defer></script>
 <script src="/ui/app.js" defer></script>
 </body>
 </html>

@@ -1,89 +1,901 @@
-use std::{collections::HashMap, fs, path::{Path,PathBuf}, sync::Mutex, time::{Instant,SystemTime,UNIX_EPOCH}};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
-use serde_json::{Value,json};
+use serde_json::{Value, json};
 
-use crate::{calls::{CallEntry,CallStore},storage};
+use crate::{
+    calls::{CallEntry, CallStore},
+    storage,
+};
 
-const MAX_BYTES:usize=6*1024*1024;
-const KEEP_GOOD:usize=3;
-const KEEP_BAD:usize=30;
+pub const GENERAL_ID: &str = "_chung";
+const MAX_BYTES: usize = 6 * 1024 * 1024;
+const KEEP_GOOD: usize = 3;
+const KEEP_BAD: usize = 30;
+const MAX_DETAIL_CHARS: usize = 420;
 
-pub struct CallTrace { root:PathBuf, started:Mutex<HashMap<u32,(Instant,bool)>>,keep:usize,keep_bad:usize,max:usize }
+struct TraceState {
+    started: HashMap<u32, (Instant, bool)>,
+    general_started: Option<Instant>,
+    audio_in_logged: HashSet<u32>,
+}
+
+pub struct CallTrace {
+    root: PathBuf,
+    state: Mutex<TraceState>,
+    keep: usize,
+    keep_bad: usize,
+    max: usize,
+}
 
 impl CallTrace {
-    pub fn new(data_dir:&Path)->Self {
-        let value=|name:&str,default:usize|std::env::var(name).ok().and_then(|s|s.parse().ok()).unwrap_or(default);
-        Self {root:data_dir.join("calltrace"),started:Mutex::new(HashMap::new()),keep:value("ZALO_PC_CALLTRACE_KEEP",KEEP_GOOD),keep_bad:value("ZALO_PC_CALLTRACE_KEEP_BAD",KEEP_BAD),max:value("ZALO_PC_CALLTRACE_MAX_KB",MAX_BYTES/1024).min(MAX_BYTES/1024)*1024}
+    pub fn new(data_dir: &Path) -> Self {
+        let value = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(default)
+        };
+        Self {
+            root: data_dir.join("calltrace"),
+            state: Mutex::new(TraceState {
+                started: HashMap::new(),
+                general_started: None,
+                audio_in_logged: HashSet::new(),
+            }),
+            keep: value("ZALO_PC_CALLTRACE_KEEP", KEEP_GOOD),
+            keep_bad: value("ZALO_PC_CALLTRACE_KEEP_BAD", KEEP_BAD),
+            max: value("ZALO_PC_CALLTRACE_MAX_KB", MAX_BYTES / 1024).min(MAX_BYTES / 1024) * 1024,
+        }
     }
 
-    pub fn record(&self,entry:&CallEntry,event:&str){
-        let Ok(call_id)=entry.call_id.parse::<u32>() else{return};
-        if self.keep==0{return;}
-        let event=match event{"incoming"|"sent"|"answered"|"ended"|"error"|"warning"=>event,_=>"update"};
-        if storage::private_dir(&self.root).is_err(){return;}
-        let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let mut started=self.started.lock().unwrap();
-        let state=started.entry(call_id).or_insert_with(||(Instant::now(),false));
-        state.1=matches!(entry.status.as_str(),"ended"|"error");let t=state.0.elapsed().as_secs_f64();
-        let day=now.as_secs()%86400;let millis=now.subsec_millis();
-        let line=format!("{:02}:{:02}:{:02}.{:03} +{t:.3}s call call_id={call_id} status={} event={}{}\n",
-            day/3600,day/60%60,day%60,millis,entry.status,event,
-            if entry.detail.is_empty(){String::new()}else{format!(" reason={}",safe_reason(&entry.detail))});
-        let path=self.root.join(format!("{call_id}.log"));
-        let mut old=fs::read(&path).unwrap_or_default();
-        if old.len()+line.len()<=self.max {old.extend_from_slice(line.as_bytes());}
-        if storage::write_private_atomic(&path,&old).is_err(){return;}
-        if is_bad(entry)||event=="warning" {
-            let reason=safe_reason(&entry.detail);
-            let _=storage::write_private_atomic(&self.root.join(format!("{call_id}.loi")),format!("{reason}\n").as_bytes());
+    #[cfg(test)]
+    pub(crate) fn with_limits(data_dir: &Path, keep: usize, keep_bad: usize, max: usize) -> Self {
+        Self {
+            root: data_dir.join("calltrace"),
+            state: Mutex::new(TraceState {
+                started: HashMap::new(),
+                general_started: None,
+                audio_in_logged: HashSet::new(),
+            }),
+            keep,
+            keep_bad,
+            max,
         }
-        let active=started.iter().filter(|(_,(_,done))|!done).map(|(id,_)|*id).collect::<Vec<_>>();
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.keep > 0
+    }
+
+    pub fn keep(&self) -> usize {
+        self.keep
+    }
+
+    pub fn should_log_audio_in(&self, call_id: u32) -> bool {
+        if self.keep == 0 || call_id == 0 {
+            return false;
+        }
+        self.state.lock().unwrap().audio_in_logged.insert(call_id)
+    }
+
+    pub fn record(&self, entry: &CallEntry, event: &str) {
+        let Ok(call_id) = entry.call_id.parse::<u32>() else { return; };
+        if call_id == 0 || self.keep == 0 {
+            return;
+        }
+        let event = match event {
+            "incoming" | "sent" | "answered" | "ended" | "error" | "warning" => event,
+            _ => "update",
+        };
+        if storage::private_dir(&self.root).is_err() {
+            return;
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mut guard = self.state.lock().unwrap();
+        let (t, done) = {
+            let state = guard.started.entry(call_id).or_insert_with(|| (Instant::now(), false));
+            state.1 = matches!(entry.status.as_str(), "ended" | "error");
+            (state.0.elapsed().as_secs_f64(), state.1)
+        };
+        let day = now.as_secs() % 86400;
+        let millis = now.subsec_millis();
+        let line = format!(
+            "{:02}:{:02}:{:02}.{:03} +{t:.3}s call call_id={call_id} status={} event={}{}\n",
+            day / 3600,
+            day / 60 % 60,
+            day % 60,
+            millis,
+            entry.status,
+            event,
+            if entry.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" reason={}", safe_reason(&entry.detail))
+            }
+        );
+        let path = self.root.join(format!("{call_id}.log"));
+        let mut old = fs::read(&path).unwrap_or_default();
+        if old.len() + line.len() <= self.max {
+            old.extend_from_slice(line.as_bytes());
+            if storage::write_private_atomic(&path, &old).is_err() {
+                return;
+            }
+        }
+        if is_bad(entry) || event == "warning" {
+            let loi_path = self.root.join(format!("{call_id}.loi"));
+            let reason = safe_reason(&entry.detail);
+            if !loi_path.exists() || (!entry.detail.is_empty() && reason != "loi_tin_hieu") {
+                let _ = storage::write_private_atomic(&loi_path, format!("{reason}\n").as_bytes());
+            }
+        }
+        let active = guard
+            .started
+            .iter()
+            .filter(|(_, (_, done))| !done)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
         self.prune(&active);
-        started.retain(|id,(_,done)|!*done||self.root.join(format!("{id}.log")).exists());
+        if done {
+            guard.audio_in_logged.remove(&call_id);
+        }
+        guard
+            .started
+            .retain(|id, (_, done)| !*done || self.root.join(format!("{id}.log")).exists());
     }
 
-    pub fn list(&self,store:&CallStore)->Value {
-        let active=store.snapshot()["active"]["call_id"].as_str().map(str::to_owned);
-        let mut records=Vec::new();
-        let Ok(entries)=fs::read_dir(&self.root) else{return json!([])};
-        for item in entries.flatten(){
-            let path=item.path();let Some(stem)=path.file_stem().and_then(|name|name.to_str())else{continue;};
-            if path.extension().and_then(|ext|ext.to_str())!=Some("log")||stem.parse::<u32>().is_err(){continue;}
-            let Ok(meta)=item.metadata() else{continue;};
-            let bad=fs::read_to_string(self.root.join(format!("{stem}.loi"))).ok().map(|s|s.trim().to_owned());
-            records.push(json!({"call_id":stem,"bytes":meta.len(),"modified":meta.modified().ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_secs()),
-                "loi":bad,"live":active.as_deref()==Some(stem)}));
+    pub fn note(&self, call_id: u32, stage: &str, detail: &str) {
+        if self.keep == 0 {
+            return;
         }
-        records.sort_by(|a,b|b["modified"].as_u64().cmp(&a["modified"].as_u64()));
+        if call_id == 0 {
+            self.note_general(stage, detail);
+            return;
+        }
+        let stage = safe_stage(stage);
+        let clean = sanitize_detail(detail);
+        if storage::private_dir(&self.root).is_err() {
+            return;
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mut guard = self.state.lock().unwrap();
+        let (t, done) = {
+            let state = guard.started.entry(call_id).or_insert_with(|| (Instant::now(), false));
+            (state.0.elapsed().as_secs_f64(), state.1)
+        };
+        let day = now.as_secs() % 86400;
+        let millis = now.subsec_millis();
+        let line = if clean.is_empty() {
+            format!(
+                "{:02}:{:02}:{:02}.{:03} +{t:.3}s stage={stage}\n",
+                day / 3600,
+                day / 60 % 60,
+                day % 60,
+                millis
+            )
+        } else {
+            format!(
+                "{:02}:{:02}:{:02}.{:03} +{t:.3}s stage={stage} {clean}\n",
+                day / 3600,
+                day / 60 % 60,
+                day % 60,
+                millis
+            )
+        };
+        let path = self.root.join(format!("{call_id}.log"));
+        let mut old = fs::read(&path).unwrap_or_default();
+        if old.len() + line.len() <= self.max {
+            old.extend_from_slice(line.as_bytes());
+            if storage::write_private_atomic(&path, &old).is_err() {
+                return;
+            }
+        }
+        if matches!(stage, "error" | "media_error" | "relay_timeout") {
+            let loi_path = self.root.join(format!("{call_id}.loi"));
+            if !loi_path.exists() {
+                let reason = extract_loi_reason(&clean, stage);
+                let _ = storage::write_private_atomic(&loi_path, format!("{reason}\n").as_bytes());
+            }
+        }
+        let active = guard
+            .started
+            .iter()
+            .filter(|(_, (_, done))| !done)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        self.prune(&active);
+        if done {
+            guard.audio_in_logged.remove(&call_id);
+        }
+        guard
+            .started
+            .retain(|id, (_, done)| !*done || self.root.join(format!("{id}.log")).exists());
+    }
+
+    pub fn note_general(&self, stage: &str, detail: &str) {
+        if self.keep == 0 {
+            return;
+        }
+        let stage = safe_stage(stage);
+        let clean = sanitize_detail(detail);
+        if storage::private_dir(&self.root).is_err() {
+            return;
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mut guard = self.state.lock().unwrap();
+        let start = *guard.general_started.get_or_insert_with(Instant::now);
+        let t = start.elapsed().as_secs_f64();
+        let day = now.as_secs() % 86400;
+        let millis = now.subsec_millis();
+        let line = if clean.is_empty() {
+            format!(
+                "{:02}:{:02}:{:02}.{:03} +{t:.3}s stage={stage}\n",
+                day / 3600,
+                day / 60 % 60,
+                day % 60,
+                millis
+            )
+        } else {
+            format!(
+                "{:02}:{:02}:{:02}.{:03} +{t:.3}s stage={stage} {clean}\n",
+                day / 3600,
+                day / 60 % 60,
+                day % 60,
+                millis
+            )
+        };
+        if line.len() > self.max {
+            return;
+        }
+        let path = self.root.join(format!("{GENERAL_ID}.log"));
+        let mut buf = fs::read(&path).unwrap_or_default();
+        if buf.len() + line.len() > self.max {
+            let keep_tail = (self.max / 2).min(self.max - line.len());
+            if keep_tail == 0 {
+                buf.clear();
+            } else {
+                let start_idx = buf.len().saturating_sub(keep_tail);
+                if let Some(nl) = buf[start_idx..].iter().position(|&b| b == b'\n') {
+                    buf.drain(..start_idx + nl + 1);
+                } else {
+                    buf.clear();
+                }
+            }
+        }
+        buf.extend_from_slice(line.as_bytes());
+        let _ = storage::write_private_atomic(&path, &buf);
+    }
+
+    pub fn list(&self, store: &CallStore) -> Value {
+        let active = store.snapshot()["active"]["call_id"].as_str().map(str::to_owned);
+        let mut records = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.root) else { return json!([]); };
+        for item in entries.flatten() {
+            let path = item.path();
+            let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else { continue; };
+            if path.extension().and_then(|ext| ext.to_str()) != Some("log") || !valid_call_stem(stem) {
+                continue;
+            }
+            let Ok(meta) = item.metadata() else { continue; };
+            let bad = if stem == GENERAL_ID {
+                None
+            } else {
+                fs::read_to_string(self.root.join(format!("{stem}.loi")))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+            };
+            let live = stem != GENERAL_ID && active.as_deref() == Some(stem);
+            records.push(json!({
+                "call_id": stem,
+                "bytes": meta.len(),
+                "modified": meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+                "loi": bad,
+                "live": live
+            }));
+        }
+        records.sort_by(|a, b| b["modified"].as_u64().cmp(&a["modified"].as_u64()));
         json!(records)
     }
 
-    pub fn read(&self,call_id:&str)->Option<String>{
-        if call_id.parse::<u32>().is_err(){return None;}
+    pub fn read(&self, call_id: &str) -> Option<String> {
+        if !valid_call_stem(call_id) {
+            return None;
+        }
         fs::read_to_string(self.root.join(format!("{call_id}.log"))).ok()
     }
 
-    fn prune(&self,active:&[u32]){
-        let Ok(entries)=fs::read_dir(&self.root) else{return;};
-        let mut logs:Vec<_>=entries.flatten().filter_map(|item|{
-            let path=item.path();(path.extension().and_then(|e|e.to_str())==Some("log")&&path.file_stem().and_then(|s|s.to_str()).is_some_and(|s|s.parse::<u32>().is_ok()))
-                .then(||(path,item.metadata().and_then(|m|m.modified()).unwrap_or(UNIX_EPOCH)))
-        }).collect();
-        logs.sort_by(|a,b|b.1.cmp(&a.1));
-        let mut good=0;let mut bad=0;
-        for (path,_) in logs {
-            if path.file_stem().and_then(|s|s.to_str()).and_then(|s|s.parse().ok()).is_some_and(|id|active.contains(&id)){continue;}
-            let is_bad=self.root.join(path.file_stem().unwrap()).with_extension("loi").exists();
-            let count=if is_bad {&mut bad}else{&mut good};*count+=1;
-            if *count>if is_bad{self.keep_bad}else{self.keep} {let _=fs::remove_file(&path);let _=fs::remove_file(path.with_extension("loi"));}
+    fn prune(&self, active: &[u32]) {
+        let Ok(entries) = fs::read_dir(&self.root) else { return; };
+        let mut logs: Vec<_> = entries
+            .flatten()
+            .filter_map(|item| {
+                let path = item.path();
+                (path.extension().and_then(|e| e.to_str()) == Some("log")
+                    && path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(is_numeric_call_stem))
+                .then(|| {
+                    (
+                        path,
+                        item.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH),
+                    )
+                })
+            })
+            .collect();
+        logs.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut good = 0;
+        let mut bad = 0;
+        for (path, _) in logs {
+            if path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse().ok())
+                .is_some_and(|id| active.contains(&id))
+            {
+                continue;
+            }
+            let is_bad = self
+                .root
+                .join(path.file_stem().unwrap())
+                .with_extension("loi")
+                .exists();
+            let count = if is_bad { &mut bad } else { &mut good };
+            *count += 1;
+            if *count > if is_bad { self.keep_bad } else { self.keep } {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(path.with_extension("loi"));
+            }
         }
     }
 }
 
-fn safe_reason(reason:&str)->String {
-    match reason {"user_end"|"user_rejected"|"peer_ended"|"peer_declined"|"missed"|"busy_rejected"|"ring_timeout"|"dead_media"|"superseded_by_new_call"|"session_ended"|"server_rejected"=>reason,_=>"loi_tin_hieu"}.into()
+fn is_numeric_call_stem(stem: &str) -> bool {
+    stem.bytes().all(|b| b.is_ascii_digit()) && stem.parse::<u32>().is_ok_and(|id| id > 0)
 }
 
-fn is_bad(entry:&CallEntry)->bool {
-    entry.status=="error"||entry.detail.contains("timeout")||entry.detail.contains("dead_media")||entry.detail.contains("fail")
+fn valid_call_stem(stem: &str) -> bool {
+    stem == GENERAL_ID || is_numeric_call_stem(stem)
+}
+
+fn safe_stage(stage: &str) -> &'static str {
+    match stage {
+        "incoming_request" => "incoming_request",
+        "signal_rx" => "signal_rx",
+        "answer_request" => "answer_request",
+        "answer_gate" => "answer_gate",
+        "min_ring_wait" => "min_ring_wait",
+        "ringring" => "ringring",
+        "req11300" => "req11300",
+        "relay_info" => "relay_info",
+        "media_start" => "media_start",
+        "relay_selected" => "relay_selected",
+        "relay_timeout" => "relay_timeout",
+        "answer11303" => "answer11303",
+        "answer_result" => "answer_result",
+        "answer_mode" => "answer_mode",
+        "media_hold" => "media_hold",
+        "connect_wait" => "connect_wait",
+        "first_media" => "first_media",
+        "fallback" => "fallback",
+        "media_error" => "media_error",
+        "media_control" => "media_control",
+        "hangup_request" => "hangup_request",
+        "reject_request" => "reject_request",
+        "cancel_remote" => "cancel_remote",
+        "accepted_elsewhere" => "accepted_elsewhere",
+        "busy" => "busy",
+        "supersede" => "supersede",
+        "ring_timeout" => "ring_timeout",
+        "dead_media" => "dead_media",
+        "peer_answer" => "peer_answer",
+        "answer_ack" => "answer_ack",
+        "logendcall" => "logendcall",
+        "video_signal" => "video_signal",
+        "auto_rule_eval" => "auto_rule_eval",
+        "auto_answer_decision" => "auto_answer_decision",
+        "outgoing_request" => "outgoing_request",
+        "outgoing_11300" => "outgoing_11300",
+        "outgoing_11301" => "outgoing_11301",
+        "outgoing_result" => "outgoing_result",
+        "rest_call" => "rest_call",
+        "http_status" => "http_status",
+        "error" => "error",
+        _ => "update",
+    }
+}
+
+pub fn safe_reason(reason: &str) -> String {
+    match reason {
+        "user_end"
+        | "user_rejected"
+        | "peer_ended"
+        | "peer_declined"
+        | "missed"
+        | "busy_rejected"
+        | "ring_timeout"
+        | "dead_media"
+        | "superseded_by_new_call"
+        | "session_ended"
+        | "server_rejected"
+        | "zalo_answer_-101"
+        | "no_incoming_call"
+        | "no_live_call"
+        | "call_ended"
+        | "group_call_unsupported"
+        | "thieu_relay_info"
+        | "thieu_phien_media"
+        | "khong_chon_duoc_relay"
+        | "media_start_failed"
+        | "media_init_failed"
+        | "media_control_failed"
+        | "media_send_failed"
+        | "media_transport_chua_san_sang"
+        | "chua_nghe_may"
+        | "chua_co_media"
+        | "chua_dang_nhap"
+        | "chua_dang_nhap_app"
+        | "url_zalo_bi_chan"
+        | "loi_tin_hieu_zalo"
+        | "already_answered"
+        | "accepted_elsewhere"
+        | "cancel_remote"
+        | "relay_timeout"
+        | "connect_timeout"
+        | "timeout"
+        | "network"
+        | "duplicate"
+        | "stale_event"
+        | "privacy_locked"
+        | "json_khong_hop_le"
+        | "json_qua_lon"
+        | "json_phai_la_object"
+        | "am_thanh_qua_lon"
+        | "am_thanh_rong"
+        | "thieu_file"
+        | "call_id_exhausted"
+        | "khong_tao_duoc_khoa_media"
+        | "kho_nhan_tin_chua_san_sang"
+        | "token_khong_hop_le"
+        | "chua_co_hinh"
+        | "qua_nhieu_nguoi_xem"
+        | "khong_ro_tai_khoan"
+        | "account_khong_khop"
+        | "thieu_callee_id"
+        | "call_id_khong_hop_le"
+        | "loi_cau_hinh"
+        | "codec_khong_hop_le"
+        | "action_khong_hop_le"
+        | "target_khong_hop_le"
+        | "event_relay"
+        | "recovered"
+        | "chua_co_mic_url"
+        | "chua_co_speaker_url"
+        | "chua_co_camera"
+        | "account_phai_la_chuoi"
+        | "thiet_bi_ha_khong_co_trong_danh_sach"
+        | "media_error"
+        | "error" => reason,
+        "thieu callee_id" => "thieu_callee_id",
+        _ => "loi_tin_hieu",
+    }
+    .into()
+}
+
+pub fn safe_relay_addr(addr: &str) -> String {
+    let raw = addr.trim();
+    if raw.is_empty() {
+        return "-".into();
+    }
+    if let Ok(sa) = raw.parse::<SocketAddr>() {
+        if super::wire::public_address(sa) {
+            return sa.to_string();
+        }
+        return "<local>".into();
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        if super::wire::public_address(SocketAddr::new(ip, 4200)) {
+            return ip.to_string();
+        }
+        return "<local>".into();
+    }
+    "<local>".into()
+}
+
+pub fn mask_middle(text: &str) -> String {
+    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = filtered.trim().replace(' ', "_");
+    if trimmed.is_empty() {
+        return "-".into();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    match chars.len() {
+        0 => "-".into(),
+        1..=4 => "***".into(),
+        5..=8 => format!("{}***{}", chars[0], chars[chars.len() - 1]),
+        _ => format!(
+            "{}{}***{}{}",
+            chars[0],
+            chars[1],
+            chars[chars.len() - 2],
+            chars[chars.len() - 1]
+        ),
+    }
+}
+
+fn sanitize_path(raw: &str) -> String {
+    let path = raw.split(['?', '#']).next().unwrap_or("");
+    for prefix in [
+        "/api/call/audio/out/",
+        "/api/call/audio/tap/",
+        "/api/call/audio/in/",
+        "/api/call/video/in/",
+    ] {
+        if path.starts_with(prefix) {
+            return prefix.trim_end_matches('/').to_owned();
+        }
+    }
+    if path == "/api/calls" || path.starts_with("/api/call/") {
+        path.chars().take(48).collect()
+    } else {
+        "<path>".into()
+    }
+}
+
+fn sanitize_bare_value(tok: &str) -> String {
+    if tok.eq_ignore_ascii_case("bearer") {
+        return "<an>".into();
+    }
+    if tok.contains("://") {
+        return "<url>".into();
+    }
+    if let Ok(sa) = tok.parse::<SocketAddr>() {
+        return if super::wire::public_address(sa) {
+            sa.to_string()
+        } else {
+            "<local>".into()
+        };
+    }
+    if let Ok(ip) = tok.parse::<IpAddr>() {
+        return if super::wire::public_address(SocketAddr::new(ip, 4200)) {
+            ip.to_string()
+        } else {
+            "<local>".into()
+        };
+    }
+    if safe_reason(tok) == tok {
+        return tok.to_owned();
+    }
+    let digits = tok.strip_prefix('+').unwrap_or(tok);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        if digits.len() >= 12 {
+            return "<an>".into();
+        }
+        if (9..=11).contains(&digits.len()) {
+            return mask_middle(tok);
+        }
+    }
+    if tok.len() >= 32 {
+        return "<an>".into();
+    }
+    let has_alpha = tok.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+    if tok.len() >= 16 && (tok.contains(['=', '+', '/']) || (has_alpha && has_digit)) {
+        return "<an>".into();
+    }
+    tok.to_owned()
+}
+
+pub fn sanitize_detail(detail: &str) -> String {
+    let normalized: String = detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out = Vec::new();
+    for tok in normalized.split_whitespace() {
+        if tok.contains("://") {
+            out.push("<url>".to_owned());
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=') {
+            let low = k.to_ascii_lowercase();
+            if low == "path" {
+                out.push(format!("{k}={}", sanitize_path(v)));
+            } else if matches!(
+                low.as_str(),
+                "call_id"
+                    | "by_call_id"
+                    | "replaced_call_id"
+                    | "active_call_id"
+                    | "requested_call_id"
+                    | "code"
+                    | "status"
+                    | "http_status"
+                    | "step"
+                    | "ms"
+                    | "wait_ms"
+                    | "timeout_ms"
+                    | "min_ring_ms"
+                    | "relays"
+                    | "backups"
+                    | "count"
+                    | "session_len"
+                    | "call_type"
+                    | "type_request"
+                    | "answer_mode"
+                    | "retry"
+                    | "order"
+                    | "index"
+                    | "duration"
+                    | "rx"
+                    | "tx"
+                    | "delay_s"
+                    | "age_s"
+                    | "from_id"
+                    | "to_id"
+                    | "probe_tx"
+                    | "setup_init_tx"
+                    | "send_errors"
+                    | "type02_rx"
+                    | "unknown_rx"
+                    | "recv_errors"
+                    | "rx_total"
+                    | "ping_reply_rx"
+            ) {
+                let valid = v.len() <= 20
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'>'));
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "caller" {
+                // NHÃN loại người gọi API (không phải bí mật): chỉ nhận đúng các nhãn đã biết, còn lại che.
+                out.push(format!("{k}={}", if matches!(v, "none" | "bearer" | "cookie" | "ingress" | "ha" | "unknown") { v } else { "<an>" }));
+            } else if matches!(low.as_str(), "reason" | "err" | "warning" | "start_error") {
+                out.push(format!("{k}={}", safe_reason(v)));
+            } else if low == "local_bind" {
+                let clean_bind = if v == "-" {
+                    "-".into()
+                } else if let Ok(sa) = v.parse::<SocketAddr>() {
+                    if sa.ip().is_unspecified() && sa.port() != 0 {
+                        sa.to_string()
+                    } else {
+                        "<local>".into()
+                    }
+                } else {
+                    "<local>".into()
+                };
+                out.push(format!("{k}={clean_bind}"));
+            } else if low == "relay_addr_family" {
+                let valid = v == "-"
+                    || (!v.is_empty()
+                        && v.len() <= 36
+                        && v.split(',').all(|part| matches!(part, "v4" | "v6")));
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if matches!(low.as_str(), "bind_error" | "last_send_error" | "last_recv_error") {
+                let os_err = v
+                    .strip_prefix("os_error_")
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+                let alpha_words = !v.is_empty()
+                    && v.len() <= 36
+                    && v.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
+                let known_msg = matches!(v, "type-02_from_unlisted_relay" | "type-02_rejected_by_parser");
+                out.push(format!("{k}={}", if os_err || alpha_words || known_msg { v } else { "<an>" }));
+            } else if matches!(
+                low.as_str(),
+                "has_key"
+                    | "has_srtp"
+                    | "srtp_mode"
+                    | "srtp_wired"
+                    | "key_src"
+                    | "has_session"
+                    | "has_token"
+                    | "has_relay"
+                    | "has_event_relay"
+                    | "has_alloc_relay"
+                    | "has_local_session"
+                    | "has_peer_session"
+                    | "has_codec"
+                    | "has_rtp"
+                    | "has_camera"
+                    | "has_audio"
+                    | "caller"
+                    | "source"
+                    | "role"
+                    | "via"
+                    | "ok"
+                    | "already"
+                    | "hold"
+                    | "early"
+                    | "sync"
+                    | "async"
+                    | "skipped"
+                    | "aborted"
+                    | "acquired"
+                    | "connected"
+                    | "available"
+                    | "enabled"
+                    | "accept"
+                    | "rejected"
+                    | "request_sent"
+                    | "auto_mic"
+                    | "peer_video"
+                    | "local_camera"
+                    | "on"
+                    | "direction"
+                    | "elapsed"
+                    | "action"
+                    | "target"
+                    | "op"
+                    | "from"
+                    | "to"
+                    | "after"
+                    | "event"
+                    | "act"
+                    | "rule"
+                    | "profile"
+                    | "mode"
+                    | "kind"
+                    | "layer"
+                    | "next_role"
+                    | "signal"
+                    | "outcome"
+                    | "prev_status"
+                    | "call_status"
+                    | "current_status"
+                    | "unsupported"
+                    | "ignored"
+                    | "parsed"
+                    | "step_changed"
+            ) {
+                out.push(format!("{k}={}", sanitize_bare_value(v)));
+            } else if matches!(
+                low.as_str(),
+                "relay" | "rtp" | "rtcp" | "selected" | "next_rtp" | "addr" | "server" | "ip"
+            ) {
+                let clean_addr = if v == "-" { "-".into() } else { safe_relay_addr(v) };
+                out.push(format!("{k}={clean_addr}"));
+            } else if matches!(
+                low.as_str(),
+                "peer" | "caller_name" | "phone" | "phonenum" | "name" | "callee" | "thread" | "uid" | "caller_id" | "callee_id"
+            ) {
+                let masked = if v == "-" || v.contains("***") {
+                    v.to_owned()
+                } else {
+                    mask_middle(v)
+                };
+                out.push(format!("{k}={masked}"));
+            } else if [
+                "srtp", "key", "token", "sess", "cookie", "zpw", "imei", "device", "secret",
+                "pass", "auth", "bearer", "pin", "hash", "url", "msg", "content", "body", "text",
+                "sig",
+            ]
+            .iter()
+            .any(|needle| low.contains(needle))
+            {
+                out.push(format!("{k}=<an>"));
+            } else {
+                out.push(format!("{k}={}", sanitize_bare_value(v)));
+            }
+        } else {
+            out.push(sanitize_bare_value(tok));
+        }
+    }
+    out.join(" ").chars().take(MAX_DETAIL_CHARS).collect()
+}
+
+fn extract_loi_reason(clean: &str, stage: &str) -> String {
+    for tok in clean.split_whitespace() {
+        if let Some(val) = tok.strip_prefix("reason=") {
+            return safe_reason(val);
+        }
+    }
+    if clean.split_whitespace().any(|t| t == "code=-101" || t == "err=zalo_answer_-101") {
+        return "zalo_answer_-101".into();
+    }
+    for tok in clean.split_whitespace() {
+        if let Some(val) = tok.strip_prefix("err=") {
+            return safe_reason(val);
+        }
+    }
+    safe_reason(stage)
+}
+
+fn is_bad(entry: &CallEntry) -> bool {
+    entry.status == "error"
+        || entry.detail.contains("timeout")
+        || entry.detail.contains("dead_media")
+        || entry.detail.contains("fail")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::Fixture;
+
+    #[test]
+    fn note_formats_whitelists_stages_masks_secrets_and_rotates_chung() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 512);
+        let store = CallStore::default();
+
+        trace.note(
+            501,
+            "answer11303",
+            "srtpKey=FAKE_SRTP_SECRET_0001 imei=86123456789012345 token=synth-token-1234567890 cookie=zpw_sek=secret \
+             peer=Nguyen_Van_Bi_Mat phone=0901234567 rtp=127.0.0.1:4400 rtcp=192.168.1.5:4200 server=8.8.8.8:4200",
+        );
+        trace.note(501, "stage_la_khong_hop_le", "code=-101");
+        trace.note(501, "answer_result", "code=-101 ok=false warning=zalo_answer_-101");
+        trace.note(501, "error", "from=answer11303 code=-101 reason=zalo_answer_-101");
+
+        let body = trace.read("501").unwrap();
+        assert!(body.contains("stage=answer11303"));
+        assert!(body.contains("stage=update code=-101"));
+        assert!(body.contains("stage=answer_result code=-101"));
+        assert!(body.contains("stage=error"));
+        assert!(body.contains("server=8.8.8.8:4200"));
+        assert!(body.contains("rtp=<local>"));
+        assert!(body.contains("rtcp=<local>"));
+        for secret in [
+            "FAKE_SRTP_SECRET_0001",
+            "86123456789012345",
+            "synth-token-1234567890",
+            "zpw_sek=secret",
+            "Nguyen_Van_Bi_Mat",
+            "0901234567",
+            "127.0.0.1:4400",
+            "192.168.1.5:4200",
+        ] {
+            assert!(!body.contains(secret), "leaked secret: {secret} in {body}");
+        }
+        assert_eq!(
+            fs::read_to_string(root.0.join("calltrace/501.loi")).unwrap().trim(),
+            "zalo_answer_-101"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.0.join("calltrace/501.log"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        for idx in 0..12 {
+            trace.note_general(
+                "rest_call",
+                &format!("caller=bearer path=/api/call/answer?token=secret http_status=401 step={idx}"),
+            );
+        }
+        let chung_path = root.0.join("calltrace/_chung.log");
+        let chung_bytes = fs::read(&chung_path).unwrap();
+        assert!(chung_bytes.len() <= 512);
+        let chung_text = String::from_utf8(chung_bytes).unwrap();
+        assert!(chung_text.contains("step=11"));
+        assert!(!chung_text.contains("step=0"));
+        assert!(!chung_text.contains("token=secret"));
+
+        let listed = trace.list(&store);
+        let ids: Vec<_> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["call_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"501"));
+        assert!(ids.contains(&"_chung"));
+
+        assert!(trace.read("0").is_none());
+        assert!(trace.read("+501").is_none());
+        assert!(trace.read("../501").is_none());
+        assert!(trace.read("not-an-id").is_none());
+    }
 }

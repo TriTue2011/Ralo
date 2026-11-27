@@ -110,6 +110,12 @@ impl AccountQr {
         let (_, uid, phone, client) = selected.summary();
         let mut value = json!({"state": state.state, "error": state.error, "wait_seconds": state.wait_seconds,
             "client": if state.state == "idle" { client } else { state.client.name() }});
+        if state.state == "idle" && state.error.is_empty() && !selected.has_session() {
+            let notice = selected.session_end_notice();
+            if !notice.is_empty() {
+                value["error"] = json!(notice);
+            }
+        }
         if let Some(flags) = &state.flags {
             let text = if !flags.known { "Chưa đọc được cờ máy chủ. App dùng QR loại cũ." }
                 else if flags.trusted { "Zalo bật QR thiết bị tin cậy." }

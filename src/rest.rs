@@ -45,7 +45,22 @@ const POST_ZALO_STUBS: &[&str] = &[
 ];
 
 struct App { config: Arc<Config>, auth: Arc<Mutex<Auth>>, zalo: Arc<AccountRuntime>,devices:Arc<crate::calls::devices::Devices>,
-    accounts:Arc<Mutex<AccountRegistry>>,qr:Arc<account_qr::AccountQr>, privacy:Arc<Mutex<privacy::Gate>>,proxy:Arc<crate::proxy::ProxyStore> }
+    accounts:Arc<Mutex<AccountRegistry>>,qr:Arc<account_qr::AccountQr>, privacy:Arc<Mutex<privacy::Gate>>,proxy:Arc<crate::proxy::ProxyStore>,
+    ingress_prefix: Option<String> }
+
+#[derive(Clone)]
+pub(super) struct IngressPrefix(pub(super) Option<String>);
+
+impl App {
+    fn with_ingress(self: &Arc<Self>, prefix: Option<String>) -> Arc<Self> {
+        if prefix.is_none() && self.ingress_prefix.is_none() { return self.clone(); }
+        Arc::new(Self {
+            config: self.config.clone(), auth: self.auth.clone(), zalo: self.zalo.clone(), devices: self.devices.clone(),
+            accounts: self.accounts.clone(), qr: self.qr.clone(), privacy: self.privacy.clone(), proxy: self.proxy.clone(),
+            ingress_prefix: prefix,
+        })
+    }
+}
 
 pub fn router(config: Config) -> Router {
     let media=Arc::new(crate::calls::udp::UdpMedia::new(config.media.clone()));
@@ -65,19 +80,20 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
     let metadata=crate::accounts::Accounts::open(&config.data_dir,crate::zalo::session::SessionStore::new(&config.data_dir).load().as_ref());
     let additional=metadata.additional().into_iter().map(|(uid,dir)| {
-        let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));(uid,runtime)
+        let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
+        runtime.hooks.inherit_if_empty(&zalo.hooks.config());
+        (uid,runtime)
     }).collect();
     let accounts=Arc::new(Mutex::new(AccountRegistry {metadata,root:zalo.clone(),additional}));
-    for runtime in accounts.lock().unwrap().runtimes() {
-        let runtime = runtime.clone();
-        let accounts = Arc::downgrade(&accounts);
-        tokio::spawn(async move { runtime.start_receiving(accounts); });
+    let runtimes: Vec<_> = accounts.lock().unwrap().runtimes().cloned().collect();
+    for runtime in runtimes {
+        runtime.start_receiving(Arc::downgrade(&accounts));
     }
     let devices=zalo.devices.clone();
     let qr=Arc::new(account_qr::AccountQr::new(endpoints));
     let proxy=Arc::new(crate::proxy::ProxyStore::new(&config.data_dir));
     let privacy=Arc::new(Mutex::new(privacy::Gate::default()));
-    let app = Arc::new(App { config:Arc::new(config), auth, zalo,devices,accounts,qr,privacy,proxy });
+    let app = Arc::new(App { config:Arc::new(config), auth, zalo,devices,accounts,qr,privacy,proxy, ingress_prefix: None });
     let mut routes = webui::routes()
         .route("/api/app/status", get(app_status))
         .route("/api/app/login", post(login))
@@ -115,6 +131,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/call/audio/out/{token}",get(call_api::audio_out))
         .route("/api/call/audio/tap/{token}",get(call_api::audio_out))
         .route("/api/call/audio/in/{call_id}",post(call_api::audio_in))
+        .route("/api/call/video/in/{call_id}",post(call_api::video_in))
         .route("/api/settings/devices",get(call_api::devices).post(call_api::save_devices))
         .route("/api/settings/ha_devices",get(call_api::ha_devices_get).post(call_api::ha_devices))
         .route("/api/calltrace",get(call_api::calltrace))
@@ -123,6 +140,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/thread/{id}/sendlink",post(send::sendlink))
         .route("/api/thread/{id}/sendfile",post(send::sendfile))
         .route("/api/thread/{id}/sendvoice",post(send::sendvoice))
+        .route("/api/thread/{id}/seen",post(svc::seen_route))
         .route("/api/svc/{action}",post(svc::dispatch))
         .route("/api/sync/retry",post(m7_ops::retry_sync))
         .route("/api/contacts",get(receive::contacts))
@@ -151,7 +169,17 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/webhooks",get(receive::webhooks).post(receive::save_webhooks))
         .route("/api/webhooks/test",post(receive::test_webhook))
         .route("/api/retention",get(receive::retention).post(receive::save_retention))
+        .route("/api/settings/appearance",get(receive::appearance).post(receive::save_appearance))
+        .route("/api/settings/wallpapers",get(receive::wallpapers).post(receive::save_wallpaper))
+        .route("/api/settings/wallpapers/upload",post(receive::upload_wallpaper))
+        .route("/api/settings/theme_sync",get(receive::theme_sync).post(receive::save_theme_sync))
+        .route("/api/settings/wallpapers/image/{name}",get(receive::wallpaper_image))
+        .route("/api/settings/wallpapers/pack",get(receive::wallpaper_pack))
+        .route("/api/settings/wallpapers/pack/{name}",get(receive::wallpaper_pack_image))
+        .route("/api/settings/wallpapers/tele",get(receive::wallpaper_tele))
+        .route("/api/settings/wallpapers/tele/{name}",get(receive::wallpaper_tele_image))
         .route("/api/retention/run",post(receive::prune))
+        .route("/api/retention/preview",post(receive::prune_preview))
         .route("/api/history-sync/status",get(receive::history_sync_status));
     for path in GET_STUBS { routes = routes.route(path, get(stub)); }
     for path in POST_STUBS { routes = routes.route(path, post(stub)); }
@@ -159,12 +187,39 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     for path in POST_ZALO_STUBS { routes = routes.route(path, post(zalo_stub)); }
     let routes=routes.fallback(async || error(StatusCode::NOT_FOUND, "not_found"))
         .layer(axum::middleware::from_fn_with_state(app.clone(), privacy::middleware));
-    Router::new().fallback_service(tower::service_fn(move |request:Request| {
+    Router::new().fallback_service(tower::service_fn(move |mut request:Request| {
         let routes=routes.clone();let app=app.clone();
         async move {
+            let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
+            let prefix = crate::ha_ingress::prefix_for(app.config.ingress, peer, request.headers());
+            request.extensions_mut().insert(IngressPrefix(prefix.clone()));
+            let app = app.with_ingress(prefix);
+            let req_path = request.uri().path().to_owned();
+            let is_call_path = req_path.starts_with("/api/call/");
+            let caller = if is_call_path { call_api::caller_kind(&app, request.headers()) } else { "" };
+            let fallback_trace = app.zalo.trace.clone();
             let response=match account_registry::context(app,request).await {
-                Ok((app,request))=>routes.with_state(app).oneshot(request).await.unwrap(),
-                Err(response)=>response,
+                Ok((scoped,request))=>{
+                    let scoped_trace = scoped.zalo.trace.clone();
+                    let resp = routes.with_state(scoped).oneshot(request).await.unwrap();
+                    if is_call_path && resp.status() == StatusCode::LOCKED {
+                        call_api::trace_rest_call(&scoped_trace, None, caller, &req_path, StatusCode::LOCKED, Some("privacy_locked"), "");
+                    }
+                    resp
+                }
+                Err(response)=>{
+                    if is_call_path {
+                        let err_code = match response.status() {
+                            StatusCode::UNAUTHORIZED => "chua_dang_nhap_app",
+                            StatusCode::NOT_FOUND => "khong_ro_tai_khoan",
+                            StatusCode::PAYLOAD_TOO_LARGE => "json_qua_lon",
+                            StatusCode::BAD_REQUEST => "account_khong_khop",
+                            _ => "loi_tin_hieu",
+                        };
+                        call_api::trace_rest_call(&fallback_trace, None, caller, &req_path, response.status(), Some(err_code), "");
+                    }
+                    response
+                }
             };
             Ok::<_,std::convert::Infallible>(response)
         }
@@ -174,13 +229,32 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
 fn error(status: StatusCode, code: &str) -> Response { (status, Json(json!({"error":code}))).into_response() }
 
 fn token(headers: &HeaderMap) -> &str {
-    headers.get_all(header::COOKIE).iter().filter_map(|h| h.to_str().ok())
+    let cookie_tok = headers.get_all(header::COOKIE).iter().filter_map(|h| h.to_str().ok())
         .flat_map(|s| s.split(';')).filter_map(|part| part.trim().split_once('='))
-        .filter(|(name, _)| name.trim() == "zalo_pc_app").map(|(_, v)| v.trim()).last().unwrap_or("")
+        .filter(|(name, _)| name.trim() == "zalo_pc_app").map(|(_, v)| v.trim()).last().unwrap_or("");
+    if !cookie_tok.is_empty() { return cookie_tok; }
+    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()) {
+        if let Some(bearer) = auth_hdr.strip_prefix("Bearer ") {
+            return bearer.trim();
+        }
+    }
+    if let Some(tok) = headers.get("x-app-token").and_then(|h| h.to_str().ok()) {
+        return tok.trim();
+    }
+    ""
+}
+
+fn auth_token_with_ingress(headers: &HeaderMap, ingress: bool) -> &str {
+    if ingress { "ingress" } else { token(headers) }
+}
+
+fn auth_token<'a>(app: &App, headers: &'a HeaderMap) -> &'a str {
+    auth_token_with_ingress(headers, app.ingress_prefix.is_some())
 }
 
 fn authenticated(app: &App, headers: &HeaderMap) -> bool {
-    app.auth.lock().unwrap().validate(token(headers), &app.config.username, auth::now())
+    app.ingress_prefix.is_some()
+        || app.auth.lock().unwrap().validate(token(headers), &app.config.username, auth::now())
 }
 
 fn cookie(app: &App, token: &str, seconds: u64) -> String {
@@ -190,8 +264,8 @@ fn cookie(app: &App, token: &str, seconds: u64) -> String {
 
 async fn app_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Json<Value> {
     if authenticated(&app, &headers) {
-        Json(json!({"logged_in":true,"username":app.config.username,"can_change_password":!app.config.managed_by_hash}))
-    } else { Json(json!({"logged_in":false,"username":""})) }
+        Json(json!({"logged_in":true,"username":app.config.username,"can_change_password":!app.config.managed_by_hash && !app.config.personal_mode,"personal_mode":app.config.personal_mode}))
+    } else { Json(json!({"logged_in":false,"username":"","personal_mode":app.config.personal_mode})) }
 }
 
 async fn login(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -227,9 +301,11 @@ async fn login(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Socke
 
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     {
-        app.privacy.lock().unwrap().lock(token(&headers));
+        let tok = auth_token(&app, &headers);
+        app.privacy.lock().unwrap().lock(tok);
+        let cookie_tok = token(&headers);
         let mut auth = app.auth.lock().unwrap();
-        if auth.sessions.remove(&auth::digest(token(&headers))).is_some() { auth.persist(&app.config); }
+        if !cookie_tok.is_empty() && auth.sessions.remove(&auth::digest(cookie_tok)).is_some() { auth.persist(&app.config); }
     }
     ([(header::SET_COOKIE, cookie(&app, "", 0))], Json(json!({"ok":true}))).into_response()
 }
@@ -241,7 +317,7 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     Json(json!({
         "version":app.config.version,"login":logged_in,"uid":uid,"phonenum":phonenum,"app_user":app.config.username,
         "client":client,"sync":receive["sync"],"sync_error":receive["sync_error"],"ctrl":receive["ctrl"],"ctrl_error":receive["ctrl_error"],"native_app":app.config.native_app,"ui":app.config.ui,
-        "deps":{},"engine":info_api::engine(&app),"health":receive["health"],"ws":receive["ws"],"keepalive":{"opened":0},"sync_lag_ms":{},"receipts":{}
+        "deps":{},"engine":info_api::engine(&app),"health":receive["health"],"ws":receive["ws"],"keepalive":{"opened":0,"state":app.zalo.keepalive_state()},"sync_lag_ms":{},"receipts":{}
     })).into_response()
 }
 
@@ -310,7 +386,7 @@ mod tests {
         let code = response.status().as_u16();
         let headers = response.headers().clone();
         let raw = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        (code, headers, serde_json::from_slice(&raw).unwrap())
+        (code, headers, if raw.is_empty() { Value::Null } else { serde_json::from_slice(&raw).unwrap() })
     }
     pub(super) async fn login_ok(app: &Router) -> String {
         let (code, headers, body) = send(app, "POST", "/api/app/login", "", r#"{"username":"nguoi-thu","password":"mat-khau-gia-de-thu"}"#).await;
@@ -324,13 +400,13 @@ mod tests {
     #[tokio::test]
     async fn cookie_login_status_logout_and_stubs() {
         let (app, _root) = app();
-        assert_eq!(send(&app,"GET","/api/app/status","","").await.2, json!({"logged_in":false,"username":""}));
+        assert_eq!(send(&app,"GET","/api/app/status","","").await.2, json!({"logged_in":false,"username":"","personal_mode":false}));
         for path in ["/api/status","/api/contacts","/api/calls"] {
             let (code, _, body) = send(&app,"GET",path,"zalo_pc_app=sai","").await;
             assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap_app"})));
         }
         let cookie = login_ok(&app).await;
-        assert_eq!(send(&app,"GET","/api/app/status",&cookie,"").await.2, json!({"logged_in":true,"username":"nguoi-thu","can_change_password":true}));
+        assert_eq!(send(&app,"GET","/api/app/status",&cookie,"").await.2, json!({"logged_in":true,"username":"nguoi-thu","can_change_password":true,"personal_mode":false}));
         let (code, _, status) = send(&app,"GET","/api/status",&cookie,"").await;
         assert_eq!(code, 200);
         assert_eq!(status["login"], false);
@@ -548,3 +624,7 @@ mod account_qr_tests;
 mod legacy_account_tests;
 #[cfg(test)]
 mod multi_tests;
+#[cfg(test)]
+mod p0_b1_tests;
+#[cfg(test)]
+mod wallpaper_tests;

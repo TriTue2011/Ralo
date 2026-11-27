@@ -2,7 +2,7 @@
 use axum::response::Response;
 use serde_json::{Value, json};
 use super::{bad, id, send, unavailable};
-use crate::zalo::{chat::{Chat, Error}, crypto};
+use crate::zalo::chat::Chat;
 
 const SETTINGS: [&str; 13] = ["blockName", "signAdminMsg", "addMemberOnly", "setTopicOnly", "enableMsgHistory", "lockCreatePost", "lockCreatePoll", "joinAppr", "bannFeature", "dirtyMedia", "banDuration", "lockSendMsg", "lockViewMember"];
 
@@ -59,16 +59,15 @@ pub(super) async fn build(chat: &Chat, builder: &str, input: &Value, thread: &st
             json!({"param":inner.to_string()})
         }
         "pin" => {
+            // /api/pinconvers/update (có version+conversations đầy đủ, kiểu "ghi đè cả danh sách") là API Zalo CŨ — đối chiếu code thật
+            // zca-js (RFS-ADRENO/zca-js, hàm setPinnedConversations đang dùng) xác nhận ứng dụng Zalo thật giờ gọi /api/pinconvers/updatev2
+            // với actionType (1=ghim,2=bỏ ghim) + đúng một mục trong conversations — không cần đọc+gộp danh sách cũ nữa.
+            // Gọi nhầm bản CŨ khiến web tưởng ghim thành công (server không báo lỗi) nhưng PC/APK không thấy — vì chúng chỉ đọc theo
+            // trạng thái mà updatev2 ghi, không phải bản update cũ.
             if input.get("pinned").is_none_or(Value::is_null){return Err(bad("thieu pinned"));}
             let pinned=boolean(input,"pinned",true)?;
-            let data=match chat.request(false,"https://tt-convers-wpa.chat.zalo.me","/api/pinconvers/list",json!({"imei":imei})).await {
-                Ok(v)=>v,Err(Error::Crypto(crypto::Error::Inner(Some(212))|crypto::Error::Outer(Some(212))))=>json!({"version":0,"conversations":[]}),Err(e)=>return Err(send::upstream(e)),
-            };
-            let source=data.as_array().or_else(||data["conversations"].as_array());
-            let mine=json!(format!("{}{thread}",if group{"g"}else{"u"}));
-            let mut conversations:Vec<Value>=source.into_iter().flatten().filter(|v|*v!="m1"&&(pinned||**v!=mine)).cloned().collect();
-            if pinned&&!conversations.contains(&mine){conversations.push(mine);}
-            json!({"version":integer(&data,"version",0).unwrap_or(0),"conversations":conversations})
+            let mine=format!("{}{thread}",if group{"g"}else{"u"});
+            json!({"actionType":if pinned{1}else{2},"conversations":[mine]})
         }
         "group_settings" => {
             let mut changes=Vec::new();

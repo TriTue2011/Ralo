@@ -65,6 +65,9 @@ pub(super) fn install(app: &App, source: &Arc<AccountRuntime>, add: bool,
                 Arc::new(accounts.root.sibling(&app.config, &dir, &uid))
             };
         target.install(session, protocol)?;
+        target.hooks.inherit_if_empty(&source.hooks.config());
+        target.hooks.inherit_if_empty(&accounts.default().hooks.config());
+        target.hooks.inherit_if_empty(&accounts.root.hooks.config());
         if Arc::ptr_eq(&target, &accounts.root) {
             accounts.metadata.remember_root(&uid).map_err(|_| "khong_luu_duoc_tai_khoan")?;
         } else {
