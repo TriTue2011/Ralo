@@ -140,14 +140,19 @@ jobs:
             zalo-rs:verify
 
           ok=0
-          for _ in $(seq 1 30); do
+          for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18080/api/app/status >/dev/null; then
               ok=1
               break
             fi
             sleep 1
           done
-          test "$ok" -eq 1
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::API sức khoẻ không trả lời sau 60 giây — nhật ký container:"
+            docker ps -a --filter name=zalo-rs-smoke --format '{{.Status}}'
+            docker logs zalo-rs-smoke 2>&1 | sed 's/ci-fake-password-only/***/g' | tail -50
+            exit 1
+          fi
           if docker logs zalo-rs-smoke 2>&1 | grep -qF "ci-fake-password-only"; then
             echo "::error::Phát hiện mật khẩu trong log container"
             exit 1
