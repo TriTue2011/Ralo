@@ -80,6 +80,13 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(12);
 type DnsCell = std::sync::Arc<tokio::sync::OnceCell<Option<Vec<IpAddr>>>>;
 static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, DnsCell)>>> = std::sync::OnceLock::new();
 
+/// IPv4 trước IPv6 (giữ thứ tự trong từng họ). Đo 27/11: ha200 và container KHÔNG có đường IPv6 (curl -6 hỏng, -4 ổn 0,12 s) mà
+/// DNS trả AAAA trước cho mọi máy chủ ảnh Zalo (zdn.vn, dlfl.vn, dlmd.me) ⇒ kết nối thử IPv6 trước, hết giờ ⇒ /api/file/view 502.
+fn ipv4_first(mut ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    ips.sort_by_key(|ip| ip.is_ipv6());
+    ips
+}
+
 async fn lookup_cached(host: &str) -> Option<Vec<IpAddr>> {
     let cell = {
         let mut map = DNS_CACHE.get_or_init(Default::default).lock().unwrap();
@@ -90,7 +97,7 @@ async fn lookup_cached(host: &str) -> Option<Vec<IpAddr>> {
     };
     let result = cell.get_or_init(|| async {
         match tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, 0))).await {
-            Ok(Ok(addrs)) => Some(addrs.map(|a| a.ip()).collect::<Vec<_>>()).filter(|v: &Vec<IpAddr>| !v.is_empty()),
+            Ok(Ok(addrs)) => Some(ipv4_first(addrs.map(|a| a.ip()).collect::<Vec<_>>())).filter(|v: &Vec<IpAddr>| !v.is_empty()),
             Ok(Err(e)) => { eprintln!("[tai_tep] dns_loi host={host} loi={e}"); None }
             Err(_) => { eprintln!("[tai_tep] dns_het_gio host={host}"); None }
         }
@@ -126,22 +133,123 @@ async fn addresses(url: &Url, allow_loopback: bool) -> Result<Vec<SocketAddr>, (
     Ok(addrs)
 }
 
+const MAX_ZALO_FILE_REDIRECTS: usize = 3;
+
+fn is_redirect_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+pub(crate) fn validate_zalo_redirect_url(url: &Url) -> Result<(), ()> {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+        return Err(());
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err(());
+    }
+    match host_ip(url) {
+        Some(ip) => {
+            if blocked(ip, false) || !crate::zalo::http::public_ip(ip) {
+                return Err(());
+            }
+        }
+        None => {
+            let name = url.host_str().ok_or(())?;
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                || matches!(name.as_str(), "metadata" | "metadata.google.internal" | "instance-data" | "instance-data.ec2.internal")
+                || name == "localhost"
+                || name.ends_with(".localhost")
+            {
+                return Err(());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn public_addresses(url: &Url) -> Result<Vec<SocketAddr>, ()> {
+    let addrs = addresses(url, false).await?;
+    if let Some(a) = addrs.iter().find(|a| !crate::zalo::http::public_ip(a.ip())) {
+        eprintln!("[tai_tep] chuyen_huong_dia_chi_rieng host={} ip={}", url.host_str().unwrap_or(""), a.ip());
+        return Err(());
+    }
+    Ok(addrs)
+}
+
+async fn send_pinned(url: Url, addrs: &[SocketAddr], headers: reqwest::header::HeaderMap) -> Result<reqwest::Response, ()> {
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(url.host_str().ok_or(())?, addrs)
+        .connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(10))
+        .build().map_err(|_| ())?;
+    client.get(url).headers(headers).send().await.map_err(|e| {
+        eprintln!("[tai_tep] gui_loi ket_noi={} het_gio={} loi={}", e.is_connect(), e.is_timeout(), e.without_url());
+    })
+}
+
+async fn follow_zalo_redirects<F, Fut>(
+    mut url: Url,
+    mut headers: reqwest::header::HeaderMap,
+    mut send_hop: F,
+) -> Result<reqwest::Response, ()>
+where
+    F: FnMut(Url, reqwest::header::HeaderMap, bool) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, ()>>,
+{
+    for hop in 0..=MAX_ZALO_FILE_REDIRECTS {
+        let response = send_hop(url.clone(), headers.clone(), hop == 0).await?;
+        if !is_redirect_status(response.status()) {
+            return Ok(response);
+        }
+        if hop == MAX_ZALO_FILE_REDIRECTS {
+            eprintln!("[tai_tep] qua_nhieu_chuyen_huong");
+            return Ok(response);
+        }
+        let Some(location) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+            return Ok(response);
+        };
+        let Ok(next_url) = url.join(location) else {
+            eprintln!("[tai_tep] chuyen_huong_url_loi");
+            return Ok(response);
+        };
+        if validate_zalo_redirect_url(&next_url).is_err() {
+            eprintln!("[tai_tep] chuyen_huong_bi_chan host={}", next_url.host_str().unwrap_or(""));
+            return Ok(response);
+        }
+        if next_url.origin() != url.origin() {
+            headers.remove(reqwest::header::AUTHORIZATION);
+        }
+        if !crate::zalo::http::is_zalo_domain(&next_url) {
+            headers.remove(reqwest::header::COOKIE);
+        }
+        url = next_url;
+    }
+    unreachable!()
+}
+
 pub async fn http(url: Url, allow_loopback: bool) -> Result<reqwest::Response, ()> {
     let response = http_request(url, allow_loopback, reqwest::header::HeaderMap::new()).await?;
     if !response.status().is_success() { return Err(()); }
     Ok(response)
 }
 
-// M7: same pinned transport, with session and Range headers for stored attachments.
+// M7: same pinned transport, with session and Range headers for stored attachments (never follows redirects for call sources).
 pub(crate) async fn http_request(url: Url, allow_loopback: bool, headers: reqwest::header::HeaderMap) -> Result<reqwest::Response, ()> {
     let addrs = addresses(&url, allow_loopback).await?;
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(url.host_str().ok_or(())?, &addrs)
-        .connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(10))
-        .build().map_err(|_| ())?;
-    client.get(url).headers(headers).send().await.map_err(|e| {
-        eprintln!("[tai_tep] gui_loi ket_noi={} het_gio={} loi={}", e.is_connect(), e.is_timeout(), e.without_url());
-    })
+    send_pinned(url, &addrs, headers).await
+}
+
+/// Tải/xem tệp Zalo: đi theo tối đa 3 bước chuyển hướng (vd. CDN Zalo trả 301), mỗi bước đều kiểm lại HTTPS + máy chủ công khai trước khi nối.
+pub(crate) async fn http_request_zalo_file(url: Url, allow_loopback_initial: bool, headers: reqwest::header::HeaderMap) -> Result<reqwest::Response, ()> {
+    follow_zalo_redirects(url, headers, |hop_url, hop_headers, is_initial| async move {
+        let allow = is_initial && allow_loopback_initial;
+        let addrs = if allow {
+            addresses(&hop_url, true).await?
+        } else {
+            public_addresses(&hop_url).await?
+        };
+        send_pinned(hop_url, &addrs, hop_headers).await
+    }).await
 }
 
 /// Native RTSP/RTMP use an IP literal so FFmpeg cannot resolve the name a second time.
@@ -385,4 +493,156 @@ mod tests {
         assert!(http(url,true).await.is_err());
         assert_eq!(target.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
     }
+
+    #[test]
+    fn zalo_file_redirect_validates_public_https_and_rejects_private_or_http() {
+        for ok in [
+            "https://video-stal-40.dlmd.me/video.mp4",
+            "https://f40.zdn.vn/a/b.jpg?k=1",
+            "https://cdn.example.com/file.bin",
+            "https://8.8.8.8/file.bin",
+        ] {
+            let url = Url::parse(ok).unwrap();
+            assert!(validate_zalo_redirect_url(&url).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://video-stal-40.dlmd.me/video.mp4",
+            "https://video-stal-40.dlmd.me:8443/video.mp4",
+            "https://127.0.0.1/secret",
+            "https://[::1]/secret",
+            "https://localhost/secret",
+            "https://sub.localhost/secret",
+            "https://10.0.0.1/internal",
+            "https://10.254.1.2/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fc00::1]/internal",
+            "https://[fe80::1]/internal",
+            "https://metadata.google.internal/computeMetadata",
+            "https://user:pass@f40.zdn.vn/a.jpg",
+            "https://f40.zdn.vn/a.jpg#frag",
+            "file:///etc/passwd",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert!(validate_zalo_redirect_url(&url).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn zalo_file_redirect_301_to_loopback_or_private_10x_is_blocked() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let loopback_loc = format!("http://{}/secret", target.local_addr().unwrap());
+        let server = crate::test_support::FakeZalo::spawn(axum::Router::new()
+            .route("/to-loopback", axum::routing::get(move || {
+                let loc = loopback_loc.clone();
+                async move { (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", loc)]) }
+            }))
+            .route("/to-https-loopback", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://127.0.0.1/secret")])
+            }))
+            .route("/to-10x", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://10.0.0.1/secret")])
+            }))
+            .route("/to-http", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "http://video-stal-40.dlmd.me/v.mp4")])
+            }))).await;
+
+        for path in ["/to-loopback", "/to-https-loopback", "/to-10x", "/to-http"] {
+            let url = Url::parse(&format!("http://{}{}", server.addr, path)).unwrap();
+            let res = http_request_zalo_file(url, true, reqwest::header::HeaderMap::new()).await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::MOVED_PERMANENTLY, "{path}");
+        }
+        assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn zalo_file_redirect_301_to_public_https_follows_up_to_3_hops_and_strips_off_domain_cookie() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+        let loop4_hits = Arc::new(AtomicUsize::new(0));
+        let loop4_counter = loop4_hits.clone();
+        let server = crate::test_support::FakeZalo::spawn(axum::Router::new()
+            .route("/hop1", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://f40.zdn.vn/hop2")])
+            }))
+            .route("/hop2", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://cdn.public-example.org/final.mp4")])
+            }))
+            .route("/final.mp4", axum::routing::get(|| async { b"video-bytes".as_slice() }))
+            .route("/loop0", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://f40.zdn.vn/loop1")])
+            }))
+            .route("/loop1", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://f40.zdn.vn/loop2")])
+            }))
+            .route("/loop2", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://f40.zdn.vn/loop3")])
+            }))
+            .route("/loop3", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://f40.zdn.vn/loop4")])
+            }))
+            .route("/loop4", axum::routing::get(move || {
+                let c = loop4_counter.clone();
+                async move { c.fetch_add(1, Ordering::Relaxed); b"too-far".as_slice() }
+            }))
+            .route("/bad-10x", axum::routing::get(|| async {
+                (axum::http::StatusCode::MOVED_PERMANENTLY, [("location", "https://10.1.2.3/internal")])
+            }))).await;
+
+        let addr = server.addr;
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let run = |start: &str, headers: reqwest::header::HeaderMap| {
+            let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>)>::new()));
+            let seen_ref = seen.clone();
+            let client = client.clone();
+            let start = start.to_string();
+            async move {
+                let res = follow_zalo_redirects(Url::parse(&start).unwrap(), headers, move |hop_url, hop_headers, _| {
+                    let seen_ref = seen_ref.clone();
+                    let client = client.clone();
+                    async move {
+                        let cookie = hop_headers.get(reqwest::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                        let range = hop_headers.get(reqwest::header::RANGE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                        seen_ref.lock().unwrap().push((hop_url.to_string(), cookie, range));
+                        let mapped = format!("http://{addr}{}", hop_url.path());
+                        client.get(mapped).headers(hop_headers).send().await.map_err(|_| ())
+                    }
+                }).await.unwrap();
+                let hops = seen.lock().unwrap().clone();
+                (res, hops)
+            }
+        };
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::COOKIE, "zpw_sek=fake".parse().unwrap());
+        headers.insert(reqwest::header::RANGE, "bytes=0-3".parse().unwrap());
+        let (res, hops) = run("https://video-stal-40.dlmd.me/hop1", headers.clone()).await;
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert_eq!(res.bytes().await.unwrap().as_ref(), b"video-bytes");
+        assert_eq!(hops, vec![
+            ("https://video-stal-40.dlmd.me/hop1".into(), Some("zpw_sek=fake".into()), Some("bytes=0-3".into())),
+            ("https://f40.zdn.vn/hop2".into(), Some("zpw_sek=fake".into()), Some("bytes=0-3".into())),
+            ("https://cdn.public-example.org/final.mp4".into(), None, Some("bytes=0-3".into())),
+        ]);
+
+        let (res_loop, hops_loop) = run("https://video-stal-40.dlmd.me/loop0", headers.clone()).await;
+        assert_eq!(res_loop.status(), reqwest::StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(hops_loop.len(), 4);
+        assert_eq!(loop4_hits.load(Ordering::Relaxed), 0);
+
+        let (res_bad, hops_bad) = run("https://video-stal-40.dlmd.me/bad-10x", headers).await;
+        assert_eq!(res_bad.status(), reqwest::StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(hops_bad.len(), 1);
+    }
+    #[test]
+    fn ipv4_first_puts_ipv4_before_ipv6_keeping_order() {
+        let v6a: IpAddr = "2405:4800:ae00:1b01::431".parse().unwrap();
+        let v6b: IpAddr = "2001:df0:13:1::93".parse().unwrap();
+        let v4a: IpAddr = "203.0.113.7".parse().unwrap();
+        let v4b: IpAddr = "198.51.100.9".parse().unwrap();
+        assert_eq!(ipv4_first(vec![v6a, v4a, v6b, v4b]), vec![v4a, v4b, v6a, v6b]);
+        assert_eq!(ipv4_first(vec![v6a]), vec![v6a]);
+    }
+
 }

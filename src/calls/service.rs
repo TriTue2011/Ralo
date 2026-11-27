@@ -61,6 +61,7 @@ pub struct CallService {
     connect_wait:Duration,
     select_timeout:Duration,
     ring_timeout:Duration,
+    incoming_ring_timeout:Duration,
     answer_order:u8,
     answer_retry:bool,
     early_p2p:bool,
@@ -86,6 +87,7 @@ impl CallService {
             answer_gate: AsyncMutex::new(()), answered_results: Mutex::new(HashMap::new()), media,
             min_ring:env_seconds("ZALO_PC_INCOMING_MIN_RING_SECONDS",3.0,15.0),connect_wait:env_seconds("ZALO_PC_INCOMING_CONNECT_WAIT",3.0,30.0),
             select_timeout:env_seconds("ZALO_PC_RELAY_SELECT_TIMEOUT",5.0,30.0),ring_timeout:Duration::from_secs(super::RING_TIMEOUT_SECONDS),
+            incoming_ring_timeout:env_seconds("ZALO_PC_INCOMING_RING_TIMEOUT",60.0,300.0),
             answer_order:[("ZALO_PC_INCOMING_ANSWER_FIRST",1),("ZALO_PC_INCOMING_ANSWER_PARALLEL",2),("ZALO_PC_INCOMING_ANSWER_AFTER_INIT",3)]
                 .into_iter().find_map(|(flag,mode)|(std::env::var(flag).as_deref()==Ok("1")).then_some(mode)).unwrap_or(0),
             answer_retry:std::env::var("ZALO_PC_INCOMING_ANSWER_RETRY").as_deref()==Ok("1"),
@@ -102,6 +104,7 @@ impl CallService {
             store: self.store.clone(), offers: Mutex::new(self.offers.lock().unwrap().clone()),incoming_raw:Mutex::new(self.incoming_raw.lock().unwrap().clone()),
             event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answered_results: Mutex::new(HashMap::new()),
             media: self.media.clone(), min_ring: duration,connect_wait:Duration::ZERO,select_timeout:self.select_timeout,ring_timeout:self.ring_timeout,
+            incoming_ring_timeout:self.incoming_ring_timeout,
             answer_order:self.answer_order,answer_retry:self.answer_retry,early_p2p:self.early_p2p,
             modes:self.modes.clone(),trace:self.trace.clone(),media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()),
             contacts:Mutex::new(self.contacts.lock().unwrap().clone()),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()) })
@@ -209,6 +212,7 @@ impl CallService {
                             &format!("via={via} call_type=group peer={} unsupported=group", trace::mask_middle(&peer)),
                         );
                         self.changed(&entry, "incoming");
+                        self.arm_incoming_timeout(event.call_id);
                     }
                 }
                 "ringring" => {
@@ -222,15 +226,16 @@ impl CallService {
                             "accepted_elsewhere",
                             &format!("via={via} act={} status=incoming", safe_act(&event.action)),
                         );
+                        self.finish(event.call_id, "answered_elsewhere");
                     } else {
                         self.trace.note(
                             event.call_id,
                             "signal_rx",
                             &format!("via={via} act={} status={cur_status}", safe_act(&event.action)),
                         );
-                    }
-                    if norm == "answer" {
-                        self.peer_answer(event.call_id);
+                        if norm == "answer" {
+                            self.peer_answer(event.call_id);
+                        }
                     }
                 }
                 "answerack" => {
@@ -241,6 +246,7 @@ impl CallService {
                             "accepted_elsewhere",
                             &format!("via={via} act=answerack status=incoming"),
                         );
+                        self.finish(event.call_id, "answered_elsewhere");
                     } else {
                         self.trace.note(
                             event.call_id,
@@ -256,6 +262,29 @@ impl CallService {
                         "busy",
                         &format!("via={via} direction=rx act={} status={cur_status}", safe_act(&event.action)),
                     );
+                    if cur_status == "incoming" {
+                        self.finish(event.call_id, "busy");
+                    }
+                }
+                "reject" | "rejectcall" | "decline" | "declinecall" | "timeout" | "calltimeout" | "groupreject" | "groupbusy" => {
+                    let cur_status = self.store.find(event.call_id).map(|c| c.status).unwrap_or_else(|| "none".into());
+                    self.trace.note(
+                        event.call_id,
+                        "cancel_remote",
+                        &format!("via={via} act={} prev_status={cur_status}", safe_act(&event.action)),
+                    );
+                    if cur_status == "incoming" {
+                        let reason = if norm.contains("timeout") {
+                            "ring_timeout"
+                        } else if norm.contains("busy") {
+                            "busy"
+                        } else {
+                            "rejected_elsewhere"
+                        };
+                        self.finish(event.call_id, reason);
+                    } else if cur_status == "sent" {
+                        self.peer_end(event.call_id, "cancel");
+                    }
                 }
                 "onoffcamera" => {
                     let layers = super::relay::layers(&event.raw);
@@ -398,6 +427,7 @@ impl CallService {
             ringring_sent: false,
         });
         self.changed(&entry, "incoming");
+        self.arm_incoming_timeout(event.call_id);
         let chat = self.chat.clone();
         let caller_id = event.caller_id;
         let call_id = event.call_id;
@@ -466,6 +496,32 @@ impl CallService {
         let reason = if before.status == "incoming" { "missed" }
             else if action.to_ascii_lowercase().contains("cancel") { "peer_declined" } else { "peer_ended" };
         self.finish(call_id,reason);
+    }
+
+    fn arm_incoming_timeout(self: &Arc<Self>, call_id: u32) {
+        if self.incoming_ring_timeout.is_zero() { return; }
+        let weak = Arc::downgrade(self);
+        let delay = self.incoming_ring_timeout;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(delay).await;
+                let Some(service) = weak.upgrade() else { return; };
+                if service.store.find(call_id).is_none_or(|entry| entry.status != "incoming") { return; }
+                if let Some(entry) = service.finish(call_id, "ring_timeout") {
+                    service.trace.note(call_id, "ring_timeout", &format!("direction=in timeout_ms={} call_type={}", delay.as_millis(), entry.call_type));
+                }
+            });
+        }
+    }
+
+    /// Bản ghi cuộc gọi (`chat.recommended`: `recommened.calltime` / `recommened.misscall`) xác nhận cuộc gọi đã kết thúc ở thiết bị khác.
+    pub fn handle_call_record(&self, call_id: u32, missed: bool) {
+        let Some(before) = self.store.find(call_id) else { return; };
+        if before.status != "incoming" { return; }
+        let reason = if missed { "missed" } else { "answered_elsewhere" };
+        let stage = if missed { "cancel_remote" } else { "accepted_elsewhere" };
+        self.trace.note(call_id, stage, &format!("via=call_record missed={missed} reason={reason}"));
+        self.finish(call_id, reason);
     }
 
     fn finish(&self,call_id:u32,reason:&str)->Option<super::CallEntry> {

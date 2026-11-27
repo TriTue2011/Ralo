@@ -756,6 +756,12 @@ impl Receive {
                                 .filter_map(|v| v["id"].as_str().map(str::to_owned))
                                 .collect();
                             *warm_ingress.friends.lock().unwrap() = Some(ids);
+                            if !data["cached"].as_bool().unwrap_or(false)
+                                && let Some(active_groups) = warm_contacts.book().group_ids()
+                            {
+                                let store = warm_ingress.store.clone();
+                                let _ = tokio::task::spawn_blocking(move || store.sync_active_groups(&active_groups, 60.0)).await;
+                            }
                             backoff = Duration::from_secs(15);
                             tokio::time::sleep(Duration::from_secs(600)).await;
                         }

@@ -145,14 +145,23 @@ pub(super) async fn run(chat: &Chat, action: &str, spec: &Spec, input: &Value) -
     let host = spec.endpoint.1.resolve(chat).map_err(send::upstream)?
         .ok_or_else(|| super::unavailable(action, "unsupported", "Domain dịch vụ chưa có trong service map của phiên; cần đăng nhập lại để lấy map."))?;
     let result = svc_transport::request(chat, spec.endpoint.0, &host, &spec.endpoint.2, Some(&body), spec.encrypted, &spec.query).await;
-    // Bảng tin nhóm chưa có tin ghim: Zalo trả inner error_code=265 (đo 27/11 nhóm AI Camera — điện thoại cũng không có dải ghim).
-    // Đó là «không có dữ liệu», không phải lỗi cổng: trả danh sách rỗng thay 502 (WebUI gọi mỗi lần mở nhóm ⇒ console đỏ).
+    // Bảng tin nhóm chưa có tin ghim (265) hoặc nhóm đã rời / không có quyền xem bảng tin: Zalo trả lỗi nghiệp vụ inner/outer
+    // (không phải lỗi mạng, xác thực 600/401/403/-69, hay giới hạn 429) ⇒ trả danh sách rỗng 200 thay 502 để không đỏ console.
     if spec.endpoint.2 == PIN_LIST_PATH
-        && matches!(result, Err(crate::zalo::chat::Error::Crypto(crate::zalo::crypto::Error::Inner(Some(PIN_LIST_EMPTY)))))
+        && matches!(&result, Err(err) if is_pin_list_empty_or_inaccessible(err))
     {
         return Ok(serde_json::json!({"items": []}));
     }
     result.map_err(send::upstream)
 }
 const PIN_LIST_PATH: &str = "/api/board/pin/list";
-const PIN_LIST_EMPTY: i64 = 265;
+
+fn is_pin_list_empty_or_inaccessible(err: &crate::zalo::chat::Error) -> bool {
+    match err {
+        crate::zalo::chat::Error::Crypto(
+            crate::zalo::crypto::Error::Inner(Some(code))
+            | crate::zalo::crypto::Error::Outer(Some(code)),
+        ) => !matches!(*code, -69 | 401 | 403 | 429 | 600),
+        _ => false,
+    }
+}

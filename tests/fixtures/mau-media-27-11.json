@@ -1,0 +1,144 @@
+{
+ "view_404": [
+  {
+   "thread_type": "group",
+   "thread_id": "7953696368991176113",
+   "sender_id": "499<sdt>21776",
+   "msg_id": "8525926446307",
+   "global_msg_id": "",
+   "msg_type": "video",
+   "ts": 1795569023.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795569023013\", \"direction\": \"in\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"mẫu\", \"file_size\": 1007287, \"file_url\": \"https://cdn.example.invalid/f/1\", \"global_msg_id\": \"\", \"id\": \"8525926446307\", \"is_self\": false, \"kind\": \"video\", \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"8525926446307\", \"at\": 5, \"cliMsgId\": \"1795569023013\", \"cmd\": 122, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/2\", \"params\": \"{\\\"duration\\\": 6419, \\\"video_height\\\": 480, \\\"fileSize\\\": 1007287, \\\"video_width\\\": 640}\", \"thumb\": \"https://cdn.example.invalid/f/3\", \"title\": \"mẫu\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": null, \"footer\": null, \"footerv2\": null, \"idTo\": \"7953696368991176113\", \"mentions\": null, \"msgId\": \"8525926446307\", \"msgType\": \"chat.video.msg\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1}, \"previewThumb\": null, \"property\": null, \"propertyExt\": null, \"quote\": null, \"refMessageId\": null, \"reference\": null, \"skeletonLayout\": null, \"specialMsgType\": null, \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795569023015\", \"ttl\": 86400000, \"uidFrom\": \"499<sdt>21776\", \"uin\": \"0\", \"userId\": \"0\"}, \"sender_id\": \"499<sdt>21776\", \"sender_name\": \"Botmitbap\", \"text\": \"mẫu\", \"theme\": null, \"thread_id\": \"7953696368991176113\", \"thread_type\": \"group\", \"time\": 1795569023}"
+  },
+  {
+   "thread_type": "group",
+   "thread_id": "7953696368991176113",
+   "sender_id": "499<sdt>21776",
+   "msg_id": "8533300531212",
+   "global_msg_id": "",
+   "msg_type": "video",
+   "ts": 1795735224.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795735224819\", \"direction\": \"in\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"mẫu\", \"file_size\": 1526026, \"file_url\": \"https://cdn.example.invalid/f/4\", \"global_msg_id\": \"\", \"id\": \"8533300531212\", \"is_self\": false, \"kind\": \"video\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"8533300531212\", \"at\": 5, \"cliMsgId\": \"1795735224819\", \"cmd\": 122, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/5\", \"params\": \"{\\\"duration\\\": 6008, \\\"video_height\\\": 480, \\\"fileSize\\\": 1526026, \\\"video_width\\\": 640}\", \"thumb\": \"https://cdn.example.invalid/f/6\", \"title\": \"mẫu\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": null, \"footer\": null, \"footerv2\": null, \"idTo\": \"7953696368991176113\", \"mentions\": null, \"msgId\": \"8533300531212\", \"msgType\": \"chat.video.msg\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1}, \"previewThumb\": null, \"property\": null, \"propertyExt\": null, \"quote\": null, \"refMessageId\": null, \"reference\": null, \"skeletonLayout\": null, \"specialMsgType\": null, \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795735224821\", \"ttl\": 86400000, \"uidFrom\": \"499<sdt>21776\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"499<sdt>21776\", \"sender_name\": \"Botmitbap\", \"text\": \"mẫu\", \"theme\": null, \"thread_id\": \"7953696368991176113\", \"thread_type\": \"group\", \"thumb_url\": \"https://cdn.example.invalid/f/7\", \"time\": 1795735224}"
+  }
+ ],
+ "anh_tu_gui": [
+  {
+   "thread_type": "user",
+   "thread_id": "61155<sdt>758",
+   "sender_id": "22992<sdt>936",
+   "msg_id": "8534329628475",
+   "msg_type": "photo",
+   "ts": 1795753504.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795753504091\", \"direction\": \"out\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/8\", \"global_msg_id\": \"\", \"id\": \"8534329628475\", \"is_self\": true, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"14716088274009\", \"at\": 0, \"cliMsgId\": \"1795753504091\", \"cmd\": 501, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/9\", \"params\": \"{\\\"width\\\": 2448, \\\"height\\\": 3264, \\\"hd\\\": \\\"https://cdn.example.invalid/f/10\\\", \\\"is_group_layout\\\": 1, \\\"group_layout_id\\\": 1795753504835, \\\"id_in_group\\\": 0, \\\"total_item_in_group\\\": 2, \\\"contentId\\\": \\\"16558\\\", \\\"is_original\\\": 1}\", \"thumb\": \"https://cdn.example.invalid/f/11\", \"title\": \"\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": \"{\\\"groupMediaMsg\\\": {\\\"groupLayoutId\\\": 1795753504835}}\", \"idTo\": \"61155<sdt>758\", \"msgId\": \"8534329628475\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1, \"platformType\": 0}, \"previewThumb\": \"AwAeABb/2gAMAwEAAhEDEQA/ANCFSEQg4UKBtxQgYodS7ZDggeh6UwKeowgrGASchhluuDis5u1i4osuqb1ZgTheMAnFWQKZNmFG4445B/nigBl1tkWEkdXA9ODUy6FR6iuzB1AbA/3gKokQNICdwTHsTQBHK/EYJyQ4NSxoiN8QP9X/AOPUucrlEa6J7xdcf6z/AOtRzC5RpJLupZTtXdkHIPsD3NO4gP/Z\", \"realMsgId\": \"0\", \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795753504376\", \"ttl\": 0, \"uidFrom\": \"22992<sdt>936\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"22992<sdt>936\", \"sender_name\": \"Nguyễn Việt\", \"text\": \"\", \"theme\": null, \"thread_id\": \"61155<sdt>758\", \"thread_type\": \"user\", \"thumb_url\": \"https://cdn.example.invalid/f/12\", \"time\": 1795753504}"
+  },
+  {
+   "thread_type": "user",
+   "thread_id": "61155<sdt>758",
+   "sender_id": "22992<sdt>936",
+   "msg_id": "8534329632134",
+   "msg_type": "photo",
+   "ts": 1795753504.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795753504153\", \"direction\": \"out\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/13\", \"global_msg_id\": \"\", \"id\": \"8534329632134\", \"is_self\": true, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"14716088252492\", \"at\": 0, \"cliMsgId\": \"1795753504153\", \"cmd\": 501, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/14\", \"params\": \"{\\\"width\\\": 2448, \\\"height\\\": 3264, \\\"hd\\\": \\\"https://cdn.example.invalid/f/15\\\", \\\"is_group_layout\\\": 1, \\\"group_layout_id\\\": 1795753504835, \\\"id_in_group\\\": 1, \\\"total_item_in_group\\\": 2, \\\"contentId\\\": \\\"16559\\\", \\\"is_original\\\": 1}\", \"thumb\": \"https://cdn.example.invalid/f/16\", \"title\": \"\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": \"{\\\"groupMediaMsg\\\": {\\\"groupLayoutId\\\": 1795753504835}}\", \"idTo\": \"61155<sdt>758\", \"msgId\": \"8534329632134\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1, \"platformType\": 0}, \"previewThumb\": \"AwAeABb/2gAMAwEAAhEDEQA/AJ44olgQtAJCRn7mTSjsN7llNyoAqIo9M4x+lUIzNejeQQGMbsbs4/Ck2kNK5fiLeRHj+6O1C2E9x+5lOSQV9AvP86YDLghhCSvWQDmol0Kj1Fh/1Kf7oqlsS9xScUwIp3z5XtIDUy6DRXS8Kqq+WTgY4NSpjcRzTnPWPrj7/wD9anzByjGlO8r8jbecq2QfpScgSP/Z\", \"realMsgId\": \"0\", \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795753504553\", \"ttl\": 0, \"uidFrom\": \"22992<sdt>936\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"22992<sdt>936\", \"sender_name\": \"Nguyễn Việt\", \"text\": \"\", \"theme\": null, \"thread_id\": \"61155<sdt>758\", \"thread_type\": \"user\", \"thumb_url\": \"https://cdn.example.invalid/f/17\", \"time\": 1795753504}"
+  },
+  {
+   "thread_type": "group",
+   "thread_id": "4455563318823150085",
+   "sender_id": "22992<sdt>936",
+   "msg_id": "8534228622370",
+   "msg_type": "photo",
+   "ts": 1795752101.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795752101751\", \"direction\": \"out\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/18\", \"global_msg_id\": \"\", \"id\": \"8534228622370\", \"is_self\": true, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"14715819152557\", \"at\": 0, \"cliMsgId\": \"1795752101751\", \"cmd\": 521, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/19\", \"params\": \"{\\\"width\\\": 1280, \\\"height\\\": 2800, \\\"hd\\\": \\\"https://cdn.example.invalid/f/20\\\", \\\"is_group_layout\\\": 0, \\\"contentId\\\": \\\"16557\\\", \\\"convertible\\\": \\\"jxl\\\", \\\"is_original\\\": 0}\", \"thumb\": \"https://cdn.example.invalid/f/21\", \"title\": \"\", \"type\": \"\"}, \"dName\": \"mẫu\", \"idTo\": \"4455563318823150085\", \"msgId\": \"8534228622370\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1, \"platformType\": 0}, \"previewThumb\": \"AwAeAA7/2gAMAwEAAhEDEQA/AOnkcLcohkVSUIUMcFjx09cY/WgASArnEj4xgfOT/OgbdyreWS3/ABPMPKDZGB2quZW0RPLJPUbZ213a+ZHFdxzRYJQyDcwPuQRx/nik3cYrzLPfGCK4lDjIZVcALj261m1d7msZpKzS/r5k0MPmKXS8kYNx8rhgPocUcvmDqL+VEENhHHeSzhkPmMwdOMEHPH155qzIktrW3glmaMD94gyvmZAH+FAA/9k=\", \"propertyExt\": {\"color\": -1, \"ext\": \"{\\\"sSrcType\\\": -1, \\\"sSrcStr\\\": \\\"\\\", \\\"msg_warning_type\\\": 0, \\\"scsh\\\": 1}\", \"size\": -1, \"subType\": 0, \"type\": -1}, \"realMsgId\": \"0\", \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795752101871\", \"ttl\": 0, \"uidFrom\": \"22992<sdt>936\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"22992<sdt>936\", \"sender_name\": \"Nguyễn Việt\", \"text\": \"\", \"theme\": null, \"thread_id\": \"4455563318823150085\", \"thread_type\": \"group\", \"thumb_url\": \"https://cdn.example.invalid/f/22\", \"time\": 1795752101}"
+  },
+  {
+   "thread_type": "user",
+   "thread_id": "4382228615998465536",
+   "sender_id": "22992<sdt>936",
+   "msg_id": "8534172347185",
+   "msg_type": "photo",
+   "ts": 1795751327.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795751327150\", \"direction\": \"out\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/23\", \"global_msg_id\": \"\", \"id\": \"8534172347185\", \"is_self\": true, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"8534172347185\", \"at\": 0, \"cliMsgId\": \"1795751327150\", \"cmd\": 122, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/24\", \"params\": \"{\\\"width\\\": 1280, \\\"height\\\": 756, \\\"hd\\\": \\\"https://cdn.example.invalid/f/25\\\", \\\"is_group_layout\\\": 0, \\\"contentId\\\": \\\"\\\", \\\"convertible\\\": \\\"jxl\\\", \\\"is_original\\\": 0}\", \"thumb\": \"https://cdn.example.invalid/f/26\", \"title\": \"\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": null, \"footer\": null, \"footerv2\": null, \"idTo\": \"4382228615998465536\", \"mentions\": null, \"msgId\": \"8534172347185\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1}, \"previewThumb\": \"AwASAB7/2gAMAwEAAhEDEQA/AOkXcQ2YzweMEHNO4h3l5GSGHHr/APXouFhAMev50xC0AFABQAjHCk+goARWBHUZxzimJXHUhhQAjHCk+3egBqA4zheR2oC4/9k=\", \"property\": null, \"propertyExt\": null, \"quote\": null, \"refMessageId\": null, \"reference\": null, \"skeletonLayout\": null, \"specialMsgType\": null, \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795751327508\", \"ttl\": 0, \"uidFrom\": \"22992<sdt>936\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"22992<sdt>936\", \"sender_name\": \"Customer Service Hoang Thanh\", \"text\": \"\", \"theme\": null, \"thread_id\": \"4382228615998465536\", \"thread_type\": \"user\", \"thumb_url\": \"https://cdn.example.invalid/f/27\", \"time\": 1795751327}"
+  },
+  {
+   "thread_type": "group",
+   "thread_id": "4455563318823150085",
+   "sender_id": "22992<sdt>936",
+   "msg_id": "8534101786991",
+   "msg_type": "photo",
+   "ts": 1795750352.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795750349171\", \"direction\": \"out\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/28\", \"global_msg_id\": \"\", \"id\": \"8534101786991\", \"is_self\": true, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"8534101786991\", \"at\": 5, \"cliMsgId\": \"1795750349171\", \"cmd\": 122, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/29\", \"params\": \"{\\\"is_original\\\": 1, \\\"width\\\": 1085, \\\"hd\\\": \\\"https://cdn.example.invalid/f/30\\\", \\\"height\\\": 168}\", \"thumb\": \"https://cdn.example.invalid/f/31\", \"title\": \"\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": null, \"footer\": null, \"footerv2\": null, \"idTo\": \"4455563318823150085\", \"mentions\": null, \"msgId\": \"8534101786991\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1}, \"previewThumb\": \"AwAYABj/2gAMAwEAAhEDEQA/AOhQb0VskZ5xQA7Z70AJs96AGDdnaCQPpQA/bJ/f/SgA2vnl8j6UACtgcCgBd/tQAhf2oA//2Q==\", \"property\": null, \"propertyExt\": null, \"quote\": null, \"refMessageId\": null, \"reference\": null, \"skeletonLayout\": null, \"specialMsgType\": null, \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795750352394\", \"ttl\": 0, \"uidFrom\": \"22992<sdt>936\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"22992<sdt>936\", \"sender_name\": \"Nguyễn Việt\", \"text\": \"\", \"theme\": null, \"thread_id\": \"4455563318823150085\", \"thread_type\": \"group\", \"thumb_url\": \"https://cdn.example.invalid/f/32\", \"time\": 1795750352}"
+  },
+  {
+   "thread_type": "group",
+   "thread_id": "4455563318823150085",
+   "sender_id": "22992<sdt>936",
+   "msg_id": "8534001187759",
+   "msg_type": "photo",
+   "ts": 1795748980.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795748943999\", \"direction\": \"out\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"mẫu\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/33\", \"global_msg_id\": \"\", \"id\": \"8534001187759\", \"is_self\": true, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"8534001187759\", \"at\": 5, \"cliMsgId\": \"1795748943999\", \"cmd\": 122, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/34\", \"params\": \"{\\\"is_original\\\": 1, \\\"width\\\": 529, \\\"hd\\\": \\\"https://cdn.example.invalid/f/35\\\", \\\"height\\\": 287}\", \"thumb\": \"https://cdn.example.invalid/f/36\", \"title\": \"mẫu\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": null, \"footer\": null, \"footerv2\": null, \"idTo\": \"4455563318823150085\", \"mentions\": null, \"msgId\": \"8534001187759\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1}, \"previewThumb\": \"AwAYABj/2gAMAwEAAhEDEQA/AKKWZe1Eit8+CdhHUex9eDSv0L5dCKKB5ldkxhBuOTVWvqRsNaN1VWZSFboSOtJ3sFzZhBhgQMMoAuQOuRjj8zULc2vaI5YIQ5VAgBIQ7ehBrqUbI5ble+G63lbdlcjCk8qQf/11U0rCRVhv5EUrIPM4AUk/dxXNsbX0LB1GEMhUSsB1zgEdMYrVzsZqOpTnu5J12sFAzk4GCfTNQ5tjSP8A/9k=\", \"property\": null, \"propertyExt\": null, \"quote\": null, \"refMessageId\": null, \"reference\": null, \"skeletonLayout\": null, \"specialMsgType\": null, \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795748980050\", \"ttl\": 0, \"uidFrom\": \"22992<sdt>936\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"22992<sdt>936\", \"sender_name\": \"Nguyễn Việt\", \"text\": \"mẫu\", \"theme\": null, \"thread_id\": \"4455563318823150085\", \"thread_type\": \"group\", \"thumb_url\": \"https://cdn.example.invalid/f/37\", \"time\": 1795748980}"
+  }
+ ],
+ "anh_nhan_album": [
+  {
+   "thread_type": "user",
+   "thread_id": "61155<sdt>758",
+   "sender_id": "22992<sdt>936",
+   "msg_id": "8534329628475",
+   "msg_type": "photo",
+   "ts": 1795753504.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795753504091\", \"direction\": \"out\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/38\", \"global_msg_id\": \"\", \"id\": \"8534329628475\", \"is_self\": true, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"14716088274009\", \"at\": 0, \"cliMsgId\": \"1795753504091\", \"cmd\": 501, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/39\", \"params\": \"{\\\"width\\\": 2448, \\\"height\\\": 3264, \\\"hd\\\": \\\"https://cdn.example.invalid/f/40\\\", \\\"is_group_layout\\\": 1, \\\"group_layout_id\\\": 1795753504835, \\\"id_in_group\\\": 0, \\\"total_item_in_group\\\": 2, \\\"contentId\\\": \\\"16558\\\", \\\"is_original\\\": 1}\", \"thumb\": \"https://cdn.example.invalid/f/41\", \"title\": \"\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": \"{\\\"groupMediaMsg\\\": {\\\"groupLayoutId\\\": 1795753504835}}\", \"idTo\": \"61155<sdt>758\", \"msgId\": \"8534329628475\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1, \"platformType\": 0}, \"previewThumb\": \"AwAeABb/2gAMAwEAAhEDEQA/ANCFSEQg4UKBtxQgYodS7ZDggeh6UwKeowgrGASchhluuDis5u1i4osuqb1ZgTheMAnFWQKZNmFG4445B/nigBl1tkWEkdXA9ODUy6FR6iuzB1AbA/3gKokQNICdwTHsTQBHK/EYJyQ4NSxoiN8QP9X/AOPUucrlEa6J7xdcf6z/AOtRzC5RpJLupZTtXdkHIPsD3NO4gP/Z\", \"realMsgId\": \"0\", \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795753504376\", \"ttl\": 0, \"uidFrom\": \"22992<sdt>936\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"22992<sdt>936\", \"sender_name\": \"Nguyễn Việt\", \"text\": \"\", \"theme\": null, \"thread_id\": \"61155<sdt>758\", \"thread_type\": \"user\", \"thumb_url\": \"https://cdn.example.invalid/f/42\", \"time\": 1795753504}"
+  },
+  {
+   "thread_type": "user",
+   "thread_id": "61155<sdt>758",
+   "sender_id": "22992<sdt>936",
+   "msg_id": "8534329632134",
+   "msg_type": "photo",
+   "ts": 1795753504.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795753504153\", \"direction\": \"out\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/43\", \"global_msg_id\": \"\", \"id\": \"8534329632134\", \"is_self\": true, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"14716088252492\", \"at\": 0, \"cliMsgId\": \"1795753504153\", \"cmd\": 501, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/44\", \"params\": \"{\\\"width\\\": 2448, \\\"height\\\": 3264, \\\"hd\\\": \\\"https://cdn.example.invalid/f/45\\\", \\\"is_group_layout\\\": 1, \\\"group_layout_id\\\": 1795753504835, \\\"id_in_group\\\": 1, \\\"total_item_in_group\\\": 2, \\\"contentId\\\": \\\"16559\\\", \\\"is_original\\\": 1}\", \"thumb\": \"https://cdn.example.invalid/f/46\", \"title\": \"\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": \"{\\\"groupMediaMsg\\\": {\\\"groupLayoutId\\\": 1795753504835}}\", \"idTo\": \"61155<sdt>758\", \"msgId\": \"8534329632134\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1, \"platformType\": 0}, \"previewThumb\": \"AwAeABb/2gAMAwEAAhEDEQA/AJ44olgQtAJCRn7mTSjsN7llNyoAqIo9M4x+lUIzNejeQQGMbsbs4/Ck2kNK5fiLeRHj+6O1C2E9x+5lOSQV9AvP86YDLghhCSvWQDmol0Kj1Fh/1Kf7oqlsS9xScUwIp3z5XtIDUy6DRXS8Kqq+WTgY4NSpjcRzTnPWPrj7/wD9anzByjGlO8r8jbecq2QfpScgSP/Z\", \"realMsgId\": \"0\", \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795753504553\", \"ttl\": 0, \"uidFrom\": \"22992<sdt>936\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"22992<sdt>936\", \"sender_name\": \"Nguyễn Việt\", \"text\": \"\", \"theme\": null, \"thread_id\": \"61155<sdt>758\", \"thread_type\": \"user\", \"thumb_url\": \"https://cdn.example.invalid/f/47\", \"time\": 1795753504}"
+  },
+  {
+   "thread_type": "group",
+   "thread_id": "4658<sdt>7988",
+   "sender_id": "5<sdt>3197489",
+   "msg_id": "8534324875737",
+   "msg_type": "photo",
+   "ts": 1795753438.0,
+   "raw_json": "{\"call_record\": null, \"client_id\": \"1795753435132\", \"direction\": \"in\", \"f_type\": null, \"file_checksum\": null, \"file_ext\": \"\", \"file_name\": \"\", \"file_size\": null, \"file_url\": \"https://cdn.example.invalid/f/48\", \"global_msg_id\": \"\", \"id\": \"8534324875737\", \"is_self\": false, \"kind\": \"photo\", \"mentions\": null, \"poll_id\": \"\", \"poll_question\": \"\", \"raw\": {\"actionId\": \"14716075971338\", \"at\": 5, \"cliMsgId\": \"1795753435132\", \"cmd\": 521, \"content\": {\"action\": \"\", \"childnumber\": 0, \"description\": \"\", \"href\": \"https://cdn.example.invalid/f/49\", \"params\": \"{\\\"id_in_group\\\": 2, \\\"is_group_layout\\\": 1, \\\"width\\\": 3024, \\\"convertible\\\": \\\"jxl\\\", \\\"hd\\\": \\\"https://cdn.example.invalid/f/50\\\", \\\"group_layout_id\\\": 1795753435040, \\\"height\\\": 4032, \\\"total_item_in_group\\\": 18}\", \"thumb\": \"https://cdn.example.invalid/f/51\", \"title\": \"\", \"type\": \"\"}, \"dName\": \"mẫu\", \"extraData\": \"{\\\"groupMediaMsg\\\": {\\\"groupLayoutId\\\": 1795753435040}}\", \"idTo\": \"4658<sdt>7988\", \"msgId\": \"8534324875737\", \"msgType\": \"chat.photo\", \"notify\": \"1\", \"paramsExt\": {\"containType\": 0, \"countUnread\": 1, \"platformType\": 2}, \"previewThumb\": \"AgAeABf/2gAMAwEAAhEDEQA/ADXvmvrPcCFUsWx2GKT+zYb53uUlYBxvByec03V2dsz78KkT5Udyen5VStLp4NOjLcdePTms5QTfNJFc7Xuo37G1FpZeU7lt0hOScmp9sXqay0vP3car15Y/jUv2uT/ZrJQ7Duf/0MjWJSw+0xnDRrlT1+bPHHSoI4LiSwimE8ZbZvdC+SR1Ocjr7VW1OaFlClMFQOf09az4BAsTBgSSODjpj8a0jNRvdXB3uaFpPIz53dQfwrR82T+9XLx3Ih+YZ9MVL/aTehrnQz//2Q==\", \"propertyExt\": {\"color\": -1, \"ext\": \"{\\\"shouldParseLinkOrContact\\\": 0}\", \"size\": -1, \"subType\": 0, \"type\": 1}, \"realMsgId\": \"0\", \"reference\": {\"data\": \"{\\\"logSrcType\\\": 1, \\\"fwLvl\\\": 1, \\\"id\\\": \\\"970b05639bb9de0391b195e6cd90d1a6\\\", \\\"rootMsgRef\\\": {\\\"logSrcType\\\": 1, \\\"id\\\": \\\"970b05639bb9de0391b195e6cd90d1a6\\\", \\\"ts\\\": 1795751582990}, \\\"ts\\\": 1795751582990}\", \"type\": 3}, \"st\": 3, \"status\": 1, \"topOut\": \"0\", \"topOutImprTimeOut\": \"0\", \"topOutTimeOut\": \"0\", \"ts\": \"1795753438344\", \"ttl\": 0, \"uidFrom\": \"5<sdt>3197489\", \"uin\": \"0\", \"userId\": \"0\"}, \"reply_to\": null, \"sender_id\": \"5<sdt>3197489\", \"sender_name\": \"Trung Đ\", \"text\": \"\", \"theme\": null, \"thread_id\": \"4658<sdt>7988\", \"thread_type\": \"group\", \"thumb_url\": \"https://cdn.example.invalid/f/52\", \"time\": 1795753438}"
+  }
+ ],
+ "nhom_da_roi": [
+  {
+   "thread_type": "group",
+   "thread_id": "72<sdt>896661",
+   "n": 141,
+   "ts": 1795753965.0
+  }
+ ],
+ "reads_mau": [
+  {
+   "thread_type": "group",
+   "thread_id": "4658<sdt>7988",
+   "ts": 1795761845.107235
+  },
+  {
+   "thread_type": "group",
+   "thread_id": "7953696368991176113",
+   "ts": 1795761780.7998831
+  },
+  {
+   "thread_type": "group",
+   "thread_id": "2241457577356660427",
+   "ts": 1795761726.60501
+  },
+  {
+   "thread_type": "user",
+   "thread_id": "8<sdt>7222101",
+   "ts": 1795761725.529912
+  },
+  {
+   "thread_type": "user",
+   "thread_id": "64598922<sdt>",
+   "ts": 1795761724.6562324
+  }
+ ]
+}

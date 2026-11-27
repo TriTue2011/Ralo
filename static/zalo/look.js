@@ -5,17 +5,17 @@
   var KEY = "zalo-look", WKEY = "zalo-cols";
   var OPTS = {
     theme: [["auto", "Theo máy"], ["light", "Sáng"], ["dark", "Tối"], ["midnight", "Nửa đêm"], ["contrast", "Tương phản cao"], ["sepia", "Giấy cũ"], ["forest", "Rừng đêm"], ["amoled", "Đen tuyền (AMOLED)"], ["rose", "Hồng phấn"], ["ocean", "Biển xanh"]],
-    font: [["zalo", "Mặc định Zalo"], ["system", "Hệ thống"], ["sans", "Không chân (IBM Plex)"], ["serif", "Có chân"], ["mono", "Đơn cách"],
+    font: [["zalo", "Mặc định Ralo"], ["system", "Hệ thống"], ["sans", "Không chân (IBM Plex)"], ["serif", "Có chân"], ["mono", "Đơn cách"],
       ["arial", "Arial"], ["times", "Times New Roman"], ["georgia", "Georgia"], ["verdana", "Verdana"], ["tahoma", "Tahoma"], ["trebuchet", "Trebuchet MS"],
       ["segoe", "Segoe UI"], ["roboto", "Roboto"], ["calibri", "Calibri"], ["cambria", "Cambria"], ["palatino", "Palatino"], ["garamond", "Garamond"],
       ["couriernew", "Courier New"], ["consolas", "Consolas"], ["comic", "Comic Sans MS"], ["dejavu", "DejaVu Sans"], ["noto", "Noto Sans"], ["liberation", "Liberation Sans"]],
     fscope: [["chat", "Chỉ khung chat"], ["all", "Cả giao diện"]],
-    accent: [["blue", "Xanh dương"], ["green", "Xanh lá"], ["purple", "Tím"], ["orange", "Cam"], ["pink", "Hồng"], ["teal", "Xanh ngọc"]],
+    accent: [["ralo", "Ralo (cam gỉ)"], ["blue", "Xanh dương"], ["green", "Xanh lá"], ["purple", "Tím"], ["orange", "Cam"], ["pink", "Hồng"], ["teal", "Xanh ngọc"]],
     bubble: [["classic", "Cổ điển"], ["rounded", "Bo tròn"], ["compact", "Gọn"]],
     lh: [["compact", "Chặt"], ["normal", "Vừa"], ["relaxed", "Thoáng"]],
     bg: [["plain", "Phẳng"], ["pattern", "Chấm"], ["gradient", "Chuyển màu"]]
   };
-  var DEFAULT = { theme: "auto", font: "zalo", fscope: "chat", size: 0, accent: "blue", bubble: "classic", lh: "normal", bg: "plain" };
+  var DEFAULT = { theme: "auto", font: "zalo", fscope: "chat", size: 0, accent: "ralo", bubble: "classic", lh: "normal", bg: "plain", rv: 1 };
   var FONTS = {
     system: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
     sans: '"IBM Plex Sans", "Segoe UI", Roboto, sans-serif',
@@ -60,8 +60,13 @@
   }
   // Chữ trắng trên màu nhấn phải đạt ≥ 4,5:1, nên mọi màu nhấn đều đã chọn đủ đậm.
   var ACCENTS = {
-    green: ["#0f7b3f", "#e3f5ea"], purple: ["#6d3fd1", "#efe8fb"], orange: ["#b24f00", "#fdeedd"],
-    pink: ["#c2255c", "#fce8ef"], teal: ["#0b6b66", "#dff4f2"]
+    ralo: "#CE422B",
+    blue: "#0068ff",
+    green: "#0f7b3f",
+    purple: "#6d3fd1",
+    orange: "#b24f00",
+    pink: "#c2255c",
+    teal: "#0b6b66"
   };
   var LH = { compact: "1.25", normal: "1.45", relaxed: "1.7" };
   var SIZE_MIN = 12, SIZE_MAX = 22;
@@ -72,6 +77,10 @@
     for (k in DEFAULT) out[k] = DEFAULT[k];
     if (!raw || typeof raw !== "object") return out;
     ["theme", "font", "fscope", "accent", "bubble", "lh", "bg"].forEach(function (key) { if (valid(OPTS[key], raw[key])) out[key] = raw[key]; });
+    // Chuyển một lần (27/11): cài đặt lưu trước khi có màu Ralo mang accent «blue» là MẶC ĐỊNH CŨ, không phải lựa chọn ⇒ sang «ralo».
+    // Có rv=1 nghĩa là đã chuyển — chọn lại «blue» sau đó vẫn giữ.
+    if (raw.rv !== 1 && raw.accent === "blue") out.accent = "ralo";
+    out.rv = 1;
     var n = Number(raw.size);
     if (n === 0 || (n >= SIZE_MIN && n <= SIZE_MAX && n === Math.round(n))) out.size = n;
     return out;
@@ -87,13 +96,15 @@
     else { st.setProperty("--chat-font", FONTS[v.font]); if (v.fscope === "all") st.setProperty("--font", FONTS[v.font]); else st.removeProperty("--font"); }      // «Cả giao diện» đổi luôn --font của toàn app
     if (!v.size) st.removeProperty("--chat-fs"); else st.setProperty("--chat-fs", v.size + "px");
     st.setProperty("--chat-lh", LH[v.lh]);
-    var a = ACCENTS[v.accent];
-    if (!a) { ["--accent", "--accent-ink", "--accent-soft", "--rail-bg", "--bubble-out", "--bubble-out-ink"].forEach(function (p) { st.removeProperty(p); }); }
-    else {
-      st.setProperty("--accent", a[0]); st.setProperty("--accent-ink", "#ffffff"); st.setProperty("--accent-soft", a[1]);
-      st.setProperty("--rail-bg", "color-mix(in srgb, " + a[0] + " 88%, #000)");
-      st.setProperty("--bubble-out", "color-mix(in srgb, " + a[0] + " 16%, var(--surface))"); st.setProperty("--bubble-out-ink", "var(--text)");
-    }
+    var hex = ACCENTS[v.accent] || ACCENTS[DEFAULT.accent];
+    st.setProperty("--accent", hex);
+    st.setProperty("--accent-ink", "#ffffff");
+    st.setProperty("--accent-soft", "color-mix(in srgb, " + hex + " var(--accent-soft-mix, 12%), var(--surface))");
+    st.setProperty("--rail-bg", "color-mix(in srgb, " + hex + " var(--rail-mix, 86%), #000)");
+    st.setProperty("--hdr-a", "color-mix(in srgb, " + hex + " var(--hdr-a-mix, 82%), #000)");
+    st.setProperty("--hdr-b", "color-mix(in srgb, " + hex + " var(--hdr-b-mix, 96%), #000)");
+    st.setProperty("--bubble-out", "color-mix(in srgb, " + hex + " var(--bubble-mix, 15%), var(--surface))");
+    st.setProperty("--bubble-out-ink", "var(--text)");
     root.dataset.theme = v.theme; root.dataset.bubble = v.bubble; root.dataset.chatbg = v.bg;
     return v;
   }

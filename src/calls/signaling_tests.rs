@@ -792,13 +792,20 @@ async fn b6_remote_cancel_accepted_elsewhere_busy_and_outgoing_trace_stages() {
     assert!(log_604.contains("stage=incoming_request"), "{log_604}");
     assert!(log_604.contains("stage=cancel_remote"), "{log_604}");
 
-    // Thiết bị khác nghe khi đang đổ chuông -> accepted_elsewhere
+    // Thiết bị khác nghe khi đang đổ chuông -> accepted_elsewhere và tự kết thúc cuộc gọi đến
     service.handle_batch(&event("request", 605));
     service.handle_batch(&event("answer", 605));
     let log_605 = std::fs::read_to_string(root.0.join("calltrace/605.log")).unwrap();
     assert!(log_605.contains("stage=accepted_elsewhere"), "{log_605}");
-    service.reject(Some(605)).await.unwrap();
-    assert!(std::fs::read_to_string(root.0.join("calltrace/605.log")).unwrap().contains("stage=reject_request"));
+    let ended_605 = service.store.find(605).unwrap();
+    assert_eq!(ended_605.status, "ended");
+    assert_eq!(ended_605.detail, "answered_elsewhere");
+    assert!(service.store.active().is_none());
+
+    // Tự từ chối khi đang đổ chuông -> reject_request
+    service.handle_batch(&event("request", 608));
+    service.reject(Some(608)).await.unwrap();
+    assert!(std::fs::read_to_string(root.0.join("calltrace/608.log")).unwrap().contains("stage=reject_request"));
 
     // Gọi đi + bận + hangup
     let out = service.request(&json!({"callee_id": "fake-peer", "peer_name": "Ban B6"})).await.unwrap();
@@ -1041,4 +1048,53 @@ fn b7_classify_relay_diag_unit_matrix() {
         classify_relay_diag(&json!({"probe_tx": 20, "send_errors": 0, "type02_rx": 0, "unknown_rx": 0, "recv_errors": 0})),
         "đường UDP ra relay không thông (NAT/tường lửa/IPv6)"
     );
+}
+
+#[tokio::test]
+async fn incoming_call_closes_on_phone_answer_call_record_and_safety_timeout() {
+    let (mut service, _media, wire, _root, _server) = setup(0, 0, false, false).await;
+    Arc::get_mut(&mut service).unwrap().incoming_ring_timeout = Duration::from_millis(30);
+    let sub = service.events.subscribe(None).unwrap();
+
+    // 1) Điện thoại nghe (answer) -> kết thúc với answered_elsewhere, phát SSE call, không gọi logendcall
+    service.handle_batch(&event("request", 801));
+    assert_eq!(service.store.active().unwrap().call_id, "801");
+    assert_eq!(sub.next().await["type"], "call");
+    service.handle_batch(&event("answer", 801));
+    let e801 = service.store.find(801).unwrap();
+    assert_eq!((e801.status.as_str(), e801.detail.as_str()), ("ended", "answered_elsewhere"));
+    assert!(service.store.active().is_none());
+    assert_eq!(sub.next().await["type"], "call");
+
+    // 2) Điện thoại xác nhận qua answerack -> cũng đóng hộp cuộc gọi đến
+    service.handle_batch(&event("request", 802));
+    assert_eq!(sub.next().await["type"], "call");
+    service.handle_batch(&event("answerack", 802));
+    assert_eq!(service.store.find(802).unwrap().detail, "answered_elsewhere");
+    assert!(service.store.active().is_none());
+    assert_eq!(sub.next().await["type"], "call");
+
+    // 3) Bản ghi chat.recommended (recommened.calltime) -> đóng nếu còn treo ở trạng thái incoming
+    service.handle_batch(&event("request", 803));
+    assert_eq!(sub.next().await["type"], "call");
+    service.handle_call_record(803, false);
+    assert_eq!(service.store.find(803).unwrap().detail, "answered_elsewhere");
+    assert!(service.store.active().is_none());
+    assert_eq!(sub.next().await["type"], "call");
+
+    // 4) Không có sự kiện kết thúc -> hạn chót an toàn tự đóng với ring_timeout + phát SSE call
+    service.handle_batch(&event("request", 804));
+    assert_eq!(sub.next().await["type"], "call");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service.store.find(804).is_none_or(|c| c.status != "ended") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(service.store.find(804).unwrap().detail, "ring_timeout");
+    assert!(service.store.active().is_none());
+    assert_eq!(sub.next().await["type"], "call");
+
+    flush().await;
+    assert!(!wire.requests.lock().unwrap().iter().any(|(path, _)| path.ends_with("/logendcall")));
+    service.shutdown();
 }

@@ -112,3 +112,28 @@ async fn service_map_reaction_ssrf_is_blocked_before_network_and_logout_keeps_ap
     assert_eq!(send(&app,"POST","/api/svc/mark_seen",&cookie,"{}").await.2,json!({"error":"chua_dang_nhap"}));
     assert_eq!(send(&app,"GET","/api/app/status",&cookie,"").await.2["logged_in"],true);
 }
+
+#[tokio::test]
+async fn get_list_pin_topics_returns_empty_200_on_zalo_business_errors_but_keeps_502_on_auth_and_http() {
+    const TEST_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    let (app, _root, _fake, state, cookie) = setup().await;
+    for (status, payload) in [
+        (200, json!({"error_code": 0, "data": crate::zalo::crypto::session_encrypt(TEST_KEY, &json!({"error_code": 265})).unwrap()})),
+        (200, json!({"error_code": 0, "data": crate::zalo::crypto::session_encrypt(TEST_KEY, &json!({"error_code": 227})).unwrap()})),
+        (200, json!({"error_code": 114, "data": ""})),
+    ] {
+        *state.reply.lock().unwrap() = Some((status, payload));
+        let res = send(&app, "POST", "/api/svc/get_list_pin_topics", &cookie, r#"{"confirm":true,"groupId":"7207174697869896661"}"#).await;
+        assert_eq!(res.0, 200, "unexpected status: {}", res.2);
+        assert_eq!(res.2["ok"], true);
+        assert_eq!(res.2["data"], json!({"items": []}));
+    }
+    for (status, payload) in [
+        (200, json!({"error_code": 0, "data": crate::zalo::crypto::session_encrypt(TEST_KEY, &json!({"error_code": 600})).unwrap()})),
+        (503, json!({})),
+    ] {
+        *state.reply.lock().unwrap() = Some((status, payload));
+        let res = send(&app, "POST", "/api/svc/get_list_pin_topics", &cookie, r#"{"confirm":true,"groupId":"7207174697869896661"}"#).await;
+        assert_eq!(res.0, 502, "auth/http errors must stay 502: {}", res.2);
+    }
+}

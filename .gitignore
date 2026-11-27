@@ -19,3 +19,5 @@ docs/M[0-9]*.md
 docs/ANH-TEN.md
 tham-khao-py/
 DOI-CHIEU.md
+__pycache__/
+*.pyc

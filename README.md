@@ -1,15 +1,15 @@
-# zalo-rs
+# Ralo
 
-Gateway Zalo viết bằng Rust chạy nền, cung cấp API HTTP/SSE tương thích tích hợp Home Assistant và giao diện web nhúng.
+**Ralo** — gateway Zalo viết bằng Rust chạy nền, cung cấp API HTTP/SSE tương thích tích hợp Home Assistant và giao diện web nhúng.
 
-> **Lưu ý kho riêng tư (private):** Khác với `tele-rust` (kho công khai, kéo ảnh chạy thẳng không cần token), kho **`zalo-rs` là kho RIÊNG TƯ**. Khi cài đặt qua **Add-on Home Assistant**, add-on dùng ảnh khởi động công khai (`ghcr.io/tritue2011/zalo-rs-loader`, không chứa mã) và bắt buộc có **`github_token`** (chỉ đọc kho riêng `TriTue2011/zalo-rs`) ở lần chạy đầu để tải bản chạy về `/data`; sau lần đầu, token hết hạn vẫn chạy bình thường bằng bản đã lưu. Xem chi tiết tại [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md).
+> **Lưu ý kho riêng tư (private):** Khác với `tele-rust` (kho công khai, kéo ảnh chạy thẳng không cần token), kho **`Ralo` là kho RIÊNG TƯ**. Khi cài đặt qua **Add-on Home Assistant**, add-on dùng ảnh khởi động công khai (`ghcr.io/tritue2011/zalo-rs-loader`, không chứa mã) và bắt buộc có **`github_token`** (chỉ đọc kho riêng `TriTue2011/zalo-rs`) ở lần chạy đầu để tải bản chạy về `/data`; sau lần đầu, token hết hạn vẫn chạy bình thường bằng bản đã lưu. Xem chi tiết tại [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md).
 
 > **Cảnh báo:** Đây là **dự án không chính thức, không liên kết, không được tài trợ hay xác nhận bởi Zalo / VNG**. Người dùng tự chịu trách nhiệm khi triển khai, cấu hình và vận hành với tài khoản của mình.
 
 ## Trạng thái hiện tại
 
 - **Xác thực & bảo mật ứng dụng:** Đăng nhập cookie `HttpOnly` (`POST /api/app/login`, `POST /api/app/logout`, `GET /api/app/status`), xác thực mật khẩu PBKDF2-SHA256 tương thích `$pbkdf2-sha256$...`, giới hạn đăng nhập sai theo IP, khóa PIN riêng tư (`423 privacy_locked`), quản lý proxy (ẩn thông tin xác thực trên API) và thu hồi phiên.
-- **Phiên Zalo & đa tài khoản:** Đăng nhập bằng mã QR (`/api/qr/new`, `/api/qr/status`), quản lý nhiều tài khoản trong cùng tiến trình (`/api/accounts`, chọn mặc định, gắn nhãn, chuyển/đăng xuất độc lập từng tài khoản).
+- **Phiên Ralo & đa tài khoản:** Đăng nhập bằng mã QR (`/api/qr/new`, `/api/qr/status`), quản lý nhiều tài khoản trong cùng tiến trình (`/api/accounts`, chọn mặc định, gắn nhãn, chuyển/đăng xuất độc lập từng tài khoản).
 - **Nhận tin & lưu trữ:** Kết nối WebSocket và hai kênh long-poll song song, lưu lịch sử tin nhắn cục bộ bằng SQLite, phát sự kiện thời gian thực qua SSE (`/api/events`) và gửi webhook HTTP cho tin nhắn, sự kiện nhóm, biểu cảm và cuộc gọi.
 - **Gửi tin, danh bạ & dịch vụ:** Gửi tin chữ, liên kết, ảnh, tệp, tin thoại (chuyển mã AAC qua FFmpeg), tra cứu danh bạ/hồ sơ và các action qua `/api/svc/<action>`.
 - **Cuộc gọi thoại & video 1-1:** Báo hiệu cuộc gọi đi/đến, truyền thông qua UDP relay/P2P với SRTP, Opus và H.264/HEVC, luồng audio `out`/`tap`/`in`, luồng video `view`/`snapshot` và cấu hình thiết bị.

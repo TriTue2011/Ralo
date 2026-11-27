@@ -43,7 +43,7 @@ permissions:
 
 env:
   MACOSX_DEPLOYMENT_TARGET: "12.0"
-  # CMake 4 (macos-latest) bỏ tương thích cmake_minimum_required < 3.5 — Opus trong audiopus_sys 0.2.2 khai 3.1 ⇒ «Configuring incomplete» (27/11).
+  # CMake 4 (macos-latest) bỏ tương thích cmake_minimum_required < 3.5 — Opus trong audiopus_sys 0.2.2 (27/11).
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
@@ -81,7 +81,7 @@ jobs:
           ')"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=zalo-rs-${VER}-macos-universal" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=ralo-${VER}-macos-universal" >> "$GITHUB_OUTPUT"
 
       - name: Cài cmake nếu thiếu (không cài opus Homebrew để liên kết tĩnh)
         run: |
@@ -196,12 +196,12 @@ jobs:
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
         run: |
           set -euo pipefail
-          NAME="zalo-rs-${VER}-macos-universal"
+          NAME="ralo-${VER}-macos-universal"
           STAGE="dist/stage/${NAME}"
           mkdir -p "$STAGE"
 
-          # 1. Đóng gói app macOS thực thụ: Zalo.app
-          APP_BUNDLE="$STAGE/Zalo.app"
+          # 1. Đóng gói app macOS thực thụ: Ralo.app
+          APP_BUNDLE="$STAGE/Ralo.app"
           mkdir -p "$APP_BUNDLE/Contents/MacOS"
           mkdir -p "$APP_BUNDLE/Contents/Resources"
 
@@ -258,9 +258,16 @@ jobs:
           # 5. Đóng gói tar.gz
           tar -C dist/stage -czf "dist/${NAME}.tar.gz" "$NAME"
 
-          # 6. Tạo DMG chứa Zalo.app và link Applications
-          hdiutil create -volname "Zalo ${VER}" -srcfolder "$STAGE" \
-            -ov -format UDZO "dist/${NAME}.dmg"
+          # 6. DMG cài đặt chuẩn macOS GIỐNG Raling (chủ máy 27/11: «Ralo dmg không cài đặt như Raling»): cửa sổ chỉ có Ralo.app bên
+          #    trái + mũi tên kéo vào Applications bên phải, icon ổ đĩa. CLI zalo-rs + README/LICENSE vẫn có trong tar.gz.
+          DMG_SRC="dist/dmg-src"; mkdir -p "$DMG_SRC"; cp -R "$APP_BUNDLE" "$DMG_SRC/"
+          brew list create-dmg >/dev/null 2>&1 || brew install create-dmg
+          create-dmg --volname "Ralo ${VER}" --window-size 560 360 --icon-size 96 \
+            --volicon deploy/macos/AppIcon.icns --icon "Ralo.app" 140 170 --app-drop-link 420 170 \
+            --no-internet-enable "dist/${NAME}.dmg" "$DMG_SRC" \
+            || create-dmg --volname "Ralo ${VER}" --window-size 560 360 --icon-size 96 \
+                 --volicon deploy/macos/AppIcon.icns --icon "Ralo.app" 140 170 --app-drop-link 420 170 \
+                 --skip-jenkins "dist/${NAME}.dmg" "$DMG_SRC"
 
           # 7. Ký số & công chứng DMG nếu có Apple Notary
           if [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_CERTIFICATE_P12" ]; then
@@ -283,7 +290,7 @@ jobs:
         with:
           name: ${{ steps.meta.outputs.artifact_name }}
           path: |
-            dist/zalo-rs-*-macos-universal.tar.gz
-            dist/zalo-rs-*-macos-universal.dmg
-            dist/zalo-rs-*-macos-universal.sha256
+            dist/ralo-*-macos-universal.tar.gz
+            dist/ralo-*-macos-universal.dmg
+            dist/ralo-*-macos-universal.sha256
           if-no-files-found: error

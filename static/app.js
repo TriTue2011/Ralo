@@ -96,7 +96,7 @@ async function api(path, method, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   // Het phien dang nhap app (hoac chua dang nhap): ve trang dang nhap.
-  // Trang /login la cong ngoai; QR Zalo nam sau no.
+  // Trang /login la cong ngoai; QR Ralo nam sau no.
   if (r.status === 401) {
     window.location.href = (window.__zIng || "") + "/login";
     throw new Error("chua_dang_nhap_app");
@@ -107,7 +107,7 @@ async function api(path, method, body) {
 // POST multipart (file/photo/voice): FormData, no JSON header.
 // Timeout bat buoc: fetch mac dinh KHONG co timeout — neu may chu
 // treo (khong tra loi), UI ket o "Dang gui..." mai ma khong bao
-// loi (loi cam 07/11). Mac dinh 90 giay > timeout Zalo 60 giay
+// loi (loi cam 07/11). Mac dinh 90 giay > timeout Ralo 60 giay
 // cua server + du phong; voice duoc goi voi timeout dai hon vi
 // server doi sang AAC truoc khi gui.
 let API_FORM_TIMEOUT_MS = 90000;
@@ -200,13 +200,13 @@ function endReasonText(detail) {
   if (m)
     return "Đã kết thúc (người dùng bấm Kết thúc; tín hiệu "
       + (m[1] === "cancel" ? "hủy" : "kết thúc")
-      + " chưa được máy chủ Zalo xác nhận: " + m[2] + ").";
+      + " chưa được máy chủ Ralo xác nhận: " + m[2] + ").";
   const m2 = detail.match(/^ring_timeout; zalo_(cancel|endcall): (.*)$/);
   if (m2)
     return "Đã hết thời gian đổ chuông (30 giây) — bên kia không "
       + "trả lời; tín hiệu "
       + (m2[1] === "cancel" ? "hủy" : "kết thúc")
-      + " chưa được máy chủ Zalo xác nhận: " + m2[2] + ".";
+      + " chưa được máy chủ Ralo xác nhận: " + m2[2] + ".";
   return detail;
 }
 function typePill(type) {
@@ -219,13 +219,13 @@ function allRows() {
   const g = (contacts.groups.rows || []).map((r) => ({ ...r, type: "group" }));
   return { f, g, all: f.concat(g) };
 }
-const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Zalo", "Nhóm Zalo"]);
+const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Ralo", "Nhóm Ralo"]);
 function isRealName(v, id) {
   const s = String(v == null ? "" : v).trim();
   return !!s && s !== String(id || "") && !NAME_PLACEHOLDERS.has(s);
 }
 function placeholderName(type, stranger) {
-  return type === "group" ? "Nhóm Zalo" : stranger ? "Người lạ" : "Người dùng Zalo";
+  return type === "group" ? "Nhóm Ralo" : stranger ? "Người lạ" : "Người dùng Ralo";
 }
 function displayName(c) {
   if (!c) return placeholderName("user", false);
@@ -337,7 +337,7 @@ function renderList() {
     li.appendChild(svc);
     if (vcall) li.appendChild(vcall);
     li.appendChild(call);
-    // Row tap opens the thread's chat (Zalo PC style); the "Goi"
+    // Row tap opens the thread's chat (Ralo PC style); the "Goi"
     // button beside it still starts a call by threadID.
     li.onclick = () => openThread(r);
     ul.appendChild(li);
@@ -358,7 +358,7 @@ function renderList() {
 // -- tin den (kenh sync) ------------------------------------------------
 // Map "threadId|type" -> {unread, last} tu /api/inbox/summary; renderList
 // dung de gan huy hieu + xem truoc tin moi nhat o thread list. Chi
-// goi API nay (khong goi Zalo): tin den do server day vao Inbox qua
+// goi API nay (khong goi Ralo): tin den do server day vao Inbox qua
 // kenh sync long-poll 99100 (xem sync_poll.py). Timer 15 giay, chi
 // ve lai list khi summary that su doi (tranh nhap nhay khi cuon/tim).
 let inboxSummary = {};
@@ -403,15 +403,15 @@ function syncNoteText(sync) {
              showRetry: true };
   }
   if (sync === "refresh_failed") {
-    return { text: "Tin nhắn đến chưa tự cập nhật — không lấy được kênh sync từ Zalo (lỗi làm mới phiên). Bấm “Thử kết nối lại”; nếu vẫn không được, đăng xuất rồi quét QR lại một lần.",
+    return { text: "Tin nhắn đến chưa tự cập nhật — không lấy được kênh sync từ Ralo (lỗi làm mới phiên). Bấm “Thử kết nối lại”; nếu vẫn không được, đăng xuất rồi quét QR lại một lần.",
              showRetry: true };
   }
   if (sync === "kicked_out") {
-    return { text: "Kênh nhận tin (sync) đã bị Zalo đá hoặc thu hồi từ xa (remote_revoked) — cần đăng nhập lại (quét QR) để nhận tin đến.",
+    return { text: "Kênh nhận tin (sync) đã bị Ralo đá hoặc thu hồi từ xa (remote_revoked) — cần đăng nhập lại (quét QR) để nhận tin đến.",
              showRetry: false };
   }
   if (sync === "auth_failed") {
-    return { text: "Phiên Zalo đã hết hạn hoặc bị từ chối (session_rejected) — cần đăng nhập lại (quét QR).",
+    return { text: "Phiên Ralo đã hết hạn hoặc bị từ chối (session_rejected) — cần đăng nhập lại (quét QR).",
              showRetry: false };
   }
   if (sync === "backoff") {
@@ -477,7 +477,7 @@ function setContactsBackoff(seconds) {
 }
 // The reload button respects the server backoff: while it lasts the
 // button is disabled and counts down — tapping it again would only
-// hammer Zalo harder (that is how the 7x burst happened). The retry
+// hammer Ralo harder (that is how the 7x burst happened). The retry
 // button in the error box follows the same rule.
 function updateReloadButton() {
   const left = backoffLeft();
@@ -505,13 +505,13 @@ function updateContactsMeta(data) {
   // rate_limited alone is stale history once the wait has passed —
   // only a live countdown (left > 0) keeps the warning up.
   if (left > 0) {
-    el.textContent = "Zalo đang giới hạn (429) — đang hiển thị danh bạ đã lưu lúc "
+    el.textContent = "Ralo đang giới hạn (429) — đang hiển thị danh bạ đã lưu lúc "
       + when + ", thử lại sau " + Math.max(left, d.retry_after_seconds || 0) + " giây.";
     el.className = "contacts-meta warn";
     return;
   }
   if (d.source === "cache-after-429") {
-    el.textContent = "Danh bạ đã lưu lúc " + when + " (Zalo vừa giới hạn, đã qua cơn).";
+    el.textContent = "Danh bạ đã lưu lúc " + when + " (Ralo vừa giới hạn, đã qua cơn).";
     el.className = "contacts-meta";
     return;
   }
@@ -553,7 +553,7 @@ async function loadMain(force) {
     return;
   }
   $("who").textContent = st.login
-    ? ("Đã đăng nhập: " + (st.phonenum || "tài khoản Zalo")) : "Chưa đăng nhập";
+    ? ("Đã đăng nhập: " + (st.phonenum || "tài khoản Ralo")) : "Chưa đăng nhập";
   // Chan khung chat phan anh dung trang thai sync that tu /api/status
   // (st.sync) — khong de text tinh "chua co" cu hien mai.
   updateSyncNote(st.sync);
@@ -568,9 +568,9 @@ async function loadMain(force) {
     const qrSt = $("qr-status");
     if (qrSt) {
       if (detail === "remote_revoked" || st.sync === "kicked_out" || (st.ws && st.ws.kicked)) {
-        qrSt.textContent = "Phiên Zalo đã bị đá hoặc đăng nhập ở nơi khác (remote_revoked). App không tự đăng nhập lại; hãy bấm “Lấy mã QR” khi sẵn sàng.";
+        qrSt.textContent = "Phiên Ralo đã bị đá hoặc đăng nhập ở nơi khác (remote_revoked). App không tự đăng nhập lại; hãy bấm “Lấy mã QR” khi sẵn sàng.";
       } else if (detail === "session_rejected" || st.sync === "auth_failed") {
-        qrSt.textContent = "Phiên Zalo đã hết hạn hoặc bị từ chối (session_rejected). Hãy bấm “Lấy mã QR” để đăng nhập lại.";
+        qrSt.textContent = "Phiên Ralo đã hết hạn hoặc bị từ chối (session_rejected). Hãy bấm “Lấy mã QR” để đăng nhập lại.";
       }
     }
     show("view-login");
@@ -932,7 +932,7 @@ function svcSpecialForm(s, cat) {
 
   if (s.status === "chat") {
     if (name === "send_card") {
-      form.appendChild(svcMk("div", "svc-reason", "Chưa hỗ trợ: app Zalo PC chưa có đường gửi danh thiếp."));
+      form.appendChild(svcMk("div", "svc-reason", "Chưa hỗ trợ: app Ralo PC chưa có đường gửi danh thiếp."));
       return { form, ui: "info" };
     }
     if (name === "send_message") {
@@ -945,7 +945,7 @@ function svcSpecialForm(s, cat) {
         add(k, { bold: "In đậm", italic: "In nghiêng", underline: "Gạch chân", heading: "Tiêu đề" }[k], svcSelect(st.toggle || [], "(mặc định)")));
       add("auto_color", "Màu cho chế độ auto", svcSelect(st.auto_color || [], "(đỏ)"));
       add("emoji", "Emoji (chèn đầu tin)", svcSelect(Object.keys(ui.emoji || {}).map((k) => [k, (ui.emoji[k] || "") + " " + k]), "(không)"));
-      add("zalo_emoji", "Emoji Zalo (mã /-heart…)", svcSelect(ui.reactions || [], "(không)"));
+      add("zalo_emoji", "Emoji Ralo (mã /-heart…)", svcSelect(ui.reactions || [], "(không)"));
       add("auto_emoji", "Tự thêm emoji", svcSelect([["true", "Bật"], ["false", "Tắt"]], "(mặc định)"));
       add("auto_emphasis", "Tự nhấn mạnh số (màu)", svcSelect(["red", "orange", "yellow", "green"], "(không)"));
       btn("Gửi", async () => {
@@ -1040,11 +1040,11 @@ function svcSpecialForm(s, cat) {
   }
   if (name === "get_login_qr") {
     btn("Lấy mã QR (đăng nhập lại)", async () => { show("view-login"); startQr(); }, true,
-        "Đăng nhập lại bằng mã QR sẽ thay phiên Zalo hiện tại. Tiếp tục?");
+        "Đăng nhập lại bằng mã QR sẽ thay phiên Ralo hiện tại. Tiếp tục?");
     return { form, ui: "button" };
   }
-  // get_proxies / add_proxy / remove_proxy: app Zalo PC chay mot tai khoan, khong co proxy
-  form.appendChild(svcMk("div", "svc-reason", "Không áp dụng: app Zalo PC chạy một tài khoản và không có proxy theo tài khoản."));
+  // get_proxies / add_proxy / remove_proxy: app Ralo PC chay mot tai khoan, khong co proxy
+  form.appendChild(svcMk("div", "svc-reason", "Không áp dụng: app Ralo PC chạy một tài khoản và không có proxy theo tài khoản."));
   return { form, ui: "info" };
 }
 
@@ -1365,7 +1365,7 @@ function openThread(row) {
 
 // -- tin den tu hien trong thread dang mo ---------------------------------
 // UI hoi /api/thread/<id>/updates moi 5 giay (chi doc Inbox o RAM,
-// khong goi Zalo — tranh 429 khi tai lai lich su lien tuc). Tin moi
+// khong goi Ralo — tranh 429 khi tai lai lich su lien tuc). Tin moi
 // duoc noi vao list da ve, dedup theo id. Roi khoi view-chat thi
 // tick tu dung (khong can hook them vao nav).
 let chatPollTimer = null;
@@ -1857,9 +1857,9 @@ async function loadThreadHistory() {
   }
 }
 
-// -- Tra loi (quote) + Thu hoi tin: nhu Zalo PC. Dung dich vu san co cua app: /api/svc/quote_message, /api/svc/undo_message. --
+// -- Tra loi (quote) + Thu hoi tin: nhu Ralo PC. Dung dich vu san co cua app: /api/svc/quote_message, /api/svc/undo_message. --
 // Chi tin CHU (kind text) moi tra loi duoc: kieu tin khac (anh, file...) can ma qmsgType rieng chua xac minh. Thu hoi can ca msgId lan
-// cliMsgId cua tin goc (co o tin da dong bo tu Zalo; tin vua gui tu day chua co thi khong hien nut — tai lai lich su de thay).
+// cliMsgId cua tin goc (co o tin da dong bo tu Ralo; tin vua gui tu day chua co thi khong hien nut — tai lai lich su de thay).
 let _replyTo = null;
 function msgRaw(m) { return (m && m.raw && typeof m.raw === "object") ? m.raw : {}; }
 function canReply(m) {
@@ -1871,7 +1871,7 @@ function canUndo(m) {
   const out = m && (m.direction === "out" || m.sender_id === "me");
   return !!(out && (m.kind || "text") !== "system" && raw.msgId && raw.cliMsgId);
 }
-// Cam xuc nhanh: bang icon cua app (services.REACTION_ICONS, khop bundle Zalo PC); 'like' da thu that, cac icon khac cung endpoint.
+// Cam xuc nhanh: bang icon cua app (services.REACTION_ICONS, khop bundle Ralo PC); 'like' da thu that, cac icon khac cung endpoint.
 const QUICK_REACTIONS = [["like", "👍"], ["heart", "❤️"], ["haha", "😆"], ["wow", "😮"], ["cry", "😢"], ["angry", "😡"]];
 function canReact(m) {
   const raw = msgRaw(m);
@@ -2012,7 +2012,7 @@ let _rendered = [];
 function chatRenderedMessages() { return _rendered; }
 // Keep the rendered list so a just-sent message can be appended
 // without refetching history (refetching group history on every
-// send would cost a Zalo call each time). Also tracks the newest
+// send would cost a Ralo call each time). Also tracks the newest
 // rendered timestamp — the /updates poll asks only for newer.
 const _renderMessagesOrig = renderMessages;
 renderMessages = function (messages) {
@@ -2027,9 +2027,9 @@ renderMessages = function (messages) {
 // -- dinh kem file/anh: phan loai + gioi han theo Node.js (zalobot) --
 // Chi jpg/jpeg/png/webp moi gui duong anh (EXT_ALBUM cua
 // utils/sendImages.js); gif/heic/bmp/svg/... gui dang tep dinh kem
-// (zca-js xep ext la vao "others"). Zalo khong nhan file rong —
+// (zca-js xep ext la vao "others"). Ralo khong nhan file rong —
 // case live 23:00 +07 (iptv-udpxy.m3u, 0 byte) truoc day gui thang
-// 0 byte sang Zalo roi khong co phan hoi hien ra.
+// 0 byte sang Ralo roi khong co phan hoi hien ra.
 const PHOTO_EXTS = ["jpg", "jpeg", "png", "webp"];
 const MAX_FILE_BYTES = 100 * 1024 * 1024; // gioi han server hien tai
 const MAX_PHOTO_BYTES = 25 * 1024 * 1024; // cap saveImage cua Node.js
@@ -2066,7 +2066,7 @@ function attachCheck(file) {
   if (!file) return "Chưa chọn file để gửi.";
   if (!file.name) return "File không có tên — hãy chọn file khác.";
   if (!file.size) {
-    return "File “" + file.name + "” rỗng (0 byte) — Zalo không nhận "
+    return "File “" + file.name + "” rỗng (0 byte) — Ralo không nhận "
       + "file rỗng, hãy chọn file khác.";
   }
   if (isPhotoFile(file) && file.size > MAX_PHOTO_BYTES) {
@@ -2232,7 +2232,7 @@ async function sendChatFiles(files) {
 }
 
 // -- ghi am: MediaRecorder cua trinh duyet (khong phai ghi am native
-// cua Zalo PC) -> gui file da ghi qua duong hai buoc (upload chunked
+// cua Ralo PC) -> gui file da ghi qua duong hai buoc (upload chunked
 // 12060/12063 + asyncfile/msg). Chrome thuong cho webm/opus —
 // server DOI SANG AAC truoc khi gui (ffmpeg, mono 16 kHz 64 kbps
 // ADTS, theo cach Node.js voiceAac.js lam).
@@ -2338,7 +2338,7 @@ async function pollQr() {
     $("qr-img").src = s.qr_image;
     $("qr-img").style.display = "";
     $("qr-wait").style.display = "none";
-    st.textContent = "Mã có hiệu lực khoảng " + (s.countdown || 90) + " giây. Quét bằng app Zalo.";
+    st.textContent = "Mã có hiệu lực khoảng " + (s.countdown || 90) + " giây. Quét bằng app Ralo.";
   }
   if (s.state === "scanned") st.textContent = "Đã quét. Chờ bạn bấm xác nhận trên điện thoại...";
   if (s.state === "done") { clearInterval(pollTimer); loadMain(); return; }
@@ -2543,7 +2543,7 @@ async function endCall() {
       { uid_to: uidTo, call_id: callId, type: callType });
     if (r && r.zalo_endcall_ok === false) {
       endNote = "Đã kết thúc cuộc gọi. "
-        + "(Máy chủ Zalo chưa xác nhận kết thúc: "
+        + "(Máy chủ Ralo chưa xác nhận kết thúc: "
         + (r.zalo_error || "?") + ")";
     }
   } catch (e) { /* poll below reconciles; the call is ended locally */ }
@@ -2951,7 +2951,7 @@ async function loadHaDevices(force) {
     const total = ["mic", "speaker", "camera"].reduce((n, k) => n + ((d[k] || []).length), 0);
     $("add-device-hint").textContent = total
       ? "Danh sách lấy từ Home Assistant (thêm thiết bị ở HA, không phải ở đây). Muốn nhập tay địa chỉ thì dùng mục «Thiết bị»."
-      : "Home Assistant chưa đẩy danh sách thiết bị xuống. Mở HA (tích hợp Zalo Call) hoặc nhập tay địa chỉ ở mục «Thiết bị».";
+      : "Home Assistant chưa đẩy danh sách thiết bị xuống. Mở HA (tích hợp Ralo Call) hoặc nhập tay địa chỉ ở mục «Thiết bị».";
   } catch (e) { /* chưa đăng nhập / mạng lỗi: giữ danh sách cũ */ }
 }
 

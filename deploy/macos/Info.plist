@@ -5,11 +5,11 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleName</key>
-    <string>Zalo</string>
+    <string>Ralo</string>
     <key>CFBundleDisplayName</key>
-    <string>Zalo</string>
+    <string>Ralo</string>
     <key>CFBundleIdentifier</key>
-    <string>com.zalo.pc.rs</string>
+    <string>io.github.tritue2011.ralo</string>
     <key>CFBundleVersion</key>
     <string>0.1.0</string>
     <key>CFBundleShortVersionString</key>
@@ -27,8 +27,8 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSCameraUsageDescription</key>
-    <string>Zalo cần quyền truy cập camera để thực hiện cuộc gọi video.</string>
+    <string>Ralo cần quyền truy cập camera để thực hiện cuộc gọi video.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Zalo cần quyền truy cập microphone để thực hiện cuộc gọi thoại và tin nhắn thoại.</string>
+    <string>Ralo cần quyền truy cập microphone để thực hiện cuộc gọi thoại và tin nhắn thoại.</string>
 </dict>
 </plist>

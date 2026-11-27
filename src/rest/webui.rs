@@ -34,6 +34,9 @@ const ASSETS: &[Asset] = &[
     asset!("/ui/wallpaper-art.js", "zalo/wallpaper-art.js", "text/javascript", Script),
     asset!("/ui/wallpaper.js", "zalo/wallpaper.js", "text/javascript", Script),
     asset!("/ui/app.js", "zalo/app.js", "text/javascript", Script),
+    asset!("/ui/img/ralo-512.png", "zalo/img/ralo-512.png", "image/png", Public),
+    asset!("/ui/img/ralo-192.png", "zalo/img/ralo-192.png", "image/png", Public),
+    asset!("/ui/img/ralo-64.png", "zalo/img/ralo-64.png", "image/png", Public),
     asset!("/app.js", "app.js", "text/javascript", Script),
     asset!("/style.css", "style.css", "text/css", Public),
     font!("ibmplexmono-400-latin.woff2"),
@@ -52,6 +55,18 @@ pub(super) fn routes() -> Router<Arc<App>> {
     ASSETS.iter().fold(Router::new(), |router, asset| router.route(asset.0, get(serve)))
         .route("/ui/{*path}", get(serve))
         .route("/fonts/{*path}", get(serve))
+        .route("/favicon.ico", get(favicon))
+}
+
+// Phục vụ /favicon.ico: PNG icon Ralo 64×64 —
+// trình duyệt gọi /favicon.ico ngay khi mở tab, không có hàm này thì 404 mỗi lần tải trang.
+async fn favicon() -> Response {
+    const PNG: &[u8] = include_bytes!("../../static/zalo/img/ralo-64.png");
+    ([(header::CONTENT_TYPE, "image/png"),
+      (header::CACHE_CONTROL, "public, max-age=86400"),
+      (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+      (header::REFERRER_POLICY, "no-referrer")],
+     axum::body::Body::from(PNG)).into_response()
 }
 
 pub(super) fn redirect_for(app: &App, location: &str) -> Response {
@@ -198,5 +213,59 @@ mod tests {
         let off = router(root.config(&[("ZALO_PC_UI", "off")]).unwrap());
         assert_eq!(fetch(&off, "/ui/app.js", "").await.status(), StatusCode::NOT_FOUND);
         assert_eq!(fetch(&off, "/", "").await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn favicon_returns_png_without_login_and_when_pin_locked() {
+        const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+        let root = crate::test_support::Fixture::new();
+        let app = router(root.config(&[]).unwrap());
+        let resp = fetch(&app, "/favicon.ico", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert!(resp.headers()[header::CACHE_CONTROL].to_str().unwrap().contains("max-age"));
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(body.starts_with(PNG_MAGIC));
+        assert_eq!(body.as_ref(), include_bytes!("../../static/zalo/img/ralo-64.png"));
+
+        let locked_app = router(root.config(&[("ZALO_PC_APP_PIN", "fake-pin")]).unwrap());
+        let cookie = super::super::tests::login_ok(&locked_app).await;
+        let locked_resp = fetch(&locked_app, "/favicon.ico", &cookie).await;
+        assert_eq!(locked_resp.status(), StatusCode::OK);
+        assert_eq!(locked_resp.headers()[header::CONTENT_TYPE], "image/png");
+        let locked_body = to_bytes(locked_resp.into_body(), usize::MAX).await.unwrap();
+        assert!(locked_body.starts_with(PNG_MAGIC));
+    }
+
+    #[tokio::test]
+    async fn ralo_icon_assets_return_png_without_login_and_when_pin_locked() {
+        const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+        let root = crate::test_support::Fixture::new();
+        let app = router(root.config(&[]).unwrap());
+
+        let resp = fetch(&app, "/ui/img/ralo-192.png", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(body.starts_with(PNG_MAGIC));
+        assert_eq!(body.as_ref(), include_bytes!("../../static/zalo/img/ralo-192.png"));
+
+        for path in ["/ui/img/ralo-64.png", "/ui/img/ralo-512.png"] {
+            let r = fetch(&app, path, "").await;
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers()[header::CONTENT_TYPE], "image/png");
+            let b = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            assert!(b.starts_with(PNG_MAGIC));
+        }
+
+        let locked_app = router(root.config(&[("ZALO_PC_APP_PIN", "fake-pin")]).unwrap());
+        let cookie = super::super::tests::login_ok(&locked_app).await;
+        let locked_resp = fetch(&locked_app, "/ui/img/ralo-192.png", &cookie).await;
+        assert_eq!(locked_resp.status(), StatusCode::OK);
+        assert_eq!(locked_resp.headers()[header::CONTENT_TYPE], "image/png");
     }
 }

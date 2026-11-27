@@ -23,6 +23,12 @@ impl Default for ZaloEndpoints {
     }
 }
 
+pub(crate) fn is_zalo_domain(url: &Url) -> bool {
+    url.domain().is_some_and(|host| ZALO_DOMAINS.iter().any(|domain| {
+        host == *domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
+    }))
+}
+
 impl ZaloEndpoints {
     pub(crate) fn with_proxy_store(mut self,path:PathBuf)->Self {self.proxy_store=Some(path);self}
     // Cùng chính sách host/port và DNS với HTTP. Chỉ test được mở ws loopback.
@@ -87,10 +93,7 @@ impl ZaloEndpoints {
         if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
             return Err(Error::BlockedUrl);
         }
-        let allowed = url.domain().is_some_and(|host| ZALO_DOMAINS.iter().any(|domain| {
-            host == *domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
-        }));
-        if allowed { Ok(()) } else { Err(Error::BlockedUrl) }
+        if is_zalo_domain(url) { Ok(()) } else { Err(Error::BlockedUrl) }
     }
 }
 
@@ -109,7 +112,7 @@ impl Resolve for ProxyDns {
     }
 }
 
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();

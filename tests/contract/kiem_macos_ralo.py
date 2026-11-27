@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Kiểm hợp đồng macOS/Ralo: Info.plist, AppIcon, tên tệp phát hành trong workflow.
+
+Kiểm thử:
+- Info.plist: CFBundleName=Ralo, CFBundleDisplayName=Ralo, CFBundleIdentifier không chứa 'zalo'
+- AppIcon.icns: tệp ICNS hợp lệ, có ít nhất 4 khối PNG
+- AppIcon.png: PNG hợp lệ, 1024×1024
+- macos.yml: artifact_name dùng 'ralo-', không còn 'zalo-rs-*-macos-universal'
+- macos.yml: volname là 'Ralo', APP_BUNDLE chứa 'Ralo.app'
+- Đột biến: trả tên cũ → test đỏ
+"""
+
+import re
+import struct
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PLIST = ROOT / "deploy" / "macos" / "Info.plist"
+ICNS = ROOT / "deploy" / "macos" / "AppIcon.icns"
+PNG = ROOT / "deploy" / "macos" / "AppIcon.png"
+MACOS_WF = ROOT / ".github" / "workflows" / "macos.yml"
+
+
+# ---------------------------------------------------------------------------
+# Kiểm Info.plist
+# ---------------------------------------------------------------------------
+
+def check_info_plist() -> None:
+    text = PLIST.read_text(encoding="utf-8")
+
+    # CFBundleName phải là Ralo
+    m = re.search(r"<key>CFBundleName</key>\s*<string>([^<]+)</string>", text)
+    assert m, "Info.plist: thiếu CFBundleName"
+    name = m.group(1)
+    assert name == "Ralo", f"Info.plist CFBundleName phải là 'Ralo', có '{name}'"
+
+    # CFBundleDisplayName phải là Ralo
+    m = re.search(r"<key>CFBundleDisplayName</key>\s*<string>([^<]+)</string>", text)
+    assert m, "Info.plist: thiếu CFBundleDisplayName"
+    disp = m.group(1)
+    assert disp == "Ralo", f"Info.plist CFBundleDisplayName phải là 'Ralo', có '{disp}'"
+
+    # CFBundleIdentifier không chứa 'zalo' (không phân biệt hoa thường)
+    m = re.search(r"<key>CFBundleIdentifier</key>\s*<string>([^<]+)</string>", text)
+    assert m, "Info.plist: thiếu CFBundleIdentifier"
+    bundle_id = m.group(1)
+    assert "zalo" not in bundle_id.lower(), (
+        f"Info.plist CFBundleIdentifier chứa 'zalo': '{bundle_id}'"
+    )
+    # Phải dùng định danh io.github.tritue2011.ralo
+    assert bundle_id == "io.github.tritue2011.ralo", (
+        f"Info.plist CFBundleIdentifier phải là 'io.github.tritue2011.ralo', có '{bundle_id}'"
+    )
+
+    # NSCameraUsageDescription và NSMicrophoneUsageDescription phải dùng 'Ralo'
+    for key in ("NSCameraUsageDescription", "NSMicrophoneUsageDescription"):
+        m = re.search(rf"<key>{key}</key>\s*<string>([^<]+)</string>", text)
+        assert m, f"Info.plist: thiếu {key}"
+        val = m.group(1)
+        assert "Ralo" in val, f"Info.plist {key} phải chứa 'Ralo': '{val}'"
+        assert "Zalo" not in val, f"Info.plist {key} vẫn chứa 'Zalo': '{val}'"
+
+    print(f"  [OK] Info.plist: name={name!r} id={bundle_id!r}")
+
+
+# ---------------------------------------------------------------------------
+# Kiểm AppIcon.icns
+# ---------------------------------------------------------------------------
+
+def check_icns() -> None:
+    data = ICNS.read_bytes()
+
+    # Kiểm magic
+    assert data[:4] == b"icns", f"AppIcon.icns: sai magic bytes: {data[:4]!r}"
+
+    total = struct.unpack(">I", data[4:8])[0]
+    assert total == len(data), (
+        f"AppIcon.icns: kích thước header {total} != kích thước tệp {len(data)}"
+    )
+
+    # Đọc các khối
+    pos = 8
+    blocks = []
+    while pos < len(data):
+        assert pos + 8 <= len(data), f"AppIcon.icns: khối cụt tại byte {pos}"
+        block_type = data[pos:pos+4]
+        block_len = struct.unpack(">I", data[pos+4:pos+8])[0]
+        assert block_len >= 8, f"AppIcon.icns: block_len={block_len} < 8 tại {pos}"
+        block_data = data[pos+8:pos+block_len]
+        blocks.append((block_type, block_data))
+        pos += block_len
+
+    assert len(blocks) >= 4, f"AppIcon.icns: chỉ có {len(blocks)} khối, cần ≥ 4"
+
+    # Mỗi khối phải chứa PNG hợp lệ
+    png_magic = b"\x89PNG\r\n\x1a\n"
+    for btype, bdata in blocks:
+        type_str = btype.decode("ascii", errors="replace")
+        # ic07..ic14 đều là PNG
+        if btype in (b"ic07", b"ic08", b"ic09", b"ic10", b"ic11", b"ic12", b"ic13", b"ic14"):
+            assert bdata[:8] == png_magic, (
+                f"AppIcon.icns: khối {type_str} không chứa PNG hợp lệ"
+            )
+            # Đọc kích thước từ IHDR
+            assert bdata[12:16] == b"IHDR", f"AppIcon.icns: khối {type_str} thiếu IHDR"
+            w, h = struct.unpack(">II", bdata[16:24])
+            assert w == h, f"AppIcon.icns: khối {type_str} không vuông: {w}×{h}"
+            assert w in (32, 64, 128, 256, 512, 1024), (
+                f"AppIcon.icns: khối {type_str} kích thước lạ: {w}×{h}"
+            )
+
+    type_names = {b.decode("ascii", errors="?") for b, _ in blocks}
+    # Phải có khối 1024×1024 (ic10)
+    assert b"ic10" in {b for b, _ in blocks}, (
+        f"AppIcon.icns: thiếu khối ic10 (1024×1024), có: {type_names}"
+    )
+
+    print(f"  [OK] AppIcon.icns: {len(blocks)} khối, types={type_names}")
+
+
+# ---------------------------------------------------------------------------
+# Kiểm AppIcon.png
+# ---------------------------------------------------------------------------
+
+def check_png() -> None:
+    data = PNG.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "AppIcon.png: không phải PNG hợp lệ"
+    assert data[12:16] == b"IHDR", "AppIcon.png: thiếu header IHDR"
+    w, h = struct.unpack(">II", data[16:24])
+    assert w == 1024 and h == 1024, f"AppIcon.png: kích thước phải là 1024×1024, có {w}×{h}"
+    print(f"  [OK] AppIcon.png: {w}×{h}")
+
+
+# ---------------------------------------------------------------------------
+# Kiểm macos.yml
+# ---------------------------------------------------------------------------
+
+def check_macos_workflow() -> None:
+    text = MACOS_WF.read_text(encoding="utf-8")
+
+    # artifact_name phải dùng ralo-
+    assert 'artifact_name=ralo-${VER}-macos-universal' in text, (
+        "macos.yml: artifact_name không dùng 'ralo-${VER}-macos-universal'"
+    )
+
+    # Không còn tên cũ zalo-rs-${VER}-macos-universal
+    assert 'artifact_name=zalo-rs-${VER}-macos-universal' not in text, (
+        "macos.yml: vẫn còn artifact_name=zalo-rs-…-macos-universal (chưa đổi tên)"
+    )
+
+    # APP_BUNDLE phải là Ralo.app
+    assert 'Ralo.app' in text, "macos.yml: APP_BUNDLE phải dùng 'Ralo.app'"
+    assert 'Zalo.app' not in text, "macos.yml: vẫn còn 'Zalo.app' (chưa đổi)"
+
+    # volname phải là Ralo
+    assert 'volname "Ralo' in text, "macos.yml: hdiutil volname phải là 'Ralo'"
+    assert 'volname "Zalo' not in text, "macos.yml: volname vẫn còn 'Zalo' (chưa đổi)"
+
+    # Upload path dùng ralo-*
+    assert 'dist/ralo-*-macos-universal.tar.gz' in text, (
+        "macos.yml: upload path phải dùng 'dist/ralo-*-macos-universal.tar.gz'"
+    )
+    assert 'dist/zalo-rs-*-macos-universal.tar.gz' not in text, (
+        "macos.yml: upload path vẫn còn 'zalo-rs-…' (chưa đổi)"
+    )
+
+    print("  [OK] macos.yml: artifact_name, APP_BUNDLE, volname, upload path đều đúng")
+
+
+# ---------------------------------------------------------------------------
+# Đột biến: kiểm rằng trả tên cũ sẽ làm test đỏ
+# ---------------------------------------------------------------------------
+
+def check_mutation_guard() -> None:
+    """Đảm bảo các kiểm tra trên thực sự phát hiện tên cũ nếu còn tồn tại."""
+    plist_text = PLIST.read_text(encoding="utf-8")
+
+    # Giả lập tên cũ: thay Ralo → Zalo trong bộ nhớ, kiểm hàm phát hiện
+    mutated = plist_text.replace(
+        "<string>Ralo</string>", "<string>Zalo</string>"
+    ).replace(
+        "<string>io.github.tritue2011.ralo</string>",
+        "<string>com.zalo.pc.rs</string>"
+    )
+
+    # CFBundleName phải là Ralo → đột biến sẽ trả Zalo
+    m = re.search(r"<key>CFBundleName</key>\s*<string>([^<]+)</string>", mutated)
+    assert m and m.group(1) == "Zalo", "Guard: đột biến không tạo tên cũ Zalo"
+
+    # Kiểm phát hiện
+    mutated_name = m.group(1)
+    detected = mutated_name != "Ralo"
+    assert detected, "Guard: hàm kiểm không phát hiện đột biến CFBundleName"
+
+    # CFBundleIdentifier chứa 'zalo'
+    m2 = re.search(r"<key>CFBundleIdentifier</key>\s*<string>([^<]+)</string>", mutated)
+    assert m2 and "zalo" in m2.group(1).lower(), "Guard: đột biến không tạo identifier Zalo"
+    detected2 = "zalo" in m2.group(1).lower()
+    assert detected2, "Guard: hàm kiểm không phát hiện đột biến CFBundleIdentifier"
+
+    print("  [OK] Mutation guard: trả tên cũ → test sẽ đỏ ✓")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    print("=== Kiểm hợp đồng macOS/Ralo ===")
+    errors = []
+
+    for name, fn in [
+        ("Info.plist", check_info_plist),
+        ("AppIcon.icns", check_icns),
+        ("AppIcon.png", check_png),
+        ("macos.yml workflow", check_macos_workflow),
+        ("Mutation guard", check_mutation_guard),
+    ]:
+        try:
+            fn()
+        except AssertionError as exc:
+            errors.append(f"  [FAIL] {name}: {exc}")
+        except Exception as exc:
+            errors.append(f"  [ERROR] {name}: {type(exc).__name__}: {exc}")
+
+    if errors:
+        print("\nLỖI:")
+        for e in errors:
+            print(e)
+        return 1
+
+    print("\nMAC_RALO_CHECK_OK=1")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

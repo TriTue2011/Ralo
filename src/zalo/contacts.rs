@@ -8,11 +8,13 @@ pub mod profile_names;
 pub use profile_names::{FILENAME as PROFILE_NAMES_FILE, ProfileNames, find_name as find_profile_name};
 
 pub const PLACEHOLDER_STRANGER: &str = "Người lạ";
-pub const PLACEHOLDER_USER: &str = "Người dùng Zalo";
-pub const PLACEHOLDER_GROUP: &str = "Nhóm Zalo";
+pub const PLACEHOLDER_USER: &str = "Người dùng Ralo";
+pub const PLACEHOLDER_GROUP: &str = "Nhóm Ralo";
+/// Tên giữ chỗ CŨ (trước khi đổi tên Ralo 27/11) còn trong DB — vẫn coi là «chưa biết tên» để được làm mới.
+const LEGACY_PLACEHOLDERS: [&str; 2] = ["Người dùng Zalo", "Nhóm Zalo"];
 
 pub fn is_placeholder_name(name: &str) -> bool {
-    matches!(name.trim(), "" | "Tôi" | PLACEHOLDER_STRANGER | PLACEHOLDER_USER | PLACEHOLDER_GROUP)
+    matches!(name.trim(), "" | "Tôi" | PLACEHOLDER_STRANGER | PLACEHOLDER_USER | PLACEHOLDER_GROUP) || LEGACY_PLACEHOLDERS.contains(&name.trim())
 }
 
 pub fn is_valid_display_name(name: &str, id: &str) -> bool {
@@ -35,6 +37,7 @@ struct Cache { data:Option<Value>,at:Option<Instant>,fetched:u64,init:bool,retry
 #[derive(Default)]
 struct BookInner {
     ready: bool,
+    synced_at: f64,
     friends: std::collections::HashMap<String, String>,
     groups: std::collections::HashMap<String, String>,
     profiles: std::collections::HashMap<String, String>,
@@ -91,6 +94,7 @@ impl ContactBook {
         }
         let mut inner = self.0.write().unwrap();
         inner.ready = true;
+        inner.synced_at = crate::auth::now();
         inner.friends = friends;
         inner.groups = groups;
         for (mid, mname) in top_member_names {
@@ -125,6 +129,30 @@ impl ContactBook {
         let inner = self.0.read().unwrap();
         if !inner.ready { return None; }
         Some(inner.friends.keys().cloned().collect())
+    }
+
+    pub fn synced_at(&self) -> f64 { self.0.read().unwrap().synced_at }
+
+    pub fn has_group(&self, id: &str) -> bool { self.0.read().unwrap().groups.contains_key(id) }
+
+    pub fn remove_group(&self, id: &str) {
+        self.0.write().unwrap().groups.remove(id);
+    }
+
+    pub fn add_group(&self, id: &str, name: &str) {
+        if id.is_empty() { return; }
+        let mut inner = self.0.write().unwrap();
+        if !inner.ready { return; }
+        let entry = inner.groups.entry(id.to_owned()).or_default();
+        if is_valid_display_name(name, id) {
+            *entry = name.trim().to_owned();
+        }
+    }
+
+    pub fn group_ids(&self) -> Option<std::collections::HashSet<String>> {
+        let inner = self.0.read().unwrap();
+        if !inner.ready { return None; }
+        Some(inner.groups.keys().cloned().collect())
     }
 
     pub fn has_known_name(&self, kind: &str, id: &str) -> bool {

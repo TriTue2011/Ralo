@@ -6,7 +6,7 @@
   var RECENT_KEY = "emoji-recent", RECENT_MAX = 32, COLS = 8;
   var strip = function (s) { return String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/đ/g, "d"); };
   function data() { return (global.EmojiData && global.EmojiData.categories) || []; }
-  // Kho lưu «dùng gần đây» cắm được: mặc định localStorage (Zalo); Tele cắm kho dùng cookie (Tele cấm localStorage). get()→chuỗi JSON|null, set(chuỗi JSON).
+  // Kho lưu «dùng gần đây» cắm được: mặc định localStorage (Ralo); Tele cắm kho dùng cookie (Tele cấm localStorage). get()→chuỗi JSON|null, set(chuỗi JSON).
   var store = {
     get: function () { try { return localStorage.getItem(RECENT_KEY); } catch (e) { return null; } },
     set: function (v) { try { localStorage.setItem(RECENT_KEY, v); } catch (e) { /* riêng tư */ } }

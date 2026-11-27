@@ -6,6 +6,267 @@ pub fn parsed(value: &Value) -> Value {
     value.as_str().and_then(|s|serde_json::from_str(s).ok()).unwrap_or_else(||value.clone())
 }
 
+fn normalize_group_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('g')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn seen_array_or_obj(val: &Value) -> Vec<Value> {
+    let v = parsed(val);
+    if let Some(arr) = v.as_array() {
+        arr.iter().filter(|x| x.is_object()).cloned().collect()
+    } else if v.is_object() {
+        vec![v]
+    } else {
+        Vec::new()
+    }
+}
+
+fn extract_self_seen_item(
+    item: &Value,
+    default_kind: &str,
+    own: &str,
+    explicit_self: bool,
+) -> Option<(String, String, Option<f64>, Option<String>)> {
+    if !item.is_object() || own.is_empty() {
+        return None;
+    }
+    let has_group_field = !first(item, &["groupId", "group_id", "grid"]).is_empty()
+        || item["isGroup"] == 1
+        || item["isGroup"] == true
+        || item["threadType"] == 1
+        || item["threadType"] == "group"
+        || item["type"] == "group";
+    let kind = if default_kind == "group" || has_group_field { "group" } else { "user" };
+
+    let mut seen_uids = Vec::new();
+    for key in ["seenUids", "uids"] {
+        if let Some(arr) = item[key].as_array() {
+            for v in arr {
+                let u = text(v);
+                if !u.is_empty() {
+                    seen_uids.push(u);
+                }
+            }
+        }
+    }
+    let actor = if explicit_self {
+        first(item, &["uidFrom", "seenUid", "fromUid", "actor"])
+    } else {
+        first(item, &["uidFrom", "seenUid", "fromUid", "actor", "uid"])
+    };
+    let is_self_flag = item["isSelf"] == true || item["is_self"] == true || item["isSelf"] == 1;
+    let is_self = if !seen_uids.is_empty() {
+        seen_uids.iter().any(|u| u == own || u == "0")
+    } else if is_self_flag {
+        true
+    } else if explicit_self {
+        actor.is_empty() || actor == own || actor == "0"
+    } else {
+        !actor.is_empty() && (actor == own || actor == "0")
+    };
+    if !is_self {
+        return None;
+    }
+
+    let thread_id = if kind == "group" {
+        normalize_group_id(&first(item, &["groupId", "group_id", "grid", "idTo", "threadId", "thread_id", "id"]))
+    } else {
+        ["idTo", "threadId", "thread_id", "senderId", "destId", "toUid", "id", "uid"]
+            .iter()
+            .map(|k| text(&item[*k]))
+            .find(|v| !v.is_empty() && v != "0" && v != own)
+            .unwrap_or_default()
+    };
+    if thread_id.is_empty() || thread_id == "0" {
+        return None;
+    }
+
+    let ts = first(item, &["ts", "seenTime", "lastSeenTs", "timestamp", "time"])
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0);
+    let msg_id = first(item, &["realMsgId", "globalMsgId", "msgId", "msg_id"]);
+    let msg_id = if msg_id.is_empty() { None } else { Some(msg_id) };
+    Some((kind.to_owned(), thread_id, ts, msg_id))
+}
+
+/// Trích các sự kiện «đã đọc ở thiết bị khác» của chính tài khoản `own` từ gói WS/poll Zalo.
+/// Chỉ trả về khi chính mình là người đọc (`seenUids` chứa `own`, `uidFrom == own|"0"`, hoặc gói sync `mark_read` riêng),
+/// KHÔNG bao giờ xoá số chưa đọc khi đối phương đọc tin của mình.
+pub fn self_seen_events(data: &Value, own: &str) -> Vec<(String, String, Option<f64>, Option<String>)> {
+    if own.is_empty() || !data.is_object() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_unique = |entry: (String, String, Option<f64>, Option<String>)| {
+        if !out.iter().any(|e: &(String, String, Option<f64>, Option<String>)| e.0 == entry.0 && e.1 == entry.1 && e.2 == entry.2 && e.3 == entry.3) {
+            out.push(entry);
+        }
+    };
+
+    if let Some(ws_cmd) = data["_ws_cmd"].as_u64()
+        && matches!(ws_cmd, 502 | 522)
+    {
+        let sub = data["_ws_sub"].as_u64();
+        if sub == Some(2) {
+            let default_kind = if ws_cmd == 522 { "group" } else { "user" };
+            let mut candidates = Vec::new();
+            for key in ["data", "items", "seen", "seenMsgs", "groupSeenMsgs"] {
+                candidates.extend(seen_array_or_obj(&data[key]));
+            }
+            if candidates.is_empty() {
+                candidates.push(data.clone());
+            }
+            for item in candidates {
+                if let Some(entry) = extract_self_seen_item(&item, default_kind, own, false) {
+                    push_unique(entry);
+                }
+            }
+        }
+    }
+
+    for (keys, default_kind) in [
+        (&["seenMsgs", "seen", "userSeen", "seenUsers"][..], "user"),
+        (&["groupSeenMsgs", "seenGroups", "groupSeen"][..], "group"),
+    ] {
+        for key in keys {
+            for item in seen_array_or_obj(&data[key]) {
+                if let Some(entry) = extract_self_seen_item(&item, default_kind, own, false) {
+                    push_unique(entry);
+                }
+            }
+        }
+    }
+
+    for ctrl in data["controls"].as_array().into_iter().flatten() {
+        let content = &ctrl["content"];
+        let act_type = first(content, &["act_type", "type"]).to_ascii_lowercase();
+        let inner = parsed(&content["data"]);
+        let act = {
+            let a = first(&inner, &["act", "type", "action"]);
+            if a.is_empty() { first(content, &["act", "type", "action"]) } else { a }
+        }
+        .to_ascii_lowercase();
+
+        if matches!(act_type.as_str(), "seen" | "mark_seen" | "mark_read" | "read" | "seen_msg" | "read_msg") {
+            let items = if inner.is_array() {
+                seen_array_or_obj(&inner)
+            } else if inner["data"].is_array() {
+                seen_array_or_obj(&inner["data"])
+            } else {
+                vec![inner.clone()]
+            };
+            for item in items {
+                if let Some(entry) = extract_self_seen_item(&item, "user", own, true) {
+                    push_unique(entry);
+                }
+            }
+        } else if act_type == "message" && matches!(act.as_str(), "seen" | "mark_seen" | "mark_read" | "read" | "seen_msg") {
+            for item in seen_array_or_obj(&inner) {
+                if let Some(entry) = extract_self_seen_item(&item, "user", own, false) {
+                    push_unique(entry);
+                }
+            }
+        } else if act_type == "group" && matches!(act.as_str(), "seen" | "mark_seen" | "mark_read") {
+            for item in seen_array_or_obj(&inner) {
+                if let Some(entry) = extract_self_seen_item(&item, "group", own, false) {
+                    push_unique(entry);
+                }
+            }
+        } else if matches!(act_type.as_str(), "convers" | "conversation")
+            && (matches!(act.as_str(), "mark_read" | "read" | "seen" | "clear_unread")
+                || inner["isUnread"] == 0
+                || inner["unread"] == 0)
+        {
+            for (k, def_kind) in [("convsUser", "user"), ("convsGroup", "group")] {
+                for item in seen_array_or_obj(&inner[k]) {
+                    if let Some(entry) = extract_self_seen_item(&item, def_kind, own, true) {
+                        push_unique(entry);
+                    }
+                }
+            }
+            if inner["convsUser"].is_null() && inner["convsGroup"].is_null() {
+                if let Some(entry) = extract_self_seen_item(&inner, "user", own, true) {
+                    push_unique(entry);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn group_members_contain(inner: &Value, own: &str) -> bool {
+    for key in ["updateMembers", "members", "memberIds", "uids"] {
+        if let Some(arr) = inner[key].as_array() {
+            for m in arr {
+                let id = if m.is_object() {
+                    first(m, &["id", "uid", "userId"])
+                } else {
+                    text(m)
+                };
+                if id == own {
+                    return true;
+                }
+            }
+        }
+    }
+    for key in ["memberId", "uid", "targetId", "removedUid"] {
+        if text(&inner[key]) == own {
+            return true;
+        }
+    }
+    false
+}
+
+/// Kiểm tra một sự kiện nhóm có nghĩa là chính tài khoản `own` rời nhóm / bị xoá / nhóm giải tán (`"left"`) hay vừa vào nhóm (`"joined"`).
+pub fn self_group_membership(act: &str, inner: &Value, own: &str) -> Option<&'static str> {
+    if own.is_empty() {
+        return None;
+    }
+    let act_norm = act.trim().to_ascii_lowercase();
+    let has_member_list = ["updateMembers", "members", "memberIds", "uids"]
+        .iter()
+        .any(|k| inner[k].as_array().is_some_and(|a| !a.is_empty()));
+    let actor_is_self = ["sourceId", "actorId", "uidFrom", "creatorId"]
+        .iter()
+        .any(|k| {
+            let v = text(&inner[k]);
+            !v.is_empty() && (v == own || v == "0")
+        });
+    match act_norm.as_str() {
+        "destroy" | "disperse" | "disperse_group" | "delete" | "dissolve" | "group_disperse" => Some("left"),
+        "leave" | "leave_group" | "out_group" | "member_leave" => {
+            if group_members_contain(inner, own) || (!has_member_list && actor_is_self) {
+                Some("left")
+            } else {
+                None
+            }
+        }
+        "remove_member" | "kick" | "kick_member" | "remove_user" | "remove_mem" | "block_member" | "add_block_member" => {
+            if group_members_contain(inner, own) {
+                Some("left")
+            } else {
+                None
+            }
+        }
+        "join" | "add_member" | "join_request" => {
+            if group_members_contain(inner, own) || (!has_member_list && actor_is_self) {
+                Some("joined")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Chữ giữ chỗ của tin hệ thống (chat.py `_PLACEHOLDER_TEXT`).
 fn placeholder_text(msg_type: &str) -> Option<&'static str> {
     match msg_type { "chat.sticker" => Some("[Sticker]"), "chat.undo" => Some("Một tin nhắn đã được thu hồi"), _ => None }
@@ -205,11 +466,17 @@ impl Ingress {
     pub async fn handle_from(&self,data: Value, via: &str) -> Result<usize,store::Error> {
         self.files.handle(&data);
         let call_service=self.call_service.lock().unwrap().clone();
-        if let Some(service)=call_service { service.handle_batch_from(&data, via); }
+        if let Some(service)=&call_service { service.handle_batch_from(&data, via); }
         let _gate=self.gate.lock().await;
         let book=self.contacts.lock().unwrap().clone();
         let mut count=0;
         for mut msg in messages(&data,&self.own) {
+            if let Some(service)=&call_service
+                && msg["call_record"].is_object()
+                && let Some(cid)=msg["call_record"]["call_id"].as_str().and_then(|s|s.trim().parse::<u32>().ok()).filter(|id|*id>0)
+            {
+                service.handle_call_record(cid, msg["call_record"]["missed"] == true);
+            }
             if msg["is_self"] != true {
                 let sid = text(&msg["sender_id"]);
                 let cur_name = text(&msg["sender_name"]);
@@ -238,6 +505,12 @@ impl Ingress {
             if !changed.is_empty(){self.events.publish_for(&self.own,json!({"type":if msg["raw"]["msgType"]=="chat.delete"{"delete"}else{"recall"},"thread_type":kind,"thread_id":thread,"msg_ids":changed,"at":auth::now()}));}
             if !fresh { continue; }
             count+=1;
+            if msg["is_self"] == true {
+                let store=self.store.clone();let k=kind.clone();let t=thread.clone();let ts=msg["time"].as_f64();
+                if let Ok(Ok((true, remaining))) = tokio::task::spawn_blocking(move || store.mark_read_up_to(&k, &t, ts, None)).await {
+                    self.events.publish_for(&self.own, json!({"type":"mark_seen","thread_type":kind,"thread_id":thread,"unread":remaining,"at":auth::now()}));
+                }
+            }
             // Chủ đề mới của hội thoại: tải ảnh (chỉ từ máy chủ ảnh Zalo) và đặt làm hình nền, rồi báo trình duyệt tải lại hình nền ngay.
             if msg["theme"].is_object() {
                 let (dir,events,own,k,t,info)=(self.store.dir().to_path_buf(),self.events.clone(),self.own.clone(),kind.clone(),thread.clone(),msg["theme"].clone());
@@ -272,6 +545,7 @@ impl Ingress {
             }
         }
         if count>0 { eprintln!("[tin] {} nhận {count} tin mới (tài khoản {})", auth::now() as u64, self.own); }
+        let mut group_items: Vec<(Value, Value)> = Vec::new();
         for ctrl in data["controls"].as_array().into_iter().flatten() {
             let content=&ctrl["content"];
             if content["act_type"] == "voice2text" {
@@ -286,12 +560,61 @@ impl Ingress {
                 continue;
             }
             if content["act_type"]!="group" { continue; }
-            let inner=parsed(&content["data"]);
-            let group=first(&inner,&["groupId","group_id","idTo"]); let group=if group.is_empty(){first(content,&["groupId","group_id","idTo"])}else{group};
-            let act=first(&inner,&["act","type"]); let act=if act.is_empty(){first(content,&["act","type"])}else{act};
+            group_items.push((parsed(&content["data"]), content.clone()));
+        }
+        if data["_ws_cmd"].as_u64() == Some(603) {
+            for key in ["groupEvents", "items", "data"] {
+                for item in seen_array_or_obj(&data[key]) {
+                    let inner = if item["data"].is_object() || item["data"].is_string() { parsed(&item["data"]) } else { item.clone() };
+                    group_items.push((inner, item));
+                }
+            }
+            if group_items.is_empty() {
+                group_items.push((data.clone(), data.clone()));
+            }
+        }
+        for (inner, content) in group_items {
+            let group=first(&inner,&["groupId","group_id","grid","idTo"]); let group=if group.is_empty(){first(&content,&["groupId","group_id","grid","idTo"])}else{group};
+            let act=first(&inner,&["act","type"]); let act=if act.is_empty(){first(&content,&["act","type"])}else{act};
             if group.is_empty() || act.is_empty(){continue;}
-            let event=json!({"threadId":group,"group_id":group,"type":act,"act":act,"data":if inner.is_object(){inner}else{content.clone()}});
+            let group=normalize_group_id(&group);
+            let event=json!({"threadId":group,"group_id":group,"type":act,"act":act,"data":if inner.is_object(){inner.clone()}else{content.clone()}});
             self.control_event("group_event",&event,json!({"event":"group_event","type":format!("group_event.{act}"),"thread_id":group,"group_event":event}));
+            match self_group_membership(&act, &inner, &self.own) {
+                Some("left") => {
+                    let store = self.store.clone();
+                    let g = group.clone();
+                    let _ = tokio::task::spawn_blocking(move || store.mark_group_left(&g)).await;
+                    if let Some(b) = &book { b.remove_group(&group); }
+                    let rkey = format!("thread_removed:group:{group}:{act}");
+                    if !self.known(&rkey) {
+                        self.remember(rkey);
+                        self.events.publish_for(&self.own, json!({"type":"thread_removed","thread_type":"group","thread_id":group,"reason":act,"at":auth::now()}));
+                    }
+                }
+                Some("joined") => {
+                    let store = self.store.clone();
+                    let g = group.clone();
+                    let _ = tokio::task::spawn_blocking(move || store.unmark_group_left(&g)).await;
+                    if let Some(b) = &book { b.add_group(&group, &first(&inner, &["groupName", "name"])); }
+                }
+                _ => {}
+            }
+        }
+        for (kind, thread, ts, msg_id) in self_seen_events(&data, &self.own) {
+            let skey = format!("self_seen:{kind}:{thread}:{ts:?}:{msg_id:?}");
+            if self.known(&skey) { continue; }
+            self.remember(skey);
+            let store = self.store.clone();
+            let k = kind.clone();
+            let t = thread.clone();
+            let mid = msg_id.clone();
+            let (changed, remaining) = tokio::task::spawn_blocking(move || store.mark_read_up_to(&k, &t, ts, mid.as_deref()))
+                .await
+                .map_err(|_| store::Error::Database)??;
+            if changed {
+                self.events.publish_for(&self.own, json!({"type":"mark_seen","thread_type":kind,"thread_id":thread,"unread":remaining,"at":auth::now()}));
+            }
         }
         let mut reactions = Vec::new();
         for key in ["reactions","reacts","reactGroups"] {
@@ -499,7 +822,7 @@ mod tests {
 
         let payloads = received.lock().unwrap();
         assert_eq!(payloads[0]["contact_status"], "unknown");
-        assert_eq!(payloads[0]["sender_name"], "Người dùng Zalo");
+        assert_eq!(payloads[0]["sender_name"], "Người dùng Ralo");
         assert_eq!(payloads[1]["contact_status"], "friend");
         assert_eq!(payloads[1]["sender_name"], "Ban Be A");
         assert_eq!(payloads[2]["contact_status"], "stranger");
@@ -534,5 +857,121 @@ mod tests {
         assert_eq!(rec1.0, "user");
         assert_eq!(rec1.1, "sender1");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn phone_seen_events_and_self_reply_clear_unread_and_emit_mark_seen_while_peer_seen_does_not() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let sub = hub.subscribe(None).unwrap();
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "fake-own".into());
+
+        // Có 2 tin chưa đọc ở 1-1 peer-1, 2 tin ở nhóm grp-1, và 1 tin ở peer-2
+        ingress.handle(json!({
+            "msgs": [
+                {"msgId":"u1","uidFrom":"peer-1","idTo":"fake-own","content":"a","ts":1700000001000i64},
+                {"msgId":"u2","uidFrom":"peer-1","idTo":"fake-own","content":"b","ts":1700000002000i64},
+                {"msgId":"p1","uidFrom":"peer-2","idTo":"fake-own","content":"c","ts":1700000003000i64}
+            ],
+            "groupMsgs": [
+                {"msgId":"g1","uidFrom":"peer-1","idTo":"grp-1","content":"ga","ts":1700000004000i64},
+                {"msgId":"g2","uidFrom":"peer-2","idTo":"grp-1","content":"gb","ts":1700000005000i64}
+            ]
+        })).await.unwrap();
+        for _ in 0..5 { assert_eq!(sub.next().await["type"], "message"); }
+
+        // 1) Đối phương đọc tin của mình -> KHÔNG được hạ unread của mình
+        ingress.handle(json!({
+            "_ws_cmd": 502, "_ws_sub": 2,
+            "items": [{"uidFrom": "peer-1", "idTo": "fake-own", "seenUids": ["peer-1"], "ts": 1700000009000i64}],
+            "groupSeenMsgs": [{"groupId": "grp-1", "seenUids": ["peer-2"], "ts": 1700000009000i64}]
+        })).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
+        let unread_of = |tid: &str| store.threads().unwrap().into_iter().find(|t| t["thread_id"] == tid).unwrap()["unread"].as_u64().unwrap();
+        assert_eq!((unread_of("peer-1"), unread_of("grp-1"), unread_of("peer-2")), (2, 2, 1));
+
+        // 2) Chính mình xem trên điện thoại (WS 502/2 & 522/2) -> hạ reads + unread + phát SSE mark_seen
+        ingress.handle(json!({
+            "_ws_cmd": 502, "_ws_sub": 2,
+            "items": [{"idTo": "peer-1", "seenUids": ["fake-own"], "ts": 1700000002000i64}]
+        })).await.unwrap();
+        let ev1 = sub.next().await;
+        assert_eq!((ev1["type"].as_str(), ev1["thread_type"].as_str(), ev1["thread_id"].as_str(), ev1["unread"].as_u64()),
+            (Some("mark_seen"), Some("user"), Some("peer-1"), Some(0)));
+
+        ingress.handle(json!({
+            "_ws_cmd": 522, "_ws_sub": 2,
+            "groupId": "grp-1", "seenUids": ["fake-own"], "ts": 1700000005000i64
+        })).await.unwrap();
+        let ev2 = sub.next().await;
+        assert_eq!((ev2["type"].as_str(), ev2["thread_type"].as_str(), ev2["thread_id"].as_str(), ev2["unread"].as_u64()),
+            (Some("mark_seen"), Some("group"), Some("grp-1"), Some(0)));
+
+        // 3) Chính mình nhắn trả lời từ điện thoại ở peer-2 -> tự đánh dấu đã đọc tin cũ của peer-2
+        ingress.handle(json!({
+            "msgs": [{"msgId":"p-self","uidFrom":"fake-own","idTo":"peer-2","content":"ok","ts":1700000006000i64}]
+        })).await.unwrap();
+        let ev3a = sub.next().await;
+        let ev3b = sub.next().await;
+        let types = [ev3a["type"].as_str().unwrap(), ev3b["type"].as_str().unwrap()];
+        assert!(types.contains(&"mark_seen") && types.contains(&"message"), "{types:?}");
+        assert_eq!((unread_of("peer-1"), unread_of("grp-1"), unread_of("peer-2")), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn group_leave_remove_and_disperse_hide_group_keep_db_messages_and_emit_thread_removed() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let sub = hub.subscribe(None).unwrap();
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "fake-own".into());
+        let book = Arc::new(ContactBook::default());
+        book.update_contacts(&json!({
+            "friends": {"rows": []},
+            "groups": {"rows": [{"id": "7207174697869896661", "name": "Nhóm Zalo"}]}
+        }));
+        ingress.set_contacts(book.clone());
+
+        ingress.handle(json!({
+            "groupMsgs": [
+                {"msgId":"m1","uidFrom":"peer-1","idTo":"7207174697869896661","content":"tin cu 1","ts":1700000001000i64},
+                {"msgId":"m2","uidFrom":"peer-1","idTo":"7207174697869896661","content":"tin cu 2","ts":1700000002000i64}
+            ]
+        })).await.unwrap();
+        assert_eq!(sub.next().await["type"], "message");
+        assert_eq!(sub.next().await["type"], "message");
+
+        // Thành viên khác rời nhóm -> nhóm vẫn còn trong danh sách
+        ingress.handle(json!({
+            "controls": [{"content": {"act_type": "group", "data": json!({"groupId":"7207174697869896661","act":"leave","updateMembers":[{"id":"peer-1"}]}).to_string()}}]
+        })).await.unwrap();
+        assert_eq!(sub.next().await["type"], "group_event");
+        assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
+        assert!(store.threads().unwrap().iter().any(|t| t["thread_id"] == "7207174697869896661"));
+
+        // Chính mình bị xoá khỏi nhóm (remove_member) -> ẩn khỏi danh sách, KHÔNG xoá DB tin cũ, phát SSE thread_removed
+        ingress.handle(json!({
+            "controls": [{"content": {"act_type": "group", "data": json!({"groupId":"g7207174697869896661","act":"remove_member","updateMembers":[{"id":"fake-own"}]}).to_string()}}]
+        })).await.unwrap();
+        let e1 = sub.next().await;
+        let e2 = sub.next().await;
+        let removed = if e1["type"] == "thread_removed" { e1 } else { e2 };
+        assert_eq!((removed["type"].as_str(), removed["thread_type"].as_str(), removed["thread_id"].as_str()),
+            (Some("thread_removed"), Some("group"), Some("7207174697869896661")));
+        assert!(!store.threads().unwrap().iter().any(|t| t["thread_id"] == "7207174697869896661"));
+        assert!(!book.has_group("7207174697869896661"));
+        assert_eq!(store.history("group", "7207174697869896661", 10, 0, None).unwrap().0.len(), 2, "không xoá DB tin cũ");
+
+        // Vào lại nhóm -> hiện lại trong danh sách
+        ingress.handle(json!({
+            "_ws_cmd": 603,
+            "data": {"groupId": "7207174697869896661", "act": "join", "groupName": "Nhóm Zalo", "updateMembers": [{"id": "fake-own"}]}
+        })).await.unwrap();
+        assert_eq!(sub.next().await["type"], "group_event");
+        assert!(store.threads().unwrap().iter().any(|t| t["thread_id"] == "7207174697869896661"));
+        assert!(book.has_group("7207174697869896661"));
     }
 }

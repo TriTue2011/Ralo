@@ -463,3 +463,39 @@ test("8. Nhớ kết quả tin ghim 5 phút: mở lại / hồi phục kết n�
   await loadGroupPins(group, true);
   assert.equal(calls, 2, "sự kiện ghim/bỏ ghim buộc hỏi lại");
 });
+
+test("9. Gộp 4 lần gọi đồng thời vào cùng 1 request; nhớ lỗi 502 đủ 5 phút (đột biến bỏ cache lỗi ⇒ đỏ)", async () => {
+  let resolveReq;
+  let calls = 0;
+  const inflightApi = async (url) => {
+    if (url === "/api/svc/get_list_pin_topics") {
+      calls += 1;
+      return new Promise((r) => { resolveReq = r; });
+    }
+    return { ok: true };
+  };
+  const { S, loadGroupPins } = createTestEnvironment(inflightApi);
+  const group = { id: "7207174697869896661", type: "group" };
+  S.cur = group;
+
+  const p1 = loadGroupPins(group);
+  const p2 = loadGroupPins(group);
+  const p3 = loadGroupPins(group);
+  const p4 = loadGroupPins(group);
+  assert.equal(calls, 1, "4 lần mở/hồi phục cùng lúc chỉ gửi 1 request tới Zalo");
+  resolveReq({ error: "HTTP 502" });
+  await Promise.all([p1, p2, p3, p4]);
+  await loadGroupPins(group);
+  assert.equal(calls, 1, "lỗi cũng được nhớ 5 phút, không gọi lại");
+
+  // Đột biến bỏ pinInflight + bỏ cache khi lỗi ⇒ gọi lặp 5 lần thay vì 1
+  const mutated = pinBlock
+    .replace("if (!force && S.pinInflight.has(key))", "if (false)")
+    .replace("S.pinCache.set(key, { at: Date.now(), res: val });\n          return val;", "if (!val.error) S.pinCache.set(key, { at: Date.now(), res: val });\n          return val;");
+  assert.notEqual(mutated, pinBlock);
+  let mutCalls = 0;
+  const { S: S2, loadGroupPins: loadMut } = createTestEnvironment(async () => { mutCalls += 1; return { error: "HTTP 502" }; }, mutated);
+  S2.cur = group;
+  await Promise.all([loadMut(group), loadMut(group), loadMut(group), loadMut(group)]);
+  assert.ok(mutCalls > 1, "đột biến bỏ gộp/nhớ lỗi phải làm số lần gọi > 1");
+});

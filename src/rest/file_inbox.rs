@@ -102,25 +102,29 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
     let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")).filter(|_| !id.is_empty()) else { return missing_keys(); };
     let file = match lookup(&receive, thread, id).await { Ok(file) => file, Err(error) => return error };
     let Some(file) = file else { return error(StatusCode::NOT_FOUND, "tin khong co anh/video de xem"); };
-    if let Some(data) = local(&receive, file.clone()).await {
-        let mime = mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" });
-        if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
-            return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong phai anh/video/am thanh");
-        }
-        let size = data.len();
-        let mut headers = bytes_headers(mime, "inline");
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
-        let data = Bytes::from(data);
-        return match range(request.headers().get(header::RANGE), size) {
-            Ok(Some((first,last))) => {
-                headers.insert(header::CONTENT_RANGE, format!("bytes {first}-{last}/{size}").parse().unwrap());
-                (StatusCode::PARTIAL_CONTENT, headers, data.slice(first..=last)).into_response()
+    let want_thumb = get(&query,"thumb") == "1";
+    let use_local = !(want_thumb && file.message["kind"].as_str() == Some("video") && file.has_thumb());
+    if use_local {
+        if let Some(data) = local(&receive, file.clone()).await {
+            let mime = mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" });
+            if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
+                return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong phai anh/video/am thanh");
             }
-            Ok(None) => (headers, data).into_response(),
-            Err(()) => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response(),
-        };
+            let size = data.len();
+            let mut headers = bytes_headers(mime, "inline");
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            let data = Bytes::from(data);
+            return match range(request.headers().get(header::RANGE), size) {
+                Ok(Some((first,last))) => {
+                    headers.insert(header::CONTENT_RANGE, format!("bytes {first}-{last}/{size}").parse().unwrap());
+                    (StatusCode::PARTIAL_CONTENT, headers, data.slice(first..=last)).into_response()
+                }
+                Ok(None) => (headers, data).into_response(),
+                Err(()) => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response(),
+            };
+        }
     }
-    let source = file.view_url(get(&query,"thumb") == "1");
+    let source = file.view_url(want_thumb);
     if source.is_empty() { return error(StatusCode::NOT_FOUND, "tin khong co anh/video de xem"); }
     let fetched = match receive.file_inbox.fetch(source, request.headers().get(header::RANGE).cloned(), LOCAL_TIMEOUT).await {
         Ok(value) => value,
@@ -129,10 +133,10 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
             let status = match err {
                 Error::Blocked => StatusCode::FORBIDDEN,
                 Error::Upstream(410) => StatusCode::GONE,
-                Error::Upstream(400..=499) => StatusCode::NOT_FOUND,
-                Error::Upstream(_) | Error::Network => StatusCode::NOT_FOUND,
+                // 5xx từ CDN Zalo (server lỗi/quá tải): trả BAD_GATEWAY để phân biệt với "tin không tồn tại" (404)
+                Error::Upstream(500..=599) | Error::Network | Error::Integrity | Error::Local => StatusCode::BAD_GATEWAY,
+                Error::Upstream(_) => StatusCode::NOT_FOUND,
                 Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-                Error::Integrity | Error::Local => StatusCode::BAD_GATEWAY,
             };
             return error(status, &err.message());
         }
@@ -144,7 +148,11 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
     let upstream = fetched.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let mime = upstream.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let mime = if matches!(mime.as_str(), "" | "application/octet-stream" | "binary/octet-stream") {
-        mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" })
+        if want_thumb && file.has_thumb() {
+            "image/jpeg"
+        } else {
+            mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" })
+        }
     } else { &mime };
     if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong phai anh/video/am thanh");
@@ -428,5 +436,119 @@ mod tests {
         assert_eq!(std::fs::read(outside).unwrap(),b"not an attachment");
         assert!(send(&app,"GET","/api/file/list?thread_id=peer&account=two",&cookie,"").await.2["files"]
             .as_array().unwrap().iter().all(|file| file["msg_id"] != "doc"));
+    }
+
+    #[tokio::test]
+    async fn group_video_view_and_thumb_from_real_sample_raw_json() {
+        const VIDEO_BYTES: &[u8] = b"0123456789abcdef";
+        const JPG_BYTES: &[u8] = b"\xff\xd8\xff\xe0fakejpg";
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/video1", get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-two");
+                if headers.get(header::RANGE).and_then(|v| v.to_str().ok()) == Some("bytes=0-3") {
+                    (StatusCode::PARTIAL_CONTENT,
+                     [(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_RANGE, "bytes 0-3/16")],
+                     &VIDEO_BYTES[..4]).into_response()
+                } else {
+                    ([(header::CONTENT_TYPE, "application/octet-stream")], VIDEO_BYTES).into_response()
+                }
+            }))
+            .route("/thumb1", get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-two");
+                ([(header::CONTENT_TYPE, "application/octet-stream")], JPG_BYTES).into_response()
+            }))
+            .route("/video2", get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-two");
+                ([(header::CONTENT_TYPE, "video/mp4")], VIDEO_BYTES).into_response()
+            }))
+            .route("/err503", get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "tam loi") }))).await;
+
+        let root = Fixture::new();
+        let second = Accounts::open(&root.0, None).prepare_additional("two").unwrap();
+        for (dir, uid) in [(&root.0, "one"), (&second, "two")] {
+            let data = json!({"uid":uid,"zpw_sek":format!("fake-{uid}"),"client":"pc","device_id":"fake-device",
+                "zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg=="});
+            write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
+        }
+        let base = format!("http://{}", fake.addr);
+        let thread = "7953696368991176113";
+        let store = crate::store::Store::open(&second, "two").unwrap();
+        assert!(store.record("group", thread, &json!({
+            "id": "8525926446307",
+            "client_id": "1795569023013",
+            "global_msg_id": "",
+            "kind": "video",
+            "direction": "in",
+            "is_self": false,
+            "file_name": "🔔 Phát hiện chuyển động!",
+            "file_ext": "",
+            "file_size": 16,
+            "file_url": format!("{base}/video1"),
+            "raw": {
+                "msgId": "8525926446307",
+                "cliMsgId": "1795569023013",
+                "msgType": "chat.video.msg",
+                "content": {
+                    "href": format!("{base}/video1"),
+                    "thumb": format!("{base}/thumb1"),
+                    "title": "🔔 Phát hiện chuyển động!"
+                }
+            }
+        })).unwrap());
+        assert!(store.record("group", thread, &json!({
+            "id": "8533300531212",
+            "client_id": "1795735224819",
+            "global_msg_id": "",
+            "kind": "video",
+            "direction": "in",
+            "is_self": false,
+            "file_name": "🔔 Phát hiện chuyển động!",
+            "file_ext": "",
+            "file_size": 16,
+            "file_url": serde_json::Value::Null,
+            "thumb_url": format!("{base}/thumb1"),
+            "raw": {
+                "msgId": "8533300531212",
+                "cliMsgId": "1795735224819",
+                "msgType": "chat.video.msg",
+                "content": {
+                    "href": format!("{base}/video2"),
+                    "thumb": format!("{base}/thumb1"),
+                    "title": "🔔 Phát hiện chuyển động!"
+                }
+            }
+        })).unwrap());
+        assert!(store.record("group", thread, &json!({
+            "id": "vid503",
+            "kind": "video",
+            "file_name": "loi.mp4",
+            "file_url": format!("{base}/err503")
+        })).unwrap());
+        drop(store);
+
+        let app = router_with_endpoints(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(fake.addr));
+        let cookie = login_ok(&app).await;
+
+        let (code, headers, data) = bytes(&app, &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=8525926446307&account=two"), &cookie, "bytes=0-3").await;
+        assert_eq!(code, 206);
+        assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(data.as_ref(), &VIDEO_BYTES[..4]);
+
+        let (code, headers, data) = bytes(&app, &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=8525926446307&thumb=1&account=two"), &cookie, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(data.as_ref(), JPG_BYTES);
+
+        let (code, headers, data) = bytes(&app, &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=1795569023013&account=two"), &cookie, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(data.as_ref(), VIDEO_BYTES);
+
+        let (code, headers, data) = bytes(&app, &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=8533300531212&account=two"), &cookie, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(data.as_ref(), VIDEO_BYTES);
+
+        assert_eq!(send(&app, "GET", &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=vid503&account=two"), &cookie, "").await.0, 502);
     }
 }

@@ -1,6 +1,6 @@
 /* Hình nền khung chat theo từng hội thoại + mặc định (màu, chuyển màu, 16 mẫu, ảnh tự gán).
    MÔ-ĐUN DÙNG CHUNG với Tele (cùng mô hình dữ liệu, cùng danh sách mẫu, cùng JS): không phụ thuộc app.js — chỉ cần DOM + fetch do app truyền vào.
-   Mô hình: {kind:"tile",file} (ảnh lát từ GÓI ẢNH NGOÀI, ví dụ ảnh nền của APK Zalo nhập bằng scripts/nhap_hinh_nen_apk.py) | {kind:"emoji",emoji:"🐥",color} (nền màu lát biểu tượng, kiểu «chủ đề emoji» của Telegram) | {kind:"color",color} | {kind:"gradient",from,to,angle} | {kind:"preset",id} | {kind:"image",file,dim:0-80,blur:0-20}. */
+   Mô hình: {kind:"tile",file} (ảnh lát từ GÓI ẢNH NGOÀI, ví dụ ảnh nền của APK Ralo nhập bằng scripts/nhap_hinh_nen_apk.py) | {kind:"emoji",emoji:"🐥",color} (nền màu lát biểu tượng, kiểu «chủ đề emoji» của Telegram) | {kind:"color",color} | {kind:"gradient",from,to,angle} | {kind:"preset",id} | {kind:"image",file,dim:0-80,blur:0-20}. */
 (function (global) {
   "use strict";
   var MAX_IMAGE = 3 * 1024 * 1024, MAX_SIDE = 1920;
@@ -109,7 +109,7 @@
     });
   }
 
-  // ---- hộp chọn hình nền (bố cục như Zalo «Đổi hình nền» / Telegram «Chọn chủ đề»: lưới ảnh mẫu, ô chọn ảnh, ô «không có», xem trước ngày/đêm) ----
+  // ---- hộp chọn hình nền (bố cục như Ralo «Đổi hình nền» / Telegram «Chọn chủ đề»: lưới ảnh mẫu, ô chọn ảnh, ô «không có», xem trước ngày/đêm) ----
   function el(tag, attrs) {
     var n = document.createElement(tag), kids = Array.prototype.slice.call(arguments, 2);
     Object.keys(attrs || {}).forEach(function (k) { if (k === "class") n.className = attrs[k]; else if (k.slice(0, 2) === "on") n.addEventListener(k.slice(2), attrs[k]); else if (attrs[k] !== null && attrs[k] !== undefined && attrs[k] !== false) n.setAttribute(k, attrs[k]); });
@@ -178,8 +178,8 @@
         if (!draft || draft.kind !== "emoji") { draft = normalize(em); paint(); }
       } else if (tab === "pack") {
         var names = (opts.pack || []).filter(function (f) { return PACKRE.test(f); });
-        kids.push(el("p", { class: "wp-msg" }, "Hoạ tiết nhỏ lặp lại đóng gói sẵn trong app Zalo (không phải bộ ảnh đầy khung tải về từ máy chủ mà điện thoại hiện khi đổi chủ đề)."));
-        if (!names.length) kids.push(el("p", { class: "wp-msg" }, "Chưa có ảnh nào. Nhập ảnh nền có sẵn của APK Zalo vào thư mục tài khoản bằng: python3 scripts/nhap_hinh_nen_apk.py <Zalo.apk> <thư mục tài khoản> (ảnh là tàisản của VNG nên không đi kèm app)."));
+        kids.push(el("p", { class: "wp-msg" }, "Hoạ tiết nhỏ lặp lại đóng gói sẵn trong app Ralo (không phải bộ ảnh đầy khung tải về từ máy chủ mà điện thoại hiện khi đổi chủ đề)."));
+        if (!names.length) kids.push(el("p", { class: "wp-msg" }, "Chưa có ảnh nào. Nhập ảnh nền có sẵn của APK Ralo vào thư mục tài khoản bằng: python3 scripts/nhap_hinh_nen_apk.py <Ralo.apk> <thư mục tài khoản> (ảnh là tàisản của VNG nên không đi kèm app)."));
         else kids.push(el("div", { class: "wp-presets" }, names.map(function (f) {
           return tile("pack", f.replace(/\.[^.]+$/, ""), "url(" + JSON.stringify(packUrlFn(f)) + ") 0 0 / 60px repeat, #f3f4f6", isOn("tile") && draft.file === f, function () { draft = { kind: "tile", file: f }; paint(); drawBody(); });
         })));

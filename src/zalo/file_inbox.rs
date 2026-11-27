@@ -25,7 +25,8 @@ impl Attachment {
     pub(crate) fn from_message(kind: &str, thread: &str, id: &str, message: Value) -> Option<Self> {
         if id.is_empty() { return None; }
         if !matches!(message["kind"].as_str(), Some("file" | "photo" | "video" | "voice")) { return None; }
-        let url = message["file_url"].as_str().unwrap_or("");
+        let url = [message["file_url"].as_str(), message["raw"]["content"]["href"].as_str()]
+            .into_iter().flatten().find(|s| !s.is_empty()).unwrap_or("");
         let name = message["file_name"].as_str().unwrap_or("");
         let name = if name.is_empty() { reqwest::Url::parse(url).ok()
             .and_then(|url| url.path_segments()?.next_back().map(str::to_owned)).unwrap_or_default() } else { name.to_owned() };
@@ -39,6 +40,11 @@ impl Attachment {
         let thumbnail = [self.message["thumb_url"].as_str(), self.message["raw"]["content"]["thumb"].as_str()]
             .into_iter().flatten().find(|url| !url.is_empty()).unwrap_or("");
         if thumb && !thumbnail.is_empty() || self.url.is_empty() { thumbnail } else { &self.url }
+    }
+
+    pub(crate) fn has_thumb(&self) -> bool {
+        [self.message["thumb_url"].as_str(), self.message["raw"]["content"]["thumb"].as_str()]
+            .into_iter().flatten().any(|url| !url.is_empty())
     }
 
     pub(crate) fn expected_size(&self) -> Option<u64> { chat::integer(&self.message["file_size"]) }
@@ -107,7 +113,7 @@ impl FileInbox {
             let _slot = self.slots.acquire().await.map_err(|_| Error::Network)?;
             if !self.valid.load(std::sync::atomic::Ordering::Acquire) { return Err(Error::Network); }
             // Test endpoints require their exact synthetic loopback origin before this call.
-            let mut response = crate::calls::source::http_request(url, cfg!(test), headers).await.map_err(|_| Error::Network)?;
+            let mut response = crate::calls::source::http_request_zalo_file(url, cfg!(test), headers).await.map_err(|_| Error::Network)?;
             let status = response.status();
             let headers = response.headers().clone();
             if status == StatusCode::RANGE_NOT_SATISFIABLE { return Ok(Fetched { data: Vec::new(), status, headers }); }
@@ -425,5 +431,48 @@ mod tests {
         let file = make(json!({"kind":"file","file_url":url}));
         assert!(matches!(inbox.download(file).await,Err(Error::Local)));
         assert_eq!(fs::read_dir(external).unwrap().count(),0);
+    }
+
+    #[test]
+    fn attachment_from_group_video_sample_extracts_href_and_thumb_fallback() {
+        let sample1 = json!({
+            "id": "8525926446307",
+            "client_id": "1795569023013",
+            "global_msg_id": "",
+            "kind": "video",
+            "file_name": "🔔 Phát hiện chuyển động!",
+            "file_ext": "",
+            "file_size": 1007287,
+            "file_url": "https://fg41.dlfl.vn/fake/video1",
+            "raw": {
+                "msgId": "8525926446307",
+                "msgType": "chat.video.msg",
+                "content": {
+                    "href": "https://fg41.dlfl.vn/fake/video1",
+                    "thumb": "https://fg40.dlfl.vn/fake/thumb1"
+                }
+            }
+        });
+        let att1 = Attachment::from_message("group", "7953696368991176113", "8525926446307", sample1).unwrap();
+        assert!(att1.has_thumb());
+        assert_eq!(att1.view_url(false), "https://fg41.dlfl.vn/fake/video1");
+        assert_eq!(att1.view_url(true), "https://fg40.dlfl.vn/fake/thumb1");
+
+        let sample2 = json!({
+            "id": "8533300531212",
+            "kind": "video",
+            "file_name": "🔔 Phát hiện chuyển động!",
+            "file_url": Value::Null,
+            "raw": {
+                "content": {
+                    "href": "https://fg41.dlfl.vn/fake/video2"
+                }
+            }
+        });
+        let att2 = Attachment::from_message("group", "7953696368991176113", "8533300531212", sample2).unwrap();
+        assert!(!att2.has_thumb());
+        assert_eq!(att2.url, "https://fg41.dlfl.vn/fake/video2");
+        assert_eq!(att2.view_url(false), "https://fg41.dlfl.vn/fake/video2");
+        assert_eq!(att2.view_url(true), "https://fg41.dlfl.vn/fake/video2");
     }
 }

@@ -50,7 +50,7 @@ fn has_query_token(uri: &axum::http::Uri) -> bool {
 pub(super) async fn middleware(State(app): State<Arc<App>>, request: Request, next: axum::middleware::Next) -> Response {
     let path = request.uri().path();
     // Các nhánh public của Python rẽ trước _require_app_login.
-    let public = matches!(path, "/style.css" | "/ui/app.css" | "/ui/call.css" | "/api/app/autologin")
+    let public = matches!(path, "/style.css" | "/ui/app.css" | "/ui/call.css" | "/favicon.ico" | "/api/app/autologin")
         || path.starts_with("/fonts/") || path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/")
         || (path == "/api/call/video/view" && has_query_token(request.uri()));
     let ingress_active = request.extensions().get::<IngressPrefix>().is_some_and(|p| p.0.is_some());

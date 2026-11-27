@@ -31,12 +31,12 @@
     try { return await r.json(); } catch (e) { return { error: "HTTP " + r.status }; }
   }
   const fmtDur = (s) => { s = Math.max(0, Math.floor(s)); const m = Math.floor(s / 60); return String(m).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
-  const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Zalo", "Nhóm Zalo"]);
+  const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Ralo", "Nhóm Ralo"]);
   const isRealName = (v, id) => {
     const s = String(v == null ? "" : v).trim();
     return !!s && s !== String(id || "") && !NAME_PLACEHOLDERS.has(s);
   };
-  const placeholderName = (type, stranger) => (type === "group" ? "Nhóm Zalo" : stranger ? "Người lạ" : "Người dùng Zalo");
+  const placeholderName = (type, stranger) => (type === "group" ? "Nhóm Ralo" : stranger ? "Người lạ" : "Người dùng Ralo");
   const contactName = (a) => {
     const tid = String((a && a.thread_id) || "");
     const list = a && a.type === "group" ? S.groups : S.friends;
@@ -139,7 +139,7 @@
     const incoming = a.direction === "in" && a.status === "incoming" && !a.answered_at;
     const ready = answered && opsReady(a);
     if (answered && !ready && !S.cm.pollT) S.cm.pollT = setTimeout(() => { S.cm.pollT = 0; loadCalls(); }, 400);
-    tg.replaceChildren(...(answered && !ready ? [h("div", { class: "ops-wait", role: "status" }, "Đang nối với Zalo, mic, loa, camera…")] : ready ? [["mic", "mic", "Mic"], ["speaker", "speaker", "Loa"], ["video", "cam", "Camera"]].map(([key, icon, label]) =>
+    tg.replaceChildren(...(answered && !ready ? [h("div", { class: "ops-wait", role: "status" }, "Đang nối với Ralo, mic, loa, camera…")] : ready ? [["mic", "mic", "Mic"], ["speaker", "speaker", "Loa"], ["video", "cam", "Camera"]].map(([key, icon, label]) =>
       h("button", { class: "cw-tg" + (S.cm[key] ? " on" : ""), type: "button", "aria-pressed": S.cm[key] ? "true" : "false", disabled: !!S.cm.busy, title: label + (S.cm[key] ? " đang bật, bấm để tắt" : " đang tắt, bấm để bật"), onclick: () => toggleMedia(key) }, svg(icon), h("span", {}, label + (S.cm[key] ? " bật" : " tắt")))) : []));
     gn.replaceChildren(...(ready ? [["mic", "Mic"], ["speaker", "Loa"]].map(([key, label]) => {
       const g = (S.cm.gain && S.cm.gain[key]) ?? 100;
@@ -164,7 +164,7 @@
     S.closing = false;
     const answered = a.status === "answered" || !!a.answered_at, incoming = a.direction === "in" && a.status === "incoming" && !a.answered_at;
     cw.dataset.state = incoming ? "incoming" : answered ? "live" : "ringing";
-    $("cw-nm").textContent = (a.type === "video" ? "Video · " : "") + peerName(a); document.title = peerName(a) + " — Zalo";
+    $("cw-nm").textContent = (a.type === "video" ? "Video · " : "") + peerName(a); document.title = peerName(a) + " — Ralo";
     $("cw-st").textContent = incoming ? (a.type === "video" ? "Cuộc gọi video đến…" : "Cuộc gọi đến…") : answered ? "Đang trong cuộc gọi" : "Đang đổ chuông…";
     const mc = a.media && a.media.counters;
     if (answered && (a.type === "video" || (mc && mc.video_rx > 0))) startVideo(a); else if (!answered) stopVideo();

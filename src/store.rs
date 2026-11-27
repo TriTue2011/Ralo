@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS messages (
  raw_json TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (thread_type, thread_id, dedup_key));
 CREATE INDEX IF NOT EXISTS idx_messages_thread_ts ON messages (thread_type, thread_id, ts DESC);
 CREATE TABLE IF NOT EXISTS reads (thread_type TEXT NOT NULL, thread_id TEXT NOT NULL, ts REAL NOT NULL DEFAULT 0,
- PRIMARY KEY (thread_type, thread_id));";
+ PRIMARY KEY (thread_type, thread_id));
+CREATE TABLE IF NOT EXISTS left_groups (thread_id TEXT PRIMARY KEY, left_at REAL NOT NULL DEFAULT 0);";
 const MAX_MESSAGE: usize = 256 * 1024;
 
 pub fn first(value: &Value, keys: &[&str]) -> String {
@@ -85,29 +86,51 @@ impl Store {
         let tx = conn.transaction()?;
         let inserted = tx.execute("INSERT OR IGNORE INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![kind,thread,dedup_key(message),text(&message["sender_id"]),first(message,&["id","client_id"]),text(&message["global_msg_id"]),first(message,&["msg_type","kind"]),first(message,&["text","file_name"]),message["time"].as_f64().unwrap_or(0.0),raw])?;
-        if inserted == 0 && message.get("file_url").is_some_and(|u| !u.is_null() && u != "") {
-            let key = dedup_key(message);
-            let old_raw: Option<String> = tx.query_row(
-                "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",
-                params![kind, thread, key], |r| r.get(0)).optional()?;
-            if let Some(old_s) = old_raw {
-                if let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s) {
-                    let old_url = old_json.get("file_url").and_then(Value::as_str).unwrap_or("");
-                    if old_url.is_empty() {
+        if inserted == 0 {
+            let has_file_url = message.get("file_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            let has_thumb_url = message.get("thumb_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            let new_content = message.get("raw").and_then(|r| r.get("content")).filter(|v| !v.is_null());
+            let new_extra = message.get("raw").and_then(|r| r.get("extraData")).filter(|v| !v.is_null());
+            if has_file_url || has_thumb_url || new_content.is_some() || new_extra.is_some() {
+                let key = dedup_key(message);
+                let old_raw: Option<String> = tx.query_row(
+                    "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+                    params![kind, thread, key], |r| r.get(0)).optional()?;
+                if let Some(old_s) = old_raw && let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s)
+                    && old_json["recalled"] != true {
+                    let mut changed = false;
+                    if has_file_url && old_json.get("file_url").and_then(Value::as_str).unwrap_or("").is_empty() {
                         old_json["file_url"] = message["file_url"].clone();
-                        if let Some(thumb) = message.get("thumb_url").filter(|v| !v.is_null()) {
-                            old_json["thumb_url"] = thumb.clone();
-                        }
-                        if let Some(content) = message.get("raw").and_then(|r| r.get("content")) {
-                            if let Some(raw_obj) = old_json.get_mut("raw").and_then(Value::as_object_mut) {
+                        changed = true;
+                    }
+                    if has_thumb_url && old_json.get("thumb_url").and_then(Value::as_str).unwrap_or("").is_empty() {
+                        old_json["thumb_url"] = message["thumb_url"].clone();
+                        changed = true;
+                    }
+                    if let Some(raw_obj) = old_json.get_mut("raw").and_then(Value::as_object_mut) {
+                        if let Some(content) = new_content {
+                            let old_content = raw_obj.get("content");
+                            let incoming_has_href = content.get("href").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+                            let old_missing_or_incomplete = match old_content {
+                                None => true,
+                                Some(v) if v.is_null() => true,
+                                Some(v) if v.is_object() => incoming_has_href && v.get("href").and_then(Value::as_str).unwrap_or("").is_empty(),
+                                _ => false,
+                            };
+                            if old_missing_or_incomplete {
                                 raw_obj.insert("content".to_string(), content.clone());
+                                changed = true;
                             }
                         }
-                        if let Ok(updated_raw) = serde_json::to_string(&old_json) {
-                            let _ = tx.execute(
-                                "UPDATE messages SET raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
-                                params![updated_raw, kind, thread, key]);
+                        if let Some(extra) = new_extra && raw_obj.get("extraData").is_none_or(Value::is_null) {
+                            raw_obj.insert("extraData".to_string(), extra.clone());
+                            changed = true;
                         }
+                    }
+                    if changed && let Ok(updated_raw) = serde_json::to_string(&old_json) && updated_raw.len() <= MAX_MESSAGE {
+                        let _ = tx.execute(
+                            "UPDATE messages SET raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+                            params![updated_raw, kind, thread, key]);
                     }
                 }
             }
@@ -140,6 +163,90 @@ impl Store {
         Ok(had_unread)
     }
 
+    /// Cập nhật bảng `reads` theo mốc thời gian/msg_id đọc từ thiết bị khác; không bao giờ lùi mốc `reads.ts`. Trả `(đã_giảm_số_chưa_đọc, số_chưa_đọc_còn_lại)`.
+    pub fn mark_read_up_to(&self, kind: &str, thread: &str, up_to_ts: Option<f64>, msg_id: Option<&str>) -> Result<(bool, u64), Error> {
+        let conn = self.conn.lock().unwrap();
+        let count_unread = |conn: &Connection| -> Result<u64, rusqlite::Error> {
+            conn.query_row(
+                "SELECT COALESCE(SUM(ts>COALESCE((SELECT ts FROM reads WHERE thread_type=? AND thread_id=?),0)),0) FROM messages WHERE thread_type=? AND thread_id=? AND ((?='group' AND sender_id NOT IN (?,'me','')) OR (?='user' AND sender_id=?))",
+                params![kind, thread, kind, thread, kind, self.uid, kind, thread],
+                |r| r.get(0),
+            )
+        };
+        let before = count_unread(&conn)?;
+        let by_ts = up_to_ts
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| if t > 1e12 { t / 1000.0 } else { t });
+        let by_msg = if by_ts.is_none() {
+            if let Some(mid) = msg_id.filter(|s| !s.is_empty()) {
+                conn.query_row(
+                    "SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=? OR json_extract(raw_json,'$.raw.msgId')=?)",
+                    params![kind, thread, mid, mid, mid],
+                    |r| r.get::<_, Option<f64>>(0),
+                ).optional()?.flatten().filter(|t| t.is_finite() && *t > 0.0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let target_ts = by_ts.or(by_msg).unwrap_or_else(|| {
+            let max_msg: f64 = conn.query_row(
+                "SELECT COALESCE(MAX(ts),0) FROM messages WHERE thread_type=? AND thread_id=?",
+                params![kind, thread],
+                |r| r.get(0),
+            ).unwrap_or(0.0);
+            auth::now().max(max_msg)
+        });
+        conn.execute(
+            "INSERT INTO reads(thread_type,thread_id,ts) VALUES(?,?,?) ON CONFLICT(thread_type,thread_id) DO UPDATE SET ts = MAX(reads.ts, excluded.ts)",
+            params![kind, thread, target_ts],
+        )?;
+        let after = count_unread(&conn)?;
+        Ok((after < before, after))
+    }
+
+    pub fn mark_group_left(&self, thread_id: &str) -> Result<bool, Error> {
+        let conn = self.conn.lock().unwrap();
+        let already: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM left_groups WHERE thread_id=?)",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO left_groups(thread_id,left_at) VALUES(?,?)",
+            params![thread_id, auth::now()],
+        )?;
+        Ok(!already)
+    }
+
+    pub fn unmark_group_left(&self, thread_id: &str) -> Result<bool, Error> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM left_groups WHERE thread_id=?", params![thread_id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn is_group_left(&self, thread_id: &str) -> Result<bool, Error> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM left_groups WHERE thread_id=?)", params![thread_id], |r| r.get(0))?)
+    }
+
+    pub fn sync_active_groups(&self, active_ids: &std::collections::HashSet<String>, grace_seconds: f64) -> Result<usize, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT thread_id, left_at FROM left_groups")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let cutoff = auth::now() - grace_seconds;
+        let mut removed = 0;
+        for (tid, left_at) in rows {
+            if active_ids.contains(&tid) && left_at < cutoff {
+                removed += conn.execute("DELETE FROM left_groups WHERE thread_id=?", params![tid])?;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn change_message(&self, kind: &str, thread: &str, content: &Value, delete: bool) -> Result<Vec<String>, Error> {
         let items = content.as_array().cloned().unwrap_or_else(||vec![content.clone()]);
         let mut conn=self.conn.lock().unwrap();let tx=conn.transaction()?;let mut changed=Vec::new();
@@ -166,7 +273,7 @@ impl Store {
     pub fn threads(&self) -> Result<Vec<Value>, Error> {
         let book = self.contacts.lock().unwrap().clone();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts) FROM messages WHERE thread_id NOT IN ('','0') GROUP BY thread_type,thread_id ORDER BY MAX(ts) DESC LIMIT 300")?;
+        let mut stmt = conn.prepare("SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts) FROM messages WHERE thread_id NOT IN ('','0') AND NOT (thread_type='group' AND thread_id IN (SELECT thread_id FROM left_groups)) GROUP BY thread_type,thread_id ORDER BY MAX(ts) DESC LIMIT 300")?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -262,7 +369,7 @@ impl Store {
     fn appearance_checked(value: &Value) -> Result<Value, &'static str> {
         const CHOICES: [(&str, &[&str]); 7] = [
             ("theme", &["auto","light","dark","midnight","contrast","sepia","forest","amoled","rose","ocean"]), ("font", &["zalo","system","sans","serif","mono","arial","times","georgia","verdana","tahoma","trebuchet","segoe","roboto","calibri","cambria","palatino","garamond","couriernew","consolas","comic","dejavu","noto","liberation"]), ("fscope", &["chat","all"]),
-            ("accent", &["blue","green","purple","orange","pink","teal"]), ("bubble", &["classic","rounded","compact"]),
+            ("accent", &["ralo","blue","green","purple","orange","pink","teal"]), ("bubble", &["classic","rounded","compact"]),
             ("lh", &["compact","normal","relaxed"]), ("bg", &["plain","pattern","gradient"]),
         ];
         let object = value.as_object().ok_or("giao_dien_phai_la_object")?;
@@ -270,6 +377,9 @@ impl Store {
         for (key, v) in object {
             if let Some((_, allowed)) = CHOICES.iter().find(|(k, _)| k == key) {
                 out.insert(key.clone(), json!(v.as_str().filter(|s| allowed.contains(s)).ok_or("giao_dien_khong_hop_le")?));
+            } else if key == "rv" {
+                // Phiên bản lược đồ giao diện (1 = đã chuyển sang màu nhấn Ralo, 27/11) — để «blue» chọn lại sau đó không bị đổi nữa.
+                out.insert(key.clone(), json!(v.as_u64().filter(|n| *n == 1).ok_or("giao_dien_khong_hop_le")?));
             } else if key == "size" {
                 out.insert(key.clone(), json!(v.as_u64().filter(|n| *n == 0 || (12..=22).contains(n)).ok_or("giao_dien_khong_hop_le")?));
             } else { return Err("giao_dien_khong_hop_le"); }
@@ -424,6 +534,9 @@ mod tests {
         }
         assert_eq!(store.appearance()["theme"], "midnight", "giá trị sai không làm hỏng bản đang lưu");
         assert_eq!(store.update_appearance(&json!({"accent":"pink"})).unwrap(), json!({"accent":"pink"}), "một phần cũng được lưu");
+        // Màu nhấn Ralo + khoá phiên bản rv=1 (giao diện gửi kèm toàn bộ cài đặt) phải lưu được; rv khác 1 bị từ chối.
+        assert_eq!(store.update_appearance(&json!({"accent":"ralo","rv":1})).unwrap(), json!({"accent":"ralo","rv":1}));
+        assert!(store.update_appearance(&json!({"rv":2})).is_err());
     }
 
     #[test]
@@ -489,9 +602,9 @@ mod tests {
         let rows = store.threads().unwrap();
         let find = |id: &str| rows.iter().find(|r| r["thread_id"] == id).unwrap().clone();
         assert_eq!(find("fake-peer-a")["name"], "Tran Van A");
-        assert_eq!(find("fake-peer-b")["name"], "Người dùng Zalo");
-        assert_eq!(find("fake-grp-1")["name"], "Nhóm Zalo");
-        assert_eq!(find("fake-stranger-1")["name"], "Người dùng Zalo");
+        assert_eq!(find("fake-peer-b")["name"], "Người dùng Ralo");
+        assert_eq!(find("fake-grp-1")["name"], "Nhóm Ralo");
+        assert_eq!(find("fake-stranger-1")["name"], "Người dùng Ralo");
 
         let book = Arc::new(ContactBook::default());
         book.update_contacts(&json!({
@@ -526,14 +639,131 @@ mod tests {
         assert!(store.mark_read("group", "fake-group").unwrap());
         assert!(!store.mark_read("group", "fake-group").unwrap());
     }
+
+    #[test]
+    fn record_enriches_self_sent_photo_with_album_metadata_from_ws_echo() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let sent = json!({
+            "id": "8534329628475",
+            "client_id": "1795753504091",
+            "sender_id": "fake-own",
+            "sender_name": "Tôi",
+            "text": "",
+            "time": 1795753504,
+            "kind": "photo",
+            "direction": "out",
+            "is_self": true,
+            "file_name": "",
+            "file_url": "https://photo-stal-14.zdn.vn/no/fake/photo1.jpg",
+            "raw": {"msgId": "8534329628475", "cliMsgId": "1795753504091", "uidFrom": "fake-own", "ts": 1795753504091u64}
+        });
+        assert!(store.record("user", "fake-peer", &sent).unwrap());
+
+        let echo = json!({
+            "id": "8534329628475",
+            "client_id": "1795753504091",
+            "sender_id": "fake-own",
+            "sender_name": "Nguyễn Việt",
+            "text": "",
+            "time": 1795753504,
+            "kind": "photo",
+            "direction": "out",
+            "is_self": true,
+            "file_name": "",
+            "file_url": "https://photo-stal-14.zdn.vn/no/fake/photo1.jpg",
+            "thumb_url": "https://photo-stal-14.zdn.vn/no/fake/photo1.jpg",
+            "raw": {
+                "msgId": "8534329628475",
+                "cliMsgId": "1795753504091",
+                "uidFrom": "fake-own",
+                "content": {
+                    "href": "https://photo-stal-14.zdn.vn/no/fake/photo1.jpg",
+                    "params": "{\"group_layout_id\":1795753504835,\"id_in_group\":0,\"total_item_in_group\":2,\"is_group_layout\":1}",
+                    "thumb": "https://photo-stal-14.zdn.vn/no/fake/photo1.jpg"
+                },
+                "extraData": "{\"groupMediaMsg\":{\"groupLayoutId\":1795753504835}}"
+            }
+        });
+        assert!(!store.record("user", "fake-peer", &echo).unwrap());
+        let (history, _) = store.history("user", "fake-peer", 10, 0, None).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(history[0]["raw"]["content"]["params"].as_str().unwrap().contains("1795753504835"));
+        assert!(history[0]["raw"]["extraData"].as_str().unwrap().contains("1795753504835"));
+        assert_eq!(history[0]["thumb_url"], "https://photo-stal-14.zdn.vn/no/fake/photo1.jpg");
+
+        store.change_message("user", "fake-peer", &json!({"globalMsgId": "8534329628475"}), false).unwrap();
+        assert!(!store.record("user", "fake-peer", &echo).unwrap());
+        let (after_recall, _) = store.history("user", "fake-peer", 10, 0, None).unwrap();
+        assert_eq!(after_recall[0]["recalled"], true);
+        assert!(after_recall[0].get("file_url").is_none());
+    }
+
+    #[test]
+    fn m7_attachment_finds_group_video_by_msg_id_and_client_id() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let video = json!({
+            "id": "8533300531212",
+            "client_id": "1795735224819",
+            "global_msg_id": "",
+            "sender_id": "49900021776",
+            "sender_name": "Botmitbap",
+            "text": "🔔 Phát hiện chuyển động!",
+            "time": 1795735224,
+            "kind": "video",
+            "direction": "in",
+            "is_self": false,
+            "file_name": "🔔 Phát hiện chuyển động!",
+            "file_ext": "",
+            "file_size": 1526026,
+            "file_url": "https://fg41.dlfl.vn/fake/video.mp4",
+            "thumb_url": "https://fg40.dlfl.vn/fake/thumb.jpg",
+            "raw": {
+                "msgId": "8533300531212",
+                "cliMsgId": "1795735224819",
+                "msgType": "chat.video.msg",
+                "content": {
+                    "href": "https://fg41.dlfl.vn/fake/video.mp4",
+                    "thumb": "https://fg40.dlfl.vn/fake/thumb.jpg"
+                }
+            }
+        });
+        assert!(store.record("group", "7953696368991176113", &video).unwrap());
+        assert_eq!(store.m7_attachment("group", "7953696368991176113", "8533300531212").unwrap().unwrap()["id"], "8533300531212");
+        assert_eq!(store.m7_attachment("group", "7953696368991176113", "1795735224819").unwrap().unwrap()["id"], "8533300531212");
+        assert!(store.m7_attachment("group", "7953696368991176113", "").unwrap().is_none());
+    }
+
+    #[test]
+    fn mark_read_up_to_never_rewinds_and_left_groups_hide_thread_without_deleting_messages() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        store.record("user", "peer-a", &json!({"id":"m1","sender_id":"peer-a","text":"1","time":100.0,"is_self":false})).unwrap();
+        store.record("user", "peer-a", &json!({"id":"m2","sender_id":"peer-a","text":"2","time":200.0,"is_self":false})).unwrap();
+        store.record("user", "peer-a", &json!({"id":"m3","sender_id":"peer-a","text":"3","time":300.0,"is_self":false})).unwrap();
+        assert_eq!(store.mark_read_up_to("user", "peer-a", Some(200.0), None).unwrap(), (true, 1));
+        assert_eq!(store.mark_read_up_to("user", "peer-a", Some(100.0), None).unwrap(), (false, 1));
+        assert_eq!(store.mark_read_up_to("user", "peer-a", None, Some("m3")).unwrap(), (true, 0));
+
+        store.record("group", "7207174697869896661", &json!({"id":"gm1","sender_id":"peer-a","text":"old","time":400.0,"is_self":false})).unwrap();
+        assert!(store.threads().unwrap().iter().any(|t| t["thread_id"] == "7207174697869896661"));
+        assert!(store.mark_group_left("7207174697869896661").unwrap());
+        assert!(!store.mark_group_left("7207174697869896661").unwrap());
+        assert!(!store.threads().unwrap().iter().any(|t| t["thread_id"] == "7207174697869896661"));
+        assert_eq!(store.history("group", "7207174697869896661", 10, 0, None).unwrap().0.len(), 1);
+        assert!(store.unmark_group_left("7207174697869896661").unwrap());
+        assert!(store.threads().unwrap().iter().any(|t| t["thread_id"] == "7207174697869896661"));
+    }
 }
 
 // M7: exact attachment lookup on the already account-bound database.
 impl Store {
     pub(crate) fn m7_attachment(&self, kind: &str, thread: &str, id: &str) -> Result<Option<Value>, Error> {
+        if id.is_empty() { return Ok(None); }
         let raw: Option<String> = self.conn.lock().unwrap().query_row(
-            "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=?) ORDER BY ts DESC,rowid DESC LIMIT 1",
-            params![kind,thread,id,id], |row| row.get(0)).optional()?;
+            "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=? OR CAST(json_extract(raw_json,'$.id') AS TEXT)=? OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=? OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=? OR CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=?) ORDER BY ts DESC,rowid DESC LIMIT 1",
+            params![kind,thread,id,id,id,id,id,id], |row| row.get(0)).optional()?;
         raw.map(|raw| serde_json::from_str(&raw).map_err(|_| Error::Database)).transpose()
     }
 

@@ -30,7 +30,14 @@ pub(super) async fn contacts(State(app):State<Arc<App>>,headers:HeaderMap,uri:Ur
     match receive.contacts.get(query(&uri).get("force").is_some_and(|s|s=="1")).await {
         Ok(value)=>{
             let ids=value["friends"]["rows"].as_array().into_iter().flatten().filter_map(|v|v["id"].as_str().map(str::to_owned)).collect();
-            *receive.ingress.friends.lock().unwrap()=Some(ids);Json(value).into_response()
+            *receive.ingress.friends.lock().unwrap()=Some(ids);
+            if !value["cached"].as_bool().unwrap_or(false)
+                && let Some(active_groups) = receive.contacts.book().group_ids()
+            {
+                let store = receive.ingress.store.clone();
+                let _ = tokio::task::spawn_blocking(move || store.sync_active_groups(&active_groups, 60.0)).await;
+            }
+            Json(value).into_response()
         }
         Err(ContactError::RateLimited(seconds))=>(StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":"danh_ba_bi_gioi_han","retry_after_seconds":seconds}))).into_response(),
         Err(ContactError::Upstream)=>error(StatusCode::BAD_GATEWAY,"khong_tai_duoc_danh_ba"),
@@ -113,6 +120,20 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,mode:&'static str)->Response
     let Ok(Ok(mut rows))=rows else{return error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin");};
     let ready=receive.ingress.contacts_ready();
     let book=receive.contacts.book();
+    if book.ready() {
+        let synced_at = book.synced_at();
+        rows.retain(|row| {
+            if row["thread_type"].as_str() != Some("group") {
+                return true;
+            }
+            let tid = row["thread_id"].as_str().unwrap_or("");
+            if book.has_group(tid) {
+                return true;
+            }
+            let last_ts = row["last_ts"].as_f64().unwrap_or(0.0);
+            synced_at > 0.0 && last_ts >= synced_at
+        });
+    }
     let own=receive.chat.own();
     let mut missing=Vec::new();
     for row in &mut rows {

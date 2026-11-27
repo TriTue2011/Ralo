@@ -193,3 +193,65 @@ async fn history_and_updates_emit_mark_seen_only_when_unread_changes_per_account
     assert!(seen_grp["at"].as_f64().is_some_and(|n|n>0.0));
     assert!(tokio::time::timeout(Duration::from_millis(80),s2.next()).await.is_err());
 }
+
+#[tokio::test]
+async fn conversations_hides_left_groups_without_deleting_db_history_and_leave_group_emits_sse() {
+    let upstream=FakeZalo::spawn(Router::new()
+        .route("/api/social/friend/getfriends",get(||async{
+            Json(envelope(&json!([{"userId":"peer-1","displayName":"Ban A","avatar":""}])))
+        }))
+        .route("/api/group/getlg/v4",get(||async{
+            Json(envelope(&json!({"gridVerMap":{"grp-active":"1"}})))
+        }))
+        .route("/api/group/getmg-v2",post(||async{
+            Json(envelope(&json!({"gridInfoMap":{"grp-active":{"name":"Nhom Con Hoat Dong","totalMember":5,"topMember":[],"memVerList":[]}}})))
+        }))
+        .route("/api/group/leave",post(||async{
+            Json(envelope(&json!({"ok":true})))
+        }))
+    ).await;
+
+    let root=Fixture::new();
+    let store=crate::store::Store::open(&root.0,"one").unwrap();
+    store.record("group","7207174697869896661",&json!({
+        "id":"old-left-1","sender_id":"peer-1","sender_name":"Ban A","text":"tin cu da roi","time":1700000000.0,"is_self":false
+    })).unwrap();
+    store.record("group","grp-active",&json!({
+        "id":"act-1","sender_id":"peer-1","sender_name":"Ban A","text":"tin con hoat dong","time":1700000001.0,"is_self":false
+    })).unwrap();
+    drop(store);
+
+    let session:Session=serde_json::from_value(json!({
+        "uid":"one","zpw_sek":"fake-cookie","zpw_enk":fake_key(),"device_id":"fake-device","client":"pc"
+    })).unwrap();
+    SessionStore::new(&root.0).save(&session).unwrap();
+    let app=router_with_endpoints(
+        root.config(&[("ZALO_PC_WS","0"),("ZALO_PC_CONTACTS_WARM_DELAY_MS","60000")]).unwrap(),
+        ZaloEndpoints::loopback(upstream.addr),
+    );
+    let cookie=login_ok(&app).await;
+    let sse=app.clone().oneshot(Request::builder().uri("/api/events?account=one").header("Cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+    let mut stream=sse.into_body().into_data_stream();
+    assert!(String::from_utf8(stream.next().await.unwrap().unwrap().to_vec()).unwrap().contains("retry: 2000"));
+
+    // Nạp danh bạ: chỉ có grp-active, không có nhóm 7207174697869896661 đã rời trước đó
+    assert_eq!(send(&app,"GET","/api/contacts",&cookie,"").await.0,200);
+    let convs=send(&app,"GET","/api/conversations",&cookie,"").await.2;
+    let ids:Vec<_>=convs["threads"].as_array().unwrap().iter().map(|t|t["thread_id"].as_str().unwrap()).collect();
+    assert_eq!(ids,vec!["grp-active"]);
+    // DB tin cũ vẫn còn nguyên
+    let old_hist=send(&app,"GET","/api/thread/7207174697869896661/history?type=group",&cookie,"").await.2;
+    assert_eq!(old_hist["returned"],1);
+
+    // Tự bấm Rời nhóm trên app -> ẩn ngay khỏi /api/conversations + phát SSE thread_removed + giữ nguyên lịch sử
+    let left=send(&app,"POST","/api/svc/leave_group",&cookie,r#"{"type":"group","thread_id":"grp-active"}"#).await;
+    assert_eq!(left.0,200);
+    // Bỏ qua sự kiện khác đến trước (vd mark_seen do vừa mở lịch sử nhóm cũ) — chỉ đòi thread_removed đúng nhóm.
+    let (mut ev,mut data)=next_sse_event(&mut stream).await;
+    for _ in 0..5 { if ev=="thread_removed" {break;} (ev,data)=next_sse_event(&mut stream).await; }
+    assert_eq!((ev.as_str(),data["type"].as_str(),data["thread_type"].as_str(),data["thread_id"].as_str()),
+        ("thread_removed",Some("thread_removed"),Some("group"),Some("grp-active")));
+    let convs_after=send(&app,"GET","/api/conversations",&cookie,"").await.2;
+    assert_eq!(convs_after["threads"],json!([]));
+    assert_eq!(send(&app,"GET","/api/thread/grp-active/history?type=group",&cookie,"").await.2["returned"],1);
+}

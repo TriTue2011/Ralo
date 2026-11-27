@@ -231,3 +231,34 @@ async fn ws_status_json_exposes_active_events_dict_routed_and_kick_3003_triggers
     assert!(tr.iter().any(|(s, _)| s == "connected"));
     assert_eq!(tr.last().unwrap().0, "disabled");
 }
+
+#[tokio::test]
+async fn ws_routes_seen_and_group_event_frames_502_522_603_with_cmd_and_sub() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let seen_user = json!({"data": [{"idTo": "peer-1", "seenUids": ["own-1"], "ts": 1700000100000i64}]});
+        let seen_group = json!({"data": {"groupId": "grp-1", "seenUids": ["own-1"], "ts": 1700000200000i64}});
+        let group_ev = json!({"data": {"groupId": "grp-1", "act": "remove_member", "updateMembers": [{"id": "own-1"}]}});
+        ws.send(Message::Binary(encode(502, 2, &packed(&seen_user, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(522, 2, &packed(&seen_group, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(603, 1, &packed(&group_ev, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr), options(addr), tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+    let p502 = rx.recv().await.unwrap();
+    let p522 = rx.recv().await.unwrap();
+    let p603 = rx.recv().await.unwrap();
+    assert_eq!((p502["_ws_cmd"].as_u64(), p502["_ws_sub"].as_u64()), (Some(502), Some(2)));
+    assert_eq!(p502["items"][0]["idTo"], "peer-1");
+    assert_eq!((p522["_ws_cmd"].as_u64(), p522["_ws_sub"].as_u64(), p522["groupId"].as_str()), (Some(522), Some(2), Some("grp-1")));
+    assert_eq!((p603["_ws_cmd"].as_u64(), p603["_ws_sub"].as_u64(), p603["act"].as_str()), (Some(603), Some(1), Some("remove_member")));
+    let st = state.lock().unwrap();
+    assert_eq!((st.routed_ctrl, st.routed_sync, st.decode_errors), (3, 0, 0));
+}

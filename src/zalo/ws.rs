@@ -334,6 +334,24 @@ pub async fn listen_with_hooks<F>(
     }
 }
 
+fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Value> {
+    let raw_data = &decoded["data"];
+    let parsed_str = raw_data.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let effective = parsed_str.as_ref().unwrap_or(raw_data);
+    let mut payload = if effective.is_object() {
+        effective.clone()
+    } else if effective.is_array() {
+        json!({"items": effective})
+    } else {
+        return None;
+    };
+    if matches!(cmd, 502 | 522 | 603) {
+        payload["_ws_cmd"] = json!(cmd);
+        payload["_ws_sub"] = json!(sub);
+    }
+    Some(payload)
+}
+
 async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
     endpoints: &ZaloEndpoints,
     options: &Options,
@@ -422,6 +440,12 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
                             let mut state = status.lock().unwrap();
                             *state.counts.entry(cmd).or_insert(0) += 1;
                         }
+                        // Chẩn đoán đồng bộ «đã đọc ở thiết bị khác» (27/11: mark_seen theo cmd 502/522 chưa từng thấy trong thực tế):
+                        // ghi LOẠI gói (cmd/sub/cỡ), không nội dung; bỏ gói tin nhắn thường (501/521/551) và giữ kết nối (1, 2).
+                        if !matches!(cmd, 1 | 2 | 501 | 521 | 551) {
+                            let khoa: Vec<&str> = body.as_object().map(|o| o.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
+                            eprintln!("[ws] goi cmd={cmd} sub={sub} khoa={khoa:?} co={}", body.to_string().len());
+                        }
                         if cmd == 3000 {
                             status.lock().unwrap().last_close = Some(CloseInfo { code: 3000, reason: "cmd_3000".into(), at: now });
                             return Err(Error::Duplicate);
@@ -444,17 +468,21 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
                                 state.kicked = false;
                             }
                             hook.notify("connected", "");
-                        } else if matches!(cmd, 501 | 551 | 521 | 601 | 612) {
+                        } else if matches!(cmd, 501 | 502 | 521 | 522 | 551 | 601 | 603 | 612) {
                             match decode(&body, key.as_deref()) {
-                                Ok(decoded) if decoded["data"].is_object() => {
-                                    events.send(decoded["data"].clone()).await.map_err(|_| Error::Network)?;
-                                    let mut state = status.lock().unwrap();
-                                    state.events += 1;
-                                    state.last_event_at = Some(crate::auth::now());
-                                    if matches!(cmd, 501 | 551 | 521) {
-                                        state.routed_sync += 1;
+                                Ok(decoded) => {
+                                    if let Some(payload) = ws_event_payload(cmd, sub, &decoded) {
+                                        events.send(payload).await.map_err(|_| Error::Network)?;
+                                        let mut state = status.lock().unwrap();
+                                        state.events += 1;
+                                        state.last_event_at = Some(crate::auth::now());
+                                        if matches!(cmd, 501 | 551 | 521) {
+                                            state.routed_sync += 1;
+                                        } else {
+                                            state.routed_ctrl += 1;
+                                        }
                                     } else {
-                                        state.routed_ctrl += 1;
+                                        status.lock().unwrap().decode_errors += 1;
                                     }
                                 }
                                 _ => status.lock().unwrap().decode_errors += 1,

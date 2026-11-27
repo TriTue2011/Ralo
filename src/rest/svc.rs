@@ -66,6 +66,15 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
         return error(StatusCode::NOT_IMPLEMENTED,"chua_trien_khai");
     };
     match result {Ok(data)=>{
+        if matches!(action.as_str(), "leave_group" | "disperse_group")
+            && let Ok(tid) = id(&body, "thread_id")
+        {
+            let store = receive.ingress.store.clone();
+            let g = tid.clone();
+            let _ = tokio::task::spawn_blocking(move || store.mark_group_left(&g)).await;
+            receive.contacts.book().remove_group(&tid);
+            receive.ingress.events.publish_for(&receive.chat.own(), json!({"type":"thread_removed","thread_type":"group","thread_id":tid,"reason":action,"at":crate::auth::now()}));
+        }
         let mut response=json!({"ok":true,"action":action,"data":data});
         if entry.zca.is_some(){response["source"]=json!("zca");response["unverified"]=json!(true);}
         Json(response).into_response()
@@ -168,7 +177,12 @@ async fn seen(receive:&Arc<Receive>,kind:&str,thread:&str,ids:Vec<String>)->Resu
         let mut infos=json!({"data":entries});infos[if group{"grid"}else{"senderId"}]=json!(thread);
         (if group{"/api/group/seenv2"}else{"/api/message/seenv2"},json!({"msgInfos":infos.to_string(),"imei":receive.chat.device()}))
     };
-    receive.chat.request(true,host,path,body).await.map_err(send::upstream)
+    let data = receive.chat.request(true,host,path,body).await.map_err(send::upstream)?;
+    let store=receive.ingress.store.clone();let k=kind.to_owned();let t=thread.to_owned();
+    if let Ok(Ok(true))=tokio::task::spawn_blocking(move ||store.mark_read(&k,&t)).await {
+        receive.ingress.events.publish_for(&receive.chat.own(),json!({"type":"mark_seen","thread_type":kind,"thread_id":thread,"unread":0,"at":crate::auth::now()}));
+    }
+    Ok(data)
 }
 
 pub(super) async fn seen_route(State(app): State<Arc<App>>, Path(id): Path<String>, request: Request) -> Response {

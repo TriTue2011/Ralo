@@ -340,7 +340,7 @@ test("TC-VISIBILITY-UNREAD: visibilitychange nối lại SSE + fetch /api/conver
   const { FakeEventSource, sources, active } = eventSources();
   let hidden = true;
   const doc = eventTarget();
-  doc.title = "Zalo";
+  doc.title = "Ralo";
   Object.defineProperty(doc, "hidden", { get: () => hidden, configurable: true });
   const win = eventTarget();
   win.EventSource = FakeEventSource;
@@ -405,7 +405,7 @@ test("TC-VISIBILITY-UNREAD: visibilitychange nối lại SSE + fetch /api/conver
   S.cur = { type: "user", id: "1" };
   await context.loadConversations();
   assert.equal(S.conv["user|1"].unread, 3, "tab đang ẩn không được tự đặt unread=0 cho hội thoại đang mở");
-  assert.equal(doc.title, "(5) Zalo");
+  assert.equal(doc.title, "(5) Ralo");
   assert.equal(dots["dot-chats"].textContent, "5");
   assert.equal(dots["dot-chats"].hidden, false);
 
@@ -421,7 +421,7 @@ test("TC-VISIBILITY-UNREAD: visibilitychange nối lại SSE + fetch /api/conver
   assert.equal(sources.length, beforeSources + 1, "visibilitychange phải nối lại SSE mới");
   assert.equal(active().length, 1, "chỉ còn một kết nối SSE sống");
   assert.ok(calls.includes("/api/conversations"), "visibilitychange phải fetch /api/conversations");
-  assert.equal(doc.title, "(5) Zalo", "title hiển thị tổng tin chưa đọc");
+  assert.equal(doc.title, "(5) Ralo", "title hiển thị tổng tin chưa đọc");
   assert.equal(dots["dot-chats"].textContent, "5");
   assert.equal(dots["dot-chats"].hidden, false);
   assert.ok(listRenders >= 1, "danh sách được cập nhật lại");
@@ -444,20 +444,20 @@ test("TC-VISIBILITY-UNREAD: visibilitychange nối lại SSE + fetch /api/conver
   sources.at(-1).open();
   sources.at(-1).emit("mark_seen", JSON.stringify({ thread_type: "user", thread_id: "1" }));
   assert.equal(S.conv["user|1"].unread, 0, "mark_seen phải hạ unread của user|1 về 0 ngay");
-  assert.equal(doc.title, "(2) Zalo", "title cập nhật ngay từ (5) xuống (2)");
+  assert.equal(doc.title, "(2) Ralo", "title cập nhật ngay từ (5) xuống (2)");
   assert.equal(dots["dot-chats"].textContent, "2");
   resolveSync();
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
 
-  // 4) Đọc nốt group|2 -> title về "Zalo" và badge ẩn; payload hỏng không làm văng
+  // 4) Đọc nốt group|2 -> title về "Ralo" và badge ẩn; payload hỏng không làm văng
   context.api = origApi;
   serverThreads = [
     { thread_type: "user", thread_id: "1", count: 3, incoming_count: 3, unread: 0, name: "An", stranger: false },
     { thread_type: "group", thread_id: "2", count: 2, incoming_count: 2, unread: 0, name: "Nhóm", stranger: false },
   ];
   sources.at(-1).emit("mark_seen", JSON.stringify({ thread_type: "group", thread_id: "2" }));
-  assert.equal(doc.title, "Zalo", "hết tin chưa đọc ⇒ bỏ tiền tố (N)");
+  assert.equal(doc.title, "Ralo", "hết tin chưa đọc ⇒ bỏ tiền tố (N)");
   assert.equal(dots["dot-chats"].hidden, true, "hết tin chưa đọc ⇒ ẩn dot-chats");
   sources.at(-1).emit("mark_seen", "{broken-json");
   assert.equal(reloaded, 0);
@@ -490,7 +490,7 @@ test("TC-TAB-HIDDEN-WAKE: tab an roi hien ⇒ co tin moi trong luc an duoc tai d
   const { FakeEventSource, sources, active } = eventSources();
   let hidden = false;
   const doc = eventTarget();
-  doc.title = "Zalo";
+  doc.title = "Ralo";
   Object.defineProperty(doc, "hidden", { get: () => hidden, configurable: true });
   const win = eventTarget();
   win.EventSource = FakeEventSource;
@@ -581,7 +581,7 @@ test("TC-TAB-HIDDEN-WAKE: tab an roi hien ⇒ co tin moi trong luc an duoc tai d
   assert.ok(renders >= 1, "tin nhắn được render vào khung");
   assert.ok(calls.includes("/api/thread/peer1/updates?type=user&after=999"), "gọi đúng endpoint updates với after con trỏ");
   assert.ok(calls.includes("/api/conversations"), "danh sách hội thoại được đồng bộ lại");
-  assert.equal(doc.title, "Zalo", "hội thoại đang xem nên unread=0 và title không có (N)");
+  assert.equal(doc.title, "Ralo", "hội thoại đang xem nên unread=0 và title không có (N)");
 });
 
 test("TC-MARK-SEEN-ZERO: mark_seen tu thiet bi khac ⇒ so chua doc + tieu de tab + badge ve 0 ngay", async () => {
@@ -649,7 +649,7 @@ test("TC-MARK-SEEN-ZERO: mark_seen tu thiet bi khac ⇒ so chua doc + tieu de ta
   await new Promise((r) => setImmediate(r));
 
   assert.equal(S.conv["user|peer1"].unread, 4);
-  assert.equal(doc.title, "(4) Zalo");
+  assert.equal(doc.title, "(4) Ralo");
   assert.equal(dots["dot-chats"].hidden, false);
   assert.equal(dots["dot-chats"].textContent, "4");
 
@@ -658,7 +658,7 @@ test("TC-MARK-SEEN-ZERO: mark_seen tu thiet bi khac ⇒ so chua doc + tieu de ta
   sources[0].emit("mark_seen", JSON.stringify({ thread_type: "user", thread_id: "peer1", unread: 0 }));
 
   assert.equal(S.conv["user|peer1"].unread, 0, "unread phải về 0 ngay khi nhận sự kiện mark_seen");
-  assert.equal(doc.title, "Zalo", "tiêu đề tab không còn (4)");
+  assert.equal(doc.title, "Ralo", "tiêu đề tab không còn (4)");
   assert.equal(dots["dot-chats"].hidden, true, "chấm đỏ badge tab chats ẩn đi");
   assert.equal(appBadgeValue, 0, "app badge hệ thống được xoá về 0");
   assert.ok(listRenders >= 1, "danh sách chat được render lại");
