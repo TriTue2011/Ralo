@@ -1,4 +1,4 @@
-# 🇻🇳 Zalo Rust — Add-on Home Assistant
+# 🏠 Ralo — Add-on Home Assistant (Zalo viết bằng Rust)
 
 Add-on chạy gateway **zalo-rs** (viết bằng Rust) để cung cấp API HTTP/SSE và giao diện web nhúng cho tích hợp Home Assistant.
 
@@ -13,7 +13,7 @@ Add-on chạy gateway **zalo-rs** (viết bằng Rust) để cung cấp API HTTP
 
 ## Mở giao diện
 
-- **Tab ở thanh bên Home Assistant** (Ingress): bật **Hiện trong thanh bên** ở tab *Thông tin* → mục **Zalo Rust** — không cần mở cổng hay dựng proxy.
+- **Tab ở thanh bên Home Assistant** (Ingress): bật **Hiện trong thanh bên** ở tab *Thông tin* → mục **Ralo** — không cần mở cổng hay dựng proxy.
 - Hoặc nút **Mở Web UI** / `http://<IP-HA>:8096` trong mạng LAN.
 
 ## Tính năng chính

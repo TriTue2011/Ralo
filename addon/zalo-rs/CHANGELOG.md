@@ -1,4 +1,4 @@
-# Nhật ký thay đổi — Add-on Zalo Rust
+# Nhật ký thay đổi — Add-on Ralo
 
 ## 0.2.2
 

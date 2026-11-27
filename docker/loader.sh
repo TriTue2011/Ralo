@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Loader add-on Zalo Rust (image công khai, KHÔNG chứa nhị phân zalo-rs).
+# Loader add-on Ralo (Zalo viết bằng Rust; image công khai, KHÔNG chứa nhị phân zalo-rs).
 #
 # Hợp đồng:
 #   Vào:  /data/options.json (github_token, app_version) hoặc biến ZALO_GITHUB_TOKEN / ZALO_APP_REF (biến thắng tuỳ chọn).
@@ -20,7 +20,7 @@ CACHE="${ZALO_LOADER_DIR:-/data/loader}"
 BIN_DIR="${ZALO_LOADER_BIN:-/usr/local/bin}"
 KEEP=3
 
-log() { echo "Zalo Rust: $*" >&2; }
+log() { echo "Ralo: $*" >&2; }
 
 opt() {  # opt <khoá>: giá trị chuỗi trong options.json hoặc rỗng
   [ -r "$OPTIONS_FILE" ] || return 0

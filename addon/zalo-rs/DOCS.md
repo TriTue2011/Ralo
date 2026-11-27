@@ -20,12 +20,12 @@
 1. Mở **Cài đặt → Tiện ích bổ sung (Add-ons) → Cửa hàng tiện ích bổ sung**.
 2. Chọn biểu tượng ba chấm góc trên bên phải → **Kho lưu trữ (Repositories)**.
 3. Dán `https://github.com/TriTue2011/has-addons` → **Thêm** → đóng cửa sổ, tải lại trang.
-4. Tìm **Zalo Rust** (icon chữ «Ralo»), nhấn **Cài đặt (Install)**. Không đè **Zalo Calling**: slug, dữ liệu và cổng riêng (8096).
+4. Tìm **Ralo** (icon chữ «Ralo»), nhấn **Cài đặt (Install)**. Không đè **Zalo Calling**: slug, dữ liệu và cổng riêng (8096).
 5. Chuyển sang tab **Cấu hình (Configuration)**, dán token vừa tạo vào **`github_token`** (bắt buộc, từ 20 ký tự), nhấn **Lưu** rồi **Khởi động**.
 
-6. Tab **Thông tin** → bật **Hiện trong thanh bên** → mục **Zalo Rust** xuất hiện ở thanh bên HA (Ingress, không cần mở cổng).
+6. Tab **Thông tin** → bật **Hiện trong thanh bên** → mục **Ralo** xuất hiện ở thanh bên HA (Ingress, không cần mở cổng).
 7. Tab **Nhật ký** — lần đầu phải thấy lần lượt:
-   `Zalo Rust: tải v0.X.Y (zalo-rs-linux-amd64.tar.gz) từ kho riêng…` → `Zalo Rust: đã chuẩn bị v0.X.Y.` → mật khẩu app tự sinh (nếu để trống).
+   `Ralo: tải v0.X.Y (zalo-rs-linux-amd64.tar.gz) từ kho riêng…` → `Ralo: đã chuẩn bị v0.X.Y.` → mật khẩu app tự sinh (nếu để trống).
    Lần sau khởi động nhanh hơn vì nhị phân đã lưu ở `/data/loader` (giữ 3 bản gần nhất).
 
 ### 1.3. Sự cố thường gặp
