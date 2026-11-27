@@ -58,3 +58,6 @@ jobs:
 
       - name: Quét tĩnh tài nguyên giao diện web
         run: python3 tests/contract/quet_ui.py
+
+      - name: "Kiểm loader add-on (máy chủ GitHub giả — tải, token hỏng chạy bản lưu, không lộ token)"
+        run: python3 tests/contract/kiem_loader.py

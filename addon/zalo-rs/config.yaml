@@ -1,23 +1,31 @@
-name: "Zalo RS"
+name: "Zalo Rust"
 description: "Gateway Zalo viết bằng Rust chạy nền, API HTTP/SSE cho Home Assistant và giao diện web nhúng"
 version: "0.2.1"
 slug: "zalo_rs"
-url: "https://github.com/TriTue2011/zalo-rs"
+url: "https://github.com/TriTue2011/zalo-rust"
 arch:
   - amd64
   - aarch64
-# Ảnh khởi động đa kiến trúc (amd64 + arm64) công khai, không chứa mã; lần đầu dùng github_token tải từ kho riêng zalo-rs.
+# Ảnh khởi động đa kiến trúc (amd64 + arm64) công khai, không chứa mã; lần đầu dùng github_token tải nhị phân từ kho riêng zalo-rust.
 image: "ghcr.io/tritue2011/zalo-rs-loader"
 init: true
 startup: "application"
 boot: "auto"
+# Tab ở thanh bên HA (Ingress) như Zalo Calling; ingress_stream cho SSE (tin nhắn cập nhật liên tục).
+ingress: true
+ingress_port: 8080
+ingress_stream: true
+panel_icon: "mdi:chat-processing"
+panel_title: "Zalo Rust"
+panel_admin: true
 webui: "http://[HOST]:[PORT:8080]"
 # Supervisor tự khởi động lại add-on khi API trạng thái (công khai, trả 200 cả ở bản không giao diện) thôi trả lời — như watchdog của bản Python.
 watchdog: "http://[HOST]:[PORT:8080]/api/app/status"
+# Cổng máy chủ 8096 (không phải 8080): Zalo Calling đã giữ 8080 — cài song song không đè nhau. Đặt trống để chỉ dùng tab Ingress.
 ports:
-  "8080/tcp": 8080
+  "8080/tcp": 8096
 ports_description:
-  "8080/tcp": "Cổng HTTP API và giao diện web zalo-rs"
+  "8080/tcp": "Cổng HTTP API và giao diện web Zalo Rust (có đăng nhập). Chỉ để trong mạng LAN."
 map:
   - data:rw
 options:

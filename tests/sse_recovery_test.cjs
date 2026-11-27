@@ -110,12 +110,12 @@ test("no url option keeps the old bare path (mọi tài khoản); an explicit ur
   {
     const clock = new FakeClock();
     const { FakeEventSource, sources } = eventSources();
-    const recovery = controller(clock, FakeEventSource, { url: "/api/events?account=84947762285" });
+    const recovery = controller(clock, FakeEventSource, { url: "/api/events?account=84900000001" });
     recovery.start();
     sources[0].open();
     clock.tick(46000);                 // buộc kết nối lại, phải vẫn mang đúng tài khoản — không rơi về URL trần
     assert.equal(sources.length, 2);
-    assert.equal(sources[1].url, "/api/events?account=84947762285");
+    assert.equal(sources[1].url, "/api/events?account=84900000001");
     recovery.stop();
   }
 });

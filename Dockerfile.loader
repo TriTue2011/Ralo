@@ -1,0 +1,31 @@
+# Image KHỞI ĐỘNG (loader) CÔNG KHAI cho add-on Zalo Rust: chỉ có thư viện hệ thống + docker/loader.sh, KHÔNG có mã/nhị phân zalo-rs.
+# Khi chạy, loader dùng token GitHub CHỈ ĐỌC của người dùng tải nhị phân đã dựng sẵn (tài sản «zalo-rs-linux-<arch>.tar.gz» của
+# GitHub Release) từ kho riêng TriTue2011/zalo-rust, lưu ở /data/loader, rồi chạy như image đầy đủ (cùng entrypoint.sh).
+# Cùng nền glibc với stage builder (rust:1.90-slim-bookworm) để nhị phân chạy được.
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg jq libopus0 util-linux \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --system --gid 10001 zalo \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /data --shell /usr/sbin/nologin zalo \
+    && mkdir -p /data && chown 10001:10001 /data && chmod 0700 /data
+
+COPY docker/loader.sh /usr/local/bin/zalo-rs-loader
+RUN chmod 0755 /usr/local/bin/zalo-rs-loader
+
+# APP_VERSION: thẻ phát hành mặc định cần tải (vd v0.2.1) — đổi được bằng tuỳ chọn app_version / biến ZALO_APP_REF.
+ARG APP_VERSION=""
+ENV ZALO_APP_BAKED_REF=${APP_VERSION} \
+    ZALO_PC_HOST=0.0.0.0 ZALO_PC_PORT=8080 ZALO_PC_DATA_DIR=/data
+LABEL org.opencontainers.image.source="https://github.com/TriTue2011/zalo-rust" \
+      org.opencontainers.image.description="Zalo Rust loader: tai nhi phan tu kho rieng bang token GitHub (khong chua ma zalo-rs)" \
+      org.opencontainers.image.version="${APP_VERSION}"
+WORKDIR /data
+EXPOSE 8080
+# Lần đầu phải tải nhị phân nên cho thời gian khởi động dài hơn image đầy đủ.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${ZALO_PC_PORT:-8080}/api/app/status" >/dev/null || exit 1
+ENTRYPOINT ["/usr/local/bin/zalo-rs-loader"]
+CMD ["serve"]
