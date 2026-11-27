@@ -1,6 +1,6 @@
 # Image KHỞI ĐỘNG (loader) CÔNG KHAI cho add-on Zalo Rust: chỉ có thư viện hệ thống + docker/loader.sh, KHÔNG có mã/nhị phân zalo-rs.
 # Khi chạy, loader dùng token GitHub CHỈ ĐỌC của người dùng tải nhị phân đã dựng sẵn (tài sản «zalo-rs-linux-<arch>.tar.gz» của
-# GitHub Release) từ kho riêng TriTue2011/zalo-rust, lưu ở /data/loader, rồi chạy như image đầy đủ (cùng entrypoint.sh).
+# GitHub Release) từ kho riêng TriTue2011/Ralo, lưu ở /data/loader, rồi chạy như image đầy đủ (cùng entrypoint.sh).
 # Cùng nền glibc với stage builder (rust:1.90-slim-bookworm) để nhị phân chạy được.
 FROM debian:bookworm-slim
 
@@ -19,7 +19,7 @@ RUN chmod 0755 /usr/local/bin/zalo-rs-loader
 ARG APP_VERSION=""
 ENV ZALO_APP_BAKED_REF=${APP_VERSION} \
     ZALO_PC_HOST=0.0.0.0 ZALO_PC_PORT=8080 ZALO_PC_DATA_DIR=/data
-LABEL org.opencontainers.image.source="https://github.com/TriTue2011/zalo-rust" \
+LABEL org.opencontainers.image.source="https://github.com/TriTue2011/Ralo" \
       org.opencontainers.image.description="Zalo Rust loader: tai nhi phan tu kho rieng bang token GitHub (khong chua ma zalo-rs)" \
       org.opencontainers.image.version="${APP_VERSION}"
 WORKDIR /data

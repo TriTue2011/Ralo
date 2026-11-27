@@ -4,7 +4,7 @@
 # Hợp đồng:
 #   Vào:  /data/options.json (github_token, app_version) hoặc biến ZALO_GITHUB_TOKEN / ZALO_APP_REF (biến thắng tuỳ chọn).
 #         ZALO_APP_BAKED_REF  thẻ đóng gói theo image (vd v0.2.1) — dùng khi app_version để trống.
-#         ZALO_GITHUB_REPO / ZALO_GITHUB_API  kho và địa chỉ API (mặc định TriTue2011/zalo-rust, https://api.github.com; đổi để kiểm thử).
+#         ZALO_GITHUB_REPO / ZALO_GITHUB_API  kho và địa chỉ API (mặc định TriTue2011/Ralo, https://api.github.com; đổi để kiểm thử).
 #         ZALO_LOADER_DIR     nơi lưu các bản đã tải (mặc định /data/loader), ZALO_LOADER_BIN thư mục cài (mặc định /usr/local/bin).
 #   Làm:  tìm bản phát hành → tải tài sản zalo-rs-linux-<amd64|arm64>.tar.gz bằng token (token KHÔNG gửi sang máy chủ tải chuyển hướng)
 #         → giải nén, kiểm nhị phân chạy được trên máy này → lưu <dir>/<thẻ>/ → giữ 3 bản gần nhất.
@@ -14,7 +14,7 @@
 set -euo pipefail
 
 OPTIONS_FILE="${ZALO_PC_OPTIONS_FILE:-/data/options.json}"
-REPO="${ZALO_GITHUB_REPO:-TriTue2011/zalo-rust}"
+REPO="${ZALO_GITHUB_REPO:-TriTue2011/Ralo}"
 API="${ZALO_GITHUB_API:-https://api.github.com}"
 CACHE="${ZALO_LOADER_DIR:-/data/loader}"
 BIN_DIR="${ZALO_LOADER_BIN:-/usr/local/bin}"
@@ -52,7 +52,7 @@ reason() {  # reason <mã HTTP>
 }
 
 api_json() {  # api_json <đường> <tệp ra>: in mã HTTP
-  curl -sS -o "$2" -w '%{http_code}' --max-time 30 \
+  curl -sS -L -o "$2" -w '%{http_code}' --max-time 30 \
     -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $TOKEN" \
     "$API$1" 2>/dev/null || echo 000
 }
