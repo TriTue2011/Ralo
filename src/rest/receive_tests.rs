@@ -94,7 +94,7 @@ async fn same_event_ws_and_both_polls_one_sqlite_row_one_webhook_one_sse_restart
 #[tokio::test]
 async fn every_receive_route_requires_app_and_zalo_except_sse_app_only() {
     let root=Fixture::new();let app=router(root.config(&[]).unwrap());let cookie=login_ok(&app).await;
-    for (method,path) in [("GET","/api/contacts"),("POST","/api/contacts/profiles"),("GET","/api/thread/fake/history"),("GET","/api/thread/fake/updates"),("GET","/api/conversations"),("GET","/api/watch"),("GET","/api/inbox/summary"),("GET","/api/webhooks"),("POST","/api/webhooks"),("POST","/api/webhooks/test"),("GET","/api/retention"),("POST","/api/retention"),("POST","/api/retention/run"),("GET","/api/history-sync/status")] {
+    for (method,path) in [("GET","/api/contacts"),("POST","/api/contacts/profiles"),("GET","/api/thread/fake/history"),("GET","/api/thread/fake/updates"),("GET","/api/conversations"),("GET","/api/watch"),("GET","/api/inbox/summary"),("GET","/api/webhooks"),("POST","/api/webhooks"),("POST","/api/webhooks/test"),("GET","/api/retention"),("POST","/api/retention"),("POST","/api/retention/run"),("GET","/api/history-sync/status"),("POST","/api/history-sync/start"),("POST","/api/history-sync/cancel"),("POST","/api/history-sync/retry"),("POST","/api/history-sync/import")] {
         assert_eq!(send(&app,method,path,"","{}").await.2,json!({"error":"chua_dang_nhap_app"}),"{method} {path}");
         assert_eq!(send(&app,method,path,&cookie,"{}").await.2,json!({"error":"chua_dang_nhap"}),"{method} {path}");
     }
@@ -254,4 +254,71 @@ async fn conversations_hides_left_groups_without_deleting_db_history_and_leave_g
     let convs_after=send(&app,"GET","/api/conversations",&cookie,"").await.2;
     assert_eq!(convs_after["threads"],json!([]));
     assert_eq!(send(&app,"GET","/api/thread/grp-active/history?type=group",&cookie,"").await.2["returned"],1);
+}
+
+#[tokio::test]
+async fn history_sync_routes_return_real_status_start_cancel_retry_and_import() {
+    let upstream=FakeZalo::spawn(Router::new().fallback(||async{Json(envelope(&json!({})))})).await;
+    let root=Fixture::new();
+    let session:Session=serde_json::from_value(json!({
+        "uid":"fake-own","zpw_sek":"fake-cookie","zpw_enk":fake_key(),"device_id":"fake-device","client":"pc"
+    })).unwrap();
+    SessionStore::new(&root.0).save(&session).unwrap();
+    let app=router_with_endpoints(
+        root.config(&[("ZALO_PC_WS","0"),("ZALO_PC_CONTACTS_WARM_DELAY_MS","60000")]).unwrap(),
+        ZaloEndpoints::loopback(upstream.addr),
+    );
+    let cookie=login_ok(&app).await;
+
+    let (code,_,st)=send(&app,"GET","/api/history-sync/status",&cookie,"").await;
+    assert_eq!(code,200);
+    assert_eq!(st["stage"],"idle");
+    assert_eq!(st["busy"],false);
+    assert!(st.get("error").is_none());
+    assert!(!st["detail"].as_str().unwrap_or("").contains("M2b"));
+
+    let (code,_,started)=send(&app,"POST","/api/history-sync/start",&cookie,"{}").await;
+    assert_eq!(code,200);
+    assert_eq!(started["ok"],true);
+    assert!(started["status"]["stage"].as_str().is_some_and(|s|s!="idle"));
+
+    let (code,_,cancelled)=send(&app,"POST","/api/history-sync/cancel",&cookie,"{}").await;
+    assert_eq!(code,200);
+    assert_eq!(cancelled["ok"],true);
+    assert_eq!(cancelled["status"]["stage"],"cancelled");
+    assert_eq!(cancelled["status"]["busy"],false);
+
+    let (code,_,retried)=send(&app,"POST","/api/history-sync/retry",&cookie,"{}").await;
+    assert_eq!(code,409);
+    assert!(retried["error"].is_string());
+
+    let (code,_,imported)=send(&app,"POST","/api/history-sync/import",&cookie,"{}").await;
+    assert_eq!(code,200);
+    assert_eq!(imported["ok"],true);
+    assert!(imported["status"]["import_state"].is_object());
+}
+
+#[tokio::test]
+async fn absolute_form_uri_does_not_panic_in_receive_query() {
+    let upstream=FakeZalo::spawn(Router::new()).await;
+    let root=Fixture::new();
+    let session:Session=serde_json::from_value(json!({
+        "uid":"one","zpw_sek":"fake-cookie","zpw_enk":fake_key(),"device_id":"fake-device","client":"pc"
+    })).unwrap();
+    SessionStore::new(&root.0).save(&session).unwrap();
+    let app=router_with_endpoints(
+        root.config(&[("ZALO_PC_WS","0"),("ZALO_PC_CONTACTS_WARM_DELAY_MS","60000")]).unwrap(),
+        ZaloEndpoints::loopback(upstream.addr),
+    );
+    let cookie=login_ok(&app).await;
+    let mut req=Request::builder()
+        .uri("https://localhost:8765/api/thread/fake-peer/history?limit=10")
+        .header("Cookie",&cookie)
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let response=app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(),axum::http::StatusCode::OK);
 }

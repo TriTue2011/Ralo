@@ -119,7 +119,7 @@ pub(super) async fn view(State(app):State<Arc<App>>,request:Request)->Response {
     let mut tick=tokio::time::interval(Duration::from_millis(200));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let stream=futures_util::stream::unfold((rx,true,tick),|(mut rx,first,mut tick)|async move {
         tick.tick().await;
-        let current=if first{rx.borrow_and_update().clone()}else{None};
+        let current=if first{rx.borrow_and_update().clone().filter(|p|p.at.elapsed()<=crate::calls::video::FRESH)}else{None};
         let picture=match current {
             Some(picture)=>picture,
             None=>{

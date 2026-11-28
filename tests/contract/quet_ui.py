@@ -23,7 +23,8 @@ for path in files:
                 hits += 1
     hosts.update(re.findall(r"https?://([a-zA-Z0-9.-]+)", text))
 # Host placeholder HA/IP/user và namespace SVG không phải URL riêng.
-allowed = {"HA", "IP", "user", "www.w3.org", "github.com"}
+# stc-chat.zdn.vn: CDN công khai của Zalo cho bộ sticker mặc định (logic Zalo PC, app.js builtInStickerSpec) — 28/11.
+allowed = {"HA", "IP", "user", "www.w3.org", "github.com", "stc-chat.zdn.vn"}
 for host in hosts:
     if host not in allowed:
         print("REVIEW: host ngoài danh sách công khai/placeholder")

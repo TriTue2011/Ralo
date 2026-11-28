@@ -37,6 +37,7 @@ pub struct Config {
     pub media:crate::calls::udp::UdpConfig,
     pub personal_mode: bool,
     pub personal_token: Option<String>,
+    pub desktop: Option<String>,
 }
 
 impl Config {
@@ -119,6 +120,9 @@ impl Config {
         } else {
             None
         };
+        let desktop = get("ZALO_PC_DESKTOP")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             username, password, managed_by_hash, session_seconds: hours * 3600.0, max_fails,
             cookie_secure: value("ZALO_PC_APP_COOKIE_SECURE", "") == "1",
@@ -150,6 +154,7 @@ impl Config {
             media:crate::calls::udp::UdpConfig {port:udp_port,dead_media:std::time::Duration::from_secs_f64(dead),setup_retries:retries,mic_agc:agc,mic_agc_max_db:agc_max_db,echo_delay,echo_ratio,source_root:Some(data_dir),allow_loopback,..Default::default()},
             personal_mode,
             personal_token,
+            desktop,
         })
     }
 }
@@ -180,13 +185,10 @@ fn random_hex() -> Option<String> {
 
 fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim();
-    if trimmed == "localhost" || trimmed == "::1" || trimmed == "127.0.0.1" || trimmed.starts_with("127.") {
+    if trimmed.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
-        return ip.is_loopback();
-    }
-    false
+    trimmed.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -330,6 +332,39 @@ mod tests {
                 _ => None,
             }).unwrap();
             assert_eq!(cfg.host, ok_host);
+        }
+    }
+
+    #[test]
+    fn desktop_config_parses_trimmed_lowercase_and_is_independent_of_personal_mode() {
+        let root = Fixture::new();
+        assert_eq!(root.config(&[]).unwrap().desktop, None);
+
+        let personal = Config::from_values(|k| match k {
+            "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+            "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+            _ => None,
+        }).unwrap();
+        assert!(personal.personal_mode);
+        assert_eq!(personal.desktop, None);
+
+        assert_eq!(root.config(&[("ZALO_PC_DESKTOP", "macos")]).unwrap().desktop.as_deref(), Some("macos"));
+        assert_eq!(root.config(&[("ZALO_PC_DESKTOP", " MacOS ")]).unwrap().desktop.as_deref(), Some("macos"));
+        assert_eq!(root.config(&[("ZALO_PC_DESKTOP", "")]).unwrap().desktop, None);
+        assert_eq!(root.config(&[("ZALO_PC_DESKTOP", "   ")]).unwrap().desktop, None);
+    }
+
+    #[test]
+    fn personal_mode_rejects_127_prefix_hostnames() {
+        let root = Fixture::new();
+        for bad_host in ["127.evil.com", "127.0.0.1.nip.io", "127.999.0.1"] {
+            let err = Config::from_values(|k| match k {
+                "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+                "ZALO_PC_HOST" => Some(bad_host.into()),
+                "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+                _ => None,
+            }).err().unwrap();
+            assert!(err.contains("loopback"), "Phải từ chối hostname bắt đầu bằng 127.: {bad_host}");
         }
     }
 }

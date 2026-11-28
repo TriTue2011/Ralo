@@ -2,7 +2,7 @@
 use std::{fs::{self, OpenOptions}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use crate::{auth, zalo::{contacts::{ContactBook, is_valid_display_name, placeholder_for}, cursor::text}};
+use crate::{auth, zalo::{contacts::{ContactBook, PLACEHOLDER_GROUP_MEMBER, is_placeholder_name, is_valid_display_name, placeholder_for}, cursor::text}};
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS messages (
  msg_type TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', ts REAL NOT NULL DEFAULT 0,
  raw_json TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (thread_type, thread_id, dedup_key));
 CREATE INDEX IF NOT EXISTS idx_messages_thread_ts ON messages (thread_type, thread_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_msgid ON messages (thread_type, thread_id, msg_id) WHERE msg_id <> '';
+CREATE INDEX IF NOT EXISTS idx_messages_thread_gmsgid ON messages (thread_type, thread_id, global_msg_id) WHERE global_msg_id <> '';
 CREATE TABLE IF NOT EXISTS reads (thread_type TEXT NOT NULL, thread_id TEXT NOT NULL, ts REAL NOT NULL DEFAULT 0,
  PRIMARY KEY (thread_type, thread_id));
 CREATE TABLE IF NOT EXISTS left_groups (thread_id TEXT PRIMARY KEY, left_at REAL NOT NULL DEFAULT 0);";
@@ -18,6 +20,10 @@ const MAX_MESSAGE: usize = 256 * 1024;
 
 pub fn first(value: &Value, keys: &[&str]) -> String {
     keys.iter().map(|key| text(&value[key])).find(|v| !v.is_empty() && v != "0").unwrap_or_default()
+}
+
+fn first_text(value: &Value, keys: &[&str]) -> String {
+    keys.iter().map(|key| text(&value[key])).find(|v| !v.is_empty()).unwrap_or_default()
 }
 
 pub fn dedup_key(message: &Value) -> String {
@@ -28,6 +34,68 @@ pub fn dedup_key(message: &Value) -> String {
         let time = if message["time"].as_f64().unwrap_or(0.0) == 0.0 { String::new() } else { text(&message["time"]) };
         format!("ct:{sender}:{time}:{}", text(&message["text"]))
     }
+}
+
+fn utc_date_ymd(unix_secs: u64) -> String {
+    let days: i64 = (unix_secs / 86_400u64) as i64;
+    let z: i64 = days + 719_468i64;
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64;
+    let doe: u64 = (z - era * 146_097i64) as u64;
+    let yoe: u64 = (doe - doe / 1_460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64;
+    let y: i64 = (yoe as i64) + era * 400i64;
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64);
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64;
+    let d: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64;
+    let m: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 };
+    let year: i64 = y + if m <= 2u64 { 1i64 } else { 0i64 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn message_richness(v: &Value, sender_id: &str, own_uid: &str, own_uin: Option<&str>, raw_len: usize) -> (u32, usize) {
+    let mut score: u32 = 0;
+    if v["recalled"] == true {
+        score += 120;
+    }
+    if !text(&v["file_url"]).is_empty() || !text(&v["raw"]["content"]["href"]).is_empty() {
+        score += 100;
+    }
+    if !text(&v["thumb_url"]).is_empty() || !text(&v["raw"]["content"]["thumb"]).is_empty() {
+        score += 40;
+    }
+    let has_sticker_field = v.get("sticker").is_some_and(|st| {
+        st.is_object() && !first(st, &["id", "stickerId", "sticker_id"]).is_empty()
+    });
+    let has_sticker_meta = has_sticker_field
+        || (first(&v["raw"], &["msgType", "type"]) == "chat.sticker"
+            && crate::ingress::sticker_info("chat.sticker", &v["raw"]["content"]).is_some());
+    if has_sticker_meta {
+        score += 60;
+    }
+    if has_sticker_field {
+        score += 10;
+    }
+    if v["raw"]["content"].is_object() {
+        score += 30;
+    }
+    if !v["raw"]["extraData"].is_null() || !v["raw"]["actionId"].is_null() || !v["raw"]["cmd"].is_null() {
+        score += 20;
+    }
+    if sender_id == own_uid {
+        score += 15;
+    }
+    if own_uin.is_none_or(|u| sender_id != u) {
+        score += 10;
+    }
+    let txt = v["text"].as_str().unwrap_or("").trim();
+    if !txt.is_empty()
+        && !matches!(
+            txt,
+            "[Sticker]" | "[Hình ảnh]" | "[Video]" | "[Tin nhắn thoại]" | "[Liên kết]" | "[Tập tin]"
+        )
+    {
+        score += 10;
+    }
+    (score, raw_len)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,20 +115,24 @@ impl Store {
     pub fn set_contacts(&self, book: Arc<ContactBook>) { *self.contacts.lock().unwrap() = Some(book); }
     pub fn dir(&self) -> &Path { &self.dir }
     pub fn open(dir: &Path, uid: &str) -> Result<Self, Error> {
+        Self::open_with_uin(dir, uid, None)
+    }
+
+    pub fn open_with_uin(dir: &Path, uid: &str, own_uin: Option<&str>) -> Result<Self, Error> {
         let path = dir.join("messages.db");
-        match Self::at(dir, path, uid) {
+        match Self::at(dir, path, uid, own_uin) {
             // Bảo toàn DB tài khoản cũ thay vì DELETE như Python. Không để lẫn lịch sử.
-            Err(Error::Account) => Self::at(dir, dir.join(format!("messages-{}.db",auth::digest(uid))), uid),
+            Err(Error::Account) => Self::at(dir, dir.join(format!("messages-{}.db", auth::digest(uid))), uid, own_uin),
             other => other,
         }
     }
 
-    fn at(dir: &Path, path: PathBuf, uid: &str) -> Result<Self, Error> {
+    fn at(dir: &Path, path: PathBuf, uid: &str, own_uin: Option<&str>) -> Result<Self, Error> {
         let mut options = OpenOptions::new(); options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
         let file = options.open(&path).map_err(|_| Error::Io)?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| Error::Io)?; }
-        let conn = Connection::open(&path)?;
+        let mut conn = Connection::open(&path)?;
         conn.busy_timeout(Duration::from_secs(3))?;
         // Lỗi kiểm schema/DB không bao giờ xóa hoặc tạo đè tệp cũ.
         let has_meta: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",[],|r| r.get(0))?;
@@ -75,27 +147,223 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         if !had_reads { conn.execute("INSERT OR REPLACE INTO reads SELECT thread_type,thread_id,MAX(ts) FROM messages GROUP BY thread_type,thread_id",[])?; }
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('account_uid',?)",[uid])?;
+        Self::migrate_dedup_and_own_uin(&mut conn, &path, uid, own_uin)?;
         Ok(Self { conn: Mutex::new(conn), path, uid: uid.into(), dir: dir.into(), contacts: Mutex::new(None) })
+    }
+
+    fn migrate_dedup_and_own_uin(conn: &mut Connection, path: &Path, uid: &str, own_uin: Option<&str>) -> Result<(), Error> {
+        let dedup_done: Option<String> = conn.query_row("SELECT value FROM meta WHERE key='migration_dedup_v1'", [], |r| r.get(0)).optional()?;
+        let uin_done: Option<String> = conn.query_row("SELECT value FROM meta WHERE key='migration_own_uin_v1'", [], |r| r.get(0)).optional()?;
+        let need_dedup = dedup_done.as_deref() != Some("1");
+        let target_uin: Option<&str> = own_uin.map(str::trim).filter(|u| !u.is_empty() && *u != uid);
+        let need_uin = target_uin.is_some_and(|u| uin_done.as_deref() != Some(u));
+        if !need_dedup && !need_uin {
+            return Ok(());
+        }
+
+        let has_dups: bool = if need_dedup {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE (CASE WHEN global_msg_id <> '' AND global_msg_id <> '0' THEN global_msg_id ELSE msg_id END) NOT IN ('','0') GROUP BY thread_type, thread_id, (CASE WHEN global_msg_id <> '' AND global_msg_id <> '0' THEN global_msg_id ELSE msg_id END) HAVING COUNT(*) > 1)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        let has_uin_rows: bool = if let Some(u) = target_uin.filter(|_| need_uin) {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE sender_id=?)", params![u], |r| r.get::<_, bool>(0))?
+        } else {
+            false
+        };
+
+        if has_dups || has_uin_rows {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let now_s: u64 = auth::now().max(0.0) as u64;
+            let date = utc_date_ymd(now_s);
+            let mut backup_path = PathBuf::from(format!("{}.truoc-don-trung-{date}", path.display()));
+            if backup_path.exists() {
+                backup_path = PathBuf::from(format!("{}.truoc-don-trung-{date}-{now_s}", path.display()));
+            }
+            fs::copy(path, &backup_path).map_err(|_| Error::Io)?;
+            #[cfg(unix)] {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
+            }
+        }
+
+        let tx = conn.transaction()?;
+        if has_dups {
+            let dup_groups: Vec<(String, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT thread_type, thread_id, (CASE WHEN global_msg_id <> '' AND global_msg_id <> '0' THEN global_msg_id ELSE msg_id END) AS canon_id FROM messages WHERE (CASE WHEN global_msg_id <> '' AND global_msg_id <> '0' THEN global_msg_id ELSE msg_id END) NOT IN ('','0') GROUP BY thread_type, thread_id, canon_id HAVING COUNT(*) > 1",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (kind, thread, canon_id) in dup_groups {
+                let candidates: Vec<(i64, String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT rowid, sender_id, raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (CASE WHEN global_msg_id <> '' AND global_msg_id <> '0' THEN global_msg_id ELSE msg_id END)=? ORDER BY rowid ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![kind, thread, canon_id], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows
+                };
+                if candidates.len() <= 1 {
+                    continue;
+                }
+                let mut best_rowid: i64 = candidates[0].0;
+                let mut best_score: (u32, usize) = (0u32, 0usize);
+                let mut has_best = false;
+                for (rowid, sender_id, raw_s) in &candidates {
+                    let parsed = serde_json::from_str::<Value>(raw_s).unwrap_or_else(|_| json!({}));
+                    let score = message_richness(&parsed, sender_id, uid, target_uin, raw_s.len());
+                    if !has_best || score > best_score {
+                        best_score = score;
+                        best_rowid = *rowid;
+                        has_best = true;
+                    }
+                }
+                for (rowid, _, _) in candidates {
+                    if rowid != best_rowid {
+                        tx.execute("DELETE FROM messages WHERE rowid=?", params![rowid])?;
+                    }
+                }
+            }
+        }
+
+        if has_uin_rows && let Some(u) = target_uin {
+            let uin_rows: Vec<(i64, String, String, String)> = {
+                let mut stmt = tx.prepare("SELECT rowid, thread_type, thread_id, raw_json FROM messages WHERE sender_id=?")?;
+                let rows = stmt
+                    .query_map(params![u], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (rowid, kind, thread, raw_s) in uin_rows {
+                let mut v: Value = serde_json::from_str::<Value>(&raw_s).unwrap_or_else(|_| json!({}));
+                if !v.is_object() {
+                    v = json!({});
+                }
+                v["sender_id"] = json!(uid);
+                v["is_self"] = json!(true);
+                v["direction"] = json!("out");
+                if v["sender_name"].as_str().is_none_or(|s| s == u || is_placeholder_name(s)) {
+                    v["sender_name"] = json!("");
+                }
+                if let Some(raw_obj) = v.get_mut("raw").and_then(Value::as_object_mut) {
+                    raw_obj.insert("uidFrom".into(), json!(uid));
+                    if kind == "user"
+                        && raw_obj.get("idTo").is_none_or(|x| {
+                            let t = text(x);
+                            t.is_empty() || t == "0" || t == uid || t == u
+                        })
+                    {
+                        raw_obj.insert("idTo".into(), json!(thread));
+                    }
+                }
+                let new_key = dedup_key(&v);
+                let new_raw = serde_json::to_string(&v).map_err(|_| Error::Database)?;
+                let other: Option<(i64, String, String)> = tx
+                    .query_row(
+                        "SELECT rowid, sender_id, raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=? AND rowid<>? LIMIT 1",
+                        params![kind, thread, new_key, rowid],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                    )
+                    .optional()?;
+                if let Some((other_rowid, other_sender, other_raw)) = other {
+                    let cur_score = message_richness(&v, uid, uid, target_uin, new_raw.len());
+                    let other_v = serde_json::from_str::<Value>(&other_raw).unwrap_or_else(|_| json!({}));
+                    let other_score = message_richness(&other_v, &other_sender, uid, target_uin, other_raw.len());
+                    if other_score >= cur_score {
+                        tx.execute("DELETE FROM messages WHERE rowid=?", params![rowid])?;
+                    } else {
+                        tx.execute("DELETE FROM messages WHERE rowid=?", params![other_rowid])?;
+                        tx.execute(
+                            "UPDATE messages SET dedup_key=?, sender_id=?, raw_json=? WHERE rowid=?",
+                            params![new_key, uid, new_raw, rowid],
+                        )?;
+                    }
+                } else {
+                    tx.execute(
+                        "UPDATE messages SET dedup_key=?, sender_id=?, raw_json=? WHERE rowid=?",
+                        params![new_key, uid, new_raw, rowid],
+                    )?;
+                }
+            }
+        }
+
+        if need_dedup {
+            tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('migration_dedup_v1','1')", [])?;
+        }
+        if need_uin && let Some(u) = target_uin {
+            tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('migration_own_uin_v1',?)", params![u])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn record(&self, kind: &str, thread: &str, message: &Value) -> Result<bool, Error> {
         let raw = serde_json::to_string(message).map_err(|_| Error::Database)?;
         if raw.len() > MAX_MESSAGE { return Err(Error::TooLarge); }
-        let max = self.retention()["max_per_thread"].as_u64().unwrap_or(20000);
+        let settings = self.retention();
+        let max = settings["max_per_thread"].as_u64().unwrap_or(20000);
+        let exempt = settings["exceptions"].as_array().into_iter().flatten().any(|e| {
+            e["thread_type"].as_str() == Some(kind) && e["thread_id"].as_str() == Some(thread)
+        });
+        let key = dedup_key(message);
+        let raw_msg_id = first(&message["raw"], &["msgId", "msgID"]);
+        let raw_global_id = first(&message["raw"], &["globalMsgId"]);
+        let msg_id_col = {
+            let m = first(message, &["id", "client_id"]);
+            if m.is_empty() { raw_msg_id.clone() } else { m }
+        };
+        let global_id_col = text(&message["global_msg_id"]);
+        let mut candidate_ids: Vec<String> = Vec::new();
+        for s in [&msg_id_col, &global_id_col, &raw_msg_id, &raw_global_id] {
+            if !s.is_empty() && s != "0" && !candidate_ids.contains(s) {
+                candidate_ids.push(s.clone());
+            }
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let inserted = tx.execute("INSERT OR IGNORE INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            params![kind,thread,dedup_key(message),text(&message["sender_id"]),first(message,&["id","client_id"]),text(&message["global_msg_id"]),first(message,&["msg_type","kind"]),first(message,&["text","file_name"]),message["time"].as_f64().unwrap_or(0.0),raw])?;
+        let mut existing_key: Option<String> = None;
+        for cid in &candidate_ids {
+            existing_key = tx.query_row(
+                "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=?) LIMIT 1",
+                params![kind, thread, cid, cid],
+                |r| r.get(0),
+            ).optional()?;
+            if existing_key.is_some() {
+                break;
+            }
+        }
+        let (inserted, target_key): (usize, String) = if let Some(found_key) = existing_key {
+            (0usize, found_key)
+        } else {
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![kind, thread, &key, text(&message["sender_id"]), &msg_id_col, &global_id_col, first(message, &["msg_type", "kind"]), first_text(message, &["text", "file_name"]), message["time"].as_f64().unwrap_or(0.0), raw],
+            )?;
+            (n, key)
+        };
         if inserted == 0 {
             let has_file_url = message.get("file_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
             let has_thumb_url = message.get("thumb_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            let has_sticker = message.get("sticker").is_some_and(Value::is_object);
             let new_content = message.get("raw").and_then(|r| r.get("content")).filter(|v| !v.is_null());
             let new_extra = message.get("raw").and_then(|r| r.get("extraData")).filter(|v| !v.is_null());
-            if has_file_url || has_thumb_url || new_content.is_some() || new_extra.is_some() {
-                let key = dedup_key(message);
+            if has_file_url || has_thumb_url || has_sticker || new_content.is_some() || new_extra.is_some() {
                 let old_raw: Option<String> = tx.query_row(
                     "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",
-                    params![kind, thread, key], |r| r.get(0)).optional()?;
+                    params![kind, thread, &target_key], |r| r.get(0)).optional()?;
                 if let Some(old_s) = old_raw && let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s)
                     && old_json["recalled"] != true {
                     let mut changed = false;
@@ -111,10 +379,18 @@ impl Store {
                         if let Some(content) = new_content {
                             let old_content = raw_obj.get("content");
                             let incoming_has_href = content.get("href").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+                            let incoming_is_sticker = first(&message["raw"], &["msgType", "type"]) == "chat.sticker"
+                                || message["kind"].as_str() == Some("sticker");
+                            let incoming_has_sticker = incoming_is_sticker
+                                && crate::ingress::sticker_info("chat.sticker", content).is_some();
                             let old_missing_or_incomplete = match old_content {
                                 None => true,
                                 Some(v) if v.is_null() => true,
-                                Some(v) if v.is_object() => incoming_has_href && v.get("href").and_then(Value::as_str).unwrap_or("").is_empty(),
+                                Some(Value::String(s)) => incoming_has_sticker && (s.is_empty() || s == "[Sticker]" || s == "{}"),
+                                Some(v) if v.is_object() => {
+                                    (incoming_has_href && v.get("href").and_then(Value::as_str).unwrap_or("").is_empty())
+                                        || (incoming_has_sticker && first(v, &["id", "stickerId", "sticker_id"]).is_empty())
+                                }
                                 _ => false,
                             };
                             if old_missing_or_incomplete {
@@ -127,15 +403,24 @@ impl Store {
                             changed = true;
                         }
                     }
+                    if has_sticker && old_json.get("sticker").is_none_or(Value::is_null) {
+                        old_json["sticker"] = message["sticker"].clone();
+                        old_json["kind"] = json!("sticker");
+                        let cur_t = text(&old_json["text"]);
+                        if cur_t.is_empty() || cur_t == "sendBubbleMessage" || cur_t.trim_start().starts_with('{') {
+                            old_json["text"] = json!("[Sticker]");
+                        }
+                        changed = true;
+                    }
                     if changed && let Ok(updated_raw) = serde_json::to_string(&old_json) && updated_raw.len() <= MAX_MESSAGE {
                         let _ = tx.execute(
                             "UPDATE messages SET raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
-                            params![updated_raw, kind, thread, key]);
+                            params![updated_raw, kind, thread, &target_key]);
                     }
                 }
             }
         }
-        if inserted > 0 && max > 0 {
+        if inserted > 0 && max > 0 && !exempt {
             tx.execute("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT -1 OFFSET ?)", params![kind,thread,max])?;
         }
         tx.commit()?;
@@ -177,19 +462,20 @@ impl Store {
         let by_ts = up_to_ts
             .filter(|t| t.is_finite() && *t > 0.0)
             .map(|t| if t > 1e12 { t / 1000.0 } else { t });
-        let by_msg = if by_ts.is_none() {
-            if let Some(mid) = msg_id.filter(|s| !s.is_empty()) {
-                conn.query_row(
-                    "SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=? OR json_extract(raw_json,'$.raw.msgId')=?)",
-                    params![kind, thread, mid, mid, mid],
-                    |r| r.get::<_, Option<f64>>(0),
-                ).optional()?.flatten().filter(|t| t.is_finite() && *t > 0.0)
-            } else {
-                None
-            }
+        let has_msg_id = msg_id.is_some_and(|s| !s.is_empty());
+        let by_msg = if by_ts.is_none() && has_msg_id {
+            let mid = msg_id.unwrap();
+            conn.query_row(
+                "SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=? OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?)",
+                params![kind, thread, mid, mid, mid],
+                |r| r.get::<_, Option<f64>>(0),
+            ).optional()?.flatten().filter(|t| t.is_finite() && *t > 0.0)
         } else {
             None
         };
+        if by_ts.is_none() && by_msg.is_none() && has_msg_id {
+            return Ok((false, before));
+        }
         let target_ts = by_ts.or(by_msg).unwrap_or_else(|| {
             let max_msg: f64 = conn.query_row(
                 "SELECT COALESCE(MAX(ts),0) FROM messages WHERE thread_type=? AND thread_id=?",
@@ -253,8 +539,8 @@ impl Store {
         for item in items {
             let gid=first(&item,&["globalDelMsgId","globalMsgId","msgId"]); let cid=first(&item,&["clientDelMsgId","cliMsgId"]);
             if gid.is_empty() && cid.is_empty(){continue;}
-            let mut stmt=tx.prepare("SELECT dedup_key,raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ((?<>'' AND (msg_id=? OR global_msg_id=? OR json_extract(raw_json,'$.raw.msgId')=?)) OR (?<>'' AND json_extract(raw_json,'$.raw.cliMsgId')=?))")?;
-            let rows=stmt.query_map(params![kind,thread,gid,gid,gid,gid,cid,cid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+            let mut stmt=tx.prepare("SELECT dedup_key,raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ((?<>'' AND (msg_id=? OR global_msg_id=? OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?)) OR (?<>'' AND (CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=? OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?)))")?;
+            let rows=stmt.query_map(params![kind,thread,gid,gid,gid,gid,cid,cid,cid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
             drop(stmt);
             for (key,raw) in rows {
                 let old:Value=serde_json::from_str(&raw).map_err(|_|Error::Database)?;
@@ -268,6 +554,27 @@ impl Store {
             }
         }
         tx.commit()?; Ok(changed)
+    }
+
+    pub fn resolve_msg_id(&self, kind: &str, thread: &str, cli_msg_id: &str) -> Result<Option<String>, Error> {
+        let cid = cli_msg_id.trim();
+        if cid.is_empty() || cid == "0" {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT msg_id, global_msg_id, CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT) FROM messages WHERE thread_type=? AND thread_id=? AND (CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=? OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?) ORDER BY ts DESC, rowid DESC LIMIT 1",
+                params![kind, thread, cid, cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(msg_id, global_msg_id, raw_msg_id)| {
+            [raw_msg_id, msg_id, global_msg_id]
+                .into_iter()
+                .flatten()
+                .find(|s| !s.is_empty() && s != "0")
+        }))
     }
 
     pub fn threads(&self) -> Result<Vec<Value>, Error> {
@@ -298,10 +605,16 @@ impl Store {
             let last_out = last["is_self"].as_bool().unwrap_or(false);
             let sid = text(&last["sender_id"]);
             let resolved_sender = if !last_out && !sid.is_empty() && !is_valid_display_name(&raw_sender, &sid) {
-                let status = book.as_ref().map_or("unknown", |b| b.contact_status("user", &sid, &self.uid));
-                book.as_ref()
-                    .and_then(|b| b.name("user", &sid))
-                    .unwrap_or_else(|| placeholder_for("user", status).to_owned())
+                if kind == "group" {
+                    book.as_ref()
+                        .and_then(|b| b.name("user", &sid))
+                        .unwrap_or_else(|| PLACEHOLDER_GROUP_MEMBER.to_owned())
+                } else {
+                    let status = book.as_ref().map_or("unknown", |b| b.contact_status("user", &sid, &self.uid));
+                    book.as_ref()
+                        .and_then(|b| b.name("user", &sid))
+                        .unwrap_or_else(|| placeholder_for("user", status).to_owned())
+                }
             } else {
                 raw_sender
             };
@@ -316,7 +629,7 @@ impl Store {
                 .or(last_fallback)
                 .unwrap_or_else(|| placeholder_for(&kind, status).to_owned());
             out.push(json!({"thread_type":kind,"thread_id":thread,"count":row.get::<_,u64>(2)?,"incoming_count":incoming,"unread":unread,
-                "first_ts":row.get::<_,f64>(3)?,"last_ts":row.get::<_,f64>(4)?,"last_text":first(&last,&["text","file_name"]),
+                "first_ts":row.get::<_,f64>(3)?,"last_ts":row.get::<_,f64>(4)?,"last_text":first_text(&last,&["text","file_name"]),
                 "last_out":last_out,"last_sender_name":resolved_sender,"name":display_name}));
         }
         Ok(out)
@@ -367,8 +680,8 @@ impl Store {
     }
 
     fn appearance_checked(value: &Value) -> Result<Value, &'static str> {
-        const CHOICES: [(&str, &[&str]); 7] = [
-            ("theme", &["auto","light","dark","midnight","contrast","sepia","forest","amoled","rose","ocean"]), ("font", &["zalo","system","sans","serif","mono","arial","times","georgia","verdana","tahoma","trebuchet","segoe","roboto","calibri","cambria","palatino","garamond","couriernew","consolas","comic","dejavu","noto","liberation"]), ("fscope", &["chat","all"]),
+        const CHOICES: [(&str, &[&str]); 8] = [
+            ("theme", &["auto","light","dark","midnight","contrast","sepia","forest","amoled","rose","ocean"]), ("font", &["zalo","system","sans","serif","mono","arial","times","georgia","verdana","tahoma","trebuchet","segoe","roboto","calibri","cambria","palatino","garamond","couriernew","consolas","comic","dejavu","noto","liberation"]), ("fscope", &["chat","all"]), ("fsize", &["auto","sm","md","lg","xl"]),
             ("accent", &["ralo","blue","green","purple","orange","pink","teal"]), ("bubble", &["classic","rounded","compact"]),
             ("lh", &["compact","normal","relaxed"]), ("bg", &["plain","pattern","gradient"]),
         ];
@@ -537,6 +850,11 @@ mod tests {
         // Màu nhấn Ralo + khoá phiên bản rv=1 (giao diện gửi kèm toàn bộ cài đặt) phải lưu được; rv khác 1 bị từ chối.
         assert_eq!(store.update_appearance(&json!({"accent":"ralo","rv":1})).unwrap(), json!({"accent":"ralo","rv":1}));
         assert!(store.update_appearance(&json!({"rv":2})).is_err());
+        for fsize in ["auto", "sm", "md", "lg", "xl"] {
+            assert_eq!(store.update_appearance(&json!({"fsize": fsize})).unwrap()["fsize"], fsize, "cỡ chữ hợp lệ phải lưu được");
+        }
+        assert!(store.update_appearance(&json!({"fsize": "huge"})).is_err());
+        assert!(store.update_appearance(&json!({"fsize": 18})).is_err());
     }
 
     #[test]
@@ -754,6 +1072,425 @@ mod tests {
         assert_eq!(store.history("group", "7207174697869896661", 10, 0, None).unwrap().0.len(), 1);
         assert!(store.unmark_group_left("7207174697869896661").unwrap());
         assert!(store.threads().unwrap().iter().any(|t| t["thread_id"] == "7207174697869896661"));
+    }
+
+    #[test]
+    fn record_respects_retention_exceptions_for_max_per_thread() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        store
+            .update_retention(&json!({
+                "max_per_thread": 2,
+                "exceptions": [{"thread_type": "user", "thread_id": "u-keep", "days": 0}]
+            }))
+            .unwrap();
+        for i in 1..=4 {
+            assert!(store.record("user", "u-keep", &message(i, i as f64)).unwrap());
+            assert!(store.record("user", "u-cap", &message(10 + i, i as f64)).unwrap());
+        }
+        assert_eq!(store.history("user", "u-keep", 50, 0, None).unwrap().0.len(), 4);
+        assert_eq!(store.history("user", "u-cap", 50, 0, None).unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn change_message_and_mark_read_up_to_handle_numeric_ids_and_unknown_msg_id() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        assert!(
+            store
+                .record(
+                    "user",
+                    "peer-num",
+                    &json!({
+                        "id": "9001",
+                        "sender_id": "peer-num",
+                        "text": "0",
+                        "time": 100.0,
+                        "is_self": false,
+                        "raw": {"msgId": 9001, "cliMsgId": 777888}
+                    })
+                )
+                .unwrap()
+        );
+        let thread = store
+            .threads()
+            .unwrap()
+            .into_iter()
+            .find(|t| t["thread_id"] == "peer-num")
+            .unwrap();
+        assert_eq!(thread["last_text"], "0");
+
+        assert_eq!(
+            store.mark_read_up_to("user", "peer-num", None, Some("missing-id")).unwrap(),
+            (false, 1)
+        );
+        assert_eq!(
+            store.mark_read_up_to("user", "peer-num", None, Some("9001")).unwrap(),
+            (true, 0)
+        );
+
+        let changed = store
+            .change_message("user", "peer-num", &json!({"clientDelMsgId": "777888"}), false)
+            .unwrap();
+        assert_eq!(changed, vec!["9001"]);
+        let (history, _) = store.history("user", "peer-num", 10, 0, None).unwrap();
+        assert_eq!(history[0]["recalled"], true);
+    }
+
+    #[test]
+    fn record_blocks_same_msg_id_or_global_msg_id_with_different_sender_and_keeps_existing() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let original = json!({
+            "id": "8534000111222",
+            "global_msg_id": "999000111",
+            "sender_id": "fake-own",
+            "sender_name": "Tôi",
+            "text": "tin ban dau",
+            "time": 100.0,
+            "is_self": true,
+            "raw": {"msgId": "8534000111222", "globalMsgId": "999000111"}
+        });
+        assert!(store.record("user", "fake-peer", &original).unwrap());
+
+        let dup_same_msg_id = json!({
+            "id": "8534000111222",
+            "sender_id": "fake-uin",
+            "sender_name": "Nguoi khac",
+            "text": "ban trung msg_id",
+            "time": 101.0,
+            "is_self": false,
+            "raw": {"msgId": "8534000111222"}
+        });
+        assert!(!store.record("user", "fake-peer", &dup_same_msg_id).unwrap());
+
+        let dup_same_global_id = json!({
+            "id": "8534000111999",
+            "global_msg_id": "999000111",
+            "sender_id": "fake-uin",
+            "sender_name": "Nguoi khac",
+            "text": "ban trung global_msg_id",
+            "time": 102.0,
+            "is_self": false,
+            "raw": {"msgId": "8534000111999", "globalMsgId": "999000111"}
+        });
+        assert!(!store.record("user", "fake-peer", &dup_same_global_id).unwrap());
+
+        let dup_raw_global_matches_msg_id = json!({
+            "id": "8534000111888",
+            "sender_id": "other-sender",
+            "text": "ban trung raw.globalMsgId",
+            "time": 103.0,
+            "raw": {"msgId": "8534000111888", "globalMsgId": "8534000111222"}
+        });
+        assert!(!store.record("user", "fake-peer", &dup_raw_global_matches_msg_id).unwrap());
+
+        let (history, _) = store.history("user", "fake-peer", 10, 0, None).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["sender_id"], "fake-own");
+        assert_eq!(history[0]["text"], "tin ban dau");
+
+        // Hội thoại khác có thể ghi cùng msgId; id="0" không chặn tin khác.
+        assert!(store.record("user", "other-peer", &dup_same_msg_id).unwrap());
+        assert!(store.record("user", "fake-peer", &json!({"id":"0","sender_id":"fake-peer","text":"tin 0 a","time":104.0})).unwrap());
+        assert!(store.record("user", "fake-peer", &json!({"id":"0","sender_id":"fake-peer","text":"tin 0 b","time":105.0})).unwrap());
+    }
+
+    #[test]
+    fn migration_dedups_keeps_richest_rewrites_own_uin_backs_up_and_is_idempotent() {
+        let root = Fixture::new();
+        let db_path = root.0.join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('account_uid','uid-real')", []).unwrap();
+
+        // 1) Trùng cùng msg_id trong peer-1: bản sau (rowid lớn hơn) giàu hơn bản đầu -> giữ bản sau.
+        let poor_dup = json!({
+            "id": "m-dup-1",
+            "sender_id": "uin-old",
+            "sender_name": "uin-old",
+            "text": "[Hình ảnh]",
+            "time": 10.0,
+            "raw": {"msgId": "m-dup-1"}
+        });
+        let rich_dup = json!({
+            "id": "m-dup-1",
+            "sender_id": "uid-real",
+            "sender_name": "",
+            "text": "",
+            "time": 10.0,
+            "is_self": true,
+            "direction": "out",
+            "file_url": "https://example.com/a.jpg",
+            "thumb_url": "https://example.com/t.jpg",
+            "raw": {"msgId": "m-dup-1", "content": {"href": "https://example.com/a.jpg"}}
+        });
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('user','peer-1','id:m-dup-1:uin-old','uin-old','m-dup-1','',10.0,?)",
+            params![poor_dup.to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('user','peer-1','id:m-dup-1:uid-real','uid-real','m-dup-1','',10.0,?)",
+            params![rich_dup.to_string()],
+        ).unwrap();
+
+        // 2) Trùng cùng global_msg_id trong grp-1 với điểm hoà nhau -> giữ rowid nhỏ hơn (c1).
+        let tie_1 = json!({"id": "c1", "global_msg_id": "g-tie-1", "sender_id": "peer-x", "text": "chao", "time": 20.0, "raw": {"msgId": "c1"}});
+        let tie_2 = json!({"id": "c2", "global_msg_id": "g-tie-1", "sender_id": "peer-x", "text": "chao", "time": 20.0, "raw": {"msgId": "c2"}});
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('group','grp-1','id:c1:peer-x','peer-x','c1','g-tie-1',20.0,?)",
+            params![tie_1.to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('group','grp-1','id:c2:peer-x','peer-x','c2','g-tie-1',20.0,?)",
+            params![tie_2.to_string()],
+        ).unwrap();
+
+        // 3) Tin của chính mình lưu dưới own_uin trong peer-2 -> viết lại sang uid-real.
+        let own_uin_msg = json!({
+            "id": "m-uin-1",
+            "sender_id": "uin-old",
+            "sender_name": "uin-old",
+            "is_self": false,
+            "direction": "in",
+            "text": "tu thiet bi khac",
+            "time": 30.0,
+            "raw": {"msgId": "m-uin-1", "uidFrom": "uin-old", "idTo": "uid-real"}
+        });
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('user','peer-2','id:m-uin-1:uin-old','uin-old','m-uin-1','',30.0,?)",
+            params![own_uin_msg.to_string()],
+        ).unwrap();
+
+        // 4) Va chạm dedup_key khi đổi sender_id uin-old -> uid-real trong peer-3: giữ bản giàu hơn.
+        let col_poor = json!({
+            "id": "m-col-1",
+            "sender_id": "uin-old",
+            "text": "[Hình ảnh]",
+            "time": 40.0,
+            "raw": {"msgId": "m-col-1"}
+        });
+        let col_rich = json!({
+            "id": "m-col-1",
+            "sender_id": "uid-real",
+            "is_self": true,
+            "direction": "out",
+            "text": "",
+            "time": 40.0,
+            "file_url": "https://example.com/col.jpg",
+            "raw": {"msgId": "m-col-1", "content": {"href": "https://example.com/col.jpg"}}
+        });
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('user','peer-3','id:m-col-1:uin-old','uin-old','m-col-1','',40.0,?)",
+            params![col_poor.to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('user','peer-3','id:m-col-1:uid-real','uid-real','m-col-2','',40.0,?)",
+            params![col_rich.to_string()],
+        ).unwrap();
+        drop(conn);
+
+        let store = Store::open_with_uin(&root.0, "uid-real", Some("uin-old")).unwrap();
+        let backups_after_first: Vec<PathBuf> = fs::read_dir(&root.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("messages.db.truoc-don-trung-")))
+            .collect();
+        assert_eq!(backups_after_first.len(), 1);
+        assert_eq!(store.usage().unwrap()["messages"], 4);
+
+        let (p1, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0]["file_url"], "https://example.com/a.jpg");
+
+        let (g1, _) = store.history("group", "grp-1", 10, 0, None).unwrap();
+        assert_eq!(g1.len(), 1);
+        assert_eq!(g1[0]["id"], "c1");
+
+        let (p2, _) = store.history("user", "peer-2", 10, 0, None).unwrap();
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0]["sender_id"], "uid-real");
+        assert_eq!(p2[0]["is_self"], true);
+        assert_eq!(p2[0]["direction"], "out");
+        assert_eq!(p2[0]["sender_name"], "");
+        assert_eq!(p2[0]["raw"]["uidFrom"], "uid-real");
+        assert_eq!(p2[0]["raw"]["idTo"], "peer-2");
+
+        let (p3, _) = store.history("user", "peer-3", 10, 0, None).unwrap();
+        assert_eq!(p3.len(), 1);
+        assert_eq!(p3[0]["file_url"], "https://example.com/col.jpg");
+        drop(store);
+
+        // Mở lại cùng (uid, own_uin) -> idempotent, không tạo thêm bản sao lưu.
+        let store2 = Store::open_with_uin(&root.0, "uid-real", Some("uin-old")).unwrap();
+        assert_eq!(store2.usage().unwrap()["messages"], 4);
+        let backups_after_second: usize = fs::read_dir(&root.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("messages.db.truoc-don-trung-")))
+            .count();
+        assert_eq!(backups_after_second, 1);
+    }
+
+    #[test]
+    fn sticker_dedup_prefers_richer_sticker_in_record_and_migration() {
+        // 1) Store::record: bản sticker nghèo lưu trước -> bản giàu đến sau (cùng dedup_key và khác dedup_key/cùng msg_id)
+        // đều trả Ok(false) (không tạo dòng trùng) và làm giàu bản đã lưu.
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "uid-real").unwrap();
+        let poor_same_key = json!({
+            "id": "stk-1",
+            "sender_id": "peer-1",
+            "kind": "system",
+            "text": "[Sticker]",
+            "time": 100.0,
+            "sticker": null,
+            "raw": {"msgId": "stk-1", "msgType": "chat.sticker", "content": "[Sticker]"}
+        });
+        assert!(store.record("user", "peer-1", &poor_same_key).unwrap());
+
+        let rich_same_key = json!({
+            "id": "stk-1",
+            "sender_id": "peer-1",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "time": 100.0,
+            "sticker": {"id": "54321", "cat_id": "100", "type": 1},
+            "raw": {"msgId": "stk-1", "msgType": "chat.sticker", "content": {"catId": 100, "id": 54321, "type": 1}}
+        });
+        assert!(!store.record("user", "peer-1", &rich_same_key).unwrap());
+
+        let (hist1, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert_eq!(hist1.len(), 1);
+        assert_eq!(hist1[0]["kind"], "sticker");
+        assert_eq!(hist1[0]["sticker"], json!({"id": "54321", "cat_id": "100", "type": 1}));
+        assert_eq!(hist1[0]["raw"]["content"], json!({"catId": 100, "id": 54321, "type": 1}));
+
+        // Bản nghèo lưu trước với sender khác (dedup_key khác), bản giàu cùng msg_id đến sau -> vẫn làm giàu.
+        let poor_diff_key = json!({
+            "id": "stk-2",
+            "sender_id": "uin-old",
+            "kind": "system",
+            "text": "[Sticker]",
+            "time": 101.0,
+            "sticker": null,
+            "raw": {"msgId": "stk-2", "msgType": "chat.sticker", "content": "[Sticker]"}
+        });
+        assert!(store.record("user", "peer-2", &poor_diff_key).unwrap());
+
+        let rich_diff_key = json!({
+            "id": "stk-2",
+            "sender_id": "uid-real",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "time": 101.0,
+            "sticker": {"id": "54321", "cat_id": "100", "type": 1},
+            "raw": {"msgId": "stk-2", "msgType": "chat.sticker", "content": {"catId": 100, "id": 54321, "type": 1}}
+        });
+        assert!(!store.record("user", "peer-2", &rich_diff_key).unwrap());
+
+        let (hist2, _) = store.history("user", "peer-2", 10, 0, None).unwrap();
+        assert_eq!(hist2.len(), 1);
+        assert_eq!(hist2[0]["kind"], "sticker");
+        assert_eq!(hist2[0]["sticker"], json!({"id": "54321", "cat_id": "100", "type": 1}));
+        assert_eq!(hist2[0]["raw"]["content"], json!({"catId": 100, "id": 54321, "type": 1}));
+
+        // 2) Store::record: bản sticker giàu lưu trước -> bản nghèo đến sau KHÔNG được làm nghèo đi.
+        let rich_first = json!({
+            "id": "stk-3",
+            "sender_id": "peer-3",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "time": 102.0,
+            "sticker": {"id": "54321", "cat_id": "100", "type": 1},
+            "raw": {"msgId": "stk-3", "msgType": "chat.sticker", "content": {"catId": 100, "id": 54321, "type": 1}}
+        });
+        assert!(store.record("user", "peer-3", &rich_first).unwrap());
+
+        let poor_later = json!({
+            "id": "stk-3",
+            "sender_id": "peer-3",
+            "kind": "system",
+            "text": "[Sticker]",
+            "time": 102.0,
+            "sticker": null,
+            "raw": {"msgId": "stk-3", "msgType": "chat.sticker", "content": "[Sticker]"}
+        });
+        assert!(!store.record("user", "peer-3", &poor_later).unwrap());
+
+        let (hist3, _) = store.history("user", "peer-3", 10, 0, None).unwrap();
+        assert_eq!(hist3.len(), 1);
+        assert_eq!(hist3[0]["kind"], "sticker");
+        assert_eq!(hist3[0]["sticker"], json!({"id": "54321", "cat_id": "100", "type": 1}));
+        assert_eq!(hist3[0]["raw"]["content"], json!({"catId": 100, "id": 54321, "type": 1}));
+        drop(store);
+
+        // 3) Store::open_with_uin migration: bản nghèo mang sender_id="uid-real", bản giàu mang sender_id="uin-old"
+        // -> giữ bản giàu và viết lại sender_id thành "uid-real".
+        let mig_root = Fixture::new();
+        let db_path = mig_root.0.join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('account_uid','uid-real')", []).unwrap();
+        let mig_poor = json!({
+            "id": "m-stk-mig",
+            "sender_id": "uid-real",
+            "kind": "system",
+            "text": "[Sticker]",
+            "time": 50.0,
+            "sticker": null,
+            "raw": {"msgId": "m-stk-mig", "uidFrom": "uid-real", "msgType": "chat.sticker", "content": "[Sticker]"}
+        });
+        let mig_rich = json!({
+            "id": "m-stk-mig",
+            "sender_id": "uin-old",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "time": 50.0,
+            "sticker": {"id": "54321", "cat_id": "100", "type": 1},
+            "raw": {"msgId": "m-stk-mig", "uidFrom": "uin-old", "msgType": "chat.sticker", "content": {"catId": 100, "id": 54321, "type": 1}}
+        });
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('user','peer-mig','id:m-stk-mig:uid-real','uid-real','m-stk-mig','',50.0,?)",
+            params![mig_poor.to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,ts,raw_json) VALUES('user','peer-mig','id:m-stk-mig:uin-old','uin-old','m-stk-mig','',50.0,?)",
+            params![mig_rich.to_string()],
+        ).unwrap();
+        drop(conn);
+
+        let mig_store = Store::open_with_uin(&mig_root.0, "uid-real", Some("uin-old")).unwrap();
+        let (mig_hist, _) = mig_store.history("user", "peer-mig", 10, 0, None).unwrap();
+        assert_eq!(mig_hist.len(), 1);
+        assert_eq!(mig_hist[0]["sender_id"], "uid-real");
+        assert_eq!(mig_hist[0]["kind"], "sticker");
+        assert_eq!(mig_hist[0]["sticker"], json!({"id": "54321", "cat_id": "100", "type": 1}));
+        assert_eq!(mig_hist[0]["raw"]["content"], json!({"catId": 100, "id": 54321, "type": 1}));
+
+        // 4) message_richness: sticker đã thu hồi vẫn thắng sticker giàu chưa thu hồi.
+        let recalled_stk = json!({
+            "id": "stk-rec",
+            "sender_id": "peer-1",
+            "kind": "system",
+            "text": "Tin nhắn đã được thu hồi",
+            "recalled": true,
+            "raw": {"msgId": "stk-rec"}
+        });
+        let rich_stk = json!({
+            "id": "stk-rec",
+            "sender_id": "peer-1",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "sticker": {"id": "54321", "cat_id": "100", "type": 1},
+            "raw": {"msgId": "stk-rec", "msgType": "chat.sticker", "content": {"catId": 100, "id": 54321, "type": 1}}
+        });
+        let recalled_s = recalled_stk.to_string();
+        let rich_s = rich_stk.to_string();
+        assert!(
+            message_richness(&recalled_stk, "peer-1", "uid-real", None, recalled_s.len())
+                > message_richness(&rich_stk, "peer-1", "uid-real", None, rich_s.len())
+        );
     }
 }
 

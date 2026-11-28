@@ -12,6 +12,7 @@ mod svc;
 mod call_api;
 mod call_video;
 mod webui;
+mod zalo_pc_assets;
 mod privacy;
 mod app_api;
 mod info_api;
@@ -26,6 +27,7 @@ mod m7_ops;
 mod reaction;
 mod voice2text;
 mod file_inbox;
+mod desktop_api;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -36,7 +38,6 @@ const MAX_JSON: usize = 64 * 1024;
 const GET_STUBS: &[&str] = &[
 ];
 const POST_STUBS: &[&str] = &[
-    "/api/history-sync/start", "/api/history-sync/cancel", "/api/history-sync/retry", "/api/history-sync/import",
 ];
 // Các đường đánh dấu Z trong HOP-DONG.md §2.1.
 const GET_ZALO_STUBS: &[&str] = &[
@@ -100,6 +101,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/app/logout", post(logout))
         .route("/api/app/password", post(app_api::password))
         .route("/api/app/autologin", get(app_api::autologin))
+        .route("/api/desktop/devices", get(desktop_api::devices))
         .route("/api/security", get(app_api::security).post(app_api::revoke))
         .route("/api/proxy", get(proxy_api::get_proxy).post(proxy_api::post_proxy))
         .route("/api/privacy/status", get(privacy::status))
@@ -148,6 +150,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/stickers/search", get(sticker::search))
         .route("/api/stickers/recommended", get(sticker::recommended))
         .route("/api/stickers/category/{id}", get(sticker::category))
+        .route("/api/stickers/detail/{id}", get(sticker::detail))
         .route("/api/reaction/list", get(reaction::list))
         .route("/api/voice2text", post(voice2text::start))
         .route("/api/voice2text/{req_id}", get(voice2text::get))
@@ -180,7 +183,11 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/settings/wallpapers/tele/{name}",get(receive::wallpaper_tele_image))
         .route("/api/retention/run",post(receive::prune))
         .route("/api/retention/preview",post(receive::prune_preview))
-        .route("/api/history-sync/status",get(receive::history_sync_status));
+        .route("/api/history-sync/status",get(receive::history_sync_status))
+        .route("/api/history-sync/start",post(receive::history_sync_start))
+        .route("/api/history-sync/cancel",post(receive::history_sync_cancel))
+        .route("/api/history-sync/retry",post(receive::history_sync_retry))
+        .route("/api/history-sync/import",post(receive::history_sync_import));
     for path in GET_STUBS { routes = routes.route(path, get(stub)); }
     for path in POST_STUBS { routes = routes.route(path, post(stub)); }
     for path in GET_ZALO_STUBS { routes = routes.route(path, get(zalo_stub)); }
@@ -263,9 +270,24 @@ fn cookie(app: &App, token: &str, seconds: u64) -> String {
 }
 
 async fn app_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Json<Value> {
-    if authenticated(&app, &headers) {
-        Json(json!({"logged_in":true,"username":app.config.username,"can_change_password":!app.config.managed_by_hash && !app.config.personal_mode,"personal_mode":app.config.personal_mode}))
-    } else { Json(json!({"logged_in":false,"username":"","personal_mode":app.config.personal_mode})) }
+    let mut body = if authenticated(&app, &headers) {
+        json!({
+            "logged_in": true,
+            "username": app.config.username,
+            "can_change_password": !app.config.managed_by_hash && !app.config.personal_mode,
+            "personal_mode": app.config.personal_mode
+        })
+    } else {
+        json!({
+            "logged_in": false,
+            "username": "",
+            "personal_mode": app.config.personal_mode
+        })
+    };
+    if let Some(desktop) = app.config.desktop.as_deref() {
+        body["desktop"] = json!(desktop);
+    }
+    Json(body)
 }
 
 async fn login(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -586,6 +608,18 @@ mod tests {
                 let expected = if needs_zalo { (401, "chua_dang_nhap") } else { (501, "chua_trien_khai") };
                 assert_eq!((code,body),(expected.0,json!({"error":expected.1})),"{method} {path}");
             }
+        }
+        for (method, path) in [
+            ("GET", "/api/history-sync/status"),
+            ("POST", "/api/history-sync/start"),
+            ("POST", "/api/history-sync/cancel"),
+            ("POST", "/api/history-sync/retry"),
+            ("POST", "/api/history-sync/import"),
+        ] {
+            let (code, _, body) = send(&app, method, path, "", "{}").await;
+            assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap_app"})), "{method} {path}");
+            let (code, _, body) = send(&app, method, path, cookie, "{}").await;
+            assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap"})), "{method} {path}");
         }
         for (method, path) in [("POST","/api/qr/new"),("GET","/api/qr/status"),("POST","/api/zalo/logout")] {
             assert_eq!(send(&app,method,path,"","{}").await.2,json!({"error":"chua_dang_nhap_app"}));

@@ -92,6 +92,24 @@ async fn serve(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Res
         };
     }
     let Some(&Asset(_, mime, access, data)) = ASSETS.iter().find(|asset| asset.0 == path) else {
+        if let Some((mime, data)) = super::zalo_pc_assets::lookup(path) {
+            let mut response = (
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, "public, max-age=86400"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                ],
+                axum::body::Body::from(data),
+            )
+                .into_response();
+            if app.ingress_prefix.is_none() {
+                response
+                    .headers_mut()
+                    .insert(header::X_FRAME_OPTIONS, "SAMEORIGIN".parse().unwrap());
+            }
+            return response;
+        }
         return error(StatusCode::NOT_FOUND, "not_found");
     };
     if access != Access::Public {
@@ -267,5 +285,45 @@ mod tests {
         let locked_resp = fetch(&locked_app, "/ui/img/ralo-192.png", &cookie).await;
         assert_eq!(locked_resp.status(), StatusCode::OK);
         assert_eq!(locked_resp.headers()[header::CONTENT_TYPE], "image/png");
+    }
+
+    #[tokio::test]
+    async fn zalo_pc_emoji_and_reaction_assets_are_sorted_and_public() {
+        const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+        let assets = crate::rest::zalo_pc_assets::ZALO_PC_ASSETS;
+        assert!(assets.windows(2).all(|w| w[0].0 < w[1].0));
+
+        let root = crate::test_support::Fixture::new();
+        let app = router(root.config(&[]).unwrap());
+        let cookie = super::super::tests::login_ok(&app).await;
+
+        let svg_resp = fetch(&app, "/ui/zalo-pc/reactions/heart.svg", "").await;
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        assert_eq!(svg_resp.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(svg_resp.headers()[header::CACHE_CONTROL], "public, max-age=86400");
+        assert_eq!(svg_resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(svg_resp.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(svg_resp.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+        let svg_body = to_bytes(svg_resp.into_body(), usize::MAX).await.unwrap();
+        assert!(svg_body.starts_with(b"<svg"));
+
+        let png_resp = fetch(&app, "/ui/zalo-pc/emoji-64/row-30-column-43.png", "").await;
+        assert_eq!(png_resp.status(), StatusCode::OK);
+        assert_eq!(png_resp.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(png_resp.headers()[header::CACHE_CONTROL], "public, max-age=86400");
+        let png_body = to_bytes(png_resp.into_body(), usize::MAX).await.unwrap();
+        assert!(png_body.starts_with(PNG_MAGIC));
+
+        let json_resp = fetch(&app, "/ui/zalo-pc/emoji-data.json", "").await;
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        assert_eq!(json_resp.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(json_resp.headers()[header::CACHE_CONTROL], "public, max-age=86400");
+
+        assert_eq!(fetch(&app, "/ui/zalo-pc/../app.js", &cookie).await.status(), StatusCode::NOT_FOUND);
+
+        let off = router(root.config(&[("ZALO_PC_UI", "off")]).unwrap());
+        assert_eq!(fetch(&off, "/ui/zalo-pc/reactions/heart.svg", "").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(fetch(&off, "/ui/zalo-pc/emoji-64/row-30-column-43.png", "").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(fetch(&off, "/ui/zalo-pc/emoji-data.json", "").await.status(), StatusCode::NOT_FOUND);
     }
 }

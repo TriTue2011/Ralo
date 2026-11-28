@@ -19,3 +19,4 @@ pub(crate) mod file_inbox;
 mod file_probe;
 pub mod rich_text;
 pub mod recall;
+pub mod phone_sync;

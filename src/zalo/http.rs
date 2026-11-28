@@ -31,6 +31,9 @@ pub(crate) fn is_zalo_domain(url: &Url) -> bool {
 
 impl ZaloEndpoints {
     pub(crate) fn with_proxy_store(mut self,path:PathBuf)->Self {self.proxy_store=Some(path);self}
+    pub(crate) fn active_proxy(&self) -> Option<String> {
+        self.proxy_store.as_ref().and_then(|path| crate::proxy::active_url(path))
+    }
     // Cùng chính sách host/port và DNS với HTTP. Chỉ test được mở ws loopback.
     pub(crate) fn ws_url(&self, raw: &str) -> Result<Url, Error> {
         let url = Url::parse(raw).map_err(|_| Error::BlockedUrl)?;
@@ -188,14 +191,14 @@ impl ZaloHttp {
         let jar = Arc::new(Jar::default());
         let client = Client::builder().user_agent(user_agent).cookie_provider(jar.clone())
             .https_only(https_only).no_proxy().dns_resolver(Arc::new(PublicDns))
-            .connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
             .referer(false).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
             .build().map_err(|_| Error::Client)?;
         Ok(Self { client, jar, endpoints, session_cookie: None,proxy_client:Mutex::new(None),user_agent:user_agent.into() })
     }
 
     async fn request_client(&self,url:&Url)->Result<Client,Error> {
-        let active=self.endpoints.proxy_store.as_ref().and_then(|path|crate::proxy::active_url(path));
+        let active=self.endpoints.active_proxy();
         let Some(proxy)=active else {self.proxy_client.lock().unwrap().take();return Ok(self.client.clone());};
         // URL và redirect vẫn qua allowlist. Kiểm DNS đích cả khi CONNECT sẽ do proxy phân giải.
         #[cfg(test)]
@@ -232,6 +235,12 @@ impl ZaloHttp {
         self.get_json_with_options(url, timeout, None, true).await
     }
 
+    pub async fn get_bytes(&self, url: Url, timeout: Duration, max_bytes: usize) -> Result<(StatusCode, Vec<u8>), Error> {
+        tokio::time::timeout(timeout, self.request_raw(url, None, None, true, max_bytes))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
     pub async fn get_json_with_options(&self, url: Url, timeout: Duration, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
         tokio::time::timeout(timeout, self.request_json(url, None, false, user_agent, send_origin)).await.map_err(|_| Error::Timeout)?
     }
@@ -252,7 +261,7 @@ impl ZaloHttp {
         tokio::time::timeout(timeout,self.request_json(url,Some((content_type,body)),false,user_agent,send_origin)).await.map_err(|_|Error::Timeout)?
     }
 
-    async fn request_json(&self, mut url: Url, form: Option<(String,Vec<u8>)>, allow_empty: bool, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
+    async fn request_raw(&self, mut url: Url, form: Option<(String,Vec<u8>)>, user_agent: Option<&str>, send_origin: bool, max_bytes: usize) -> Result<(StatusCode, Vec<u8>), Error> {
         for hop in 0..=MAX_REDIRECTS {
             self.endpoints.check(&url)?;
             let client=self.request_client(&url).await?;
@@ -267,7 +276,7 @@ impl ZaloHttp {
                 request = request.header(header::ORIGIN,"https://chat.zalo.me");
             }
             if let Some(cookie) = &self.session_cookie { request = request.header(header::COOKIE,cookie); }
-            let mut reply = request.send().await.map_err(|_| Error::Network)?;
+            let mut reply = request.send().await.map_err(|e| if e.is_timeout() { Error::Timeout } else { Error::Network })?;
             let status = reply.status();
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if form.is_some() { return Err(Error::BlockedUrl); }
@@ -277,20 +286,26 @@ impl ZaloHttp {
                 url = url.join(location).map_err(|_| Error::BlockedUrl)?;
                 continue;
             }
-            if status != StatusCode::OK { return Ok((status, Value::Null)); }
+            if status != StatusCode::OK { return Ok((status, Vec::new())); }
 
             let mut bytes = Vec::new();
-            while let Some(chunk) = reply.chunk().await.map_err(|_| Error::Network)? {
-                if chunk.len() > MAX_JSON - bytes.len() { return Err(Error::TooLarge); }
+            while let Some(chunk) = reply.chunk().await.map_err(|e| if e.is_timeout() { Error::Timeout } else { Error::Network })? {
+                if chunk.len() > max_bytes.saturating_sub(bytes.len()) { return Err(Error::TooLarge); }
                 bytes.extend_from_slice(&chunk);
             }
-            let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-            if allow_empty && raw.iter().all(u8::is_ascii_whitespace) { return Ok((status, Value::Null)); }
-            let data = serde_json::from_slice::<Value>(raw).map_err(|_| Error::InvalidJson)?;
-            if !data.is_object() { return Err(Error::InvalidJson); }
-            return Ok((status, data));
+            return Ok((status, bytes));
         }
         unreachable!()
+    }
+
+    async fn request_json(&self, url: Url, form: Option<(String,Vec<u8>)>, allow_empty: bool, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
+        let (status, bytes) = self.request_raw(url, form, user_agent, send_origin, MAX_JSON).await?;
+        if status != StatusCode::OK { return Ok((status, Value::Null)); }
+        let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        if allow_empty && raw.iter().all(u8::is_ascii_whitespace) { return Ok((status, Value::Null)); }
+        let data = serde_json::from_slice::<Value>(raw).map_err(|_| Error::InvalidJson)?;
+        if !data.is_object() { return Err(Error::InvalidJson); }
+        Ok((status, data))
     }
 }
 
@@ -300,7 +315,7 @@ fn proxy_client(proxy:&str,agent:&str,jar:Arc<Jar>)->Result<Client,Error> {
     Client::builder().user_agent(agent).cookie_provider(jar).no_proxy()
         .proxy(reqwest::Proxy::all(proxy).map_err(|_|Error::Client)?)
         .dns_resolver(Arc::new(ProxyDns(host))).referer(false)
-        .connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
         .build().map_err(|_|Error::Client)
 }
@@ -438,5 +453,33 @@ mod tests {
         let captured = seen.lock().unwrap().clone();
         assert_eq!(captured[0], ("/api/message/sms".into(), "zalo-pc-qr/1.0".into(), Some("https://chat.zalo.me".into())));
         assert_eq!(captured[1], ("/api/voicecall/answer".into(), "ZaloPC-win32-24v697".into(), None));
+    }
+
+    #[tokio::test]
+    async fn get_bytes_streams_binary_enforces_limit_and_returns_empty_on_non_200() {
+        let server = FakeZalo::spawn(Router::new()
+            .route("/ok", get(|| async { vec![1u8, 2, 3, 4, 5] }))
+            .route("/redir", get(|| async { Redirect::temporary("/ok") }))
+            .route("/err", get(|| async { StatusCode::NOT_FOUND }))).await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let http = ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap();
+        assert_eq!(http.get_bytes(endpoints.auth_url("/ok", ""), TIMEOUT, 16).await.unwrap(), (StatusCode::OK, vec![1, 2, 3, 4, 5]));
+        assert_eq!(http.get_bytes(endpoints.auth_url("/redir", ""), TIMEOUT, 16).await.unwrap(), (StatusCode::OK, vec![1, 2, 3, 4, 5]));
+        assert_eq!(http.get_bytes(endpoints.auth_url("/err", ""), TIMEOUT, 16).await.unwrap(), (StatusCode::NOT_FOUND, Vec::new()));
+        assert_eq!(http.get_bytes(endpoints.auth_url("/ok", ""), TIMEOUT, 4).await, Err(Error::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn get_json_returns_timeout_on_slow_response() {
+        let server = FakeZalo::spawn(Router::new().route("/slow", get(|| async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Json(json!({"ok": true}))
+        }))).await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let http = ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap();
+        assert_eq!(
+            http.get_json(endpoints.auth_url("/slow", ""), Duration::from_millis(30)).await,
+            Err(Error::Timeout)
+        );
     }
 }

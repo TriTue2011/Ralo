@@ -138,7 +138,7 @@ function buildRuntime({ customApi, mutate } = {}) {
 
   const S = {
     tab: "chats",
-    uid: "2299202778703002936",
+    uid: "9100000000000002936",
     cur: null,
     msgs: [],
     groups: [],

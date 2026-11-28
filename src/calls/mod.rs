@@ -65,7 +65,7 @@ impl CallStore {
     pub fn snapshot(&self) -> Value {
         let state = self.state.lock().unwrap();
         let calls: Vec<_> = state.calls.iter().rev().map(|entry| serde_json::to_value(entry).unwrap()).collect();
-        let active = state.calls.iter().rev().find(|entry| entry.live()).map(|entry| serde_json::to_value(entry).unwrap());
+        let active = pick_active(&state.calls).map(|entry| serde_json::to_value(entry).unwrap());
         json!({"calls":calls,"active":active})
     }
 
@@ -75,7 +75,10 @@ impl CallStore {
 
     pub fn has_call(&self, call_id: u32) -> bool { self.find(call_id).is_some() }
 
-    pub fn active(&self)->Option<CallEntry> {self.state.lock().unwrap().calls.iter().rev().find(|entry|entry.live()).cloned()}
+    pub fn active(&self)->Option<CallEntry> {
+        let state = self.state.lock().unwrap();
+        pick_active(&state.calls).cloned()
+    }
 
     pub fn busy(&self,call_id:u32,peer:&str,thread_id:&str,call_type:&str,now:f64)->Option<CallEntry> {
         let mut state=self.state.lock().unwrap();if state.calls.iter().any(|entry|entry.call_id==call_id.to_string()){return None;}
@@ -90,9 +93,17 @@ impl CallStore {
     pub fn incoming(&self, call_id: u32, peer: &str, thread_id: &str, call_type: &str, now: f64) -> Option<CallEntry> {
         let mut state = self.state.lock().unwrap();
         if state.calls.iter().any(|entry| entry.call_id == call_id.to_string()) { return None; }
-        supersede(&mut state.calls, now);
+        let _ = supersede(&mut state.calls, now);
         let entry = CallEntry::new(call_id, peer, thread_id, call_type, "in", "incoming", now);
         push(&mut state.calls, entry.clone()); Some(entry)
+    }
+
+    pub(crate) fn incoming_taking_superseded(&self, call_id: u32, peer: &str, thread_id: &str, call_type: &str, now: f64) -> (Option<CallEntry>, Vec<CallEntry>) {
+        let mut state = self.state.lock().unwrap();
+        if state.calls.iter().any(|entry| entry.call_id == call_id.to_string()) { return (None, Vec::new()); }
+        let superseded = supersede(&mut state.calls, now);
+        let entry = CallEntry::new(call_id, peer, thread_id, call_type, "in", "incoming", now);
+        push(&mut state.calls, entry.clone()); (Some(entry), superseded)
     }
 
     pub fn group_incoming(&self,call_id:u32,peer:&str,thread_id:&str,now:f64)->Option<CallEntry> {
@@ -102,9 +113,16 @@ impl CallStore {
 
     pub fn outgoing(&self, call_id: u32, peer: &str, thread_id: &str, call_type: &str, now: f64) -> CallEntry {
         let mut state = self.state.lock().unwrap();
-        supersede(&mut state.calls, now);
+        let _ = supersede(&mut state.calls, now);
         let entry = CallEntry::new(call_id, peer, thread_id, call_type, "out", "sent", now);
         push(&mut state.calls, entry.clone()); entry
+    }
+
+    pub(crate) fn outgoing_taking_superseded(&self, call_id: u32, peer: &str, thread_id: &str, call_type: &str, now: f64) -> (CallEntry, Vec<CallEntry>) {
+        let mut state = self.state.lock().unwrap();
+        let superseded = supersede(&mut state.calls, now);
+        let entry = CallEntry::new(call_id, peer, thread_id, call_type, "out", "sent", now);
+        push(&mut state.calls, entry.clone()); (entry, superseded)
     }
 
     pub fn error(&self, call_id: u32, peer: &str, thread_id: &str, call_type: &str, detail: &str, now: f64) -> CallEntry {
@@ -154,10 +172,20 @@ impl CallStore {
     }
 }
 
-fn supersede(calls: &mut [CallEntry], now: f64) {
+fn pick_active(calls: &[CallEntry]) -> Option<&CallEntry> {
+    calls.iter().rev().find(|entry| entry.live() && entry.call_type != "group")
+        .or_else(|| calls.iter().rev().find(|entry| entry.live()))
+}
+
+fn supersede(calls: &mut [CallEntry], now: f64) -> Vec<CallEntry> {
+    let mut superseded = Vec::new();
     for call in calls.iter_mut().filter(|call| call.live()) {
-        call.status = "ended".into(); call.ended_at = Some(now); call.detail = "superseded_by_new_call".into();
+        call.status = "ended".into();
+        call.ended_at = Some(now);
+        call.detail = "superseded_by_new_call".into();
+        superseded.push(call.clone());
     }
+    superseded
 }
 
 fn push(calls: &mut Vec<CallEntry>, entry: CallEntry) {
@@ -193,6 +221,45 @@ mod tests {
         for id in 8..=MAX_RECORDS as u32 + 8 { calls.outgoing(id, "peer", "thread", "user", id as f64); }
         assert_eq!(calls.snapshot()["calls"].as_array().unwrap().len(), MAX_RECORDS);
         assert!(calls.find(7).is_none());
+    }
+
+    #[test]
+    fn group_incoming_does_not_hijack_active_one_to_one_call_and_supersede_returns_ended_entries() {
+        let calls = CallStore::default();
+        calls.incoming(100, "peer-1", "thread-1", "user", 1.0).unwrap();
+        calls.group_incoming(101, "group-peer", "group-1", 2.0).unwrap();
+        assert_eq!(calls.active().unwrap().call_id, "100");
+        assert_eq!(calls.snapshot()["active"]["call_id"], "100");
+
+        let (inc, sup_inc) = calls.incoming_taking_superseded(102, "peer-2", "thread-2", "user", 3.0);
+        assert_eq!(inc.unwrap().call_id, "102");
+        let sup_inc_ids: Vec<&str> = sup_inc.iter().map(|e| e.call_id.as_str()).collect();
+        assert_eq!(sup_inc_ids, vec!["100", "101"]);
+        for entry in &sup_inc {
+            assert_eq!(entry.status, "ended");
+            assert_eq!(entry.ended_at, Some(3.0));
+            assert_eq!(entry.detail, "superseded_by_new_call");
+        }
+
+        calls.group_incoming(103, "group-peer-2", "group-2", 4.0).unwrap();
+        assert_eq!(calls.active().unwrap().call_id, "102");
+        assert_eq!(calls.snapshot()["active"]["call_id"], "102");
+
+        let (out, sup_out) = calls.outgoing_taking_superseded(104, "peer-3", "thread-3", "user", 5.0);
+        assert_eq!(out.call_id, "104");
+        assert_eq!(out.status, "sent");
+        let sup_out_ids: Vec<&str> = sup_out.iter().map(|e| e.call_id.as_str()).collect();
+        assert_eq!(sup_out_ids, vec!["102", "103"]);
+        for entry in &sup_out {
+            assert_eq!(entry.status, "ended");
+            assert_eq!(entry.ended_at, Some(5.0));
+            assert_eq!(entry.detail, "superseded_by_new_call");
+        }
+
+        assert_eq!(calls.end(104, "user_end", 6.0).unwrap().status, "ended");
+        calls.group_incoming(105, "group-peer-3", "group-3", 7.0).unwrap();
+        assert_eq!(calls.active().unwrap().call_id, "105");
+        assert_eq!(calls.snapshot()["active"]["call_id"], "105");
     }
 
 }

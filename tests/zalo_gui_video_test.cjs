@@ -358,7 +358,7 @@ test("3. Chọn/gửi tệp a.mp4 thì form gửi có tệp đúng tên đuôi v
 // -----------------------------------------------------------------------------------------
 test("4. Hiển thị tin: tin kind=file tên đuôi .mp4 và có file_url vẽ <video>, tin .zip vẫn thẻ tệp", () => {
   const { hook } = createSandbox();
-  hook.S.uid = "2299202778703002936";
+  hook.S.uid = "9100000000000002936";
   hook.S.cur = { id: "group789", type: "group" };
 
   // 4.1. Tin kind=file nhưng tên đuôi .mp4 có file_url
@@ -374,7 +374,7 @@ test("4. Hiển thị tin: tin kind=file tên đuôi .mp4 và có file_url vẽ 
   assert.equal(videoTag.className, "vid");
   assert.equal(videoTag.controls, true);
   // Kiểm tra URL đi qua withAcct (chứa ?account= hoặc &account=)
-  assert.match(videoTag.src, /[?&]account=2299202778703002936(&|$)/, "src video phải có ?account=");
+  assert.match(videoTag.src, /[?&]account=9100000000000002936(&|$)/, "src video phải có ?account=");
 
   // 4.2. Tin kind=file đuôi .zip
   const zipMsg = {
@@ -416,7 +416,7 @@ test("5. Đột biến: Bỏ nhánh (3) nhận diện kind=file video khiến ki
   );
 
   const { hook: mutatedHook } = createSandbox(mutatedSrc);
-  mutatedHook.S.uid = "2299202778703002936";
+  mutatedHook.S.uid = "9100000000000002936";
   mutatedHook.S.cur = { id: "group789", type: "group" };
 
   const testFileMsg = {

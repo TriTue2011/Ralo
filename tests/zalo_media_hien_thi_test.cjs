@@ -352,7 +352,7 @@ test("1. Dữ liệu thật MAU.anh_tu_gui: 2 ảnh cùng group_layout_id + 1 �
 // -----------------------------------------------------------------------------
 test("2. Album 3 ảnh camera HA khác sender_id và extraData-only -> renderMsgs() gom 1 lưới .album.n3; gid=0 bị loại", () => {
   const { hook, getEl } = createSandbox();
-  hook.S.uid = "2299202778703002936";
+  hook.S.uid = "9100000000000002936";
   hook.S.cur = { id: "7953696368991176113", type: "group", name: "Camera" };
 
   const GID = "1795753504835";
@@ -361,7 +361,7 @@ test("2. Album 3 ảnh camera HA khác sender_id và extraData-only -> renderMsg
     kind: "photo",
     direction: "out",
     is_self: true,
-    sender_id: "2299202778703002936",
+    sender_id: "9100000000000002936",
     time: 1795753504,
     file_url: "https://photo-stal-14.zdn.vn/1.jpg",
     raw: { content: { params: JSON.stringify({ group_layout_id: GID, id_in_group: 0, total_item_in_group: 3, is_group_layout: 1 }) } },
@@ -381,7 +381,7 @@ test("2. Album 3 ảnh camera HA khác sender_id và extraData-only -> renderMsg
     kind: "photo",
     direction: "out",
     is_self: true,
-    sender_id: "2299202778703002936-device2",
+    sender_id: "9100000000000002936-device2",
     time: 1795753506,
     file_url: "https://photo-stal-14.zdn.vn/3.jpg",
     raw: {
@@ -417,14 +417,14 @@ test("3. Đột biến album: lọc lại theo sender_id -> 3 ảnh khác sender
   assert.notEqual(mutatedSrc, appSrc, "phải tạo được bản đột biến album");
 
   const { hook, getEl } = createSandbox({ src: mutatedSrc });
-  hook.S.uid = "2299202778703002936";
+  hook.S.uid = "9100000000000002936";
   hook.S.cur = { id: "7953696368991176113", type: "group" };
 
   const GID = "1795753504835";
   hook.mergeMsgs([
-    { id: "a1", kind: "photo", sender_id: "2299202778703002936", time: 1, file_url: "https://x/1.jpg", raw: { content: { params: JSON.stringify({ group_layout_id: GID, id_in_group: 0, total_item_in_group: 3 }) } } },
+    { id: "a1", kind: "photo", sender_id: "9100000000000002936", time: 1, file_url: "https://x/1.jpg", raw: { content: { params: JSON.stringify({ group_layout_id: GID, id_in_group: 0, total_item_in_group: 3 }) } } },
     { id: "a2", kind: "photo", sender_id: "me", time: 2, file_url: "https://x/2.jpg", raw: { content: { params: JSON.stringify({ group_layout_id: GID, id_in_group: 1, total_item_in_group: 3 }) } } },
-    { id: "a3", kind: "photo", sender_id: "2299202778703002936-dev2", time: 3, file_url: "https://x/3.jpg", raw: { content: { params: JSON.stringify({ group_layout_id: GID, id_in_group: 2, total_item_in_group: 3 }) } } },
+    { id: "a3", kind: "photo", sender_id: "9100000000000002936-dev2", time: 3, file_url: "https://x/3.jpg", raw: { content: { params: JSON.stringify({ group_layout_id: GID, id_in_group: 2, total_item_in_group: 3 }) } } },
   ]);
   hook.renderMsgs();
 
@@ -437,7 +437,7 @@ test("3. Đột biến album: lọc lại theo sender_id -> 3 ảnh khác sender
 // -----------------------------------------------------------------------------
 test("4. Video MAU.view_404: preload=metadata + poster=?thumb=1; không thumb không gắn poster; đột biến preload=auto -> đỏ", () => {
   const { hook } = createSandbox();
-  hook.S.uid = "2299202778703002936";
+  hook.S.uid = "9100000000000002936";
   hook.S.cur = { id: "7953696368991176113", type: "group" };
 
   for (const row of MAU.view_404) {
@@ -447,8 +447,8 @@ test("4. Video MAU.view_404: preload=metadata + poster=?thumb=1; không thumb kh
     assert.ok(vid, `tin ${row.msg_id} phải vẽ <video>`);
     assert.equal(vid.getAttribute("preload"), "metadata");
     assert.equal(vid.controls, true);
-    assert.match(vid.getAttribute("src"), new RegExp(`/api/file/view\\?.*msg_id=${row.msg_id}.*account=2299202778703002936`));
-    assert.match(vid.getAttribute("poster"), new RegExp(`/api/file/view\\?.*msg_id=${row.msg_id}.*thumb=1.*account=2299202778703002936`));
+    assert.match(vid.getAttribute("src"), new RegExp(`/api/file/view\\?.*msg_id=${row.msg_id}.*account=9100000000000002936`));
+    assert.match(vid.getAttribute("poster"), new RegExp(`/api/file/view\\?.*msg_id=${row.msg_id}.*thumb=1.*account=9100000000000002936`));
   }
 
   const noThumbMsg = hook.normMsg({
@@ -465,7 +465,7 @@ test("4. Video MAU.view_404: preload=metadata + poster=?thumb=1; không thumb kh
   const mutatedSrc = appSrc.replace('preload: "metadata", playsinline: true', 'preload: "auto", playsinline: true');
   assert.notEqual(mutatedSrc, appSrc);
   const { hook: mutatedHook } = createSandbox({ src: mutatedSrc });
-  mutatedHook.S.uid = "2299202778703002936";
+  mutatedHook.S.uid = "9100000000000002936";
   mutatedHook.S.cur = { id: "7953696368991176113", type: "group" };
   const mutatedVid = mutatedHook.bubbleBody(mutatedHook.normMsg(rowToMsg(MAU.view_404[0]))).querySelector("video");
   assert.notEqual(mutatedVid.getAttribute("preload"), "metadata", "đột biến bỏ preload=metadata khiến kiểm thử đỏ");
@@ -498,7 +498,7 @@ test("5. AudioContext: không tạo trước gesture đầu tiên; click/keydown
   for (const gesture of ["click", "keydown"]) {
     const spy = makeSpyAudio();
     const { hook, document } = createSandbox({ AudioContext: spy.FakeAudioCtx });
-    hook.S.uid = "2299202778703002936";
+    hook.S.uid = "9100000000000002936";
     hook.S.sound = true;
     document.hidden = true;
 

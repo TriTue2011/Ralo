@@ -24,7 +24,7 @@ pub fn valid_source_personal(raw:&str,speaker:bool)->bool {
 pub fn mask_url(raw:&str)->String {
     let mut result=raw.to_owned();
     if let Some(start)=result.find("://").map(|n|n+3) {
-        let end=result[start..].find('/').map_or(result.len(),|n|start+n);
+        let end=result[start..].find(['/', '?', '#']).map_or(result.len(),|n|start+n);
         if let Some(at)=result[start..end].rfind('@').map(|n|n+start) {
             if let Some(colon)=result[start..at].find(':').map(|n|n+start){result.replace_range(colon+1..at,"***");}
         }
@@ -208,5 +208,21 @@ mod tests {
         assert!(devices.update("pc", &json!({"mic_url":"http://127.0.0.1:8080/audio"})).is_ok());
         assert!(devices.update("pc", &json!({"mic_url":"/dev/audio"})).is_err());
         assert!(devices.update("pc", &json!({"mic_url":"test"})).is_err());
+    }
+
+    #[test]
+    fn mask_url_stops_authority_scan_at_query_or_fragment() {
+        assert_eq!(
+            mask_url("http://192.168.1.5:8080?user=a@b.com"),
+            "http://192.168.1.5:8080?user=a@b.com"
+        );
+        assert_eq!(
+            mask_url("http://user:pass@192.168.1.5?email=a@b.com"),
+            "http://user:***@192.168.1.5?email=a@b.com"
+        );
+        assert_eq!(
+            mask_url("http://192.168.1.5:8080#a@b"),
+            "http://192.168.1.5:8080#a@b"
+        );
     }
 }

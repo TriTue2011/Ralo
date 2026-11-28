@@ -46,10 +46,19 @@
         <button class="icon-btn back" id="chat-back" aria-label="Quay lại"><span data-i="back"></span></button>
         <span class="av" id="chat-av"></span>
         <div class="head-main" title="Xem thông tin hội thoại"><div class="head-name" id="chat-name"></div><div class="head-sub" id="chat-sub"></div></div>
+        <button class="icon-btn" id="btn-chat-search" aria-label="Tìm tin nhắn trong hội thoại" aria-pressed="false" title="Tìm tin nhắn trong hội thoại (Ctrl+F)"><span data-i="search"></span></button>
         <button class="icon-btn" id="btn-call" aria-label="Gọi thoại" title="Gọi thoại"><span data-i="phone"></span></button>
         <button class="icon-btn" id="btn-video" aria-label="Gọi video" title="Gọi video"><span data-i="video"></span></button>
         <button class="icon-btn" id="btn-info" aria-label="Thông tin hội thoại" aria-pressed="false" title="Thông tin hội thoại"><span data-i="panel" class="ic-wide"></span><span data-i="list" class="ic-phone"></span></button>
       </header>
+      <div class="chat-search" id="chat-search" role="search" aria-label="Tìm tin nhắn trong hội thoại" hidden>
+        <input id="chat-search-in" type="search" placeholder="Tìm tin nhắn trong hội thoại…" autocomplete="off">
+        <span class="cs-count" id="chat-search-count" aria-live="polite"></span>
+        <button class="btn sm" id="chat-search-more" type="button" hidden>Tìm tin cũ hơn</button>
+        <button class="icon-btn" id="chat-search-prev" type="button" aria-label="Kết quả cũ hơn" title="Kết quả cũ hơn (Enter)">▲</button>
+        <button class="icon-btn" id="chat-search-next" type="button" aria-label="Kết quả mới hơn" title="Kết quả mới hơn (Shift+Enter)">▼</button>
+        <button class="icon-btn" id="chat-search-close" type="button" aria-label="Đóng tìm kiếm" title="Đóng (Esc)"><span data-i="x"></span></button>
+      </div>
       <div class="notice" id="chat-notice" hidden></div>
       <div class="msgs" id="msgs" role="log" aria-live="polite" aria-label="Tin nhắn"></div>
       <div class="selbar" id="selbar" hidden></div>
@@ -62,6 +71,7 @@
           <button class="icon-btn" id="btn-attach" aria-label="Đính kèm tệp" title="Đính kèm tệp"><span data-i="clip"></span></button>
           <button class="icon-btn" id="btn-sticker" aria-label="Gửi nhãn dán" title="Nhãn dán"><span data-i="sticker"></span></button>
           <button class="icon-btn" id="btn-rec" aria-label="Ghi âm tin nhắn thoại" title="Ghi âm"><span data-i="mic"></span></button>
+          <button class="icon-btn" id="btn-quickmsg" aria-label="Tin nhắn nhanh (/)" title="Tin nhắn nhanh (gõ / trong ô soạn)"><span data-i="bolt"></span></button>
           <button class="icon-btn" id="btn-thread-svc" aria-label="Dịch vụ cho hội thoại này" title="Dịch vụ cho hội thoại này"><span data-i="grid"></span></button>
         </div>
         <div class="cinput">

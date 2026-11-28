@@ -664,6 +664,34 @@ async fn allow_loopback_config_controls_local_media_sources_while_blocking_metad
     media_on.stop(104).unwrap();
 }
 
+#[tokio::test]
+async fn speaker_url_enforces_allow_loopback_and_blocks_metadata() {
+    let relay_off=fake();let info_off=info(&relay_off,None);
+    let cfg_off=UdpConfig {allow_loopback:false,allow_loopback_relays:true,..config()};
+    let media_off=UdpMedia::new(cfg_off);let (tx1,_)=mpsc::unbounded_channel();
+    media_off.start(105,&info_off,CallRole::Caller,options(false,false),tx1).unwrap();
+    for bad in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://127.0.0.1:8080/internal",
+        "http://localhost:8080/internal",
+        "rtsp://192.168.1.50/a",
+        "test",
+    ] {
+        assert!(media_off.control(105,&MediaCommand {action:"start".into(),target:"speaker".into(),settings:json!({"speaker_url":bad})}).is_err(),"{bad}");
+    }
+    assert!(media_off.control(105,&MediaCommand {action:"start".into(),target:"mic".into(),settings:json!({"mic_url":"test","speaker_url":"http://127.0.0.1:8080/api/r1_speaker/duplex/1"})}).is_err());
+    assert!(media_off.control(105,&MediaCommand {action:"start".into(),target:"speaker".into(),settings:json!({"speaker_url":"http://192.168.1.50:8080/speaker"})}).is_ok());
+    media_off.stop(105).unwrap();
+
+    let relay_on=fake();let info_on=info(&relay_on,None);
+    let cfg_on=UdpConfig {allow_loopback:true,allow_loopback_relays:true,..config()};
+    let media_on=UdpMedia::new(cfg_on);let (tx2,_)=mpsc::unbounded_channel();
+    media_on.start(106,&info_on,CallRole::Caller,options(false,false),tx2).unwrap();
+    assert!(media_on.control(106,&MediaCommand {action:"start".into(),target:"speaker".into(),settings:json!({"speaker_url":"http://127.0.0.1:8080/internal"})}).is_ok());
+    assert!(media_on.control(106,&MediaCommand {action:"start".into(),target:"speaker".into(),settings:json!({"speaker_url":"http://169.254.169.254/latest/meta-data"})}).is_err());
+    media_on.stop(106).unwrap();
+}
+
 #[test]
 fn b7_silent_relay_records_probe_tx_local_bind_family_and_zero_rx() {
     let silent=fake();
@@ -794,4 +822,124 @@ fn browser_mic_backlog_is_bounded_to_160ms_and_never_errors() {
     assert_eq!(diag["mic_skipped"],250-8,"đúng 8 khung được giữ, còn lại đếm là bỏ: {diag}");
     assert!(diag["mic_level_db"].is_number()&&diag["echo_blocked"].is_number(),"có chỉ số chẩn đoán mic: {diag}");
     media.stop(31).unwrap();
+}
+
+#[test]
+fn callee_early_peer_end_promotes_ready_backup_and_emits_peer_ended_when_all_relays_drop() {
+    let a=fake();let b=fake();let info=info(&a,Some(&b));
+    let media=UdpMedia::new(config());let (tx,mut rx)=mpsc::unbounded_channel();
+    media.start(301,&info,CallRole::Callee,options(true,true),tx).unwrap();
+    let sel_rx=media.relay_selected(301).unwrap();
+    media.send_init(301).unwrap();
+    let (ia,client)=next(&a,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    let (ib,_)=next(&b,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&a,&ia,client,[1;4]);
+    next(&a,|p|p.len()==45);
+    accept(&b,&ib,client,[2;4]);
+    next(&b,|p|p.len()==45);
+    assert_eq!(media.snapshot(301).unwrap().counters["relay_selected"],0);
+    assert_eq!(sel_rx.borrow().as_ref().map(|e|e.rtp_address.as_str()),Some(info.rtp_address.as_str()));
+
+    let mut end=wire::end(0x22222222,[1;4],301);end[0]=2;
+    a.send_to(&end,client).unwrap();
+    wait_until(||media.snapshot(301).unwrap().counters["relay_selected"]==1);
+    assert_eq!(sel_rx.borrow().as_ref().map(|e|e.rtp_address.as_str()),Some(info.backup_relays[0].rtp_address.as_str()));
+    assert_eq!(rx.try_recv().unwrap(),MediaEvent::RelayDropped {index:0});
+    assert!(rx.try_recv().is_err());
+
+    end[14..18].copy_from_slice(&[2;4]);
+    b.send_to(&end,client).unwrap();
+    let mut seen=Vec::new();
+    wait_until(||{while let Ok(ev)=rx.try_recv(){seen.push(ev);}seen.contains(&MediaEvent::PeerEnded)});
+    assert!(seen.contains(&MediaEvent::RelayDropped {index:1}));
+    wait_until(||media.set_hold_media(301,false).is_err());
+    media.stop(301).unwrap();
+}
+
+#[test]
+fn unselected_backup_audio_cannot_poison_srtp_replay_window_of_selected_relay() {
+    let a=fake();let b=fake();let info_callee=info(&a,Some(&b));
+    let media=UdpMedia::new(config());let (tx,mut rx)=mpsc::unbounded_channel();
+    media.start(302,&info_callee,CallRole::Callee,options(false,true),tx).unwrap();
+    media.send_init(302).unwrap();
+    let (ia,client)=next(&a,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    let (ib,_)=next(&b,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&a,&ia,client,[1;4]);next(&a,|p|p.len()==45);
+    accept(&b,&ib,client,[2;4]);next(&b,|p|p.len()==45);
+    a.send_to(&[4,0x80,0,0,0,0,0,0,0,0,0,0,0],client).unwrap();
+    wait_until(||media.snapshot(302).unwrap().counters["relays"][0]["rx_total"]==2);
+
+    let mut crypto=Srtp::new(info_callee.srtp_key.as_ref().unwrap()).unwrap();
+    let high_rtp=wire::rtp(500,160000,0x22222222,&[0xf8,0xff,0xfe],true,0);
+    let mut high_pkt=vec![4];high_pkt.extend(crypto.protect(&high_rtp).unwrap());
+    b.send_to(&high_pkt,client).unwrap();
+    wait_until(||media.snapshot(302).unwrap().counters["relays"][1]["rx_total"]==2);
+
+    phone(&a,client,&info_callee,false);
+    wait_until(||media.snapshot(302).unwrap().counters["rtp_rx"]==1);
+    assert_eq!(media.snapshot(302).unwrap().counters["relay_selected"],0);
+    assert_eq!(media.snapshot(302).unwrap().counters["rtp_rx_dropped"],0);
+    assert_eq!(rx.try_recv().unwrap(),MediaEvent::FirstPhonePacket);
+    media.stop(302).unwrap();
+
+    let c1=fake();let c2=fake();let info_caller=info(&c1,Some(&c2));
+    let (tx2,_rx2)=mpsc::unbounded_channel();
+    media.start(303,&info_caller,CallRole::Caller,options(false,true),tx2).unwrap();
+    media.send_init(303).unwrap();
+    let (ic1,client2)=next(&c1,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    let (ic2,_)=next(&c2,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    accept(&c1,&ic1,client2,[3;4]);next(&c1,|p|p.len()==45);
+    accept(&c2,&ic2,client2,[4;4]);next(&c2,|p|p.len()==45);
+
+    let mut crypto2=Srtp::new(info_caller.srtp_key.as_ref().unwrap()).unwrap();
+    let high_rtp2=wire::rtp(500,160000,0x22222222,&[0xf8,0xff,0xfe],true,0);
+    let mut high_pkt2=vec![4];high_pkt2.extend(crypto2.protect(&high_rtp2).unwrap());
+    c2.send_to(&high_pkt2,client2).unwrap();
+    wait_until(||media.snapshot(303).unwrap().counters["relays"][1]["rx_total"]==2);
+
+    phone(&c1,client2,&info_caller,false);
+    wait_until(||media.snapshot(303).unwrap().counters["rtp_rx"]==1);
+    assert_eq!(media.snapshot(303).unwrap().counters["relay_selected"],0);
+    assert_eq!(media.snapshot(303).unwrap().counters["rtp_rx_dropped"],0);
+    media.stop(303).unwrap();
+}
+
+#[tokio::test]
+async fn speaker_url_enforces_loopback_and_blocks_cloud_metadata() {
+    let relay_off=fake();let info_off=info(&relay_off,None);
+    let cfg_off=UdpConfig {allow_loopback:false,allow_loopback_relays:true,..config()};
+    let media_off=UdpMedia::new(cfg_off);let (tx1,_)=mpsc::unbounded_channel();
+    media_off.start(304,&info_off,CallRole::Caller,options(false,false),tx1).unwrap();
+    for bad in [
+        "http://127.0.0.1:9999/spk",
+        "http://localhost:9999/spk",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata",
+        "rtsp://127.0.0.1:554/spk",
+    ] {
+        assert_eq!(
+            media_off.control(304,&MediaCommand {action:"start".into(),target:"speaker".into(),settings:json!({"speaker_url":bad})}).err(),
+            Some(MediaError::Control),
+            "{bad}"
+        );
+    }
+    media_off.stop(304).unwrap();
+
+    let relay_on=fake();let info_on=info(&relay_on,None);
+    let cfg_on=UdpConfig {allow_loopback:true,allow_loopback_relays:true,..config()};
+    let media_on=UdpMedia::new(cfg_on);let (tx2,_)=mpsc::unbounded_channel();
+    media_on.start(305,&info_on,CallRole::Caller,options(false,false),tx2).unwrap();
+    for bad in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata",
+        "rtsp://127.0.0.1:554/spk",
+    ] {
+        assert_eq!(
+            media_on.control(305,&MediaCommand {action:"start".into(),target:"speaker".into(),settings:json!({"speaker_url":bad})}).err(),
+            Some(MediaError::Control),
+            "{bad}"
+        );
+    }
+    assert!(media_on.control(305,&MediaCommand {action:"start".into(),target:"speaker".into(),settings:json!({"speaker_url":"http://127.0.0.1:9999/spk"})}).is_ok());
+    media_on.stop(305).unwrap();
 }

@@ -228,3 +228,27 @@ async fn v2_reqqr_falls_back_once_and_login_info_decrypts_nested_envelope() {
     assert_eq!(result.config["zpw_enk"], "fake-key");
     assert_eq!(result.config["zpw_chts_new"], json!(["fake-msg"]));
 }
+
+#[tokio::test]
+async fn exhausted_minus_20_renewals_return_expired_without_emitting_scanned() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let scan_calls = calls.clone();
+    let fake = FakeZalo::spawn(request_qr(Router::new()
+        .route("/scan", get(move |headers: HeaderMap| {
+            scan_calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let base = format!("http://{}", headers[header::HOST].to_str().unwrap());
+                Json(json!({"error_code": -20, "data": qr(&base, "/scan", "/confirm", 1, PNG_TWO)}))
+            }
+        }))
+        .route("/confirm", get(|| async { response(grant()) })), 1)).await;
+    let mut scanned = 0;
+    let error = login(&ZaloEndpoints::loopback(fake.addr), options(ClientKind::Web), |progress| {
+        if matches!(progress, Progress::Scanned) {
+            scanned += 1;
+        }
+    }).await.err().unwrap();
+    assert!(matches!(error, Error::Expired));
+    assert_eq!(scanned, 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}

@@ -19,6 +19,24 @@ pub(super) struct Wire {
     no_params: bool,
 }
 
+impl Wire {
+    pub(super) fn uses_thread(&self) -> bool {
+        self.builder.is_some()
+            || self.group.is_some()
+            || self.group_params.is_some()
+            || template_uses_thread(&self.params)
+    }
+}
+
+fn template_uses_thread(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map.values().any(template_uses_thread),
+        Value::Array(arr) => matches!(arr.first().and_then(Value::as_str), Some("thread" | "group"))
+            || arr.iter().any(template_uses_thread),
+        _ => false,
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Endpoint(pub(super) Method, pub(super) Host, pub(super) String);
 

@@ -43,8 +43,13 @@ fn convert(binary:&OsStr,data:Vec<u8>,timeout:Duration,valid:&AtomicBool)->Resul
     if result.is_err(){let _=child.kill();}let _=child.wait();
     let written=writer.join().map_err(|_|"loi_ghi_ffmpeg")?;
     let bytes=reader.join().map_err(|_|"loi_doc_ffmpeg")?.map_err(|_|"loi_doc_ffmpeg")?;
-    result?;written.map_err(|_|"loi_ghi_ffmpeg")?;
-    if bytes.len()>MAX_OUTPUT{return Err("aac_qua_lon");}canonical_aac(&bytes)?;Ok(bytes)
+    if bytes.len() > MAX_OUTPUT { return Err("aac_qua_lon"); }
+    result?;
+    if let Err(err) = written && err.kind() != std::io::ErrorKind::BrokenPipe {
+        return Err("loi_ghi_ffmpeg");
+    }
+    canonical_aac(&bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

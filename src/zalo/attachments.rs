@@ -12,6 +12,11 @@ impl Chat {
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|Error::Protocol("khong_lay_duoc_ngau_nhien"))?;
         let boundary=format!("----zrs-{}",random.iter().map(|b|format!("{b:02x}")).collect::<String>());
         let name=filename.replace('"',"%22").replace('\r',"%0D").replace('\n',"%0A").replace('\\',"%5C");
+        let mime = if mime.is_empty() || mime.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            "application/octet-stream"
+        } else {
+            mime
+        };
         let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
         body.extend_from_slice(data);body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         for attempt in 0..3 {
@@ -71,5 +76,48 @@ impl Chat {
         body[if kind=="group"{"grid"}else{"toId"}]=json!(id);if kind=="group"{body["visibility"]=json!(0);}
         let data=self.post_retry(FILES,if kind=="group"{"/api/group/forward"}else{"/api/message/forward"},body).await?;
         confirmed(&data)?;Ok((Sent {data,client_id:up.client_id,file_url:Some(up.url.clone()),thumb_url:None},up.url))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    use axum::{Json, Router, body::to_bytes, extract::Request, routing::post};
+    use crate::{test_support::FakeZalo, zalo::{http::{ZaloEndpoints, ZaloHttp}, session::Session}};
+
+    #[tokio::test]
+    async fn multipart_sanitizes_control_chars_and_empty_mime() {
+        const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap = captured.clone();
+        let fake = FakeZalo::spawn(Router::new().route("/api/message/photo", post(move |req: Request| {
+            let cap = cap.clone();
+            async move {
+                let bytes = to_bytes(req.into_body(), 4096).await.unwrap();
+                cap.lock().unwrap().push(String::from_utf8(bytes.to_vec()).unwrap());
+                Json(json!({
+                    "error_code": 0,
+                    "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": {"ok": true}})).unwrap()
+                }))
+            }
+        }))).await;
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "zpw_sek": "fake-cookie", "uid": "fake-own", "client": "pc", "device_id": "fake-device", "zpw_enk": KEY
+        })).unwrap();
+        let chat = Chat::new(http, endpoints, session, (24, 697), Arc::new(AtomicBool::new(true)), Arc::new(Default::default()));
+
+        for bad_mime in ["image/jpeg\r\nX-Injected: 1", "image/png\nEvil: 2", ""] {
+            chat.multipart("user", "/api/message/photo", json!({"a": 1}), "fileContent", "a.jpg", bad_mime, b"abc").await.unwrap();
+        }
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        for body in bodies.iter() {
+            assert!(body.contains("Content-Type: application/octet-stream\r\n\r\nabc"));
+            assert!(!body.contains("X-Injected"));
+            assert!(!body.contains("Evil"));
+        }
     }
 }

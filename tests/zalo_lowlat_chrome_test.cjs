@@ -205,7 +205,7 @@ test("ZALO-LOOK: tuỳ chỉnh giao diện áp dụng + nhớ + loại giá tr�
   assert.equal(await evaluate(`document.documentElement.style.getPropertyValue("--listw")`), "", "nhấp đúp ⇒ về mặc định");
 });
 
-test("ZALO-LOOK-SYNC: giao diện đồng bộ máy chủ theo tài khoản — máy chủ thắng bản cục bộ, đổi thì đẩy lên (gộp), máy chủ trống thì đưa bản cục bộ lên", async (t) => {
+test("ZALO-LOOK-SYNC: giao diện đồng bộ máy chủ theo tài khoản — máy chủ thắng bản cục bộ, đổi thì đẩy lên (gộp), máy chủ trống thì về mặc định và KHÔNG đẩy bản cục bộ lên khi khởi động", async (t) => {
   const { evaluate, sleep } = await chrome(t);
   const look = readFileSync(`${root}/static/zalo/look.js`, "utf8");
   await evaluate(`
@@ -222,10 +222,13 @@ test("ZALO-LOOK-SYNC: giao diện đồng bộ máy chủ theo tài khoản — 
   await sleep(700);
   assert.equal(await evaluate(`window.saved.length`), 1, "ba lần đổi liên tiếp gộp thành một lần đẩy");
   assert.deepEqual(await evaluate(`({ b: window.saved[0].bubble, l: window.saved[0].lh, g: window.saved[0].bg, t: window.saved[0].theme })`), { b: "compact", l: "relaxed", g: "pattern", t: "midnight" });
-  // máy chủ chưa có gì + bản cục bộ đã tuỳ chỉnh ⇒ đưa lên
+  // máy chủ chưa có gì + bản cục bộ đã tuỳ chỉnh ⇒ về mặc định và KHÔNG tự đẩy bản cục bộ lên
   await evaluate(`window.saved.length = 0; window.server = {}; Look.attach({ load: async () => ({}), save: async (v) => { window.saved.push(v); } })`);
   await sleep(700);
-  assert.equal(await evaluate(`window.saved.length`), 1, "máy chủ trống ⇒ đưa bản cục bộ lên");
+  assert.equal(await evaluate(`window.saved.length`), 0, "máy chủ trống ⇒ KHÔNG tự đẩy bản cục bộ lên khi khởi động");
+  assert.equal(await evaluate(`Look.get().bubble`), "classic", "máy chủ trống ⇒ về mặc định");
+  await evaluate(`Look.set({ bubble: "compact" })`);
+  await sleep(700);
   // lỗi mạng khi tải ⇒ giữ bản cục bộ, không văng
   await evaluate(`Look.attach({ load: async () => { throw new Error("mạng"); }, save: async () => {} })`);
   assert.equal(await evaluate(`Look.get().bubble`), "compact");

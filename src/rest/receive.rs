@@ -12,7 +12,9 @@ fn receiving(app:&App,headers:&HeaderMap)->Result<Arc<Receive>,Response> {
     require(app,headers)?;app.zalo.receive().ok_or_else(||error(StatusCode::SERVICE_UNAVAILABLE,"kho_nhan_tin_chua_san_sang"))
 }
 fn query(uri:&Uri)->HashMap<String,String>{
-    reqwest::Url::parse(&format!("http://local.invalid{uri}")).unwrap().query_pairs().into_owned().collect()
+    let mut url=reqwest::Url::parse("http://local.invalid/").unwrap();
+    url.set_query(uri.query());
+    url.query_pairs().into_owned().collect()
 }
 async fn body(request:Request)->Result<Value,Response>{
     let raw=to_bytes(request.into_body(),MAX_JSON).await.map_err(|_|error(StatusCode::PAYLOAD_TOO_LARGE,"json_qua_lon"))?;
@@ -55,7 +57,7 @@ fn thread_type(params:&HashMap<String,String>)->Result<String,Response>{
     let kind=params.get("type").filter(|s|!s.is_empty()).map(String::as_str).unwrap_or("user");
     if !matches!(kind,"user"|"group"){return Err(error(StatusCode::BAD_REQUEST,"type phai la user|group"));}Ok(kind.into())
 }
-fn enrich_messages(book:&crate::zalo::contacts::ContactBook,own:&str,messages:&mut [Value]) {
+fn enrich_messages(book:&crate::zalo::contacts::ContactBook,own:&str,kind:&str,messages:&mut [Value]) {
     let mut missing=Vec::new();
     for msg in messages {
         if msg["is_self"]==true { continue; }
@@ -71,8 +73,12 @@ fn enrich_messages(book:&crate::zalo::contacts::ContactBook,own:&str,messages:&m
             if !sid.is_empty() && sid!=own && sid!="0" && !missing.contains(&sid) {
                 missing.push(sid.clone());
             }
-            let status=book.contact_status("user",&sid,own);
-            msg["sender_name"]=json!(crate::zalo::contacts::placeholder_for("user",status));
+            if kind=="group" {
+                msg["sender_name"]=json!(crate::zalo::contacts::PLACEHOLDER_GROUP_MEMBER);
+            } else {
+                let status=book.contact_status("user",&sid,own);
+                msg["sender_name"]=json!(crate::zalo::contacts::placeholder_for("user",status));
+            }
         }
     }
     if !missing.is_empty() {
@@ -97,7 +103,7 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
     let events=receive.ingress.events.clone();
     database(receive.ingress.store.clone(),move |store|{
         let (mut messages,more)=store.history(&kind,&id,count,offset,None)?;mark_read_and_publish(store,&events,&own,&kind,&id)?;
-        enrich_messages(&book,&own,&mut messages);
+        enrich_messages(&book,&own,&kind,&mut messages);
         Ok(json!({"returned":messages.len(),"messages":messages,"has_more":more,"unavailable":false,"notice":"Lịch sử cục bộ từ khi app bắt đầu lưu; chưa phải toàn bộ lịch sử điện thoại.",
             "thread_id":id,"type":kind,"source":"db","requested":count,"fromCache":0,"next_offset":if more{Some(offset+count)}else{None}}))
     }).await
@@ -110,7 +116,7 @@ pub(super) async fn updates(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
     let events=receive.ingress.events.clone();
     database(receive.ingress.store.clone(),move |store|{
         let (mut messages,_)=store.history(&kind,&id,1000,0,Some(after))?;if !messages.is_empty(){mark_read_and_publish(store,&events,&own,&kind,&id)?;}
-        enrich_messages(&book,&own,&mut messages);
+        enrich_messages(&book,&own,&kind,&mut messages);
         Ok(json!({"has_new":!messages.is_empty(),"messages":messages,"thread_id":id,"type":kind,"server_time":crate::auth::now()}))
     }).await
 }
@@ -215,16 +221,17 @@ pub(super) async fn save_retention(State(app):State<Arc<App>>,request:Request)->
 }
 pub(super) async fn appearance(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
-    Json(json!({"settings":receive.ingress.store.appearance()})).into_response()
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({"settings":receive.ingress.store.appearance()}))).into_response()
 }
 pub(super) async fn save_appearance(State(app):State<Arc<App>>,request:Request)->Response {
-    let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
+    let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let mut value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
+    if let Some(obj) = value.as_object_mut() { obj.remove("account"); }
     match receive.ingress.store.update_appearance(&value){Ok(settings)=>Json(json!({"ok":true,"settings":settings})).into_response(),Err(code)=>error(StatusCode::BAD_REQUEST,code)}
 }
 /// Hình nền khung chat theo từng hội thoại + mặc định (màu, chuyển màu, mẫu, ảnh tự gán) — xem `crate::wallpaper`.
 pub(super) async fn wallpapers(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
-    Json(json!({"settings":crate::wallpaper::load(receive.ingress.store.dir()),"presets":&crate::wallpaper::PRESETS[..],"max_image_bytes":crate::wallpaper::MAX_IMAGE})).into_response()
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({"settings":crate::wallpaper::load(receive.ingress.store.dir()),"presets":&crate::wallpaper::PRESETS[..],"max_image_bytes":crate::wallpaper::MAX_IMAGE}))).into_response()
 }
 pub(super) async fn save_wallpaper(State(app):State<Arc<App>>,request:Request)->Response {
     let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
@@ -312,7 +319,32 @@ pub(super) async fn prune_preview(State(app):State<Arc<App>>,headers:HeaderMap)-
         let deleted=store.prune_preview(crate::auth::now())?;let settings=store.retention();let (files,freed)=inbox.apply_policy_preview(&settings);let mut usage=store.usage()?;usage["files_bytes"]=json!(inbox.cache_bytes());Ok(json!({"ok":true,"settings":settings,"usage":usage,"report":{"at":crate::auth::now() as u64,"messages_deleted":deleted,"files_deleted":files,"sync_dirs_deleted":0,"freed_bytes":freed}}))
     }).await
 }
-pub(super) async fn history_sync_status(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
-    if let Err(e)=require(&app,&headers){return e;}
-    Json(json!({"stage":"idle","detail":"Đồng bộ và nhập RSA/ZDB hoãn sang M2b.","updated_at":0,"started_at":0,"files":[],"events":[],"schema":{},"busy":false,"can_retry":false})).into_response()
+pub(super) async fn history_sync_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let receive = match receiving(&app, &headers) { Ok(r) => r, Err(e) => return e };
+    Json(receive.phone_sync.status()).into_response()
+}
+pub(super) async fn history_sync_start(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let receive = match receiving(&app, &headers) { Ok(r) => r, Err(e) => return e };
+    match receive.phone_sync.start() {
+        Ok(st) => Json(json!({"ok":true,"status":st})).into_response(),
+        Err(code) => error(StatusCode::CONFLICT, code),
+    }
+}
+pub(super) async fn history_sync_cancel(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let receive = match receiving(&app, &headers) { Ok(r) => r, Err(e) => return e };
+    Json(json!({"ok":true,"status":receive.phone_sync.cancel()})).into_response()
+}
+pub(super) async fn history_sync_retry(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let receive = match receiving(&app, &headers) { Ok(r) => r, Err(e) => return e };
+    match receive.phone_sync.retry() {
+        Ok(st) => Json(json!({"ok":true,"status":st})).into_response(),
+        Err(code) => error(StatusCode::CONFLICT, code),
+    }
+}
+pub(super) async fn history_sync_import(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let receive = match receiving(&app, &headers) { Ok(r) => r, Err(e) => return e };
+    match receive.phone_sync.import_local().await {
+        Ok(st) => Json(json!({"ok":true,"status":st})).into_response(),
+        Err(code) => error(StatusCode::CONFLICT, code),
+    }
 }

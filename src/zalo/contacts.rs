@@ -10,11 +10,12 @@ pub use profile_names::{FILENAME as PROFILE_NAMES_FILE, ProfileNames, find_name 
 pub const PLACEHOLDER_STRANGER: &str = "Người lạ";
 pub const PLACEHOLDER_USER: &str = "Người dùng Ralo";
 pub const PLACEHOLDER_GROUP: &str = "Nhóm Ralo";
+pub const PLACEHOLDER_GROUP_MEMBER: &str = "Thành viên nhóm";
 /// Tên giữ chỗ CŨ (trước khi đổi tên Ralo 27/11) còn trong DB — vẫn coi là «chưa biết tên» để được làm mới.
 const LEGACY_PLACEHOLDERS: [&str; 2] = ["Người dùng Zalo", "Nhóm Zalo"];
 
 pub fn is_placeholder_name(name: &str) -> bool {
-    matches!(name.trim(), "" | "Tôi" | PLACEHOLDER_STRANGER | PLACEHOLDER_USER | PLACEHOLDER_GROUP) || LEGACY_PLACEHOLDERS.contains(&name.trim())
+    matches!(name.trim(), "" | "Tôi" | PLACEHOLDER_STRANGER | PLACEHOLDER_USER | PLACEHOLDER_GROUP | PLACEHOLDER_GROUP_MEMBER) || LEGACY_PLACEHOLDERS.contains(&name.trim())
 }
 
 pub fn is_valid_display_name(name: &str, id: &str) -> bool {
@@ -165,9 +166,8 @@ impl ContactBook {
         if kind == "group" {
             return inner.groups.get(id).filter(|s| is_valid_display_name(s, id)).cloned();
         }
-        inner.friends.get(id)
-            .or_else(|| inner.profiles.get(id))
-            .filter(|s| is_valid_display_name(s, id))
+        inner.friends.get(id).filter(|s| is_valid_display_name(s, id))
+            .or_else(|| inner.profiles.get(id).filter(|s| is_valid_display_name(s, id)))
             .cloned()
     }
 
@@ -183,6 +183,20 @@ impl ContactBook {
             self.ensure_profiles(&[id.to_owned()]);
         }
         placeholder_for(kind, status).to_owned()
+    }
+
+    /// Trả về tên hiển thị cho người gửi trong nhóm: ưu tiên tên hợp lệ có sẵn, sau đó tra danh bạ/hồ sơ thành viên (`friends` + `profiles` gồm `top_members`), không thấy thì dùng nhãn trung tính `"Thành viên nhóm"` thay vì `"Người lạ"`.
+    pub fn group_sender_display_name(&self, id: &str, own: &str, candidate: &str) -> String {
+        if is_valid_display_name(candidate, id) {
+            return candidate.trim().to_owned();
+        }
+        if let Some(name) = self.name("user", id) {
+            return name;
+        }
+        if !id.is_empty() && id != own && id != "0" {
+            self.ensure_profiles(&[id.to_owned()]);
+        }
+        PLACEHOLDER_GROUP_MEMBER.to_owned()
     }
 }
 

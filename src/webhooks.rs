@@ -157,9 +157,10 @@ impl Webhooks {
             while let Some((kind, payload)) = receiver.recv().await {
                 let Some(hooks) = weak.upgrade() else { return; };
                 // Worker tách khỏi ingress; hàng đợi có trần và retry tối đa 3 lần.
-                if hooks.send(&kind, &payload, 3).await["ok"] == true {
+                let res = hooks.send(&kind, &payload, 3).await;
+                if res["ok"] == true {
                     hooks.delivered.fetch_add(1, Ordering::Relaxed);
-                } else {
+                } else if !matches!(res["reason"].as_str(), Some("disabled" | "no_url")) {
                     hooks.failed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -226,10 +227,15 @@ impl Webhooks {
     }
 
     pub fn inherit_if_empty(&self, source: &Value) -> bool {
-        if !source.is_object() { return false; }
-        let current = self.config();
-        if Self::has_any_url(&current) || !Self::has_any_url(source) { return false; }
-        self.save(source).is_ok()
+        let Ok(value) = normalize(source) else { return false; };
+        if !Self::has_any_url(&value) { return false; }
+        let mut config = self.config.lock().unwrap();
+        if Self::has_any_url(&config) { return false; }
+        if write_private_atomic(&self.path, &serde_json::to_vec_pretty(&value).unwrap()).is_err() {
+            return false;
+        }
+        *config = value;
+        true
     }
 
     pub fn last_deliveries(&self) -> Vec<Value> {
@@ -237,6 +243,17 @@ impl Webhooks {
     }
 
     pub fn enqueue(&self, kind: &str, payload: Value) {
+        if !KINDS.contains(&kind) {
+            return;
+        }
+        let enabled_and_configured = {
+            let config = self.config.lock().unwrap();
+            config[format!("{kind}_enabled")] != false
+                && config[format!("{kind}_webhook_url")].as_str().is_some_and(|s| !s.is_empty())
+        };
+        if !enabled_and_configured {
+            return;
+        }
         if self.sender.try_send((kind.into(), payload)).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -488,5 +505,46 @@ mod tests {
         let rx = Webhooks::test_payload("reaction", "u1");
         assert_eq!(rx["event"], "reaction");
         assert_eq!(rx["icon"], "like");
+    }
+
+    #[tokio::test]
+    async fn unconfigured_and_disabled_kinds_do_not_increment_failed_or_starve_queue() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let h = hits.clone();
+        let fake = FakeZalo::spawn(Router::new().route("/hook", post(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::Relaxed);
+                StatusCode::OK
+            }
+        }))).await;
+
+        let root = Fixture::new();
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let url = format!("http://{}/hook", fake.addr);
+        hooks.save(&json!({
+            "message_webhook_url": url,
+            "message_enabled": true,
+            "call_webhook_url": url,
+            "call_enabled": false,
+            "reaction_webhook_url": ""
+        })).unwrap();
+
+        for i in 0..250 {
+            hooks.enqueue("reaction", json!({"event": "reaction", "type": "reaction.received", "i": i}));
+            hooks.enqueue("call", json!({"event": "call", "type": "call.incoming", "i": i}));
+        }
+        hooks.enqueue("message", json!({"event": "message", "type": "message.received"}));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while hooks.delivered.load(Ordering::Relaxed) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+
+        assert_eq!(hooks.delivered.load(Ordering::Relaxed), 1);
+        assert_eq!(hooks.failed.load(Ordering::Relaxed), 0);
+        assert_eq!(hooks.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

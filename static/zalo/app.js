@@ -55,6 +55,10 @@ const ICONS = {
   mic: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>',
   speaker: '<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/>',
   cam: '<rect x="3.5" y="6.5" width="12" height="11" rx="2.2"/><path d="m15.5 11 5-3v8l-5-3z"/>',
+  bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/>',
+  heart: '<path d="M12 20.4s-7.5-4.7-9.2-9.2A5.2 5.2 0 0 1 12 6.6a5.2 5.2 0 0 1 9.2 4.6C19.5 15.7 12 20.4 12 20.4z"/>',
+  heart_off: '<path d="M19.6 14.3C17.2 17.5 12 20.4 12 20.4s-7.5-4.7-9.2-9.2a5.2 5.2 0 0 1 3-6.5M9.2 4.8A5.2 5.2 0 0 1 12 6.6a5.2 5.2 0 0 1 9.2 4.6c-.2.7-.5 1.3-.9 2M3 3l18 18"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
 };
 function svg(name) {
   const s = document.createElementNS(NS, "svg");
@@ -83,7 +87,17 @@ document.querySelectorAll("[data-i]").forEach((n) => { const e = svg(n.dataset.i
 // ---- mạng ----------------------------------------------------------------
 // Gắn ?account=S.uid cho MỌI địa chỉ /api của phiên này — cả lệnh gọi qua api() lẫn địa chỉ gán thẳng vào <img>/<video>/<a>/CSS
 // (ảnh, video, tệp, hình nền). Thiếu nó máy chủ lấy tài khoản MẶC ĐỊNH ⇒ tab đang xem tài khoản khác nhận 404 (đo 26/11 22:5x).
-const withAcct = (url) => (S.uid && !/[?&]account=/.test(url)) ? url + (url.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(S.uid) : url;
+const withAcct = (url) => (S.uid && typeof url === "string" && url.startsWith("/") && !url.startsWith("//") && !/[?&]account=/.test(url)) ? url + (url.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(S.uid) : url;
+function safeUrl(u) { const s = String(u || "").trim(); if (!s) return ""; if (s.startsWith("/") && !s.startsWith("//")) return s; if (/^(https?:\/\/|blob:)/i.test(s)) return s; return ""; }
+async function parseApiJson(r) {
+  try {
+    const data = await r.json();
+    if (r.status === 504) return Object.assign({}, data && typeof data === "object" ? data : null, { error: MEDIA_SLOW_MSG, status: 504 });
+    return data;
+  } catch (e) {
+    return { error: r.status === 504 ? MEDIA_SLOW_MSG : ("HTTP " + r.status), status: r.status };
+  }
+}
 async function api(path, method, body) {
   // Tài khoản "mặc định" là CỦA CHUNG MÁY CHỦ (đổi ở tab/máy nào cũng áp cho mọi trình duyệt — xem confirm() lúc đổi).
   // Mọi lệnh gọi KHÔNG tự kèm ?account= thì server lấy đúng cái mặc định đó (account_registry.rs::context, selector=None
@@ -103,7 +117,7 @@ async function api(path, method, body) {
     return data;
   }
   if (r.status === 423) { showPrivacyLock(); throw new Error("privacy_locked"); }
-  try { return await r.json(); } catch (e) { return { error: "HTTP " + r.status }; }
+  return parseApiJson(r);
 }
 // ---- mã PIN riêng tư (chỉ hiện khi máy chủ bật ZALO_PC_APP_PIN / _HASH) ------------------------------------------------------------
 function showPrivacyLock() {
@@ -132,8 +146,18 @@ async function privacyInit() {
   try { const r = await fetch("/api/privacy/status"); if (r.ok) { const st = await r.json(); S.privacy = st; if (st.enabled && !st.unlocked) showPrivacyLock(); } } catch (e) { /* khong co mang: bo qua */ }
 }
 async function apiForm(path, form, ms) {
+  path = withAcct(path);
   const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), ms || 90000);
-  try { const r = await fetch(path, { method: "POST", body: form, signal: ctrl.signal }); if (r.status === 423) { showPrivacyLock(); throw new Error("privacy_locked"); } try { return await r.json(); } catch (e) { return { error: "HTTP " + r.status }; } }
+  try {
+    const r = await fetch(path, { method: "POST", body: form, signal: ctrl.signal });
+    if (r.status === 401) {
+      const data = await r.json().catch(() => ({}));
+      if (data.error === "chua_dang_nhap_app") { location.href = (window.__zIng || "") + "/login"; throw new Error("chua_dang_nhap_app"); }
+      return data;
+    }
+    if (r.status === 423) { showPrivacyLock(); throw new Error("privacy_locked"); }
+    return parseApiJson(r);
+  }
   catch (e) { if (e && e.name === "AbortError") return { error: "Hết thời gian chờ — máy chủ không trả lời." }; throw e; }
   finally { clearTimeout(t); }
 }
@@ -145,16 +169,22 @@ const S = {
   conv: {}, convReady: false, sse: false, sseSeen: 0,
   filter: { chats: "all", contacts: "friends", calls: "all" }, kind: "all", cmenu: "friends", csort: "az", cfilter: "all",
   cur: null, msgs: [], files: {}, lastTime: 0, pollT: null, stick: true, info: false,
+  infoMediaTab: "media", infoMediaAll: false,
+  hasMore: false, nextOffset: 0, loadingMore: false, chatSearch: { open: false, q: "", matches: [], idx: -1 },
   groupPins: null, pinExpanded: false,
+  stickerUrls: new Map(), stickerSpriteMeta: new Map(), stickerCatLoaded: new Set(), stickerCatInflight: new Map(), stickerDetailInflight: new Map(), stickerDetailFetched: new Set(),
   calls: { active: null, calls: [] },
   catalog: null, svcGroup: "all", svcQ: "", svcOpen: null, setSec: "account", pending: [], replyTo: null, mentions: [], recalled: new Set(), deleted: new Set(), removedThreads: new Set(), reacts: {}, sel: null, ringId: "",
   watchOpen: null, watchMsgs: {}, rec: null, qrT: null, sound: true, me: { avatar: "" }, people: new Map(), profileUntil: new Map(),
+  quickMsgs: null, quickMsgsUid: "", quickMsgsErr: "", qmIdx: 0,
+  desktop: "", desktopDevs: null,
 };
+const isMacDesktop = () => S.desktop === "macos";
 const rowKey = (r) => (r.type || r.thread_type) + "|" + (r.id || r.thread_id);
 const allRows = () => [...S.friends, ...S.groups];
 const rowOf = (type, id) => allRows().find((r) => r.type === type && r.id === String(id));
 const unreadTotal = () => Object.values(S.conv).reduce((n, c) => n + (c.unread || 0), 0);
-const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Ralo", "Nhóm Ralo"]);
+const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Ralo", "Nhóm Ralo", "Thành viên nhóm"]);
 const isRealName = (v, id) => {
   const s = String(v == null ? "" : v).trim();
   return !!s && s !== String(id || "") && !NAME_PLACEHOLDERS.has(s);
@@ -169,11 +199,16 @@ function displayName(obj, opts) {
   if (row && isRealName(row.name, id)) return String(row.name).trim();
   const cached = type === "user" && id ? S.people.get(id) : null;
   if (cached && isRealName(cached.name, id)) return String(cached.name).trim();
+  if (opts && opts.groupRow && Array.isArray(opts.groupRow.top_members)) {
+    const gm = opts.groupRow.top_members.find((m) => m && String(m.id) === id);
+    if (gm && isRealName(gm.name, id)) return String(gm.name).trim();
+  }
   for (const cand of [o.peer, o.name, o.sender_name, o.displayName, o.dName, o.zaloName]) {
     if (isRealName(cand, id)) return String(cand).trim();
   }
   const conv = id ? S.conv[type + "|" + id] : null;
   if (conv && isRealName(conv.name, id)) return String(conv.name).trim();
+  if (opts && opts.inGroup) return "Thành viên nhóm";
   const stranger = Boolean((opts && opts.stranger) || o.stranger || (conv && conv.stranger) || (o.contact_status === "stranger") || (type === "user" && S.contactsMeta && !row && id && id !== String(S.uid || "")));
   return placeholderName(type, stranger);
 }
@@ -188,6 +223,45 @@ const strangerList = () => Object.values(S.conv).filter((c) => c.stranger && c.i
 function toast(text, ms) {
   const t = $("toast"); t.textContent = text; t.hidden = false;
   clearTimeout(toast._t); toast._t = setTimeout(() => { t.hidden = true; }, ms || 3600);
+}
+function showUiModal(msg, opts) {
+  const old = $("ui-modal-dlg");
+  if (old) { if (old._cancel) old._cancel(); else old.remove(); }
+  const isPrompt = !!(opts && opts.prompt);
+  return new Promise((resolve) => {
+    let settled = false;
+    const inp = isPrompt ? h("input", { type: "text", class: "ui-modal-in", value: opts.defVal == null ? "" : String(opts.defVal) }) : null;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKey, true);
+      dlg.remove();
+      resolve(val);
+    };
+    const cancelBtn = h("button", { type: "button", class: "btn", onclick: () => done(isPrompt ? null : false) }, "Huỷ");
+    const okBtn = h("button", { type: "button", class: "btn primary", onclick: () => done(isPrompt ? inp.value : true) }, "Đồng ý");
+    const onKey = (e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(isPrompt ? null : false); }
+      else if (e.key === "Enter" && e.target !== cancelBtn) { e.preventDefault(); e.stopPropagation(); done(isPrompt ? inp.value : true); }
+    };
+    const dlg = h("div", { class: "fwd-dlg", id: "ui-modal-dlg", role: "dialog", "aria-modal": "true" },
+      h("div", { class: "fwd-box" },
+        h("p", { class: "ui-modal-msg" }, String(msg || "")),
+        inp,
+        h("div", { class: "wp-actions" }, cancelBtn, okBtn)));
+    dlg._cancel = () => done(isPrompt ? null : false);
+    document.body.append(dlg);
+    document.addEventListener("keydown", onKey, true);
+    if (inp) inp.focus(); else okBtn.focus();
+  });
+}
+function uiConfirm(msg) {
+  if (!isMacDesktop()) return Promise.resolve(window.confirm(msg));
+  return showUiModal(msg, { prompt: false });
+}
+function uiPrompt(msg, defVal = "") {
+  if (!isMacDesktop()) return Promise.resolve(window.prompt(msg, defVal));
+  return showUiModal(msg, { prompt: true, defVal });
 }
 async function copyText(text, what) {
   try { await navigator.clipboard.writeText(text); toast("Đã sao chép " + (what || "")); }
@@ -237,15 +311,30 @@ const plain = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").re
 // khung nhìn + kiểu con trỏ; người dùng chọn tay thì nhớ riêng từng thiết bị (localStorage).
 // Điểm gãy bố cục (data-bp) tính theo độ rộng ĐÃ chia hệ số, nên thu phóng không làm vỡ bố cục.
 const root = document.documentElement;
-function scalePref() { try { return localStorage.getItem("zalo-scale") || "auto"; } catch (e) { return "auto"; } }
+const FSIZE_FALLBACK = { sm: 14, md: 16, lg: 18, xl: 20 };
+function scalePref() {
+  if (window.Look && typeof Look.get === "function") {
+    const f = Look.get().fsize;
+    if (f === "auto" || FSIZE_FALLBACK[f]) return f;
+  }
+  return "auto";
+}
 function autoScale() {
-  const w = window.innerWidth, touch = matchMedia("(pointer: coarse)").matches;
-  let s = w >= 3000 ? 1.6 : w >= 2400 ? 1.35 : w >= 1900 ? 1.15 : w < 380 ? 0.94 : 1;
-  return touch ? s * 1.06 : s;
+  const w = Number(window.innerWidth), touch = matchMedia("(pointer: coarse)").matches;
+  const px = (window.Look && typeof Look.autoFontPx === "function")
+    ? Look.autoFontPx(w, touch)
+    : (!(w > 0) ? 16 : w <= 900 ? Math.round((w < 380 ? 15.04 : 16) * (touch ? 1.06 : 1) * 100) / 100 : Math.round(Math.max(16, Math.min(18, 12.2 + 0.003 * w)) * 100) / 100);
+  return px / 16;
 }
 function applyScale() {
-  const pref = scalePref(), s = pref === "auto" ? autoScale() : Number(pref) / 100;
-  root.style.fontSize = (16 * s).toFixed(2) + "px";
+  const pref = scalePref();
+  const fixed = FSIZE_FALLBACK[pref];
+  const px = fixed || (autoScale() * 16);
+  const s = px / 16;
+  const pxStr = (fixed ? String(fixed) : px.toFixed(2)) + "px";
+  root.dataset.fsize = pref;
+  if (root.style && typeof root.style.setProperty === "function") root.style.setProperty("font-size", pxStr);
+  root.style.fontSize = pxStr;
   const eff = window.innerWidth / s;
   root.dataset.bp = eff <= 900 ? "phone" : eff < 1280 ? "mid" : "wide";
   root.dataset.dev = matchMedia("(pointer: coarse)").matches ? "touch" : "pointer";
@@ -253,7 +342,11 @@ function applyScale() {
 }
 let scaleT; window.addEventListener("resize", () => { clearTimeout(scaleT); scaleT = setTimeout(applyScale, 120); });
 window.addEventListener("orientationchange", () => setTimeout(applyScale, 200));
-function setScale(v) { try { localStorage.setItem("zalo-scale", v); } catch (e) { /* riêng tư */ } applyScale(); }
+function setScale(v) {
+  const next = (v === "auto" || FSIZE_FALLBACK[v]) ? v : "auto";
+  if (window.Look && typeof Look.set === "function") { Look.set({ fsize: next }); }
+  applyScale();
+}
 function applyTheme(t) { if (window.Look) { Look.set({ theme: t }); return; } root.dataset.theme = t; try { localStorage.setItem("zalo-theme", t); } catch (e) { /* riêng tư */ } }
 
 // Hàng chip cuộn ngang (nhóm dịch vụ, mục cài đặt, bộ lọc…) bị DỰNG LẠI mỗi lần chọn nên thanh trượt về đầu và chip vừa chọn bị khuất (ảnh chủ máy 14/11).
@@ -338,9 +431,13 @@ function setTab(tab) {
   syncInfo();
 }
 function showPane(id) { document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === id)); }
+function revokeMsgUrls(list) {
+  if (typeof URL === "undefined" || !URL.revokeObjectURL) return;
+  for (const m of list || []) if (m && m.localUrl) { try { URL.revokeObjectURL(m.localUrl); } catch (e) {} }
+}
 function toList() {
   $("app").dataset.pane = "list";
-  if (S.tab === "chats") { S.cur = null; stopPoll(); history.replaceState(null, "", location.pathname); showPane("pane-empty"); renderList(); syncInfo(); }
+  if (S.tab === "chats") { revokeMsgUrls(S.msgs); S.cur = null; S.msgs = []; cancelRecord(); stopPoll(); history.replaceState(null, "", location.pathname); showPane("pane-empty"); renderList(); syncInfo(); }
 }
 
 // ---- danh sách bên trái ----------------------------------------------------------------
@@ -437,21 +534,51 @@ function applyWallpaper() {
   const wrap = Wallpaper.mount($("msgs"));
   Wallpaper.show(wrap, S.cur ? Wallpaper.resolve(S.wp, S.cur.type === "group" ? "group" : "user", S.cur.id) : Wallpaper.resolve(S.wp, "user", ""), wpUrl);
 }
+let wpLoadSeq = 0;
 async function loadWallpapers() {
-  try { const r = await api("/api/settings/wallpapers"); if (r && r.settings) { S.wp = r.settings; applyWallpaper(); } } catch (e) { /* chưa đăng nhập: bỏ qua */ }
+  const uid = S.uid, seq = ++wpLoadSeq;
+  const path = uid ? "/api/settings/wallpapers?account=" + encodeURIComponent(uid) : "/api/settings/wallpapers";
+  try {
+    const r = await api(path);
+    if (seq === wpLoadSeq && S.uid === uid && r && !r.error && r.settings) { S.wp = r.settings; applyWallpaper(); }
+  } catch (e) { /* chưa đăng nhập: bỏ qua */ }
+}
+function syncAppearance() {
+  if (!window.Look || typeof Look.attach !== "function") return Promise.resolve(null);
+  const uid = S.uid;
+  const apPath = uid ? "/api/settings/appearance?account=" + encodeURIComponent(uid) : "/api/settings/appearance";
+  return Promise.resolve(Look.attach({
+    account: uid,
+    load: () => api(apPath).then((r) => (S.uid === uid && r && !r.error && r.settings && typeof r.settings === "object" ? r.settings : null)),
+    save: (v, opts) => {
+      if (opts && opts.keepalive) {
+        return fetch(apPath, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(v), keepalive: true }).catch(() => null);
+      }
+      return api(apPath, "POST", v).then((r) => {
+        if (r && r.error) toast("Không lưu được giao diện: " + r.error, 4000);
+        return r;
+      });
+    },
+  })).then((v) => {
+    applyScale();
+    if (S.uid === uid && S.tab === "settings" && S.setSec === "ui") renderSettings("set-ui");
+    return v;
+  });
 }
 async function openWallpaperPicker(scope) {
   if (!window.Wallpaper) return toast("Không tải được bộ chọn hình nền.", 4000);
+  const uid = S.uid;
+  const wpPath = (sub) => (uid ? sub + (sub.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(uid) : sub);
   const chat = scope === "chat" && S.cur, key = chat ? wpKey(S.cur) : "default";
-  let pack = []; try { const r = await api("/api/settings/wallpapers/pack"); pack = (r && r.files) || []; } catch (e) { /* chưa có gói ảnh: tab Từ APK hiện hướng dẫn nhập */ }
-  let tele = []; try { const r = await api("/api/settings/wallpapers/tele"); tele = (r && (r.items || r.files)) || []; } catch (e) { /* chưa có ảnh tele: không hiện thêm */ }
+  let pack = []; try { const r = await api(wpPath("/api/settings/wallpapers/pack")); pack = (r && r.files) || []; } catch (e) { /* chưa có gói ảnh: tab Từ APK hiện hướng dẫn nhập */ }
+  let tele = []; try { const r = await api(wpPath("/api/settings/wallpapers/tele")); tele = (r && (r.items || r.files)) || []; } catch (e) { /* chưa có ảnh tele: không hiện thêm */ }
   Wallpaper.openPicker({
     pack,
     tele,
     title: chat ? "Hình nền: " + displayName(S.cur) : "Hình nền mặc định cho mọi cuộc trò chuyện",
     current: chat ? S.wp.chats[key] : S.wp.default, inheritLabel: chat ? "Dùng hình nền mặc định" : "Bỏ hình nền mặc định", imageUrl: wpUrl,
-    upload: (blob) => { const f = new FormData(); f.append("file", blob, "wallpaper.jpg"); return apiForm("/api/settings/wallpapers/upload", f); },
-    save: async (entry) => { const r = await api("/api/settings/wallpapers", "POST", { chat: key, wallpaper: entry }); if (r && r.settings) { S.wp = r.settings; applyWallpaper(); toast(entry ? "Đã đổi hình nền." : (chat ? "Đã dùng hình nền mặc định." : "Đã bỏ hình nền mặc định."), 2200); } return r; },
+    upload: (blob) => { const f = new FormData(); f.append("file", blob, "wallpaper.jpg"); return apiForm(wpPath("/api/settings/wallpapers/upload"), f); },
+    save: async (entry) => { const r = await api(wpPath("/api/settings/wallpapers"), "POST", { chat: key, wallpaper: entry }); if (S.uid === uid && r && !r.error && r.settings) { S.wp = r.settings; applyWallpaper(); toast(entry ? "Đã đổi hình nền." : (chat ? "Đã dùng hình nền mặc định." : "Đã bỏ hình nền mặc định."), 2200); } return r; },
   });
 }
 function syncChatHeadShadow() {
@@ -460,8 +587,12 @@ function syncChatHeadShadow() {
 }
 function openThread(row) {
   if (S.tab !== "chats") setTab("chats");
+  revokeMsgUrls(S.msgs);
   S.cur = row; S.msgs = []; S.files = {}; S.lastTime = 0; S.stick = true; S.infoPage = false; S.infoSub = null; S.info = false;     // bảng Thông tin LUÔN ẩn: chỉ mở khi bấm nút «Thông tin» hoặc bấm vào ảnh/tên ở đầu khung chat
+  S.infoMediaTab = "media"; S.infoMediaAll = false; closeLightbox();
+  S.hasMore = false; S.nextOffset = 0; S.loadingMore = false; closeChatSearch(true);
   S.groupPins = null; S.pinExpanded = false;
+  S.sel = null; renderSelBar(); S.reacts = {}; S._reactsJson = ""; closeReactionSheet(); $("mentions").hidden = true; closeStickers(); hidePinBar(); cancelRecord();
   $("app").dataset.pane = "main"; showPane("pane-chat"); applyWallpaper();
   $("chat-av").replaceWith(Object.assign(avatar(row), { id: "chat-av" }));
   $("chat-name").textContent = displayName(row);
@@ -471,6 +602,7 @@ function openThread(row) {
   $("chat-sub").replaceChildren(kind + " · ", h("button", { class: "link mono", type: "button", title: "Sao chép threadId", onclick: () => copyText(row.id, "threadId") }, row.id));
   $("btn-call").hidden = row.type === "group"; $("btn-video").hidden = false;     // nhóm chỉ có gọi VIDEO nhóm (không có gọi thoại nhóm)
   setNotice(""); clearComposer(); autosize(); setReply(null); S.mentions = []; S.pending = []; renderTray(); updateSendButtons();
+  const qm = $("quick-msgs"); if (qm) qm.hidden = true;
   history.replaceState(null, "", "#/" + row.type + "/" + encodeURIComponent(row.id));
   const c = S.conv[rowKey(row)]; if (c) c.unread = 0;
   renderBadges(); renderList(); renderMsgs(); syncChatHeadShadow(); syncInfo(); syncCallButtons();
@@ -491,6 +623,7 @@ function getPinBar() {
   return el;
 }
 function hidePinBar() {
+  pinJumpSeq += 1;
   S.groupPins = null;
   S.pinExpanded = false;
   const bar = $("chat-pin-bar");
@@ -573,31 +706,162 @@ async function loadGroupPins(row, force) {
     }
   }
 }
-function jumpToPinMessage(gid) {
-  if (!gid) return;
-  const target = S.msgs.find((m) => String(m.global_msg_id) === String(gid) || (m.raw && String(m.raw.globalMsgId) === String(gid)) || String(m._id) === String(gid) || String(m.id) === String(gid));
+const PIN_URL_RE = /(https?:\/\/[^\s<>"']+)/g;
+const PIN_JUMP_MAX_LOADS = 10;
+let pinJumpSeq = 0;
+function pinSafeUrl(u) {
+  if (typeof safeUrl === "function") return safeUrl(u);
+  const s = String(u || "").trim();
+  if (!s) return "";
+  if (s.startsWith("/") && !s.startsWith("//")) return s;
+  if (/^(https?:\/\/|blob:)/i.test(s)) return s;
+  return "";
+}
+function pinLinkHref(p) {
+  const direct = pinSafeUrl(p && p.href);
+  if (direct && /^https?:\/\//i.test(direct)) return direct;
+  const raw = String((p && (p.linkCaption || p.title)) || "");
+  PIN_URL_RE.lastIndex = 0;
+  const m = PIN_URL_RE.exec(raw);
+  PIN_URL_RE.lastIndex = 0;
+  const fallback = m ? pinSafeUrl(m[1]) : "";
+  return (fallback && /^https?:\/\//i.test(fallback)) ? fallback : "";
+}
+function openPinExternalUrl(rawUrl) {
+  const u = pinSafeUrl(rawUrl);
+  if (!u || !/^https?:\/\//i.test(u)) return false;
+  const mac = typeof isMacDesktop === "function" && isMacDesktop();
+  if (mac && /^https?:\/\/127\.0\.0\.1(?::|\/|$)/i.test(u)) return false;
+  if (typeof window !== "undefined" && typeof window.open === "function") {
+    window.open(u, "_blank", "noopener,noreferrer");
+    return true;
+  }
+  return false;
+}
+function renderPinTitleContent(titleStr, isLink) {
+  const str = String(titleStr || "");
+  if (isLink) return [str];
+  const parts = str.split(PIN_URL_RE);
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    if (i % 2 === 1) {
+      const safe = pinSafeUrl(part);
+      if (safe && /^https?:\/\//i.test(safe)) {
+        out.push(h("a", {
+          class: "pin-inline-link",
+          href: safe,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          onclick: (e) => {
+            if (e && e.stopPropagation) e.stopPropagation();
+            if (e && e.preventDefault) e.preventDefault();
+            openPinExternalUrl(safe);
+          },
+        }, part));
+        continue;
+      }
+    }
+    out.push(part);
+  }
+  return out.length ? out : [str];
+}
+function findPinTarget(gid, cid) {
+  const msgs = S.msgs || [];
+  const g = gid ? String(gid) : "";
+  const c = cid ? String(cid) : "";
+  if (!g && !c) return null;
+  return msgs.find((m) => {
+    if (!m) return false;
+    if (g && (
+      String(m.global_msg_id) === g ||
+      (m.raw && String(m.raw.globalMsgId) === g) ||
+      String(m._id) === g ||
+      String(m.id) === g
+    )) return true;
+    if (c && (
+      String(m.client_id) === c ||
+      (m.raw && String(m.raw.cliMsgId) === c) ||
+      String(m._id) === c ||
+      String(m.id) === c
+    )) return true;
+    return false;
+  }) || null;
+}
+function scrollAndFlashPin(target) {
   if (!target) return;
   const box = $("msgs");
   if (!box) return;
   let el = null;
-  if (box.querySelector) {
+  const tid = String(target._id || "");
+  if (tid && box.querySelector) {
     try {
-      const escaped = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(target._id) : target._id.replace(/["\\]/g, "\\$&");
+      const escaped = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(tid) : tid.replace(/["\\]/g, "\\$&");
       el = box.querySelector('[data-msg-id="' + escaped + '"]');
     } catch (e) { el = null; }
   }
-  if (!el && box.children) {
+  if (!el && tid && box.children) {
     const list = Array.from(box.children);
-    el = list.find((c) => (c.getAttribute && c.getAttribute("data-msg-id") === target._id) || (c.dataset && c.dataset.msgId === target._id));
+    el = list.find((c) => (c.getAttribute && c.getAttribute("data-msg-id") === tid) || (c.dataset && c.dataset.msgId === tid));
   }
   if (!el) return;
   if (typeof el.scrollIntoView === "function") {
     el.scrollIntoView({ block: "center", behavior: "smooth" });
   }
   if (el.classList && el.classList.add) {
+    if (el.classList.remove) el.classList.remove("pin-flash");
     el.classList.add("pin-flash");
     setTimeout(() => { if (el.classList && el.classList.remove) el.classList.remove("pin-flash"); }, 1500);
   }
+}
+async function jumpToPinMessage(gid, cid) {
+  if (!gid && !cid) return false;
+  const startCur = S.cur, seq = ++pinJumpSeq;
+  let target = findPinTarget(gid, cid);
+  if (target) {
+    if (S.pinExpanded) {
+      S.pinExpanded = false;
+      renderPinBar();
+    }
+    scrollAndFlashPin(target);
+    return true;
+  }
+  let attempts = 0;
+  let stalled = false;
+  if (typeof loadMoreHistory === "function") {
+    while (attempts < PIN_JUMP_MAX_LOADS && S.hasMore && S.cur === startCur && seq === pinJumpSeq) {
+      if (S.loadingMore) { stalled = true; break; }
+      const prevLen = (S.msgs || []).length;
+      const prevOffset = S.nextOffset;
+      attempts += 1;
+      await loadMoreHistory();
+      if (S.cur !== startCur || seq !== pinJumpSeq) return false;
+      target = findPinTarget(gid, cid);
+      if (target) {
+        if (S.pinExpanded) {
+          S.pinExpanded = false;
+          renderPinBar();
+        }
+        scrollAndFlashPin(target);
+        return true;
+      }
+      if ((S.msgs || []).length === prevLen && S.nextOffset === prevOffset) { stalled = true; break; }
+    }
+  }
+  if (S.cur === startCur && seq === pinJumpSeq && (!stalled || !S.hasMore || attempts >= PIN_JUMP_MAX_LOADS)) {
+    if (typeof toast === "function") toast("Tin ghim đã cũ, không còn trong lịch sử", 3000);
+  }
+  return false;
+}
+function onPinItemClick(p) {
+  if (!p) return;
+  const isLink = p.msg_type === 38 || Boolean(p.href);
+  if (isLink) {
+    const href = pinLinkHref(p);
+    if (href) { openPinExternalUrl(href); return; }
+  }
+  jumpToPinMessage(p.global_msg_id, p.client_msg_id);
 }
 function pinItemTitle(p) {
   const isLink = p.msg_type === 38 || Boolean(p.href);
@@ -626,9 +890,9 @@ function renderPinBar() {
     const summary = h("div", {
       class: "pin-summary",
       title: titleStr + " — " + senderText,
-      onclick: () => jumpToPinMessage(p.global_msg_id),
+      onclick: () => onPinItemClick(p),
     },
-      h("span", { class: "pin-title" }, titleStr),
+      h("span", { class: "pin-title" }, renderPinTitleContent(titleStr, isLink)),
       h("span", { class: "pin-sep" }, " — "),
       h("span", { class: "pin-sender" }, senderText)
     );
@@ -672,16 +936,17 @@ function renderPinBar() {
       const titleStr = pinItemTitle(p);
       const senderText = "Tin nhắn của " + (p.senderName || "thành viên");
 
+      const thumb = isLink && p.thumb ? pinSafeUrl(p.thumb) : "";
       return h("div", {
         class: "pin-item-row",
-        onclick: () => jumpToPinMessage(p.global_msg_id),
+        onclick: () => onPinItemClick(p),
       },
         h("span", { class: "pin-item-emoji" }, item.emoji || (isLink ? "🔗" : "📌")),
         h("div", { class: "pin-item-body" },
-          h("div", { class: "pin-item-title" }, titleStr),
+          h("div", { class: "pin-item-title" }, renderPinTitleContent(titleStr, isLink)),
           h("div", { class: "pin-item-sender" }, senderText)
         ),
-        isLink && p.thumb ? h("img", { class: "pin-item-thumb", src: withAcct(p.thumb), alt: "" }) : null
+        thumb ? h("img", { class: "pin-item-thumb", src: thumb, alt: "", referrerpolicy: "no-referrer" }) : null
       );
     });
 
@@ -720,26 +985,60 @@ function normMsg(m) {
   n._album = n.kind === "photo" ? albumOf(n) : null;
   return n;
 }
+function msgRichness(m) {
+  if (!m) return -1;
+  let s = 0;
+  if (m.recalled) s += 120;
+  if (m.localUrl) s += 110;
+  const c = m.raw && m.raw.content;
+  if (m.file_url || (c && typeof c === "object" && (c.href || c.hd))) s += 100;
+  if (m.thumb_url || (c && typeof c === "object" && c.thumb)) s += 40;
+  if (c && typeof c === "object") s += 30;
+  if (m.raw && (m.raw.extraData || m.raw.actionId || m.raw.cmd)) s += 20;
+  if (m._out) s += 10;
+  return s;
+}
 function mergeMsgs(list, thread) {
   const before = S.msgs.length;
+  const oldUrls = [];
+  for (const x of S.msgs) if (x && x.localUrl) oldUrls.push(x.localUrl);
   const seen = new Map(S.msgs.map((m, i) => [m._id || "x" + i, m]));
   let n = 0;
   let changed = false;
   for (const raw of list) {
     const m = normMsg(raw, thread), key = m._id || "n" + (n++) + Math.random();
     const prev = seen.get(key);
-    if (!prev) changed = true;
-    else {
+    if (!prev) {
+      changed = true;
+      seen.set(key, m);
+    } else if (!m.recalled && (prev.recalled || msgRichness(prev) > msgRichness(m))) {
+      if (!prev.localUrl && m.localUrl) prev.localUrl = m.localUrl;
+      if (!prev._album && m._album) prev._album = m._album;
+      if (!prev._tid && m._tid) { prev._tid = m._tid; prev._tt = m._tt; }
+      seen.set(key, prev);
+    } else {
+      const prevRich = msgRichness(prev), curRich = msgRichness(m);
       if (!m.localUrl && prev.localUrl) m.localUrl = prev.localUrl;
       if (!m._album && prev._album) m._album = prev._album;
       if (!m._tid && prev._tid) { m._tid = prev._tid; m._tt = prev._tt; }
+      if (!m.recalled) {
+        if (!m.file_url && prev.file_url) m.file_url = prev.file_url;
+        if (!m.thumb_url && prev.thumb_url) m.thumb_url = prev.thumb_url;
+      }
+      if (curRich > prevRich || m.text !== prev.text || Boolean(m.recalled) !== Boolean(prev.recalled) || m.file_url !== prev.file_url || m.thumb_url !== prev.thumb_url) {
+        changed = true;
+      }
+      seen.set(key, m);
     }
-    seen.set(key, m);
   }
   const echoed = new Set();
   for (const m of seen.values()) { const c = m.raw && m.raw.cliMsgId; if (c) echoed.add(String(c)); }
-  for (const [k, m] of seen) { if (m.sender_id === "me" && m.client_id && echoed.has(String(m.client_id))) seen.delete(k); }     // tin giữ chỗ đã có bản thật: bỏ, khỏi hiện trùng / thẻ tệp trống
+  for (const [k, m] of seen) { if (m.sender_id === "me" && m.client_id && echoed.has(String(m.client_id))) { if (m.localUrl) oldUrls.push(m.localUrl); seen.delete(k); } }     // tin giữ chỗ đã có bản thật: bỏ, khỏi hiện trùng / thẻ tệp trống
   S.msgs = [...seen.values()].sort((a, b) => a._t - b._t);
+  const kept = new Set(S.msgs.map((m) => m && m.localUrl).filter(Boolean));
+  if (typeof URL !== "undefined" && URL.revokeObjectURL) {
+    for (const u of oldUrls) if (!kept.has(u)) { try { URL.revokeObjectURL(u); } catch (e) {} }
+  }
   S.lastTime = S.msgs.reduce((x, m) => Math.max(x, m._t), 0);
   return changed || S.msgs.length !== before;
 }
@@ -752,9 +1051,142 @@ async function loadHistory() {
   setNotice("");      // KHÔNG hiện dòng «Lịch sử 1-1 chỉ có từ khi app bắt đầu lưu…» (chủ máy bỏ 14/11); giới hạn này nêu trong README. API vẫn trả `notice`.
   await loadFiles(); await loadReactions();
   if (S.cur !== cur) return;
-  mergeMsgs(d.messages || [], cur); renderMsgs();
+  mergeMsgs(d.messages || [], cur);
+  S.hasMore = Boolean(d.has_more);
+  S.nextOffset = Number(d.next_offset != null ? d.next_offset : (d.messages || []).length);
+  renderMsgs();
+  syncChatSearchUi();
   const ids = (d.messages || []).map((m) => m.id).filter((x) => x && x !== "me");
   if (ids.length) api("/api/thread/" + encodeURIComponent(cur.id) + "/seen", "POST", { type: tt, msg_ids: ids }).catch(() => {});
+}
+async function loadMoreHistory() {
+  if (!S.cur || S.loadingMore || !S.hasMore) return;
+  const cur = S.cur, tt = cur.type === "group" ? "group" : "user", box = $("msgs");
+  S.loadingMore = true; renderMsgs();
+  try {
+    const d = await api("/api/thread/" + encodeURIComponent(cur.id) + "/history?type=" + tt + "&count=50&offset=" + S.nextOffset);
+    if (S.cur !== cur) return;
+    if (d.error) { toast("Lỗi tải tin cũ: " + d.error, 4000); return; }
+    const prevH = box ? box.scrollHeight : 0, prevTop = box ? box.scrollTop : 0;
+    mergeMsgs(d.messages || [], cur);
+    S.hasMore = Boolean(d.has_more);
+    S.nextOffset = Number(d.next_offset != null ? d.next_offset : (S.nextOffset + (d.messages || []).length));
+    S.loadingMore = false;
+    S.stick = false;
+    renderMsgs();
+    if (box) box.scrollTop = Math.max(0, box.scrollHeight - prevH + prevTop);
+    if (S.chatSearch.open && S.chatSearch.q.trim()) runChatSearch(true);
+    else syncChatSearchUi();
+  } finally {
+    if (S.cur === cur && S.loadingMore) {
+      S.loadingMore = false;
+      renderMsgs();
+      syncChatSearchUi();
+    }
+  }
+}
+function matchChatMessages(msgs, query) {
+  const q = plain((query || "").trim());
+  if (!q) return [];
+  const out = [];
+  for (const m of msgs || []) {
+    if (!m || S.deleted.has(m._id) || S.recalled.has(m._id) || m.kind === "system") continue;
+    const hit = plain(m.text).includes(q)
+      || plain(m.file_name).includes(q)
+      || plain(m.sender_name).includes(q)
+      || plain(m.reply_to && m.reply_to.text).includes(q);
+    if (hit) out.push(m._id);
+  }
+  return out;
+}
+function focusChatSearchHit(id) {
+  if (!id) return;
+  const box = $("msgs");
+  if (!box) return;
+  let el = null;
+  if (box.querySelector) {
+    try {
+      const escaped = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(id) : String(id).replace(/["\\]/g, "\\$&");
+      el = box.querySelector('[data-msg-id="' + escaped + '"]');
+    } catch (e) { el = null; }
+  }
+  if (!el && box.children) {
+    el = Array.from(box.children).find((c) => (c.getAttribute && c.getAttribute("data-msg-id") === id) || (c.dataset && c.dataset.msgId === id));
+  }
+  if (!el) return;
+  if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center", behavior: "smooth" });
+  if (el.classList && el.classList.add) {
+    el.classList.add("pin-flash");
+    setTimeout(() => { if (el.classList && el.classList.remove) el.classList.remove("pin-flash"); }, 1200);
+  }
+}
+function syncChatSearchUi() {
+  const bar = $("chat-search");
+  if (bar) bar.hidden = !S.chatSearch.open;
+  const btn = $("btn-chat-search");
+  if (btn && btn.setAttribute) btn.setAttribute("aria-pressed", S.chatSearch.open ? "true" : "false");
+  const cnt = $("chat-search-count");
+  const q = (S.chatSearch.q || "").trim();
+  const matches = S.chatSearch.matches || [];
+  if (cnt) {
+    if (!q) cnt.textContent = "";
+    else if (!matches.length) cnt.textContent = "0 kết quả";
+    else cnt.textContent = (S.chatSearch.idx + 1) + " / " + matches.length;
+  }
+  const more = $("chat-search-more");
+  if (more) {
+    more.hidden = !(S.chatSearch.open && S.hasMore && q && !matches.length);
+    more.disabled = Boolean(S.loadingMore);
+  }
+  const prev = $("chat-search-prev");
+  if (prev) prev.disabled = !matches.length;
+  const next = $("chat-search-next");
+  if (next) next.disabled = !matches.length;
+}
+function runChatSearch(keepCur) {
+  const prevId = keepCur && S.chatSearch.idx >= 0 ? S.chatSearch.matches[S.chatSearch.idx] : null;
+  const matches = matchChatMessages(S.msgs, S.chatSearch.q);
+  S.chatSearch.matches = matches;
+  let idx = -1;
+  if (matches.length) {
+    if (keepCur && prevId) {
+      const found = matches.indexOf(prevId);
+      idx = found >= 0 ? found : matches.length - 1;
+    } else {
+      idx = matches.length - 1;
+    }
+  }
+  S.chatSearch.idx = idx;
+  syncChatSearchUi();
+  renderMsgs();
+  if (idx >= 0) focusChatSearchHit(matches[idx]);
+}
+function stepChatSearch(delta) {
+  const matches = S.chatSearch.matches;
+  if (!matches.length) return;
+  S.chatSearch.idx = (S.chatSearch.idx + delta + matches.length) % matches.length;
+  syncChatSearchUi();
+  renderMsgs();
+  focusChatSearchHit(matches[S.chatSearch.idx]);
+}
+function openChatSearch() {
+  if (!S.cur) return;
+  S.chatSearch.open = true;
+  syncChatSearchUi();
+  const inp = $("chat-search-in");
+  if (inp) {
+    inp.value = S.chatSearch.q || "";
+    if (inp.focus) inp.focus();
+    if (inp.select) inp.select();
+  }
+}
+function closeChatSearch(silent) {
+  const was = S.chatSearch.open;
+  S.chatSearch = { open: false, q: "", matches: [], idx: -1 };
+  const inp = $("chat-search-in");
+  if (inp) inp.value = "";
+  syncChatSearchUi();
+  if (!silent && was) renderMsgs();
 }
 async function loadFiles() {
   const cur = S.cur; if (!cur) return;
@@ -782,12 +1214,491 @@ const fileRecOf = (m) => { const rec = S.files && m && S.files[m._id]; return re
 const msgHasThread = (m) => Boolean(m && (m._tid || (S.cur && S.cur.id)));
 const msgThreadIsCur = (m) => !m || !m._tid || Boolean(S.cur && String(S.cur.id) === String(m._tid) && (!m._tt || typeParam() === m._tt));
 const localSrc = (m) => { const rec = fileRecOf(m); return (m && m.localUrl) || (rec && rec.status === "downloaded" ? downloadUrl(m) : ""); };      // bản ĐÃ có trên máy chủ (không tính xem trực tiếp)
-const mediaSrc = (m) => { const rec = fileRecOf(m); return rec && rec.status === "downloaded" ? downloadUrl(m) : ((m && m.localUrl) || (m && m.file_url && msgHasThread(m) && m._id ? viewUrl(m) : (m && m.file_url ? viewUrl(m) : ""))); };
-function photoSrc(m) { const rec = fileRecOf(m); return (m && m.localUrl) || (rec && rec.status === "downloaded" ? downloadUrl(m) : (m && m.file_url && msgHasThread(m) && m._id ? viewUrl(m) : (m && m.file_url ? viewUrl(m) : ""))); }
+const mediaSrc = (m) => { const rec = fileRecOf(m); return rec && rec.status === "downloaded" ? downloadUrl(m) : ((m && m.localUrl) || (m && safeUrl(m.file_url) && msgHasThread(m) && m._id ? viewUrl(m) : "")); };
+function photoSrc(m) { const rec = fileRecOf(m); return (m && m.localUrl) || (rec && rec.status === "downloaded" ? downloadUrl(m) : (m && safeUrl(m.file_url) && msgHasThread(m) && m._id ? viewUrl(m) : "")); }
+const MEDIA_SLOW_MSG = "Máy chủ Zalo chậm, thử lại";
+function retryViewUrl(url, attempt) {
+  const s = String(url || "");
+  if (s.indexOf("/api/file/view") < 0) return url;
+  const clean = s
+    .replace(/([?&])_r=\d+(?=&|$)/g, "$1")
+    .replace(/\?&+/, "?")
+    .replace(/&&+/g, "&")
+    .replace(/[?&]$/, "");
+  return clean + (clean.includes("?") ? "&" : "?") + "_r=" + encodeURIComponent(String(attempt));
+}
+function attachMediaViewRetry(el, m, opts) {
+  const baseSrc = (el && ((el.getAttribute && el.getAttribute("src")) || el.src)) || "";
+  if (baseSrc.indexOf("/api/file/view") < 0) return;
+  const isVideo = Boolean(opts && opts.isVideo);
+  const fallbackUrl = (opts && opts.fallbackUrl) || "";
+  const hostEl = (opts && opts.hostEl) || null;
+  let autoRetried = false, attempt = 0, fallbackUsed = false, notice = null;
+  const clearNotice = () => {
+    if (notice && notice.remove) notice.remove();
+    notice = null;
+  };
+  const showSlowNotice = () => {
+    if (notice) return;
+    if (hostEl) {
+      if (hostEl.querySelector && hostEl.querySelector(".media-retry")) return;
+    } else if (el.parentNode && el.parentNode.tagName === "A") {
+      if (!(el.parentNode.parentNode && typeof el.parentNode.parentNode.insertBefore === "function")) return;
+    } else if (!(el.parentNode && typeof el.parentNode.append === "function")) {
+      return;
+    }
+    notice = h("div", {
+      class: "media-retry",
+      role: "status",
+      onclick: (e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        if (e && e.stopPropagation) e.stopPropagation();
+      },
+    },
+      h("span", { class: "media-retry-text" }, MEDIA_SLOW_MSG),
+      h("button", {
+        type: "button",
+        class: "link media-retry-btn",
+        onclick: (e) => {
+          if (e && e.preventDefault) e.preventDefault();
+          if (e && e.stopPropagation) e.stopPropagation();
+          if (!msgThreadIsCur(m)) return;
+          clearNotice();
+          attempt += 1;
+          el.src = retryViewUrl(baseSrc, attempt);
+          if (isVideo && typeof el.load === "function") el.load();
+        },
+      }, "Thử lại"));
+    if (hostEl) hostEl.append(notice);
+    else if (el.parentNode && el.parentNode.tagName === "A") el.parentNode.parentNode.insertBefore(notice, el.parentNode.nextSibling);
+    else el.parentNode.append(notice);
+  };
+  if (isVideo) {
+    el.addEventListener("loadedmetadata", clearNotice);
+    el.addEventListener("canplay", clearNotice);
+  } else {
+    el.addEventListener("load", clearNotice);
+  }
+  el.addEventListener("error", () => {
+    if (!msgThreadIsCur(m)) return;
+    if (!autoRetried) {
+      autoRetried = true;
+      attempt += 1;
+      el.src = retryViewUrl(baseSrc, attempt);
+      if (isVideo && typeof el.load === "function") el.load();
+      return;
+    }
+    const curSrc = (el.getAttribute && el.getAttribute("src")) || el.src || "";
+    if (fallbackUrl && !fallbackUsed && curSrc.indexOf("/api/file/view") >= 0) {
+      fallbackUsed = true;
+      el.src = fallbackUrl;
+      return;
+    }
+    showSlowNotice();
+  });
+}
 const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|3gp)$/i, IMAGE_EXT = /\.(jpe?g|png|webp|gif)$/i;
 const isVideoFile = (f) => Boolean(f && (/^video\//.test(f.type || "") || VIDEO_EXT.test(f.name || "")));
 const isVideoMsg = (m) => Boolean(m && (m.kind === "video" || (m.kind === "file" && (VIDEO_EXT.test(m.file_name || "") || VIDEO_EXT.test(m.text || "") || VIDEO_EXT.test(m.file_url || "")) && Boolean(m.file_url))));
 const isImageMsg = (m) => m.kind === "photo" || (m.kind === "file" && IMAGE_EXT.test(m.file_name || ""));
+const STICKER_EXT = { PNG: 0, JPG: 1, WEBP: 2 };
+const STICKER_DEFAULT_FRAME_MS = 250;
+const isStaticWebpcUrl = (u) => /\/api\/emoticon\/sticker\/webpc(?:\?|$)/i.test(String(u || ""));
+const looksLikeSpriteUrl = (u) => /\/api\/emoticon\/sprite(?:\?|$)|[/_-]sprite\.(?:png|webp|jpe?g)(?:\?|$)/i.test(String(u || ""));
+function stickerPositiveInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && Math.floor(n) > 0 ? Math.floor(n) : 0;
+}
+function stickerOptionalInt(v) {
+  if (v === undefined || v === null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) && Math.floor(n) >= 0 ? Math.floor(n) : null;
+}
+function stickerDurationMs(duration, frames) {
+  // Zalo PC (+ou9): `duration` là thời gian mỗi khung hình (ms), mặc định 250ms/khung.
+  const d = Number(duration);
+  const f = Math.max(1, stickerPositiveInt(frames) || 1);
+  const perFrame = (Number.isFinite(d) && d > 0) ? d : STICKER_DEFAULT_FRAME_MS;
+  return Math.max(200, Math.min(30000, Math.round(perFrame * f)));
+}
+function appendStickerQuery(rawUrl, checksum, version) {
+  const u = safeUrl(rawUrl);
+  if (!u || /^data:/i.test(u)) return u;
+  const cs = String(checksum || "").trim();
+  const ver = stickerPositiveInt(version);
+  if (cs && !/[?&]checksum=/i.test(u)) {
+    return u + (u.includes("?") ? "&" : "?") + "checksum=" + encodeURIComponent(cs);
+  }
+  if (ver > 0 && !/[?&](?:version|checksum)=/i.test(u)) {
+    return u + (u.includes("?") ? "&" : "?") + "version=" + encodeURIComponent(String(ver));
+  }
+  return u;
+}
+function builtInStickerSpec(catId, id) {
+  if (String(catId || "").trim() !== "0") return null;
+  const n = stickerPositiveInt(id);
+  if (n < 1 || n > 30) return null;
+  const gifUrl = "https://stc-chat.zdn.vn/images/stickers/default/" + n + ".gif";
+  const staticUrl = "https://stc-chat.zdn.vn/images/stickers/default/thumb/" + n + ".png";
+  return {
+    url: gifUrl,
+    mode: "gif",
+    webpUrl: "",
+    spriteUrl: "",
+    gifUrl,
+    staticUrl,
+    thumbUrl: staticUrl,
+    totalFrames: 0,
+    duration: 0,
+    ext: null,
+    fkey: 0,
+    checksum: "",
+    version: 0,
+    source: 0,
+    text: "",
+  };
+}
+function cssSafeUrl(u) {
+  const s = safeUrl(u);
+  if (!s) return "";
+  return s.replace(/["\\()\r\n]/g, (ch) => encodeURIComponent(ch));
+}
+function setStyleVar(el, name, val) {
+  if (!el || !el.style) return;
+  if (typeof el.style.setProperty === "function") el.style.setProperty(name, val);
+  else el.style[name] = val;
+}
+function stickerSpecFromObj(it, prev) {
+  const o = it && typeof it === "object" ? it : {};
+  const p = prev && typeof prev === "object" ? prev : {};
+  const webpUrl = safeUrl(o.webp_url || o.stickerWebpUrl || o.webpUrl || p.webpUrl || "");
+  let spriteUrl = safeUrl(o.sprite_url || o.stickerSpriteUrl || o.spriteUrl || p.spriteUrl || "");
+  const gifUrl = safeUrl(o.gif_url || o.stickerGifUrl || o.gifUrl || p.gifUrl || "");
+  const staticUrl = safeUrl(o.static_url || o.stickerUrl || o.staticUrl || p.staticUrl || "");
+  const rawUrl = safeUrl(o.url || p.url || "");
+  if (rawUrl && looksLikeSpriteUrl(rawUrl) && !spriteUrl) spriteUrl = rawUrl;
+  const totalFrames = stickerPositiveInt(o.total_frames) || stickerPositiveInt(o.totalFrames) || stickerPositiveInt(o.frames) || stickerPositiveInt(p.totalFrames);
+  const rawDur = o.duration !== undefined && o.duration !== null && o.duration !== "" ? Number(o.duration) : NaN;
+  const prevDur = p.duration !== undefined && p.duration !== null && p.duration !== "" ? Number(p.duration) : NaN;
+  const duration = (Number.isFinite(rawDur) && rawDur > 0) ? rawDur : ((Number.isFinite(prevDur) && prevDur > 0) ? prevDur : 0);
+  const extRaw = stickerOptionalInt(o.ext);
+  const ext = extRaw !== null ? extRaw : stickerOptionalInt(p.ext);
+  const fkeyRaw = stickerOptionalInt(o.fkey);
+  const fkey = fkeyRaw !== null ? fkeyRaw : (stickerOptionalInt(p.fkey) || 0);
+  const sourceRaw = stickerOptionalInt(o.source);
+  const source = sourceRaw !== null ? sourceRaw : (stickerOptionalInt(p.source) || 0);
+  const checksum = String((o.checksum !== undefined && o.checksum !== null && String(o.checksum).trim() !== "") ? o.checksum : (p.checksum || "")).trim();
+  const version = stickerPositiveInt(o.version) || stickerPositiveInt(p.version);
+  const text = String((o.text !== undefined && o.text !== null && String(o.text) !== "") ? o.text : (p.text || ""));
+  const thumbBase = webpUrl || staticUrl || (rawUrl && rawUrl !== spriteUrl ? rawUrl : "");
+  const thumbUrl = thumbBase ? appendStickerQuery(thumbBase, "", version) : "";
+  // Logic chọn URL phát động khớp Zalo PC (_getStickerUrl, compact-app-pc.js):
+  // ext === 2 (WEBP) => stickerSpriteUrl là WebP động; ext !== 2 && totalFrames >= 2 => stickerSpriteUrl là sprite ngang;
+  // stickerWebpUrl là ảnh tĩnh thu nhỏ (trừ nguồn ngoài không phải /webpc và không có sprite/ext tĩnh).
+  let mode = "", url = "";
+  if (spriteUrl && ext === STICKER_EXT.WEBP) {
+    mode = "webp";
+    url = appendStickerQuery(spriteUrl, checksum, version);
+  } else if (spriteUrl && totalFrames >= 2) {
+    mode = "sprite";
+    url = appendStickerQuery(spriteUrl, checksum, version);
+  } else if (spriteUrl && totalFrames === 0 && ext === null && (!webpUrl || isStaticWebpcUrl(webpUrl))) {
+    mode = "sprite";
+    url = appendStickerQuery(spriteUrl, checksum, version);
+  } else if (gifUrl) {
+    mode = "gif";
+    url = appendStickerQuery(gifUrl, checksum, version);
+  } else if (webpUrl && !isStaticWebpcUrl(webpUrl) && !(ext !== null && ext !== STICKER_EXT.WEBP && totalFrames <= 1)) {
+    mode = "webp";
+    url = appendStickerQuery(webpUrl, checksum, version);
+  } else if (thumbUrl || staticUrl || rawUrl) {
+    mode = "static";
+    url = thumbUrl || appendStickerQuery(staticUrl || rawUrl, "", version);
+  }
+  return {
+    url,
+    mode,
+    webpUrl,
+    spriteUrl: spriteUrl ? appendStickerQuery(spriteUrl, checksum, version) : "",
+    gifUrl: gifUrl ? appendStickerQuery(gifUrl, checksum, version) : "",
+    staticUrl,
+    thumbUrl,
+    totalFrames,
+    duration,
+    ext,
+    fkey,
+    checksum,
+    version,
+    source,
+    text,
+  };
+}
+function cacheStickerItem(it) {
+  if (!it || typeof it !== "object") return null;
+  const id = String(it.id || it.stickerId || it.sticker_id || "").trim();
+  if (!id) return null;
+  const spec = stickerSpecFromObj(it, S.stickerUrls.get(id));
+  if (!spec.url) return null;
+  S.stickerUrls.set(id, spec);
+  return spec;
+}
+function stickerMeta(m) {
+  if (!m || typeof m !== "object") return null;
+  const st = (m.sticker && typeof m.sticker === "object") ? m.sticker : null;
+  let c = m.raw && m.raw.content;
+  if (typeof c === "string") {
+    const t = c.trim();
+    if (t.startsWith("{")) {
+      try { c = JSON.parse(t); } catch (e) { c = null; }
+    } else {
+      c = null;
+    }
+  }
+  const rawObj = (c && typeof c === "object") ? c : null;
+  const pick = (...keys) => {
+    for (const src of [st, rawObj]) {
+      if (!src) continue;
+      for (const k of keys) {
+        if (src[k] !== undefined && src[k] !== null && String(src[k]).trim() !== "") return String(src[k]).trim();
+      }
+    }
+    return "";
+  };
+  const id = pick("id", "stickerId", "sticker_id");
+  const catId = pick("cat_id", "cate_id", "catId", "cateId");
+  const type = pick("type", "stickerType", "sticker_type");
+  const rawSpec = rawObj ? stickerSpecFromObj(rawObj) : null;
+  let spec = stickerSpecFromObj(st, rawSpec);
+  if (!spec.url) {
+    const builtIn = builtInStickerSpec(catId, id);
+    if (builtIn) spec = builtIn;
+  }
+  if (!id && !spec.url) return null;
+  return {
+    id,
+    catId,
+    type,
+    url: spec.url,
+    mode: spec.mode,
+    webpUrl: spec.webpUrl,
+    spriteUrl: spec.spriteUrl,
+    gifUrl: spec.gifUrl,
+    staticUrl: spec.staticUrl,
+    thumbUrl: spec.thumbUrl,
+    totalFrames: spec.totalFrames,
+    duration: spec.duration,
+    ext: spec.ext,
+    fkey: spec.fkey,
+    checksum: spec.checksum,
+    version: spec.version,
+    source: spec.source,
+    text: spec.text || "",
+  };
+}
+const isStickerMsg = (m) => Boolean(m && (m.kind === "sticker" || (m.raw && m.raw.msgType === "chat.sticker")));
+function stickerNeedsDetailUpgrade(spec, meta) {
+  if (!spec || !spec.url) return true;
+  if (!meta || !/^\d+$/.test(meta.id || "")) return false;
+  if (spec.mode === "sprite" && spec.totalFrames === 0 && spec.ext === null) return true;
+  if (spec.mode === "static" && !spec.spriteUrl && !spec.gifUrl && spec.ext === null && spec.totalFrames === 0 && String(meta.type || "") !== "1") return true;
+  return false;
+}
+async function resolveStickerUrl(meta) {
+  if (!meta) return null;
+  const builtIn = builtInStickerSpec(meta.catId, meta.id);
+  if (builtIn) return builtIn;
+  const metaSpec = meta.url ? {
+    url: meta.url,
+    mode: meta.mode || "static",
+    webpUrl: meta.webpUrl || "",
+    spriteUrl: meta.spriteUrl || "",
+    gifUrl: meta.gifUrl || "",
+    staticUrl: meta.staticUrl || meta.url,
+    thumbUrl: meta.thumbUrl || meta.staticUrl || meta.url,
+    totalFrames: meta.totalFrames || 0,
+    duration: meta.duration || 0,
+    ext: meta.ext !== undefined ? meta.ext : null,
+    fkey: meta.fkey || 0,
+    checksum: meta.checksum || "",
+    version: meta.version || 0,
+    source: meta.source || 0,
+    text: meta.text || "",
+  } : null;
+  if (metaSpec && !stickerNeedsDetailUpgrade(metaSpec, meta)) return metaSpec;
+  if (meta.url && !/^\d+$/.test(meta.id || "")) return metaSpec;
+  if (meta.id && S.stickerUrls.has(meta.id)) {
+    const cached = S.stickerUrls.get(meta.id);
+    if (!stickerNeedsDetailUpgrade(cached, meta)) return cached;
+  }
+  if (meta.catId && /^\d+$/.test(meta.catId)) {
+    const catKey = (S.uid || "") + ":" + meta.catId;
+    if (!S.stickerCatLoaded.has(catKey)) {
+      let req = S.stickerCatInflight.get(catKey);
+      if (!req) {
+        req = api("/api/stickers/category/" + encodeURIComponent(meta.catId))
+          .then((r) => {
+            if (r && !r.error && Array.isArray(r.items)) {
+              r.items.forEach(cacheStickerItem);
+              S.stickerCatLoaded.add(catKey);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (S.stickerCatInflight.get(catKey) === req) S.stickerCatInflight.delete(catKey);
+          });
+        S.stickerCatInflight.set(catKey, req);
+      }
+      await req;
+    }
+    if (meta.id && S.stickerUrls.has(meta.id)) {
+      const catHit = S.stickerUrls.get(meta.id);
+      if (!stickerNeedsDetailUpgrade(catHit, meta)) return catHit;
+    }
+  }
+  if (meta.id && /^\d+$/.test(meta.id)) {
+    const detKey = (S.uid || "") + ":" + meta.id;
+    if (!S.stickerDetailFetched || !S.stickerDetailFetched.has(detKey)) {
+      let req = S.stickerDetailInflight.get(detKey);
+      if (!req) {
+        req = api("/api/stickers/detail/" + encodeURIComponent(meta.id))
+          .then((r) => {
+            if (r && !r.error) {
+              if (r.item) cacheStickerItem(r.item);
+              if (S.stickerDetailFetched) S.stickerDetailFetched.add(detKey);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (S.stickerDetailInflight.get(detKey) === req) S.stickerDetailInflight.delete(detKey);
+          });
+        S.stickerDetailInflight.set(detKey, req);
+      }
+      await req;
+    }
+    if (S.stickerUrls.has(meta.id)) return S.stickerUrls.get(meta.id);
+  }
+  return metaSpec;
+}
+function applySpriteFrames(el, spriteUrl, frames, duration, frameWidth, frameHeight, fkey) {
+  const n = Math.max(1, Math.floor(Number(frames) || 0) || 1);
+  el.dataset.frames = String(n);
+  el.dataset.spriteUrl = spriteUrl;
+  if (frameWidth > 0 && frameHeight > 0) {
+    el.dataset.frameWidth = String(frameWidth);
+    el.dataset.frameHeight = String(frameHeight);
+  }
+  const safeCss = cssSafeUrl(spriteUrl);
+  if (!safeCss) return;
+  el.style.backgroundImage = 'url("' + safeCss + '")';
+  if (n > 1) {
+    const endPct = ((n / (n - 1)) * 100).toFixed(4) + "%";
+    const durMs = stickerDurationMs(duration, n);
+    const fk = Math.min(n - 1, Math.max(0, Math.floor(Number(fkey) || 0)));
+    const restPos = fk > 0 ? ((fk / (n - 1)) * 100).toFixed(4) + "% 0" : "0 0";
+    el.style.backgroundSize = (n * 100) + "% 100%";
+    setStyleVar(el, "--sprite-frames", String(n));
+    setStyleVar(el, "--sprite-end", endPct);
+    const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    if (reduced) {
+      el.style.animation = "none";
+      el.style.backgroundPosition = restPos;
+      el.dataset.reducedMotion = "1";
+    } else {
+      el.style.animation = "sticker-sprite-play " + durMs + "ms steps(" + n + ", end) infinite";
+    }
+  } else {
+    el.style.backgroundSize = "contain";
+    el.style.backgroundPosition = "center";
+    el.style.animation = "none";
+  }
+}
+function createStickerVisual(spec, opts) {
+  const o = opts && typeof opts === "object" ? opts : {};
+  const sp = spec && typeof spec === "object" ? spec : {};
+  const altText = o.alt !== undefined ? String(o.alt) : String(sp.text || "Nhãn dán");
+  const fallbackText = o.fallbackText || sp.text || "[Sticker]";
+  const tried = o._tried instanceof Set ? o._tried : new Set();
+  const replaceEl = (oldEl, nextEl) => {
+    if (typeof oldEl.replaceWith === "function") oldEl.replaceWith(nextEl);
+    else if (oldEl.parentNode && typeof oldEl.parentNode.replaceChildren === "function") oldEl.parentNode.replaceChildren(nextEl);
+  };
+  const makeImg = (imgUrl, imgMode) => {
+    tried.add(imgUrl);
+    const props = {
+      class: "sticker-img",
+      src: imgUrl,
+      alt: altText,
+      loading: "lazy",
+      referrerpolicy: "no-referrer",
+    };
+    if (imgMode === "webp" || imgMode === "gif") props["data-sticker-mode"] = imgMode;
+    const img = h("img", props);
+    img.addEventListener("error", () => {
+      if (imgMode === "webp" && sp.spriteUrl && sp.spriteUrl !== imgUrl && sp.ext !== STICKER_EXT.WEBP && !tried.has(sp.spriteUrl)) {
+        tried.add(sp.spriteUrl);
+        replaceEl(img, createStickerVisual(Object.assign({}, sp, { mode: "sprite", url: sp.spriteUrl, webpUrl: "" }), Object.assign({}, o, { _tried: tried })));
+        return;
+      }
+      for (const cand of [sp.thumbUrl, sp.staticUrl]) {
+        const nextStatic = safeUrl(cand);
+        if (nextStatic && !tried.has(nextStatic)) {
+          replaceEl(img, makeImg(nextStatic, "static"));
+          return;
+        }
+      }
+      replaceEl(img, h("span", { class: "sticker-fallback" }, fallbackText));
+    }, { once: true });
+    return img;
+  };
+  const safeSpriteCss = sp.mode === "sprite" && sp.spriteUrl ? cssSafeUrl(sp.spriteUrl) : "";
+  if (sp.mode === "sprite" && sp.spriteUrl && safeSpriteCss) {
+    tried.add(sp.spriteUrl);
+    const el = h("div", {
+      class: "sticker-sprite" + (o.picker ? " sticker-picker-sprite" : ""),
+      role: "img",
+      "aria-label": altText,
+    });
+    const cachedMeta = S.stickerSpriteMeta.get(sp.spriteUrl);
+    const knownFrames = sp.totalFrames || (cachedMeta && cachedMeta.totalFrames) || 0;
+    if (knownFrames > 0) {
+      applySpriteFrames(el, sp.spriteUrl, knownFrames, sp.duration, cachedMeta ? cachedMeta.frameWidth : 0, cachedMeta ? cachedMeta.frameHeight : 0, sp.fkey);
+    } else {
+      el.style.backgroundImage = 'url("' + safeSpriteCss + '")';
+      el.style.backgroundSize = "auto 100%";
+      el.style.backgroundPosition = "0 0";
+      if (typeof Image === "function") {
+        const probe = new Image();
+        probe.referrerPolicy = "no-referrer";
+        probe.onload = () => {
+          const nw = Number(probe.naturalWidth) || 0;
+          const nh = Number(probe.naturalHeight) || 0;
+          if (nw > 0 && nh > 0) {
+            let frames = 1, fw = nw, fh = nh;
+            if (nw > nh) {
+              frames = Math.max(1, Math.round(nw / nh));
+              fw = nh;
+            }
+            S.stickerSpriteMeta.set(sp.spriteUrl, { totalFrames: frames, frameWidth: fw, frameHeight: fh });
+            applySpriteFrames(el, sp.spriteUrl, frames, sp.duration, fw, fh, sp.fkey);
+          }
+        };
+        probe.onerror = () => {
+          const fb = safeUrl(sp.thumbUrl || sp.staticUrl || (sp.webpUrl && sp.webpUrl !== sp.spriteUrl ? sp.webpUrl : ""));
+          if (fb && !tried.has(fb)) {
+            replaceEl(el, makeImg(fb, "static"));
+          } else {
+            replaceEl(el, h("span", { class: "sticker-fallback" }, fallbackText));
+          }
+        };
+        probe.src = sp.spriteUrl;
+      }
+    }
+    return el;
+  }
+  const safeFallbackUrl = sp.mode === "sprite" ? safeUrl(sp.thumbUrl || sp.staticUrl || (sp.webpUrl && sp.webpUrl !== sp.spriteUrl ? sp.webpUrl : "")) : safeUrl(sp.url);
+  if (safeFallbackUrl) return makeImg(safeFallbackUrl, (sp.mode === "webp" || sp.mode === "gif") ? sp.mode : "static");
+  return h("span", { class: "sticker-fallback" }, fallbackText);
+}
 const URL_RE = /(https?:\/\/[^\s<>"']+)/g;
 // Bấm vào @Tên trong tin nhắn: mở hội thoại 1-1 với người đó (đã có hồ sơ thì dùng luôn, chưa có thì mở hội thoại mới) —
 // cách chủ máy xác nhận cho "ra thông tin tài khoản" (vào hội thoại rồi bấm nút Thông tin cũng xem được hồ sơ đầy đủ).
@@ -817,52 +1728,260 @@ function linkify(text, mentions) {
   if (cursor < str.length) appendPlain(str.slice(cursor));
   return frag;
 }
+// ---- Lightbox xem ảnh trong app ---------------------------------------------------------------
+let _lbKeyHandler = null;
+let _lbEl = null;
+function safeMediaHref(u) {
+  const s = String(u || "").trim();
+  if (!s) return "";
+  if (s.startsWith("/") && !s.startsWith("//")) return s;
+  if (/^(https?:|blob:|data:image\/)/i.test(s)) return s;
+  return "";
+}
+function collectThreadPhotos(msgs) {
+  const out = [];
+  for (const m of msgs || []) {
+    if (!m || S.deleted.has(m._id) || S.recalled.has(m._id)) continue;
+    if (!isImageMsg(m)) continue;
+    const src = safeMediaHref(photoSrc(m) || m.file_url || m.thumb_url || "");
+    if (!src) continue;
+    out.push({
+      id: String(m._id || ""),
+      src,
+      thumb: safeMediaHref(localSrc(m) || (msgHasThread(m) && m._id && (m.file_url || m.thumb_url) ? viewUrl(m, true) : (m.thumb_url || m.file_url || ""))),
+      name: m.file_name || "anh.jpg",
+      caption: (m.text && m.text !== m.file_name) ? m.text : "",
+      sender: displayName({ id: m.sender_id, name: m.sender_name }, S.cur && S.cur.type === "group" ? { type: "user", id: m.sender_id, inGroup: true, groupRow: S.cur } : { type: "user", id: m.sender_id }),
+      time: fmtDT(m._t),
+      msg: m,
+    });
+  }
+  return out;
+}
+function closeLightbox() {
+  if (_lbKeyHandler) {
+    document.removeEventListener("keydown", _lbKeyHandler);
+    _lbKeyHandler = null;
+  }
+  if (_lbEl && _lbEl.remove) _lbEl.remove();
+  _lbEl = null;
+  const old = document.getElementById("lightbox");
+  if (old && old.parentNode && old.remove) old.remove();
+}
+function openLightbox(items, startIndex) {
+  closeLightbox();
+  if (!items || !items.length) return;
+  let idx = Math.max(0, Math.min(Number(startIndex) || 0, items.length - 1));
+  let zoom = 1;
+  let triedThumb = false;
+  let retriedView = false;
+
+  const metaEl = h("span", { class: "lb-who" });
+  const countEl = h("span", { class: "lb-count" });
+  const zOutBtn = h("button", { id: "lb-zout", class: "lb-btn", type: "button", "aria-label": "Thu nhỏ", onclick: () => setZoom(zoom - 0.25) }, "−");
+  const zResetBtn = h("button", { id: "lb-zreset", class: "lb-btn lb-zreset", type: "button", "aria-label": "Đặt lại thu phóng", onclick: () => setZoom(1) }, "100%");
+  const zInBtn = h("button", { id: "lb-zin", class: "lb-btn", type: "button", "aria-label": "Phóng to", onclick: () => setZoom(zoom + 0.25) }, "+");
+  const dlLink = h("a", { id: "lb-dl", class: "lb-btn", download: "anh.jpg" }, "Tải xuống");
+  const openLink = h("a", { id: "lb-open", class: "lb-btn", target: "_blank", rel: "noopener noreferrer" }, "Mở tab mới");
+  const closeBtn = h("button", { id: "lb-close", class: "lb-btn lb-close", type: "button", "aria-label": "Đóng", onclick: closeLightbox }, "✕");
+
+  const top = h("div", { class: "lb-top" },
+    h("div", { class: "lb-meta" }, metaEl, countEl),
+    h("div", { class: "lb-acts" }, zOutBtn, zResetBtn, zInBtn, dlLink, openLink, closeBtn));
+
+  const img = h("img", { class: "lb-img", referrerpolicy: "no-referrer" });
+  img.addEventListener("error", () => {
+    const cur = items[idx];
+    if (!cur) return;
+    const curSrc = (img.getAttribute && img.getAttribute("src")) || img.src || "";
+    if (curSrc.indexOf("/api/file/view") >= 0 && !retriedView) {
+      retriedView = true;
+      img.src = retryViewUrl(curSrc, 1);
+      return;
+    }
+    const safeThumb = safeMediaHref(cur.thumb);
+    if (!triedThumb && safeThumb && safeThumb !== cur.src) {
+      triedThumb = true;
+      img.src = safeThumb;
+      return;
+    }
+    if (curSrc.indexOf("/api/file/view") >= 0 || (cur.src && cur.src.indexOf("/api/file/view") >= 0)) {
+      capEl.hidden = false;
+      capEl.textContent = MEDIA_SLOW_MSG;
+    }
+  });
+  img.addEventListener("dblclick", () => setZoom(zoom === 1 ? 2 : 1));
+
+  const prevBtn = h("button", { id: "lb-prev", class: "lb-nav lb-prev", type: "button", "aria-label": "Ảnh trước", hidden: items.length <= 1, onclick: () => step(-1) }, "‹");
+  const nextBtn = h("button", { id: "lb-next", class: "lb-nav lb-next", type: "button", "aria-label": "Ảnh sau", hidden: items.length <= 1, onclick: () => step(1) }, "›");
+  const stage = h("div", { class: "lb-stage" }, prevBtn, img, nextBtn);
+  const capEl = h("div", { class: "lb-cap", hidden: true });
+
+  const dlg = h("div", {
+    id: "lightbox",
+    class: "lightbox",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-label": "Xem ảnh",
+    onclick: (e) => { if (e.target === stage || e.target === dlg) closeLightbox(); },
+  }, top, stage, capEl);
+
+  function setZoom(z) {
+    zoom = Math.round(Math.max(0.5, Math.min(3, Number(z) || 1)) * 100) / 100;
+    img.style.transform = "scale(" + zoom + ")";
+    zResetBtn.textContent = Math.round(zoom * 100) + "%";
+  }
+  function render() {
+    const item = items[idx];
+    triedThumb = false;
+    retriedView = false;
+    const primary = safeMediaHref(item.src || item.thumb || "");
+    img.src = primary;
+    img.alt = item.name || "Ảnh";
+    setZoom(zoom);
+    metaEl.textContent = [item.sender, item.time].filter(Boolean).join(" · ");
+    countEl.textContent = (idx + 1) + " / " + items.length;
+    dlLink.hidden = !primary;
+    openLink.hidden = !primary;
+    if (primary) {
+      dlLink.href = primary;
+      dlLink.setAttribute("download", item.name || "anh.jpg");
+      openLink.href = primary;
+    } else {
+      dlLink.removeAttribute("href");
+      openLink.removeAttribute("href");
+    }
+    if (item.caption) {
+      capEl.hidden = false;
+      capEl.textContent = item.caption;
+    } else {
+      capEl.hidden = true;
+      capEl.textContent = "";
+    }
+  }
+  function step(delta) {
+    idx = (idx + delta + items.length) % items.length;
+    zoom = 1;
+    render();
+  }
+
+  _lbKeyHandler = (e) => {
+    if (!_lbEl) return closeLightbox();
+    if (e.key === "Escape") { e.preventDefault(); closeLightbox(); }
+    else if (e.key === "ArrowLeft" && items.length > 1) { e.preventDefault(); step(-1); }
+    else if (e.key === "ArrowRight" && items.length > 1) { e.preventDefault(); step(1); }
+    else if (e.key === "+" || e.key === "=") { e.preventDefault(); setZoom(zoom + 0.25); }
+    else if (e.key === "-" || e.key === "_") { e.preventDefault(); setZoom(zoom - 0.25); }
+    else if (e.key === "0") { e.preventDefault(); setZoom(1); }
+  };
+  document.addEventListener("keydown", _lbKeyHandler);
+
+  _lbEl = dlg;
+  render();
+  document.body.append(dlg);
+  if (closeBtn.focus) closeBtn.focus();
+}
+function openPhotoFromClick(e, m) {
+  if (e && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1)) return;
+  if (e && e.preventDefault) e.preventDefault();
+  const photos = collectThreadPhotos(S.msgs);
+  const idx = photos.findIndex((p) => p.id && p.id === String((m && m._id) || ""));
+  if (idx < 0) {
+    const single = collectThreadPhotos([m]);
+    if (!single.length) return;
+    return openLightbox(single, 0);
+  }
+  openLightbox(photos, idx);
+}
+
 // Một bong bóng lưới cho cả album (như Ralo PC): 2 ảnh = 2 cột; 3 ảnh = 2 ảnh trên + 1 ảnh to dưới; 4 = lưới 2x2; 5–9 = 3 cột; từ 10 = 4 cột.
 // Gom theo gid KHÔNG phụ thuộc sender_id: album từ HA automation/thiết bị khác cùng tài khoản có sender_id khác nhau nhưng cùng group_layout_id.
 function albumBody(m) {
   const mates = S.msgs.filter((x) => x._album && x._album.gid === m._album.gid && !S.deleted.has(x._id) && !S.recalled.has(x._id)).sort((a, b) => (a._album.idx - b._album.idx) || (a._t - b._t));
   const n = Math.max(mates.length, 1), cls = n >= 10 ? "n10" : n >= 5 ? "n5" : "n" + n;
+  const wrap = h("div", {});
   const tiles = mates.map((x) => {
-    const full = photoSrc(x) || x.file_url || "", thumb = localSrc(x) || (msgHasThread(x) && x._id && (x.file_url || x.thumb_url) ? viewUrl(x, true) : ((x.raw && x.raw.content && x.raw.content.thumb) || x.thumb_url || x.file_url || ""));
-    const img = h("img", { class: "photo", src: thumb, alt: x.file_name || "Ảnh", loading: "lazy" });
-    if (thumb !== full && full) img.addEventListener("error", () => { if (!msgThreadIsCur(x)) return; if (img.src !== full) img.src = full; }, { once: true });
-    return h("a", { href: full || thumb, target: "_blank", rel: "noopener noreferrer" }, img);
+    const extFile = safeUrl(x.file_url), extThumb = safeUrl((x.raw && x.raw.content && x.raw.content.thumb) || x.thumb_url) || extFile;
+    const full = safeUrl(photoSrc(x)) || extFile || "", thumb = safeUrl(localSrc(x)) || (msgHasThread(x) && x._id && (extFile || extThumb) ? viewUrl(x, true) : extThumb);
+    const img = thumb ? h("img", { class: "photo", src: thumb, alt: x.file_name || "Ảnh", loading: "lazy" }) : null;
+    if (img && thumb.indexOf("/api/file/view") >= 0) attachMediaViewRetry(img, x, { hostEl: wrap, fallbackUrl: thumb !== full && full ? full : "", isVideo: false });
+    else if (img && thumb !== full && full) img.addEventListener("error", () => { if (!msgThreadIsCur(x)) return; if (img.src !== full) img.src = full; }, { once: true });
+    const href = safeUrl(full || thumb);
+    return href ? h("a", { href, target: "_blank", rel: "noopener noreferrer", onclick: (e) => openPhotoFromClick(e, x) }, img) : img;
   });
   const capMsg = mates.find((x) => x.text && x.text !== x.file_name) || m;
   const cap = capMsg.text && capMsg.text !== capMsg.file_name ? capMsg.text : "";
-  return h("div", {}, h("div", { class: "album " + cls }, tiles), cap ? h("div", { class: "photo-cap" }, cap) : null);
+  wrap.append(h("div", { class: "album " + cls }, tiles));
+  if (cap) wrap.append(h("div", { class: "photo-cap" }, cap));   // append(null) chèn chữ «null» — chỉ thêm khi có chú thích (28/11)
+  return wrap;
 }
 function bubbleBody(m) {
+  if (isStickerMsg(m)) {
+    const meta = stickerMeta(m);
+    if (!meta) return document.createTextNode(m.text || "[Sticker]");
+    const cached = meta.id ? S.stickerUrls.get(meta.id) : null;
+    const known = (meta.mode === "webp" || meta.mode === "gif" || (meta.mode === "sprite" && meta.totalFrames > 0))
+      ? meta
+      : (cached && cached.url ? stickerSpecFromObj(cached, meta) : (meta.url ? meta : null));
+    const visOpts = (spec) => ({ alt: (spec && spec.text) || m.text || "Nhãn dán", fallbackText: m.text || "[Sticker]" });
+    const needsUpgrade = stickerNeedsDetailUpgrade(known, meta);
+    if (known && known.url && !needsUpgrade) {
+      return h("div", { class: "sticker-msg" }, createStickerVisual(known, visOpts(known)));
+    }
+    const slot = (known && known.url)
+      ? h("div", { class: "sticker-msg" }, createStickerVisual(known, visOpts(known)))
+      : h("div", { class: "sticker-msg sticker-loading" }, h("span", { class: "sticker-fallback" }, m.text || "[Sticker]"));
+    resolveStickerUrl(meta).then((hit) => {
+      if (slot.classList && slot.classList.remove) slot.classList.remove("sticker-loading");
+      if (!hit || !hit.url) return;
+      if (typeof msgThreadIsCur === "function" && !msgThreadIsCur(m)) return;
+      if (known && known.url && hit.mode === known.mode && hit.url === known.url && hit.totalFrames === known.totalFrames && hit.duration === known.duration && hit.ext === known.ext) return;
+      slot.replaceChildren(createStickerVisual(hit, visOpts(hit)));
+    }).catch(() => {
+      if (slot.classList && slot.classList.remove) slot.classList.remove("sticker-loading");
+    });
+    return slot;
+  }
   const rec = fileRecOf(m), dl = rec && rec.status === "downloaded";
-  if (isImageMsg(m) && !localSrc(m) && m.thumb_url) {     // chưa tải về: hình nhỏ + bấm ra hình đủ, đều xem thẳng qua máy chủ (như Ralo Web)
-    const cap = m.text && m.text !== m.file_name ? m.text : "", ok = !!(msgHasThread(m) && m._id); const img = h("img", { class: "photo", src: ok ? viewUrl(m, true) : m.thumb_url, alt: m.file_name || "Ảnh", loading: "lazy" });
-    if (ok) img.addEventListener("error", () => { if (!msgThreadIsCur(m)) return; if (img.src.indexOf("/api/file/view") >= 0) img.src = m.thumb_url; }, { once: true });
-    const a = h("a", { href: ok && m.file_url ? viewUrl(m) : (m.file_url || m.thumb_url), target: "_blank", rel: "noopener" }, img); return cap ? h("div", {}, a, h("div", { class: "photo-cap" }, cap)) : a; }
-  if (isImageMsg(m) && !photoSrc(m) && m.file_url && m.kind === "photo") {   // ảnh đến chưa có bản tải về: hiện thẳng từ địa chỉ Ralo (lỗi tải ảnh thì quay về thẻ tệp)
+  const safeFile = safeUrl(m.file_url), safeThumb = safeUrl(m.thumb_url);
+  if (isImageMsg(m) && !localSrc(m) && safeThumb) {     // chưa tải về: hình nhỏ + bấm ra hình đủ, đều xem thẳng qua máy chủ (như Ralo Web)
+    const cap = m.text && m.text !== m.file_name ? m.text : "", ok = !!(msgHasThread(m) && m._id); const img = h("img", { class: "photo", src: ok ? viewUrl(m, true) : safeThumb, alt: m.file_name || "Ảnh", loading: "lazy" });
+    const href = safeUrl(ok && safeFile ? viewUrl(m) : (safeFile || safeThumb));
+    const a = href ? h("a", { href, target: "_blank", rel: "noopener", onclick: (e) => openPhotoFromClick(e, m) }, img) : img;
+    const wrap = cap ? h("div", {}, a, h("div", { class: "photo-cap" }, cap)) : null;
+    if (ok) attachMediaViewRetry(img, m, { hostEl: cap ? wrap : null, fallbackUrl: safeThumb, isVideo: false });
+    return wrap || a; }
+  if (isImageMsg(m) && !photoSrc(m) && safeFile && m.kind === "photo") {   // ảnh đến chưa có bản tải về: hiện thẳng từ địa chỉ Ralo (lỗi tải ảnh thì quay về thẻ tệp)
     const cap = m.text && m.text !== m.file_name ? m.text : "";
-    const img = h("img", { class: "photo", src: m.file_url, alt: m.file_name || "Ảnh", loading: "lazy" });
-    const a = h("a", { href: m.file_url, target: "_blank", rel: "noopener" }, img), wrap = h("div", {}, a, cap ? h("div", { class: "photo-cap" }, cap) : null);
-    img.addEventListener("error", () => { wrap.replaceChildren(h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("file")), h("div", {}, h("div", { class: "fname" }, m.file_name || "Ảnh"), h("a", { class: "link", href: m.file_url, target: "_blank", rel: "noopener" }, "Mở")))); });
+    const img = h("img", { class: "photo", src: safeFile, alt: m.file_name || "Ảnh", loading: "lazy" });
+    const a = h("a", { href: safeFile, target: "_blank", rel: "noopener", onclick: (e) => openPhotoFromClick(e, m) }, img), wrap = h("div", {}, a, cap ? h("div", { class: "photo-cap" }, cap) : null);
+    img.addEventListener("error", () => { wrap.replaceChildren(h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("file")), h("div", {}, h("div", { class: "fname" }, m.file_name || "Ảnh"), safeFile ? h("a", { class: "link", href: safeFile, target: "_blank", rel: "noopener" }, "Mở") : null))); });
     return wrap;
   }
-  if (isImageMsg(m)) { const src = photoSrc(m); if (src) { const cap = m.text && m.text !== m.file_name ? m.text : ""; const img = h("img", { class: "photo", src, alt: m.file_name || "Ảnh" }); const el = h("a", { href: src, target: "_blank", rel: "noopener" }, img); return cap ? h("div", {}, el, h("div", { class: "photo-cap" }, cap)) : el; } }
-  if (m.kind === "voice") return h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("mic")), h("div", {}, h("div", { class: "fname" }, "Tin nhắn thoại"), m.file_url ? h("audio", { controls: true, preload: "none", src: m.file_url, style: "height:2rem;margin-top:.25rem;max-width:100%" }) : h("div", { class: "fmeta" }, m.file_name || "")));
+  if (isImageMsg(m)) { const src = safeUrl(photoSrc(m)); if (src) { const cap = m.text && m.text !== m.file_name ? m.text : ""; const img = h("img", { class: "photo", src, alt: m.file_name || "Ảnh" }); const el = h("a", { href: src, target: "_blank", rel: "noopener", onclick: (e) => openPhotoFromClick(e, m) }, img); const wrap = cap ? h("div", {}, el, h("div", { class: "photo-cap" }, cap)) : null; attachMediaViewRetry(img, m, { hostEl: cap ? wrap : null, isVideo: false }); return wrap || el; } }
+  if (m.kind === "voice") { const vsrc = safeUrl(mediaSrc(m)) || safeFile; return h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("mic")), h("div", {}, h("div", { class: "fname" }, "Tin nhắn thoại"), vsrc ? h("audio", { controls: true, preload: "none", src: vsrc, style: "height:2rem;margin-top:.25rem;max-width:100%" }) : h("div", { class: "fmeta" }, m.file_name || ""))); }
   if (isVideoMsg(m)) {   // video: phát ngay trong bong bóng (bản đã tải về, hoặc địa chỉ Ralo nếu chưa tải), kèm tên/cỡ/nút tải như Ralo PC
-    const src = mediaSrc(m) || (dl ? downloadUrl(m) : (m.file_url ? viewUrl(m) : ""));
+    const src = safeUrl(mediaSrc(m)) || (dl ? downloadUrl(m) : (safeFile ? viewUrl(m) : ""));
     const card = h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("file")), h("div", {}, h("div", { class: "fname" }, (rec && rec.file_name) || m.file_name || m.text || "Video"), h("div", { class: "fmeta" }, fmtSize(m.file_size || (rec && rec.size_bytes))),
-      dl ? h("a", { class: "link", href: downloadUrl(m), download: (rec && rec.file_name) || m.file_name || "video.mp4" }, "Tải xuống") : (rec && rec.status === "failed" ? h("button", { class: "link", type: "button", onclick: () => redownload(m) }, "Tải lại") : (m.file_url ? h("a", { class: "link", href: m.file_url, target: "_blank", rel: "noopener" }, "Mở") : null))));
+      dl ? h("a", { class: "link", href: downloadUrl(m), download: (rec && rec.file_name) || m.file_name || "video.mp4" }, "Tải xuống") : (rec && rec.status === "failed" ? h("button", { class: "link", type: "button", onclick: () => redownload(m) }, "Tải lại") : (safeFile ? h("a", { class: "link", href: safeFile, target: "_blank", rel: "noopener" }, "Mở") : null))));
     const vcap = (m.kind === "video" || isVideoMsg(m)) && m.text && m.text !== m.file_name && m.text !== "video" ? h("div", { class: "photo-cap" }, m.text) : null;
     // Có hình để phát: CHỈ trình phát (+ chú thích); Tải/Mở/Tải lại nằm trong menu ba chấm. Không có gì để phát: giữ thẻ để còn bấm Mở/Tải lại.
     const rawThumb = m.thumb_url || (m.raw && m.raw.content && m.raw.content.thumb) || "";
-    const poster = rawThumb ? ((m._id && msgHasThread(m)) ? viewUrl(m, true) : rawThumb) : "";
-    return src ? h("div", { class: "vidwrap" }, h("video", { class: "vid", controls: true, preload: "metadata", playsinline: true, src, ...(poster ? { poster } : {}) }), vcap) : h("div", { class: "vidwrap" }, vcap, card);
+    const poster = rawThumb ? ((m._id && msgHasThread(m)) ? viewUrl(m, true) : safeUrl(rawThumb)) : "";
+    if (src) {
+      const vid = h("video", { class: "vid", controls: true, preload: "metadata", playsinline: true, src, ...(poster ? { poster } : {}) });
+      const wrap = h("div", { class: "vidwrap" }, vid, vcap);
+      attachMediaViewRetry(vid, m, { hostEl: wrap, isVideo: true });
+      return wrap;
+    }
+    return h("div", { class: "vidwrap" }, vcap, card);
   }
   if (m.kind === "file" || m.kind === "photo") {
     let act = null;
     if (dl) act = h("a", { class: "link", href: downloadUrl(m), download: (rec && rec.file_name) || m.file_name || "tep" }, "Tải xuống");
     else if (!m._out) {
       if (rec && rec.status === "failed") act = h("button", { class: "link", type: "button", onclick: () => redownload(m) }, "Tải lại");
-      else if (m.file_url) act = h("a", { class: "link", href: m.file_url, target: "_blank", rel: "noopener" }, "Mở");
+      else if (safeFile) act = h("a", { class: "link", href: safeFile, target: "_blank", rel: "noopener" }, "Mở");
     }
     return h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("file")), h("div", {}, h("div", { class: "fname" }, (rec && rec.file_name) || m.file_name || m.text || "Tệp đính kèm"), h("div", { class: "fmeta" }, fmtSize(m.file_size || (rec && rec.size_bytes))), act));
   }
@@ -871,7 +1990,7 @@ function bubbleBody(m) {
 async function redownload(m) {
   const cur = S.cur;
   const r = await api("/api/file/redownload", "POST", { thread_type: (m && m._tt) || typeParam(), thread_id: (m && m._tid) || (S.cur && S.cur.id) || "", msg_id: m._id });
-  toast(r.error ? "Tải lại lỗi: " + r.error : "Đang tải lại tệp…");
+  toast(r && r.status === 504 ? ("Tải lại lỗi: " + MEDIA_SLOW_MSG) : (r && r.error ? "Tải lại lỗi: " + r.error : "Đang tải lại tệp…"));
   setTimeout(async () => { if (S.cur !== cur) return; await loadFiles(); if (S.cur === cur) renderMsgs(); }, 2500);
 }
 // ---- Thẻ bình chọn nhóm (đúng Python: pollCardModel / renderPollCard / drawPollCard) -----------------------------------------------------
@@ -919,10 +2038,50 @@ function drawPollCard(card, gid, poll) {
     card.replaceChildren(title, form, ok, msg);
   } }, "Đổi bình chọn"));
 }
+function attachLongPress(el, onTrigger) {
+  if (!el || typeof el.addEventListener !== "function") return;
+  let timer = null, resetTimer = null, startX = 0, startY = 0, suppressClick = false;
+  const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  const clearSuppress = () => { if (resetTimer) { clearTimeout(resetTimer); resetTimer = null; } suppressClick = false; };
+  el.addEventListener("touchstart", (e) => {
+    clear();
+    clearSuppress();
+    const touches = e && e.touches;
+    if (touches && touches.length > 1) return;
+    const pt = (touches && touches[0]) || (e && e.changedTouches && e.changedTouches[0]) || e || {};
+    startX = Number(pt.clientX) || 0;
+    startY = Number(pt.clientY) || 0;
+    timer = setTimeout(() => {
+      timer = null;
+      suppressClick = true;
+      resetTimer = setTimeout(() => { resetTimer = null; suppressClick = false; }, 700);
+      onTrigger(startX, startY);
+    }, 500);
+  }, { passive: true });
+  el.addEventListener("touchmove", (e) => {
+    if (!timer) return;
+    const touches = e && e.touches;
+    const pt = (touches && touches[0]) || (e && e.changedTouches && e.changedTouches[0]) || e || {};
+    const dx = (Number(pt.clientX) || 0) - startX;
+    const dy = (Number(pt.clientY) || 0) - startY;
+    if (Math.hypot(dx, dy) > 10) clear();
+  }, { passive: true });
+  el.addEventListener("touchend", clear, { passive: true });
+  el.addEventListener("touchcancel", clear, { passive: true });
+  el.addEventListener("click", (e) => {
+    if (!suppressClick) return;
+    clearSuppress();
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+    if (e && typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+  }, true);
+}
 function renderMsgs() {
-  const box = $("msgs"), near = box.scrollHeight - box.scrollTop - box.clientHeight < 90, frag = document.createDocumentFragment();
+  const box = $("msgs"); if (!S.cur) { box.replaceChildren(); return; }
+  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 90, frag = document.createDocumentFragment();
   let day = "", prev = null;
   const albumDone = new Set();
+  if (S.hasMore) frag.append(h("div", { class: "load-more-wrap" }, h("button", { class: "btn sm load-more-btn", type: "button", disabled: S.loadingMore, onclick: () => loadMoreHistory() }, S.loadingMore ? "Đang tải tin cũ…" : "Tải thêm tin nhắn cũ hơn")));
   if (!S.msgs.length) frag.append(h("div", { class: "empty", style: "margin:auto" }, "Chưa có tin nhắn. Hãy gửi lời chào."));
   for (const m0 of S.msgs) {
     if (S.deleted.has(m0._id)) continue;            // tin da bi xoa (chat.delete): khong ve
@@ -931,7 +2090,7 @@ function renderMsgs() {
     if (m._album) { const key = m._album.gid; if (albumDone.has(key)) continue; albumDone.add(key); }     // album: gom theo gid bất kể sender_id — tin tự gửi từ thiết bị khác cùng tài khoản hiện đúng lưới
     const d = m._t ? new Date(m._t * 1000).toDateString() : "";
     if (d && d !== day) { day = d; frag.append(h("div", { class: "day" }, fmtDay(m._t))); prev = null; }
-    if (m.kind === "system" && m.text) {           // tin he thong / ban ghi cuoc goi: dai giua nhu Ralo PC, khong phai bong bong
+    if (m.kind === "system" && m.text && !isStickerMsg(m)) {           // tin he thong / ban ghi cuoc goi: dai giua nhu Ralo PC, khong phai bong bong
       const cr = m.call_record;
       frag.append(h("div", { class: "sysmsg" + (cr && cr.missed ? " missed" : "") },
         cr ? h("span", { class: "sysico" }, svg("phone")) : null,
@@ -945,11 +2104,26 @@ function renderMsgs() {
     const first = !(prev && prev._out === m._out && prev.sender_id === m.sender_id && m._t - prev._t < 120);
     const sender = personOf({ id: String(m.sender_id || ""), name: m.sender_name || (S.cur.type === "user" && !m._out ? S.cur.name : ""), avatar: m.sender_avatar || (S.cur.type === "user" && !m._out ? S.cur.avatar : "") }, S.cur);
     if (!m._out && S.cur.type === "group") queueProfiles([sender]);
-    frag.append(h("div", { "data-sender": sender.id, "data-msg-id": m._id, class: "msg " + (m._out ? "out" : "in") + (S.sel ? " selmode" + (S.sel.has(m._id) ? " picked" : "") : "") },
+    const hit = S.chatSearch.open && S.chatSearch.matches.includes(m._id);
+    const curHit = hit && S.chatSearch.matches[S.chatSearch.idx] === m._id;
+    const isBareSticker = isStickerMsg(m) && Boolean(stickerMeta(m));
+    const bodyEl = h("div", {
+      class: isBareSticker ? "sticker-bare" : "bub",
+      oncontextmenu: (e) => { e.preventDefault(); openMsgMenu(m, e.clientX, e.clientY); },
+      onclick: (e) => {
+        if (S.sel) { toggleSel(m); return; }
+        if (window.matchMedia && window.matchMedia("(hover: none)").matches && !(e.target && e.target.closest && e.target.closest("a,button,audio"))) {
+          const row = e.currentTarget && e.currentTarget.closest ? e.currentTarget.closest(".msg") : null;
+          if (row && row.classList) row.classList.toggle("acts");
+        }
+      },
+    }, quoteBlock(m), m._album && m.kind === "photo" ? albumBody(m) : bubbleBody(m), h("span", { class: isBareSticker ? "bt sticker-time" : "bt" }, fmtTime(m._t)));
+    if (isBareSticker) attachLongPress(bodyEl, (x, y) => { if (!S.sel) openMsgMenu(m, x, y); });
+    frag.append(h("div", { "data-sender": sender.id, "data-msg-id": m._id, class: "msg " + (m._out ? "out" : "in") + (S.sel ? " selmode" + (S.sel.has(m._id) ? " picked" : "") : "") + (hit ? " search-hit" : "") + (curHit ? " search-cur" : "") + (isBareSticker ? " sticker-row" : "") },
       m._out ? null : (first ? avatar(sender, "sm") : h("span", { class: "gap" })),
       h("div", { class: "mcol" },
-        !m._out && S.cur.type === "group" && first && sender.id ? h("div", { class: "who" }, displayName(sender, { type: "user", id: sender.id })) : null,
-        h("div", { class: "bub", oncontextmenu: (e) => { e.preventDefault(); openMsgMenu(m, e.clientX, e.clientY); }, onclick: (e) => { if (S.sel) { toggleSel(m); return; } if (window.matchMedia("(hover: none)").matches && !e.target.closest("a,button,audio")) e.currentTarget.closest(".msg").classList.toggle("acts"); } }, quoteBlock(m), m._album && m.kind === "photo" ? albumBody(m) : bubbleBody(m), h("span", { class: "bt" }, fmtTime(m._t))),
+        !m._out && S.cur.type === "group" && first && sender.id ? h("div", { class: "who" }, displayName(sender, { type: "user", id: sender.id, inGroup: true, groupRow: S.cur })) : null,
+        bodyEl,
         reactChips(m),
         S.sel ? null : msgActions(m)),
       S.sel ? h("span", { class: "selbox" + (S.sel.has(m._id) ? " on" : ""), "aria-hidden": "true" }, S.sel.has(m._id) ? "✓" : "") : null));
@@ -986,16 +2160,67 @@ function collectNodeFormats(node, active) {
   for (const fmt of nodeInlineFormats(node)) if (!next.has(fmt)) next.set(fmt, { type: fmt });
   return next;
 }
+function isMentionTag(node) {
+  return Boolean(node && node.nodeType === 1 && nodeTagName(node) === "span" && node.classList && node.classList.contains("mention-tag") && node.getAttribute && node.getAttribute("data-uid"));
+}
+function insideMentionTag(node, editor) {
+  let cur = node;
+  while (cur && cur !== editor) {
+    if (isMentionTag(cur)) return cur;
+    cur = cur.parentNode;
+  }
+  return null;
+}
+function createMentionTag(uid, name) {
+  const cleanName = String(name || "").trim().replace(/^@+/, "");
+  const span = document.createElement("span");
+  span.className = "mention-tag";
+  span.setAttribute("contenteditable", "false");
+  span.setAttribute("data-uid", String(uid || ""));
+  span.setAttribute("data-mention-name", cleanName);
+  span.textContent = "@" + cleanName;
+  return span;
+}
+function placeCaretAfterNode(ed, node) {
+  try {
+    if (typeof window === "undefined" || typeof window.getSelection !== "function") return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const r = document.createRange();
+    if (node && node.nodeType === 3) r.setStart(node, (node.nodeValue || "").length);
+    else if (node) r.setStartAfter(node);
+    else { r.selectNodeContents(ed); r.collapse(false); }
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    saveComposerSelection(ed);
+  } catch (e) { /* môi trường không có Selection */ }
+}
+function syncMentionsFromEditor(ed) {
+  const target = ed || (typeof $ === "function" ? $("msg-in") : null);
+  const { mentions } = extractComposerContent(target);
+  if (typeof S !== "undefined" && S) {
+    const seen = new Set(), next = [];
+    for (const m of mentions) {
+      if (!m || !m.uid || seen.has(m.uid)) continue;
+      seen.add(m.uid);
+      next.push({ uid: m.uid, name: m.name });
+    }
+    S.mentions = next;
+  }
+  return mentions;
+}
 function nodeHasMeaningfulContent(node) {
-  if (isTextLikeNode(node)) return (node.nodeValue || "").replace(/​/g, "").length > 0;
+  if (isTextLikeNode(node)) return (node.nodeValue || "").replace(/\u200B/g, "").length > 0;
   if (!isElementLikeNode(node)) return false;
+  if (isMentionTag(node)) return Boolean(String(node.textContent || "").replace(/\u200B/g, "").length);
   const tag = nodeTagName(node); if (COMPOSER_SKIP_TAGS.has(tag)) return false;
   if (tag === "br" || COMPOSER_BLOCK_TAGS.has(tag)) return true;
-  return Array.from(node.childNodes).some(nodeHasMeaningfulContent);
+  return Array.from(node.childNodes || []).some(nodeHasMeaningfulContent);
 }
 function extractComposerContent(root) {
-  if (!root) return { text: "", entities: [] };
-  const parts = [], rawEntities = [], open = new Map(); let outLen = 0, blockEnded = false;
+  if (!root) return { text: "", entities: [], mentions: [] };
+  const parts = [], rawEntities = [], mentions = [], open = new Map(); let outLen = 0, blockEnded = false;
   const closeMissing = (activeMap) => {
     for (const [key, ent] of open.entries()) {
       if (!activeMap.has(key)) {
@@ -1012,16 +2237,27 @@ function extractComposerContent(root) {
     parts.push(chunk); outLen += chunk.length;
   };
   const walk = (node, active, inBlock) => {
-    const children = Array.from(node.childNodes);
+    const children = Array.from(node.childNodes || []);
     for (let i = 0; i < children.length; i++) {
       const child = children[i];
       if (isTextLikeNode(child)) {
-        const clean = String(child.nodeValue || "").replace(/​/g, "").replace(/\r\n?/g, "\n");
+        const clean = String(child.nodeValue || "").replace(/\u200B/g, "").replace(/\r\n?/g, "\n");
         if (!clean) continue;
         if (blockEnded) { emit("\n", active); blockEnded = false; }
         emit(clean, active); continue;
       }
       if (!isElementLikeNode(child)) continue;
+      if (isMentionTag(child)) {
+        const clean = String(child.textContent || "").replace(/\u200B/g, "").replace(/\r\n?/g, "\n");
+        if (!clean) continue;
+        if (blockEnded) { emit("\n", active); blockEnded = false; }
+        const pos = outLen;
+        emit(clean, active);
+        const uid = String(child.getAttribute("data-uid") || "").trim();
+        const name = String(child.getAttribute("data-mention-name") || clean.replace(/^@/, "")).trim();
+        if (uid) mentions.push({ uid, name, pos, len: clean.length });
+        continue;
+      }
       const tag = nodeTagName(child); if (COMPOSER_SKIP_TAGS.has(tag)) continue;
       if (tag === "br") {
         const hasAfter = children.slice(i + 1).some(nodeHasMeaningfulContent);
@@ -1044,7 +2280,7 @@ function extractComposerContent(root) {
   const entities = rawEntities
     .filter((e) => e.length > 0 && e.offset >= 0 && e.offset + e.length <= text.length && isUtf16Boundary(text, e.offset) && isUtf16Boundary(text, e.offset + e.length))
     .sort((a, b) => a.offset - b.offset || b.length - a.length).slice(0, 100);
-  return { text, entities };
+  return { text, entities, mentions };
 }
 function getSelectionInEditor(editor) {
   if (typeof window.getSelection !== "function") return null;
@@ -1116,7 +2352,10 @@ function unwrapFormatAtTextNode(editor, textNode, kind) {
 }
 function collectRangeTextNodes(editor, range) {
   const nodes = [], walker = document.createTreeWalker(editor, 4); let node;
-  while ((node = walker.nextNode())) if (node.nodeValue && (typeof range.intersectsNode !== "function" || range.intersectsNode(node))) nodes.push(node);
+  while ((node = walker.nextNode())) {
+    if (insideMentionTag(node, editor)) continue;
+    if (node.nodeValue && (typeof range.intersectsNode !== "function" || range.intersectsNode(node))) nodes.push(node);
+  }
   return nodes;
 }
 function splitRangeBoundaries(range) {
@@ -1156,9 +2395,10 @@ function applyComposerFormat(kind, target) {
           if (parent) { sel.removeAllRanges(); sel.addRange(nr); }
         } else {
           let splitNode = container;
-          if (container.nodeType === 3 && offset > 0 && offset < container.nodeValue.length) splitNode = container.splitText(offset);
+          const didSplit = container.nodeType === 3 && offset > 0 && offset < container.nodeValue.length;
+          if (didSplit) splitNode = container.splitText(offset);
           const beforeRange = document.createRange(); beforeRange.setStart(anc, 0);
-          if (container.nodeType === 3) beforeRange.setEnd(offset === 0 ? container : splitNode, offset > 0 && offset < container.nodeValue.length ? 0 : (offset === 0 ? 0 : container.nodeValue.length));
+          if (container.nodeType === 3) beforeRange.setEnd(offset === 0 ? container : splitNode, didSplit || offset === 0 ? 0 : container.nodeValue.length);
           else beforeRange.setEnd(container, offset);
           const beforeFrag = beforeRange.extractContents();
           const afterRange = document.createRange(); afterRange.selectNodeContents(anc); const afterFrag = afterRange.extractContents();
@@ -1283,18 +2523,563 @@ function entitiesToZaloStyles(text, entities) {
 }
 function clearComposer() { pendingColor = ""; pendingClearColor = false; pendingColorAnchor = null; const ed = $("msg-in"); if (ed) { ed.replaceChildren(); ed.classList.add("is-empty"); updateComposerToolbar(ed); } }
 // Văn bản THUẦN từ đầu ô soạn tới vị trí con trỏ hiện tại (bỏ qua thẻ định dạng) — dùng để dò @tên đang gõ dở, như .value.slice(0, selectionStart) của textarea cũ.
-function textBeforeCursor(ed) {
+function textBeforeCursor(ed, opts) {
   const info = getSelectionInEditor(ed); if (!info) return "";
-  const r = document.createRange(); r.selectNodeContents(ed); r.setEnd(info.range.endContainer, info.range.endOffset);
-  return r.toString();
+  const { endContainer, endOffset } = info.range;
+  if (!(opts && opts.maskMentionTags) && typeof document.createRange === "function") {
+    const r = document.createRange();
+    if (typeof r.toString === "function") {
+      r.selectNodeContents(ed); r.setEnd(endContainer, endOffset);
+      return r.toString();
+    }
+  }
+  const mask = Boolean(opts && opts.maskMentionTags);
+  const parts = [];
+  let blockEnded = false;
+  const walk = (node) => {
+    if (node === endContainer && isTextLikeNode(node)) {
+      const s = String(node.nodeValue || "").slice(0, endOffset).replace(/\u200B/g, "");
+      if (s) { if (blockEnded) { parts.push("\n"); blockEnded = false; } parts.push(s); }
+      return false;
+    }
+    const children = Array.from(node.childNodes || []);
+    const limit = node === endContainer ? Math.min(endOffset, children.length) : children.length;
+    for (let i = 0; i < limit; i++) {
+      const child = children[i];
+      if (isTextLikeNode(child)) {
+        const raw = String(child.nodeValue || "");
+        const s = (child === endContainer ? raw.slice(0, endOffset) : raw).replace(/\u200B/g, "");
+        if (s) { if (blockEnded) { parts.push("\n"); blockEnded = false; } parts.push(s); }
+        if (child === endContainer) return false;
+        continue;
+      }
+      if (!isElementLikeNode(child)) continue;
+      if (isMentionTag(child)) {
+        if (blockEnded) { parts.push("\n"); blockEnded = false; }
+        parts.push(mask ? "\u0000" : String(child.textContent || "").replace(/\u200B/g, ""));
+        if (child === endContainer || (typeof child.contains === "function" && child.contains(endContainer))) return false;
+        continue;
+      }
+      const tag = nodeTagName(child); if (COMPOSER_SKIP_TAGS.has(tag)) continue;
+      if (tag === "br") {
+        if (blockEnded) { parts.push("\n"); blockEnded = false; }
+        parts.push("\n");
+        if (child === endContainer) return false;
+        continue;
+      }
+      const isBlock = COMPOSER_BLOCK_TAGS.has(tag);
+      if (isBlock && (parts.length > 0 || blockEnded)) { parts.push("\n"); blockEnded = false; }
+      if (!walk(child)) return false;
+      if (isBlock) blockEnded = true;
+    }
+    if (node === endContainer) return false;
+    return true;
+  };
+  walk(ed);
+  return parts.join("");
 }
 // Chèn CHỮ THƯỜNG (không định dạng) tại vị trí con trỏ — dùng cho @tên và emoji, execCommand vẫn là cách đáng tin cậy nhất để chèn đúng-tại-con-trỏ trong contenteditable.
 function insertPlainTextAtCursor(ed, text) {
-  ed.focus();
-  const info = getSelectionInEditor(ed);
-  if (!info) { const sel = window.getSelection(), r = document.createRange(); r.selectNodeContents(ed); r.collapse(false); sel.removeAllRanges(); sel.addRange(r); }
-  document.execCommand("insertText", false, text);
+  if (!ed) return;
+  if (typeof ed.focus === "function") ed.focus();
+  const val = String(text || "");
+  let info = getSelectionInEditor(ed);
+  if (!info && typeof window !== "undefined" && typeof window.getSelection === "function" && typeof document.createRange === "function") {
+    try {
+      const sel = window.getSelection(), r = document.createRange();
+      r.selectNodeContents(ed); r.collapse(false);
+      sel.removeAllRanges(); sel.addRange(r);
+      info = getSelectionInEditor(ed);
+    } catch (e) { /* bỏ qua */ }
+  }
+  const usedExec = typeof document.execCommand === "function" && document.execCommand("insertText", false, val);
+  if (!usedExec) {
+    if (info && info.range && typeof info.range.insertNode === "function") {
+      if (!info.range.collapsed && typeof info.range.deleteContents === "function") info.range.deleteContents();
+      const tn = document.createTextNode(val);
+      info.range.insertNode(tn);
+      try {
+        const nr = document.createRange();
+        nr.setStart(tn, tn.nodeValue.length); nr.collapse(true);
+        info.sel.removeAllRanges(); info.sel.addRange(nr);
+      } catch (e) { /* bỏ qua */ }
+    } else {
+      ed.appendChild(document.createTextNode(val));
+    }
+  }
   saveComposerSelection(ed); syncComposerEmpty(ed); updateSendButtons();
+}
+function isEmptyOrZwspText(node) {
+  return Boolean(node && node.nodeType === 3 && !(node.nodeValue || "").replace(/\u200B/g, "").length);
+}
+function isBlockElement(node) {
+  return Boolean(node && node.nodeType === 1 && (nodeTagName(node) === "br" || COMPOSER_BLOCK_TAGS.has(nodeTagName(node))));
+}
+function findAdjacentMentionTag(ed, range, dir) {
+  if (!ed || !range || !range.collapsed) return null;
+  const sc = range.startContainer, so = range.startOffset;
+  const enc = insideMentionTag(sc, ed);
+  if (enc) return enc;
+
+  const pickEdgeFrom = (node) => {
+    let cur = node;
+    while (cur) {
+      if (isEmptyOrZwspText(cur)) {
+        cur = dir === "back" ? cur.previousSibling : cur.nextSibling;
+        continue;
+      }
+      if (isMentionTag(cur)) return cur;
+      if (cur.nodeType === 1 && !isBlockElement(cur) && !COMPOSER_SKIP_TAGS.has(nodeTagName(cur))) {
+        const edge = dir === "back" ? cur.lastChild : cur.firstChild;
+        if (edge) {
+          const inner = pickEdgeFrom(edge);
+          if (inner) return inner;
+          if (!nodeHasMeaningfulContent(cur)) {
+            cur = dir === "back" ? cur.previousSibling : cur.nextSibling;
+            continue;
+          }
+        } else {
+          cur = dir === "back" ? cur.previousSibling : cur.nextSibling;
+          continue;
+        }
+      }
+      return null;
+    }
+    return null;
+  };
+
+  let cur = null;
+  if (sc.nodeType === 3) {
+    const val = sc.nodeValue || "";
+    const rem = dir === "back" ? val.slice(0, so) : val.slice(so);
+    if (rem.replace(/\u200B/g, "").length > 0) return null;
+    cur = sc;
+  } else if (sc.nodeType === 1) {
+    const kids = sc.childNodes || [];
+    if (dir === "back") {
+      if (so > 0) {
+        const found = pickEdgeFrom(kids[so - 1]);
+        if (found) return found;
+        for (let i = so - 1; i >= 0; i--) {
+          if (!isEmptyOrZwspText(kids[i])) return null;
+        }
+      }
+    } else {
+      if (so < kids.length) {
+        const found = pickEdgeFrom(kids[so]);
+        if (found) return found;
+        for (let i = so; i < kids.length; i++) {
+          if (!isEmptyOrZwspText(kids[i])) return null;
+        }
+      }
+    }
+    cur = sc;
+  } else {
+    return null;
+  }
+
+  while (cur && cur !== ed) {
+    let sib = dir === "back" ? cur.previousSibling : cur.nextSibling;
+    while (sib) {
+      if (isEmptyOrZwspText(sib)) { sib = dir === "back" ? sib.previousSibling : sib.nextSibling; continue; }
+      const found = pickEdgeFrom(sib);
+      if (found) return found;
+      return null;
+    }
+    const parent = cur.parentNode;
+    if (!parent || parent === ed || isBlockElement(parent)) return null;
+    cur = parent;
+  }
+  return null;
+}
+function handleMentionKeydown(e, ed) {
+  if (!e || !ed || e.ctrlKey || e.metaKey || e.altKey) return false;
+  if (e.key !== "Backspace" && e.key !== "Delete") return false;
+  const info = getSelectionInEditor(ed);
+  if (!info || !info.range.collapsed) return false;
+  const dir = e.key === "Backspace" ? "back" : "fwd";
+  const tag = findAdjacentMentionTag(ed, info.range, dir);
+  if (!tag) return false;
+  e.preventDefault();
+  const parent = tag.parentNode, prevSib = tag.previousSibling, nextSib = tag.nextSibling;
+  const idx = parent ? Array.prototype.indexOf.call(parent.childNodes || [], tag) : -1;
+  tag.remove();
+  try {
+    if (typeof window !== "undefined" && typeof window.getSelection === "function" && typeof document.createRange === "function" && parent) {
+      const r = document.createRange();
+      if (prevSib && prevSib.nodeType === 3) {
+        r.setStart(prevSib, (prevSib.nodeValue || "").length);
+      } else if (nextSib && nextSib.nodeType === 3) {
+        r.setStart(nextSib, 0);
+      } else if (nextSib && nextSib.parentNode === parent) {
+        r.setStartBefore(nextSib);
+      } else if (idx >= 0) {
+        r.setStart(parent, Math.min(idx, (parent.childNodes || []).length));
+      } else {
+        r.selectNodeContents(ed); r.collapse(false);
+      }
+      r.collapse(true);
+      info.sel.removeAllRanges(); info.sel.addRange(r);
+    }
+  } catch (err) { /* môi trường không có Selection */ }
+  syncMentionsFromEditor(ed);
+  saveComposerSelection(ed);
+  syncComposerEmpty(ed);
+  updateSendButtons();
+  if (typeof updateMentions === "function") updateMentions();
+  return true;
+}
+function insertMentionChipAtCursor(ed, uid, name, replaceChars) {
+  if (!ed) return;
+  const chip = createMentionTag(uid, name);
+  const n = Math.max(0, Number(replaceChars) || 0);
+  let info = getSelectionInEditor(ed);
+  const nextTextAfter = (node) => {
+    let sib = node ? node.nextSibling : null;
+    while (sib && isEmptyOrZwspText(sib)) sib = sib.nextSibling;
+    return sib && sib.nodeType === 3 ? sib : null;
+  };
+  if (info) {
+    if (!info.range.collapsed && typeof info.range.deleteContents === "function") {
+      info.range.deleteContents();
+      info = getSelectionInEditor(ed);
+    }
+    const sc = info && info.range.startContainer, so = info && info.range.startOffset;
+    if (sc && sc.nodeType === 3 && so >= n && sc.parentNode) {
+      const val = sc.nodeValue || "";
+      const before = val.slice(0, so - n);
+      const after = val.slice(so);
+      const parent = sc.parentNode;
+      let caretNode = null, caretOff = 0;
+      if (before) {
+        sc.nodeValue = before;
+        parent.insertBefore(chip, sc.nextSibling);
+        if (after) {
+          const afterNode = document.createTextNode(after.startsWith(" ") ? after : " " + after);
+          parent.insertBefore(afterNode, chip.nextSibling);
+          caretNode = afterNode; caretOff = 1;
+        } else {
+          const nt = nextTextAfter(chip);
+          if (nt && (nt.nodeValue || "").startsWith(" ")) {
+            caretNode = nt; caretOff = 1;
+          } else {
+            const sp = document.createTextNode(" ");
+            parent.insertBefore(sp, chip.nextSibling);
+            caretNode = sp; caretOff = 1;
+          }
+        }
+      } else {
+        parent.insertBefore(chip, sc);
+        if (after) {
+          if (!after.startsWith(" ")) sc.nodeValue = " " + after;
+          else sc.nodeValue = after;
+          caretNode = sc; caretOff = 1;
+        } else {
+          const nt = nextTextAfter(sc);
+          if (nt && (nt.nodeValue || "").startsWith(" ")) {
+            sc.remove();
+            caretNode = nt; caretOff = 1;
+          } else {
+            sc.nodeValue = " ";
+            caretNode = sc; caretOff = 1;
+          }
+        }
+      }
+      try {
+        const r = document.createRange();
+        r.setStart(caretNode, caretOff);
+        r.collapse(true);
+        info.sel.removeAllRanges(); info.sel.addRange(r);
+      } catch (err) { /* môi trường không có Selection */ }
+    } else if (info) {
+      if (n > 0) {
+        if (typeof info.sel.modify === "function") {
+          for (let i = 0; i < n; i++) info.sel.modify("extend", "backward", "character");
+          const delRange = info.sel.getRangeAt(0);
+          delRange.deleteContents();
+          info = getSelectionInEditor(ed);
+        } else if (sc) {
+          let rem = n;
+          const trimBack = (node) => {
+            if (!node || rem <= 0) return;
+            if (node.nodeType === 3) {
+              const len = (node.nodeValue || "").length;
+              const cut = Math.min(rem, len);
+              node.nodeValue = (node.nodeValue || "").slice(0, len - cut);
+              rem -= cut;
+              if (!node.nodeValue) node.remove();
+              return;
+            }
+            if (node.nodeType === 1 && !isMentionTag(node) && !isBlockElement(node)) {
+              const kids = Array.from(node.childNodes || []);
+              for (let i = kids.length - 1; i >= 0 && rem > 0; i--) trimBack(kids[i]);
+            }
+          };
+          if (sc.nodeType === 1) {
+            const kids = Array.from(sc.childNodes || []);
+            for (let i = Math.min(so, kids.length) - 1; i >= 0 && rem > 0; i--) trimBack(kids[i]);
+          } else {
+            let cur = sc;
+            if (cur.nodeType === 3 && so > 0) {
+              const val = cur.nodeValue || "", cut = Math.min(rem, so);
+              cur.nodeValue = val.slice(0, so - cut) + val.slice(so);
+              rem -= cut;
+            }
+            while (cur && cur !== ed && rem > 0) {
+              let sib = cur.previousSibling;
+              while (sib && rem > 0) {
+                const prev = sib.previousSibling;
+                if (isBlockElement(sib) || isMentionTag(sib)) { rem = 0; break; }
+                trimBack(sib);
+                sib = prev;
+              }
+              cur = cur.parentNode;
+            }
+          }
+        }
+      }
+      const r = (info && info.sel && info.sel.rangeCount) ? info.sel.getRangeAt(0) : document.createRange();
+      if (typeof r.insertNode === "function") {
+        r.insertNode(chip);
+        const nt = nextTextAfter(chip);
+        if (nt && (nt.nodeValue || "").startsWith(" ")) {
+          try {
+            const nr = document.createRange();
+            nr.setStart(nt, 1); nr.collapse(true);
+            info.sel.removeAllRanges(); info.sel.addRange(nr);
+          } catch (err) { /* bỏ qua */ }
+        } else {
+          const sp = document.createTextNode(" ");
+          if (chip.parentNode) chip.parentNode.insertBefore(sp, chip.nextSibling);
+          placeCaretAfterNode(ed, sp);
+        }
+      } else {
+        ed.appendChild(chip);
+        ed.appendChild(document.createTextNode(" "));
+      }
+    }
+  } else {
+    let rem = n;
+    while (rem > 0 && ed.lastChild && ed.lastChild.nodeType === 3) {
+      const lc = ed.lastChild, val = lc.nodeValue || "";
+      const cut = Math.min(rem, val.length);
+      lc.nodeValue = val.slice(0, val.length - cut);
+      rem -= cut;
+      if (!lc.nodeValue) lc.remove();
+    }
+    ed.appendChild(chip);
+    ed.appendChild(document.createTextNode(" "));
+  }
+  ed.classList.remove("is-empty");
+  syncMentionsFromEditor(ed);
+  saveComposerSelection(ed);
+  syncComposerEmpty(ed);
+  if (typeof autosize === "function") autosize();
+}
+function mentionCandidates() {
+  if (typeof groupMembers !== "function" || typeof displayName !== "function") return [];
+  const seen = new Set(), out = [];
+  const raw = [{ uid: "-1", name: "Tất cả" }].concat(
+    groupMembers().map((m) => ({
+      uid: String(m.id),
+      name: String(displayName(m, { type: "user", id: m.id }) || "").trim()
+    }))
+  );
+  for (const c of raw) {
+    if (!c.uid || !c.name || seen.has(c.uid)) continue;
+    seen.add(c.uid);
+    out.push(c);
+  }
+  return out.sort((a, b) => b.name.length - a.name.length);
+}
+function convertTypedMentions(ed, opts) {
+  if (!ed || isComposing || typeof S === "undefined" || !S || !S.cur || S.cur.type !== "group") return false;
+  const finalize = Boolean(opts && opts.finalize);
+  const cands = mentionCandidates();
+  if (!cands.length) return false;
+  const textNodes = [];
+  const collectTexts = (node) => {
+    for (const child of Array.from(node.childNodes || [])) {
+      if (isTextLikeNode(child)) { textNodes.push(child); continue; }
+      if (!isElementLikeNode(child)) continue;
+      if (isMentionTag(child) || COMPOSER_SKIP_TAGS.has(nodeTagName(child))) continue;
+      collectTexts(child);
+    }
+  };
+  collectTexts(ed);
+  if (!textNodes.length) return false;
+
+  const info = getSelectionInEditor(ed);
+  let hasCaret = Boolean(info && info.range.collapsed);
+  let caretNode = hasCaret ? info.range.startContainer : null;
+  let caretOffset = hasCaret ? info.range.startOffset : 0;
+  let caretRef = (hasCaret && caretNode && caretNode.nodeType === 1) ? ((caretNode.childNodes || [])[caretOffset] || null) : null;
+
+  const prevCharOfNode = (node) => {
+    let cur = node;
+    while (cur && cur !== ed) {
+      let sib = cur.previousSibling;
+      while (sib) {
+        if (sib.nodeType === 3) {
+          const s = String(sib.nodeValue || "").replace(/\u200B/g, "");
+          if (s.length) return s.charAt(s.length - 1);
+          sib = sib.previousSibling; continue;
+        }
+        if (sib.nodeType === 1) {
+          if (isBlockElement(sib)) return "\n";
+          const s = String(sib.textContent || "").replace(/\u200B/g, "");
+          if (s.length) return s.charAt(s.length - 1);
+        }
+        sib = sib.previousSibling;
+      }
+      const p = cur.parentNode;
+      if (!p || p === ed || isBlockElement(p)) return p && isBlockElement(p) ? "\n" : "";
+      cur = p;
+    }
+    return "";
+  };
+  const nextCharAfterNode = (node) => {
+    let cur = node;
+    while (cur && cur !== ed) {
+      let sib = cur.nextSibling;
+      while (sib) {
+        if (sib.nodeType === 3) {
+          const s = String(sib.nodeValue || "").replace(/\u200B/g, "");
+          if (s.length) return s.charAt(0);
+          sib = sib.nextSibling; continue;
+        }
+        if (sib.nodeType === 1) {
+          if (isBlockElement(sib)) return "\n";
+          const s = String(sib.textContent || "").replace(/\u200B/g, "");
+          if (s.length) return s.charAt(0);
+        }
+        sib = sib.nextSibling;
+      }
+      const p = cur.parentNode;
+      if (!p || p === ed || isBlockElement(p)) return p && isBlockElement(p) ? "\n" : "";
+      cur = p;
+    }
+    return "";
+  };
+
+  const wordRe = /[\p{L}\p{N}_]/u;
+  let changed = false;
+
+  for (let tn of textNodes) {
+    while (tn && tn.parentNode) {
+      const str = String(tn.nodeValue || "");
+      if (!str.includes("@")) break;
+      let best = null;
+      for (const c of cands) {
+        const needle = "@" + c.name;
+        let at = str.indexOf(needle);
+        while (at >= 0) {
+          if (best && at > best.at) break;
+          const end = at + needle.length;
+          const prevCh = at > 0 ? str.charAt(at - 1) : prevCharOfNode(tn);
+          const leftOk = !prevCh || !wordRe.test(prevCh);
+          const nextCh = end < str.length ? str.charAt(end) : nextCharAfterNode(tn);
+          const rightOk = finalize
+            ? (!nextCh || !wordRe.test(nextCh))
+            : (end < str.length && !wordRe.test(nextCh));
+          let prefixAmbiguous = false;
+          if (!finalize && nextCh === " ") {
+            const afterAt = str.slice(at + 1);
+            prefixAmbiguous = cands.some((o) => o.name.length > c.name.length && o.name.startsWith(c.name + " ") && o.name.startsWith(afterAt));
+          }
+          if (leftOk && rightOk && !prefixAmbiguous) {
+            if (!best || at < best.at || (at === best.at && c.name.length > best.c.name.length)) {
+              best = { c, at, end };
+            }
+            break;
+          }
+          at = str.indexOf(needle, at + 1);
+        }
+      }
+      if (!best) break;
+      const { c, at, end } = best;
+      const beforeText = str.slice(0, at);
+      const afterText = str.slice(end);
+      const chip = createMentionTag(c.uid, c.name);
+      const parent = tn.parentNode;
+      let afterNode = null;
+      if (beforeText) {
+        tn.nodeValue = beforeText;
+        parent.insertBefore(chip, tn.nextSibling);
+        if (afterText) {
+          afterNode = document.createTextNode(afterText);
+          parent.insertBefore(afterNode, chip.nextSibling);
+        }
+      } else {
+        parent.insertBefore(chip, tn);
+        if (afterText) {
+          tn.nodeValue = afterText;
+          afterNode = tn;
+        } else {
+          if (caretRef === tn) caretRef = chip;
+          tn.remove();
+        }
+      }
+      if (hasCaret && caretNode === tn) {
+        if (caretOffset >= end) {
+          if (afterNode) { caretNode = afterNode; caretOffset = caretOffset - end; }
+          else { caretNode = chip; caretOffset = -1; }
+        } else if (caretOffset > at) {
+          caretNode = chip; caretOffset = -1;
+        } else if (!beforeText) {
+          caretNode = chip; caretOffset = -2;
+        }
+      }
+      changed = true;
+      if (afterNode && afterNode.nodeValue) {
+        tn = afterNode;
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (changed) {
+    if (hasCaret && caretNode && typeof window !== "undefined" && typeof window.getSelection === "function" && typeof document.createRange === "function") {
+      try {
+        const r = document.createRange();
+        if (caretNode.nodeType === 1 && caretNode !== ed && isMentionTag(caretNode)) {
+          if (caretOffset === -2) r.setStartBefore(caretNode);
+          else r.setStartAfter(caretNode);
+        } else if (caretNode.nodeType === 1) {
+          if (caretRef && caretRef.parentNode === caretNode) r.setStartBefore(caretRef);
+          else r.setStart(caretNode, (caretNode.childNodes || []).length);
+        } else {
+          r.setStart(caretNode, Math.max(0, Math.min(caretOffset, (caretNode.nodeValue || "").length)));
+        }
+        r.collapse(true);
+        info.sel.removeAllRanges(); info.sel.addRange(r);
+      } catch (err) { /* môi trường không có Selection */ }
+    }
+    syncMentionsFromEditor(ed);
+    saveComposerSelection(ed);
+    syncComposerEmpty(ed);
+    updateSendButtons();
+  }
+  return changed;
+}
+function prepareMentionsForSend(text, rawMentions, willTrim) {
+  const raw = String(text || "");
+  const sendMsg = willTrim ? raw.trim() : raw;
+  const leadTrim = willTrim ? raw.length - raw.trimStart().length : 0;
+  const mentions = [];
+  for (const x of rawMentions || []) {
+    if (!x || !x.uid) continue;
+    if (Number.isInteger(x.pos) && Number.isInteger(x.len)) {
+      const pos = x.pos - leadTrim;
+      if (pos >= 0 && x.len > 0 && pos + x.len <= sendMsg.length) {
+        mentions.push({ uid: String(x.uid), name: x.name, pos, len: x.len });
+      }
+    } else {
+      mentions.push({ uid: String(x.uid), name: x.name });
+    }
+  }
+  return { text: sendMsg, mentions };
 }
 function autosize() { updateSendButtons(); }
 function updateSendButtons() { const has = $("msg-in").textContent.trim() !== "" || S.pending.length > 0; $("btn-send").hidden = !has; $("btn-like").hidden = has; }
@@ -1325,15 +3110,20 @@ async function sendRaw(text, extra) {
   return true;
 }
 async function sendText() {
-  const input = $("msg-in"), { text, entities } = extractComposerContent(input), styles = entitiesToZaloStyles(text, entities);
+  const cur = S.cur, input = $("msg-in");
+  if (cur && cur.type === "group") convertTypedMentions(input, { finalize: true });
+  const { text, entities, mentions: chipMentions } = extractComposerContent(input), styles = entitiesToZaloStyles(text, entities);
   if (S.pending.length) { const list = S.pending; S.pending = []; renderTray(); clearComposer(); autosize(); await sendFiles(list, text.trim()); return; }
-  if (!text.trim()) return;
+  if (!text.trim() || !cur) return;
   const reply = S.replyTo, keep = S.mentions, saved = input.cloneNode(true);
-  const ments = S.cur && S.cur.type === "group" ? keep.filter((x) => text.includes("@" + x.name)).map((x) => ({ uid: x.uid, name: x.name })) : [];
+  const rawMents = cur.type === "group" ? autoMentions(text, chipMentions.length ? chipMentions : keep) : [];
+  const willTrim = Boolean(reply || !styles);
+  const { text: sendMsg, mentions: ments } = prepareMentionsForSend(text, rawMents, willTrim);
   clearComposer(); autosize(); S.mentions = []; $("mentions").hidden = true;
+  const qm = $("quick-msgs"); if (qm) qm.hidden = true;
   const extra = Object.assign({}, ments.length ? { mentions: ments } : null, styles ? { styles } : null);
-  const ok = reply ? await sendReply(text.trim(), reply) : await sendRaw(text, Object.keys(extra).length ? extra : null);
-  if (!ok) { input.replaceChildren(...saved.childNodes); input.classList.toggle("is-empty", !text.trim()); S.mentions = keep; autosize(); }
+  const ok = reply ? await sendReply(sendMsg, reply, ments) : await sendRaw(sendMsg, Object.keys(extra).length ? extra : null);
+  if (!ok && S.cur === cur) { input.replaceChildren(...saved.childNodes); input.classList.toggle("is-empty", !text.trim()); S.mentions = keep; autosize(); }
 }
 // ---- thao tác trên tin: trả lời, cảm xúc, thu hồi, sao chép (dùng dịch vụ có sẵn của app) ----
 const msgRaw = (m) => (m && m.raw && typeof m.raw === "object") ? m.raw : {};
@@ -1343,7 +3133,7 @@ const REACTIONS = [
   { key: "like", code: "/-strong", emoji: "👍", label: "Thích" },
   { key: "heart", code: "/-heart", emoji: "❤️", label: "Yêu thích" },
   { key: "wow", code: ":o", emoji: "😮", label: "Ngạc nhiên" },
-  { key: "cry", code: ":-((", emoji: "😢", label: "Buồn" },
+  { key: "cry", code: ":-((", emoji: "😭", label: "Buồn" },
   { key: "angry", code: ":-h", emoji: "😡", label: "Phẫn nộ" },
   { key: "kiss", code: ":-*", emoji: "😘", label: "Hôn" },
   { key: "tears_of_joy", code: ":')", emoji: "😂", label: "Cười ra nước mắt" },
@@ -1368,7 +3158,7 @@ const REACTIONS = [
   { key: "bad", code: "/-bad", emoji: "😤", label: "Tệ" },
   { key: "love_you", code: "/-loveu", emoji: "🤟", label: "Yêu bạn" },
   { key: "sad", code: "--b", emoji: "😞", label: "Buồn bã" },
-  { key: "very_sad", code: ":((", emoji: "😭", label: "Rất buồn" },
+  { key: "very_sad", code: ":((", emoji: "😢", label: "Rất buồn" },
   { key: "cool", code: "x-)", emoji: "😏", label: "Ngầu" },
   { key: "nerd", code: "8-)", emoji: "🤓", label: "Mọt sách" },
   { key: "big_smile", code: ";-d", emoji: "😄", label: "Cười tươi" },
@@ -1394,49 +3184,552 @@ const REACTIONS = [
   { key: "rich", code: "$-)", emoji: "🤑", label: "Giàu" },
   { key: "beer", code: "/-beer", emoji: "🍺", label: "Bia" },
 ];
-const QUICK_KEYS = ["heart", "like", "dislike", "haha", "love", "handclap", "big_laugh"];      // như hàng nhanh của Telegram (❤️ 👍 👎 🔥 🥰 👏 😁), dùng cảm xúc Ralo tương ứng
+const QUICK_KEYS = ["heart", "like", "haha", "wow", "cry", "angry"];
+const MAIN_REACT_SVG = Object.assign(Object.create(null), {
+  heart: "heart.svg", "/-heart": "heart.svg", "❤️": "heart.svg", "❤": "heart.svg",
+  like: "like.svg", "/-strong": "like.svg", "👍": "like.svg",
+  haha: "smile.svg", ":>": "smile.svg", "😆": "smile.svg",
+  wow: "surprised.svg", ":o": "surprised.svg", "😮": "surprised.svg",
+  cry: "cry.svg", ":-((" : "cry.svg", "😭": "cry.svg",
+  angry: "rage.svg", ":-h": "rage.svg", "😡": "rage.svg",
+});
+const REACT_TILE_BY_CODE = Object.assign(Object.create(null), {
+  ":>": "4-42", "/-strong": "34-43", "/-heart": "30-43", ":o": "9-43", ":-((" : "2-43", ":-h": "3-43",
+  ":-*": "14-42", ":')": "3-42", "/-shit": "32-43", "/-rose": "25-43", "/-break": "31-43", "/-weak": "35-43",
+  ";xx": "6-43", ";-/": "7-43", ";-)": "21-42", "/-fade": "26-43", "/-li": "33-43", "/-bd": "27-43",
+  "/-bome": "28-43", "/-ok": "36-43", "/-v": "37-43", "/-thanks": "38-43", "/-punch": "39-43", "/-share": "40-43",
+  "_()_": "41-43", "/-no": "1-44", "/-bad": "2-44", "/-loveu": "3-44", "--b": "13-43", ":((": "39-42",
+  "x-)": "22-42", "8-)": "19-42", ";-d": "12-42", "b-)": "2-42", ":--|": "38-42", "p-(": "37-42",
+  ":-bye": "6-42", "|-)": "19-43", ":wipe": "14-43", ":-dig": "33-42", "&-(": "15-43", ":handclap": "32-42",
+  ">-|": "34-42", ":-f": "17-43", ":-l": "26-42", ":-r": "30-42", ";-x": "31-42", ":-o": "20-43",
+  ";-s": "4-43", ";-a": "10-43", ":-<": "27-42", ":))": "5-42", "$-)": "7-42", "/-beer": "23-43",
+});
+const ownProp = (obj, k) => (k && Object.prototype.hasOwnProperty.call(obj, k)) ? obj[k] : "";
+REACTIONS.forEach((r) => {
+  const tile = ownProp(REACT_TILE_BY_CODE, r.code);
+  if (tile) r.tile = tile;
+});
+function reactionIconUrl(info) {
+  const o = info && typeof info === "object" ? info : { key: String(info || ""), code: String(info || ""), emoji: String(info || "") };
+  const svgFile = ownProp(MAIN_REACT_SVG, o.key) || ownProp(MAIN_REACT_SVG, o.code) || ownProp(MAIN_REACT_SVG, o.emoji);
+  if (svgFile) {
+    const rxBase = (typeof window !== "undefined" && window.EmojiData && window.EmojiData.reactionBaseUrl) || "/ui/zalo-pc/reactions/";
+    return rxBase + svgFile;
+  }
+  if (typeof window !== "undefined" && window.Emoji && typeof window.Emoji.reactionIconUrl === "function") {
+    const u = window.Emoji.reactionIconUrl(o);
+    if (u) return u;
+  }
+  const tile = o.tile || ownProp(REACT_TILE_BY_CODE, o.code);
+  if (tile && /^\d+-\d+$/.test(tile)) {
+    const parts = tile.split("-");
+    const base = (typeof window !== "undefined" && window.EmojiData && window.EmojiData.baseUrl) || "/ui/zalo-pc/emoji-64/";
+    return base + "row-" + parts[0] + "-column-" + parts[1] + ".png";
+  }
+  return "";
+}
+function reactionIconEl(info, cls) {
+  const o = info && typeof info === "object" ? info : { emoji: String(info || "") };
+  const url = reactionIconUrl(o);
+  const alt = o.emoji || o.label || o.key || "";
+  return h("span", { class: cls || "rx-e", "aria-hidden": "true", "data-key": o.key || "", "data-emoji": o.emoji || "" },
+    url ? h("img", { class: "rx-img", src: url, alt, loading: "lazy", decoding: "async", draggable: "false" }) : alt);
+}
 const REACT_BY_KEY = Object.fromEntries(REACTIONS.map((r) => [r.key, r])), REACT_BY_CODE = Object.fromEntries(REACTIONS.map((r) => [r.code, r]));
 const QUICK_REACTIONS = QUICK_KEYS.map((k) => [k, REACT_BY_KEY[k].emoji + " " + REACT_BY_KEY[k].label]);
-const myReactionKey = (m) => { const r = S.reacts[reactKey(m)], code = r && r[S.uid]; return code && REACT_BY_CODE[code] ? REACT_BY_CODE[code].key : ""; };
-const reactionBarFor = (m, after) => window.Emoji ? Emoji.reactionBar({ quick: QUICK_KEYS.map((k) => REACT_BY_KEY[k]), all: REACTIONS, mine: myReactionKey(m), onPick: (key) => { if (after) after(); reactTo(m, key); } })
-  : h("div", { class: "rbar" }, QUICK_REACTIONS.map(([icon, label]) => h("button", { type: "button", title: label, "aria-label": label, onclick: () => { if (after) after(); reactTo(m, icon); } }, label.split(" ")[0])));
+function normalizeReaction(ic) {
+  const s = String(ic == null ? "" : ic);
+  if (Object.prototype.hasOwnProperty.call(REACT_BY_CODE, s)) return REACT_BY_CODE[s];
+  if (Object.prototype.hasOwnProperty.call(REACT_BY_KEY, s)) return REACT_BY_KEY[s];
+  const byEmoji = REACTIONS.find((r) => r.emoji === s);
+  if (byEmoji) return byEmoji;
+  return { key: s, code: s, emoji: s, label: s };
+}
+const myReactionKey = (m) => {
+  const raw = reactionsForMsg(m)[String(S.uid || "")];
+  const code = raw && typeof raw === "object" ? (Number(raw.count) > 0 ? raw.icon : "") : raw;
+  if (!code) return "";
+  if (Object.prototype.hasOwnProperty.call(REACT_BY_CODE, code)) return REACT_BY_CODE[code].key;
+  if (Object.prototype.hasOwnProperty.call(REACT_BY_KEY, code)) return REACT_BY_KEY[code].key;
+  const byEmoji = REACTIONS.find((r) => r.emoji === code);
+  return byEmoji ? byEmoji.key : "";
+};
+function summarizeReactions(m) {
+  const r = reactionsForMsg(m), me = String(S.uid || "");
+  const groupMap = new Map(), items = [];
+  let total = 0, myKey = "";
+  for (const [rawUid, val] of Object.entries(r)) {
+    let ic = "", cnt = 1;
+    if (val && typeof val === "object") {
+      ic = val.icon;
+      cnt = Number(val.count);
+      if (!ic || !(cnt > 0)) continue;
+    } else {
+      ic = val;
+      if (!ic) continue;
+    }
+    const uid = String(rawUid), mine = Boolean(me && uid === me), info = normalizeReaction(ic);
+    total += cnt;
+    if (mine && !myKey) myKey = info.key;
+    const prev = groupMap.get(info.key);
+    if (prev) {
+      prev.count += cnt;
+      if (mine) prev.mine = true;
+    } else {
+      groupMap.set(info.key, { key: info.key, code: info.code, emoji: info.emoji, label: info.label, count: cnt, mine });
+    }
+    items.push({ uid, key: info.key, code: info.code, emoji: info.emoji, label: info.label, count: cnt, mine });
+  }
+  const quickRank = (k) => {
+    const idx = QUICK_KEYS.indexOf(k);
+    return idx === -1 ? QUICK_KEYS.length : idx;
+  };
+  const groups = [...groupMap.values()].map((g, idx) => ({ g, idx })).sort((a, b) => {
+    if (b.g.count !== a.g.count) return b.g.count - a.g.count;
+    const qa = quickRank(a.g.key), qb = quickRank(b.g.key);
+    if (qa !== qb) return qa - qb;
+    return a.idx - b.idx;
+  }).map((x) => x.g);
+  items.sort((a, b) => (a.mine === b.mine ? 0 : (a.mine ? -1 : 1)));
+  return { total, groups, items, mine: Boolean(myKey), myKey };
+}
+function reactionBarFor(m, after) {
+  if (typeof window !== "undefined" && window.Emoji && typeof window.Emoji.reactionBar === "function") {
+    return window.Emoji.reactionBar({
+      quick: QUICK_KEYS.map((k) => REACT_BY_KEY[k]),
+      all: REACTIONS,
+      mine: myReactionKey(m),
+      moreIcon: "plus",
+      onPick: (key) => { if (after) after(); reactTo(m, key); },
+      onRemove: () => { if (after) after(); removeReaction(m); },
+    });
+  }
+  const mine = myReactionKey(m);
+  const allBox = h("div", { class: "rx-all", hidden: true },
+    REACTIONS.map((r) => h("button", {
+      type: "button",
+      class: "rx-b" + (mine === r.key ? " mine" : ""),
+      "data-key": r.key,
+      title: r.label,
+      "aria-label": r.label,
+      onclick: () => { if (after) after(); reactTo(m, r.key); },
+    }, reactionIconEl(r))));
+  const moreBtn = h("button", {
+    type: "button",
+    class: "rx-more",
+    title: "Xem thêm cảm xúc",
+    "aria-label": "Xem thêm cảm xúc",
+    "aria-expanded": "false",
+    onclick: (e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      const open = allBox.hidden;
+      allBox.hidden = !open;
+      moreBtn.setAttribute("aria-expanded", String(open));
+    },
+  }, typeof svg === "function" ? svg("plus") : "+");
+  const removeBtn = mine ? h("button", {
+    type: "button",
+    class: "rx-remove",
+    title: "Gỡ cảm xúc của tôi",
+    "aria-label": "Gỡ cảm xúc của tôi",
+    onclick: () => { if (after) after(); removeReaction(m); },
+  }, typeof svg === "function" ? svg("heart_off") : "✕") : null;
+  const row = h("div", { class: "rx-row" },
+    QUICK_KEYS.map((k) => REACT_BY_KEY[k]).filter(Boolean).map((r) => h("button", {
+      type: "button",
+      class: "rx-b" + (mine === r.key ? " mine" : ""),
+      "data-key": r.key,
+      title: r.label,
+      "aria-label": r.label,
+      onclick: () => { if (after) after(); reactTo(m, r.key); },
+    }, reactionIconEl(r))),
+    moreBtn,
+    removeBtn);
+  return h("div", { class: "rx" }, row, allBox);
+}
 const canReply = (m) => !!(m && m.id && m.kind !== "system" && msgRaw(m).cliMsgId && (msgRaw(m).uidFrom || m.sender_id));
-const msgPreview = (m) => (m.kind || "text") === "text" ? String(m.text || "") : isVideoMsg(m) ? "[Video]" + (m.file_name ? " " + m.file_name : "") : isImageMsg(m) ? "[Ảnh]" + (m.file_name ? " " + m.file_name : "") : m.kind === "voice" ? "[Tin nhắn thoại]" : "[Tệp]" + (m.file_name ? " " + m.file_name : "");
+const isGifMsg = (m) => Boolean(m && ((m.raw && m.raw.msgType === "chat.gif") || (isImageMsg(m) && /\.gif(\?|$)/i.test(m.file_name || m.file_url || ""))));
+const msgPreview = (m) => !m ? "" : (m.kind || "text") === "text" ? String(m.text || "") : isStickerMsg(m) ? "[Sticker]" : isVideoMsg(m) ? "[Video]" + (m.file_name ? " " + m.file_name : "") : isGifMsg(m) ? "[GIF]" : isImageMsg(m) ? "[Hình ảnh]" + (m.file_name ? " " + m.file_name : "") : m.kind === "voice" ? "[Tin nhắn thoại]" : "[Tệp]" + (m.file_name ? " " + m.file_name : "");
 const canReact = (m) => !!(m && m.kind !== "system" && msgRaw(m).msgId && msgRaw(m).cliMsgId);
 const canUndo = (m) => !!(m && m._out && m.kind !== "system" && msgRaw(m).msgId && msgRaw(m).cliMsgId);
 const threadBody = () => ({ thread_id: String(S.cur.id), type: typeParam() });
+function msgThumbSrc(m) {
+  if (!m) return "";
+  if (isStickerMsg(m)) {
+    const meta = stickerMeta(m);
+    const cached = meta && meta.id && S.stickerUrls ? S.stickerUrls.get(meta.id) : null;
+    for (const u of [cached && cached.staticUrl, cached && cached.webpUrl, cached && cached.url, meta && meta.staticUrl, meta && meta.webpUrl, meta && meta.url]) {
+      const s = safeUrl(u);
+      if (s && !looksLikeSpriteUrl(s)) return s;
+    }
+    return "";
+  }
+  if (isImageMsg(m) || isGifMsg(m)) {
+    const loc = safeUrl(localSrc(m));
+    if (loc) return loc;
+    const rawThumb = m.thumb_url || (m.raw && m.raw.content && m.raw.content.thumb) || "";
+    if (msgHasThread(m) && m._id) {
+      if (safeUrl(rawThumb)) return safeUrl(viewUrl(m, true));
+      if (safeUrl(m.file_url)) return safeUrl(viewUrl(m));
+    }
+    return safeUrl(rawThumb || m.file_url || (m.raw && m.raw.content && m.raw.content.href) || "");
+  }
+  if (isVideoMsg(m)) {
+    const rawThumb = m.thumb_url || (m.raw && m.raw.content && m.raw.content.thumb) || "";
+    if (safeUrl(rawThumb)) return (msgHasThread(m) && m._id) ? safeUrl(viewUrl(m, true)) : safeUrl(rawThumb);
+    return "";
+  }
+  return "";
+}
+function findQuotedMsg(q) {
+  const keys = [q && q.global_msg_id, q && q.client_id].filter(Boolean).map(String);
+  if (!keys.length) return null;
+  return S.msgs.find((m) => {
+    const r = msgRaw(m);
+    return keys.includes(String(m._id)) || keys.includes(String(m.global_msg_id)) || keys.includes(String(m.client_id)) || keys.includes(String(r.msgId || "")) || keys.includes(String(r.cliMsgId || ""));
+  }) || null;
+}
+function quoteThumbSrc(q, target) {
+  if (target) { const t = msgThumbSrc(target); if (t) return t; }
+  if (q && q.thumb) { const d = safeUrl(q.thumb); if (d && !looksLikeSpriteUrl(d)) return d; }
+  if (q && q.sticker_id && S.stickerUrls) {
+    const st = S.stickerUrls.get(String(q.sticker_id));
+    if (st) {
+      for (const u of [st.staticUrl, st.webpUrl, st.url]) {
+        const s = safeUrl(u);
+        if (s && !looksLikeSpriteUrl(s)) return s;
+      }
+    }
+  }
+  return "";
+}
+function quoteMsgTypeOf(m) {
+  const raw = msgRaw(m);
+  if (raw.msgType && typeof raw.msgType === "string") return raw.msgType;
+  if (isStickerMsg(m)) return "chat.sticker";
+  if (isVideoMsg(m)) return "chat.video.msg";
+  if (isGifMsg(m)) return "chat.gif";
+  if (isImageMsg(m)) return "chat.photo";
+  if (m && m.kind === "voice") return "chat.voice";
+  if (m && (m.kind === "file" || m.file_url || m.file_name)) return "share.file";
+  return "webchat";
+}
+function quoteContentOf(m, msgType) {
+  const raw = msgRaw(m);
+  if (msgType === "webchat") {
+    if (typeof raw.content === "string") return raw.content;
+    if (raw.content && typeof raw.content === "object" && typeof raw.content.msg === "string") return raw.content.msg;
+    return String((m && m.text) || "");
+  }
+  let c = raw.content;
+  if (typeof c === "string" && c.trim().startsWith("{")) {
+    try { c = JSON.parse(c); } catch (e) { /* giữ chuỗi gốc nếu không phải JSON */ }
+  }
+  if (c && typeof c === "object") {
+    const needHref = !c.href && m && m.file_url;
+    const needThumb = !c.thumb && m && m.thumb_url;
+    if (needHref || needThumb) {
+      return Object.assign({}, c, needHref ? { href: m.file_url } : null, needThumb ? { thumb: m.thumb_url } : null);
+    }
+    return c;
+  }
+  if (m && (m.file_url || m.thumb_url || m.file_name)) {
+    return Object.assign({ title: m.file_name || "", description: "" }, m.file_url ? { href: m.file_url } : null, m.thumb_url ? { thumb: m.thumb_url } : null);
+  }
+  return typeof c === "string" ? c : "";
+}
+// Trả lời tin của NGƯỜI KHÁC trong nhóm: tự gắn «@Tên » vào đầu ô soạn như app điện thoại (chủ máy 28/11); 1-1 và tin của chính mình thì không.
+function replyAutoTag(m) {
+  if (!m || m._out || !S.cur || S.cur.type !== "group") return;
+  const uid = String(m.sender_id || (m.raw && m.raw.uidFrom) || ""), name = String(m.sender_name || "").trim();
+  if (!uid || !name || uid === String(S.uid || "")) return;
+  const ed = $("msg-in"); if (!ed) return;
+  const tag = "@" + name;
+  const first = ed.firstChild || null;
+  const firstIsSameChip = Boolean(first && first.nodeType === 1 && first.getAttribute && first.getAttribute("data-uid") === uid);
+  if (!firstIsSameChip && !(ed.textContent || "").startsWith(tag)) {
+    let chip = null;
+    if (typeof createMentionTag === "function") {
+      chip = createMentionTag(uid, name);
+    } else if (typeof document.createElement === "function") {
+      chip = document.createElement("span");
+      chip.className = "mention-tag";
+      chip.setAttribute("contenteditable", "false");
+      chip.setAttribute("data-uid", uid);
+      chip.setAttribute("data-mention-name", name.replace(/^@+/, ""));
+      chip.textContent = tag;
+    } else {
+      chip = document.createTextNode(tag);
+    }
+    const space = document.createTextNode(" ");
+    ed.insertBefore(chip, first);
+    ed.insertBefore(space, first);
+    ed.classList.remove("is-empty");
+    try {
+      const r = document.createRange(), sel = window.getSelection();
+      if (!first) { r.setStart(space, 1); r.collapse(true); }
+      else { r.selectNodeContents(ed); r.collapse(false); }
+      sel.removeAllRanges(); sel.addRange(r);
+    } catch (e) { /* môi trường không có Selection */ }
+  } else {
+    try { const r = document.createRange(); r.selectNodeContents(ed); r.collapse(false); const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r); } catch (e) { /* môi trường không có Selection */ }
+  }
+  if (!S.mentions.some((x) => x.uid === uid)) S.mentions.push({ uid, name });
+  if (typeof autosize === "function") autosize();
+}
 function setReply(m) {
   S.replyTo = m || null; const bar = $("reply-bar"); if (!bar) return;
   if (!m) { bar.hidden = true; bar.replaceChildren(); return; }
   const who = m._out ? "chính mình" : (m.sender_name || (S.cur && S.cur.type === "user" ? S.cur.name : "") || "");
-  put(bar, h("div", { class: "rb-main" }, h("div", { class: "rb-t" }, "Trả lời" + (who ? " " + who : "")), h("div", { class: "rb-x" }, msgPreview(m).slice(0, 120))),
+  const thumb = msgThumbSrc(m);
+  const thumbEl = thumb ? h("img", { class: "rb-thumb", src: thumb, alt: "", onerror: (e) => { if (e && e.currentTarget && e.currentTarget.remove) e.currentTarget.remove(); } }) : null;
+  put(bar, h("div", { class: "rb-main" }, thumbEl, h("div", { class: "rb-body" }, h("div", { class: "rb-t" }, "Trả lời" + (who ? " " + who : "")), h("div", { class: "rb-x" }, msgPreview(m).slice(0, 120)))),
     h("button", { class: "icon-btn", type: "button", "aria-label": "Bỏ trả lời", onclick: () => setReply(null) }, "✕"));
   bar.hidden = false; $("msg-in").focus();
+  replyAutoTag(m);
 }
-async function sendReply(text, m) {
+async function sendReply(text, m, mentions) {
+  const cur = S.cur; if (!cur) return false;
+  const tb = { thread_id: String(cur.id), type: cur.type === "group" ? "group" : "user" };
   const raw = msgRaw(m);
-  const r = await api("/api/svc/quote_message", "POST", Object.assign(threadBody(), { text, msg_id: String(m.id), qmsg_owner: String(raw.uidFrom || m.sender_id), qmsg_cli_id: String(raw.cliMsgId), qmsg_type: 1, qmsg_ts: Number(raw.ts || 0) || 0, qmsg: msgPreview(m) }));
-  if (r.error) { setNotice("Lỗi trả lời: " + r.error, true); return false; }
-  setReply(null); setNotice(""); await loadHistory(); return true;
+  const qmsgMsgType = quoteMsgTypeOf(m);
+  const qmsgContent = quoteContentOf(m, qmsgMsgType);
+  const body = Object.assign({}, tb, {
+    text,
+    msg_id: String(m.id || raw.msgId || ""),
+    qmsg_owner: String(raw.uidFrom || m.sender_id),
+    qmsg_cli_id: String(raw.cliMsgId),
+    qmsg_ts: Number(raw.ts || 0) || 0,
+    qmsg_msg_type: qmsgMsgType,
+    qmsg_content: qmsgContent,
+  }, (typeof qmsgContent === "string" && raw.propertyExt && typeof raw.propertyExt === "object") ? { qmsg_property_ext: raw.propertyExt } : null, mentions && mentions.length ? { mentions } : null);
+  const r = await api("/api/svc/quote_message", "POST", body);
+  if (r.error) { if (S.cur === cur) setNotice("Lỗi trả lời: " + r.error, true); return false; }
+  if (S.cur === cur) { setReply(null); setNotice(""); await loadHistory(); }
+  return true;
 }
 async function reactTo(m, icon) {
-  const raw = msgRaw(m), r = await api("/api/svc/add_reaction", "POST", Object.assign(threadBody(), { icon, msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId) }));
+  const cur = S.cur, tt = cur ? (cur.type === "group" ? "group" : "user") : typeParam();
+  const raw = msgRaw(m), r = await api("/api/svc/add_reaction", "POST", Object.assign(threadBody(), { icon, msg_id: String(raw.msgId || m.id || ""), cli_msg_id: String(raw.cliMsgId || "") }));
+  if (!r.error) {
+    if (cur && S.cur === cur) {
+      if (typeof applyReactionEvent === "function") {
+        applyReactionEvent({
+          thread_type: tt,
+          thread_id: String(cur.id),
+          message_id: reactKey(m),
+          cli_msg_id: String(raw.cliMsgId || ""),
+          sender_id: String(S.uid || ""),
+          icon: (REACT_BY_KEY[icon] && REACT_BY_KEY[icon].code) || icon,
+        });
+      }
+      refreshReactionSheet();
+      if (typeof loadReactions === "function") loadReactions();
+    }
+  }
   toast(r.error ? "Lỗi thả cảm xúc: " + r.error : "Đã thả cảm xúc", r.error ? 5000 : 2000);
 }
+async function removeReaction(m) {
+  if (!S.cur || !canReact(m)) return;
+  const cur = S.cur, tt = cur.type === "group" ? "group" : "user";
+  const raw = msgRaw(m), r = await api("/api/svc/add_reaction", "POST", Object.assign(threadBody(), { icon: "none", r_type: -1, r_icon: "", msg_id: String(raw.msgId || m.id || ""), cli_msg_id: String(raw.cliMsgId || "") }));
+  if (!r.error) {
+    if (cur && S.cur === cur) {
+      if (typeof applyReactionEvent === "function") {
+        applyReactionEvent({
+          thread_type: tt,
+          thread_id: String(cur.id),
+          message_id: reactKey(m),
+          cli_msg_id: String(raw.cliMsgId || ""),
+          sender_id: String(S.uid || ""),
+          icon: "",
+        });
+      }
+      refreshReactionSheet();
+      if (typeof loadReactions === "function") loadReactions();
+    }
+  }
+  toast(r.error ? "Lỗi gỡ cảm xúc: " + r.error : "Đã gỡ cảm xúc", r.error ? 5000 : 2000);
+}
 async function undoMsg(m) {
-  if (!confirm("Thu hồi tin này? Người nhận sẽ thấy tin đã bị thu hồi.")) return;
-  const raw = msgRaw(m), r = await api("/api/svc/undo_message", "POST", Object.assign(threadBody(), { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId) }));
+  const cur = S.cur; if (!cur) return;
+  const tb = { thread_id: String(cur.id), type: cur.type === "group" ? "group" : "user" };
+  if (!(await uiConfirm("Thu hồi tin này? Người nhận sẽ thấy tin đã bị thu hồi."))) return;
+  const raw = msgRaw(m), r = await api("/api/svc/undo_message", "POST", Object.assign({}, tb, { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId) }));
   if (r.error) return toast("Lỗi thu hồi: " + r.error, 5000);
-  S.recalled.add(m._id); renderMsgs(); toast("Đã thu hồi tin nhắn");
+  S.recalled.add(m._id); if (S.cur === cur) renderMsgs(); toast("Đã thu hồi tin nhắn");
 }
 // ---- cảm xúc hiện dưới tin, menu chuột phải / «⋯», chuyển tiếp, lưu về máy, chọn nhiều, xóa phía tôi (như Ralo PC) ----
-const REACT_EMOJI = new Proxy({}, { get: (_, code) => (REACT_BY_CODE[code] ? REACT_BY_CODE[code].emoji : undefined) });      // mã Ralo → emoji (đủ 54 loại)
-const reactKey = (m) => String(msgRaw(m).msgId || m.id || "");
+const REACT_EMOJI = new Proxy({}, {
+  get: (_, code) => {
+    if (typeof code !== "string") return undefined;
+    const hit = Object.prototype.hasOwnProperty.call(REACT_BY_CODE, code)
+      ? REACT_BY_CODE[code]
+      : (Object.prototype.hasOwnProperty.call(REACT_BY_KEY, code) ? REACT_BY_KEY[code] : null);
+    return hit ? hit.emoji : undefined;
+  },
+});      // mã Ralo / tên khoá → emoji (đủ 54 loại)
+function reactKeys(m) {
+  if (!m) return [];
+  const raw = msgRaw(m), out = [], seen = new Set();
+  for (const v of [raw.msgId, raw.globalMsgId, m.global_msg_id, m.id, raw.cliMsgId, m.client_id]) {
+    const k = v == null ? "" : String(v);
+    if (!k || k === "0" || seen.has(k)) continue;
+    seen.add(k);
+    out.push(k);
+  }
+  return out;
+}
+const reactKey = (m) => reactKeys(m)[0] || String(msgRaw(m).msgId || msgRaw(m).globalMsgId || (m && m.global_msg_id) || (m && m.id) || msgRaw(m).cliMsgId || (m && m.client_id) || "");
+function reactionsForMsg(m) {
+  const out = {}, reacts = (S.reacts && typeof S.reacts === "object") ? S.reacts : {};
+  for (const k of reactKeys(m)) {
+    const r = reacts[k];
+    if (!r || typeof r !== "object") continue;
+    for (const [uid, ic] of Object.entries(r)) {
+      if (ic && !out[uid]) out[uid] = ic;
+    }
+  }
+  return out;
+}
 function reactChips(m) {
-  const r = S.reacts[reactKey(m)]; if (!r) return null;
-  const by = {}; for (const [uid, ic] of Object.entries(r)) { (by[ic] = by[ic] || []).push(uid); }
-  const chips = Object.entries(by).map(([ic, uids]) => h("span", { class: "rchip" + (uids.includes(S.uid) ? " mine" : ""), title: uids.length + " người" }, (REACT_EMOJI[ic] || ic), uids.length > 1 ? h("b", {}, String(uids.length)) : null));
-  return chips.length ? h("div", { class: "rchips" }, chips) : null;
+  const summary = summarizeReactions(m);
+  if (!summary.total) return null;
+  const pill = h("button", {
+    type: "button",
+    class: "rpill" + (summary.mine ? " mine" : ""),
+    "data-pop": "1",
+    "data-total": String(summary.total),
+    "aria-label": "Xem " + summary.total + " cảm xúc",
+    title: summary.total + " cảm xúc",
+    onclick: (e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      if (S.sel) return;
+      openReactionSheet(m, e && e.currentTarget);
+    },
+  },
+    h("span", { class: "rpill-icons" }, summary.groups.slice(0, 3).map((g) => reactionIconEl(g))),
+    summary.total > 1 ? h("b", { class: "rpill-n" }, String(summary.total)) : null
+  );
+  const quickBtn = canReact(m) ? h("button", {
+    type: "button",
+    class: "rquick",
+    "data-pop": "1",
+    "aria-label": "Thả cảm xúc",
+    title: "Thả cảm xúc",
+    onclick: (e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      const r = e.currentTarget.getBoundingClientRect();
+      const hidePop = () => { if (typeof closePop === "function") closePop(); else el.remove(); };
+      if (typeof closePop === "function") closePop();
+      const el = h("div", { class: "pop rxpop", role: "menu" }, reactionBarFor(m, hidePop));
+      document.body.append(el);
+      if (typeof popEl !== "undefined") popEl = el;
+      el.style.left = Math.max(8, Math.min(r.left, window.innerWidth - el.offsetWidth - 8)) + "px";
+      el.style.top = Math.max(8, r.top - el.offsetHeight - 6) + "px";
+    },
+  }, typeof svg === "function" ? svg("heart") : "♡") : null;
+  return h("div", { class: "rchips" }, pill, quickBtn);
+}
+let rxSheetState = null;
+function closeReactionSheet() {
+  if (!rxSheetState) return;
+  if (rxSheetState.onKey && typeof document !== "undefined" && document.removeEventListener) {
+    document.removeEventListener("keydown", rxSheetState.onKey);
+  }
+  if (rxSheetState.bg && typeof rxSheetState.bg.remove === "function") rxSheetState.bg.remove();
+  rxSheetState = null;
+}
+function rxPerson(uid) {
+  const id = String(uid || "");
+  if (typeof personOf === "function") return personOf({ id }, S.cur);
+  const cached = S.people && typeof S.people.get === "function" ? S.people.get(id) : null;
+  if (cached && typeof cached === "object") return Object.assign({ id, name: "", avatar: "" }, cached);
+  return { id, name: id === String(S.uid || "") ? "Bạn" : "", avatar: "" };
+}
+function rxName(p) {
+  const id = String((p && p.id) || "");
+  const me = String(S.uid || "");
+  const rawName = String((p && p.name) || "").trim();
+  const real = typeof isRealName === "function" ? isRealName(rawName, id) : Boolean(rawName && rawName !== id);
+  if (me && id === me) return real ? rawName + " (Bạn)" : "Bạn";
+  if (typeof displayName === "function") {
+    return displayName(p, { type: "user", id, inGroup: Boolean(S.cur && S.cur.type === "group"), groupRow: S.cur });
+  }
+  return real ? rawName : (S.cur && S.cur.type === "group" ? "Thành viên nhóm" : "Người dùng Ralo");
+}
+function rxAvatar(p) {
+  if (typeof avatar === "function") return avatar(p, "sm");
+  return h("span", { class: "av sm" }, (p && p.name ? p.name : "?").slice(0, 1));
+}
+function renderReactionSheetBody() {
+  if (!rxSheetState) return;
+  const msg = (Array.isArray(S.msgs) ? S.msgs.find((x) => reactKey(x) === rxSheetState.msgKey) : null) || rxSheetState.msg;
+  rxSheetState.msg = msg;
+  const summary = summarizeReactions(msg);
+  if (!summary.total) { closeReactionSheet(); return; }
+  if (rxSheetState.filter !== "all" && !summary.groups.some((g) => g.key === rxSheetState.filter)) {
+    rxSheetState.filter = "all";
+  }
+  const filter = rxSheetState.filter;
+  const people = summary.items.map((it) => ({ it, p: rxPerson(it.uid) }));
+  if (typeof queueProfiles === "function") {
+    const missing = people.map((x) => x.p).filter((p) => p && p.id && (!p.name || !p.avatar));
+    if (missing.length) queueProfiles(missing);
+  }
+  const handle = h("div", { class: "rxsheet-handle", "aria-hidden": "true" });
+  const head = canReact(msg) ? h("div", { class: "rxsheet-head" }, reactionBarFor(msg, null)) : null;
+  const tabs = h("div", { class: "rxsheet-tabs", role: "tablist", "aria-label": "Lọc cảm xúc" },
+    h("button", {
+      type: "button",
+      class: "rxtab" + (filter === "all" ? " on" : ""),
+      role: "tab",
+      "aria-selected": String(filter === "all"),
+      "data-filter": "all",
+      onclick: () => { if (!rxSheetState) return; rxSheetState.filter = "all"; renderReactionSheetBody(); },
+    }, "Tất cả " + summary.total),
+    summary.groups.map((g) => h("button", {
+      type: "button",
+      class: "rxtab" + (filter === g.key ? " on" : ""),
+      role: "tab",
+      "aria-selected": String(filter === g.key),
+      "data-filter": g.key,
+      onclick: () => { if (!rxSheetState) return; rxSheetState.filter = g.key; renderReactionSheetBody(); },
+    }, reactionIconEl(g), h("span", { class: "rxtab-n" }, String(g.count))))
+  );
+  const rows = people.filter((x) => filter === "all" || x.it.key === filter).map(({ it, p }) =>
+    h("div", { class: "rxrow" + (it.mine ? " mine" : ""), role: "listitem", "data-uid": it.uid, "data-key": it.key },
+      rxAvatar(p),
+      h("div", { class: "rxrow-info" }, h("span", { class: "rxrow-name" }, rxName(p))),
+      h("div", { class: "rxrow-right" },
+        (it.mine && canReact(msg)) ? h("button", { type: "button", class: "rxrow-rm", onclick: () => removeReaction(msg) }, "Gỡ") : null,
+        h("span", { class: "rxrow-react" }, reactionIconEl(it), h("b", { class: "rxrow-cnt" }, String(it.count)))
+      )
+    )
+  );
+  const list = h("div", { class: "rxsheet-list", role: "list" }, rows);
+  rxSheetState.sheet.replaceChildren(...[handle, head, tabs, list].filter(Boolean));
+}
+function openReactionSheet(m) {
+  if (typeof closePop === "function") closePop();
+  closeReactionSheet();
+  const sheet = h("div", { class: "rxsheet" });
+  const bg = h("div", {
+    class: "rxsheet-bg",
+    id: "rx-sheet",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-label": "Cảm xúc tin nhắn",
+    onclick: (e) => { if (e && e.target === bg) closeReactionSheet(); },
+  }, sheet);
+  const onKey = (e) => { if (e && e.key === "Escape") closeReactionSheet(); };
+  document.addEventListener("keydown", onKey);
+  rxSheetState = { msg: m, msgKey: reactKey(m), filter: "all", bg, sheet, onKey };
+  document.body.append(bg);
+  renderReactionSheetBody();
+}
+function refreshReactionSheet() {
+  if (rxSheetState) renderReactionSheetBody();
 }
 async function loadReactions() {
   if (!S.cur) return; const cur = S.cur;
@@ -1444,34 +3737,63 @@ async function loadReactions() {
     const d = await api("/api/reaction/list?thread_type=" + typeParam() + "&thread_id=" + encodeURIComponent(cur.id));
     if (S.cur !== cur || d.error) return;
     const now = JSON.stringify(d.reactions || {});
-    if (now !== S._reactsJson) { S._reactsJson = now; S.reacts = d.reactions || {}; renderMsgs(); }
+    if (now !== S._reactsJson) { S._reactsJson = now; S.reacts = d.reactions || {}; renderMsgs(); refreshReactionSheet(); }
   } catch (e) { /* lần sau */ }
 }
 setInterval(() => { if (S.cur && !document.hidden) loadReactions(); }, 4000);
-function saveToDevice(m) {
-  const src = mediaSrc(m) || (!m._out && m.file_url) || "";
+async function saveToDevice(m) {
+  const frec = fileRecOf(m), downloaded = !!(frec && frec.status === "downloaded");
+  const src = safeUrl((downloaded ? downloadUrl(m) : "") || mediaSrc(m) || (!m._out && m.file_url) || "");
   if (!src) return toast("Tệp chưa có trên máy chủ để lưu.", 3000);
-  const frec = fileRecOf(m);
-  const a = h("a", { href: src, download: (frec && frec.file_name) || m.file_name || "tep", target: "_blank", rel: "noopener" }); document.body.append(a); a.click(); a.remove();
+  const fname = (frec && frec.file_name) || m.file_name || "tep";
+  const trigger = (href, blank) => {
+    const props = { href, download: fname };
+    if (blank) { props.target = "_blank"; props.rel = "noopener"; }
+    const a = h("a", props); document.body.append(a); a.click(); a.remove();
+  };
+  if (isMacDesktop() && !downloaded && !src.startsWith("blob:")) {
+    try {
+      const r = await fetch(src);
+      if (!r.ok) return toast(r.status === 504 ? MEDIA_SLOW_MSG : ("Không tải được tệp (HTTP " + r.status + ")."), 4000);
+      const bUrl = URL.createObjectURL(await r.blob());
+      trigger(bUrl, false);
+      setTimeout(() => URL.revokeObjectURL(bUrl), 10000);
+    } catch (e) { toast("Không tải được tệp: " + ((e && e.message) || e), 4000); }
+    return;
+  }
+  trigger(src, !src.startsWith("/") && !isMacDesktop());
 }
 async function deleteMine(list) {
+  const cur = S.cur; if (!cur) return;
+  const tb = { thread_id: String(cur.id), type: cur.type === "group" ? "group" : "user" };
   const items = list.filter((m) => msgRaw(m).msgId && msgRaw(m).cliMsgId);
   if (!items.length) return toast("Tin này chưa có mã để xóa phía mình.", 3500);
-  if (!confirm("Xóa " + items.length + " tin chỉ ở phía bạn? Người kia vẫn còn thấy.")) return;
+  if (!(await uiConfirm("Xóa " + items.length + " tin chỉ ở phía bạn? Người kia vẫn còn thấy."))) return;
   let ok = 0, err = "";
   for (const m of items) {
-    const raw = msgRaw(m), r = await api("/api/svc/delete_message", "POST", Object.assign(threadBody(), { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId), owner_id: String(raw.uidFrom || m.sender_id || ""), only_me: true }));
+    const raw = msgRaw(m), r = await api("/api/svc/delete_message", "POST", Object.assign({}, tb, { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId), owner_id: String(raw.uidFrom || m.sender_id || ""), only_me: true }));
     if (r.error) err = r.error; else { ok++; S.deleted.add(m._id); }
   }
-  renderMsgs(); toast(ok ? "Đã xóa " + ok + " tin ở phía bạn" + (err ? " (một số lỗi: " + err + ")" : "") : "Lỗi xóa: " + err, ok ? 2500 : 5000);
+  if (S.cur === cur) renderMsgs();
+  toast(ok ? "Đã xóa " + ok + " tin ở phía bạn" + (err ? " (một số lỗi: " + err + ")" : "") : "Lỗi xóa: " + err, ok ? 2500 : 5000);
 }
 function msgMenuItems(m) {
   const it = [];
   if (canReply(m)) it.push({ label: "Trả lời", icon: "reply", run: () => setReply(m) });
   it.push({ label: "Chuyển tiếp", icon: "share", run: () => openForward([m]) });
-  if ((m.kind || "text") !== "text" && (mediaSrc(m) || (!m._out && m.file_url))) {
+  const openUrl = safeUrl(mediaSrc(m) || m.file_url);
+  if ((m.kind || "text") !== "text" && (mediaSrc(m) || (!m._out && safeUrl(m.file_url)))) {
     it.push({ label: "Lưu về máy", icon: "file", run: () => saveToDevice(m) });
-    it.push({ label: "Mở trong tab mới", icon: "file", run: () => window.open(mediaSrc(m) || m.file_url, "_blank", "noopener,noreferrer") });
+    if (openUrl) {
+      if (isMacDesktop()) {
+        if (isImageMsg(m)) it.push({ label: "Mở trong tab mới", icon: "file", run: () => openPhotoFromClick(null, m) });
+        else if (/^https?:\/\//i.test(openUrl) && !/^https?:\/\/127\.0\.0\.1(?::|\/|$)/i.test(openUrl)) {
+          it.push({ label: "Mở trong tab mới", icon: "file", run: () => window.open(openUrl, "_blank", "noopener,noreferrer") });
+        }
+      } else {
+        it.push({ label: "Mở trong tab mới", icon: "file", run: () => window.open(openUrl, "_blank", "noopener,noreferrer") });
+      }
+    }
   }
   const frec = fileRecOf(m);
   if ((m.kind || "text") !== "text" && frec && frec.status === "failed") it.push({ label: "Tải lại", icon: "file", run: () => redownload(m) });
@@ -1515,8 +3837,9 @@ function openForward(list) {
   const rows = Object.values(S.conv).filter((c) => c.thread_id && !(S.cur && c.thread_type === S.cur.type && String(c.thread_id) === String(S.cur.id))).sort((a, b) => (b.last_ts || 0) - (a.last_ts || 0));
   const box = h("div", { class: "fwd-list" });
   const q = h("input", { type: "search", placeholder: "Tìm hội thoại…", "aria-label": "Tìm hội thoại để chuyển tiếp" });
+  let sending = false;
   const draw = () => { const k = plain(q.value); put(box, rows.filter((c) => !k || plain(convName(c)).includes(k)).slice(0, 60).map((c) =>
-    h("button", { type: "button", class: "fwd-row", onclick: () => doForward(list, c, dlg) }, avatar({ id: c.thread_id, name: convName(c), avatar: c.avatar }, "sm"), h("span", {}, convName(c))))); };
+    h("button", { type: "button", class: "fwd-row", onclick: async () => { if (sending) return; sending = true; try { await doForward(list, c, dlg); } finally { sending = false; } } }, avatar({ id: c.thread_id, name: convName(c), avatar: c.avatar }, "sm"), h("span", {}, convName(c))))); };
   q.addEventListener("input", draw);
   const dlg = h("div", { class: "fwd-dlg", id: "fwd-dlg", role: "dialog", "aria-label": "Chuyển tiếp tin nhắn" },
     h("div", { class: "fwd-box" }, h("div", { class: "fwd-t" }, "Chuyển tiếp " + list.length + " tin"), q, box, h("button", { class: "link", type: "button", onclick: () => dlg.remove() }, "Đóng")));
@@ -1537,8 +3860,8 @@ async function doForward(list, conv, dlg) {
 }
 function msgActions(m) {
   const b = [];
-  if (canReact(m)) b.push(h("button", { class: "mact", type: "button", "data-pop": "1", "aria-label": "Thả cảm xúc", title: "Thả cảm xúc", onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); closePop(); const el = h("div", { class: "pop rxpop", role: "menu" }, reactionBarFor(m, closePop)); document.body.append(el); popEl = el;
-    el.style.left = Math.max(8, Math.min(r.left, window.innerWidth - el.offsetWidth - 8)) + "px"; el.style.top = Math.max(8, r.top - el.offsetHeight - 6) + "px"; } }, "😀"));
+  if (canReact(m)) b.push(h("button", { class: "mact mact-rx", type: "button", "data-pop": "1", "aria-label": "Thả cảm xúc", title: "Thả cảm xúc", onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); closePop(); const el = h("div", { class: "pop rxpop", role: "menu" }, reactionBarFor(m, closePop)); document.body.append(el); popEl = el;
+    el.style.left = Math.max(8, Math.min(r.left, window.innerWidth - el.offsetWidth - 8)) + "px"; el.style.top = Math.max(8, r.top - el.offsetHeight - 6) + "px"; } }, svg("heart")));
   if (canReply(m)) b.push(h("button", { class: "mact", type: "button", onclick: () => setReply(m) }, "Trả lời"));
   if ((m.kind || "text") === "text" && m.text) b.push(h("button", { class: "mact", type: "button", onclick: () => copyText(m.text, "tin nhắn") }, "Sao chép"));
   if (canUndo(m)) b.push(h("button", { class: "mact red", type: "button", onclick: () => undoMsg(m) }, "Thu hồi"));
@@ -1548,20 +3871,22 @@ function msgActions(m) {
 // Bấm vào trích dẫn (nằm trong vùng tin đang tải) ⇒ cuộn tới + nháy sáng tin gốc. Tin gốc đã cuộn ra ngoài vùng lịch sử đã tải
 // (lướt lên quá xa) thì báo ngắn, không tự tải thêm lịch sử chỉ để tìm — việc hiếm, không đáng thêm độ phức tạp tải trang.
 function scrollToMessage(q) {
-  const keys = [q.global_msg_id, q.client_id].filter(Boolean).map(String);
-  const target = S.msgs.find((m) => keys.includes(String(m._id)) || keys.includes(String(m.global_msg_id)) || keys.includes(String(m.client_id)));
+  const target = findQuotedMsg(q);
   if (!target) return toast("Tin gốc không còn trong lịch sử đã tải.", 3000);
   const el = document.querySelector('[data-msg-id="' + CSS.escape(target._id) + '"]'); if (!el) return;
   el.scrollIntoView({ block: "center", behavior: "smooth" });
   el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1200);
 }
-const REPLY_KIND = { photo: "Ảnh", file: "Tệp", voice: "Tin nhắn thoại", video: "Video" };
+const REPLY_KIND = { photo: "Hình ảnh", gif: "GIF", sticker: "Sticker", file: "Tệp", voice: "Tin nhắn thoại", video: "Video", link: "Liên kết", location: "Vị trí" };
 function quoteBlock(m) {
   const q = m.reply_to; if (!q) return null;
   const member = groupMembers().find((x) => x.id === String(q.owner)), friend = rowOf("user", q.owner);
   const who = q.owner && String(q.owner) === S.uid ? "Bạn" : displayName({ id: String(q.owner || ""), name: (S.cur && S.cur.type === "user" ? S.cur.name : "") || (member && member.name) || (friend && friend.name) || "" }, { type: "user", id: String(q.owner || "") });
-  const txt = q.text || (q.attach_kind ? "[" + (REPLY_KIND[q.attach_kind] || "Tệp") + "]" + (q.attach_name ? " " + q.attach_name : "") : "");
-  return h("div", { class: "quote", role: "button", tabindex: "0", onclick: () => scrollToMessage(q), onkeydown: (e) => { if (e.key === "Enter") scrollToMessage(q); } }, h("div", { class: "qwho" }, who), h("div", { class: "qtxt" }, txt.slice(0, 160)));
+  const target = findQuotedMsg(q);
+  const txt = q.text || (q.attach_kind ? "[" + (REPLY_KIND[q.attach_kind] || "Tệp") + "]" + (q.attach_name ? " " + q.attach_name : "") : (target ? msgPreview(target) : ""));
+  const thumb = quoteThumbSrc(q, target);
+  const thumbEl = thumb ? h("img", { class: "qthumb", src: thumb, alt: "", loading: "lazy", onerror: (e) => { if (e && e.currentTarget && e.currentTarget.remove) e.currentTarget.remove(); } }) : null;
+  return h("div", { class: "quote" + (thumbEl ? " has-thumb" : ""), role: "button", tabindex: "0", onclick: () => scrollToMessage(q), onkeydown: (e) => { if (e.key === "Enter") scrollToMessage(q); } }, thumbEl, h("div", { class: "qbody" }, h("div", { class: "qwho" }, who), h("div", { class: "qtxt" }, txt.slice(0, 160))));
 }
 // ---- nhắc tên (@) trong nhóm ----
 function personOf(value, row) {
@@ -1644,6 +3969,7 @@ function refreshPeople() {
   if (S.xm && S.xm.key === rowKey(S.cur) && S.xm.refresh) S.xm.refresh();
   const list = $("info").querySelector(".imembers"), scroll = list ? list.scrollTop : 0;
   syncInfo(); const updated = $("info").querySelector(".imembers"); if (updated) updated.scrollTop = scroll;
+  if (typeof refreshReactionSheet === "function") refreshReactionSheet();
   updateMentions();
 }
 function groupMembers() {
@@ -1653,7 +3979,7 @@ const ALL_MENTION = { id: "-1", name: "Tất cả" };    // gắn thẻ mọi ng
 function updateMentions() {
   const box = $("mentions"), ta = $("msg-in"); if (!box) return;
   if (!S.cur || S.cur.type !== "group") { box.hidden = true; return; }
-  const mt = /(^|\s)@([^\s@]*)$/.exec(textBeforeCursor(ta)); if (!mt) { box.hidden = true; return; }
+  const mt = /(^|\s)@([^\s@]*)$/.exec(textBeforeCursor(ta, { maskMentionTags: true })); if (!mt) { box.hidden = true; return; }
   const members = groupMembers(); queueProfiles(members);
   const labelOf = (m) => m.id === ALL_MENTION.id ? ALL_MENTION.name : displayName(m, { type: "user", id: m.id });
   const q = plain(mt[2]);
@@ -1664,12 +3990,285 @@ function updateMentions() {
   put(box, list.map((m) => h("button", { type: "button", role: "option", onmousedown: (e) => e.preventDefault(), onclick: () => pickMention({ ...m, name: labelOf(m) }, tokenLen) }, avatar(m, "sm"), h("span", {}, labelOf(m)))));
   box.hidden = false;
 }
+// Nhắc tên khi GỬI: tên đã chọn từ gợi ý + mọi «@Tên» gõ tay khớp ĐÚNG tên hiển thị của một thành viên nhóm (dữ liệu thật của nhóm,
+// không đoán). Tên dài khớp trước để «@Lan Anh» không bị «@Lan» cướp; mỗi người một lần. Thiếu thẻ thì điện thoại không báo người đó (27/11).
+function autoMentions(text, picked) {
+  const out = [], taken = new Set(), used = [];
+  for (const x of picked || []) {
+    if (!x || !x.uid) continue;
+    const uid = String(x.uid);
+    if (taken.has(uid)) continue;
+    if (Number.isInteger(x.pos) && Number.isInteger(x.len) && x.len > 0 && x.pos >= 0 && x.pos + x.len <= text.length) {
+      out.push({ uid, name: x.name, pos: x.pos, len: x.len });
+      taken.add(uid);
+      used.push([x.pos, x.pos + x.len]);
+    } else if (x.name) {
+      const needle = "@" + x.name, at = text.indexOf(needle);
+      if (at >= 0) {
+        out.push({ uid, name: x.name, pos: at, len: needle.length });
+        taken.add(uid);
+        used.push([at, at + needle.length]);
+      }
+    }
+  }
+  const cands = groupMembers().map((m) => ({ uid: String(m.id), name: displayName(m, { type: "user", id: m.id }) }))
+    .filter((c) => c.name && !taken.has(c.uid)).sort((a, b) => b.name.length - a.name.length);
+  for (const c of cands) {
+    const needle = "@" + c.name; let at = text.indexOf(needle);
+    while (at >= 0) {
+      const end = at + needle.length, next = text.charAt(end);
+      const prev = at > 0 ? text.charAt(at - 1) : "", word = /[\p{L}\p{N}_]/u;
+      const free = !used.some(([a, b]) => at < b && end > a), boundary = (!next || !word.test(next)) && (!prev || !word.test(prev));
+      if (free && boundary) { out.push({ uid: c.uid, name: c.name, pos: at, len: needle.length }); taken.add(c.uid); used.push([at, end]); break; }
+      at = text.indexOf(needle, at + 1);
+    }
+  }
+  // máy chủ (chat.rs::mentions) dò «@Tên» lần lượt từ trái sang ⇒ gửi theo đúng thứ tự xuất hiện trong tin
+  return out.sort((a, b) => a.pos - b.pos);
+}
 function pickMention(m, tokenLen) {
   const ta = $("msg-in"); ta.focus();
-  const sel = window.getSelection(); for (let i = 0; i < tokenLen; i++) sel.modify("extend", "backward", "character");
-  insertPlainTextAtCursor(ta, "@" + m.name + " ");
-  if (!S.mentions.some((x) => x.uid === m.id)) S.mentions.push({ uid: m.id, name: m.name });
+  insertMentionChipAtCursor(ta, m.id, m.name, tokenLen);
+  if (!S.mentions.some((x) => x.uid === String(m.id))) S.mentions.push({ uid: String(m.id), name: m.name });
   $("mentions").hidden = true; autosize();
+}
+
+// ---- tin nhắn nhanh (/ Quick Messages + CRUD đồng bộ Zalo) ----
+function normalizeQuickMessages(data) {
+  const raw = Array.isArray(data)
+    ? data
+    : (data && (Array.isArray(data.items)
+      ? data.items
+      : (data.data && Array.isArray(data.data.items)
+        ? data.data.items
+        : (Array.isArray(data.list) ? data.list : [])))) || [];
+  const out = [];
+  for (const it of raw) {
+    if (!it || typeof it !== "object" || Array.isArray(it)) continue;
+    const id = String(it.id ?? it.itemId ?? it.item_id ?? "");
+    const keyword = String(it.keyword ?? "").trim().replace(/^\/+/, "").trim();
+    const title = String(typeof it.message === "string"
+      ? it.message
+      : ((it.message && (it.message.title ?? it.message.text)) ?? it.title ?? "")).trim();
+    if (keyword && title) out.push({ id, keyword, title });
+  }
+  return out;
+}
+let _qmPending = null;
+let _qmDlgEl = null;
+function closeQuickMsgModal() {
+  if (_qmDlgEl && _qmDlgEl.remove) _qmDlgEl.remove();
+  _qmDlgEl = null;
+}
+async function loadQuickMessages(force) {
+  const uid = S.uid;
+  if (!force && S.quickMsgs !== null && S.quickMsgsUid === uid) return S.quickMsgs;
+  if (!force && _qmPending && _qmPending.uid === uid) return _qmPending.promise;
+  const promise = (async () => {
+    try {
+      const data = await svcRead("get_quick_message");
+      if (S.uid !== uid) return [];
+      S.quickMsgs = normalizeQuickMessages(data);
+      S.quickMsgsUid = uid;
+      S.quickMsgsErr = "";
+      return S.quickMsgs;
+    } catch (e) {
+      if (S.uid === uid) {
+        S.quickMsgsErr = (e && e.message) || String(e);
+        if (S.quickMsgs === null) S.quickMsgs = [];
+        return S.quickMsgs;
+      }
+      return [];
+    } finally {
+      if (_qmPending && _qmPending.promise === promise) _qmPending = null;
+    }
+  })();
+  _qmPending = { uid, promise };
+  return promise;
+}
+function matchedQuickMsgs(rawQuery) {
+  const q = plain((rawQuery || "").replace(/^\/+/, "").trim());
+  return (S.quickMsgs || []).filter((x) => !q || plain(x.keyword).includes(q) || plain(x.title).includes(q)).slice(0, 8);
+}
+function updateQuickMsgSuggest() {
+  const box = $("quick-msgs"), ta = $("msg-in"); if (!box || !ta) return;
+  if (!S.cur) { box.hidden = true; return; }
+  const before = typeof window.getSelection === "function" ? textBeforeCursor(ta) : String(ta.textContent || "");
+  const mt = /^\/([^\s/]*)$/.exec(before);
+  if (!mt) { box.hidden = true; return; }
+  if (S.quickMsgs === null || S.quickMsgsUid !== S.uid) {
+    loadQuickMessages(false).then(() => { if ($("quick-msgs")) updateQuickMsgSuggest(); });
+  }
+  const list = matchedQuickMsgs(mt[1]);
+  S.qmIdx = Math.max(0, Math.min(S.qmIdx || 0, Math.max(0, list.length - 1)));
+  box._items = list;
+  box._tokenLen = mt[0].length;
+  const rows = list.length
+    ? list.map((item, i) => h("button", {
+      type: "button",
+      class: "qm-item" + (i === S.qmIdx ? " active" : ""),
+      role: "option",
+      "aria-selected": String(i === S.qmIdx),
+      onmousedown: (e) => e.preventDefault(),
+      onclick: () => pickQuickMessage(item, mt[0].length),
+    }, h("span", { class: "qm-kw" }, "/" + item.keyword), h("span", { class: "qm-txt" }, item.title)))
+    : [h("div", { class: "qm-empty" }, S.quickMsgsErr ? ("Lỗi tải tin nhắn nhanh: " + S.quickMsgsErr) : "Chưa có tin nhắn nhanh phù hợp")];
+  rows.push(h("button", {
+    type: "button",
+    class: "qm-foot",
+    onmousedown: (e) => e.preventDefault(),
+    onclick: () => { box.hidden = true; openQuickMsgModal(); },
+  }, "Quản lý tin nhắn nhanh…"));
+  put(box, ...rows);
+  box.hidden = false;
+}
+function pickQuickMessage(item, tokenLen) {
+  const ta = $("msg-in"); if (!ta || !item) return;
+  ta.focus();
+  const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+  if (sel && typeof sel.modify === "function" && typeof document.execCommand === "function") {
+    for (let i = 0; i < (tokenLen || 0); i++) sel.modify("extend", "backward", "character");
+    insertPlainTextAtCursor(ta, item.title);
+  } else {
+    const cur = String(ta.textContent || "");
+    const next = tokenLen > 0 && cur.startsWith("/") ? item.title + cur.slice(tokenLen) : (cur + item.title);
+    ta.textContent = next;
+    if (ta.classList && typeof ta.classList.toggle === "function") ta.classList.toggle("is-empty", !next.trim());
+  }
+  const box = $("quick-msgs"); if (box) box.hidden = true;
+  S.qmIdx = 0;
+  autosize();
+}
+async function saveQuickMessage(payload) {
+  const { id, keyword, title } = payload || {};
+  const kw = String(keyword || "").trim().replace(/^\/+/, "").trim();
+  const msg = String(title || "").trim();
+  if (!kw || !msg) throw new Error("Cần nhập cả từ khóa và nội dung.");
+  if (id) await svcRead("update_quick_message", { item_id: String(id), keyword: kw, title: msg });
+  else await svcRead("add_quick_message", { keyword: kw, title: msg });
+  return loadQuickMessages(true);
+}
+async function deleteQuickMessage(itemId) {
+  await svcRead("remove_quick_message", { item_ids: String(itemId) });
+  return loadQuickMessages(true);
+}
+async function openQuickMsgModal() {
+  closeQuickMsgModal();
+  const old = document.getElementById("qm-dlg"); if (old && old.remove) old.remove();
+  let editId = "";
+  const kwIn = h("input", { type: "text", placeholder: "Từ khóa (vd: stk, chao…)", "aria-label": "Từ khóa tin nhắn nhanh" });
+  const msgIn = h("textarea", { rows: 3, placeholder: "Nội dung tin nhắn nhanh…", "aria-label": "Nội dung tin nhắn nhanh" });
+  const errEl = h("div", { class: "notice bad", hidden: true });
+  const saveBtn = h("button", { class: "btn primary", type: "submit" }, "Thêm");
+  const cancelBtn = h("button", { class: "btn", type: "button", hidden: true }, "Hủy sửa");
+  const listBox = h("div", { class: "qm-list" }, h("div", { class: "qm-empty" }, "Đang tải…"));
+  const resetForm = () => {
+    editId = "";
+    kwIn.value = "";
+    msgIn.value = "";
+    saveBtn.textContent = "Thêm";
+    cancelBtn.hidden = true;
+    errEl.hidden = true;
+    errEl.textContent = "";
+  };
+  cancelBtn.addEventListener("click", resetForm);
+  const drawList = () => {
+    if (S.quickMsgsErr && !(S.quickMsgs && S.quickMsgs.length)) {
+      put(listBox, h("div", { class: "qm-empty" }, "Lỗi tải tin nhắn nhanh: " + S.quickMsgsErr));
+      return;
+    }
+    const items = S.quickMsgs || [];
+    if (!items.length) {
+      put(listBox, h("div", { class: "qm-empty" }, "Chưa có tin nhắn nhanh nào."));
+      return;
+    }
+    put(listBox, items.map((item) => h("div", { class: "qm-row" },
+      h("div", { class: "qm-row-main" },
+        h("div", { class: "qm-kw" }, "/" + item.keyword),
+        h("div", { class: "qm-txt" }, item.title)),
+      h("div", { class: "qm-acts" },
+        h("button", {
+          type: "button",
+          class: "btn sm",
+          onclick: () => {
+            if (!S.cur) return toast("Hãy mở một cuộc trò chuyện trước.");
+            closeQuickMsgModal();
+            pickQuickMessage(item, 0);
+          },
+        }, "Chèn"),
+        h("button", {
+          type: "button",
+          class: "btn sm",
+          onclick: () => {
+            editId = item.id;
+            kwIn.value = item.keyword;
+            msgIn.value = item.title;
+            saveBtn.textContent = "Lưu";
+            cancelBtn.hidden = false;
+            errEl.hidden = true;
+            kwIn.focus();
+          },
+        }, "Sửa"),
+        h("button", {
+          type: "button",
+          class: "btn sm",
+          onclick: async () => {
+            if (!confirm("Xóa tin nhắn nhanh /" + item.keyword + "?")) return;
+            errEl.hidden = true;
+            try {
+              await deleteQuickMessage(item.id);
+              if (dlg.isConnected === false) return;
+              if (editId === item.id) resetForm();
+              drawList();
+              toast("Đã xóa tin nhắn nhanh");
+            } catch (e) {
+              if (dlg.isConnected === false) return;
+              errEl.textContent = (e && e.message) || String(e);
+              errEl.hidden = false;
+            }
+          },
+        }, "Xóa")))));
+  };
+  const form = h("form", { class: "qm-form" },
+    kwIn,
+    msgIn,
+    errEl,
+    h("div", { class: "qm-form-acts" }, saveBtn, cancelBtn));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    errEl.hidden = true;
+    saveBtn.disabled = true;
+    try {
+      const wasEdit = !!editId;
+      await saveQuickMessage({ id: editId, keyword: kwIn.value, title: msgIn.value });
+      if (dlg.isConnected === false) return;
+      resetForm();
+      drawList();
+      toast(wasEdit ? "Đã cập nhật tin nhắn nhanh" : "Đã thêm tin nhắn nhanh");
+    } catch (err) {
+      if (dlg.isConnected === false) return;
+      errEl.textContent = (err && err.message) || String(err);
+      errEl.hidden = false;
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+  const dlg = h("div", {
+    class: "fwd-dlg",
+    id: "qm-dlg",
+    role: "dialog",
+    "aria-label": "Tin nhắn nhanh",
+    onclick: (e) => { if (e.target === dlg) closeQuickMsgModal(); },
+  }, h("div", { class: "fwd-box qm-box" },
+    h("div", { class: "fwd-t" }, "Tin nhắn nhanh"),
+    form,
+    listBox,
+    h("button", { class: "link", type: "button", onclick: closeQuickMsgModal }, "Đóng")));
+  _qmDlgEl = dlg;
+  document.body.append(dlg);
+  await loadQuickMessages(true);
+  if (dlg.isConnected === false || _qmDlgEl !== dlg) return;
+  drawList();
 }
 function imageDims(file) {
   return new Promise((resolve) => {
@@ -1683,12 +4282,20 @@ function stageFiles(files) {
   if (!S.cur) return toast("Hãy mở một cuộc trò chuyện trước.");
   S.pending = S.pending.concat([...files]).slice(0, 20); renderTray(); updateSendButtons(); $("msg-in").focus();
 }
+let trayUrls = [];
 function renderTray() {
   const tray = $("attach-tray"); if (!tray) return;
+  for (const u of trayUrls) { try { URL.revokeObjectURL(u); } catch (e) {} }
+  trayUrls = [];
   tray.hidden = !S.pending.length;
-  put(tray, S.pending.map((f, i) => h("div", { class: "tray-item" },
-    PHOTO.test(f.type) || /^image\//.test(f.type) ? h("img", { src: URL.createObjectURL(f), alt: f.name }) : (isVideoFile(f) ? h("video", { src: URL.createObjectURL(f), muted: true, playsinline: true, preload: "metadata" }) : h("span", { class: "tray-file" }, svg("file"), h("span", {}, f.name.slice(0, 18)))),
-    h("button", { class: "tray-x", type: "button", "aria-label": "Bỏ " + f.name, onclick: () => { S.pending.splice(i, 1); renderTray(); updateSendButtons(); } }, "✕"))),
+  put(tray, S.pending.map((f, i) => {
+    let media = null;
+    if (PHOTO.test(f.type) || /^image\//.test(f.type)) { const u = URL.createObjectURL(f); trayUrls.push(u); media = h("img", { src: u, alt: f.name }); }
+    else if (isVideoFile(f)) { const u = URL.createObjectURL(f); trayUrls.push(u); media = h("video", { src: u, muted: true, playsinline: true, preload: "metadata" }); }
+    else media = h("span", { class: "tray-file" }, svg("file"), h("span", {}, f.name.slice(0, 18)));
+    return h("div", { class: "tray-item" }, media,
+      h("button", { class: "tray-x", type: "button", "aria-label": "Bỏ " + f.name, onclick: () => { S.pending.splice(i, 1); renderTray(); updateSendButtons(); } }, "✕"));
+  }),
     S.pending.length ? h("div", { class: "tray-hint" }, S.pending.length + " tệp · gõ chú thích rồi bấm Gửi") : null);
 }
 // Gửi: nhiều ảnh (không phải GIF) gắn chung một nhóm để bên nhận thấy thành MỘT album; ảnh đơn kèm chú thích thì chú thích đi cùng ảnh
@@ -1718,7 +4325,7 @@ async function sendFiles(files, caption) {
     if (r.error) { setNotice("Không gửi được “" + f.name + "”: " + r.error, true); continue; }
     ok++;
     if (r.message) {
-      if (photo || video) r.message.localUrl = URL.createObjectURL(f);
+      if ((photo || video) && S.cur === cur) r.message.localUrl = URL.createObjectURL(f);
       touchConv(tt, cur.id, r.message, { open: S.cur === cur });
       if (S.cur === cur) { mergeMsgs([r.message], cur); S.stick = true; renderMsgs(); }
       renderList();
@@ -1727,36 +4334,77 @@ async function sendFiles(files, caption) {
   if (caption && !single && !singleVideo && ok && S.cur === cur) await sendRaw(caption);
   if (ok) { setNotice(""); toast("Đã gửi " + ok + " tệp."); } else $("toast").hidden = true;
 }
+let recStarting = false, cancelRecFn = null;
+function cancelRecord() { if (cancelRecFn) cancelRecFn(); }
 async function toggleRecord() {
   const btn = $("btn-rec");
-  if (S.rec) { S.rec.stop(); return; }
+  if (S.rec) { try { S.rec.stop(); } catch (e) { cancelRecord(); } return; }
+  if (recStarting) return;
   if (micInsecure()) return toast(micBlockedMsg(), 9000);
+  if (!window.MediaRecorder) return toast("Trình duyệt không hỗ trợ ghi âm.", 5000);
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return toast(micBlockedMsg(), 5000);
-  let stream; try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { return toast("Không mở được micro: " + (e.message || e), 5000); }
-  const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
-  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined), chunks = []; let cancelled = false; const started = Date.now();
-  const bar = h("div", { class: "recbar" }, h("span", { class: "rdot" }), h("span", { id: "rec-t" }, "00:00"), h("span", { style: "flex:1" }), h("button", { class: "link", type: "button", style: "color:inherit", onclick: () => { cancelled = true; rec.stop(); } }, "Huỷ"));
-  const timer = setInterval(() => { const t = $("rec-t"); if (t) t.textContent = fmtDur((Date.now() - started) / 1000); }, 500);
-  $("msg-in").hidden = true; $("msg-in").after(bar); btn.replaceChildren(svg("stop")); btn.setAttribute("aria-label", "Dừng và gửi");
-  rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-  rec.onstop = async () => {
-    clearInterval(timer); stream.getTracks().forEach((t) => t.stop()); bar.remove(); $("msg-in").hidden = false;
-    btn.replaceChildren(svg("mic")); btn.setAttribute("aria-label", "Ghi âm tin nhắn thoại"); S.rec = null;
-    const cur = S.cur; if (cancelled || !chunks.length || !cur) return;
-    const tt = cur.type === "group" ? "group" : "user";
-    const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" }), form = new FormData();
-    form.append("type", tt); form.append("file", new File([blob], "voice." + (blob.type.includes("mp4") ? "mp4" : "webm"), { type: blob.type }));
-    toast("Đang chuyển sang AAC và gửi…", 60000);
-    const r = await apiForm("/api/thread/" + encodeURIComponent(cur.id) + "/sendvoice", form, 180000);
-    if (r.error) return setNotice("Lỗi gửi tin nhắn thoại: " + r.error, true);
-    $("toast").hidden = true; setNotice("");
-    if (r.message) {
-      touchConv(tt, cur.id, r.message, { open: S.cur === cur });
-      if (S.cur === cur) { mergeMsgs([r.message], cur); S.stick = true; renderMsgs(); }
-      renderList();
+  const recCur = S.cur;
+  if (!recCur) return toast("Hãy mở một cuộc trò chuyện trước.");
+  recStarting = true;
+  let stream = null, timer = null, bar = null, startedRec = false;
+  try {
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (e) { return toast("Không mở được micro: " + ((e && e.message) || e), 5000); }
+    if (!S.cur || rowKey(S.cur) !== rowKey(recCur)) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
     }
-  };
-  S.rec = rec; rec.start();
+    const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((m) => MediaRecorder.isTypeSupported(m));
+    const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined), chunks = []; let cancelled = false; const started = Date.now();
+    bar = h("div", { class: "recbar" }, h("span", { class: "rdot" }), h("span", { id: "rec-t" }, "00:00"), h("span", { style: "flex:1" }), h("button", { class: "link", type: "button", style: "color:inherit", onclick: () => { cancelled = true; rec.stop(); } }, "Huỷ"));
+    timer = setInterval(() => { const t = $("rec-t"); if (t) t.textContent = fmtDur((Date.now() - started) / 1000); }, 500);
+    $("msg-in").hidden = true; $("msg-in").after(bar); btn.replaceChildren(svg("stop")); btn.setAttribute("aria-label", "Dừng và gửi");
+    const cleanupUi = () => {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (bar) bar.remove();
+      $("msg-in").hidden = false;
+      btn.replaceChildren(svg("mic")); btn.setAttribute("aria-label", "Ghi âm tin nhắn thoại");
+      if (S.rec === rec) S.rec = null;
+      cancelRecFn = null;
+    };
+    cancelRecFn = () => { cancelled = true; try { rec.stop(); } catch (e) { cleanupUi(); } };
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onerror = () => { cancelled = true; cleanupUi(); toast("Lỗi khi ghi âm.", 4000); };
+    rec.onstop = async () => {
+      cleanupUi();
+      if (cancelled || !chunks.length || !recCur) return;
+      const tt = recCur.type === "group" ? "group" : "user";
+      const recMime = rec.mimeType || mime || (chunks[0] && chunks[0].type) || "audio/webm";
+      const blob = new Blob(chunks, { type: recMime }), form = new FormData();
+      form.append("type", tt); form.append("file", new File([blob], "voice." + (blob.type.includes("mp4") ? "mp4" : "webm"), { type: blob.type }));
+      toast("Đang chuyển sang AAC và gửi…", 60000);
+      const r = await apiForm("/api/thread/" + encodeURIComponent(recCur.id) + "/sendvoice", form, 180000);
+      if (r.error) { if (S.cur && rowKey(S.cur) === rowKey(recCur)) setNotice("Lỗi gửi tin nhắn thoại: " + r.error, true); return; }
+      $("toast").hidden = true;
+      if (S.cur && rowKey(S.cur) === rowKey(recCur)) setNotice("");
+      if (r.message) {
+        touchConv(tt, recCur.id, r.message, { open: Boolean(S.cur && rowKey(S.cur) === rowKey(recCur)) });
+        if (S.cur && rowKey(S.cur) === rowKey(recCur)) { mergeMsgs([r.message], recCur); S.stick = true; renderMsgs(); }
+        renderList();
+      }
+    };
+    S.rec = rec;
+    rec.start();
+    startedRec = true;
+  } catch (e) {
+    if (!startedRec) {
+      if (timer) clearInterval(timer);
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (bar) bar.remove();
+      $("msg-in").hidden = false;
+      btn.replaceChildren(svg("mic")); btn.setAttribute("aria-label", "Ghi âm tin nhắn thoại");
+      S.rec = null; cancelRecFn = null;
+      toast("Không ghi âm được: " + ((e && e.message) || e), 5000);
+    }
+  } finally {
+    recStarting = false;
+  }
 }
 // Bảng emoji đầy đủ (emoji.js dùng chung với Tele): tìm kiếm, nhóm, dùng gần đây; chọn nhiều emoji liên tiếp, bấm ra ngoài hoặc Esc để đóng.
 function insertAtCursor(text) { insertPlainTextAtCursor($("msg-in"), text); }
@@ -1775,10 +4423,15 @@ async function loadStickers(grid, url) {
   if (r.error) return grid.replaceChildren(h("p", { class: "snote" }, "Không tải được nhãn dán: " + r.error));
   const items = r.items || [];
   if (!items.length) return grid.replaceChildren(h("p", { class: "snote" }, "Không có nhãn dán nào."));
-  grid.replaceChildren(...items.map((it) => h("button", { type: "button", title: it.text || "Nhãn dán", "aria-label": it.text || "Nhãn dán", onclick: () => sendSticker(it) }, h("img", { src: it.url, alt: it.text || "", loading: "lazy" }))));
+  grid.replaceChildren(...items.map((it) => {
+    const spec = cacheStickerItem(it) || stickerSpecFromObj(it);
+    return h("button", { type: "button", title: it.text || "Nhãn dán", "aria-label": it.text || "Nhãn dán", onclick: () => sendSticker(it) },
+      createStickerVisual(spec, { picker: true, alt: it.text || "", fallbackText: it.text || "Nhãn dán" }));
+  }));
 }
 async function sendSticker(it) {
   if (!S.cur) return toast("Hãy mở một cuộc trò chuyện trước.");
+  cacheStickerItem(it);
   closeStickers();
   const r = await api("/api/svc/send_sticker", "POST", { thread_id: S.cur.id, type: typeParam(), sticker_id: it.id, cate_id: it.cate_id, sticker_type: it.type });
   if (r.error) return setNotice("Lỗi gửi nhãn dán: " + r.error, true);
@@ -1798,18 +4451,158 @@ function toggleStickers() {
 function syncInfo() {
   const app = $("app"), phone = root.dataset.bp === "phone";
   if (!S.cur || S.tab !== "chats" || !phone) S.infoPage = false;
-  const on = S.info && S.tab === "chats" && !!S.cur && root.dataset.bp === "wide", page = !!S.infoPage;
+  const on = S.info && S.tab === "chats" && !!S.cur && root.dataset.bp !== "phone", page = !!S.infoPage;
   app.dataset.info = on ? "on" : page ? "page" : "off"; $("btn-info").setAttribute("aria-pressed", String(phone ? page : !!S.info));
   if (on || page) renderInfo();
 }
-function closeInfoPage() { S.infoPage = false; syncInfo(); }
+function closeInfoPage() { S.infoPage = false; S.info = false; syncInfo(); }
 function infoSection(title, ...body) { return h("section", { class: "isec" }, h("h4", {}, title), ...body); }
+function extractSafeLinks(text) {
+  const s = String(text || "");
+  const out = [];
+  const matches = s.match(URL_RE);
+  if (!matches) return out;
+  for (let raw of matches) {
+    raw = raw.replace(/[.,;!?]+$/, "");
+    while (raw.endsWith(")")) {
+      const open = (raw.match(/\(/g) || []).length;
+      const close = (raw.match(/\)/g) || []).length;
+      if (close > open) raw = raw.slice(0, -1).replace(/[.,;!?]+$/, "");
+      else break;
+    }
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      out.push({ url: raw, host: parsed.hostname.replace(/^www\./, "") });
+    } catch (e) { /* bỏ URL không hợp lệ */ }
+  }
+  return out;
+}
+function collectThreadMedia(msgs) {
+  const media = [], files = [], links = [], seenLinks = new Set();
+  for (let i = (msgs || []).length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (!m || S.deleted.has(m._id) || S.recalled.has(m._id) || m.kind === "system") continue;
+    const imgUrl = safeMediaHref(photoSrc(m) || m.file_url || m.thumb_url);
+    if (isImageMsg(m) && imgUrl) {
+      media.push({
+        kind: "photo",
+        id: m._id,
+        src: imgUrl,
+        thumb: safeMediaHref(photoSrc(m) || m.thumb_url || m.file_url) || imgUrl,
+        name: m.file_name || "Ảnh",
+        msg: m,
+      });
+    } else if (isVideoMsg(m) && (mediaSrc(m) || m.file_url || m.thumb_url || (m.raw && m.raw.content && m.raw.content.thumb))) {
+      const rawVThumb = m.thumb_url || (m.raw && m.raw.content && m.raw.content.thumb) || "";
+      media.push({
+        kind: "video",
+        id: m._id,
+        src: safeMediaHref(mediaSrc(m) || m.file_url || ""),
+        thumb: safeMediaHref(rawVThumb ? ((m._id && msgHasThread(m)) ? viewUrl(m, true) : rawVThumb) : ""),
+        name: m.file_name || "Video",
+        msg: m,
+      });
+    } else if (m.kind === "file") {
+      const rec = fileRecOf(m), dl = rec && rec.status === "downloaded";
+      const name = (rec && rec.file_name) || m.file_name || m.text || "Tệp";
+      const size = m.file_size || (rec && rec.size_bytes) || 0;
+      const dot = name.lastIndexOf(".");
+      const rawExt = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).replace(/[^a-zA-Z0-9]/g, "").toUpperCase() : "";
+      const ext = rawExt ? rawExt.slice(0, 5) : "FILE";
+      const href = safeMediaHref(dl ? downloadUrl(m) : (mediaSrc(m) || m.file_url || ""));
+      files.push({ id: m._id, name, size, ext, href, download: !!dl, time: fmtDT(m._t), msg: m });
+    }
+    if (m.text) {
+      const isText = (m.kind || "text") === "text";
+      for (const lk of extractSafeLinks(m.text)) {
+        if (!isText && m.file_url && lk.url === m.file_url) continue;
+        if (seenLinks.has(lk.url)) continue;
+        seenLinks.add(lk.url);
+        links.push({ url: lk.url, host: lk.host, title: m.text || lk.url, time: fmtDT(m._t), msgId: m._id });
+      }
+    }
+  }
+  return { media, files, links };
+}
+function renderInfoArchive(row) {
+  const arch = collectThreadMedia(S.msgs);
+  const tab = ["media", "files", "links"].includes(S.infoMediaTab) ? S.infoMediaTab : "media";
+  const tabs = h("div", { class: "info-mtabs", role: "tablist" },
+    h("button", { class: "info-mtab" + (tab === "media" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "media"), onclick: () => { S.infoMediaTab = "media"; S.infoMediaAll = false; renderInfo(); } }, "Ảnh/Video (" + arch.media.length + ")"),
+    h("button", { class: "info-mtab" + (tab === "files" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "files"), onclick: () => { S.infoMediaTab = "files"; S.infoMediaAll = false; renderInfo(); } }, "Tệp (" + arch.files.length + ")"),
+    h("button", { class: "info-mtab" + (tab === "links" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "links"), onclick: () => { S.infoMediaTab = "links"; S.infoMediaAll = false; renderInfo(); } }, "Link (" + arch.links.length + ")"));
+  const jump = (id) => {
+    if (S.infoPage) { S.infoPage = false; syncInfo(); }
+    scrollToMessage({ global_msg_id: id });
+  };
+  let body = null, total = 0, defLimit = 8;
+  if (tab === "media") {
+    total = arch.media.length;
+    defLimit = 8;
+    const shown = S.infoMediaAll ? arch.media : arch.media.slice(0, defLimit);
+    body = shown.length ? h("div", { class: "igrid" }, shown.map((item) => {
+      if (item.kind === "photo") {
+        return h("a", {
+          href: item.src || item.thumb || "#",
+          target: "_blank",
+          rel: "noopener",
+          title: item.name || "Ảnh",
+          onclick: (e) => openPhotoFromClick(e, item.msg),
+        }, h("img", { src: item.thumb || item.src, alt: item.name || "Ảnh", loading: "lazy" }));
+      }
+      return h("button", {
+        class: "vid-tile",
+        type: "button",
+        title: item.name || "Video",
+        "aria-label": "Video: " + (item.name || "Video"),
+        onclick: () => {
+          if (item.id && S.msgs.some((m) => m._id === item.id)) jump(item.id);
+          else if (item.src) window.open(item.src, "_blank", "noopener,noreferrer");
+        },
+      }, item.thumb ? h("img", { src: item.thumb, alt: item.name || "Video", loading: "lazy" }) : h("span", { class: "vid-ph" }, svg("video")), h("span", { class: "vid-badge", "aria-hidden": "true" }, "▶"));
+    })) : h("p", { class: "inote" }, "Chưa có ảnh/video nào được tải trong cuộc trò chuyện này.");
+  } else if (tab === "files") {
+    total = arch.files.length;
+    defLimit = 6;
+    const shown = S.infoMediaAll ? arch.files : arch.files.slice(0, defLimit);
+    body = shown.length ? h("div", { class: "imembers" }, shown.map((item) => {
+      const linkProps = item.href
+        ? (item.download
+          ? { class: "ifile-a", href: item.href, download: item.name, title: item.name }
+          : { class: "ifile-a", href: item.href, target: "_blank", rel: "noopener noreferrer", title: item.name })
+        : null;
+      return h("div", { class: "imember ifile-row" },
+        h("span", { class: "fext" }, item.ext),
+        h("div", { class: "ifile-main" },
+          linkProps ? h("a", linkProps, item.name) : h("span", { class: "ifile-name" }, item.name),
+          h("div", { class: "inote" }, [fmtSize(item.size), item.time].filter(Boolean).join(" · "))),
+        item.id ? h("button", { class: "btn sm", type: "button", title: "Đi tới tin nhắn", onclick: () => jump(item.id) }, "Xem") : null);
+    })) : h("p", { class: "inote" }, "Chưa có tệp nào.");
+  } else {
+    total = arch.links.length;
+    defLimit = 6;
+    const shown = S.infoMediaAll ? arch.links : arch.links.slice(0, defLimit);
+    body = shown.length ? h("div", { class: "imembers" }, shown.map((item) => h("div", { class: "imember link-row" },
+      h("div", { class: "link-main" },
+        h("div", { class: "ldom" }, item.host),
+        h("a", { class: "link-url", href: item.url, target: "_blank", rel: "noopener noreferrer" }, item.url),
+        item.time ? h("div", { class: "inote" }, item.time) : null),
+      item.msgId ? h("button", { class: "btn sm", type: "button", title: "Đi tới tin nhắn", onclick: () => jump(item.msgId) }, "Xem") : null))) : h("p", { class: "inote" }, "Chưa có liên kết nào.");
+  }
+  const toggleBtn = total > defLimit
+    ? h("button", { class: "btn sm info-more-btn", type: "button", onclick: () => { S.infoMediaAll = !S.infoMediaAll; renderInfo(); } }, S.infoMediaAll ? "Thu gọn" : "Xem tất cả (" + total + ")")
+    : null;
+  const moreHistBtn = S.hasMore
+    ? h("button", { class: "btn sm info-more-btn", type: "button", disabled: !!S.loadingMore, onclick: () => loadMoreHistory().then(() => { if (S.cur === row) syncInfo(); }) }, S.loadingMore ? "Đang tải…" : "Tải thêm tin cũ…")
+    : null;
+  const foot = (toggleBtn || moreHistBtn) ? h("div", { class: "info-arch-foot" }, toggleBtn, moreHistBtn) : null;
+  return h("section", { class: "isec info-arch" }, tabs, body, foot);
+}
 function renderInfo() {
   const row = S.cur, box = $("info"), isGroup = row.type === "group", c = S.conv[rowKey(row)] || {};
   const members = memberRows(row);
   if (isGroup) queueProfiles(members);
-  const photos = S.msgs.filter((m) => m.kind === "photo" && (photoSrc(m) || m.thumb_url)).slice(-8).reverse();
-  const files = S.msgs.filter((m) => m.kind === "file").slice(-6).reverse();
   if (isGroup && S.infoSub === "gsettings" && S.infoSubKey === rowKey(row)) {          // trang «Cài đặt nhóm» (như Ralo di động)
     return put(box, h("div", { class: "info-h sub" }, h("button", { class: "btn sm", type: "button", onclick: () => { S.infoSub = null; syncInfo(); } }, "← Quay lại"), h("span", {}, "Cài đặt nhóm")), infoGroupSettings(row));
   }
@@ -1827,8 +4620,7 @@ function renderInfo() {
         h("button", { class: "iact", type: "button", disabled: !!S.calls.active, onclick: () => startCall(true) }, h("span", { class: "c" }, svg("video")), isGroup ? "Gọi video nhóm" : "Gọi video"),
         h("button", { class: "iact", type: "button", onclick: () => setTab("services") }, h("span", { class: "c" }, svg("grid")), "Dịch vụ")), ex.top),
     isGroup ? infoSection("Thành viên (" + (row.member_count || members.length) + ")", members.length ? h("div", { class: "imembers" }, members.map((m) => h("div", { class: "imember" }, avatar(m, "sm"), h("span", {}, displayName(m, { type: "user", id: m.id }))))) : h("p", { class: "inote" }, "Chưa tải được danh sách thành viên.")) : null,
-    infoSection("Ảnh/Video", photos.length ? h("div", { class: "igrid" }, photos.map((m) => h("a", { href: photoSrc(m) || m.file_url, target: "_blank", rel: "noopener" }, h("img", { src: photoSrc(m) || m.thumb_url, alt: m.file_name || "Ảnh", loading: "lazy" })))) : h("p", { class: "inote" }, "Chưa có ảnh nào được tải trong cuộc trò chuyện này.")),
-    infoSection("Tệp", files.length ? h("div", { class: "imembers" }, files.map((m) => h("div", { class: "imember" }, svg("file"), h("span", { style: "flex:1;min-width:0;overflow-wrap:anywhere" }, m.file_name || m.text || "Tệp"), h("span", { class: "inote" }, fmtSize(m.file_size))))) : h("p", { class: "inote" }, "Chưa có tệp nào.")),
+    renderInfoArchive(row),
     ex.rest);
 }
 
@@ -1850,7 +4642,7 @@ const settled = (p) => (p.status === "fulfilled" ? p.value : null);
 function resetInfoCache() { S.xi = null; S.xs = null; S.xm = null; }
 // Chạy một thao tác ghi: hỏi xác nhận (nếu có), báo kết quả, xoá bộ nhớ đệm rồi vẽ lại. Trả true nếu thành công.
 async function infoAct(label, fn, confirmText) {
-  if (confirmText && !confirm(confirmText)) return false;
+  if (confirmText && !(await uiConfirm(confirmText))) return false;
   try { await fn(); toast(label); resetInfoCache(); syncInfo(); return true; }
   catch (e) { toast("Không làm được: " + (e && e.message || e), 6000); return false; }
 }
@@ -1934,8 +4726,8 @@ async function showProfile(row, x) {
     if (S.xi === x) x.rest.prepend(h("div", { class: "isec" }, h("h4", {}, "Trang cá nhân", h("button", { class: "btn sm", type: "button", onclick: (e) => e.currentTarget.closest(".isec").remove() }, "Đóng")), h("dl", { class: "kv" }, kv.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, String(v))]))));
   } catch (e) { toast("Không đọc được hồ sơ: " + (e && e.message || e), 5000); }
 }
-function makeGroupWith(row) {
-  const name = prompt("Tên nhóm mới (gồm bạn và " + displayName(row) + "):", ""); if (!name || !name.trim()) return;
+async function makeGroupWith(row) {
+  const name = await uiPrompt("Tên nhóm mới (gồm bạn và " + displayName(row) + "):", ""); if (!name || !name.trim()) return;
   infoAct("Đã tạo nhóm " + name.trim(), () => svcRead("create_group", { name: name.trim(), member_ids: row.id }));
 }
 // Đọc thông tin nhóm một lần rồi dùng chung cho hai trang phụ (Cài đặt nhóm / Quản lý thành viên).
@@ -1969,7 +4761,7 @@ function infoGroupSettings(row) {
         owner ? h("div", { class: "irow" }, h("select", { id: "gs-owner", "aria-label": "Chọn trưởng nhóm mới" }, [h("option", { value: "" }, "Chuyển quyền trưởng nhóm cho…"), ...ids.filter((id) => id !== me).map((id) => h("option", { value: id }, nameOf(id)))]),
           h("button", { class: "btn sm danger", type: "button", onclick: () => { const v = document.getElementById("gs-owner").value; if (!v) return toast("Hãy chọn người nhận quyền."); infoAct("Đã chuyển quyền trưởng nhóm", () => svcOn(row, "change_group_owner", { member_id: v }), "Chuyển quyền trưởng nhóm cho " + nameOf(v) + "? Bạn sẽ không còn là trưởng nhóm."); } }, "Chuyển")) : null),
       h("div", { class: "isec" }, h("h4", {}, "Quyền của thành viên"), GROUP_PERM.map(([k, t]) => selRow(t, [["Tất cả mọi người", 0], ["Chỉ trưởng và phó nhóm", 1]], Number(st[k] || 0), off, (v) => setKey(k, v)))),
-      owner ? h("div", { class: "isec" }, btnRow("Giải tán nhóm", () => { if (prompt("Giải tán nhóm là xóa nhóm với TẤT CẢ thành viên, không hoàn tác. Gõ đúng tên nhóm để xác nhận:") === (info.name || row.name)) infoAct("Đã giải tán nhóm", () => svcOn(row, "disperse_group")); else toast("Tên nhóm không khớp, đã hủy."); }, "red")) : null);
+      owner ? h("div", { class: "isec" }, btnRow("Giải tán nhóm", async () => { if ((await uiPrompt("Giải tán nhóm là xóa nhóm với TẤT CẢ thành viên, không hoàn tác. Gõ đúng tên nhóm để xác nhận:")) === (info.name || row.name)) infoAct("Đã giải tán nhóm", () => svcOn(row, "disperse_group")); else toast("Tên nhóm không khớp, đã hủy."); }, "red")) : null);
   });
 }
 // Trang «Quản lý thành viên» (như Ralo di động): ba thẻ Tất cả / Trưởng và phó nhóm / Đã chặn, duyệt thành viên, vai trò từng người, thêm/mời ra/chặn/phó nhóm.
@@ -2038,7 +4830,15 @@ function callDevCleanChoice(c) {          // chỉ nhận đúng dạng {mode, v
   return { mode, value: mode === "url" || mode === "ha" ? value : "" };
 }
 async function loadHaDevices() { try { const r = await api("/api/settings/ha_devices"); S.haDev = (r && r.devices) || { mic: [], speaker: [], camera: [] }; } catch (e) { S.haDev = S.haDev || { mic: [], speaker: [], camera: [] }; } return S.haDev; }
+function macDefaultChoices(video) {
+  return {
+    mic: { mode: "browser", value: "" },
+    speaker: { mode: "browser", value: "" },
+    camera: { mode: video ? "browser" : "off", value: "" },
+  };
+}
 function pickCallDevices(video, incoming) {          // Promise<{mic,speaker,camera,remember}|null>; null = huỷ. incoming = tự bấm NGHE trên app: người nghe quyết định, không có «Theo automation» (có «Không nối thiết bị»)
+  if (isMacDesktop()) return Promise.resolve(macDefaultChoices(video));
   return new Promise((resolve) => {
     const saved = callDevSaved(incoming), cat = S.haDev || { mic: [], speaker: [], camera: [] }, rows = [], kinds = CALLDEV_KINDS.filter(([k]) => k !== "camera" || video);
     for (const [k, label] of kinds) {
@@ -2101,13 +4901,17 @@ async function startCall(video) {
   const row = S.cur; if (!row || S.calls.active || S.dialing) return;      // S.dialing: bấm Gọi lần hai khi yêu cầu đầu chưa về → trước đây gọi chồng hai cuộc
   S.dialing = true;
   try {
-    const saved = callDevSaved();
     let choices = null;
-    if (saved.skip) { choices = {}; for (const [k] of CALLDEV_KINDS) choices[k] = callDevCleanChoice(saved[k]); }
-    else {
-      await loadHaDevices();                                            // danh mục thiết bị HA LUÔN lấy mới (thiết bị đổi liên tục, có lúc unavailable); cửa sổ video mở sau cú bấm «Gọi» của hộp
-      const pick = await pickCallDevices(video);                       // hộp phủ toàn màn hình; S.dialing vẫn bật nên không mở hộp thứ hai
-      if (!pick) return; choices = pick;
+    if (isMacDesktop()) {
+      choices = macDefaultChoices(video);
+    } else {
+      const saved = callDevSaved();
+      if (saved.skip) { choices = {}; for (const [k] of CALLDEV_KINDS) choices[k] = callDevCleanChoice(saved[k]); }
+      else {
+        await loadHaDevices();                                            // danh mục thiết bị HA LUÔN lấy mới (thiết bị đổi liên tục, có lúc unavailable); cửa sổ video mở sau cú bấm «Gọi» của hộp
+        const pick = await pickCallDevices(video);                       // hộp phủ toàn màn hình; S.dialing vẫn bật nên không mở hộp thứ hai
+        if (!pick) return; choices = pick;
+      }
     }
     S.pendDev = { peer: String(row.id), choices, done: false };
     await startCallInner(video, row);
@@ -2124,20 +4928,29 @@ async function startCallInner(video, row) {
   if (r.request_sent === false) toast("Đã gửi yêu cầu nhưng bước 2 chưa gửi được: " + (r.request_error || "không rõ"), 7000);
   await loadCalls();
 }
+let answering = false;
 async function answerCall(a) {
   // Tự bấm NGHE trên app (không qua automation): người nghe quyết định thiết bị. Cuộc gọi nhóm app chỉ báo nên không hỏi.
-  let choices = null;
-  if (a && a.type !== "group") {
-    const saved = callDevSaved(true);
-    await loadHaDevices();
-    if (saved.skip) { choices = {}; for (const [k] of CALLDEV_KINDS) choices[k] = callDevCleanChoice(saved[k] || { mode: "browser" }); }
-    else { choices = await pickCallDevices(a.type === "video", true); if (!choices) return; }
-  }
-  if (a && a.type === "video" && callWinPref()) openCallWindow();
-  if (choices) S.pendDev = { peer: String(a.thread_id), choices, done: false };
-  const r = await api("/api/call/answer", "POST", { call_id: a.call_id });
-  if (r.error || r.ok === false) toast("Không nghe máy được: " + (r.error || r.detail || "không rõ"), 6000);
-  await loadCalls();
+  if (!a || answering) return;
+  answering = true;
+  try {
+    let choices = null;
+    if (a && a.type !== "group") {
+      if (isMacDesktop()) {
+        choices = macDefaultChoices(a.type === "video");
+      } else {
+        const saved = callDevSaved(true);
+        await loadHaDevices();
+        if (saved.skip) { choices = {}; for (const [k] of CALLDEV_KINDS) choices[k] = callDevCleanChoice(saved[k] || { mode: "browser" }); }
+        else { choices = await pickCallDevices(a.type === "video", true); if (!choices) return; }
+      }
+    }
+    if (a && a.type === "video" && callWinPref()) openCallWindow();
+    if (choices) S.pendDev = { peer: String(a.thread_id), choices, done: false };
+    const r = await api("/api/call/answer", "POST", { call_id: a.call_id });
+    if (r.error || r.ok === false) toast("Không nghe máy được: " + (r.error || r.detail || "không rõ"), 6000);
+    await loadCalls();
+  } finally { answering = false; }
 }
 async function rejectCall(a) {
   const r = await api("/api/call/reject", "POST", { call_id: a.call_id });
@@ -2190,111 +5003,291 @@ const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
 // ---- mic và loa CỦA MÁY ĐANG MỞ WEBUI (điện thoại / máy tính) — khác «Mic nhà / Loa nhà» (thiết bị trong nhà do quy tắc chọn) ----
 // Mic: getUserMedia → PCM16 16 kHz → POST mỗi 100 ms vào /api/call/audio/in/<call_id>. Nghe: <audio> phát luồng WAV /api/call/audio/out/<token> (token nằm ở media.audio_token).
 // Trình duyệt CHỈ cho dùng mic trên HTTPS hoặc localhost: mở app bằng http://IP:8090 trên điện thoại thì bị chặn → báo rõ lý do thay vì im lặng.
-let bmic = null, listenEl = null;
+let bmic = null, bmicStarting = false, bmicGen = 0, listenEl = null;
 const MIC_CHUNK = 640;                       // 40 ms @16 kHz
 const micInsecure = () => window.isSecureContext === false;
 const micBlockedMsg = () => (micInsecure() ? "Trình duyệt chặn micro trên HTTP thường — chỉ cho phép dùng mic qua HTTPS (thanh bên Home Assistant / Ingress, reverse proxy) hoặc localhost." : "Trình duyệt không hỗ trợ dùng mic.");
 function stopBrowserMic() {
+  bmicGen++;
   if (bmic) { try { bmic.proc.disconnect(); bmic.src.disconnect(); } catch (e) { /* đã đóng */ } bmic.stream.getTracks().forEach((t) => t.stop()); bmic.ctx.close().catch(() => {}); bmic = null; }
   if (S.cm.bmic) { S.cm.bmic = false; renderCallCard(); }
 }
 async function startBrowserMic() {
-  const a = S.calls.active; if (!a || bmic) return;
+  const a = S.calls.active; if (!a || bmic || bmicStarting) return;
   if (micInsecure()) return toast(micBlockedMsg(), 9000);
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return toast(micBlockedMsg(), 9000);
-  let stream; try { stream = await getMedia("mic", { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
-  catch (e) { return toast("Không mở được mic: " + (e && e.name === "NotAllowedError" ? "bạn chưa cho phép dùng mic cho trang này." : (e.message || e)), 7000); }
-  const Ctx = window.AudioContext || window.webkitAudioContext, ctx = new Ctx();
-  if (ctx.state === "suspended") await ctx.resume().catch(() => {});
-  const src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(1024, 1, 1);
-  const id = a.call_id, ratio = ctx.sampleRate / 16000; let pending = new Int16Array(0), micErrs = 0, micLastWarn = 0, lastErrKey = "";
-  const reportMicErr = (key, msg, fatal) => {
-    const now = Date.now();
-    if (fatal || key !== lastErrKey || now - micLastWarn > 4000) { toast(msg, 5000); micLastWarn = now; lastErrKey = key; }
-    if (fatal || micErrs >= 5) stopBrowserMic();
-  };
-  // Khung 40 ms (640 mẫu @16 kHz; trước 100 ms) + MỘT yêu cầu bay tại một thời điểm: khung đang gửi dở thì giữ ĐÚNG MỘT khung mới nhất (bỏ cũ hơn)
-  // rồi gửi ngay khi xong — không dồn hàng đợi, không gửi song song làm đảo thứ tự ⇒ mic sang điện thoại ít trễ.
-  let inflight = false, queued = null;
-  const sendMicChunk = (chunk) => {
-    if (inflight) { queued = chunk; return; }
-    inflight = true;
-    fetch("/api/call/audio/in/" + encodeURIComponent(id), { method: "POST", body: chunk.buffer })
-      .then(async (r) => {
-        if (!bmic) return;
-        if (r.ok) { micErrs = 0; lastErrKey = ""; return; }
-        micErrs++;
-        const d = await r.json().catch(() => ({}));
-        const code = d.error || ("HTTP " + r.status);
-        const fatal = r.status === 401 || r.status === 404;
-        reportMicErr("http:" + r.status + ":" + code, fatal ? "Mic máy này đã dừng (" + code + ")." : "Lỗi gửi tiếng mic (" + code + ")", fatal);
-      })
-      .catch((e) => {
-        if (!bmic) return;
-        micErrs++;
-        reportMicErr("net", "Mất kết nối gửi tiếng mic: " + ((e && e.message) || "lỗi mạng"), false);
-      })
-      .finally(() => { inflight = false; const next = queued; queued = null; if (next && bmic) sendMicChunk(next); });
-  };
-  proc.onaudioprocess = (ev) => {
-    const input = ev.inputBuffer.getChannelData(0), n = Math.floor(input.length / ratio), out = new Int16Array(n);
-    for (let i = 0; i < n; i++) {            // hạ về 16 kHz bằng TRUNG BÌNH các mẫu (lọc thô), tránh méo tiếng do bỏ mẫu
-      const from = Math.floor(i * ratio), to = Math.max(from + 1, Math.floor((i + 1) * ratio)); let sum = 0; for (let k = from; k < to && k < input.length; k++) sum += input[k];
-      const v = Math.max(-1, Math.min(1, sum / (to - from))); out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  const id = a.call_id, gen = ++bmicGen;
+  bmicStarting = true;
+  let stream = null, ctx = null;
+  try {
+    try { stream = await getMedia("mic", { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+    catch (e) { return toast("Không mở được mic: " + (e && e.name === "NotAllowedError" ? "bạn chưa cho phép dùng mic cho trang này." : (e.message || e)), 7000); }
+    const cur = S.calls.active;
+    if (gen !== bmicGen || !cur || cur.call_id !== id || bmic) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
     }
-    const merged = new Int16Array(pending.length + out.length); merged.set(pending); merged.set(out, pending.length);
-    let off = 0;
-    while (merged.length - off >= MIC_CHUNK) {
-      const chunk = merged.slice(off, off + MIC_CHUNK); off += MIC_CHUNK;
-      sendMicChunk(chunk);
+    const Ctx = window.AudioContext || window.webkitAudioContext; ctx = new Ctx();
+    if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    const cur2 = S.calls.active;
+    if (gen !== bmicGen || !cur2 || cur2.call_id !== id || bmic) {
+      stream.getTracks().forEach((t) => t.stop());
+      ctx.close().catch(() => {});
+      return;
     }
-    pending = merged.slice(off);
-  };
-  src.connect(proc); proc.connect(ctx.destination);
-  bmic = { stream, ctx, proc, src }; S.cm.bmic = true; renderCallCard();
+    const src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(1024, 1, 1);
+    const ratio = ctx.sampleRate / 16000; let pending = new Int16Array(0), micErrs = 0, micLastWarn = 0, lastErrKey = "";
+    const reportMicErr = (key, msg, fatal) => {
+      const now = Date.now();
+      if (fatal || key !== lastErrKey || now - micLastWarn > 4000) { toast(msg, 5000); micLastWarn = now; lastErrKey = key; }
+      if (fatal || micErrs >= 5) stopBrowserMic();
+    };
+    // Khung 40 ms (640 mẫu @16 kHz; trước 100 ms) + MỘT yêu cầu bay tại một thời điểm: khung đang gửi dở thì giữ ĐÚNG MỘT khung mới nhất (bỏ cũ hơn)
+    // rồi gửi ngay khi xong — không dồn hàng đợi, không gửi song song làm đảo thứ tự ⇒ mic sang điện thoại ít trễ.
+    let inflight = false, queued = null;
+    const sendMicChunk = (chunk) => {
+      if (inflight) { queued = chunk; return; }
+      inflight = true;
+      fetch(withAcct("/api/call/audio/in/" + encodeURIComponent(id)), { method: "POST", body: chunk.buffer })
+        .then(async (r) => {
+          if (!bmic) return;
+          if (r.ok) { micErrs = 0; lastErrKey = ""; return; }
+          micErrs++;
+          const d = await r.json().catch(() => ({}));
+          const code = d.error || ("HTTP " + r.status);
+          const fatal = r.status === 401 || r.status === 404;
+          reportMicErr("http:" + r.status + ":" + code, fatal ? "Mic máy này đã dừng (" + code + ")." : "Lỗi gửi tiếng mic (" + code + ")", fatal);
+        })
+        .catch((e) => {
+          if (!bmic) return;
+          micErrs++;
+          reportMicErr("net", "Mất kết nối gửi tiếng mic: " + ((e && e.message) || "lỗi mạng"), false);
+        })
+        .finally(() => { inflight = false; const next = queued; queued = null; if (next && bmic) sendMicChunk(next); });
+    };
+    proc.onaudioprocess = (ev) => {
+      const input = ev.inputBuffer.getChannelData(0), n = Math.floor(input.length / ratio), out = new Int16Array(n);
+      for (let i = 0; i < n; i++) {            // hạ về 16 kHz bằng TRUNG BÌNH các mẫu (lọc thô), tránh méo tiếng do bỏ mẫu
+        const from = Math.floor(i * ratio), to = Math.max(from + 1, Math.floor((i + 1) * ratio)); let sum = 0; for (let k = from; k < to && k < input.length; k++) sum += input[k];
+        const v = Math.max(-1, Math.min(1, sum / (to - from))); out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+      }
+      const merged = new Int16Array(pending.length + out.length); merged.set(pending); merged.set(out, pending.length);
+      let off = 0;
+      while (merged.length - off >= MIC_CHUNK) {
+        const chunk = merged.slice(off, off + MIC_CHUNK); off += MIC_CHUNK;
+        sendMicChunk(chunk);
+      }
+      pending = merged.slice(off);
+    };
+    src.connect(proc); proc.connect(ctx.destination);
+    bmic = { stream, ctx, proc, src }; S.cm.bmic = true; renderCallCard();
+  } finally {
+    bmicStarting = false;
+  }
 }
-function stopListen() { if (listenEl) { try { if (listenEl.lowLat) listenEl.stop(); else { listenEl.pause(); listenEl.removeAttribute("src"); listenEl.load(); } } catch (e) { /* đã dừng */ } listenEl = null; } if (S.cm.listen) { S.cm.listen = false; renderCallCard(); } }
-function startListen() {
-  const a = S.calls.active, tok = a && a.media && a.media.audio_token;
-  if (!tok) return toast("Chưa có luồng tiếng (cuộc gọi chưa nối media).", 4000);
+let listenStarting = false, listenGen = 0;
+function stopListen() { listenGen++; if (listenEl) { try { if (listenEl.lowLat) listenEl.stop(); else { listenEl.pause(); listenEl.removeAttribute("src"); listenEl.load(); } } catch (e) { /* đã dừng */ } listenEl = null; } if (S.cm.listen) { S.cm.listen = false; renderCallCard(); } }
+function startListenWithSink(tok, sinkId) {
   if (listenEl) return;
   // Web Audio độ trễ thấp (không qua thẻ <audio> đệm 1–3 s); trình duyệt thiếu Web Audio thì quay về thẻ <audio>.
   if (window.LowLat && LowLat.supported()) {
-    const ll = LowLat.output("/api/call/audio/out/" + tok, { sinkId: devId("spk"), onError: (e) => { if (listenEl === ll) { stopListen(); toast("Không phát được tiếng: " + (e.message || e), 5000); } } });
+    const ll = LowLat.output("/api/call/audio/out/" + tok, {
+      sinkId,
+      onError: (e) => { if (listenEl === ll) { stopListen(); toast("Không phát được tiếng: " + (e.message || e), 5000); } },
+      onState: (st) => {
+        if (st === "suspended" && listenEl === ll) {
+          const resumeOnce = () => {
+            if (listenEl === ll && ll.resume) ll.resume();
+            document.removeEventListener("pointerdown", resumeOnce, true);
+            document.removeEventListener("keydown", resumeOnce, true);
+          };
+          document.addEventListener("pointerdown", resumeOnce, true);
+          document.addEventListener("keydown", resumeOnce, true);
+        }
+      },
+    });
     ll.lowLat = true; listenEl = ll; S.cm.listen = true; renderCallCard();
     return;
   }
   listenEl = new Audio(); listenEl.src = "/api/call/audio/out/" + tok;           // gán src (không truyền vào hàm tạo) để lớp bọc Ingress gắn tiền tố
+  if (sinkId && typeof listenEl.setSinkId === "function") listenEl.setSinkId(sinkId).catch(() => {});
   listenEl.play().then(() => { S.cm.listen = true; renderCallCard(); }).catch((e) => { listenEl = null; toast("Không phát được tiếng: " + (e.message || e), 5000); });
+}
+function startListen() {
+  const a = S.calls.active, tok = a && a.media && a.media.audio_token;
+  if (!tok) return toast("Chưa có luồng tiếng (cuộc gọi chưa nối media).", 4000);
+  if (listenEl || listenStarting) return;
+  if (!isMacDesktop()) return startListenWithSink(tok, devId("spk"));
+  const finish = (devs) => {
+    const res = resolveCallDevice("spk", (devs && devs.spk) || []);
+    const resolvedId = (res.device && res.device.id) || devId("spk") || "";
+    startListenWithSink(tok, resolvedId);
+  };
+  if (S.devs) return finish(S.devs);
+  const gen = ++listenGen, callId = a.call_id;
+  listenStarting = true;
+  return listDevices().then((devs) => {
+    S.devs = devs;
+    const cur = S.calls.active;
+    if (gen !== listenGen || !cur || cur.call_id !== callId || listenEl) return;
+    finish(devs);
+  }).finally(() => { listenStarting = false; });
 }
 // Webcam của máy đang mở WebUI (USB/có sẵn) → cuộc gọi video: đặt camera_url="browser" cho cuộc gọi rồi đẩy từng khung JPEG (15 khung/s, 640 px) vào /api/call/video/in.
 // MỘT yêu cầu bay tại một thời điểm, khung đang gửi dở thì bỏ khung mới (hình luôn mới nhất, không dồn hàng đợi).
 // Chọn thiết bị của MÁY ĐANG MỞ WebUI (mic/camera/loa): nhớ riêng theo trình duyệt (chỉ deviceId, không gì nhạy cảm; try/catch vì chế độ riêng tư).
 const DEV_KEY = { mic: "zalo-dev-mic", cam: "zalo-dev-cam", spk: "zalo-dev-spk" };
+const DEV_LABEL_KEY = { mic: "zalo-dev-mic-label", cam: "zalo-dev-cam-label", spk: "zalo-dev-spk-label" };
 const devPref = (k) => { try { return localStorage.getItem(DEV_KEY[k]) || ""; } catch (e) { return ""; } };
+const devPrefLabel = (k) => { try { return localStorage.getItem(DEV_LABEL_KEY[k]) || ""; } catch (e) { return ""; } };
 // «ha» = chọn «Theo automation Home Assistant»: KHÔNG phải mã thiết bị của trình duyệt ⇒ khi mở mic/camera/loa của máy thì dùng mặc định.
 const devId = (k) => { const v = devPref(k); return v === "ha" ? "" : v; };
-const setDevPref = (k, v) => { try { if (v) localStorage.setItem(DEV_KEY[k], v); else localStorage.removeItem(DEV_KEY[k]); } catch (e) { /* riêng tư */ } };
+const setDevPref = (k, v, label) => {
+  try {
+    if (!v) { localStorage.removeItem(DEV_KEY[k]); localStorage.removeItem(DEV_LABEL_KEY[k]); }
+    else {
+      localStorage.setItem(DEV_KEY[k], v);
+      if (typeof label === "string" && label) localStorage.setItem(DEV_LABEL_KEY[k], label);
+      else localStorage.removeItem(DEV_LABEL_KEY[k]);
+    }
+  } catch (e) { /* riêng tư */ }
+};
+const DESKTOP_KIND = { mic: "mic", spk: "speaker", cam: "camera" };
+const TRANSPORT_RANK = { builtin: 0, usb: 1, external: 2, bluetooth: 2, unknown: 3, "": 3, virtual: 4 };
+const TRANSPORT_LABEL = { builtin: "tích hợp", usb: "USB", bluetooth: "Bluetooth", external: "ngoài", virtual: "ảo" };
+async function loadDesktopDevices(force) {
+  if (!isMacDesktop()) return [];
+  if (force || !S.desktopDevs) {
+    try {
+      const r = await api("/api/desktop/devices");
+      S.desktopDevs = Array.isArray(r) ? r : (r && Array.isArray(r.devices) ? r.devices : []);
+    } catch (e) { S.desktopDevs = []; }
+  }
+  return S.desktopDevs || [];
+}
+const normDevLabel = (s) => String(s || "").trim().toLowerCase().replace(/^(?:default|mặc định)\s*-\s*/, "").replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/, "").trim();
+function matchDesktopTransport(kind, label, desktopDevs) {
+  const dk = DESKTOP_KIND[kind], cands = Array.isArray(desktopDevs) ? desktopDevs.filter((d) => d && d.kind === dk) : [];
+  if (!cands.length || !label) return "unknown";
+  const raw = String(label || "").trim().toLowerCase();
+  if (raw) {
+    const exact = cands.find((d) => String(d.name || "").trim().toLowerCase() === raw);
+    if (exact) return exact.transport || "unknown";
+  }
+  const nl = normDevLabel(label);
+  if (nl) {
+    const normHit = cands.find((d) => normDevLabel(d.name) === nl);
+    if (normHit) return normHit.transport || "unknown";
+  }
+  if (nl.length >= 4) {
+    let best = null, bestLen = 0;
+    for (const d of cands) {
+      const nd = normDevLabel(d.name);
+      if (nd.length < 4) continue;
+      if (nl.includes(nd) || nd.includes(nl)) {
+        const len = Math.min(nl.length, nd.length);
+        if (len > bestLen) { best = d; bestLen = len; }
+      }
+    }
+    if (best) return best.transport || "unknown";
+  }
+  return "unknown";
+}
+function pickAutoDevice(list) {
+  if (!list || !list.length) return null;
+  let best = list[0], bestRank = TRANSPORT_RANK[best.transport || "unknown"] ?? 3;
+  for (let i = 1; i < list.length; i++) {
+    const r = TRANSPORT_RANK[list[i].transport || "unknown"] ?? 3;
+    if (r < bestRank) { best = list[i]; bestRank = r; }
+  }
+  return best;
+}
+function resolveCallDevice(kind, list) {
+  const items = Array.isArray(list) ? list : [];
+  const prefId = devId(kind), prefLabel = devPrefLabel(kind);
+  if (prefId) {
+    const hit = items.find((d) => d.id === prefId);
+    if (hit) {
+      if (!prefLabel && hit.label) setDevPref(kind, hit.id, hit.label);
+      return { device: hit, source: "saved" };
+    }
+    if (prefLabel) {
+      const want = prefLabel.trim().toLowerCase();
+      const byLabel = items.find((d) => String(d.label || "").trim().toLowerCase() === want);
+      if (byLabel) {
+        setDevPref(kind, byLabel.id, byLabel.label);
+        return { device: byLabel, source: "label" };
+      }
+    }
+    return isMacDesktop() ? { device: pickAutoDevice(items), source: "fallback_auto" } : { device: null, source: "none" };
+  }
+  return isMacDesktop() ? { device: pickAutoDevice(items), source: "auto" } : { device: null, source: "none" };
+}
 /** Ràng buộc getUserMedia theo thiết bị đã chọn; thiết bị đã rút ra (OverconstrainedError) thì gọi lại không ràng buộc để khỏi kẹt. */
 async function getMedia(kind, base) {
-  const id = devId(kind), key = kind === "cam" ? "video" : "audio";
-  if (id) {
-    try { return await navigator.mediaDevices.getUserMedia({ ...base, [key]: { ...(typeof base[key] === "object" ? base[key] : {}), deviceId: { exact: id } } }); }
-    catch (e) { if (!e || (e.name !== "OverconstrainedError" && e.name !== "NotFoundError")) throw e; setDevPref(kind, ""); }
+  const key = kind === "cam" ? "video" : "audio";
+  const withExact = (id) => ({ ...base, [key]: { ...(typeof base[key] === "object" ? base[key] : {}), deviceId: { exact: id } } });
+  if (!isMacDesktop()) {
+    const id = devId(kind);
+    if (id) {
+      try { return await navigator.mediaDevices.getUserMedia(withExact(id)); }
+      catch (e) { if (!e || (e.name !== "OverconstrainedError" && e.name !== "NotFoundError")) throw e; setDevPref(kind, ""); }
+    }
+    return navigator.mediaDevices.getUserMedia(base);
+  }
+  const devs = await listDevices(), list = devs[kind] || [], res = resolveCallDevice(kind, list);
+  if (res.device && res.device.id) {
+    try { return await navigator.mediaDevices.getUserMedia(withExact(res.device.id)); }
+    catch (e) {
+      if (!e || (e.name !== "OverconstrainedError" && e.name !== "NotFoundError")) throw e;
+      setDevPref(kind, "");
+      const fb = pickAutoDevice(list.filter((d) => d.id !== res.device.id));
+      if (fb && fb.id) {
+        try { return await navigator.mediaDevices.getUserMedia(withExact(fb.id)); }
+        catch (e2) { if (!e2 || (e2.name !== "OverconstrainedError" && e2.name !== "NotFoundError")) throw e2; }
+      }
+    }
   }
   return navigator.mediaDevices.getUserMedia(base);
 }
-async function listDevices() {
+async function listDevices(forceDesktop) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return { mic: [], cam: [], spk: [] };
-  const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
-  const pick = (k) => all.filter((d) => d.kind === k && d.deviceId).map((d, i) => ({ id: d.deviceId, label: d.label || (k === "audioinput" ? "Mic " : k === "videoinput" ? "Camera " : "Loa ") + (i + 1) }));
-  return { mic: pick("audioinput"), cam: pick("videoinput"), spk: pick("audiooutput") };
+  const mac = isMacDesktop();
+  const [all, desktopDevs] = await Promise.all([
+    navigator.mediaDevices.enumerateDevices().catch(() => []),
+    mac ? loadDesktopDevices(forceDesktop) : Promise.resolve(null),
+  ]);
+  const pick = (k, kindKey) => all.filter((d) => d.kind === k && d.deviceId).map((d, i) => {
+    const label = d.label || (k === "audioinput" ? "Mic " : k === "videoinput" ? "Camera " : "Loa ") + (i + 1);
+    const item = { id: d.deviceId, label };
+    if (mac) item.transport = matchDesktopTransport(kindKey, label, desktopDevs);
+    return item;
+  });
+  return { mic: pick("audioinput", "mic"), cam: pick("videoinput", "cam"), spk: pick("audiooutput", "spk") };
+}
+function devOptionLabel(d) {
+  if (!isMacDesktop()) return d.label;
+  const tag = TRANSPORT_LABEL[d.transport];
+  return tag ? d.label + " (" + tag + ")" : d.label;
 }
 function deviceRow(label, kind, list, onPick, withHa) {
-  const cur = devPref(kind), head = [h("option", { value: "" }, "Mặc định của máy")];
-  if (withHa) head.push(h("option", { value: "ha", selected: cur === "ha" }, "Theo automation Home Assistant (thiết bị nhà)"));
-  const sel = h("select", { "aria-label": label, id: "dev-" + kind }, head.concat(list.map((d) => h("option", { value: d.id, selected: d.id === cur }, d.label))));
-  sel.addEventListener("change", () => { setDevPref(kind, sel.value); if (onPick) onPick(sel.value); });
+  if (!isMacDesktop()) {
+    const cur = devPref(kind), head = [h("option", { value: "" }, "Mặc định của máy")];
+    if (withHa) head.push(h("option", { value: "ha", selected: cur === "ha" }, "Theo automation Home Assistant (thiết bị nhà)"));
+    const sel = h("select", { "aria-label": label, id: "dev-" + kind }, head.concat(list.map((d) => h("option", { value: d.id, selected: d.id === cur }, d.label))));
+    sel.addEventListener("change", () => { setDevPref(kind, sel.value); if (onPick) onPick(sel.value); });
+    return h("label", { class: "dev-row" }, h("span", {}, label), sel);
+  }
+  const res = resolveCallDevice(kind, list);
+  const selectedId = (res.source === "saved" || res.source === "label") && res.device ? res.device.id : "";
+  const head = [h("option", { value: "", selected: !selectedId }, "Tự động (ưu tiên máy Mac, không có thì USB)")];
+  const sel = h("select", { "aria-label": label, id: "dev-" + kind }, head.concat(list.map((d) => h("option", { value: d.id, selected: d.id === selectedId }, devOptionLabel(d)))));
+  sel.value = selectedId;
+  sel.addEventListener("change", () => {
+    const picked = list.find((d) => d.id === sel.value);
+    setDevPref(kind, sel.value, picked ? picked.label : "");
+    if (onPick) onPick(sel.value);
+  });
   return h("label", { class: "dev-row" }, h("span", {}, label), sel);
 }
 // Chọn thiết bị NGAY TRONG cuộc gọi (như Tele): mic / camera / loa của máy đang mở WebUI. Đổi khi đang dùng thì khởi động lại đúng luồng đó với thiết bị mới.
@@ -2306,21 +5299,29 @@ const restartOnPick = {
 };
 async function loadCallDevices() { S.devs = await listDevices(); renderCallCard(); }
 function callDevices() {
+  const mac = isMacDesktop();
   const incoming = !!(S.calls && S.calls.active && S.calls.active.direction === "in");       // cuộc gọi ĐẾN luôn tự động theo automation ⇒ không hiện dòng «Theo automation»
-  const det = h("details", { class: "devbox", open: !!S.cm.devOpen }, h("summary", {}, "Thiết bị của máy này (mic, camera, loa)"));
+  const det = h("details", { class: "devbox", open: !!S.cm.devOpen }, h("summary", {}, mac ? "Thiết bị gọi (mic, loa, camera)" : "Thiết bị của máy này (mic, camera, loa)"));
   det.addEventListener("toggle", () => { S.cm.devOpen = det.open; if (det.open && !S.devs) loadCallDevices(); });
   if (S.cm.devOpen) {
     if (!S.devs) det.append(h("p", { class: "inote" }, "Đang đọc danh sách thiết bị…"));
     else {
-      det.append(deviceRow("Mic", "mic", S.devs.mic, restartOnPick.mic, !incoming), deviceRow("Camera", "cam", S.devs.cam, restartOnPick.cam, !incoming));
-      if (S.devs.spk.length && typeof AudioContext !== "undefined" && "setSinkId" in AudioContext.prototype) det.append(deviceRow("Loa", "spk", S.devs.spk, restartOnPick.spk, !incoming));
+      if (mac) {
+        det.append(deviceRow("Mic", "mic", S.devs.mic, restartOnPick.mic, false));
+        if (S.devs.spk.length) det.append(deviceRow("Loa", "spk", S.devs.spk, restartOnPick.spk, false));
+        det.append(deviceRow("Camera", "cam", S.devs.cam, restartOnPick.cam, false));
+      } else {
+        det.append(deviceRow("Mic", "mic", S.devs.mic, restartOnPick.mic, !incoming), deviceRow("Camera", "cam", S.devs.cam, restartOnPick.cam, !incoming));
+        if (S.devs.spk.length && typeof AudioContext !== "undefined" && "setSinkId" in AudioContext.prototype) det.append(deviceRow("Loa", "spk", S.devs.spk, restartOnPick.spk, !incoming));
+      }
       if (![...S.devs.mic, ...S.devs.cam].some((d) => !/^(Mic|Camera) \d+$/.test(d.label))) det.append(h("p", { class: "inote" }, "Tên thiết bị chỉ hiện sau khi trình duyệt cho phép dùng mic/camera một lần."));
     }
   }
   return det;
 }
-let bcam = null;
+let bcam = null, bcamStarting = false, bcamGen = 0;
 function stopBrowserCam(notifyServer) {
+  bcamGen++;
   if (bcam) {
     clearInterval(bcam.timer); bcam.stream.getTracks().forEach((t) => t.stop()); bcam.video.srcObject = null;
     const id = bcam.id; bcam = null;
@@ -2329,33 +5330,63 @@ function stopBrowserCam(notifyServer) {
   if (S.cm.bcam) { S.cm.bcam = false; renderCallCard(); }
 }
 async function startBrowserCam() {
-  const a = S.calls.active; if (!a || bcam || S.cm.busy) return;
+  const a = S.calls.active; if (!a || bcam || bcamStarting || S.cm.busy) return;
   if (micInsecure()) return toast(micBlockedMsg().replace("micro", "camera").replace("mic ", "camera "), 9000);
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return toast("Trình duyệt này không cho dùng camera.", 7000);
-  let stream; try { stream = await getMedia("cam", { video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } }, audio: false }); }
-  catch (e) { return toast("Không mở được camera: " + (e && e.name === "NotAllowedError" ? "bạn chưa cho phép dùng camera cho trang này (macOS: Cài đặt hệ thống → Quyền riêng tư → Camera)." : (e.message || e)), 8000); }
-  const id = a.call_id, upgrade = a.type !== "video";
-  S.cm.busy = "video"; renderCallCard();
-  const r = await api(upgrade ? "/api/call/upgrade_video" : "/api/call/video", "POST", upgrade ? { call_id: id, camera_url: "browser" } : { call_id: id, action: "start", target: "video", camera_url: "browser" });
-  S.cm.busy = ""; renderCallCard();
-  if (r.error || r.ok === false) { stream.getTracks().forEach((t) => t.stop()); return toast("Không bật được camera máy này: " + mediaErr(r.error), 6000); }
-  const video = document.createElement("video"); video.muted = true; video.playsInline = true; video.srcObject = stream; await video.play().catch(() => {});
-  const canvas = document.createElement("canvas"), W = 640; let busy = false, errs = 0;
-  const tick = () => {
-    if (busy || !bcam || !video.videoWidth) return;
-    canvas.width = W; canvas.height = Math.round(W * video.videoHeight / video.videoWidth);
-    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-    busy = true;
-    canvas.toBlob((blob) => {
-      if (!blob || !bcam) { busy = false; return; }
-      fetch("/api/call/video/in/" + encodeURIComponent(id), { method: "POST", body: blob })
-        .then((resp) => { if (resp.ok) { errs = 0; return; } errs++; if (resp.status === 401 || resp.status === 409 && errs >= 20) { toast("Camera máy này đã dừng (HTTP " + resp.status + ").", 5000); stopBrowserCam(false); } })
-        .catch(() => { errs++; if (errs >= 20) { toast("Mất kết nối gửi hình camera.", 5000); stopBrowserCam(false); } })
-        .finally(() => { busy = false; });
-    }, "image/jpeg", 0.6);
-  };
-  bcam = { id, stream, video, timer: setInterval(tick, 1000 / 15) };
-  S.cm.bcam = true; renderCallCard();
+  const id = a.call_id, upgrade = a.type !== "video", gen = ++bcamGen;
+  bcamStarting = true;
+  let stream = null;
+  try {
+    try { stream = await getMedia("cam", { video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } }, audio: false }); }
+    catch (e) { return toast("Không mở được camera: " + (e && e.name === "NotAllowedError" ? "bạn chưa cho phép dùng camera cho trang này (macOS: Cài đặt hệ thống → Quyền riêng tư → Camera)." : (e.message || e)), 8000); }
+    const cur = S.calls.active;
+    if (gen !== bcamGen || !cur || cur.call_id !== id || bcam || S.cm.busy) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    S.cm.busy = "video"; renderCallCard();
+    let r;
+    try {
+      r = await api(upgrade ? "/api/call/upgrade_video" : "/api/call/video", "POST", upgrade ? { call_id: id, camera_url: "browser" } : { call_id: id, action: "start", target: "video", camera_url: "browser" });
+    } catch (e) {
+      stream.getTracks().forEach((t) => t.stop());
+      toast("Không bật được camera máy này: " + ((e && e.message) || e), 6000);
+      return;
+    } finally {
+      S.cm.busy = ""; renderCallCard();
+    }
+    const cur2 = S.calls.active;
+    if (gen !== bcamGen || !cur2 || cur2.call_id !== id || bcam) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    if (r.error || r.ok === false) { stream.getTracks().forEach((t) => t.stop()); return toast("Không bật được camera máy này: " + mediaErr(r.error), 6000); }
+    const video = document.createElement("video"); video.muted = true; video.playsInline = true; video.srcObject = stream; await video.play().catch(() => {});
+    const cur3 = S.calls.active;
+    if (gen !== bcamGen || !cur3 || cur3.call_id !== id || bcam) {
+      stream.getTracks().forEach((t) => t.stop());
+      video.srcObject = null;
+      return;
+    }
+    const canvas = document.createElement("canvas"), W = 640; let busy = false, errs = 0;
+    const tick = () => {
+      if (busy || !bcam || !video.videoWidth) return;
+      canvas.width = W; canvas.height = Math.round(W * video.videoHeight / video.videoWidth);
+      canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+      busy = true;
+      canvas.toBlob((blob) => {
+        if (!blob || !bcam) { busy = false; return; }
+        fetch(withAcct("/api/call/video/in/" + encodeURIComponent(id)), { method: "POST", body: blob })
+          .then((resp) => { if (resp.ok) { errs = 0; return; } errs++; if (resp.status === 401 || resp.status === 404 || errs >= 20) { toast("Camera máy này đã dừng (HTTP " + resp.status + ").", 5000); stopBrowserCam(false); } })
+          .catch(() => { errs++; if (errs >= 20) { toast("Mất kết nối gửi hình camera.", 5000); stopBrowserCam(false); } })
+          .finally(() => { busy = false; });
+      }, "image/jpeg", 0.6);
+    };
+    bcam = { id, stream, video, timer: setInterval(tick, 1000 / 15) };
+    S.cm.bcam = true; renderCallCard();
+  } finally {
+    bcamStarting = false;
+  }
 }
 const toggleBrowserCam = () => (bcam ? stopBrowserCam(true) : startBrowserCam());
 const toggleBrowserMic = () => (bmic ? stopBrowserMic() : startBrowserMic());
@@ -2381,8 +5412,8 @@ function videoView(a, mc) {
   if (!(a.type === "video" || (mc && mc.video_rx > 0))) { S.vv = null; return null; }
   if (!S.vv || S.vv.id !== String(a.call_id)) {
     const id = encodeURIComponent(a.call_id);
-    const streamUrl = () => "/api/call/video/view?call_id=" + id + "&t=" + Date.now();
-    const snapUrl = () => "/api/call/video/snapshot?call_id=" + id + "&t=" + Date.now();
+    const streamUrl = () => withAcct("/api/call/video/view?call_id=" + id + "&t=" + Date.now());
+    const snapUrl = () => withAcct("/api/call/video/snapshot?call_id=" + id + "&t=" + Date.now());
     const wait = h("div", { class: "vv-wait" }, "Đang chờ hình từ điện thoại…");
     const el = h("img", { class: "vview", alt: "Hình từ điện thoại", src: streamUrl() });
     const box = h("div", { class: "vvbox" }, el, wait);
@@ -2425,13 +5456,17 @@ function videoView(a, mc) {
   return S.vv.el;
 }
 function mediaToggles() {
-  const insecure = micInsecure();
-  const own = [["bmic", "mic", "Mic máy này", toggleBrowserMic, insecure ? micBlockedMsg() : "Nói vào mic của máy đang mở WebUI (điện thoại/máy tính) sang bên kia"], ["bcam", "cam", "Camera máy này", toggleBrowserCam, insecure ? micBlockedMsg() : "Gửi hình webcam của máy đang mở WebUI (USB hoặc có sẵn) sang bên kia"], ["listen", "speaker", "Nghe trên máy này", toggleListen, "Nghe tiếng bên kia ngay trên máy đang mở WebUI"]].map(([key, icon, label, fn, tip]) =>
+  const insecure = micInsecure(), mac = isMacDesktop();
+  const own = [
+    ["bmic", "mic", "Mic máy này", toggleBrowserMic, insecure ? micBlockedMsg() : (mac ? "Nói vào mic của máy Mac sang bên kia" : "Nói vào mic của máy đang mở WebUI (điện thoại/máy tính) sang bên kia")],
+    ["bcam", "cam", "Camera máy này", toggleBrowserCam, insecure ? micBlockedMsg() : (mac ? "Gửi hình camera của máy Mac (tích hợp hoặc USB) sang bên kia" : "Gửi hình webcam của máy đang mở WebUI (USB hoặc có sẵn) sang bên kia")],
+    ["listen", "speaker", "Nghe trên máy này", toggleListen, mac ? "Nghe tiếng bên kia qua loa hoặc tai nghe của máy Mac" : "Nghe tiếng bên kia ngay trên máy đang mở WebUI"]
+  ].map(([key, icon, label, fn, tip]) =>
     h("button", { class: "tg" + (S.cm[key] ? " on" : ""), type: "button", "aria-pressed": S.cm[key] ? "true" : "false", title: tip, onclick: fn }, svg(icon), h("span", {}, label + (S.cm[key] ? " bật" : " tắt"))));
-  const row = [["mic", "mic", "Mic nhà"], ["speaker", "speaker", "Loa nhà"], ["video", "cam", "Camera nhà"]].map(([key, icon, label]) =>
+  const row = mac ? null : h("div", { class: "tgs" }, [["mic", "mic", "Mic nhà"], ["speaker", "speaker", "Loa nhà"], ["video", "cam", "Camera nhà"]].map(([key, icon, label]) =>
     h("button", { class: "tg" + (S.cm[key] ? " on" : ""), type: "button", "aria-pressed": S.cm[key] ? "true" : "false", disabled: !!S.cm.busy,
       title: label + " trong nhà (R1/camera): " + (S.cm[key] ? "đang bật, bấm để tắt" : "đang tắt, bấm để bật"), onclick: () => toggleMedia(key) },
-      svg(icon), h("span", {}, label + (S.cm[key] ? " bật" : " tắt"))));
+      svg(icon), h("span", {}, label + (S.cm[key] ? " bật" : " tắt")))));
   const gains = [["mic", "Mic"], ["speaker", "Loa"]].map(([key, label]) => {
     const g = (S.cm.gain && S.cm.gain[key]) ?? 100;
     return h("div", { class: "gn" + (g === 0 ? " mute" : "") },
@@ -2440,7 +5475,7 @@ function mediaToggles() {
       h("button", { type: "button", "aria-label": "Tăng âm lượng " + label.toLowerCase(), disabled: g >= 300, onclick: () => changeGain(key, 10) }, "+"));
   });
   const warn = insecure ? h("div", { class: "mic-warn warn", role: "note" }, micBlockedMsg()) : null;
-  return h("div", { class: "mt" }, h("div", { class: "tgs own" }, own), warn, h("div", { class: "tgs" }, row), h("div", { class: "gns" }, gains), callDevices());
+  return h("div", { class: "mt" }, h("div", { class: "tgs own" }, own), warn, row, h("div", { class: "gns" }, gains), callDevices());
 }
 setInterval(() => { const a = S.calls.active; if (a && (a.status === "answered" || a.answered_at)) refreshCallMedia(); }, 3000);
 async function endCall() { const a = S.calls.active; if (!a) return; const r = await api("/api/call/end", "POST", { call_id: a.call_id }); if (r.error) toast("Lỗi kết thúc cuộc gọi: " + r.error, 5000); await loadCalls(); }
@@ -2448,7 +5483,7 @@ async function endCall() { const a = S.calls.active; if (!a) return; const r = a
 // Cuộc gọi VIDEO tự mở cửa sổ này khi bấm Gọi video / Nghe (trình duyệt chỉ cho mở cửa sổ ngay trong lúc bấm); «Đưa về đây» tắt thói quen đó.
 S.callWin = null;
 const callWinOpen = () => !!(S.callWin && !S.callWin.closed);
-function callWinPref() { if (root.dataset.bp === "phone") return false; try { return localStorage.getItem("zalo-callwin") !== "0"; } catch (e) { return true; } }
+function callWinPref() { if (isMacDesktop() || root.dataset.bp === "phone") return false; try { return localStorage.getItem("zalo-callwin") !== "0"; } catch (e) { return true; } }
 function setCallWinPref(on) { try { localStorage.setItem("zalo-callwin", on ? "1" : "0"); } catch (e) { /* riêng tư */ } }
 function openCallWindow() {
   if (callWinOpen()) { try { S.callWin.focus(); } catch (e) { /* ignore */ } return S.callWin; }
@@ -2500,7 +5535,7 @@ function renderCallCard() {
   card.hidden = false; card.dataset.state = answered ? "live" : "ring";
   put(card,
     h("div", { class: "top" }, avatar(row), h("div", { style: "flex:1;min-width:0" }, h("div", { class: "nm" }, (a.type === "video" ? "Video · " : "") + peerName(a)), h("div", { class: "st" }, answered ? "Đang trong cuộc gọi" : ringing ? "Đang đổ chuông…" : "Đang kết nối…"), h("div", { class: "tm", id: "call-t" }, fmtDur(Date.now() / 1000 - since)))),
-    answered ? h("div", { class: "popout-row" }, callWinOpen()
+    answered && !isMacDesktop() ? h("div", { class: "popout-row" }, callWinOpen()
       ? [h("span", { class: "popout-note" }, "Đang mở ở cửa sổ riêng"), h("button", { class: "link", type: "button", onclick: closeCallWindow }, "Đưa về đây")]
       : h("button", { class: "link", type: "button", title: "Mở cuộc gọi ở một cửa sổ riêng, kéo to nhỏ tùy ý", onclick: openCallWindow }, svg("popout"), " Tách cửa sổ")) : null,
     answered && noMedia ? h("div", { class: "warn" }, "Đã nối hơn 8 giây nhưng chưa thấy gói tiếng/hình nào chạy qua; bên kia có thể báo “kết nối không ổn định”.") : null,
@@ -2579,7 +5614,12 @@ function contactMenu(anchor, r) {
     { label: "Sao chép threadId", icon: "copy", run: () => copyText(r.id, "threadId") }, { label: "Dịch vụ…", icon: "grid", run: () => { S.cur = r; setTab("services"); } }].filter(Boolean));
 }
 async function renderContactsPage() {
-  const box = $("contacts-page"); box.replaceChildren();
+  const box = $("contacts-page");
+  const prevSearch = box.querySelector('input[type="search"]');
+  const hadFocus = !!(prevSearch && prevSearch.tagName === "INPUT" && document.activeElement === prevSearch);
+  const selStart = hadFocus && typeof prevSearch.selectionStart === "number" ? prevSearch.selectionStart : null;
+  const selEnd = hadFocus && typeof prevSearch.selectionEnd === "number" ? prevSearch.selectionEnd : null;
+  box.replaceChildren();
   const title = CMENU.find((m) => m[0] === S.cmenu)[1]; $("contacts-title").textContent = title;
   if (S.cmenu === "invites") {
     box.append(h("div", { class: "card wide" }, h("h3", {}, "Lời mời kết bạn đã gửi"), h("p", { id: "inv-body", style: "color:var(--muted);margin:0" }, "Đang tải…")));
@@ -2598,6 +5638,12 @@ async function renderContactsPage() {
   box.append(h("p", { style: "font-weight:600;margin:0 0 .625rem" }, (S.cmenu === "groups" ? "Nhóm" : "Bạn bè") + " (" + rows.length + ")"));
   const local = h("input", { type: "search", placeholder: S.cmenu === "groups" ? "Tìm nhóm" : "Tìm bạn", "aria-label": "Tìm trong danh bạ", value: S.q, oninput: (e) => { S.q = e.target.value; $("q").value = S.q; renderContactsPage(); } });
   box.append(h("div", { class: "cbar" }, h("div", { class: "search" }, svg("search"), local), h("select", { "aria-label": "Sắp xếp", onchange: (e) => { S.csort = e.target.value; renderContactsPage(); } }, h("option", { value: "az", selected: S.csort === "az" }, "Tên (A-Z)"), h("option", { value: "za", selected: S.csort === "za" }, "Tên (Z-A)"))));
+  if (hadFocus) {
+    local.focus();
+    if (typeof local.setSelectionRange === "function" && selStart !== null) {
+      try { local.setSelectionRange(selStart, selEnd ?? selStart); } catch (e) {}
+    }
+  }
   if (!rows.length) return void box.append(h("p", { style: "color:var(--muted)" }, S.contactsErr || "Không có kết quả."));
   let letter = "";
   const card = h("div", { class: "card wide" });
@@ -2684,16 +5730,24 @@ function svcBody(s) {
   const out = h("pre", { class: "out", hidden: true });
   const btn = h("button", { class: "btn primary", type: "button", style: "margin-top:.375rem", onclick: async () => {
     if (need && !S.cur) return toast("Hãy mở một cuộc trò chuyện trước.");
-    if (s.danger && !confirm("“" + (s.label || s.addon) + "” không hoàn tác được. Tiếp tục?")) return;
+    if (s.danger && !(await uiConfirm("“" + (s.label || s.addon) + "” không hoàn tác được. Tiếp tục?"))) return;
     const payload = need ? { thread_id: S.cur.id, type: S.cur.type } : {}; if (s.zca && s.danger) payload.confirm = true;
     for (const [k, el] of Object.entries(inputs)) if (el.type !== "file" && el.value.trim() !== "") payload[k] = el.value.trim();
     const fileEl = inputs.file && inputs.file.type === "file" ? inputs.file : null;       // dịch vụ tải ảnh (đổi ảnh đại diện): gửi multipart
     if (fileEl && !fileEl.files.length) return toast("Hãy chọn tệp ảnh trước.");
-    btn.disabled = true; let r;
-    if (fileEl) { const form = new FormData(); for (const [k, v] of Object.entries(payload)) form.append(k, String(v)); form.append("file", fileEl.files[0], fileEl.files[0].name); r = await apiForm("/api/svc/" + s.action, form); }
-    else r = await api("/api/svc/" + s.action, "POST", payload);
-    btn.disabled = false; out.hidden = false;
-    out.textContent = r.error ? "Lỗi: " + r.error : JSON.stringify(r.data === undefined ? r : r.data, null, 2);
+    btn.disabled = true;
+    try {
+      let r;
+      if (fileEl) { const form = new FormData(); for (const [k, v] of Object.entries(payload)) form.append(k, String(v)); form.append("file", fileEl.files[0], fileEl.files[0].name); r = await apiForm("/api/svc/" + s.action, form); }
+      else r = await api("/api/svc/" + s.action, "POST", payload);
+      out.hidden = false;
+      out.textContent = r.error ? "Lỗi: " + r.error : JSON.stringify(r.data === undefined ? r : r.data, null, 2);
+    } catch (e) {
+      out.hidden = false;
+      out.textContent = "Lỗi: " + ((e && e.message) || e);
+    } finally {
+      btn.disabled = false;
+    }
   } }, "Chạy");
   body.append(btn, out); return body;
 }
@@ -2710,6 +5764,7 @@ const SET_GROUPS = [
   ["Kết nối", [["webhook", "Webhook", "share"], ["proxy", "Proxy", "globe"]]],
   ["Hỗ trợ", [["diag", "Chẩn đoán", "help"]]]];
 const SET_SECS = SET_GROUPS.flatMap(([, items]) => items.map(([id, label]) => [id, label]));
+const setGroupItemLabel = (id, label) => (isMacDesktop() && id === "calls" ? "Thiết bị gọi" : label);
 function openSettings(sec) { S.setSec = sec || S.setSec || "account"; S.setOpen = !!sec; setTab("settings"); }      // có chỉ định mục = mở thẳng trang mục đó; không = (điện thoại) hiện danh sách mục
 const PW_ERRORS = { sai_mat_khau_cu: "Mật khẩu hiện tại không đúng.", mat_khau_qua_ngan: "Mật khẩu mới phải từ 8 ký tự.", mat_khau_qua_dai: "Mật khẩu mới quá dài (tối đa 256 ký tự).", mat_khau_trung: "Mật khẩu mới phải khác mật khẩu cũ.", managed_by_env: "Mật khẩu đang đặt bằng biến môi trường ZALO_PC_APP_PASSWORD_HASH của container: đổi ở cấu hình container, không đổi được ở đây.", qua_nhieu_lan_sai: "Sai quá nhiều lần, thử lại sau 15 phút." };
 const pillOf = (t, c) => h("span", { class: "pill " + (c || "") }, t);
@@ -2751,7 +5806,7 @@ async function renderSettings(focusId) {
   if (!SET_SECS.some(([id]) => id === S.setSec)) S.setSec = "account";
   const sec = S.setSec, open = !phone || !!S.setOpen;          // điện thoại: mở trang thì ẩn danh sách, chưa mở thì chỉ có danh sách
   const item = ([id, label, icon]) => h("button", { class: "setitem", type: "button", "data-sec": id, "aria-current": !phone && sec === id ? "page" : null,
-    onclick: () => { S.setSec = id; S.setOpen = true; renderSettings(); } }, svg(icon), h("span", {}, label), svg("chev"));
+    onclick: () => { S.setSec = id; S.setOpen = true; renderSettings(); } }, svg(icon), h("span", {}, setGroupItemLabel(id, label)), svg("chev"));
   const menu = h("nav", { class: "setmenu", "aria-label": "Mục cài đặt" },
     SET_GROUPS.map(([title, items]) => h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, title), items.map(item))),
     h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, "Khác"),
@@ -2760,7 +5815,7 @@ async function renderSettings(focusId) {
   const bodyBox = h("div", { class: "setbody" });
   const wrap = h("div", { class: "setwrap", "data-open": open ? "1" : "0" }, menu, bodyBox);
   box.replaceChildren(wrap);
-  const label = (SET_SECS.find(([id]) => id === sec) || [])[1] || "Cài đặt";
+  const label = setGroupItemLabel(sec, (SET_SECS.find(([id]) => id === sec) || [])[1] || "Cài đặt");
   document.querySelector("#pane-settings .head-name").textContent = phone && open ? label : "Cài đặt";
   if (!open) return;                                         // điện thoại, chưa chọn mục: chỉ danh sách
   const build = { accounts: setAccounts, account: setAccount, contacts: setContacts, privacy: setPrivacy, history: setHistory, data: setData, calls: setCalls, ui: setUi, webhook: setWebhook, proxy: setProxy, security: setSecurity, diag: setDiag }[sec];
@@ -2822,7 +5877,7 @@ function profileForm(pr) {
   const save = h("button", { class: "btn primary", type: "button", onclick: async () => {
     const body = profileBody(name.value, dob.value, gender.value);
     if (!Object.keys(body).length) { note.textContent = "Chưa nhập gì để thay đổi."; return; }
-    if (!confirm("Cập nhật hồ sơ Ralo của bạn? Người khác sẽ thấy thay đổi này.")) return;
+    if (!(await uiConfirm("Cập nhật hồ sơ Ralo của bạn? Người khác sẽ thấy thay đổi này."))) return;
     save.disabled = true;
     try { await svcRead("update_profile", body); toast("Đã cập nhật hồ sơ"); save.disabled = false; renderSettings("set-myprofile"); }
     catch (e) { note.textContent = "Không cập nhật được: " + (e && e.message || e); save.disabled = false; }
@@ -2839,8 +5894,8 @@ const accName = (a) => a.label || a.phonenum || a.uid;
 let reloadApp = () => location.reload();
 async function setAccounts() {
   const list = h("div", { id: "acc-list" }), note = h("p", { class: "inote", role: "status" }), addBox = h("div", { id: "acc-add" });
-  let pollT = null;
-  const stopPoll = () => { if (pollT) { clearInterval(pollT); pollT = null; } };
+  let pollT = null, gen = 0;
+  const stopPoll = () => { gen++; if (pollT) { clearInterval(pollT); pollT = null; } };
   const draw = async () => {
     const r = await api("/api/accounts"), rows = (r && r.accounts) || [];
     list.replaceChildren(...(rows.length ? rows : [null]).map((a) => !a ? h("p", { class: "inote" }, "Chưa có tài khoản nào. Bấm «Thêm tài khoản» để quét mã QR.") :
@@ -2854,22 +5909,26 @@ async function setAccounts() {
             if (x.error) { note.textContent = "Không đổi được: " + x.error; return; }
             toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400); } }, "Dùng tài khoản này"),
           h("button", { class: "btn sm", type: "button", onclick: async () => {
-            const v = prompt("Tên gọi cho tài khoản này:", a.label || ""); if (v === null) return;
+            const v = await uiPrompt("Tên gọi cho tài khoản này:", a.label || ""); if (v === null) return;
             const x = await api("/api/accounts/label", "POST", { uid: a.uid, label: v.trim() });
             note.textContent = x.error ? "Không đổi được tên: " + x.error : "Đã đổi tên gọi."; draw(); } }, "Đổi tên gọi"),
           h("button", { class: "btn sm danger", type: "button", onclick: async () => {
-            if (!confirm("Đăng xuất tài khoản «" + accName(a) + "» khỏi app? Muốn dùng lại phải quét QR.")) return;
+            if (!(await uiConfirm("Đăng xuất tài khoản «" + accName(a) + "» khỏi app? Muốn dùng lại phải quét QR."))) return;
             const x = await api("/api/zalo/logout", "POST", { account: a.uid });
             note.textContent = x.error ? "Không đăng xuất được: " + x.error : "Đã đăng xuất."; draw(); } }, "Đăng xuất")))));
   };
   const showAdd = (client) => {
-    stopPoll(); const slot = h("div", { id: "acc-qr", style: "min-height:12rem;display:grid;place-items:center" }, h("span", { class: "inote" }, "Đang tạo mã…")), st = h("p", { class: "inote", role: "status", id: "acc-qr-status" });
+    stopPoll(); const myGen = gen;
+    const slot = h("div", { id: "acc-qr", style: "min-height:12rem;display:grid;place-items:center" }, h("span", { class: "inote" }, "Đang tạo mã…")), st = h("p", { class: "inote", role: "status", id: "acc-qr-status" });
     addBox.replaceChildren(h("p", { class: "inote" }, "Mở Ralo trên điện thoại → Quét mã QR. Quét xong, tài khoản mới được THÊM vào danh sách (tài khoản đang dùng không bị thay)."), slot, st,
       h("button", { class: "btn sm", type: "button", onclick: () => { stopPoll(); addBox.replaceChildren(); } }, "Huỷ"));
     api("/api/qr/new", "POST", { client, add: true }).then((x) => {
+      if (myGen !== gen || !addBox.isConnected) return;
       if (x && x.error) { st.textContent = "Không tạo được mã: " + x.error; return; }
       const poll = async () => {
+        if (myGen !== gen || !addBox.isConnected) { stopPoll(); return; }
         const q = await api("/api/qr/status");
+        if (myGen !== gen || !addBox.isConnected) { stopPoll(); return; }
         if (q.qr_image) slot.replaceChildren(h("img", { src: q.qr_image, alt: "Mã QR thêm tài khoản Ralo", style: "max-width:14rem;width:100%" }));
         if (q.state === "scanned") st.textContent = "Đã quét. Bấm xác nhận trên điện thoại…";
         else if (q.state === "done") { stopPoll(); addBox.replaceChildren(); note.textContent = "Đã thêm tài khoản" + (q.phonenum ? " " + q.phonenum : "") + "."; draw(); }
@@ -2956,8 +6015,8 @@ async function setPrivacy() {
     ...toggles, ...choices, view.length ? h("div", { class: "inote", style: "margin-top:.75rem" }, "Chỉ xem") : null, ...view,
     extra.length ? h("p", { class: "inote" }, "Cài đặt khác chưa có nhãn: " + extra.join(", ")) : null, note);
 }
-// Đồng bộ lịch sử chat từ ĐIỆN THOẠI (cách Ralo PC lấy tin cũ): bấm bắt đầu → điện thoại hỏi xác nhận → app tải, giải mã, lưu các tệp SQLite.
-const HS_STAGE = { idle: "Chưa chạy", requesting: "Đang gửi yêu cầu", waiting_phone: "Chờ bạn xác nhận trên điện thoại", downloading: "Đang tải", decrypting: "Đang giải mã", done: "Xong", error: "Lỗi", cancelled: "Đã huỷ" };
+// Đồng bộ lịch sử chat từ ĐIỆN THOẠI (cách Zalo PC lấy tin cũ): bấm bắt đầu → điện thoại hỏi xác nhận → app tải, giải mã, lưu các tệp SQLite.
+const HS_STAGE = { idle: "Chưa chạy", requesting: "Đang gửi yêu cầu", waiting_phone: "Chờ bạn xác nhận trên điện thoại", waiting_confirm: "Chờ bạn xác nhận trên điện thoại", receiving: "Đang nhận dữ liệu từ điện thoại", draining_queues: "Đang nhận hàng đợi máy chủ", syncing_previews: "Đang đồng bộ hội thoại", syncing_cloud: "Đang đồng bộ Cloud & nhóm", importing_local: "Đang nhập tệp cục bộ", downloading: "Đang tải", decrypting: "Đang giải mã", done: "Xong", error: "Lỗi", cancelled: "Đã huỷ" };
 let hsTimer = null;
 async function setHistory() {
   const box = h("div", {}), note = h("p", { class: "inote", role: "status" });
@@ -2965,16 +6024,26 @@ async function setHistory() {
     const st = await api("/api/history-sync/status");
     if (st.error) { put(box, h("p", { class: "notice bad" }, "Không đọc được trạng thái: " + st.error)); return; }
     const busy = !!st.busy, tables = Object.entries(st.schema || {});
+    const pct = Math.max(0, Math.min(100, Number(st.progress) || 0));
+    const showProgress = busy || Number(st.progress) > 0;
+    const kvRows = [
+      h("dt", {}, "Trạng thái"), h("dd", {}, h("span", { class: "pill " + (st.stage === "done" ? "ok" : st.stage === "error" ? "bad" : busy ? "warn" : "") }, HS_STAGE[st.stage] || st.stage)),
+      h("dt", {}, "Chi tiết"), h("dd", {}, st.detail || "—"),
+    ];
+    if (st.synced_threads != null) kvRows.push(h("dt", {}, "Hội thoại đã đồng bộ"), h("dd", {}, String(st.synced_threads)));
+    if (st.added_messages != null) kvRows.push(h("dt", {}, "Tin nhắn đã thêm"), h("dd", {}, String(st.added_messages)));
+    if (st.last_error) kvRows.push(h("dt", {}, "Lỗi gần nhất"), h("dd", { class: "mono" }, st.last_error));
     put(box, section("set-history", "Đồng bộ lịch sử chat từ điện thoại",
-      h("p", { class: "inote" }, "Tin nhắn cũ nằm trên điện thoại. Bấm bắt đầu rồi mở Ralo trên ĐIỆN THOẠI và xác nhận đồng bộ; app sẽ tải bản sao lưu, giải mã và lưu các tệp dữ liệu vào máy chủ này. Giải mã xong thì bấm «Nhập vào khung chat» để tin cũ hiện trong danh sách trò chuyện (chạy lại không nhân đôi tin)."),
-      h("dl", { class: "kv" }, h("dt", {}, "Trạng thái"), h("dd", {}, h("span", { class: "pill " + (st.stage === "done" ? "ok" : st.stage === "error" ? "bad" : busy ? "warn" : "") }, HS_STAGE[st.stage] || st.stage)),
-        h("dt", {}, "Chi tiết"), h("dd", {}, st.detail || "—")),
+      h("p", { class: "inote" }, "Tin nhắn cũ nằm trên điện thoại. Bấm bắt đầu rồi mở Ralo trên ĐIỆN THOẠI và xác nhận đồng bộ; app sẽ tải bản sao lưu, giải mã và lưu các tệp dữ liệu vào máy chủ này. Đồng bộ xong là tin cũ vào thẳng danh sách trò chuyện (chạy lại không nhân đôi tin)."),
+      h("dl", { class: "kv" }, ...kvRows),
+      showProgress ? h("div", { id: "hs-progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct), style: "height:.5rem;border-radius:999px;background:var(--line);overflow:hidden;margin:.5rem 0" },
+        h("div", { style: "height:100%;background:var(--accent);width:" + pct + "%;transition:width .25s ease" })) : null,
       h("div", { class: "field-row", style: "margin:.5rem 0" },
-        h("button", { class: "btn primary", type: "button", disabled: busy, onclick: async () => { const r = await api("/api/history-sync/start", "POST", {}); note.textContent = r.error ? "Không bắt đầu được: " + r.error : "Đã gửi yêu cầu."; draw(); } }, "Bắt đầu đồng bộ"),
-        busy ? h("button", { class: "btn", type: "button", onclick: async () => { await api("/api/history-sync/cancel", "POST", {}); draw(); } }, "Huỷ") : null,
-        st.can_retry ? h("button", { class: "btn", type: "button", title: "Tải lại từ gói dữ liệu điện thoại đã gửi, không cần xác nhận lại", onclick: async () => { const r = await api("/api/history-sync/retry", "POST", {}); note.textContent = r.error ? "Không thử lại được: " + r.error : "Đang thử tải lại."; draw(); } }, "Thử tải lại") : null),
+        h("button", { class: "btn primary", type: "button", id: "hs-start", disabled: busy, onclick: async () => { const r = await api("/api/history-sync/start", "POST", {}); note.textContent = r.error ? "Không bắt đầu được: " + r.error : "Đã gửi yêu cầu."; draw(); } }, "Bắt đầu đồng bộ"),
+        busy ? h("button", { class: "btn", type: "button", id: "hs-cancel", onclick: async () => { await api("/api/history-sync/cancel", "POST", {}); draw(); } }, "Huỷ") : null,
+        st.can_retry ? h("button", { class: "btn", type: "button", id: "hs-retry", title: "Tải lại từ gói dữ liệu điện thoại đã gửi, không cần xác nhận lại", onclick: async () => { const r = await api("/api/history-sync/retry", "POST", {}); note.textContent = r.error ? "Không thử lại được: " + r.error : "Đang thử tải lại."; draw(); } }, "Thử tải lại") : null),
       st.stage === "done" ? h("div", { class: "field-row", style: "margin:.5rem 0;align-items:center" },
-        h("button", { class: "btn primary", type: "button", disabled: !!(st.import_state && st.import_state.stage === "running"), onclick: async () => { const r = await api("/api/history-sync/import", "POST", {}); note.textContent = r.error ? "Không nhập được: " + r.error : "Đang nhập…"; draw(); } }, "Nhập vào khung chat"),
+        null && h("button", { class: "btn primary", type: "button", id: "hs-import", disabled: !!(st.import_state && st.import_state.stage === "running"), onclick: async () => { const r = await api("/api/history-sync/import", "POST", {}); note.textContent = r.error ? "Không nhập được: " + r.error : "Đang nhập…"; draw(); } }, "Nhập vào khung chat"),
         st.import_state ? h("span", { class: "inote" }, st.import_state.detail) : null) : null,
       st.files && st.files.length ? h("div", {}, h("h4", {}, "Đã giải mã " + st.files.length + " tệp"), tables.map(([name, tbs]) => h("div", { class: "inote" }, name + ": " + Object.entries(tbs).map(([t, v]) => t + " (" + v.rows + " dòng)").join(", ")))) : null,
       note));
@@ -3074,7 +6143,7 @@ async function setData() {
     return row2(label, sel); };
   let exc = Array.isArray(cfg.exceptions) ? cfg.exceptions.slice() : [];
   const excBox = h("div", { id: "ret-exceptions" });
-  const nameOf = (e) => { const c = (S.convs || []).find((x) => (x.thread_type || x.type) === e.thread_type && String(x.thread_id || x.id) === e.thread_id); return (c && (c.name || c.display_name)) || (e.thread_type === "group" ? "Nhóm " : "") + e.thread_id; };
+  const nameOf = (e) => { const c = S.conv[e.thread_type + "|" + e.thread_id]; return (c && (c.name || c.peer || c.display_name)) || (e.thread_type === "group" ? "Nhóm " : "") + e.thread_id; };
   const saveExc = async (next, text) => { const ok = await save({ exceptions: next }, text); if (ok) { exc = next; drawExc(); } return ok; };
   function drawExc() {
     excBox.replaceChildren(...(exc.length ? exc : [null]).map((e) => e ? h("div", { class: "field-row", style: "padding:.35rem 0;align-items:center" },
@@ -3110,7 +6179,7 @@ async function setData() {
       const pv = await api("/api/retention/preview", "POST", {}), r = (pv && pv.report) || {};
       if (pv && pv.error) { note.textContent = "Không xem trước được: " + pv.error; clean.disabled = false; return; }
       if (!r.messages_deleted && !r.files_deleted) { note.textContent = "Không có gì để dọn theo cài đặt hiện tại."; clean.disabled = false; return; }
-      if (!confirm("Sẽ xóa vĩnh viễn khỏi máy chủ này: " + (r.messages_deleted || 0) + " tin nhắn và " + (r.files_deleted || 0) + " tệp (giải phóng " + sz(r.freed_bytes || 0) + "). Tin trên Ralo không mất. Tiếp tục?")) { clean.disabled = false; return; }
+      if (!(await uiConfirm("Sẽ xóa vĩnh viễn khỏi máy chủ này: " + (r.messages_deleted || 0) + " tin nhắn và " + (r.files_deleted || 0) + " tệp (giải phóng " + sz(r.freed_bytes || 0) + "). Tin trên Ralo không mất. Tiếp tục?"))) { clean.disabled = false; return; }
     } catch (e) { note.textContent = "Không xem trước được: " + (e && e.message || e); clean.disabled = false; return; }
     const x = await api("/api/retention/run", "POST", {}); clean.disabled = false;
     const rep = x.report || {}; note.textContent = x.error ? "Không dọn được: " + x.error : "Đã dọn: " + (rep.messages_deleted || 0) + " tin, " + (rep.files_deleted || 0) + " tệp, " + (rep.sync_dirs_deleted || 0) + " thư mục đồng bộ; giải phóng " + sz(rep.freed_bytes || 0) + ".";
@@ -3123,19 +6192,44 @@ async function setData() {
     ...rows, h("div", { style: "margin-top:.75rem" }, clean), note);
 }
 // «Thiết bị của máy này»: mic/camera/loa của máy đang mở WebUI (macOS, Windows, điện thoại). Nhãn thiết bị chỉ hiện sau khi cấp quyền một lần.
+async function requestMediaPermission() {
+  let st;
+  try { st = await navigator.mediaDevices.getUserMedia({ audio: true, video: true }); }
+  catch (e) {
+    if (e && (e.name === "NotFoundError" || e.name === "OverconstrainedError")) st = await navigator.mediaDevices.getUserMedia({ audio: true });
+    else throw e;
+  }
+  st.getTracks().forEach((t) => t.stop());
+}
 async function setBrowserDevices() {
   const dev = await listDevices(), labeled = [...dev.mic, ...dev.cam].some((d) => !/^(Mic|Camera) \d+$/.test(d.label));
   const rows = [deviceRow("Mic của máy này", "mic", dev.mic), deviceRow("Camera của máy này", "cam", dev.cam)];
   if (dev.spk.length && typeof AudioContext !== "undefined" && "setSinkId" in AudioContext.prototype) rows.push(deviceRow("Loa của máy này", "spk", dev.spk));
   const ask = labeled || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) ? null : h("button", { class: "btn sm", type: "button", onclick: async () => {
-    try { const st = await navigator.mediaDevices.getUserMedia({ audio: true, video: true }); st.getTracks().forEach((t) => t.stop()); } catch (e) { toast("Chưa được cấp quyền: " + ((e && e.name === "NotAllowedError") ? "hãy cho phép mic/camera cho trang này (macOS: Cài đặt hệ thống → Quyền riêng tư)." : (e.message || e)), 7000); }
+    try { await requestMediaPermission(); } catch (e) { toast("Chưa được cấp quyền: " + ((e && e.name === "NotAllowedError") ? "hãy cho phép mic/camera cho trang này (macOS: Cài đặt hệ thống → Quyền riêng tư)." : (e.message || e)), 7000); }
     renderSettings();
   } }, "Cho phép để hiện tên thiết bị");
   return section("set-browser-dev", "Thiết bị của máy này",
     h("p", { class: "inote" }, "Dùng cho «Mic máy này», «Camera máy này» và «Nghe trên máy này» trong cuộc gọi. Lựa chọn nhớ riêng trên trình duyệt này; thiết bị đã rút ra thì tự về mặc định."),
     micInsecure() ? h("p", { class: "notice bad" }, micBlockedMsg()) : null, ask, ...rows);
 }
+async function setMacCallDevices() {
+  const dev = await listDevices(true), labeled = [...dev.mic, ...dev.cam].some((d) => !/^(Mic|Camera) \d+$/.test(d.label));
+  const ask = labeled || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) ? null : h("button", { class: "btn sm", type: "button", onclick: async () => {
+    try { await requestMediaPermission(); } catch (e) { toast("Chưa được cấp quyền: " + ((e && e.name === "NotAllowedError") ? "hãy cho phép mic/camera cho trang này (macOS: Cài đặt hệ thống → Quyền riêng tư)." : (e.message || e)), 7000); }
+    renderSettings("set-calls");
+  } }, "Cho phép để hiện tên thiết bị");
+  const refresh = h("button", { class: "btn sm", type: "button", onclick: () => renderSettings("set-calls") }, "Làm mới danh sách");
+  return section("set-browser-dev", "Thiết bị gọi",
+    h("p", { class: "inote" }, "Chọn mic, loa và camera dùng cho cuộc gọi trên máy Mac. Ở chế độ Tự động, app ưu tiên thiết bị tích hợp của máy Mac rồi mới tới thiết bị USB; nếu thiết bị đổi mã sẽ tự nhận lại theo tên."),
+    micInsecure() ? h("p", { class: "notice bad" }, micBlockedMsg()) : null,
+    deviceRow("Mic", "mic", dev.mic),
+    deviceRow("Loa", "spk", dev.spk),
+    deviceRow("Camera", "cam", dev.cam),
+    h("div", { class: "field-row", style: "gap:.5rem;margin-top:.5rem;flex-wrap:wrap" }, ask, refresh));
+}
 async function setCalls() {
+  if (isMacDesktop()) return await setMacCallDevices();
   const r = await api("/api/settings/devices" + (S.devClient ? "?client=" + S.devClient : "")), d = (r && r.devices) || {}, v = d.video || {}, note = h("p", { class: "inote", role: "status" });
   const KIND = { web: "Web (Qua Web)", pc: "PC (Ralo PC)" }, cur = (r && r.client) || "pc", act = (r && r.active) || cur;
   const txt = (id, label, val, ph) => h("div", { class: "field" }, h("label", { for: id }, label), h("input", { type: "text", id, value: val || "", placeholder: ph || "", spellcheck: "false", autocomplete: "off" }));
@@ -3199,7 +6293,7 @@ function fontBlock(idp) {
   const size = h("input", { type: "range", id: idp + "size", min: String(L.SIZE_MIN), max: String(L.SIZE_MAX), step: "1", value: String(cur.size || 15), "aria-label": "Cỡ chữ khung chat" });
   const sizeOut = h("span", { class: "inote", style: "margin-left:.5rem" }, cur.size ? cur.size + " px" : "mặc định");
   size.addEventListener("input", () => { L.set({ size: Number(size.value) }); sizeOut.textContent = size.value + " px"; });
-  return [row("Phông chữ", h("div", {}, fontSel, fontPreview)), row("Áp dụng phông cho", scope), row("Cỡ chữ", h("div", {}, size, sizeOut))];
+  return [row("Phông chữ", h("div", {}, fontSel, fontPreview)), row("Áp dụng phông cho", scope), row("Cỡ chữ tin nhắn", h("div", {}, size, sizeOut))];
 }
 // Nút «Aa» trên khung chat (như Tele): bảng nhỏ chọn phông + cỡ chữ ngay tại chỗ, đóng bằng Esc / bấm ra ngoài / bấm Aa lần nữa.
 // Màu chữ tin nhắn: Ralo CHỈ nhận đúng 4 mã này (xem src/zalo/rich_text.rs::COLORS) — không phải hex tuỳ ý.
@@ -3218,7 +6312,7 @@ function msgFormatRow() {
 }
 function toggleFontPop() {
   const old = $("font-pop"), btn = $("btn-font");
-  if (old) { old.remove(); btn.setAttribute("aria-expanded", "false"); return; }
+  if (old) { if (old._close) old._close(); else { old.remove(); btn.setAttribute("aria-expanded", "false"); } return; }
   if (!window.Look) { toast("Không tải được bộ tuỳ chỉnh giao diện.", 4000); return; }
   const pop = h("div", { id: "font-pop", class: "font-pop", role: "dialog", "aria-label": "Định dạng và phông chữ" }, msgFormatRow(), ...fontBlock("fp-"));
   document.body.append(pop); btn.setAttribute("aria-expanded", "true");
@@ -3227,31 +6321,34 @@ function toggleFontPop() {
   const right = Math.max(8, Math.min(innerWidth - r.right, innerWidth - 8 - pop.offsetWidth));   // kẹp lề trái: màn hẹp thì bảng bị đẩy tràn khỏi mép trái
   pop.style.right = right + "px";
   const away = (e) => { if (!pop.contains(e.target) && e.target !== btn && !btn.contains(e.target)) close(); }, esc = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); btn.focus(); } };
-  function close() { pop.remove(); btn.setAttribute("aria-expanded", "false"); document.removeEventListener("mousedown", away, true); document.removeEventListener("keydown", esc, true); }
-  setTimeout(() => document.addEventListener("mousedown", away, true), 0); document.addEventListener("keydown", esc, true);
+  let awayT = null;
+  function close() { if (awayT !== null) { clearTimeout(awayT); awayT = null; } pop.remove(); btn.setAttribute("aria-expanded", "false"); document.removeEventListener("mousedown", away, true); document.removeEventListener("keydown", esc, true); }
+  pop._close = close;
+  awayT = setTimeout(() => { awayT = null; if (pop.isConnected) document.addEventListener("mousedown", away, true); }, 0); document.addEventListener("keydown", esc, true);
 }
 function lookControls() {
   if (!window.Look) return h("p", { class: "inote" }, "Không tải được bộ tuỳ chỉnh giao diện.");
   const L = Look, cur = L.get(), row = (label, ctl) => h("div", { class: "field" }, h("label", {}, label), ctl);
   const pick = (key, label) => { const sel = h("select", { id: "look-" + key, "aria-label": label }, L.OPTS[key].map(([v, t]) => h("option", { value: v, selected: v === cur[key] }, t)));
     sel.addEventListener("change", () => L.set({ [key]: sel.value })); return row(label, sel); };
-  const reset = h("button", { class: "btn sm", type: "button", id: "look-reset", onclick: () => { L.reset(); renderSettings(); } }, "Đặt lại giao diện");
+  const reset = h("button", { class: "btn sm", type: "button", id: "look-reset", onclick: () => { L.reset(); applyScale(); renderSettings(); } }, "Đặt lại giao diện");
   return h("div", { class: "look" }, h("h4", { style: "margin:.75rem 0 .25rem" }, "Khung chat"),
     ...fontBlock("look-"), pick("lh", "Giãn dòng"), pick("bubble", "Kiểu bong bóng"), pick("bg", "Nền khung chat"),
     h("h4", { style: "margin:.75rem 0 .25rem" }, "Màu"), pick("accent", "Màu nhấn"),
     h("p", { class: "inote" }, "Kéo mép phải cột danh sách (hoặc mép trái bảng thông tin) để đổi độ rộng; nhấp đúp để về mặc định."), reset);
 }
 async function setUi() {
-  const cur = root.dataset.theme || "auto", sc = scalePref(), ts = await api("/api/settings/theme_sync").catch(() => ({}));
+  const cur = (window.Look ? Look.get().theme : root.dataset.theme) || "auto", sc = (window.Look && Look.get().fsize) || scalePref() || "auto", ts = await api("/api/settings/theme_sync").catch(() => ({}));
+  const fsOpts = (window.Look && Look.OPTS && Look.OPTS.fsize) || [["auto", "Tự động"], ["sm", "Nhỏ"], ["md", "Vừa"], ["lg", "Lớn"], ["xl", "Rất lớn"]];
   return section("set-ui", "Giao diện",
     h("div", { class: "field" }, h("label", {}, "Chế độ màu"), h("div", { class: "seg", role: "group" }, (window.Look ? Look.OPTS.theme : [["auto", "Theo máy"], ["light", "Sáng"], ["dark", "Tối"]]).map(([id, l]) => h("button", { type: "button", "aria-pressed": String(cur === id), onclick: () => { applyTheme(id); renderSettings("set-ui"); } }, l)))),
-    h("div", { class: "field" }, h("label", {}, "Cỡ giao diện (nhớ riêng cho thiết bị này)"), h("div", { class: "seg", role: "group" }, [["auto", "Tự động"], ["90", "90%"], ["100", "100%"], ["115", "115%"], ["130", "130%"], ["160", "160%"]].map(([id, l]) => h("button", { type: "button", "aria-pressed": String(sc === id), onclick: () => { setScale(id); renderSettings("set-ui"); } }, l))),
-      h("p", { style: "color:var(--muted);margin:.375rem 0 0;font-size:.8rem" }, "Tự động: tính từ độ rộng màn hình và kiểu cảm ứng/chuột (màn lớn và TV tự to hơn, điện thoại gọn hơn). Hiện " + root.style.fontSize + " · " + (root.dataset.bp === "phone" ? "bố cục điện thoại" : root.dataset.bp === "mid" ? "bố cục vừa" : "bố cục rộng"))),
+    h("div", { class: "field" }, h("label", {}, "Cỡ chữ"), h("div", { class: "seg", id: "set-fsize", role: "group", "aria-label": "Cỡ chữ" }, fsOpts.map(([id, l]) => h("button", { type: "button", "data-fsize": id, "aria-pressed": String(sc === id), onclick: () => { setScale(id); renderSettings("set-ui"); } }, l))),
+      h("p", { style: "color:var(--muted);margin:.375rem 0 0;font-size:.8rem" }, "Tự động: điện thoại giữ gọn; máy tính và màn rộng tự tăng cỡ chữ dễ đọc. Hiện " + (root.style.fontSize || "tự động") + " · " + (root.dataset.bp === "phone" ? "bố cục điện thoại" : root.dataset.bp === "mid" ? "bố cục vừa" : "bố cục rộng"))),
     lookControls(),
     h("div", { class: "field" }, h("label", {}, "Hình nền khung chat mặc định"), h("button", { class: "btn", type: "button", id: "wp-default", onclick: () => openWallpaperPicker("default") }, "Chọn hình nền…"),
       h("p", { class: "inote" }, "Áp cho mọi cuộc trò chuyện chưa có hình nền riêng. Muốn đặt riêng cho một người/nhóm: mở cuộc trò chuyện → Thông tin → «Hình nền cuộc trò chuyện». Lưu trên máy chủ theo tài khoản.")),
     h("label", { style: "display:flex;gap:.5rem;align-items:center;margin-bottom:.5rem" }, h("input", { type: "checkbox", id: "set-theme-sync", checked: ts.enabled !== false, onchange: async (e) => { const x = await api("/api/settings/theme_sync", "POST", { enabled: e.target.checked }); if (x.error) { e.target.checked = !e.target.checked; toast("Không đổi được: " + x.error, 5000); } } }), "Tự áp chủ đề khi bạn bè đổi chủ đề trò chuyện trên điện thoại (cả hai bên)"),
-    h("label", { style: "display:flex;gap:.5rem;align-items:center;margin-bottom:.5rem" }, h("input", { type: "checkbox", id: "set-notify", checked: notifyOn(), onchange: async (e) => { e.target.checked = await setNotifyPref(e.target.checked); } }), "Thông báo của trình duyệt khi có tin mới (lúc tab đang ẩn)"),
+    ("Notification" in window) ? h("label", { style: "display:flex;gap:.5rem;align-items:center;margin-bottom:.5rem" }, h("input", { type: "checkbox", id: "set-notify", checked: notifyOn(), onchange: async (e) => { e.target.checked = await setNotifyPref(e.target.checked); } }), "Thông báo của trình duyệt khi có tin mới (lúc tab đang ẩn)") : null,
     h("label", { style: "display:flex;gap:.5rem;align-items:center" }, h("input", { type: "checkbox", checked: S.sound, onchange: (e) => { S.sound = e.target.checked; try { localStorage.setItem("zalo-sound", S.sound ? "1" : "0"); } catch (x) { /* bỏ qua */ } } }), "Phát tiếng báo khi có tin mới lúc tab đang ẩn và khi có cuộc gọi đến"));
 }
 async function setWebhook() {
@@ -3283,7 +6380,7 @@ async function setProxy() {
       h("div", {}, px.items.map((p) => h("div", { class: "prow" }, h("div", { class: "pmain" }, h("div", { style: "font-weight:500" }, p.name || p.display, p.id === px.active ? h("span", { class: "pill ok", style: "margin-left:.5rem" }, "đang dùng") : null), h("div", { class: "mono", style: "color:var(--muted)" }, p.display + (p.has_auth ? " · có tài khoản" : ""))),
         h("button", { class: "btn sm", type: "button", onclick: async () => { const r = await api("/api/proxy", "POST", { action: "test", id: p.id }); toast(r.ok ? "Proxy thông: HTTP " + r.status + " · " + r.ms + " ms" : "Proxy lỗi: " + (r.error || "không rõ"), 5000); } }, "Thử"),
         p.id === px.active ? h("button", { class: "btn sm", type: "button", onclick: () => pAct({ action: "deactivate" }, "Đã tắt proxy") }, "Tắt") : h("button", { class: "btn sm", type: "button", onclick: () => pAct({ action: "activate", id: p.id }, "Đã bật proxy") }, "Dùng"),
-        h("button", { class: "btn sm danger", type: "button", onclick: () => { if (confirm("Xoá proxy này?")) pAct({ action: "remove", id: p.id }); } }, "Xoá")))),
+        h("button", { class: "btn sm danger", type: "button", onclick: async () => { if (await uiConfirm("Xoá proxy này?")) pAct({ action: "remove", id: p.id }); } }, "Xoá")))),
     h("div", { class: "field", style: "margin-top:.75rem" }, h("label", { for: "px-url" }, "Thêm proxy"), pUrl), h("div", { class: "field" }, pName),
     h("button", { class: "btn primary", type: "button", onclick: () => { if (!pUrl.value.trim()) return toast("Nhập địa chỉ proxy"); pAct({ action: "add", url: pUrl.value.trim(), name: pName.value.trim() }, "Đã thêm proxy"); } }, "Thêm"));
 }
@@ -3293,7 +6390,7 @@ async function setDiag() {
   let text = "";
   const load = async () => { pre.textContent = "Đang thu thập… (kiểm tra mạng tới Ralo, tối đa vài giây)"; const r = await api("/api/diagnostics"); text = r.text || ""; pre.textContent = text || (r.error ? "Lỗi: " + r.error : "Trống"); };
   const copy = async () => { try { await navigator.clipboard.writeText(text); toast("Đã sao chép"); } catch (e) { const range = document.createRange(); range.selectNodeContents(pre); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); toast("Đã chọn sẵn toàn bộ chữ: bấm Cmd+C để sao chép", 5000); } };
-  const save = () => { const a = h("a", { href: URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" })), download: "zalo-call-chan-doan.txt" }); document.body.append(a); a.click(); a.remove(); };
+  const save = () => { const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" })); const a = h("a", { href: url, download: "zalo-call-chan-doan.txt" }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); };
   load();
   return section("set-diag", "Chẩn đoán",
     h("p", { style: "color:var(--muted);margin:0 0 .5rem;font-size:.85rem" }, "Bấm «Sao chép» rồi dán cho người hỗ trợ. Mật khẩu, token, cookie đã được che; tên và nội dung tin nhắn không có trong báo cáo."),
@@ -3311,9 +6408,9 @@ async function setSecurity() {
       h("dt", {}, "Đổi mật khẩu"), h("dd", {}, "ở mục Tài khoản")),
     h("div", { class: "field-row", style: "margin-top:.75rem;flex-wrap:wrap" },
       h("button", { class: "btn", type: "button", onclick: async () => { const r = await api("/api/security", "POST", { action: "revoke_others" }); toast("Đã đăng xuất " + (r.revoked || 0) + " thiết bị khác"); renderSettings("set-security"); } }, "Đăng xuất thiết bị khác"),
-      (S.status && S.status.native_app ? null : h("button", { class: "btn", type: "button", onclick: async () => { await api("/api/security", "POST", { action: "revoke_all" }); location.href = (window.__zIng || "") + "/login"; } }, "Đăng xuất mọi thiết bị")),
+      (isMacDesktop() || (S.status && S.status.native_app) ? null : h("button", { class: "btn", type: "button", onclick: async () => { await api("/api/security", "POST", { action: "revoke_all" }); location.href = (window.__zIng || "") + "/login"; } }, "Đăng xuất mọi thiết bị")),
       (S.privacy && S.privacy.enabled ? h("button", { class: "btn", type: "button", onclick: async () => { await fetch("/api/privacy/lock", { method: "POST" }); location.reload(); } }, "🔒 Khoá màn hình") : null),
-      h("button", { class: "btn danger", type: "button", onclick: async () => { if (confirm("Đăng xuất Ralo? Phải quét lại QR để vào lại.")) { await api("/api/zalo/logout", "POST"); S.qrClient = null; location.reload(); } } }, "Đăng xuất Ralo (xoá phiên QR)")));
+      h("button", { class: "btn danger", type: "button", onclick: async () => { if (await uiConfirm("Đăng xuất Ralo? Phải quét lại QR để vào lại.")) { await api("/api/zalo/logout", "POST"); S.qrClient = null; location.reload(); } } }, "Đăng xuất Ralo (xoá phiên QR)")));
 }
 
 // ---- tin mới tức thì (SSE) -----------------------------------------------------------------------------------------------------------
@@ -3363,6 +6460,7 @@ function onMessageEvent(ev) {
   if (m._out && S.conv[key] && S.msgs.some((x) => x._id === m._id && (!m._album || x._album))) return;   // tin vừa tự gửi đã có
   const c = touchConv(type, id, msg, { open: isOpen, stranger: ev.stranger });
   if (!m._out) notifyIncoming(c, msg, type, id);
+  if (!m._out && document.hidden) beep();
   if (S.cur && rowKey(S.cur) === key) {
     const cur = S.cur;
     mergeMsgs([msg], th); S.stick = true; loadFiles().then(() => { if (S.cur === cur) renderMsgs(); }); renderMsgs();
@@ -3374,12 +6472,12 @@ function onMessageEvent(ev) {
       }
     }
   } else if (!m._out) {
-    if (document.hidden) beep();
     if (ev.stranger && type === "user") toast("Người lạ nhắn: " + convName(c) + " — " + (msg.text || "[tệp]").slice(0, 60), 6000);
   }
   renderBadges(); if (S.tab === "chats") renderList(); if (S.tab === "watch") renderWatch();
 }
 let sseRecovery = null;
+let sseUid = "";
 function removeThreadLocal(type, id, reason) {
   const tid = String(id || "");
   if (!type || !tid) return;
@@ -3391,9 +6489,12 @@ function removeThreadLocal(type, id, reason) {
   }
   if (S.cur && S.cur.type === type && String(S.cur.id) === tid) {
     S.cur = null; S.msgs = []; S.info = false;
+    if (typeof closeLightbox === "function") closeLightbox();
+    if (typeof closeChatSearch === "function") closeChatSearch(true);
     if (typeof hidePinBar === "function") hidePinBar();
     if (typeof stopPoll === "function") stopPoll();
     if (typeof showPane === "function") showPane("pane-empty");
+    if (typeof syncInfo === "function") syncInfo();
     if (typeof toast === "function") {
       const msg = reason === "disperse" || reason === "disperse_group" || reason === "destroy"
         ? "Nhóm đã giải tán."
@@ -3422,8 +6523,64 @@ function isSelfGroupLeaveEvent(ev) {
   }
   return false;
 }
+function applyReactionEvent(raw) {
+  const ev = (raw && raw.data && typeof raw.data === "object") ? raw.data : raw;
+  if (!ev || typeof ev !== "object" || !S.cur) return false;
+  const tt = (ev.thread_type === 1 || ev.thread_type === "1" || ev.thread_type === "group")
+    ? "group"
+    : ((ev.thread_type === 0 || ev.thread_type === "0" || ev.thread_type === "user") ? "user" : "");
+  const tid = String(ev.thread_id != null ? ev.thread_id : "").replace(/^g(\d+)$/, "$1");
+  if (S.cur.type !== tt || String(S.cur.id) !== tid) return false;
+  const rawMid = String(ev.message_id != null ? ev.message_id : "");
+  const rawCid = String(ev.cli_msg_id != null ? ev.cli_msg_id : "");
+  const mid = rawMid === "0" ? "" : rawMid;
+  const cid = rawCid === "0" ? "" : rawCid;
+  const sender = String(ev.sender_id != null ? ev.sender_id : "");
+  const icon = String(ev.icon != null ? ev.icon : "");
+  if ((!mid && !cid) || !sender) return false;
+  if (!S.reacts || typeof S.reacts !== "object") S.reacts = {};
+  const keysOf = (msg) => {
+    if (typeof reactKeys === "function") return reactKeys(msg);
+    if (!msg) return [];
+    const r = (msg.raw && typeof msg.raw === "object") ? msg.raw : {};
+    return [r.msgId, r.globalMsgId, msg.global_msg_id, msg.id, r.cliMsgId, msg.client_id]
+      .map((v) => (v == null ? "" : String(v)))
+      .filter((k) => k && k !== "0");
+  };
+  let targetKey = "";
+  if (mid && Object.prototype.hasOwnProperty.call(S.reacts, mid)) {
+    targetKey = mid;
+  } else {
+    const matched = Array.isArray(S.msgs)
+      ? S.msgs.find((msg) => {
+          const ks = keysOf(msg);
+          return (mid && ks.includes(mid)) || (cid && ks.includes(cid));
+        })
+      : null;
+    if (matched) targetKey = (typeof reactKey === "function" ? reactKey(matched) : keysOf(matched)[0]) || mid || cid;
+    else targetKey = mid || cid;
+  }
+  if (icon) {
+    if (!S.reacts[targetKey] || typeof S.reacts[targetKey] !== "object") S.reacts[targetKey] = {};
+    S.reacts[targetKey][sender] = icon;
+    if (cid && cid !== targetKey && S.reacts[cid] && typeof S.reacts[cid] === "object" && Object.prototype.hasOwnProperty.call(S.reacts[cid], sender)) {
+      S.reacts[cid][sender] = icon;
+    }
+  } else {
+    for (const k of [targetKey, cid]) {
+      if (!k || !S.reacts[k] || typeof S.reacts[k] !== "object") continue;
+      delete S.reacts[k][sender];
+      if (!Object.keys(S.reacts[k]).length) delete S.reacts[k];
+    }
+  }
+  S._reactsJson = JSON.stringify(S.reacts);
+  if (typeof renderMsgs === "function") renderMsgs();
+  if (typeof refreshReactionSheet === "function") refreshReactionSheet();
+  return true;
+}
 function connectSse() {
   if (!window.ZaloSse || !window.EventSource || sseRecovery) return;
+  sseUid = String(S.uid || "");
   sseRecovery = window.ZaloSse.createSseRecovery({
     EventSource: window.EventSource,
     // Thiếu ?account= thì server trả về sự kiện của MỌI tài khoản đã đăng nhập (xem events.rs, test multi_tests.rs) — không phải lỗi
@@ -3446,6 +6603,7 @@ function connectSse() {
           renderMsgs,
         }).catch(() => {});
         if (S.cur.type === "group") loadGroupPins(S.cur);
+        if (typeof loadReactions === "function") loadReactions();
       }
       loadCalls();
     },
@@ -3455,6 +6613,7 @@ function connectSse() {
       pin: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
       pin_topic: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
       history_imported: () => { loadConversations(); if (S.cur) loadHistory(); },
+      reaction: (e) => { try { const d = e && e.data ? JSON.parse(e.data) : {}; if (applyReactionEvent(d) && typeof loadReactions === "function") loadReactions(); } catch (x) { /* bỏ sự kiện hỏng */ } },
       recall: (e) => {            // tin bị thu hồi ở nơi khác (điện thoại/Zalo khác): đổi ngay thành «Tin nhắn đã được thu hồi»
         try {
           const d = JSON.parse(e.data);
@@ -3536,7 +6695,7 @@ async function pollQr() {
   if (s.qr_image) { $("qr-slot").replaceChildren(h("img", { src: s.qr_image, alt: "Mã QR đăng nhập Ralo" })); st.textContent = "Mã có hiệu lực khoảng " + (s.countdown || 90) + " giây." + (s.warning ? " ⚠ " + s.warning : ""); }
   const stop = (msg) => { clearInterval(S.qrT); S.qrT = null; st.textContent = msg; $("qr-again").hidden = false; };
   if (s.state === "scanned") st.textContent = "Đã quét. Bấm xác nhận trên điện thoại…";
-  else if (s.state === "done") { clearInterval(S.qrT); $("qr").hidden = true; boot(); }
+  else if (s.state === "done") { clearInterval(S.qrT); S.qrT = null; $("qr").hidden = true; boot(); }
   else if (s.state === "expired") stop("Mã đã hết hạn."); else if (s.state === "rejected") stop("Bạn đã từ chối trên điện thoại.");
   else if (s.state === "rate_limited") stop("Tạo mã quá nhanh, chờ " + (s.wait_seconds || 90) + " giây rồi thử lại."); else if (s.state === "error") stop("Lỗi: " + (s.error || "không rõ"));
 }
@@ -3553,7 +6712,7 @@ async function loadQrSwitch() {
   box.hidden = false;
   box.replaceChildren(h("p", { class: "inote" }, "Hoặc dùng tài khoản khác đang đăng nhập sẵn:"),
     ...others.map((a) => h("button", { class: "btn sm", type: "button", onclick: async () => {
-      if (!confirm("Chuyển sang tài khoản «" + accName(a) + "»? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi).")) return;
+      if (!(await uiConfirm("Chuyển sang tài khoản «" + accName(a) + "»? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi)."))) return;
       const x = await api("/api/accounts/default", "POST", { uid: a.uid });
       if (x.error) { toast("Không đổi được: " + x.error); return; }
       toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400);
@@ -3578,7 +6737,7 @@ function startQr(client) {
   if (!S.qrClient) { clearInterval(S.qrT); S.qrT = null; qrView(false); return; }   // chưa chọn kiểu: chỉ hiện hai thẻ, KHÔNG tự tạo mã
   qrView(true); $("qr-status").textContent = "";
   $("qr-slot").replaceChildren(h("div", { class: "qrph" }, "Đang tạo mã…"));
-  api("/api/qr/new", "POST", { client: S.qrClient }).then(() => { clearInterval(S.qrT); S.qrT = setInterval(pollQr, 3000); pollQr(); });
+  api("/api/qr/new", "POST", { client: S.qrClient }).then(() => { if (!S.qrClient) return; clearInterval(S.qrT); S.qrT = setInterval(pollQr, 3000); pollQr(); });
 }
 function qrBack() { clearInterval(S.qrT); S.qrT = null; S.qrClient = null; startQr(); }
 for (const b of document.querySelectorAll("#qr [data-client]")) b.addEventListener("click", () => startQr(b.dataset.client));
@@ -3587,13 +6746,13 @@ for (const b of document.querySelectorAll("#qr [data-client]")) b.addEventListen
 let booted = false;
 function cogMenu() {
   if (root.dataset.bp === "phone") { S.setOpen = false; setTab("settings"); return; }      // điện thoại: «Cài đặt» là danh sách mục, không popup
-  const it = ([id, label, icon]) => ({ label, icon, run: () => openSettings(id) });
+  const it = ([id, label, icon]) => ({ label: setGroupItemLabel(id, label), icon, run: () => openSettings(id) });
   popup($("btn-cog"), [
     ...SET_GROUPS.flatMap(([, items], i) => [...(i ? ["-"] : []), ...items.map(it)]), "-",
     { label: "Ngôn ngữ: Tiếng Việt", icon: "globe", run: () => toast("Hiện chỉ có Tiếng Việt.") },
     { label: "Hỗ trợ", icon: "help", run: () => window.open("https://github.com/TriTue2011/Raling/issues", "_blank", "noopener") },
     // Bản macOS: app chỉ có MỘT người dùng và tự đăng nhập; «Đăng xuất» sẽ đưa về trang mật khẩu của máy chủ ngầm nên không hiện (đóng cửa sổ là thoát).
-    ...(S.status && S.status.native_app ? [] : ["-", { label: "Đăng xuất", icon: "logout", red: true, run: async () => { await api("/api/app/logout", "POST"); location.href = (window.__zIng || "") + "/login"; } }])], { right: true, up: true });
+    ...((isMacDesktop() || (S.status && S.status.native_app)) ? [] : ["-", { label: "Đăng xuất", icon: "logout", red: true, run: async () => { await api("/api/app/logout", "POST"); location.href = (window.__zIng || "") + "/login"; } }])], { right: true, up: true });
 }
 async function loadAccQuick() {
   // Ô chọn nhanh ở đầu danh sách (như Tele): một cú bấm đổi tài khoản, khỏi vào Cài đặt. Chỉ hiện khi có từ 2 tài khoản trở lên.
@@ -3606,24 +6765,37 @@ async function loadAccQuick() {
 }
 $("acc-quick").addEventListener("change", async (e) => {
   const uid = e.target.value;
-  if (!confirm("Chuyển sang tài khoản đã chọn? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi).")) { loadAccQuick(); return; }
+  if (!(await uiConfirm("Chuyển sang tài khoản đã chọn? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi)."))) { loadAccQuick(); return; }
   const x = await api("/api/accounts/default", "POST", { uid });
   if (x.error) { toast("Không đổi được: " + x.error); loadAccQuick(); return; }
   toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400);
 });
 async function boot() {
-  let st; try { st = await api("/api/status"); } catch (e) { return; }
+  const [appSt, st] = await Promise.all([
+    api("/api/app/status").catch(() => null),
+    api("/api/status").catch(() => null),
+  ]);
+  if (appSt && !appSt.error && typeof appSt.logged_in === "boolean") {
+    S.desktop = typeof appSt.desktop === "string" ? appSt.desktop : "";
+  }
+  if (!st) return;
   S.status = st;
   loadAccQuick();
   const uid = String(st.uid || "");
-  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; }
+  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
   S.uid = uid; $("me-btn").replaceChildren(avatar(S.me));
   if (!st.login) return startQr();
   $("qr").hidden = true;
+  syncAppearance();
+  loadWallpapers();
   loadMyProfile();
   await Promise.all([loadContacts(false), loadCalls(), loadConversations()]);
   const m = /^#\/(user|group)\/(.+)$/.exec(location.hash);
   if (m) { const id = decodeURIComponent(m[2]), r = rowOf(m[1], id) || (S.conv[m[1] + "|" + id] ? convRow(S.conv[m[1] + "|" + id]) : null); if (r) openThread(r); }
+  if (S.status && S.status.login && (!sseRecovery || sseUid !== S.uid)) {
+    if (sseRecovery) { sseRecovery.stop(); sseRecovery = null; }
+    connectSse();
+  }
   if (booted) return; booted = true;
   connectSse();
   setInterval(() => { if (!document.hidden) loadConversations(); }, 20000);
@@ -3632,10 +6804,12 @@ async function boot() {
   setInterval(async () => {
     try {
       const wasLogin = !!(S.status && S.status.login);
-      S.status = await api("/api/status");
-      S.uid = String(S.status.uid || "");
+      const st = await api("/api/status");
+      if (!st || st.error || typeof st.login !== "boolean") return;
+      S.status = st;
+      S.uid = String(st.uid || "");
       if (wasLogin && !S.status.login) {
-        if (sseRecovery) sseRecovery.stop();
+        if (sseRecovery) { sseRecovery.stop(); sseRecovery = null; }
         S.qrClient = null;
         toast(sessionEndText(S.status) || "Phiên Ralo đã kết thúc.", 8000);
         startQr();
@@ -3670,7 +6844,7 @@ async function avatarMenu() {
   let r; try { r = await api("/api/accounts"); } catch (e) { r = null; }
   const rows = (r && r.accounts) || [];
   const switchTo = (uid) => async () => {
-    if (!confirm("Chuyển sang tài khoản đã chọn? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi).")) return;
+    if (!(await uiConfirm("Chuyển sang tài khoản đã chọn? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi)."))) return;
     const x = await api("/api/accounts/default", "POST", { uid });
     if (x.error) { toast("Không đổi được: " + x.error); return; }
     toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400);
@@ -3689,10 +6863,23 @@ $("btn-reload").addEventListener("click", async () => { toast("Đang tải lại
 $("btn-font").addEventListener("mousedown", (e) => { e.preventDefault(); saveComposerSelection($("msg-in")); });
 $("btn-font").addEventListener("click", toggleFontPop);
 $("btn-call").addEventListener("click", () => startCall(false)); $("btn-video").addEventListener("click", () => startCall(true));
+if ($("btn-chat-search")) $("btn-chat-search").addEventListener("click", () => { if (S.chatSearch.open) closeChatSearch(); else openChatSearch(); });
+if ($("chat-search-in")) {
+  $("chat-search-in").addEventListener("input", (e) => { S.chatSearch.q = e.target.value; runChatSearch(); });
+  $("chat-search-in").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); stepChatSearch(e.shiftKey ? 1 : -1); }
+    else if (e.key === "Escape") { e.preventDefault(); closeChatSearch(); }
+  });
+}
+if ($("chat-search-prev")) $("chat-search-prev").addEventListener("click", () => stepChatSearch(-1));
+if ($("chat-search-next")) $("chat-search-next").addEventListener("click", () => stepChatSearch(1));
+if ($("chat-search-more")) $("chat-search-more").addEventListener("click", () => loadMoreHistory());
+if ($("chat-search-close")) $("chat-search-close").addEventListener("click", () => closeChatSearch());
 $("btn-more").addEventListener("click", () => popup($("btn-more"), [
   { label: "Đính kèm tệp", icon: "clip", run: () => $("btn-attach").click() },
   { label: "Nhãn dán", icon: "sticker", run: () => $("btn-sticker").click() },
   { label: "Gửi 👍", icon: "thumb", run: () => $("btn-like").click() },
+  { label: "Tin nhắn nhanh", icon: "bolt", run: () => openQuickMsgModal() },
   { label: "Dịch vụ cho hội thoại này", icon: "grid", run: () => $("btn-thread-svc").click() }], { up: true, right: false }));
 document.querySelector("#pane-chat .head").addEventListener("click", (e) => { if (S.cur && e.target.closest("#chat-av, .head-main")) $("btn-info").click(); });
 $("msgs").addEventListener("scroll", syncChatHeadShadow, { passive: true });
@@ -3701,21 +6888,50 @@ $("btn-thread-svc").addEventListener("click", () => setTab("services"));
 $("btn-send").addEventListener("click", sendText); $("btn-like").addEventListener("click", () => sendRaw("👍"));
 $("btn-attach").addEventListener("click", () => $("file-in").click()); $("btn-img").addEventListener("click", () => $("img-in").click());
 for (const id of ["file-in", "img-in"]) $(id).addEventListener("change", (e) => { const f = [...e.target.files]; e.target.value = ""; if (f.length) stageFiles(f); });
-$("btn-sticker").addEventListener("click", toggleStickers); $("btn-rec").addEventListener("click", toggleRecord); $("btn-emoji").addEventListener("click", toggleEmoji); $("qr-again").addEventListener("click", () => startQr()); $("qr-back").addEventListener("click", qrBack);
-{ const comp = $("composer"); comp.insertBefore(h("div", { class: "attach-tray", id: "attach-tray", hidden: true }), comp.firstChild); comp.insertBefore(h("div", { class: "replybar", id: "reply-bar", hidden: true }), comp.firstChild); document.querySelector(".cinput").append(h("div", { class: "mentions", id: "mentions", role: "listbox", hidden: true })); }
+$("btn-sticker").addEventListener("click", toggleStickers); $("btn-rec").addEventListener("click", toggleRecord); if ($("btn-quickmsg")) $("btn-quickmsg").addEventListener("click", () => openQuickMsgModal()); $("btn-emoji").addEventListener("click", toggleEmoji); $("qr-again").addEventListener("click", () => startQr()); $("qr-back").addEventListener("click", qrBack);
+{ const comp = $("composer"); comp.insertBefore(h("div", { class: "attach-tray", id: "attach-tray", hidden: true }), comp.firstChild); comp.insertBefore(h("div", { class: "replybar", id: "reply-bar", hidden: true }), comp.firstChild); document.querySelector(".cinput").append(h("div", { class: "mentions", id: "mentions", role: "listbox", hidden: true }), h("div", { class: "quick-msgs", id: "quick-msgs", role: "listbox", hidden: true })); }
 $("msg-in").addEventListener("beforeinput", () => { if (pendingColor || pendingClearColor) snapshotPendingColorAnchor($("msg-in")); });
-$("msg-in").addEventListener("input", (e) => { applyPendingColorOnInput($("msg-in"), e); });
+$("msg-in").addEventListener("input", (e) => { applyPendingColorOnInput($("msg-in"), e); convertTypedMentions($("msg-in")); syncMentionsFromEditor($("msg-in")); });
 $("msg-in").addEventListener("input", autosize);
 $("msg-in").addEventListener("input", sendTyping);
 $("msg-in").addEventListener("input", () => { saveComposerSelection($("msg-in")); syncComposerEmpty($("msg-in")); updateComposerToolbar($("msg-in")); });
-for (const ev of ["input", "click", "keyup"]) $("msg-in").addEventListener(ev, updateMentions);
+for (const ev of ["input", "click", "keyup"]) $("msg-in").addEventListener(ev, () => { updateMentions(); updateQuickMsgSuggest(); });
 $("msg-in").addEventListener("keyup", () => { saveComposerSelection($("msg-in")); updateComposerToolbar($("msg-in")); });
 $("msg-in").addEventListener("mouseup", () => { saveComposerSelection($("msg-in")); updateComposerToolbar($("msg-in")); });
 $("msg-in").addEventListener("focus", () => updateComposerToolbar($("msg-in")));
 $("msg-in").addEventListener("compositionstart", () => { isComposing = true; $("msg-in").classList.remove("is-empty"); });
-$("msg-in").addEventListener("compositionend", (e) => { isComposing = false; applyPendingColorOnInput($("msg-in"), e); saveComposerSelection($("msg-in")); syncComposerEmpty($("msg-in")); updateComposerToolbar($("msg-in")); });
+$("msg-in").addEventListener("compositionend", (e) => { isComposing = false; applyPendingColorOnInput($("msg-in"), e); convertTypedMentions($("msg-in")); syncMentionsFromEditor($("msg-in")); saveComposerSelection($("msg-in")); syncComposerEmpty($("msg-in")); updateComposerToolbar($("msg-in")); });
 $("msg-in").addEventListener("keydown", (e) => {
   if (e.isComposing || isComposing || e.keyCode === 229) return;
+  const qmBox = $("quick-msgs");
+  if (qmBox && !qmBox.hidden) {
+    const items = qmBox._items || [];
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (items.length) S.qmIdx = (S.qmIdx + 1) % items.length;
+      updateQuickMsgSuggest();
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (items.length) S.qmIdx = (S.qmIdx - 1 + items.length) % items.length;
+      updateQuickMsgSuggest();
+      return;
+    }
+    if (e.key === "Enter" || e.key === "Tab") {
+      if (items.length) {
+        e.preventDefault();
+        pickQuickMessage(items[S.qmIdx] || items[0], qmBox._tokenLen || 1);
+        return;
+      }
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      qmBox.hidden = true;
+      return;
+    }
+  }
+  if (typeof handleMentionKeydown === "function" && handleMentionKeydown(e, $("msg-in"))) return;
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
     const key = (e.key || "").toLowerCase();
     if (key === "b") { e.preventDefault(); applyComposerFormat("bold"); return; }
@@ -3725,29 +6941,46 @@ $("msg-in").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); sendText(); }
 });
 $("msg-in").addEventListener("paste", (e) => {
-  const f = [...(e.clipboardData ? e.clipboardData.files : [])];
+  const cd = e.clipboardData;
+  let f = [...(cd ? cd.files : [])];
+  if (!f.length && cd && cd.items) {
+    f = [...cd.items].filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+  }
   if (f.length) { e.preventDefault(); stageFiles(f); return; }
-  if (!e.clipboardData) return;
-  e.preventDefault(); insertPlainTextAtCursor($("msg-in"), e.clipboardData.getData("text/plain"));
+  if (!cd) return;
+  e.preventDefault(); insertPlainTextAtCursor($("msg-in"), cd.getData("text/plain"));
 });
 document.addEventListener("click", (e) => { const st = $("stickers"); if (!st.hidden && !st.contains(e.target) && !e.target.closest("#btn-sticker")) st.hidden = true; });
 document.addEventListener("click", (e) => { const em = $("emoji"); if (!em.hidden && !em.contains(e.target) && !e.target.closest("#btn-emoji")) em.hidden = true; });
+document.addEventListener("click", (e) => { const qm = $("quick-msgs"); if (qm && !qm.hidden && !qm.contains(e.target) && e.target !== $("msg-in") && !(e.target && e.target.closest && e.target.closest("#msg-in"))) qm.hidden = true; });
 const mp = $("mainpane"); let dragN = 0; const dz = h("div", { class: "dropzone", hidden: true }, "Thả tệp để gửi"); mp.append(dz);
 mp.addEventListener("dragenter", (e) => { if (S.cur && S.tab === "chats" && e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { dragN++; dz.hidden = false; } });
 mp.addEventListener("dragleave", () => { dragN = Math.max(0, dragN - 1); if (!dragN) dz.hidden = true; });
 mp.addEventListener("dragover", (e) => { if (S.cur) e.preventDefault(); });
 mp.addEventListener("drop", (e) => { e.preventDefault(); dragN = 0; dz.hidden = true; if (S.cur && e.dataTransfer.files.length) stageFiles(e.dataTransfer.files); });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { e.preventDefault(); $("q").focus(); }
-  if (e.key === "Escape" && document.activeElement === $("q")) { $("q").value = ""; S.q = ""; renderList(); $("q").blur(); }
+  if (_lbEl) return;
+  if (_qmDlgEl && _qmDlgEl.isConnected !== false) {
+    if (e.key === "Escape") { e.preventDefault(); closeQuickMsgModal(); }
+    return;
+  }
+  const ae = document.activeElement;
+  const typing = ae && (/INPUT|TEXTAREA|SELECT/.test(ae.tagName || "") || ae.isContentEditable);
+  if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); $("q").focus(); }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || "").toLowerCase() === "f" && S.tab === "chats" && S.cur) {
+    e.preventDefault();
+    openChatSearch();
+    return;
+  }
+  if (e.key === "Escape") {
+    if (S.chatSearch.open) { closeChatSearch(); return; }
+    if (ae === $("q")) { $("q").value = ""; S.q = ""; renderList(); $("q").blur(); }
+  }
 });
 try {
-  if (window.Look) {      // Look tự áp giao diện đã nhớ; chuyển lựa chọn chủ đề cũ một lần, rồi đồng bộ với máy chủ (theo tài khoản)
-    const old = localStorage.getItem("zalo-theme"); if (old && old !== "auto" && Look.get().theme === "auto" && Look.OPTS.theme.some(([v]) => v === old)) Look.set({ theme: old });
-    Look.attach({ load: () => api("/api/settings/appearance").then((r) => (r && !r.error ? r.settings : null)), save: (v) => api("/api/settings/appearance", "POST", v) });
-  } else applyTheme(localStorage.getItem("zalo-theme") || "auto");
-  loadWallpapers();
-  S.sound = localStorage.getItem("zalo-sound") !== "0"; } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles });   // chỉ để kiểm thử giao diện
+  if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
+  S.sound = localStorage.getItem("zalo-sound") !== "0";
+} catch (e) { /* mặc định */ }
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

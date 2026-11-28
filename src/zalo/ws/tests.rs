@@ -262,3 +262,157 @@ async fn ws_routes_seen_and_group_event_frames_502_522_603_with_cmd_and_sub() {
     let st = state.lock().unwrap();
     assert_eq!((st.routed_ctrl, st.routed_sync, st.decode_errors), (3, 0, 0));
 }
+
+#[tokio::test]
+async fn ws_routes_reaction_frames_612_sub_0_and_1_with_cmd_sub_and_routed_ctrl() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let react_user = json!({"data": {"reacts": [{"uidFrom": "peer-1", "idTo": "0", "content": {"rType": 5, "rIcon": "/-heart", "rMsg": [{"gMsgID": "8537370937379", "cMsgID": 1793984341063_u64}]}}], "reactGroups": []}});
+        let react_group = json!({"data": {"reacts": [], "reactGroups": [{"uidFrom": "peer-2", "idTo": "7953696368991176113", "content": {"rType": 3, "rMsg": [{"gMsgID": "8537370937380"}]}}]}});
+        ws.send(Message::Binary(encode(612, 0, &packed(&react_user, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(612, 1, &packed(&react_group, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr), options(addr), tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+    let p_sub0 = rx.recv().await.unwrap();
+    let p_sub1 = rx.recv().await.unwrap();
+    assert_eq!((p_sub0["_ws_cmd"].as_u64(), p_sub0["_ws_sub"].as_u64()), (Some(612), Some(0)));
+    assert!(p_sub0["reacts"].is_array());
+    assert_eq!((p_sub1["_ws_cmd"].as_u64(), p_sub1["_ws_sub"].as_u64()), (Some(612), Some(1)));
+    assert!(p_sub1["reactGroups"].is_array());
+    let st = state.lock().unwrap();
+    assert_eq!((st.routed_ctrl, st.routed_sync, st.decode_errors), (2, 0, 0));
+}
+
+#[tokio::test]
+async fn ws_uses_active_http_connect_proxy_with_auth_instead_of_direct_connect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_fake = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let payload = json!({"data": {"msgs": [{"msgId": "via-proxy"}]}});
+        ws.send(Message::Binary(encode(501, 1, &packed(&payload, 0, &[7; 32])))).await.unwrap();
+        ws.close(Some(CloseFrame { code: CloseCode::Library(3003), reason: "done".into() })).await.unwrap();
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let seen_auth = Arc::new(Mutex::new(None::<String>));
+    let hits_clone = proxy_hits.clone();
+    let auth_clone = seen_auth.clone();
+    let proxy = tokio::spawn(async move {
+        let (mut client_stream, _) = proxy_listener.accept().await.unwrap();
+        hits_clone.fetch_add(1, Ordering::Relaxed);
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let n = client_stream.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            head.push(buf[0]);
+        }
+        let head_str = String::from_utf8(head).unwrap();
+        let expected_connect = format!("CONNECT {ws_addr} HTTP/1.1");
+        assert!(head_str.starts_with(&expected_connect), "head={head_str}");
+        let auth_line = head_str
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:"))
+            .map(str::to_owned);
+        *auth_clone.lock().unwrap() = auth_line;
+        let mut upstream_stream = TcpStream::connect(ws_addr).await.unwrap();
+        client_stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream_stream).await;
+    });
+
+    let root = crate::test_support::Fixture::new();
+    let store = crate::proxy::ProxyStore::new(&root.0);
+    let public = store.update(&json!({"action": "add", "url": format!("http://fake-u:fake-p@{proxy_addr}")})).unwrap();
+    let id = public["items"][0]["id"].as_str().unwrap();
+    store.update(&json!({"action": "activate", "id": id})).unwrap();
+
+    let endpoints = ZaloEndpoints::loopback(ws_addr).with_proxy_store(root.0.join("proxy.json"));
+    let (tx, mut rx) = mpsc::channel(4);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(endpoints, options(ws_addr), tx, state.clone())).await.unwrap();
+    ws_fake.await.unwrap();
+    proxy.await.unwrap();
+
+    assert_eq!(proxy_hits.load(Ordering::Relaxed), 1);
+    let expected_auth = format!("Basic {}", STANDARD.encode("fake-u:fake-p"));
+    let auth_line = seen_auth.lock().unwrap().clone().expect("missing Proxy-Authorization");
+    assert!(auth_line.contains(&expected_auth), "auth_line={auth_line}");
+    assert_eq!(rx.recv().await.unwrap()["msgs"][0]["msgId"], "via-proxy");
+    let st = state.lock().unwrap();
+    assert_eq!(st.state, "disabled");
+    assert!(st.kicked);
+}
+
+#[tokio::test]
+async fn ws_stops_when_events_receiver_is_dropped_and_resets_pong_on_hello() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let fake_a = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener_a.accept().await {
+            if let Ok(mut ws) = accept_async(stream).await {
+                let _ = ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await;
+                let payload = json!({"data": {"msgs": [{"msgId": "dropped-rx"}]}});
+                let _ = ws.send(Message::Binary(encode(501, 1, &packed(&payload, 0, &[7; 32])))).await;
+            }
+        }
+    });
+    let (tx_a, rx_a) = mpsc::channel(1);
+    drop(rx_a);
+    let state_a = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr_a), options(addr_a), tx_a, state_a.clone()))
+        .await
+        .unwrap();
+    fake_a.abort();
+    {
+        let st = state_a.lock().unwrap();
+        assert_eq!(st.state, "disabled");
+        assert_eq!(st.reconnects, 0);
+    }
+
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let fake_b = tokio::spawn(async move {
+        let (stream, _) = listener_b.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Ping(p) = msg {
+                ws.send(Message::Pong(p)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                ws.close(Some(CloseFrame { code: CloseCode::Library(3003), reason: "pong-ok".into() })).await.unwrap();
+                break;
+            }
+        }
+    });
+    let mut opt_b = options(addr_b);
+    opt_b.ping = Duration::from_millis(12);
+    opt_b.hello = Duration::from_millis(100);
+    let (tx_b, _rx_b) = mpsc::channel(4);
+    let state_b = Mutex::new(Status::default());
+    let noop = StateHook { last: Mutex::new("idle"), callback: |_: &'static str, _: &str| {} };
+    let result = timeout(
+        Duration::from_secs(2),
+        connection(&ZaloEndpoints::loopback(addr_b), &opt_b, &opt_b.urls[0], &tx_b, &state_b, &noop),
+    )
+    .await
+    .unwrap();
+    fake_b.await.unwrap();
+    assert_eq!(result, Err(Error::Kicked));
+}

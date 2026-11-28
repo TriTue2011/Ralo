@@ -19,6 +19,24 @@ impl std::fmt::Display for Error {
 pub struct Status { pub state: &'static str,pub last_error:String,pub polls:u64,pub errors:usize,pub auth_failed:bool,pub kicked_out:bool,pub rotations:u64 }
 impl Default for Status { fn default()->Self {Self {state:"idle",last_error:String::new(),polls:0,errors:0,auth_failed:false,kicked_out:false,rotations:0}} }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BackfillSummary {
+    pub batches: usize,
+    pub markers: usize,
+    pub decreased: usize,
+}
+
+fn batch_has_more(data: &Value) -> bool {
+    let more = data["more"]
+        .as_i64()
+        .or_else(|| data["more"].as_str().and_then(|s| s.parse::<i64>().ok()))
+        .or_else(|| data["more"].as_bool().map(|b| if b { 1 } else { 0 }))
+        .unwrap_or(0);
+    let reset = super::cursor::text(&data["resetLastActionId"]);
+    let has_reset = !matches!(reset.as_str(), "" | "0" | "NaN");
+    more > 0 || has_reset
+}
+
 type RevokeCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 pub struct Poller {
@@ -42,6 +60,66 @@ impl Poller {
         self.max_backoff = max.max(base);
         self
     }
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(10));
+        self
+    }
+
+    /// Lượt «bù đã đọc» một lần bằng con trỏ tạm mới (`Cursor::default()`), tối đa `max_batches` lô theo `more`.
+    /// KHÔNG ghi `sync_cursor.json`, KHÔNG nạp tin nhắn — chỉ áp mốc đã đọc qua `Ingress::apply_self_seen_only`.
+    /// Lỗi mạng / giải mã ở lượt bù chỉ ghi nhật ký rồi bỏ qua, không làm hỏng phiên.
+    pub async fn backfill_read_state(
+        mut self,
+        ingress: Arc<Ingress>,
+        valid: Arc<AtomicBool>,
+        max_batches: usize,
+    ) -> BackfillSummary {
+        let mut summary = BackfillSummary::default();
+        if self.urls.is_empty() || max_batches == 0 || !valid.load(Ordering::Acquire) {
+            return summary;
+        }
+        self.cursor = Cursor::default();
+        for _ in 0..max_batches {
+            if !valid.load(Ordering::Acquire) {
+                break;
+            }
+            match self.once().await {
+                Ok(Outcome::Batch(data)) => {
+                    summary.batches += 1;
+                    match ingress.apply_self_seen_only(&data).await {
+                        Ok((markers, decreased)) => {
+                            summary.markers += markers;
+                            summary.decreased += decreased;
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "[bu_da_doc] lo={} moc={} giam={} loi=luu_tru",
+                                summary.batches, summary.markers, summary.decreased
+                            );
+                            return summary;
+                        }
+                    }
+                    self.cursor.update(&data);
+                    if !batch_has_more(&data) {
+                        break;
+                    }
+                }
+                Ok(Outcome::Empty) | Ok(Outcome::Rotated) => break,
+                Err(err) => {
+                    eprintln!(
+                        "[bu_da_doc] lo={} moc={} giam={} loi={err}",
+                        summary.batches, summary.markers, summary.decreased
+                    );
+                    return summary;
+                }
+            }
+        }
+        eprintln!(
+            "[bu_da_doc] lo={} moc={} giam={}",
+            summary.batches, summary.markers, summary.decreased
+        );
+        summary
+    }
     pub(crate) fn backoff_delay(base:Duration,max:Duration,errors:usize)->Duration {
         let shift=errors.saturating_sub(1).min(5) as u32;
         base.saturating_mul(1u32<<shift).min(max)
@@ -54,8 +132,8 @@ impl Poller {
         url.set_query(Some(&format!("{existing}zpw_ver={}&zpw_type={}&params={}&ts={}",self.identity.1,self.identity.0,self.cursor.param(),crate::auth::now() as u64)));
         let (status,payload)=match self.http.poll_json(url,self.timeout).await {
             Ok(reply)=>reply,
-            Err(http::Error::Timeout)=>{self.index+=1;return Ok(Outcome::Rotated);}
-            Err(error)=>{if error==http::Error::InvalidJson {self.index+=1;}return Err(Error::Http(error));}
+            Err(http::Error::Timeout)=>{self.index=self.index.wrapping_add(1);return Ok(Outcome::Rotated);}
+            Err(error)=>return Err(Error::Http(error)),
         };
         if matches!(status,StatusCode::UNAUTHORIZED|StatusCode::FORBIDDEN){return Err(Error::Auth);}
         if status!=StatusCode::OK{return Err(Error::Code(i64::from(status.as_u16())));}
@@ -63,7 +141,13 @@ impl Poller {
         match payload["error_code"].as_i64() {
             Some(-69)=>return Err(Error::Stop),Some(600)=>return Err(Error::Auth),Some(0)|None=>(),Some(code)=>return Err(Error::Code(code)),
         }
-        let data=crypto::postlogin(&payload,&self.key).map_err(|_|Error::Decode)?;
+        let data = match crypto::postlogin(&payload, &self.key) {
+            Ok(data) => data,
+            Err(crypto::Error::Outer(Some(-69)) | crypto::Error::Inner(Some(-69))) => return Err(Error::Stop),
+            Err(crypto::Error::Outer(Some(600)) | crypto::Error::Inner(Some(600))) => return Err(Error::Auth),
+            Err(crypto::Error::Outer(Some(code)) | crypto::Error::Inner(Some(code))) => return Err(Error::Code(code)),
+            Err(_) => return Err(Error::Decode),
+        };
         if data.is_null(){Ok(Outcome::Empty)}else if data.is_object(){Ok(Outcome::Batch(data))}else{Err(Error::Decode)}
     }
 
@@ -241,5 +325,325 @@ mod tests {
         let empty_status = Arc::new(Mutex::new(Status::default()));
         empty_poller.run(Channel::Msg, "fake-own".into(), cursors, ingress, empty_status.clone(), Arc::new(AtomicBool::new(true))).await;
         assert_eq!(empty_status.lock().unwrap().state, "no_endpoints");
+    }
+
+    #[tokio::test]
+    async fn backfill_read_state_drains_clear_unreads_without_touching_cursor_store_or_adding_messages_or_rewinding() {
+        use axum::http::Uri;
+
+        let root = crate::test_support::Fixture::new();
+        let cursors = CursorStore::open(&root.0);
+        cursors
+            .save(
+                Channel::Msg,
+                "fake-own",
+                &Cursor::from_value(&json!({"lastActionId": "999000"})),
+            )
+            .unwrap();
+        let cursor_bytes_before = std::fs::read(root.0.join("sync_cursor.json")).unwrap();
+
+        let store = Arc::new(crate::store::Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(crate::events::EventHub::default());
+        let sub = hub.subscribe(None).unwrap();
+        let hooks = crate::webhooks::Webhooks::open(&root.0, &json!({}));
+        let ingress = Arc::new(Ingress::new(
+            store.clone(),
+            hub,
+            hooks,
+            "fake-own".into(),
+        ));
+
+        ingress
+            .handle(json!({
+                "msgs": [
+                    {"msgId": "u1", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin 1", "ts": 1700000010000i64},
+                    {"msgId": "u2", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin 2", "ts": 1700000020000i64},
+                    {"msgId": "k1", "uidFrom": "peer-keep", "idTo": "fake-own", "content": "giu 1", "ts": 1700000010000i64},
+                    {"msgId": "k2", "uidFrom": "peer-keep", "idTo": "fake-own", "content": "giu 2", "ts": 1700000050000i64}
+                ],
+                "groupMsgs": [
+                    {"msgId": "g1", "uidFrom": "peer-1", "idTo": "7953696368991176113", "content": "nhom 1", "ts": 1700000030000i64}
+                ]
+            }))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            assert_eq!(sub.next().await["type"], "message");
+        }
+        store
+            .mark_read_up_to("user", "peer-keep", Some(1700000030.0), None)
+            .unwrap();
+
+        let seen_params = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sp = seen_params.clone();
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/lp/",
+            get(move |uri: Uri| {
+                let sp = sp.clone();
+                async move {
+                    let params = uri
+                        .query()
+                        .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("params=")))
+                        .unwrap_or("")
+                        .to_owned();
+                    let hit = {
+                        let mut log = sp.lock().unwrap();
+                        let idx = log.len();
+                        log.push(params);
+                        idx
+                    };
+                    if hit == 0 {
+                        Json(json!({
+                            "error_code": 0,
+                            "data": {
+                                "more": 1,
+                                "lastActionId": "100",
+                                "clearUnreads": [
+                                    {"idTo": "peer-1", "isGroup": 0, "lastMsgId": "u2", "ts": 1700000020000i64, "type": 0},
+                                    {"idTo": "peer-keep", "isGroup": 0, "lastMsgId": "999", "ts": 1700000099000i64, "type": 2, "sct": 1}
+                                ],
+                                "msgs": [
+                                    {"msgId": "m-should-not-store", "uidFrom": "peer-1", "idTo": "fake-own", "content": "khong duoc luu", "ts": 1700000090000i64}
+                                ]
+                            }
+                        }))
+                    } else {
+                        Json(json!({
+                            "error_code": 0,
+                            "data": {
+                                "more": 0,
+                                "lastActionId": "200",
+                                "statusMap": {
+                                    "clearUnreads": [
+                                        {"idTo": "g7953696368991176113", "isGroup": 1, "lastMsgId": "g1", "ts": "1700000030000"}
+                                    ]
+                                },
+                                "clearUnreadInfo": [
+                                    {"idTo": "peer-keep", "isGroup": 0, "lastMsgId": "k1", "ts": 1700000010000i64}
+                                ]
+                            }
+                        }))
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let poller = Poller::new(
+            vec![format!("http://{}/lp", fake.addr)],
+            1,
+            endpoints,
+            http,
+            String::new(),
+            (30, 695),
+            Cursor::from_value(&json!({"lastActionId": "999000"})),
+        );
+        let valid = Arc::new(AtomicBool::new(true));
+        let summary = poller
+            .backfill_read_state(ingress.clone(), valid.clone(), 5)
+            .await;
+
+        assert_eq!(
+            summary,
+            BackfillSummary {
+                batches: 2,
+                markers: 3,
+                decreased: 2,
+            }
+        );
+
+        let unread_of = |tid: &str| {
+            store
+                .threads()
+                .unwrap()
+                .into_iter()
+                .find(|t| t["thread_id"] == tid)
+                .unwrap()["unread"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(unread_of("peer-1"), 0);
+        assert_eq!(unread_of("7953696368991176113"), 0);
+        assert_eq!(unread_of("peer-keep"), 1);
+        assert_eq!(store.history("user", "peer-1", 10, 0, None).unwrap().0.len(), 2);
+
+        let ev1 = sub.next().await;
+        let ev2 = sub.next().await;
+        assert_eq!(ev1["type"], "mark_seen");
+        assert_eq!(ev2["type"], "mark_seen");
+        assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
+
+        assert_eq!(
+            std::fs::read(root.0.join("sync_cursor.json")).unwrap(),
+            cursor_bytes_before
+        );
+        assert!(
+            CursorStore::open(&root.0)
+                .load(Channel::Msg, "fake-own")
+                .param()
+                .starts_with("999000,")
+        );
+
+        let recorded = seen_params.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].starts_with("1,1,"), "{}", recorded[0]);
+        assert!(recorded[1].starts_with("100,1,"), "{}", recorded[1]);
+    }
+
+    #[tokio::test]
+    async fn backfill_read_state_caps_at_five_batches_and_ignores_network_or_decode_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/forever/",
+                    get(move || {
+                        let h = h.clone();
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            Json(json!({"error_code": 0, "data": {"msgs": [], "more": 1, "lastActionId": "10"}}))
+                        }
+                    }),
+                )
+                .route("/bad/", get(|| async { "fake-not-json" }))
+                .route(
+                    "/500/",
+                    get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error_code": 500}))) }),
+                ),
+        )
+        .await;
+
+        let root = crate::test_support::Fixture::new();
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let store = Arc::new(crate::store::Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(
+            store,
+            Arc::new(crate::events::EventHub::default()),
+            crate::webhooks::Webhooks::open(&root.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let valid = Arc::new(AtomicBool::new(true));
+
+        let forever_poller = Poller::new(
+            vec![format!("http://{}/forever", fake.addr)],
+            1,
+            endpoints.clone(),
+            http.clone(),
+            String::new(),
+            (30, 695),
+            Cursor::default(),
+        )
+        .with_timeout(Duration::from_secs(2));
+        let summary = forever_poller
+            .backfill_read_state(ingress.clone(), valid.clone(), 5)
+            .await;
+        assert_eq!(hits.load(Ordering::Relaxed), 5);
+        assert_eq!(summary.batches, 5);
+        assert!(valid.load(Ordering::Acquire));
+
+        for path in ["/bad", "/500"] {
+            let err_poller = Poller::new(
+                vec![format!("http://{}{path}", fake.addr)],
+                1,
+                endpoints.clone(),
+                http.clone(),
+                String::new(),
+                (30, 695),
+                Cursor::default(),
+            )
+            .with_timeout(Duration::from_secs(2));
+            let err_summary = err_poller
+                .backfill_read_state(ingress.clone(), valid.clone(), 5)
+                .await;
+            assert_eq!(err_summary, BackfillSummary::default());
+            assert!(valid.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn inner_encrypted_stop_and_auth_codes_map_to_stop_and_auth_and_invalid_json_rotates_even_urls() {
+        use std::sync::atomic::AtomicUsize;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let key = STANDARD.encode([7u8; 32]);
+        let enc_stop = crypto::session_encrypt(&key, &json!({"error_code": -69})).unwrap();
+        let enc_auth = crypto::session_encrypt(&key, &json!({"error_code": 600})).unwrap();
+        let bad_hits = Arc::new(AtomicUsize::new(0));
+        let bh = bad_hits.clone();
+        let good_hits = Arc::new(AtomicUsize::new(0));
+        let gh = good_hits.clone();
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/inner-stop/", get(move || {
+                let enc_stop = enc_stop.clone();
+                async move { Json(json!({"error_code": 0, "data": enc_stop})) }
+            }))
+            .route("/inner-auth/", get(move || {
+                let enc_auth = enc_auth.clone();
+                async move { Json(json!({"error_code": 0, "data": enc_auth})) }
+            }))
+            .route("/bad-json/", get(move || {
+                let bh = bh.clone();
+                async move {
+                    bh.fetch_add(1, Ordering::Relaxed);
+                    "not-json"
+                }
+            }))
+            .route("/good/", get(move || {
+                let gh = gh.clone();
+                async move {
+                    gh.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({"error_code": 0, "data": {"msgs": [], "lastActionId": "rotated-ok"}}))
+                }
+            }))
+        ).await;
+
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let mut stop_poller = Poller::new(
+            vec![format!("http://{}/inner-stop", fake.addr)],
+            1, endpoints.clone(), http.clone(), key.clone(), (30, 695), Cursor::default(),
+        );
+        assert_eq!(stop_poller.once().await, Err(Error::Stop));
+
+        let mut auth_poller = Poller::new(
+            vec![format!("http://{}/inner-auth", fake.addr)],
+            1, endpoints.clone(), http.clone(), key.clone(), (30, 695), Cursor::default(),
+        );
+        assert_eq!(auth_poller.once().await, Err(Error::Auth));
+
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(crate::store::Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(
+            store,
+            Arc::new(crate::events::EventHub::default()),
+            crate::webhooks::Webhooks::open(&root.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let cursors = Arc::new(CursorStore::open(&root.0));
+        let mut rot_poller = Poller::new(
+            vec![format!("http://{}/bad-json", fake.addr), format!("http://{}/good", fake.addr)],
+            1, endpoints, http, key, (30, 695), Cursor::default(),
+        );
+        rot_poller.base_backoff = Duration::from_millis(2);
+        rot_poller.max_backoff = Duration::from_millis(5);
+        rot_poller.poll_pause = Duration::from_millis(2);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let valid = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(rot_poller.run(Channel::Msg, "fake-own".into(), cursors.clone(), ingress, status.clone(), valid.clone()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !cursors.load(Channel::Msg, "fake-own").param().starts_with("rotated-ok,") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        valid.store(false, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        assert_eq!(bad_hits.load(Ordering::Relaxed), 1);
+        assert!(good_hits.load(Ordering::Relaxed) >= 1);
     }
 }

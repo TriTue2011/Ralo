@@ -44,7 +44,7 @@ impl Gate {
 fn has_query_token(uri: &axum::http::Uri) -> bool {
     let mut url = reqwest::Url::parse("http://loopback.invalid/").unwrap();
     url.set_query(uri.query());
-    url.query_pairs().any(|(k, v)| k == "token" && !v.is_empty())
+    url.query_pairs().find(|(k, _)| k == "token").is_some_and(|(_, v)| !v.is_empty())
 }
 
 pub(super) async fn middleware(State(app): State<Arc<App>>, request: Request, next: axum::middleware::Next) -> Response {
@@ -112,5 +112,20 @@ mod tests {
         assert_eq!(gate.status(&config, "fake-token", 2061.0)["seconds_left"], 49);
         gate.lock("fake-token"); assert_eq!(gate.status(&config, "fake-token", 2061.0)["unlocked"], false);
         assert!(!Gate::allowed("/ui/../api/contacts"));
+    }
+
+    #[test]
+    fn has_query_token_uses_first_token_parameter() {
+        assert!(!has_query_token(&"/api/call/video/view?token=&token=1&call_id=7".parse().unwrap()));
+        assert!(has_query_token(&"/api/call/video/view?token=abc".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn pin_blocks_duplicate_empty_token_bypass_on_video_view() {
+        let root = crate::test_support::Fixture::new();
+        let app = super::super::router(root.config(&[("ZALO_PC_APP_PIN", "fake-pin")]).unwrap());
+        let cookie = super::super::tests::login_ok(&app).await;
+        let (code, _, body) = super::super::tests::send(&app, "GET", "/api/call/video/view?token=&token=1&call_id=7", &cookie, "").await;
+        assert_eq!((code, body), (423, json!({"error":"privacy_locked"})));
     }
 }

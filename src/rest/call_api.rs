@@ -139,7 +139,7 @@ fn id(body: &Value) -> Result<Option<u32>, Response> {
     }
 }
 
-fn id_traced(
+pub(super) fn id_traced(
     trace: &crate::calls::trace::CallTrace,
     body: &Value,
     caller: &str,
@@ -166,6 +166,7 @@ fn service_error_status_and_code(err: &crate::calls::service::CallServiceError) 
             }
         }
         CallServiceError::Bad(code) => (StatusCode::BAD_REQUEST, *code),
+        CallServiceError::Upstream(crate::zalo::chat::Error::LoggedOut) => (StatusCode::UNAUTHORIZED, err.error()),
         CallServiceError::BadGateway(_) | CallServiceError::BadGatewayDiag(_, _) | CallServiceError::Upstream(_) => (StatusCode::BAD_GATEWAY, err.error()),
     }
 }
@@ -188,7 +189,14 @@ fn result(result: Result<Value, crate::calls::service::CallServiceError>) -> Res
         Err(CallServiceError::Unsupported(code)) => error(StatusCode::BAD_REQUEST, code),
         Err(CallServiceError::BadGateway(code)) => error(StatusCode::BAD_GATEWAY, code),
         Err(CallServiceError::BadGatewayDiag(code, _)) => error(StatusCode::BAD_GATEWAY, code),
-        Err(CallServiceError::Upstream(upstream_error)) => error(StatusCode::BAD_GATEWAY, &upstream_error.to_string()),
+        Err(CallServiceError::Upstream(upstream_error)) => {
+            let status = if matches!(upstream_error, crate::zalo::chat::Error::LoggedOut) {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            error(status, &upstream_error.to_string())
+        }
     }
 }
 
@@ -223,7 +231,9 @@ pub(super) async fn audio_out(State(app): State<Arc<App>>, Path(token): Path<Str
         return error(StatusCode::NOT_FOUND, "token_khong_hop_le");
     };
     trace_rest_call(&trace, None, caller, &path, StatusCode::OK, None, "");
-    let stream = futures_util::stream::unfold((true, rx, tokio::time::interval(std::time::Duration::from_millis(20))), |(first, mut rx, mut tick)| async move {
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let stream = futures_util::stream::unfold((true, rx, tick), |(first, mut rx, mut tick)| async move {
         if first { return Some((Ok::<_, std::io::Error>(crate::calls::audio::wav_header()), (false, rx, tick))); }
         tick.tick().await;
         let frame = crate::calls::audio::output_frame(&mut rx)?;
@@ -336,9 +346,11 @@ pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Re
     };
     let response = receive.calls.request(&body).await;
     if let Ok(value) = &response {
-        if let Some(id) = value["call_id"].as_u64() {
-            receive.calls.remember_devices(id as u32, settings);
-            receive.calls.auto_media_devices(id as u32);
+        if value.get("ended_reason").is_none() {
+            if let Some(id) = value["call_id"].as_u64().filter(|id| receive.calls.active_call(Some(*id as u32)).is_some()) {
+                receive.calls.remember_devices(id as u32, settings);
+                receive.calls.auto_media_devices(id as u32);
+            }
         }
     }
     match &response {
@@ -380,7 +392,7 @@ pub(super) async fn answer(State(app): State<Arc<App>>, request: Request) -> Res
     let response = receive.calls.answer_with(call_id, &body).await;
     if let Ok(value) = &response {
         if value["already"] != true {
-            if let Some(id) = value["call_id"].as_u64() {
+            if let Some(id) = value["call_id"].as_u64().filter(|id| receive.calls.active_call(Some(*id as u32)).is_some()) {
                 receive.calls.remember_devices(id as u32, settings);
                 receive.calls.auto_media_devices(id as u32);
             }
@@ -527,7 +539,7 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
     let defaults = app.devices.get(app.zalo.summary().3);
     let mut settings = receive.calls.call_devices(call_id, defaults);
     if action == "standby" {
-        let got = match remember_standby(&mut settings, &body) {
+        let got = match remember_standby(&mut settings, &body, app.devices.personal_mode) {
             Ok(got) => got,
             Err(error) => {
                 trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "action=standby");
@@ -564,7 +576,7 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
         settings[&key] = json!(value.round().clamp(0.0, 300.0) as u64);
     }
     if let Some(picked) = body["ha_device"].as_str().filter(|v| !v.is_empty()) {
-        let kind = if matches!(target, "video" | "upgrade") { "camera" } else { target };
+        let kind = if matches!(target, "video" | "upgrade" | "accept_video") { "camera" } else { target };
         let Some(device) = app.devices.lookup(kind, picked) else {
             trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
             return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":"thiet_bi_ha_khong_co_trong_danh_sach"}))).into_response();
@@ -589,7 +601,7 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
             body["video"][key] = value;
         }
     }
-    if let Err(code) = crate::calls::devices::merge(&mut settings, &body) {
+    if let Err(code) = crate::calls::devices::merge_mode(&mut settings, &body, app.devices.personal_mode) {
         trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
         return send::bad(&code);
     }
@@ -639,7 +651,7 @@ pub(super) async fn video(State(app): State<Arc<App>>, request: Request) -> Resp
 
 fn business(code: &str) -> Response { Json(json!({"ok":false,"error":code})).into_response() }
 
-fn remember_standby(settings: &mut Value, body: &Value) -> Result<Vec<&'static str>, Response> {
+fn remember_standby(settings: &mut Value, body: &Value, personal: bool) -> Result<Vec<&'static str>, Response> {
     let mut standby = settings.get("standby").cloned().unwrap_or_else(|| json!({}));
     let mut got = Vec::new();
     for key in ["mic_url", "mic_format", "camera_url", "speaker_url"] {
@@ -648,7 +660,7 @@ fn remember_standby(settings: &mut Value, body: &Value) -> Result<Vec<&'static s
             let mut patch = json!({});
             patch[key] = value.clone();
             let mut checked = crate::calls::devices::defaults();
-            crate::calls::devices::merge(&mut checked, &patch).map_err(|code| send::bad(&code))?;
+            crate::calls::devices::merge_mode(&mut checked, &patch, personal).map_err(|code| send::bad(&code))?;
             standby[key] = checked[key].clone();
             got.push(key);
         }
@@ -675,8 +687,8 @@ fn call_options(app: &App, body: &Value) -> Result<Value, Response> {
     if let Some(flag) = patch["echo_guard"].as_str() {
         patch["echo_guard"] = json!(matches!(flag.to_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     }
-    crate::calls::devices::merge(&mut settings, &patch).map_err(|code| send::bad(&code))?;
-    remember_standby(&mut settings, body)?;
+    crate::calls::devices::merge_mode(&mut settings, &patch, app.devices.personal_mode).map_err(|code| send::bad(&code))?;
+    remember_standby(&mut settings, body, app.devices.personal_mode)?;
     Ok(settings)
 }
 
@@ -739,7 +751,9 @@ pub(super) async fn say(State(app): State<Arc<App>>, request: Request) -> Respon
 pub(super) async fn devices(State(app): State<Arc<App>>, request: Request) -> Response {
     if let Err(error) = send::receiving(&app, &request) { return error; }
     let active = app.zalo.summary().3;
-    let params: std::collections::HashMap<String, String> = reqwest::Url::parse(&format!("http://loopback.invalid{}", request.uri())).unwrap().query_pairs().into_owned().collect();
+    let mut url = reqwest::Url::parse("http://loopback.invalid/").unwrap();
+    url.set_query(request.uri().query());
+    let params: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
     let client = match crate::calls::devices::Devices::which(active, params.get("client").map(String::as_str)) {
         Ok(c) => c,
         Err(code) => return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":code}))).into_response(),

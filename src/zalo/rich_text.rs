@@ -475,6 +475,7 @@ fn inline_line(line: &str, base: &BTreeSet<&'static str>) -> (Vec<char>, Vec<BTr
         }
         for kind in ["c_", "f_"] {
             if let Some(&top) = tags.iter().rfind(|&&t| t.starts_with(kind)) {
+                st.retain(|t| !t.starts_with(kind));
                 st.insert(top);
             }
         }
@@ -1587,5 +1588,28 @@ mod tests {
         assert_eq!(catalog["emoji"].as_object().unwrap().len(), 67);
         assert_eq!(catalog["reactions"].as_array().unwrap().len(), 54);
         assert_eq!(catalog["style"]["color"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn inline_size_tag_overrides_heading_base_size_token() {
+        let (plain, styles) = render(
+            "# Tiêu đề {small}(phụ){/}",
+            "markdown",
+            None,
+            None,
+            None,
+            false,
+            None,
+            &Style::default(),
+        )
+        .unwrap();
+        assert_eq!(plain, "Tiêu đề (phụ)");
+        assert_eq!(
+            styles,
+            vec![
+                json!({"start": 0, "len": 8, "st": "f_18,b"}),
+                json!({"start": 8, "len": 5, "st": "f_13,b"}),
+            ]
+        );
     }
 }

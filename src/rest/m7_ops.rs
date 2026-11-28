@@ -10,8 +10,10 @@ pub(super) async fn call_answered(State(app):State<Arc<App>>,request:Request)->a
     let path = request.uri().path().to_owned();
     let receive=match super::call_api::receiving_traced(&app, &request, caller, &path, None){Ok(receive)=>receive,Err(error)=>return error};
     let body=match super::call_api::body_traced(&app.zalo.trace, request, caller, &path).await{Ok(body)=>body,Err(error)=>return error};
-    let requested=body.get("call_id").and_then(|value|value.as_u64().or_else(||value.as_str()?.trim().parse::<u64>().ok()))
-        .filter(|id|(1..=u32::MAX as u64).contains(id)).map(|id|id as u32);
+    let requested = match super::call_api::id_traced(&app.zalo.trace, &body, caller, &path) {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
     match receive.calls.mark_answered_api(requested) {
         Some(value)=>{
             let cid = value["call_id"].as_u64().map(|n| n as u32);
@@ -29,6 +31,13 @@ pub(super) async fn call_answered(State(app):State<Arc<App>>,request:Request)->a
 pub(super) async fn retry_sync(State(app): State<Arc<App>>, request: Request) -> Response {
     let account = match m7_account::account(&app, &request) { Ok(account) => account, Err(error) => return error };
     if !account.has_session() {
+        let status = account.receive_status();
+        let sync = status["sync"].as_str().unwrap_or("");
+        let ctrl = status["ctrl"].as_str().unwrap_or("");
+        if matches!(sync, "auth_failed" | "kicked_out") || matches!(ctrl, "auth_failed" | "kicked_out") {
+            let reported = if sync == "auth_failed" || ctrl == "auth_failed" { "auth_failed" } else { "kicked_out" };
+            return Json(json!({"ok":false,"sync":reported,"sync_error":status["sync_error"]})).into_response();
+        }
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap");
     }
     let Some(receive) = account.receive() else {
@@ -91,6 +100,8 @@ mod tests {
             assert_eq!(send(&app, "POST", &format!("{path}?account=unknown"), &cookie, "{}").await.0, 404);
         }
         let path = "/api/call/answered?account=fake-own";
+        assert_eq!(send(&app, "POST", path, &cookie, r#"{"call_id":"abc"}"#).await.0, 400);
+        assert_eq!(send(&app, "POST", path, &cookie, r#"{"call_id":0}"#).await.0, 400);
         let (code, _, answered) = send(&app, "POST", path, &cookie, r#"{"call_id":"777"}"#).await;
         assert_eq!(code, 200);
         assert_eq!(answered, json!({"ok":true,"call_id":777,"status":"answered",

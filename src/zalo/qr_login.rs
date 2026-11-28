@@ -274,8 +274,19 @@ impl Flow<'_> {
                     }
                     return Ok(());
                 }
-                Some(-20) if round < QR_RENEWALS && ticket.adopt(self.endpoints, data)? => ticket.publish(progress),
-                Some(-20) => return Ok(()), // Với QR cũ, bước xác nhận quyết định kết quả.
+                Some(-20) => {
+                    let has_renewal = text(&data["chk_wait_scan"]).is_some() && text(&data["chk_wait_cfirm"]).is_some();
+                    if has_renewal {
+                        if round == QR_RENEWALS {
+                            return Err(Error::Expired);
+                        }
+                        if ticket.adopt(self.endpoints, data)? {
+                            ticket.publish(progress);
+                        }
+                    } else {
+                        return Ok(()); // Với QR cũ, bước xác nhận quyết định kết quả.
+                    }
+                }
                 other => return Err(Error::Code("wait_scan", other)),
             }
         }

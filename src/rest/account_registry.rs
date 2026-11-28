@@ -54,14 +54,19 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
         || path.starts_with("/api/thread/") || path.starts_with("/api/svc/") || matches!(path,"/api/contacts"|"/api/contacts/profiles")
         || matches!(path, "/api/conversations" | "/api/watch" | "/api/inbox/summary" | "/api/events")
         || path.starts_with("/api/webhooks") || path.starts_with("/api/retention")
-        || path == "/api/history-sync/status" || path.starts_with("/api/settings/") || path == "/api/voice2text";
+        || path.starts_with("/api/history-sync/") || path.starts_with("/api/settings/") || path.starts_with("/api/voice2text")
+        || path.starts_with("/api/group/") || path.starts_with("/api/file/") || path == "/api/sync/retry"
+        || path.starts_with("/api/stickers/") || path == "/api/reaction/list"
+        || path == "/api/diagnostics" || path == "/api/engine/status";
     let token_audio = path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/") || path == "/api/call/video/view";
     if !scoped || token_audio { return Ok((app, request)); }
     if !authenticated(&app, request.headers()) { return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app")); }
     let mut selector = query_account(request.uri());
     let raw_audio = path.starts_with("/api/call/audio/in/") || path.starts_with("/api/call/video/in/");
-    let multipart = request.headers().get("content-type").and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("multipart/"));
+    let is_multipart_route = path.ends_with("/sendfile") || path.ends_with("/sendvoice")
+        || path == "/api/call/say" || path == "/api/settings/wallpapers/upload";
+    let multipart = is_multipart_route && request.headers().get("content-type").and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.as_bytes().get(..10).is_some_and(|p| p.eq_ignore_ascii_case(b"multipart/")));
     if request.method() == "POST" && !raw_audio && !multipart {
         let (parts, body) = request.into_parts();
         let raw = to_bytes(body, MAX_JSON).await.map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon"))?;

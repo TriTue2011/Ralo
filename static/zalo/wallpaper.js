@@ -119,7 +119,7 @@
   /** opts: {title, current(entry|null), inheritLabel, imageUrl(file), mine:[file…] (ảnh đã dùng để chọn lại), upload(blob)->Promise<{file}|{error}>,
         save(entry|null,{both})->Promise<{ok}|{error}>, both:{label,checked}|undefined (đổi cho cả hai bên — chỉ hiện khi bên kia hỗ trợ), onClose()} */
   function openPicker(opts) {
-    var old = document.getElementById("wp-dlg"); if (old) old.remove();
+    var old = document.getElementById("wp-dlg"); if (old) { if (old.__close) old.__close(); else old.remove(); }
     var draft = normalize(opts.current) || null, busy = false, night = false, both = !!(opts.both && opts.both.checked);
     var tab = draft ? ({ color: "color", gradient: "gradient", preset: "gallery", image: "image", emoji: "emoji", tile: "pack" })[draft.kind] : "gallery";
     var msg = el("p", { class: "wp-msg", role: "status" });
@@ -221,7 +221,7 @@
         draft = { kind: "image", file: r.file, dim: draft && draft.kind === "image" ? draft.dim : 20, blur: 0 }; tab = "image"; say("Đã tải ảnh lên."); paint(); drawTabs(); drawBody();
       }).catch(function (e) { say(e.message || String(e), true); }).then(function () { busy = false; });
     }
-    function close() { dlg.remove(); document.removeEventListener("keydown", onKey, true); if (opts.onClose) opts.onClose(); }
+    function close() { if (!dlg.isConnected) return; dlg.remove(); document.removeEventListener("keydown", onKey, true); if (opts.onClose) opts.onClose(); }
     function onKey(e) { if (e.key === "Escape") { e.stopPropagation(); close(); } }
     function commit(entry) {
       if (busy) return; busy = true; say("Đang lưu…");
@@ -234,6 +234,7 @@
           el("button", { type: "button", class: "btn", id: "wp-clear", onclick: function () { commit(null); } }, opts.inheritLabel || "Bỏ hình nền"),
           el("button", { type: "button", class: "btn", id: "wp-cancel", onclick: close }, "Huỷ"),
           el("button", { type: "button", class: "btn primary", id: "wp-save", onclick: function () { if (!draft) return say("Hãy chọn một hình nền trước.", true); commit(draft); } }, "Lưu"))));
+    dlg.__close = close;
     document.body.append(dlg); document.addEventListener("keydown", onKey, true);
     drawTabs(); drawBody(); paint();
     var first = dlg.querySelector(".wp-tab.on"); if (first) first.focus();

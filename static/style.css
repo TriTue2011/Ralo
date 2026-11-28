@@ -109,6 +109,7 @@
 
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
+[hidden] { display: none !important; }
 body {
   font-family: var(--font);
   font-size: 14px; line-height: 20px;
@@ -657,7 +658,7 @@ button { font-family: var(--font); }
 .devices-form fieldset { border: 1px solid var(--line, #d9dde3); border-radius: 10px; margin: 0 0 16px; padding: 12px 14px; }
 .devices-form legend { font-weight: 600; padding: 0 6px; }
 .devices-form label { display: block; margin: 8px 0 4px; }
-.devices-form input[type=text], .devices-form select { width: 100%; max-width: 720px; box-sizing: border-box; }
+.devices-form input[type=text], .devices-form input[type=password], .devices-form select { width: 100%; max-width: 720px; box-sizing: border-box; }
 .devices-form .check { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 .dev-grid { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; }
 .dev-grid label { display: flex; gap: 6px; align-items: center; margin: 0; }

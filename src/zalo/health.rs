@@ -124,7 +124,7 @@ impl AccountHealth {
             return;
         }
         let too_big = fs::metadata(&self.path).is_ok_and(|m| m.len() > self.max_bytes);
-        if too_big {
+        if too_big || (!self.path.exists() && events.len() > 1) {
             let mut buf = Vec::new();
             for item in events {
                 if let Ok(line) = serde_json::to_vec(item) {
@@ -225,5 +225,26 @@ mod tests {
         }
         assert!(fs::metadata(&file).unwrap().len() <= 1024);
         assert_eq!(small.last("note").unwrap().detail, "su-kien-9");
+    }
+
+    #[test]
+    fn migrates_legacy_health_jsonl_and_flushes_all_events_on_first_record() {
+        let root = Fixture::new();
+        let legacy = root.0.join(LEGACY_FILENAME);
+        write_private_atomic(
+            &legacy,
+            b"{\"t\":1.0,\"kind\":\"start\",\"detail\":\"legacy-1\"}\n{\"t\":2.0,\"kind\":\"login\",\"detail\":\"legacy-2\"}\n",
+        )
+        .unwrap();
+
+        let log = AccountHealth::open(&root.0);
+        log.record("channel_open", "new-3");
+
+        let reopened = AccountHealth::open(&root.0);
+        let summary = reopened.summary(10);
+        assert_eq!(summary["events"].as_array().unwrap().len(), 3);
+        assert_eq!(summary["counts"]["start"], 1);
+        assert_eq!(summary["counts"]["login"], 1);
+        assert_eq!(summary["counts"]["channel_open"], 1);
     }
 }

@@ -69,7 +69,20 @@ pub(super) async fn autologin(State(app): State<Arc<App>>, uri: Uri) -> Response
 
 pub(super) async fn logout_all(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
-    if app.zalo.logout().is_err() { return error(StatusCode::INTERNAL_SERVER_ERROR, "khong_xoa_duoc_phien_zalo"); }
+    app.qr.cancel_all();
+    let runtimes: Vec<_> = {
+        let mut accounts = app.accounts.lock().unwrap();
+        let uid = accounts.root_uid();
+        if !uid.is_empty() && accounts.metadata.remember_root(&uid).is_err() {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "khong_luu_duoc_tai_khoan");
+        }
+        accounts.runtimes().cloned().collect()
+    };
+    for runtime in runtimes {
+        if runtime.logout().is_err() {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "khong_xoa_duoc_phien_zalo");
+        }
+    }
     super::logout(State(app), headers).await
 }
 
@@ -180,5 +193,35 @@ mod tests {
         assert_eq!(auth.change_password(Some("mat-khau-gia-de-thu"),Some("new-fake-password"),&token,&config),Err("khong_doi_duoc_mat_khau"));
         assert!(auth.password(&config).verify("mat-khau-gia-de-thu")); assert!(auth.validate(&token,&config.username,auth::now()));
         assert_eq!(std::fs::read(root.0.join("original-auth.json")).unwrap(),old);
+    }
+
+    #[tokio::test]
+    async fn logout_all_clears_additional_accounts_and_remembers_legacy_root() {
+        let root = crate::test_support::Fixture::new();
+        crate::storage::write_private_atomic(
+            &root.0.join("session.json"),
+            br#"{"uid":"one","zpw_sek":"fake-cookie-one","client":"pc"}"#,
+        ).unwrap();
+        let two = crate::accounts::Accounts::open(&root.0, None).prepare_additional("two").unwrap();
+        crate::storage::write_private_atomic(
+            &two.join("session.json"),
+            br#"{"uid":"two","zpw_sek":"fake-cookie-two","client":"web"}"#,
+        ).unwrap();
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+        let (code, _, body) = send(&app, "POST", "/api/logout", &cookie, "{}").await;
+        assert_eq!((code, body), (200, json!({"ok":true})));
+        assert!(!root.0.join("session.json").exists());
+        assert!(!root.0.join("accounts/two/session.json").exists());
+
+        let cookie = login_ok(&app).await;
+        for uid in ["one", "two"] {
+            let (code, _, status) = send(&app, "GET", &format!("/api/status?account={uid}"), &cookie, "").await;
+            assert_eq!(code, 200);
+            assert_eq!(status["login"], false);
+        }
+        let (code, _, listed) = send(&app, "GET", "/api/accounts", &cookie, "").await;
+        assert_eq!(code, 200);
+        assert!(listed["accounts"].as_array().unwrap().iter().any(|row| row["uid"] == "one"));
     }
 }

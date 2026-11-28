@@ -45,7 +45,8 @@ impl Cursor {
             *self = Self::default(); self.0["lastActionId"] = json!(reset); return;
         }
         for key in ["lastActionId", "lastActionIdOther"] {
-            if !data[key].is_null() { self.0[key] = json!(text(&data[key])); }
+            let val = text(&data[key]);
+            if !val.is_empty() { self.0[key] = json!(val); }
         }
         self.merge_queues(&data["queueStatus"]);
     }
@@ -78,7 +79,8 @@ impl CursorStore {
         // Không ghi đè tệp hỏng: cần chủ kho giữ nguyên bytes để phục hồi.
         if self.corrupt { return Err(io::Error::other("tep_cursor_hong")); }
         let mut data = self.data.lock().unwrap();
-        let mut next = if data["uid"].as_str().is_some_and(|saved| !saved.is_empty() && saved != uid) { json!({}) } else { data.clone() };
+        let saved = text(&data["uid"]);
+        let mut next = if !saved.is_empty() && saved != uid { json!({}) } else { data.clone() };
         next["uid"] = json!(uid);
         for name in ["msg", "ctrl"] { if !next[name].is_object() { next[name] = Cursor::default().0; } }
         next[channel.name()] = cursor.0.clone();
@@ -111,5 +113,21 @@ mod tests {
         fs::write(&store.path,b"fake-broken-json").unwrap(); let broken = CursorStore::open(&root.0);
         assert_eq!(broken.load(Channel::Msg,"fake-own"),Cursor::default()); assert!(broken.save(Channel::Msg,"fake-own",&msg).is_err());
         assert_eq!(fs::read(&store.path).unwrap(),b"fake-broken-json");
+    }
+
+    #[test]
+    fn numeric_uid_resets_other_channel_on_account_switch_and_empty_update_preserves_cursor() {
+        let root = Fixture::new();
+        fs::write(
+            root.0.join("sync_cursor.json"),
+            br#"{"uid":111,"msg":{"lastActionId":"900","lastActionIdOther":"1","queues":{}},"ctrl":{"lastActionId":"800","lastActionIdOther":"1","queues":{}}}"#,
+        ).unwrap();
+        let store = CursorStore::open(&root.0);
+        let mut cursor = store.load(Channel::Msg, "111");
+        assert_eq!(cursor.0["lastActionId"], "900");
+        cursor.update(&json!({"lastActionId": ""}));
+        assert_eq!(cursor.0["lastActionId"], "900");
+        store.save(Channel::Msg, "222", &cursor).unwrap();
+        assert_eq!(store.load(Channel::Ctrl, "222"), Cursor::default());
     }
 }

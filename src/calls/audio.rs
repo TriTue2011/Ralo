@@ -125,14 +125,16 @@ pub fn output_frame(rx:&mut tokio::sync::broadcast::Receiver<Vec<u8>>)->Option<V
 }
 pub fn is_duplex(url:&str)->bool { url.contains("/api/r1_speaker/duplex/") }
 
-pub async fn speaker(url:String,rx:tokio::sync::broadcast::Receiver<Vec<u8>>,prepare:impl FnMut(&mut [u8])+Send+'static)->Result<(),()> {
-    let url=reqwest::Url::parse(&url).map_err(|_|())?;if !matches!(url.scheme(),"http"|"https"){return Err(());}
+pub async fn speaker(url:String,allow_loopback:bool,rx:tokio::sync::broadcast::Receiver<Vec<u8>>,prepare:impl FnMut(&mut [u8])+Send+'static)->Result<(),()> {
+    let url=Source::parse_http(&url,allow_loopback)?;
     let duplex=is_duplex(url.path());
     // HTTP may return headers before consuming the upload. Retain the sink task
     // until its body is dropped; cancelling the task also closes that body.
     let (lifetime, cancel)=tokio::sync::oneshot::channel::<()>();
     let (finished, completion)=tokio::sync::oneshot::channel::<()>();
-    let stream=futures_util::stream::unfold((rx,tokio::time::interval(Duration::from_millis(20)),finished,cancel,prepare),move |(mut rx,mut tick,finished,mut cancel,mut prepare)|async move {
+    let mut tick=tokio::time::interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let stream=futures_util::stream::unfold((rx,tick,finished,cancel,prepare),move |(mut rx,mut tick,finished,mut cancel,mut prepare)|async move {
         tick.tick().await;
         if !matches!(cancel.try_recv(),Err(tokio::sync::oneshot::error::TryRecvError::Empty)){return None;}
         let mut frame=output_frame(&mut rx)?;
@@ -140,8 +142,7 @@ pub async fn speaker(url:String,rx:tokio::sync::broadcast::Receiver<Vec<u8>>,pre
         if !duplex {frame=frame.chunks_exact(4).map(|p|{let a=i32::from(i16::from_le_bytes([p[0],p[1]]));let b=i32::from(i16::from_le_bytes([p[2],p[3]]));alaw(((a+b)/2) as i16)}).collect();}
         Some((Ok::<_,std::io::Error>(frame),(rx,tick,finished,cancel,prepare)))
     });
-    let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).build().map_err(|_|())?;
-    let response=client.post(url).header("Content-Type","application/octet-stream").body(reqwest::Body::wrap_stream(stream)).send().await.map_err(|_|())?.error_for_status().map_err(|_|())?;
+    let response=source::http_post(url,allow_loopback,"application/octet-stream",reqwest::Body::wrap_stream(stream)).await?;
     let _=completion.await;drop(response);drop(lifetime);Ok(())
 }
 
@@ -278,5 +279,39 @@ mod tests {
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
         let playlist=format!("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://{}/fake.ts\n#EXT-X-ENDLIST\n",listener.local_addr().unwrap());
         assert!(file_pcm(playlist.into_bytes()).await.is_err());assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+    #[tokio::test]
+    async fn speaker_blocks_metadata_and_loopback_without_connecting_and_streams_when_allowed(){
+        use std::sync::{Arc,Mutex};
+        use axum::{Router,routing::post,extract::Request};
+        use futures_util::StreamExt;
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+        let (tx,rx)=tokio::sync::broadcast::channel::<Vec<u8>>(4);
+        assert!(speaker(format!("http://{}/internal",listener.local_addr().unwrap()),false,tx.subscribe(),|_|{}).await.is_err());
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        assert!(speaker("http://169.254.169.254/latest/meta-data".into(),false,tx.subscribe(),|_|{}).await.is_err());
+        assert!(speaker("http://169.254.169.254/latest/meta-data".into(),true,tx.subscribe(),|_|{}).await.is_err());
+
+        let received=Arc::new(Mutex::new(Vec::new()));let sink=received.clone();
+        let server=crate::test_support::FakeZalo::spawn(Router::new().route("/speaker",post(move|request:Request|{
+            let sink=sink.clone();
+            async move {
+                let mut stream=request.into_body().into_data_stream();
+                // luồng có thể cắt một khung thành nhiều mẩu: cộng dồn tới đủ một khung
+                while let Some(Ok(bytes))=stream.next().await {
+                    let mut got=sink.lock().unwrap();got.extend_from_slice(&bytes);if got.len()>=FRAME_BYTES/4 {break;}
+                }
+                "ok"
+            }
+        }))).await;
+        let _=tx.send(vec![7;FRAME_BYTES]);
+        let task=tokio::spawn(speaker(format!("http://{}/speaker",server.addr),true,rx,|_|{}));
+        tokio::time::timeout(Duration::from_secs(3),async {
+            while received.lock().unwrap().len()<FRAME_BYTES/4{tokio::time::sleep(Duration::from_millis(10)).await;}
+        }).await.unwrap();
+        // đường loa thường (không duplex): 640 byte PCM16 stereo → 160 byte A-law mỗi khung
+        let got=received.lock().unwrap().clone();assert!(got.len()>=FRAME_BYTES/4,"{}",got.len());
+        assert!(got[..FRAME_BYTES/4].iter().all(|b|*b==got[0]),"khung A-law của một mẫu hằng phải đồng nhất");
+        task.abort();let _=task.await;
     }
 }

@@ -139,10 +139,10 @@ impl Chat {
     }
     pub async fn conversation_ttl(&self,id:&str)->u64 {
         let mut cache=self.ttl_cache.lock().await;
-        if cache.0.is_none_or(|at|at.elapsed()>=Duration::from_secs(600)){
+        if cache.0.is_none_or(|until|std::time::Instant::now()>=until){
             match self.request(false,"https://tt-convers-wpa.chat.zalo.me","/api/conv/autodelete/getConvers",json!({})).await {
-                Ok(data)=>{cache.1=data["convers"].as_array().into_iter().flatten().filter_map(|v|Some((super::cursor::text(&v["destId"]),integer(&v["ttl"])?))).collect();cache.0=Some(std::time::Instant::now());}
-                Err(_)=>cache.0=Some(std::time::Instant::now()-Duration::from_secs(570)),
+                Ok(data)=>{cache.1=data["convers"].as_array().into_iter().flatten().filter_map(|v|Some((super::cursor::text(&v["destId"]),integer(&v["ttl"])?))).collect();cache.0=Some(std::time::Instant::now()+Duration::from_secs(600));}
+                Err(_)=>cache.0=Some(std::time::Instant::now()+Duration::from_secs(30)),
             }
         }cache.1.get(id).copied().unwrap_or(0)
     }
@@ -271,6 +271,17 @@ mod tests {
         assert_eq!(resolve_voicecall_identity("web", None, (24, 697)), (30, 695, "zalo-pc-qr/1.0"));
         assert_eq!(resolve_voicecall_identity("auto", None, (30, 695)), (30, 695, "zalo-pc-qr/1.0"));
         assert_eq!(resolve_voicecall_identity("auto", Some("701"), (24, 697)), (24, 701, "ZaloPC-win32-24v697"));
+    }
+
+    #[tokio::test]
+    async fn conversation_ttl_error_sets_future_retry_deadline_without_instant_underflow() {
+        let endpoints=ZaloEndpoints::default();
+        let http=Arc::new(ZaloHttp::new(endpoints.clone(),"fake-agent").unwrap());
+        let chat=Chat::new(http,endpoints,Session::default(),(24,697),Arc::new(AtomicBool::new(false)),Arc::new(crate::zalo::file_async::FileAsync::default()));
+        let before=std::time::Instant::now();
+        assert_eq!(chat.conversation_ttl("peer").await,0);
+        let until=chat.ttl_cache.lock().await.0.unwrap();
+        assert!(until>=before+Duration::from_secs(25));
     }
 }
 

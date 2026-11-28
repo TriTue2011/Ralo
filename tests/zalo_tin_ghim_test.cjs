@@ -115,11 +115,26 @@ class Element {
     (this.listeners[evt] = this.listeners[evt] || []).push(fn);
   }
   dispatchEvent(evt) {
+    if (evt && evt.target === undefined) evt.target = this;
+    if (evt) evt.currentTarget = this;
     const list = this.listeners[evt.type] || [];
     for (const fn of list) fn.call(this, evt);
+    if (evt && evt.bubbles && !evt._stopped && this.parentNode && this.parentNode.dispatchEvent) {
+      this.parentNode.dispatchEvent(evt);
+    }
   }
   click() {
-    this.dispatchEvent({ type: "click", stopPropagation() {}, preventDefault() {} });
+    let defaultPrevented = false;
+    const evt = {
+      type: "click",
+      bubbles: true,
+      _stopped: false,
+      get defaultPrevented() { return defaultPrevented; },
+      stopPropagation() { this._stopped = true; },
+      preventDefault() { defaultPrevented = true; },
+    };
+    this.dispatchEvent(evt);
+    return evt;
   }
   querySelector(sel) {
     const res = this.querySelectorAll(sel);
@@ -171,7 +186,7 @@ class TextNode {
   }
 }
 
-function createTestEnvironment(customApi, customPinBlock = null) {
+function createTestEnvironment(customApi, customPinBlock = null, hooks = {}) {
   const elementsById = new Map();
   const doc = {
     body: new Element("body"),
@@ -205,6 +220,9 @@ function createTestEnvironment(customApi, customPinBlock = null) {
     uid: "4455397773561422596",
     cur: null,
     msgs: [],
+    hasMore: false,
+    nextOffset: 0,
+    loadingMore: false,
     groupPins: null,
     pinExpanded: false,
     tab: "chats",
@@ -216,17 +234,30 @@ function createTestEnvironment(customApi, customPinBlock = null) {
     putFn,
     withAcctFn,
     blockToUse,
-    "return { S, getPinBar, hidePinBar, loadGroupPins, renderPinBar, jumpToPinMessage, pinItemTitle };"
+    "return { S, getPinBar, hidePinBar, loadGroupPins, renderPinBar, jumpToPinMessage, pinItemTitle, onPinItemClick, openPinExternalUrl, pinLinkHref, PIN_JUMP_MAX_LOADS };"
   ].join("\n");
 
   const fn = new Function(
     "document", "window", "S", "$", "api", "CSS",
+    "loadMoreHistory", "toast", "isMacDesktop", "safeUrl",
     fullCode
   );
 
   const apiFn = customApi || (async () => ({ ok: true }));
-  const res = fn(doc, {}, S, (id) => doc.getElementById(id), apiFn, { escape: (s) => s });
-  return { doc, S, api: apiFn, ...res };
+  const winObj = hooks.window || {};
+  const res = fn(
+    doc,
+    winObj,
+    S,
+    (id) => doc.getElementById(id),
+    apiFn,
+    { escape: (s) => s },
+    hooks.loadMoreHistory,
+    hooks.toast,
+    hooks.isMacDesktop,
+    hooks.safeUrl
+  );
+  return { doc, S, api: apiFn, window: winObj, ...res };
 }
 
 test("1. Dựng dải từ MAU-get_list_pin_topics.json: 3 mục, mục đầu là 'token cho zalo bot...', nút '+2'", async () => {
@@ -498,4 +529,324 @@ test("9. Gộp 4 lần gọi đồng thời vào cùng 1 request; nhớ lỗi 50
   S2.cur = group;
   await Promise.all([loadMut(group), loadMut(group), loadMut(group), loadMut(group)]);
   assert.ok(mutCalls > 1, "đột biến bỏ gộp/nhớ lỗi phải làm số lần gọi > 1");
+});
+
+test("10. Tin ghim link (msg_type 38 / href): mở URL an toàn, chặn javascript:, và chặn 127.0.0.1 trên macOS desktop", async () => {
+  const opened = [];
+  let loadMoreCalls = 0;
+  const toasts = [];
+  let macDesktop = false;
+  const safeUrlHook = (u) => {
+    const s = String(u || "").trim();
+    if (!s) return "";
+    if (s.startsWith("/") && !s.startsWith("//")) return s;
+    if (/^(https?:\/\/|blob:)/i.test(s)) return s;
+    return "";
+  };
+
+  const env = createTestEnvironment(async () => sampleData, null, {
+    window: { open: (...args) => opened.push(args) },
+    loadMoreHistory: async () => { loadMoreCalls += 1; },
+    toast: (msg, ms) => toasts.push([msg, ms]),
+    isMacDesktop: () => macDesktop,
+    safeUrl: safeUrlHook,
+  });
+
+  const group = { id: "4455563318823150085", type: "group" };
+  env.S.cur = group;
+  await env.loadGroupPins(group);
+
+  const pinBar = env.doc.getElementById("chat-pin-bar");
+  pinBar.querySelector(".pin-btn-more").click();
+  const rows = pinBar.querySelectorAll(".pin-item-row");
+  assert.equal(rows.length, 3);
+
+  // Bấm hàng tin link (mục 3 trong MAU-get_list_pin_topics.json)
+  rows[2].click();
+  assert.equal(opened.length, 1);
+  assert.deepEqual(opened[0], [
+    "https://boss.kinhbacsmarthome.com/tong-hop-cac-link-cac-du-an-github",
+    "_blank",
+    "noopener,noreferrer",
+  ]);
+  assert.equal(loadMoreCalls, 0, "tin link mở ngoài không gọi loadMoreHistory");
+  assert.equal(toasts.length, 0);
+
+  // Bấm dải thu gọn khi mục đầu là tin link
+  const linkOnlyData = {
+    action: "get_list_pin_topics",
+    data: { items: [sampleData.data.items[2]] },
+  };
+  const openedCollapsed = [];
+  const envCollapsed = createTestEnvironment(async () => linkOnlyData, null, {
+    window: { open: (...args) => openedCollapsed.push(args) },
+  });
+  envCollapsed.S.cur = group;
+  await envCollapsed.loadGroupPins(group);
+  envCollapsed.doc.getElementById("chat-pin-bar").querySelector(".pin-summary").click();
+  assert.deepEqual(openedCollapsed, [[
+    "https://boss.kinhbacsmarthome.com/tong-hop-cac-link-cac-du-an-github",
+    "_blank",
+    "noopener,noreferrer",
+  ]]);
+
+  // Chặn URL javascript:
+  const jsLinkData = {
+    action: "get_list_pin_topics",
+    data: {
+      items: [
+        {
+          type: 2,
+          emoji: "🔗",
+          createTime: 200,
+          params: JSON.stringify({
+            msg_type: 38,
+            title: "Liên kết độc hại",
+            href: "javascript:alert(1)",
+            senderName: "Attacker",
+            global_msg_id: "9001",
+          }),
+        },
+        {
+          type: 2,
+          emoji: "🔗",
+          createTime: 100,
+          params: JSON.stringify({
+            msg_type: 38,
+            title: "Local mac link",
+            href: "http://127.0.0.1:8080/api/media/1",
+            senderName: "Local",
+            global_msg_id: "9002",
+          }),
+        },
+      ],
+    },
+  };
+  const openedSec = [];
+  const envSec = createTestEnvironment(async () => jsLinkData, null, {
+    window: { open: (...args) => openedSec.push(args) },
+    isMacDesktop: () => macDesktop,
+    safeUrl: safeUrlHook,
+  });
+  envSec.S.cur = group;
+  await envSec.loadGroupPins(group);
+
+  // Mục 1: javascript:alert(1) không bao giờ được mở
+  envSec.doc.getElementById("chat-pin-bar").querySelector(".pin-summary").click();
+  assert.equal(openedSec.length, 0, "không được mở URL javascript:");
+  assert.equal(envSec.openPinExternalUrl("javascript:alert(1)"), false);
+  assert.equal(openedSec.length, 0);
+
+  // Mục 2: http://127.0.0.1:... bị từ chối khi isMacDesktop() === true
+  envSec.doc.getElementById("chat-pin-bar").querySelector(".pin-btn-more").click();
+  const secRows = envSec.doc.getElementById("chat-pin-bar").querySelectorAll(".pin-item-row");
+  macDesktop = true;
+  secRows[1].click();
+  assert.equal(openedSec.length, 0, "macOS desktop từ chối mở http://127.0.0.1:... ra ngoài");
+  assert.equal(envSec.openPinExternalUrl("http://127.0.0.1:8080/test"), false);
+  assert.equal(envSec.openPinExternalUrl("https://example.com/safe"), true, "URL ngoài vẫn mở bình thường trên macOS");
+  assert.equal(openedSec.length, 1);
+
+  macDesktop = false;
+  secRows[1].click();
+  assert.equal(openedSec.length, 2, "khi không phải macOS desktop thì cho phép mở URL");
+});
+
+test("11. Tin chữ chứa URL: bấm <a.pin-inline-link> mở URL (stopPropagation/preventDefault) không nhảy; bấm chỗ khác trên hàng thì nhảy", async () => {
+  const opened = [];
+  const env = createTestEnvironment(async () => sampleData, null, {
+    window: { open: (...args) => opened.push(args) },
+  });
+  const group = { id: "4455563318823150085", type: "group" };
+  env.S.cur = group;
+
+  const msgEl = env.doc.createElement("div");
+  msgEl.setAttribute("class", "msg in");
+  msgEl.setAttribute("data-msg-id", "8141935557768");
+  env.doc.getElementById("msgs").append(msgEl);
+  env.S.msgs = [{ _id: "8141935557768", global_msg_id: "8141935557768", id: "8141935557768" }];
+
+  await env.loadGroupPins(group);
+  const pinBar = env.doc.getElementById("chat-pin-bar");
+  pinBar.querySelector(".pin-btn-more").click();
+  assert.equal(env.S.pinExpanded, true);
+
+  const rows = pinBar.querySelectorAll(".pin-item-row");
+  const textUrlRow = rows[1];
+  const titleEl = textUrlRow.querySelector(".pin-item-title");
+  const inlineLink = titleEl.querySelector("a.pin-inline-link");
+  assert.ok(inlineLink, "phải tạo thẻ <a class='pin-inline-link'> trong .pin-item-title");
+  assert.equal(inlineLink.getAttribute("href"), "https://github.com/luuquangvu/wyoming-vietnamese");
+  assert.equal(inlineLink.textContent, "https://github.com/luuquangvu/wyoming-vietnamese");
+  assert.equal(inlineLink.getAttribute("target"), "_blank");
+  assert.equal(inlineLink.getAttribute("rel"), "noopener noreferrer");
+
+  // Bấm thẻ <a>: mở URL, gọi stopPropagation & preventDefault, KHÔNG nhảy tới tin nhắn
+  const linkEvt = inlineLink.click();
+  assert.equal(linkEvt._stopped, true, "phải gọi stopPropagation khi bấm <a>");
+  assert.equal(linkEvt.defaultPrevented, true, "phải gọi preventDefault khi bấm <a>");
+  assert.equal(opened.length, 1);
+  assert.deepEqual(opened[0], [
+    "https://github.com/luuquangvu/wyoming-vietnamese",
+    "_blank",
+    "noopener,noreferrer",
+  ]);
+  assert.equal(Boolean(msgEl._scrolled), false, "bấm <a> không được cuộn tới tin nhắn");
+  assert.equal(msgEl.classList.contains("pin-flash"), false, "bấm <a> không được tô sáng tin nhắn");
+  assert.equal(env.S.pinExpanded, true, "bấm <a> không tự thu gọn danh sách ghim");
+
+  // Bấm chỗ khác trên .pin-item-row (vd. .pin-item-sender nổi bọt lên hàng): nhảy tới tin, KHÔNG mở URL
+  textUrlRow.querySelector(".pin-item-sender").click();
+  assert.equal(opened.length, 1, "bấm ngoài <a> không được gọi window.open");
+  assert.ok(msgEl._scrolled, "bấm ngoài <a> phải cuộn tới tin nhắn");
+  assert.ok(msgEl.classList.contains("pin-flash"), "phải thêm .pin-flash");
+  assert.equal(env.S.pinExpanded, false, "nhảy tới tin nhắn xong phải thu gọn danh sách ghim");
+});
+
+test("12. Tin ghim chưa có trong S.msgs: gọi loadMoreHistory() qua nhiều trang tới khi thấy, rồi cuộn, thêm .pin-flash và thu gọn", async () => {
+  let loadCalls = 0;
+  const toasts = [];
+  let env;
+  env = createTestEnvironment(async () => sampleData, null, {
+    toast: (msg, ms) => toasts.push([msg, ms]),
+    loadMoreHistory: async () => {
+      await Promise.resolve();
+      loadCalls += 1;
+      env.S.nextOffset += 1;
+      if (loadCalls < 3) {
+        env.S.msgs.unshift({ _id: "old-" + loadCalls, global_msg_id: "old-" + loadCalls });
+        return;
+      }
+      const targetMsg = { _id: "8141935557768", global_msg_id: "8141935557768", id: "8141935557768" };
+      env.S.msgs.unshift(targetMsg);
+      const msgEl = env.doc.createElement("div");
+      msgEl.setAttribute("class", "msg in");
+      msgEl.setAttribute("data-msg-id", "8141935557768");
+      env.doc.getElementById("msgs").prepend(msgEl);
+    },
+  });
+
+  const group = { id: "4455563318823150085", type: "group" };
+  env.S.cur = group;
+  env.S.hasMore = true;
+  env.S.nextOffset = 0;
+  env.S.msgs = [];
+
+  await env.loadGroupPins(group);
+  const pinBar = env.doc.getElementById("chat-pin-bar");
+  pinBar.querySelector(".pin-btn-more").click();
+  assert.equal(env.S.pinExpanded, true);
+
+  const rows = pinBar.querySelectorAll(".pin-item-row");
+  rows[1].querySelector(".pin-item-sender").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(loadCalls, 3, "phải gọi loadMoreHistory() qua 3 trang tới khi thấy tin ghim");
+  assert.equal(toasts.length, 0, "đã tìm thấy tin thì không hiện toast lỗi");
+  assert.equal(env.S.pinExpanded, false, "phải thu gọn S.pinExpanded sau khi tìm thấy và nhảy");
+  assert.ok(pinBar.querySelector(".pin-collapsed"), "dải ghim phải quay về trạng thái thu gọn");
+
+  const foundEl = env.doc.getElementById("msgs").querySelector('[data-msg-id="8141935557768"]');
+  assert.ok(foundEl && foundEl._scrolled, "phải cuộn tới tin nhắn vừa tải được");
+  assert.ok(foundEl.classList.contains("pin-flash"), "phải thêm lớp .pin-flash");
+});
+
+test("13. Không thấy tin ghim sau khi S.hasMore thành false hoặc chạm PIN_JUMP_MAX_LOADS: gọi toast thông báo", async () => {
+  // Trường hợp A: S.hasMore chuyển thành false sau 2 trang
+  let callsA = 0;
+  const toastsA = [];
+  let envA;
+  envA = createTestEnvironment(async () => sampleData, null, {
+    toast: (msg, ms) => toastsA.push([msg, ms]),
+    loadMoreHistory: async () => {
+      await Promise.resolve();
+      callsA += 1;
+      envA.S.nextOffset += 1;
+      envA.S.msgs.unshift({ _id: "other-" + callsA, global_msg_id: "other-" + callsA });
+      if (callsA >= 2) envA.S.hasMore = false;
+    },
+  });
+  const group = { id: "4455563318823150085", type: "group" };
+  envA.S.cur = group;
+  envA.S.hasMore = true;
+  await envA.loadGroupPins(group);
+  envA.doc.getElementById("chat-pin-bar").querySelector(".pin-summary").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(callsA, 2);
+  assert.deepEqual(toastsA, [["Tin ghim đã cũ, không còn trong lịch sử", 3000]]);
+
+  // Trường hợp B: S.hasMore luôn true -> dừng đúng PIN_JUMP_MAX_LOADS lần gọi rồi gọi toast
+  let callsB = 0;
+  const toastsB = [];
+  let envB;
+  envB = createTestEnvironment(async () => sampleData, null, {
+    toast: (msg, ms) => toastsB.push([msg, ms]),
+    loadMoreHistory: async () => {
+      await Promise.resolve();
+      callsB += 1;
+      envB.S.nextOffset += 1;
+      envB.S.msgs.unshift({ _id: "page-" + callsB, global_msg_id: "page-" + callsB });
+    },
+  });
+  envB.S.cur = group;
+  envB.S.hasMore = true;
+  await envB.loadGroupPins(group);
+  envB.doc.getElementById("chat-pin-bar").querySelector(".pin-summary").click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(callsB, envB.PIN_JUMP_MAX_LOADS, "phải dừng đúng PIN_JUMP_MAX_LOADS lần tải");
+  assert.deepEqual(toastsB, [["Tin ghim đã cũ, không còn trong lịch sử", 3000]]);
+});
+
+test("14. Đang tải dở / lỗi API không ghi đè toast giả; bấm tin mới đã có hủy nhảy tin cũ đang chờ", async () => {
+  // Trường hợp A: loadMoreHistory lỗi (không đổi S.msgs / S.nextOffset, S.hasMore vẫn true) -> không hiện toast "Tin ghim đã cũ..."
+  const toastsA = [];
+  let envA;
+  envA = createTestEnvironment(async () => sampleData, null, {
+    toast: (msg, ms) => toastsA.push([msg, ms]),
+    loadMoreHistory: async () => {
+      await Promise.resolve();
+      toastsA.push(["Lỗi tải tin cũ: timeout", 4000]);
+    },
+  });
+  const group = { id: "4455563318823150085", type: "group" };
+  envA.S.cur = group;
+  envA.S.hasMore = true;
+  await envA.loadGroupPins(group);
+  const okA = await envA.jumpToPinMessage("8141935557768");
+  assert.equal(okA, false);
+  assert.deepEqual(toastsA, [["Lỗi tải tin cũ: timeout", 4000]]);
+
+  // Trường hợp B: nhảy tới tin chưa tải (đang await loadMoreHistory) rồi bấm tin đã có sẵn -> hủy lượt nhảy cũ
+  let resolveLoad;
+  const toastsB = [];
+  let envB;
+  envB = createTestEnvironment(async () => sampleData, null, {
+    toast: (msg, ms) => toastsB.push([msg, ms]),
+    loadMoreHistory: () => new Promise((r) => { resolveLoad = r; }),
+  });
+  envB.S.cur = group;
+  envB.S.hasMore = true;
+  const msgLoaded = envB.doc.createElement("div");
+  msgLoaded.setAttribute("class", "msg in");
+  msgLoaded.setAttribute("data-msg-id", "8505085626765");
+  envB.doc.getElementById("msgs").append(msgLoaded);
+  envB.S.msgs = [{ _id: "8505085626765", global_msg_id: "8505085626765", id: "8505085626765" }];
+
+  const oldJump = envB.jumpToPinMessage("8141935557768");
+  const newJump = await envB.jumpToPinMessage("8505085626765");
+  assert.equal(newJump, true);
+  assert.ok(msgLoaded._scrolled);
+
+  const msgLate = envB.doc.createElement("div");
+  msgLate.setAttribute("class", "msg in");
+  msgLate.setAttribute("data-msg-id", "8141935557768");
+  envB.doc.getElementById("msgs").append(msgLate);
+  envB.S.msgs.unshift({ _id: "8141935557768", global_msg_id: "8141935557768", id: "8141935557768" });
+  resolveLoad();
+  const oldRes = await oldJump;
+  assert.equal(oldRes, false, "lượt nhảy cũ phải bị hủy khi đã bấm tin mới");
+  assert.equal(Boolean(msgLate._scrolled), false, "lượt nhảy cũ không được cướp cuộn về tin cũ");
+  assert.equal(toastsB.length, 0);
 });

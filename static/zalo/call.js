@@ -18,9 +18,9 @@
     for (const k of kids.flat()) if (k != null && k !== false) el.append(k.nodeType ? k : document.createTextNode(String(k)));
     return el;
   };
-  try { const t = localStorage.getItem("zalo-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* riêng tư */ }
+  if (!window.Look) { try { const t = JSON.parse(localStorage.getItem("zalo-look") || "null")?.theme || localStorage.getItem("zalo-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* riêng tư */ } }
 
-  const S = { call: null, friends: [], groups: [], cm: { mic: false, speaker: false, video: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false };
+  const S = { call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false, closeT: null };
   const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra" };
   const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
   let toastT = null;
@@ -51,23 +51,35 @@
     if (a && isRealName(a.name, tid)) return String(a.name).trim();
     return placeholderName(a && a.type, Boolean(a && a.contact_status === "stranger"));
   };
+  let contactsInFlight = null;
   async function loadContacts() {
-    try {
-      const d = await api("/api/contacts", "GET");
-      if (d && !d.error) {
-        S.friends = (d.friends && d.friends.rows) || [];
-        S.groups = (d.groups && d.groups.rows) || [];
-        if (S.call) render();
-      }
-    } catch (e) { /* thử lại sau */ }
+    if (contactsInFlight) return contactsInFlight;
+    contactsInFlight = (async () => {
+      try {
+        const d = await api("/api/contacts", "GET");
+        if (d && !d.error) {
+          S.contactsLoaded = true;
+          S.friends = (d.friends && d.friends.rows) || [];
+          S.groups = (d.groups && d.groups.rows) || [];
+          if (S.call) render();
+        }
+      } catch (e) { /* thử lại sau */ }
+      finally { contactsInFlight = null; }
+    })();
+    return contactsInFlight;
   }
 
   // ---- hình đối tác: luồng liên tục, tự chuyển sang ảnh mới nhất nếu luồng không lên (proxy/tunnel gom bộ đệm) ----
+  function clearImg(el) {
+    el.onload = null; el.onerror = null;
+    el.src = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    el.removeAttribute("src");
+  }
   function startVideo(a) {
     const id = String(a.call_id);
     if (S.vid && S.vid.id === id) return;
-    if (S.vid) { clearTimeout(S.vid.timer); S.vid.dead = true; }
     const el = $("cw-vview"), box = $("cw-vbox"), enc = encodeURIComponent(a.call_id);
+    if (S.vid) { clearTimeout(S.vid.timer); S.vid.dead = true; clearImg(el); }
     const vv = S.vid = { id, mode: "stream", errors: 0, timer: null, dead: false };
     box.classList.remove("on"); el.hidden = false;
     const live = () => S.vid === vv && !vv.dead;
@@ -78,24 +90,34 @@
       img.onerror = () => { if (!live()) return; vv.timer = setTimeout(snapLoop, 700); };
       img.src = "/api/call/video/snapshot?call_id=" + enc + "&t=" + Date.now();
     };
-    vv.fallback = () => { if (!live() || vv.mode === "snap") return; vv.mode = "snap"; clearTimeout(vv.timer); snapLoop(); };
-    el.onload = () => { if (vv.mode === "stream") { clearTimeout(vv.timer); box.classList.add("on"); } };
+    vv.fallback = () => { if (!live() || vv.mode === "snap") return; vv.mode = "snap"; clearTimeout(vv.timer); clearImg(el); snapLoop(); };
+    el.onload = () => { if (!live()) return; if (vv.mode === "stream") { clearTimeout(vv.timer); box.classList.add("on"); } };
     el.onerror = () => {
-      if (vv.mode !== "stream") return;
+      if (!live() || vv.mode !== "stream") return;
       box.classList.remove("on"); vv.errors++;
       if (vv.errors >= 2) return vv.fallback();
-      setTimeout(() => { if (live() && vv.mode === "stream") el.src = "/api/call/video/view?call_id=" + enc + "&t=" + Date.now(); }, 3000);
+      clearTimeout(vv.timer);
+      vv.timer = setTimeout(() => {
+        if (!live() || vv.mode !== "stream") return;
+        el.src = "/api/call/video/view?call_id=" + enc + "&t=" + Date.now();
+        vv.timer = setTimeout(() => { if (live() && !box.classList.contains("on")) vv.fallback(); }, 6000);
+      }, 3000);
     };
     el.src = "/api/call/video/view?call_id=" + enc + "&t=" + Date.now();
     vv.timer = setTimeout(() => { if (live() && !box.classList.contains("on")) vv.fallback(); }, 6000);
   }
-  function stopVideo() { if (S.vid) { clearTimeout(S.vid.timer); S.vid.dead = true; S.vid = null; } const el = $("cw-vview"); el.hidden = true; el.removeAttribute("src"); $("cw-vbox").classList.remove("on"); }
+  function stopVideo() { if (S.vid) { clearTimeout(S.vid.timer); S.vid.dead = true; S.vid = null; } const el = $("cw-vview"); el.hidden = true; clearImg(el); $("cw-vbox").classList.remove("on"); }
 
   // ---- điều khiển ----
   async function refreshMedia() {
     const a = S.call; if (!a || S.cm.busy) return;
-    try { const r = await api("/api/call/media", "POST", { call_id: a.call_id, action: "status" }); if (!r.error && r.ok !== false) applyCm(r); } catch (e) { /* mạng: lần sau */ }
-    if (S.cm.id === String(a.call_id) && !S.cm.loaded) { S.cm.loaded = true; renderPanel(); }      // hỏi xong (được hay lỗi): không treo cổng
+    const cid = String(a.call_id);
+    try {
+      const r = await api("/api/call/media", "POST", { call_id: a.call_id, action: "status" });
+      if (S.cm.id !== cid || S.cm.busy) return;
+      if (!r.error && r.ok !== false) applyCm(r);
+    } catch (e) { /* mạng: lần sau */ }
+    if (S.cm.id === cid && !S.cm.loaded) { S.cm.loaded = true; renderPanel(); }      // hỏi xong (được hay lỗi): không treo cổng
   }
   // Cổng thao tác (cùng luật với WebUI chính): nút mic/loa/camera chỉ hiện khi đã có trạng thái thật và máy chủ báo xong việc tự nối thiết bị (media.settling = false).
   const CONNECT_FALLBACK_MS = 6000;       // không thấy gói media đầu tiên trong chừng này thì vẫn hiện nút (cuộc gọi không treo ở dòng chờ)
@@ -110,26 +132,33 @@
   }
   async function toggleMedia(target) {
     const a = S.call; if (!a || S.cm.busy) return;
+    const cid = String(a.call_id);
     const turnOn = !S.cm[target];
     S.cm.busy = target; renderPanel();
     try {
       const upgrade = target === "video" && turnOn && a.type !== "video";      // cuộc THOẠI mà bật camera = xin chuyển sang video
-      const r = await api(upgrade ? "/api/call/upgrade_video" : target === "video" ? "/api/call/video" : "/api/call/media", "POST", upgrade ? { call_id: a.call_id } : { call_id: a.call_id, action: turnOn ? "start" : "stop", target });
+      let endpoint = "/api/call/media";
+      if (upgrade) endpoint = "/api/call/upgrade_video";
+      else if (target === "video") endpoint = "/api/call/video";
+      const r = await api(endpoint, "POST", upgrade ? { call_id: a.call_id } : { call_id: a.call_id, action: turnOn ? "start" : "stop", target });
+      if (S.cm.id !== cid) return;
       if (r.error || r.ok === false) toast((turnOn ? "Không bật được " : "Không tắt được ") + ({ mic: "mic", speaker: "loa", video: "camera" })[target] + ": " + mediaErr(r.error), 6000);
       S.cm.busy = ""; if (!r.error && r.ok !== false) applyCm(r); else { renderPanel(); refreshMedia(); }
-    } catch (e) { S.cm.busy = ""; toast("Lỗi mạng khi điều khiển cuộc gọi", 4000); renderPanel(); }
+    } catch (e) { if (S.cm.id !== cid) return; S.cm.busy = ""; toast("Lỗi mạng khi điều khiển cuộc gọi", 4000); renderPanel(); }
   }
   async function changeGain(target, step) {
     const a = S.call; if (!a) return;
+    const cid = String(a.call_id);
     try {
       const r = await api("/api/call/media", "POST", { call_id: a.call_id, action: "gain", target, step });
+      if (S.cm.id !== cid) return;
       if (r.error || r.ok === false) return toast("Không chỉnh được âm lượng " + (target === "mic" ? "mic" : "loa") + ": " + mediaErr(r.error), 4000);
       S.cm.gain = Object.assign({}, S.cm.gain, r.gain || {}); renderPanel();
-    } catch (e) { toast("Lỗi mạng khi chỉnh âm lượng", 4000); }
+    } catch (e) { if (S.cm.id !== cid) return; toast("Lỗi mạng khi chỉnh âm lượng", 4000); }
   }
-  async function endCall() { const a = S.call; if (!a) return; const r = await api("/api/call/end", "POST", { call_id: a.call_id }); if (r.error) toast("Lỗi kết thúc cuộc gọi: " + r.error, 5000); await loadCalls(); }
-  async function answerCall() { const a = S.call; if (!a) return; const r = await api("/api/call/answer", "POST", { call_id: a.call_id }); if (r.error || r.ok === false) toast("Không nghe máy được: " + (r.error || r.detail || "không rõ"), 6000); await loadCalls(); }
-  async function rejectCall() { const a = S.call; if (!a) return; const r = await api("/api/call/reject", "POST", { call_id: a.call_id }); if (r.error || r.ok === false) toast("Không từ chối được: " + (r.error || r.detail || "không rõ"), 6000); await loadCalls(); }
+  async function endCall() { const a = S.call; if (!a) return; try { const r = await api("/api/call/end", "POST", { call_id: a.call_id }); if (r.error) toast("Lỗi kết thúc cuộc gọi: " + r.error, 5000); await loadCalls(); } catch (e) { toast("Lỗi mạng khi điều khiển cuộc gọi", 5000); } }
+  async function answerCall() { const a = S.call; if (!a) return; try { const r = await api("/api/call/answer", "POST", { call_id: a.call_id }); if (r.error || r.ok === false) toast("Không nghe máy được: " + (r.error || r.detail || "không rõ"), 6000); await loadCalls(); } catch (e) { toast("Lỗi mạng khi điều khiển cuộc gọi", 5000); } }
+  async function rejectCall() { const a = S.call; if (!a) return; try { const r = await api("/api/call/reject", "POST", { call_id: a.call_id }); if (r.error || r.ok === false) toast("Không từ chối được: " + (r.error || r.detail || "không rõ"), 6000); await loadCalls(); } catch (e) { toast("Lỗi mạng khi điều khiển cuộc gọi", 5000); } }
 
   // ---- vẽ ----
   function renderPanel() {
@@ -157,11 +186,13 @@
   function render() {
     const a = S.call, cw = $("cw");
     if (!a) {
+      clearTimeout(S.cm.pollT); S.cm.pollT = 0; clearTimeout(S.cm.waitT); S.cm.waitT = 0;
+      S.cm.id = ""; S.cm.busy = ""; S.cm.loaded = false; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.gain = { mic: 100, speaker: 100 };
       cw.dataset.state = "end"; $("cw-st").textContent = "Cuộc gọi đã kết thúc"; $("cw-tm").textContent = ""; stopVideo(); renderPanel();
-      if (!S.closing) { S.closing = true; setTimeout(() => { try { window.close(); } catch (e) { /* không đóng được: để người dùng đóng */ } }, 2500); }
+      if (!S.closing) { S.closing = true; S.closeT = setTimeout(() => { S.closeT = null; if (!S.call) try { window.close(); } catch (e) { /* không đóng được: để người dùng đóng */ } }, 2500); }
       return;
     }
-    S.closing = false;
+    clearTimeout(S.closeT); S.closeT = null; S.closing = false;
     const answered = a.status === "answered" || !!a.answered_at, incoming = a.direction === "in" && a.status === "incoming" && !a.answered_at;
     cw.dataset.state = incoming ? "incoming" : answered ? "live" : "ringing";
     $("cw-nm").textContent = (a.type === "video" ? "Video · " : "") + peerName(a); document.title = peerName(a) + " — Ralo";
@@ -169,7 +200,10 @@
     const mc = a.media && a.media.counters;
     if (answered && (a.type === "video" || (mc && mc.video_rx > 0))) startVideo(a); else if (!answered) stopVideo();
     $("cw-wait").textContent = answered ? "Đang chờ hình…" : incoming ? "Có cuộc gọi đến" : "Đang đổ chuông…";
-    if (!S.cm.id || S.cm.id !== String(a.call_id)) { S.cm.id = String(a.call_id); S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.loaded = false; S.cm.t0 = performance.now(); }
+    if (!S.cm.id || S.cm.id !== String(a.call_id)) {
+      clearTimeout(S.cm.pollT); S.cm.pollT = 0; clearTimeout(S.cm.waitT); S.cm.waitT = 0;
+      S.cm.id = String(a.call_id); S.cm.busy = ""; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.gain = { mic: 100, speaker: 100 }; S.cm.loaded = false; S.cm.t0 = performance.now();
+    }
     if (answered && !S.cm.loaded) refreshMedia();
     renderPanel();
   }
@@ -178,8 +212,8 @@
       const d = await api("/api/calls", "GET");
       if (d.error) return;
       S.call = d.active || null;
-      if (S.call && !S.friends.length && !S.groups.length) await loadContacts();
-      else render();
+      render();
+      if (S.call && !S.contactsLoaded && !S.friends.length && !S.groups.length) await loadContacts();
     } catch (e) { /* mạng: lần sau */ }
   }
   $("cw-vbox").addEventListener("click", () => $("cw-vbox").classList.toggle("fill"));

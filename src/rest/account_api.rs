@@ -87,5 +87,8 @@ pub(super) fn install(app: &App, source: &Arc<AccountRuntime>, add: bool,
         target
     };
     target.start_receiving(Arc::downgrade(&app.accounts));
+    if let Some(receive) = target.receive() {
+        receive.phone_sync.schedule_auto_sync_after_qr();
+    }
     Ok(target)
 }

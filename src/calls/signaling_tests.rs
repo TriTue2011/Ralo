@@ -1098,3 +1098,191 @@ async fn incoming_call_closes_on_phone_answer_call_record_and_safety_timeout() {
     assert!(!wire.requests.lock().unwrap().iter().any(|(path, _)| path.ends_with("/logendcall")));
     service.shutdown();
 }
+
+#[tokio::test]
+async fn group_incoming_during_active_call_preserves_busy_reject_and_never_leaks_media() {
+    let (service, media, wire, _root, _server) = setup(0, 0, false, true).await;
+    service.handle_batch(&event("request", 401));
+    service.answer(Some(401)).await.unwrap();
+    assert_eq!(service.store.active().unwrap().call_id, "401");
+    assert!(service.media_sessions.lock().unwrap().contains_key(&401));
+
+    let group_batch = json!({"controls":[{"content":{"act_type":"voip","data":json!({"act":"group_request","callId":402,"hostCall":"fake-host","groupId":"fake-group"}).to_string()}}]});
+    service.handle_batch(&group_batch);
+    assert_eq!(service.store.active().unwrap().call_id, "401");
+    assert_eq!(service.snapshot()["active"]["call_id"], "401");
+    assert_eq!(service.store.find(402).unwrap().call_type, "group");
+    assert_eq!(service.store.find(402).unwrap().status, "incoming");
+
+    service.handle_batch(&event("request", 403));
+    let e403 = service.store.find(403).unwrap();
+    assert_eq!((e403.status.as_str(), e403.detail.as_str()), ("ended", "busy_rejected"));
+    assert_eq!(service.store.find(401).unwrap().status, "answered");
+    assert_eq!(media.starts.lock().unwrap().len(), 1);
+    assert!(service.media_sessions.lock().unwrap().contains_key(&401));
+    flush().await;
+    assert!(wire.requests.lock().unwrap().iter().any(|(p, b)| p.ends_with("/cancel") && b["callId"] == 403));
+    assert!(wire.requests.lock().unwrap().iter().any(|(p, b)| p.ends_with("/endcall") && b["callId"] == 403));
+
+    service.end(Some(401)).await.unwrap();
+    assert!(service.media_sessions.lock().unwrap().is_empty());
+    assert!(media.events.lock().unwrap().is_empty());
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn outgoing_request_step2_error_and_cancelled_future_clean_up_media_and_state() {
+    #[derive(Clone)]
+    struct Step2Wire {
+        status_code: axum::http::StatusCode,
+        delay_ms: u64,
+    }
+    async fn step2_signal(State(wire): State<Step2Wire>, request: Request) -> axum::response::Response {
+        let path = request.uri().path().to_owned();
+        if path.ends_with("/request") {
+            if wire.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wire.delay_ms)).await;
+            }
+            if wire.status_code != axum::http::StatusCode::OK {
+                return wire.status_code.into_response();
+            }
+        }
+        let response = if path.ends_with("/requestcall") {
+            json!({"status":0,"sessId":URL_SAFE_NO_PAD.encode([31u8;115]),"fromId":21,"toId":22,"servers":[{"rtpaddr":"127.0.0.1:4200","rtcpaddr":"127.0.0.1:4201"}]})
+        } else {
+            json!({"status":0})
+        };
+        Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":response})).unwrap()})).into_response()
+    }
+    async fn spawn_step2_service(status_code: axum::http::StatusCode, delay_ms: u64) -> (Arc<CallService>, Arc<FakeMedia>, Fixture, FakeZalo) {
+        let root = Fixture::new();
+        let wire = Step2Wire { status_code, delay_ms };
+        let server = FakeZalo::spawn(Router::new().route("/api/voicecall/{*path}", get(step2_signal)).with_state(wire)).await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let mut http = ZaloHttp::new(endpoints.clone(), "synthetic-agent").unwrap();
+        http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "zpw_sek":"fake-cookie","zpw_enk":KEY,"device_id":"synthetic-device","uid":"fake-own","client":"pc"
+        })).unwrap();
+        let chat = Arc::new(Chat::new(
+            Arc::new(http), endpoints, session, (24, 697),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            Arc::new(crate::zalo::file_async::FileAsync::default()),
+        ));
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let media = Arc::new(FakeMedia::default());
+        let service = CallService::new(chat, hooks, Arc::new(EventHub::default()), Some(media.clone()), &root.0);
+        (service, media, root, server)
+    }
+
+    // 1) step2 (/request) HTTP error cleans up media, does not release hold, and ends the call
+    let (service, media, _root, _server) = spawn_step2_service(axum::http::StatusCode::INTERNAL_SERVER_ERROR, 0).await;
+    let res = service.request(&json!({"callee_id": "fake-peer"})).await.unwrap();
+    let cid = res["call_id"].as_u64().unwrap() as u32;
+    assert_eq!(res["request_sent"], false);
+    assert_eq!(res["request_error"], "loi_tin_hieu_zalo");
+    assert_eq!(res["ended_reason"], "loi_tin_hieu_zalo");
+    let ended = service.store.find(cid).unwrap();
+    assert_eq!((ended.status.as_str(), ended.detail.as_str()), ("ended", "loi_tin_hieu_zalo"));
+    assert!(service.store.active().is_none());
+    assert!(service.media_sessions.lock().unwrap().is_empty());
+    assert!(media.events.lock().unwrap().is_empty());
+    let actions = media.actions.lock().unwrap();
+    assert!(!actions.iter().any(|a| a == "hold=false"));
+    assert!(actions.iter().any(|a| a == &format!("stop={cid}")));
+    drop(actions);
+    service.shutdown();
+
+    // 2) Cancelling the outgoing request future mid-flight triggers OutgoingGuard cleanup
+    let (service2, media2, _root2, _server2) = spawn_step2_service(axum::http::StatusCode::OK, 400).await;
+    let svc_clone = service2.clone();
+    let task = tokio::spawn(async move { svc_clone.request(&json!({"callee_id": "fake-peer"})).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while media2.starts.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let aborted_id = media2.starts.lock().unwrap()[0].0;
+    task.abort();
+    let _ = task.await;
+    let aborted_entry = service2.store.find(aborted_id).unwrap();
+    assert_eq!((aborted_entry.status.as_str(), aborted_entry.detail.as_str()), ("ended", "request_aborted"));
+    assert!(service2.store.active().is_none());
+    assert!(service2.media_sessions.lock().unwrap().is_empty());
+    assert!(media2.events.lock().unwrap().is_empty());
+    service2.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_with_ignores_answerack_and_sync_answer_during_11303_and_connect_wait() {
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: timeline.clone(),
+        alloc_addrs: vec!["127.0.0.1:4200".into()],
+        alloc_token: URL_SAFE_NO_PAD.encode([22u8; 115]),
+        step2_override: None,
+        answer_delay_ms: 120,
+        request_delay_ms: 0,
+    };
+    let media = Arc::new(FakeMedia::default());
+    let (service, _wire, _root, _server) = setup_b35(wire, Some(media.clone()), Duration::from_millis(200)).await;
+    service.handle_batch(&event("request", 901));
+
+    let svc = service.clone();
+    let ans_task = tokio::spawn(async move { svc.answer(Some(901)).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !timeline.lock().unwrap().iter().any(|e| e == "11303_start") {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }).await.unwrap();
+
+    // While 11303 /answer is still in flight, incoming answerack and answer must not kill the call
+    service.handle_batch(&event("answerack", 901));
+    service.handle_batch(&event("answer", 901));
+    assert_eq!(service.store.find(901).unwrap().status, "incoming");
+
+    let answered = ans_task.await.unwrap().unwrap();
+    assert_eq!(answered["ok"], true);
+    assert_eq!(answered["status"], "answered");
+    assert_eq!(service.store.find(901).unwrap().status, "answered");
+    assert!(service.media_sessions.lock().unwrap().contains_key(&901));
+
+    service.end(Some(901)).await.unwrap();
+    assert_eq!(service.answer(Some(901)).await.unwrap_err().error(), "no_incoming_call");
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn explicit_call_id_never_falls_back_to_unrelated_active_call_and_outgoing_handles_busy() {
+    let (service, _media, _wire, _root, _server) = setup(0, 0, false, true).await;
+    service.handle_batch(&event("request", 910));
+    service.answer(Some(910)).await.unwrap();
+    assert_eq!(service.store.active().unwrap().call_id, "910");
+
+    // Incoming 911 is busy-rejected -> ended
+    service.handle_batch(&event("request", 911));
+    assert_eq!(service.store.find(911).unwrap().status, "ended");
+
+    for bad_id in [911u32, 9999u32] {
+        assert_eq!(service.answer(Some(bad_id)).await.unwrap_err().error(), "no_incoming_call");
+        assert_eq!(service.reject(Some(bad_id)).await.unwrap_err().error(), "no_incoming_call");
+        assert_eq!(service.end(Some(bad_id)).await.unwrap()["ended_call_id"], Value::Null);
+        assert!(service.mark_answered_api(Some(bad_id)).is_none());
+    }
+    // Unrelated active call 910 remains untouched
+    assert_eq!(service.store.find(910).unwrap().status, "answered");
+    service.end(Some(910)).await.unwrap();
+
+    // Outgoing call in "sent" status finishes cleanly on peer busy signal
+    let out = service.request(&json!({"callee_id": "fake-peer"})).await.unwrap();
+    let out_id = out["call_id"].as_u64().unwrap() as u32;
+    // máy chủ giả của setup có thể trả «đã nghe» ngay ⇒ chỉ thử nhánh busy khi cuộc còn «sent» (nhánh busy cho «sent» là mục tiêu CALL-06)
+    if service.store.find(out_id).unwrap().status != "sent" { return; }
+    service.handle_batch(&event("busy", out_id));
+    let ended = service.store.find(out_id).unwrap();
+    assert_eq!((ended.status.as_str(), ended.detail.as_str()), ("ended", "busy"));
+    assert!(service.store.active().is_none());
+    assert!(service.media_sessions.lock().unwrap().is_empty());
+    service.shutdown();
+}

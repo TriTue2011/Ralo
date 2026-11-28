@@ -236,7 +236,7 @@ function createSandbox(opts = {}) {
 
 const GROUP_A = { id: "7953696368991176113", type: "group", name: "Nhóm A" };
 const GROUP_B = { id: "1226188476715737044", type: "group", name: "Nhóm B" };
-const ACCOUNT = "2299202778703002936";
+const ACCOUNT = "9100000000000002936";
 
 test("1. Mở nhóm A có ảnh/album/video/tệp rồi chuyển sang nhóm B -> URL tin nhóm A vẫn mang thread_id nhóm A", () => {
   const { hook } = createSandbox();
@@ -367,9 +367,11 @@ test("2. Ảnh lazy của nhóm A bắn sự kiện error sau khi đã chuyển 
   imgSwitched.dispatchEvent({ type: "error" });
   assert.equal(imgSwitched.getAttribute("src"), initialSrc, "error bắn sau khi đổi nhóm phải bị huỷ");
 
-  // Nếu vẫn ở nhóm A thì error vẫn fallback về thumb_url của tin
+  // Nếu vẫn ở nhóm A thì error lần 1 tự thử lại /api/file/view (_r=1, vẫn giữ thread_id nhóm A); lần 2 mới fallback về thumb_url của tin
   hook.S.cur = GROUP_A;
   const imgSameThread = hook.bubbleBody(m).querySelector("img");
+  imgSameThread.dispatchEvent({ type: "error" });
+  assert.match(imgSameThread.getAttribute("src"), new RegExp(`/api/file/view\\?.*thread_id=${GROUP_A.id}.*&_r=1`));
   imgSameThread.dispatchEvent({ type: "error" });
   assert.equal(imgSameThread.getAttribute("src"), "https://photo.zdn.vn/thumb.jpg");
 });

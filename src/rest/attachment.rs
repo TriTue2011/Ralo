@@ -48,7 +48,10 @@ pub fn parse(raw:&[u8],ctype:&str)->Result<Attachment,&'static str>{
             let (name,value)=line.split_once(':').ok_or("multipart_khong_hop_le")?;
             if name.eq_ignore_ascii_case("Content-Disposition") {
                 if disposition.is_some(){return Err("multipart_khong_hop_le");}disposition=Some(parameters(value.trim())?);
-            }else if name.eq_ignore_ascii_case("Content-Type") {mime=Some(value.trim().to_owned());}
+            }else if name.eq_ignore_ascii_case("Content-Type") {
+                if value.contains(['\r','\n','\0']){return Err("multipart_khong_hop_le");}
+                mime=Some(value.trim().to_owned());
+            }
         }
         let disposition=disposition.ok_or("multipart_khong_hop_le")?;
         if disposition.first().map(String::as_str)!=Some("form-data"){return Err("multipart_khong_hop_le");}
@@ -87,5 +90,10 @@ mod tests {
         let mut raw=b"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fake.bin\"\r\n\r\n".to_vec();
         raw.resize(raw.len()+MAX_FILE+1,b'x');raw.extend_from_slice(b"\r\n--test--\r\n");
         assert_eq!(parse(&raw,"multipart/form-data; boundary=test").err(),Some("file qua lon (>100MB)"));
+    }
+    #[test]
+    fn bare_newline_in_part_content_type_is_rejected(){
+        let raw=b"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jpg\"\r\nContent-Type: image/jpeg\nX-Injected: 1\r\n\r\nbody\r\n--test--\r\n";
+        assert_eq!(parse(raw,"multipart/form-data; boundary=test").err(),Some("multipart_khong_hop_le"));
     }
 }

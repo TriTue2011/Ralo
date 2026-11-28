@@ -1,15 +1,19 @@
 //! Đọc tối đa 256 KiB đầu ảnh, theo image_size.py; ảnh hỏng trả (0,0).
-fn be16(b:&[u8],at:usize)->Option<u16>{Some(u16::from_be_bytes(b.get(at..at+2)?.try_into().ok()?))}
-fn le16(b:&[u8],at:usize)->Option<u16>{Some(u16::from_le_bytes(b.get(at..at+2)?.try_into().ok()?))}
-fn le32(b:&[u8],at:usize)->Option<u32>{Some(u32::from_le_bytes(b.get(at..at+4)?.try_into().ok()?))}
-fn be32(b:&[u8],at:usize)->Option<u32>{Some(u32::from_be_bytes(b.get(at..at+4)?.try_into().ok()?))}
+fn be16(b:&[u8],at:usize)->Option<u16>{let end=at.checked_add(2)?;Some(u16::from_be_bytes(b.get(at..end)?.try_into().ok()?))}
+fn le16(b:&[u8],at:usize)->Option<u16>{let end=at.checked_add(2)?;Some(u16::from_le_bytes(b.get(at..end)?.try_into().ok()?))}
+fn le32(b:&[u8],at:usize)->Option<u32>{let end=at.checked_add(4)?;Some(u32::from_le_bytes(b.get(at..end)?.try_into().ok()?))}
+fn be32(b:&[u8],at:usize)->Option<u32>{let end=at.checked_add(4)?;Some(u32::from_be_bytes(b.get(at..end)?.try_into().ok()?))}
 fn orientation(t:&[u8])->Option<u16>{
     let little=t.get(..2)?==b"II";
     let off=if little{le32(t,4)?}else{be32(t,4)?} as usize;
     let count=if little{le16(t,off)?}else{be16(t,off)?};
     for i in 0..count as usize{
-        let p=off+2+12*i;let tag=if little{le16(t,p)?}else{be16(t,p)?};
-        if tag==0x112{return if little{le16(t,p+8)}else{be16(t,p+8)};}
+        let p=off.checked_add(2)?.checked_add(12usize.checked_mul(i)?)?;
+        let tag=if little{le16(t,p)?}else{be16(t,p)?};
+        if tag==0x112{
+            let val_at=p.checked_add(8)?;
+            return if little{le16(t,val_at)}else{be16(t,val_at)};
+        }
     }Some(1)
 }
 pub fn format(b:&[u8])->Option<&'static str>{
@@ -57,5 +61,17 @@ mod tests{
         let mut webp=b"RIFF\0\0\0\0WEBPVP8X\0\0\0\0\0\0\0\0".to_vec();webp.extend([0x7f,2,0,0x67,1,0]);assert_eq!(image_size(&webp),(640,360));
         for data in [&png,&jpeg,&webp]{for n in 0..data.len(){let _=image_size(&data[..n]);}}
         assert_eq!(image_size(b"not an image"),(0,0));
+    }
+
+    #[test]
+    fn malformed_exif_max_u32_offset_does_not_overflow() {
+        for endian in [b"II".as_slice(), b"MM".as_slice()] {
+            let mut jpeg = b"\xff\xd8\xff\xe1\0\x10Exif\0\0".to_vec();
+            jpeg.extend_from_slice(endian);
+            jpeg.extend_from_slice(&[0x00, 0x2a]);
+            jpeg.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+            jpeg.extend_from_slice(b"\xff\xc0\0\x0b\x08\x01\x68\x02\x80\x01\x01\x11\0");
+            assert_eq!(image_size(&jpeg), (640, 360));
+        }
     }
 }

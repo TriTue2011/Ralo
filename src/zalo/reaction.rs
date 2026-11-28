@@ -38,9 +38,7 @@ impl Reactions {
     pub(crate) fn update(&self, entries: Vec<Row>) {
         let mut rows = self.rows.lock().unwrap();
         let mut changed = false;
-        let mut seen = std::collections::HashSet::new();
         for entry in entries.into_iter().filter(bounded) {
-            if !seen.insert(entry.clone()) { continue; }
             if let Some(index) = rows.iter().position(|row| row[..4] == entry[..4]) {
                 if rows[index][4] == entry[4] { continue; }
                 rows.remove(index);
@@ -86,5 +84,16 @@ mod tests {
         store.update(vec![["user".into(),"peer|other".into(),"mid".into(),"sender".into(),"heart".into()]]);
         assert_eq!(store.for_thread("user","peer|other")["mid"]["sender"],"heart");
         assert!(store.for_thread("user","peer").get("mid").is_none());
+    }
+
+    #[test]
+    fn update_processes_duplicate_or_toggled_entries_in_batch_order() {
+        let store = Reactions::default();
+        store.update(vec![
+            ["user".into(), "p".into(), "m1".into(), "s1".into(), "heart".into()],
+            ["user".into(), "p".into(), "m1".into(), "s1".into(), "".into()],
+            ["user".into(), "p".into(), "m1".into(), "s1".into(), "heart".into()],
+        ]);
+        assert_eq!(store.for_thread("user", "p")["m1"]["s1"], "heart");
     }
 }

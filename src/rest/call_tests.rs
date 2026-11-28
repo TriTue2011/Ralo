@@ -569,3 +569,370 @@ async fn personal_mode_router_behavior() {
     let (status, _, body) = send(&app, "GET", "/api/settings/ha_devices", &cookie, "").await;
     assert_eq!((status, body), (401, json!({"error": "chua_dang_nhap"})));
 }
+
+#[tokio::test]
+async fn personal_mode_blocks_non_personal_call_sources_and_devices_handles_absolute_uri() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let fake = FakeZalo::spawn(Router::new().fallback(|| async { "{}" })).await;
+    let root = Fixture::new();
+    session(&root);
+    let token = "test-token-1234567890abcdef";
+    let config = crate::config::Config::from_values(|k| match k {
+        "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+        "ZALO_PC_PERSONAL_TOKEN" => Some(token.into()),
+        "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+        "ZALO_PC_WS" => Some("0".into()),
+        _ => None,
+    }).unwrap();
+    let app = router_with_endpoints(config, ZaloEndpoints::loopback(fake.addr));
+    let cookie = format!("zalo_pc_app={token}");
+
+    for payload in [
+        r#"{"callee_id":"synthetic-peer","mic_url":"test"}"#,
+        r#"{"callee_id":"synthetic-peer","mic_url":"/etc/passwd"}"#,
+        r#"{"callee_id":"synthetic-peer","standby_mic_url":"test"}"#,
+    ] {
+        let (status, _, _) = send(&app, "POST", "/api/call/request", &cookie, payload).await;
+        assert_eq!(status, 400, "payload={payload}");
+    }
+
+    let mut req = HttpRequest::builder()
+        .uri("http://example.com/api/settings/devices?client=pc")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speaker_url_ssrf_is_blocked_via_media_devices_and_standby_when_loopback_disabled() {
+    use crate::calls::{MediaTransport, udp::{UdpMedia, UdpConfig}};
+    let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let trap_url = format!("http://{}/internal", trap.local_addr().unwrap());
+
+    let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let address = relay.local_addr().unwrap().to_string();
+    let vectors: Value = serde_json::from_str(include_str!("../../tests/contract/m4b-vectors.json")).unwrap();
+    let allocation = json!({"sessId":vectors["token"],"fromId":0x11111111u32,"toId":0x22222222u32,
+        "servers":[{"rtpaddr":address,"rtcpaddr":address}]});
+    let server = FakeZalo::spawn(Router::new()
+        .route("/api/voicecall/requestcall", get(move || { let allocation = allocation.clone(); async move { Json(call_envelope(allocation)) } }))
+        .route("/api/voicecall/{*path}", get(|| async { Json(call_envelope(json!({"ok":true}))) }))).await;
+
+    let root = Fixture::new();
+    session(&root);
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: false,
+        allow_loopback_relays: true,
+        probe_delay: Duration::from_millis(5),
+        ..Default::default()
+    }));
+    let cfg = root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_ALLOW_LOOPBACK", "0")]).unwrap();
+    let app = super::router_with_call_transport(cfg, ZaloEndpoints::loopback(server.addr), Some(media.clone()));
+    let cookie = login_ok(&app).await;
+
+    let hex = vectors["srtp"][0]["encrypted"].as_str().unwrap();
+    let mut phone = vec![4u8];
+    phone.extend(hex.as_bytes().chunks_exact(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()));
+
+    let start_answered_call = |call_app: &Router, call_cookie: &str| {
+        let app_ref = call_app.clone();
+        let cookie_owned = call_cookie.to_owned();
+        let relay_ref = &relay;
+        let media_ref = &media;
+        let phone_pkt = phone.clone();
+        async move {
+            relay_ref.set_nonblocking(true).unwrap();
+            let mut buf = [0u8; 4096];
+            while relay_ref.recv_from(&mut buf).is_ok() {}
+            relay_ref.set_nonblocking(false).unwrap();
+            relay_ref.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+            let (code, _, req) = send(&app_ref, "POST", "/api/call/request", &cookie_owned, r#"{"callee_id":"synthetic-peer"}"#).await;
+            assert_eq!(code, 200);
+            let id = req["call_id"].as_u64().unwrap() as u32;
+            let (init, client) = loop {
+                let (n, addr) = relay_ref.recv_from(&mut buf).unwrap();
+                if n > 31 && buf[..2] == [1, 0x7e] { break (buf[..n].to_vec(), addr); }
+            };
+            let tail = b"127.0.0.1|9999";
+            let mut reply = vec![0u8; 35];
+            reply[..2].copy_from_slice(&[2, 0x7e]);
+            reply[10..14].copy_from_slice(&init[10..14]);
+            reply[18..20].copy_from_slice(&init[18..20]);
+            reply[20] = 2;
+            reply[25..29].copy_from_slice(&init[21..25]);
+            reply[29..33].copy_from_slice(&[7; 4]);
+            reply[33..35].copy_from_slice(&(tail.len() as u16).to_le_bytes());
+            reply.extend(tail);
+            relay_ref.send_to(&reply, client).unwrap();
+            relay_ref.send_to(&phone_pkt, client).unwrap();
+            until_call(|| media_ref.snapshot(id).is_some_and(|s| s.counters["rtp_rx"] == 1)).await;
+            for _ in 0..100 {
+                let snapshot = send(&app_ref, "GET", "/api/calls", &cookie_owned, "").await.2;
+                if snapshot["active"]["status"] == "answered" { return id; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("call {id} did not reach answered status");
+        }
+    };
+
+    // 1 & 2. Direct /api/call/media with metadata and loopback trap URLs must fail without connecting.
+    let id1 = start_answered_call(&app, &cookie).await;
+    let (_, _, meta_res) = send(&app, "POST", "/api/call/media", &cookie, json!({
+        "call_id": id1, "action": "start", "target": "speaker",
+        "speaker_url": "http://169.254.169.254/latest/meta-data"
+    }).to_string()).await;
+    assert_eq!(meta_res["error"], "media_control_failed");
+
+    let (_, _, trap_res) = send(&app, "POST", "/api/call/media", &cookie, json!({
+        "call_id": id1, "action": "start", "target": "speaker",
+        "speaker_url": trap_url
+    }).to_string()).await;
+    assert_eq!(trap_res["error"], "media_control_failed");
+    assert_eq!(trap.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    let (_, _, end1) = send(&app, "POST", "/api/call/end", &cookie, json!({"call_id": id1}).to_string()).await;
+    assert_eq!(end1["ended_call_id"], id1);
+
+    // 3. /api/settings/devices speaker_url fallback must still enforce SSRF block on start without connecting.
+    let (dev_code, _, _) = send(&app, "POST", "/api/settings/devices", &cookie, json!({"speaker_url": trap_url}).to_string()).await;
+    assert_eq!(dev_code, 200);
+    let id2 = start_answered_call(&app, &cookie).await;
+    let (_, _, dev_res) = send(&app, "POST", "/api/call/media", &cookie, json!({
+        "call_id": id2, "action": "start", "target": "speaker"
+    }).to_string()).await;
+    assert_eq!(dev_res["error"], "media_control_failed");
+    assert_eq!(trap.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    let (_, _, end2) = send(&app, "POST", "/api/call/end", &cookie, json!({"call_id": id2}).to_string()).await;
+    assert_eq!(end2["ended_call_id"], id2);
+
+    // 4 & 5. standby_speaker_url fallback must enforce SSRF block; valid public IP succeeds; clean end + logout.
+    let (reset_code, _, _) = send(&app, "POST", "/api/settings/devices", &cookie, r#"{"speaker_url":""}"#).await;
+    assert_eq!(reset_code, 200);
+    let id3 = start_answered_call(&app, &cookie).await;
+    let (standby_code, _, standby_res) = send(&app, "POST", "/api/call/media", &cookie, json!({
+        "call_id": id3, "action": "standby",
+        "standby_speaker_url": "http://169.254.169.254/latest/meta-data"
+    }).to_string()).await;
+    assert_eq!(standby_code, 200);
+    assert_eq!(standby_res["standby"], json!(["speaker_url"]));
+
+    let (_, _, standby_start_res) = send(&app, "POST", "/api/call/media", &cookie, json!({
+        "call_id": id3, "action": "start", "target": "speaker", "speaker_url": "off"
+    }).to_string()).await;
+    assert_eq!(standby_start_res["error"], "media_control_failed");
+
+    let (_, _, ok_res) = send(&app, "POST", "/api/call/media", &cookie, json!({
+        "call_id": id3, "action": "start", "target": "speaker",
+        "speaker_url": "http://192.168.1.50:8080/speaker"
+    }).to_string()).await;
+    assert_eq!(ok_res["ok"], true);
+
+    let (_, _, end3) = send(&app, "POST", "/api/call/end", &cookie, json!({"call_id": id3}).to_string()).await;
+    assert_eq!(end3["ended_call_id"], id3);
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test]
+async fn devices_route_accepts_absolute_form_uri_without_panicking() {
+    let fake = FakeZalo::spawn(Router::new().fallback(|| async { "{}" })).await;
+    let root = Fixture::new();
+    session(&root);
+    let app = router_with_endpoints(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(fake.addr));
+    let cookie = login_ok(&app).await;
+
+    let (code, _, body) = send(&app, "GET", "http://loopback.invalid/api/settings/devices?client=web", &cookie, "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["client"], "web");
+
+    let (code, _, body) = send(&app, "GET", "http://loopback.invalid/api/settings/devices", &cookie, "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["client"], "pc");
+
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test]
+async fn personal_mode_blocks_test_and_path_sources_on_call_endpoints() {
+    let wire = CallIngressFake::default();
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/99101/", get(ctrl_poll))
+            .route("/api/voicecall/{*path}", get(voice_signal))
+            .with_state(wire.clone()),
+    ).await;
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": CALL_KEY,
+            "device_id": "synthetic-device",
+            "client": "pc",
+            "poll_ctl_urls": [format!("http://{}/99101", server.addr)]
+        })).unwrap(),
+    ).unwrap();
+    let token = "personal-token-1234567890abcdef";
+    let config = crate::config::Config::from_values(|k| match k {
+        "ZALO_PC_PERSONAL_MODE" => Some("1".into()),
+        "ZALO_PC_PERSONAL_TOKEN" => Some(token.into()),
+        "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+        "ZALO_PC_WS" => Some("0".into()),
+        _ => None,
+    }).unwrap();
+    let media = Arc::new(RestFakeMedia::default());
+    let app = super::router_with_call_transport(config, ZaloEndpoints::loopback(server.addr), Some(media.clone()));
+    let cookie = format!("zalo_pc_app={token}");
+
+    until_call(|| wire.signals.load(Ordering::Relaxed) > 0).await;
+
+    for bad_payload in [
+        r#"{"callee_id":"synthetic-peer","mic_url":"test"}"#,
+        r#"{"callee_id":"synthetic-peer","camera_url":"/dev/video0"}"#,
+        r#"{"callee_id":"synthetic-peer","standby_mic_url":"test"}"#,
+        r#"{"callee_id":"synthetic-peer","standby_camera_url":"/tmp/cam.mp4"}"#,
+    ] {
+        let (code, _, body) = send(&app, "POST", "/api/call/request", &cookie, bad_payload).await;
+        assert_eq!(code, 400, "{bad_payload} => {body}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+
+    for bad_payload in [
+        r#"{"call_id":777,"mic_url":"test"}"#,
+        r#"{"call_id":777,"camera_url":"/dev/video0"}"#,
+        r#"{"call_id":777,"standby_mic_url":"test"}"#,
+        r#"{"call_id":777,"standby_camera_url":"/tmp/cam.mp4"}"#,
+    ] {
+        let (code, _, body) = send(&app, "POST", "/api/call/answer", &cookie, bad_payload).await;
+        assert_eq!(code, 400, "{bad_payload} => {body}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+
+    let (code, _, answered) = send(
+        &app,
+        "POST",
+        "/api/call/answer",
+        &cookie,
+        r#"{"call_id":777,"mic_url":"browser","camera_url":"browser","speaker_url":"off"}"#,
+    ).await;
+    assert_eq!(code, 200, "{answered}");
+    assert_eq!(answered["ok"], true, "{answered}");
+
+    for (path, payload) in [
+        ("/api/call/media", r#"{"call_id":777,"action":"start","target":"mic","source":"test"}"#),
+        ("/api/call/media", r#"{"call_id":777,"action":"start","target":"mic","source":"/tmp/mic.pcm"}"#),
+        ("/api/call/media", r#"{"call_id":777,"action":"standby","standby_mic_url":"test"}"#),
+        ("/api/call/media", r#"{"call_id":777,"action":"standby","standby_camera_url":"/dev/video0"}"#),
+        ("/api/call/video", r#"{"call_id":777,"source":"test"}"#),
+        ("/api/call/video", r#"{"call_id":777,"source":"/dev/video0"}"#),
+        ("/api/call/upgrade_video", r#"{"call_id":777,"camera_url":"test"}"#),
+        ("/api/call/upgrade_video", r#"{"call_id":777,"camera_url":"/dev/video0"}"#),
+    ] {
+        let commands_before = media.commands.lock().unwrap().len();
+        let (code, _, body) = send(&app, "POST", path, &cookie, payload).await;
+        assert_eq!(code, 400, "{path} {payload} => {body}");
+        assert!(body["error"].is_string(), "{body}");
+        assert_eq!(media.commands.lock().unwrap().len(), commands_before);
+    }
+
+    send(&app, "POST", "/api/call/end", &cookie, r#"{"call_id":777}"#).await;
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test]
+async fn mjpeg_view_waits_for_fresh_frame_when_cached_picture_is_stale() {
+    use crate::calls::media::VideoPicture;
+    use futures_util::StreamExt;
+
+    struct StaleVideoFakeMedia {
+        token: String,
+        tx: tokio::sync::watch::Sender<Option<VideoPicture>>,
+        events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>>>,
+    }
+    impl crate::calls::MediaTransport for StaleVideoFakeMedia {
+        fn start(&self, _: u32, _: &crate::calls::RelayInfo, _: crate::calls::CallRole, _: crate::calls::MediaOptions, events: tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>) -> Result<(), crate::calls::MediaError> {
+            *self.events.lock().unwrap() = Some(events);
+            Ok(())
+        }
+        fn send_init(&self, _: u32) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn set_hold_media(&self, _: u32, _: bool) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn send_audio(&self, _: u32, _: &[u8]) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn stop(&self, _: u32) -> Result<(), crate::calls::MediaError> {
+            self.events.lock().unwrap().take();
+            Ok(())
+        }
+        fn subscribe_video(&self, token: &str) -> Option<tokio::sync::watch::Receiver<Option<VideoPicture>>> {
+            (token == self.token).then(|| self.tx.subscribe())
+        }
+    }
+
+    let vectors: Value = serde_json::from_str(include_str!("../../tests/contract/m4b-vectors.json")).unwrap();
+    let allocated = json!({"sessId": vectors["token"], "fromId": 0x11111111u32, "toId": 0x22222222u32,
+        "servers": [{"rtpaddr": "127.0.0.1:4400", "rtcpaddr": "127.0.0.1:4401"}]});
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/api/voicecall/requestcall", get(move || {
+                let allocated = allocated.clone();
+                async move { Json(call_envelope(allocated)) }
+            }))
+            .route("/api/voicecall/{*path}", get(|| async { Json(call_envelope(json!({"ok": true}))) })),
+    ).await;
+    let root = Fixture::new();
+    session(&root);
+
+    let stale_at = std::time::Instant::now().checked_sub(crate::calls::video::FRESH + Duration::from_secs(2)).unwrap();
+    let stale_picture = VideoPicture { jpeg: Arc::new(b"\xff\xd8STALE\xff\xd9".to_vec()), at: stale_at };
+    let (tx, _rx) = tokio::sync::watch::channel(Some(stale_picture));
+    let media = Arc::new(StaleVideoFakeMedia {
+        token: "stale-video-token".into(),
+        tx: tx.clone(),
+        events: Mutex::new(None),
+    });
+    let app = super::router_with_call_transport(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(server.addr), Some(media));
+    let cookie = login_ok(&app).await;
+
+    let (code, _, requested) = send(&app, "POST", "/api/call/request", &cookie, r#"{"callee_id":"synthetic-peer","srtp":"off"}"#).await;
+    assert_eq!(code, 200, "{requested}");
+    let call_id = requested["call_id"].as_u64().unwrap() as u32;
+
+    let response = app.clone().oneshot(
+        HttpRequest::builder()
+            .uri("/api/call/video/view?token=stale-video-token")
+            .body(Body::empty())
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "multipart/x-mixed-replace;boundary=frame");
+    let mut stream = response.into_body().into_data_stream();
+
+    let fresh_jpeg = b"\xff\xd8FRESH\xff\xd9".to_vec();
+    let fresh_clone = fresh_jpeg.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        tx.send_replace(Some(VideoPicture { jpeg: Arc::new(fresh_clone), at: std::time::Instant::now() }));
+    });
+
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("stream timed out waiting for fresh frame")
+        .expect("stream ended prematurely on stale cached picture")
+        .expect("stream returned error");
+    assert!(first.starts_with(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length:"));
+    assert!(first.windows(fresh_jpeg.len()).any(|w| w == fresh_jpeg.as_slice()));
+    assert!(!first.windows(5).any(|w| w == b"STALE"));
+
+    drop(stream);
+    send(&app, "POST", "/api/call/end", &cookie, json!({"call_id": call_id}).to_string()).await;
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}

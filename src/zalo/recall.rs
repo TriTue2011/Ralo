@@ -154,7 +154,7 @@ impl RecallQueue {
                     if let Some(pos) = items.iter().position(|entry| entry.seq == it.seq) {
                         items[pos].attempts += 1;
                         if items[pos].attempts < MAX_ATTEMPTS {
-                            items[pos].at = now + RETRY_GAP;
+                            items[pos].at = (self.clock)() + RETRY_GAP;
                         } else {
                             items.remove(pos);
                             removed = true;
@@ -319,5 +319,30 @@ mod tests {
             1
         );
         assert!(restarted.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failure_schedules_retry_relative_to_clock_after_undo_finishes() {
+        let root = Fixture::new();
+        let qpath = root.0.join("recall_queue.json");
+        let now = Arc::new(Mutex::new(990.0f64));
+        let clock: ClockFn = {
+            let now = now.clone();
+            Arc::new(move || *now.lock().unwrap())
+        };
+        let queue = RecallQueue::open_with_clock(qpath, clock);
+        queue.add("user", "fake-peer", "msg-1", "101", 10).unwrap();
+        *now.lock().unwrap() = 1000.0;
+        let done = queue
+            .run_due(|_| {
+                let now = now.clone();
+                async move {
+                    *now.lock().unwrap() += 20.0;
+                    Err(UndoError::Failed("slow".into()))
+                }
+            })
+            .await;
+        assert_eq!(done, 0);
+        assert_eq!(queue.pending()[0].at, 1020.0 + RETRY_GAP);
     }
 }

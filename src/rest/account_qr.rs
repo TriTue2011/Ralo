@@ -17,6 +17,7 @@ struct Status {
     generation: u64,
     worker: Option<tokio::task::JoinHandle<()>>,
     owner: Weak<AccountRuntime>,
+    add: bool,
 }
 
 pub(super) struct AccountQr {
@@ -28,17 +29,18 @@ pub(super) struct AccountQr {
 impl AccountQr {
     pub(super) fn new(endpoints: ZaloEndpoints) -> Self {
         Self { state: Mutex::new(Status { state: "idle", error: String::new(), wait_seconds: 0,
-            flags: None, image: None, result: None, client: ClientKind::Web, generation: 0, worker: None, owner: Weak::new() }),
+            flags: None, image: None, result: None, client: ClientKind::Web, generation: 0, worker: None, owner: Weak::new(), add: false }),
             network: tokio::sync::Mutex::new(()), endpoints }
     }
 
     pub(super) fn start(self: &Arc<Self>, chosen: Option<ClientKind>, source: &Arc<AccountRuntime>, add: bool, complete: Complete) {
         let mut state = self.state.lock().unwrap();
-        if chosen.is_none() && state.worker.is_some() { return; }
+        if chosen.is_none() && state.worker.is_some() && state.add == add && (add || state.owner.ptr_eq(&Arc::downgrade(source))) { return; }
         state.generation += 1;
         if let Some(worker) = state.worker.take() { worker.abort(); }
         state.state = "waiting";
         state.owner = if add { Weak::new() } else { Arc::downgrade(source) };
+        state.add = add;
         state.error.clear(); state.wait_seconds = 0; state.flags = None; state.image = None; state.result = None;
         let options=match source.login_options(chosen, add) {
             Ok(options)=>options,
@@ -102,7 +104,16 @@ impl AccountQr {
         if let Some(worker) = state.worker.take() { worker.abort(); }
         state.state = "idle"; state.error.clear(); state.wait_seconds = 0;
         state.flags = None; state.image = None; state.result = None;
-        state.owner = Weak::new();
+        state.owner = Weak::new(); state.add = false;
+    }
+
+    pub(super) fn cancel_all(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        if let Some(worker) = state.worker.take() { worker.abort(); }
+        state.state = "idle"; state.error.clear(); state.wait_seconds = 0;
+        state.flags = None; state.image = None; state.result = None;
+        state.owner = Weak::new(); state.add = false;
     }
 
     pub(super) fn status(&self, selected: &AccountRuntime) -> Value {

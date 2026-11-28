@@ -10,12 +10,13 @@
       ["segoe", "Segoe UI"], ["roboto", "Roboto"], ["calibri", "Calibri"], ["cambria", "Cambria"], ["palatino", "Palatino"], ["garamond", "Garamond"],
       ["couriernew", "Courier New"], ["consolas", "Consolas"], ["comic", "Comic Sans MS"], ["dejavu", "DejaVu Sans"], ["noto", "Noto Sans"], ["liberation", "Liberation Sans"]],
     fscope: [["chat", "Chỉ khung chat"], ["all", "Cả giao diện"]],
+    fsize: [["auto", "Tự động"], ["sm", "Nhỏ"], ["md", "Vừa"], ["lg", "Lớn"], ["xl", "Rất lớn"]],
     accent: [["ralo", "Ralo (cam gỉ)"], ["blue", "Xanh dương"], ["green", "Xanh lá"], ["purple", "Tím"], ["orange", "Cam"], ["pink", "Hồng"], ["teal", "Xanh ngọc"]],
     bubble: [["classic", "Cổ điển"], ["rounded", "Bo tròn"], ["compact", "Gọn"]],
     lh: [["compact", "Chặt"], ["normal", "Vừa"], ["relaxed", "Thoáng"]],
     bg: [["plain", "Phẳng"], ["pattern", "Chấm"], ["gradient", "Chuyển màu"]]
   };
-  var DEFAULT = { theme: "auto", font: "zalo", fscope: "chat", size: 0, accent: "ralo", bubble: "classic", lh: "normal", bg: "plain", rv: 1 };
+  var DEFAULT = { theme: "auto", font: "zalo", fscope: "chat", size: 0, fsize: "auto", accent: "ralo", bubble: "classic", lh: "normal", bg: "plain", rv: 1 };
   var FONTS = {
     system: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
     sans: '"IBM Plex Sans", "Segoe UI", Roboto, sans-serif',
@@ -70,13 +71,26 @@
   };
   var LH = { compact: "1.25", normal: "1.45", relaxed: "1.7" };
   var SIZE_MIN = 12, SIZE_MAX = 22;
+  var FSIZE_PX = { sm: 14, md: 16, lg: 18, xl: 20 };
+  function autoFontPx(width, touch) {
+    var w = Number(width);
+    if (!(w > 0)) return 16;
+    if (w <= 900) {
+      var base = w < 380 ? 15.04 : 16;
+      return touch ? Math.round(base * 1.06 * 100) / 100 : base;
+    }
+    return Math.round(Math.max(16, Math.min(18, 12.2 + 0.003 * w)) * 100) / 100;
+  }
+  function resolveFontPx(fsize, width, touch) {
+    return FSIZE_PX[fsize] || autoFontPx(width, touch);
+  }
 
   function valid(list, v) { return list.some(function (o) { return o[0] === v; }); }
   function normalize(raw) {
     var out = {}, k;
     for (k in DEFAULT) out[k] = DEFAULT[k];
     if (!raw || typeof raw !== "object") return out;
-    ["theme", "font", "fscope", "accent", "bubble", "lh", "bg"].forEach(function (key) { if (valid(OPTS[key], raw[key])) out[key] = raw[key]; });
+    ["theme", "font", "fscope", "fsize", "accent", "bubble", "lh", "bg"].forEach(function (key) { if (valid(OPTS[key], raw[key])) out[key] = raw[key]; });
     // Chuyển một lần (27/11): cài đặt lưu trước khi có màu Ralo mang accent «blue» là MẶC ĐỊNH CŨ, không phải lựa chọn ⇒ sang «ralo».
     // Có rv=1 nghĩa là đã chuyển — chọn lại «blue» sau đó vẫn giữ.
     if (raw.rv !== 1 && raw.accent === "blue") out.accent = "ralo";
@@ -85,7 +99,15 @@
     if (n === 0 || (n >= SIZE_MIN && n <= SIZE_MAX && n === Math.round(n))) out.size = n;
     return out;
   }
-  function load() { try { return normalize(JSON.parse(localStorage.getItem(KEY) || "null")); } catch (e) { return normalize(null); } }
+  function load() {
+    try {
+      var raw = localStorage.getItem(KEY);
+      if (raw !== null) return normalize(JSON.parse(raw));
+      var old = localStorage.getItem("zalo-theme");
+      if (old && valid(OPTS.theme, old)) return normalize({ theme: old });
+      return normalize(null);
+    } catch (e) { return normalize(null); }
+  }
   function save(v) { try { localStorage.setItem(KEY, JSON.stringify(v)); } catch (e) { /* riêng tư */ } }
 
   var current = load();
@@ -105,20 +127,65 @@
     st.setProperty("--hdr-b", "color-mix(in srgb, " + hex + " var(--hdr-b-mix, 96%), #000)");
     st.setProperty("--bubble-out", "color-mix(in srgb, " + hex + " var(--bubble-mix, 15%), var(--surface))");
     st.setProperty("--bubble-out-ink", "var(--text)");
-    root.dataset.theme = v.theme; root.dataset.bubble = v.bubble; root.dataset.chatbg = v.bg;
+    root.dataset.theme = v.theme; root.dataset.bubble = v.bubble; root.dataset.chatbg = v.bg; root.dataset.fsize = v.fsize;
+    var isCallPage = typeof document !== "undefined" && document.body && document.body.classList && document.body.classList.contains("callpage");
+    if (!isCallPage) {
+      if (FSIZE_PX[v.fsize]) {
+        var fpx = FSIZE_PX[v.fsize] + "px";
+        st.setProperty("font-size", fpx);
+        st.fontSize = fpx;
+      } else {
+        var vw = typeof global.innerWidth === "number" ? global.innerWidth : 0;
+        if (vw > 0) {
+          var coarse = typeof global.matchMedia === "function" && global.matchMedia("(pointer: coarse)").matches;
+          var apx = autoFontPx(vw, coarse).toFixed(2) + "px";
+          st.setProperty("font-size", apx);
+          st.fontSize = apx;
+        } else {
+          st.removeProperty("font-size");
+          if ("fontSize" in st) st.fontSize = "";
+        }
+      }
+    }
     return v;
   }
-  // Đồng bộ với máy chủ (theo tài khoản, như Tele): mở trình duyệt khác vẫn giữ giao diện. `remote` = {load():Promise<obj|null>, save(obj):Promise}.
-  var remote = null, timer = null;
-  function push() { if (!remote) return; clearTimeout(timer); timer = setTimeout(function () { Promise.resolve(remote.save(get())).catch(function () { /* mạng lỗi: bản cục bộ vẫn giữ */ }); }, 400); }
+  // Đồng bộ với máy chủ (theo tài khoản, như Tele): mở trình duyệt khác vẫn giữ giao diện. `remote` = {account?, load():Promise<obj|null>, save(obj, opts?):Promise}.
+  var remote = null, timer = null, attachedAccount = null, hasAttached = false, dirty = false, rev = 0, loadSeq = 0;
+  function sendNow(opts) {
+    if (!remote) return;
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    dirty = false;
+    try {
+      Promise.resolve(remote.save(get(), opts || {})).catch(function () { /* mạng lỗi: bản cục bộ vẫn giữ */ });
+    } catch (e) { /* bỏ qua */ }
+  }
+  function push() {
+    if (!remote) return;
+    clearTimeout(timer);
+    timer = setTimeout(function () { timer = null; sendNow({}); }, 150);
+  }
+  function flush() {
+    if (!remote || (timer === null && !dirty)) return;
+    sendNow({ keepalive: true });
+  }
   function get() { return Object.assign({}, current); }
-  function set(patch) { current = normalize(Object.assign({}, current, patch)); save(current); apply(current); push(); return get(); }
-  function reset() { current = normalize(null); save(current); apply(current); push(); return get(); }
+  function set(patch) { rev++; dirty = true; current = normalize(Object.assign({}, current, patch, { rv: 1 })); save(current); apply(current); push(); return get(); }
+  function reset() { rev++; dirty = true; current = normalize(null); save(current); apply(current); push(); return get(); }
   function attach(r) {
-    remote = r;
-    return Promise.resolve(r.load()).then(function (srv) {
-      if (srv && typeof srv === "object" && Object.keys(srv).length) { current = normalize(srv); save(current); apply(current); }
-      else if (JSON.stringify(current) !== JSON.stringify(normalize(null))) push();      // máy chủ chưa có: đưa bản cục bộ lên
+    var acct = (r && typeof r.account === "string") ? r.account : "";
+    var switching = hasAttached && acct !== attachedAccount;
+    if (switching && timer !== null) { clearTimeout(timer); timer = null; dirty = false; }
+    if (switching) { dirty = false; }
+    remote = r; attachedAccount = acct; hasAttached = true; var seq = ++loadSeq;
+    if (!switching && dirty) { push(); return Promise.resolve(get()); }
+    var startRev = rev;
+    return Promise.resolve().then(function () { return r.load(); }).then(function (srv) {
+      if (seq !== loadSeq || rev !== startRev) return get();
+      if (srv && typeof srv === "object" && !Array.isArray(srv)) {
+        current = Object.keys(srv).length ? normalize(srv) : normalize(null);
+        save(current);
+        apply(current);
+      }
       return get();
     }).catch(function () { return get(); });
   }
@@ -134,17 +201,16 @@
     var h = document.createElement("div");
     h.className = "resz"; h.setAttribute("role", "separator"); h.setAttribute("aria-orientation", "vertical"); h.tabIndex = 0;
     h.title = "Kéo để đổi độ rộng · nhấp đúp để về mặc định"; h.dataset.var = name;
-    var cols = loadCols();
     function place() { var r = anchor().getBoundingClientRect(); h.style.left = (edge === "right" ? r.right : r.left) - 3 + "px"; h.hidden = r.width === 0 || getComputedStyle(anchor()).display === "none"; }
     h.place = place;
-    function commit(px) { cols[name] = clamp(name, px); applyCols(cols); saveCols(cols); place(); }
+    function commit(px) { var cols = loadCols(); cols[name] = clamp(name, px); applyCols(cols); saveCols(cols); place(); }
     h.addEventListener("pointerdown", function (ev) {
       ev.preventDefault(); h.setPointerCapture(ev.pointerId); h.classList.add("drag");
       var move = function (e) { var r = anchor().getBoundingClientRect(); commit(edge === "right" ? e.clientX - r.left : r.right - e.clientX); };
       var up = function () { h.classList.remove("drag"); h.removeEventListener("pointermove", move); h.removeEventListener("pointerup", up); h.removeEventListener("pointercancel", up); };
       h.addEventListener("pointermove", move); h.addEventListener("pointerup", up); h.addEventListener("pointercancel", up);
     });
-    h.addEventListener("dblclick", function () { delete cols[name]; document.documentElement.style.removeProperty(name); saveCols(cols); place(); });
+    h.addEventListener("dblclick", function () { var cols = loadCols(); delete cols[name]; document.documentElement.style.removeProperty(name); saveCols(cols); place(); });
     h.addEventListener("keydown", function (e) {
       if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
       var cur = anchor().getBoundingClientRect().width, d = (e.key === "ArrowRight" ? 1 : -1) * (edge === "right" ? 1 : -1) * 16;
@@ -166,6 +232,8 @@
   }
 
   apply(current);
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("pagehide", flush);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") flush(); });
   if (typeof document !== "undefined") { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", installResizers); else installResizers(); }
-  global.Look = { fontAvailable: fontAvailable, FONTS: FONTS, attach: attach, OPTS: OPTS, DEFAULT: DEFAULT, SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, get: get, set: set, reset: reset, apply: apply, normalize: normalize, clamp: clamp, installResizers: installResizers };
+  global.Look = { fontAvailable: fontAvailable, FONTS: FONTS, attach: attach, flush: flush, OPTS: OPTS, DEFAULT: DEFAULT, SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, FSIZE_PX: FSIZE_PX, autoFontPx: autoFontPx, resolveFontPx: resolveFontPx, get: get, set: set, reset: reset, apply: apply, normalize: normalize, clamp: clamp, installResizers: installResizers };
 })(typeof window !== "undefined" ? window : globalThis);

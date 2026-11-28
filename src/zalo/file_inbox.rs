@@ -66,9 +66,9 @@ pub(crate) struct Fetched {
     pub headers: HeaderMap,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
-    Blocked, TooLarge, Network, Upstream(u16), Integrity, Local,
+    Blocked, TooLarge, Network, Timeout, Upstream(u16), Integrity, Local,
 }
 
 impl Error {
@@ -77,6 +77,7 @@ impl Error {
             Self::Blocked => "dia chi khong thuoc ten mien Zalo".into(),
             Self::TooLarge => "tep qua lon".into(),
             Self::Network => "khong toi duoc Zalo".into(),
+            Self::Timeout => "may chu Zalo phan hoi cham (het gio)".into(),
             Self::Upstream(code) => format!("Zalo tra HTTP {code}"),
             Self::Integrity => "tep sai kich thuoc hoac checksum".into(),
             Self::Local => "khong mo hoac ghi duoc tep".into(),
@@ -104,6 +105,16 @@ impl FileInbox {
     }
 
     pub(crate) async fn fetch(&self, url: &str, range: Option<HeaderValue>, timeout: Duration) -> Result<Fetched, Error> {
+        self.fetch_with_policy(url, range, timeout, crate::calls::source::ZaloFileHttpPolicy::default()).await
+    }
+
+    pub(crate) async fn fetch_with_policy(
+        &self,
+        url: &str,
+        range: Option<HeaderValue>,
+        timeout: Duration,
+        policy: crate::calls::source::ZaloFileHttpPolicy,
+    ) -> Result<Fetched, Error> {
         let url = self.endpoints.server_url(url).map_err(|_| Error::Blocked)?;
         if url.fragment().is_some() { return Err(Error::Blocked); }
         let mut headers = self.headers.clone();
@@ -113,21 +124,42 @@ impl FileInbox {
             let _slot = self.slots.acquire().await.map_err(|_| Error::Network)?;
             if !self.valid.load(std::sync::atomic::Ordering::Acquire) { return Err(Error::Network); }
             // Test endpoints require their exact synthetic loopback origin before this call.
-            let mut response = crate::calls::source::http_request_zalo_file(url, cfg!(test), headers).await.map_err(|_| Error::Network)?;
+            let mut response = crate::calls::source::http_request_zalo_file_with_policy(url, cfg!(test), headers, policy)
+                .await
+                .map_err(|err| match err {
+                    crate::calls::source::HttpError::Blocked => Error::Blocked,
+                    crate::calls::source::HttpError::Timeout => Error::Timeout,
+                    crate::calls::source::HttpError::Network => Error::Network,
+                })?;
             let status = response.status();
             let headers = response.headers().clone();
             if status == StatusCode::RANGE_NOT_SATISFIABLE { return Ok(Fetched { data: Vec::new(), status, headers }); }
             if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) { return Err(Error::Upstream(status.as_u16())); }
             if response.content_length().is_some_and(|size| size > MAX_BYTES as u64) { return Err(Error::TooLarge); }
             let mut data = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
+            loop {
+                let read_limit = if data.is_empty() { policy.first_byte_timeout } else { policy.chunk_read_timeout };
+                let chunk = match tokio::time::timeout(read_limit, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => return Err(if e.is_timeout() { Error::Timeout } else { Error::Network }),
+                    Err(_) => {
+                        eprintln!("[tai_tep] doc_chunk_het_gio da_nhan={}B gioi_han={}ms", data.len(), read_limit.as_millis());
+                        return Err(Error::Timeout);
+                    }
+                };
                 if data.len() + chunk.len() > MAX_BYTES { return Err(Error::TooLarge); }
                 data.extend_from_slice(&chunk);
             }
             Ok(Fetched { data, status, headers })
         }).await;
-        if result.is_err() { eprintln!("[tai_tep] het_gio_tong sau {:.1}s (gom ca cho slot)", started.elapsed().as_secs_f64()); }
-        result.map_err(|_| Error::Network)?
+        match result {
+            Ok(inner) => inner,
+            Err(_) => {
+                eprintln!("[tai_tep] het_gio_tong sau {:.1}s (gom ca cho slot)", started.elapsed().as_secs_f64());
+                Err(Error::Timeout)
+            }
+        }
     }
 
     pub(crate) async fn fetch_full(&self, file: &Attachment) -> Result<Vec<u8>, Error> {
@@ -199,19 +231,11 @@ impl FileInbox {
         (deleted, freed)
     }
 
-    pub(crate) fn save(&self, kind: &str, thread: &str, id: &str, url: &str, data: &[u8]) -> io::Result<()> {
-        let key = crate::auth::digest(&json!([kind, thread, id, url]).to_string());
+    pub(crate) fn save(&self, kind: &str, thread: &str, id: &str, _url: &str, data: &[u8]) -> io::Result<()> {
+        let key_no_url = crate::auth::digest(&json!([kind, thread, id, ""]).to_string());
         let dir = self.directory(true)?;
-        dir.write(&key, data)?;
-        let _ = dir.write(&format!("{key}.ready"), b"1");
-        if !url.is_empty() {
-            let key_no_url = crate::auth::digest(&json!([kind, thread, id, ""]).to_string());
-            let _ = dir.write(&key_no_url, data);
-            let _ = dir.write(&format!("{key_no_url}.ready"), b"1");
-        }
-        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            let _ = dir.write(&format!("id-{id}"), data);
-        }
+        dir.write(&key_no_url, data)?;
+        let _ = dir.write(&format!("{key_no_url}.ready"), b"1");
         Ok(())
     }
 
@@ -223,11 +247,6 @@ impl FileInbox {
             let key_no_url = crate::auth::digest(&json!([file.kind, file.thread, file.id, ""]).to_string());
             if let Ok(data) = dir.read(&key_no_url, MAX_BYTES) {
                 return Ok(data);
-            }
-            if !file.id.is_empty() {
-                if let Ok(data) = dir.read(&format!("id-{}", file.id), MAX_BYTES) {
-                    return Ok(data);
-                }
             }
         }
         Err(io::Error::new(io::ErrorKind::NotFound, "khong tim thay tep cuc bo"))
@@ -417,7 +436,7 @@ mod tests {
         let wrong_hash = make(json!({"kind":"file","file_url":url,"file_checksum":"fake-wrong-hash"}));
         assert!(matches!(inbox.fetch_full(&wrong_hash).await,Err(Error::Integrity)));
         assert!(matches!(inbox.fetch(&format!("http://{}/big",fake.addr),None,Duration::from_secs(2)).await,Err(Error::TooLarge)));
-        assert!(matches!(inbox.fetch(&format!("http://{}/slow",fake.addr),None,Duration::from_millis(20)).await,Err(Error::Network)));
+        assert!(matches!(inbox.fetch(&format!("http://{}/slow",fake.addr),None,Duration::from_millis(20)).await,Err(Error::Timeout)));
         let empty = make(json!({"kind":"file","file_url":format!("http://{}/empty",fake.addr),"file_size":0}));
         assert!(inbox.fetch_full(&empty).await.unwrap_or_else(|_| panic!("empty attachment rejected")).is_empty());
         for url in ["file:///session.json", "http://127.0.0.1:1/file", "http://169.254.169.254/file",
@@ -474,5 +493,64 @@ mod tests {
         assert_eq!(att2.url, "https://fg41.dlfl.vn/fake/video2");
         assert_eq!(att2.view_url(false), "https://fg41.dlfl.vn/fake/video2");
         assert_eq!(att2.view_url(true), "https://fg41.dlfl.vn/fake/video2");
+    }
+
+    #[test]
+    fn save_and_read_are_scoped_per_thread_and_do_not_leak_across_threads() {
+        let root = Fixture::new();
+        let inbox = inbox_with(&root);
+        let secret = b"secret-thread-a-bytes";
+        inbox.save("user", "thread-a", "same-id", "http://x/1", secret).unwrap();
+
+        let att_b = Attachment::from_message("user", "thread-b", "same-id", json!({"kind": "file", "file_name": "a.bin"})).unwrap();
+        assert!(inbox.read(&att_b).is_err());
+
+        let att_a = Attachment::from_message("user", "thread-a", "same-id", json!({"kind": "file", "file_url": "http://x/1", "file_name": "a.bin"})).unwrap();
+        assert_eq!(inbox.read(&att_a).unwrap(), secret);
+        let desc = inbox.describe(&att_a);
+        assert_eq!(desc["status"], "downloaded");
+        assert_eq!(desc["size_bytes"], secret.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_stall_returns_timeout_without_retrying() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use futures_util::stream::StreamExt;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fake = FakeZalo::spawn(Router::new().route("/stall", get({
+            let hits = hits.clone();
+            move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let first = futures_util::stream::once(async { Ok::<Bytes, io::Error>(Bytes::from_static(b"partial")) });
+                    let rest = futures_util::stream::pending::<Result<Bytes, io::Error>>();
+                    ([(header::CONTENT_TYPE, "video/mp4")], Body::from_stream(first.chain(rest))).into_response()
+                }
+            }
+        }))).await;
+
+        let root = Fixture::new();
+        let inbox = FileInbox::new(
+            &root.0,
+            "fake-own",
+            ZaloEndpoints::loopback(fake.addr),
+            "zpw_sek=fake-cookie",
+            "fake-agent",
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let policy = crate::calls::source::ZaloFileHttpPolicy {
+            connect_timeout: Duration::from_secs(2),
+            first_byte_timeout: Duration::from_secs(2),
+            chunk_read_timeout: Duration::from_millis(80),
+            max_retries: 2,
+            backoff_base: Duration::from_millis(10),
+        };
+        let res = inbox
+            .fetch_with_policy(&format!("http://{}/stall", fake.addr), None, Duration::from_secs(5), policy)
+            .await;
+        assert!(matches!(res, Err(Error::Timeout)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "mid-stream stall must not retry");
     }
 }

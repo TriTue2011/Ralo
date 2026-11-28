@@ -6,10 +6,16 @@ use tokio::{io::AsyncReadExt, process::Command};
 async fn run(binary: &str, file: File, args: &[&str], limit: usize) -> Option<Vec<u8>> {
     let mut child = Command::new(binary).args(args).stdin(Stdio::from(file)).stdout(Stdio::piped())
         .stderr(Stdio::null()).kill_on_drop(true).spawn().ok()?;
-    let mut stdout = child.stdout.take()?.take(limit as u64 + 1);
+    let stdout = child.stdout.take()?.take(limit as u64 + 1);
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut data = Vec::new();
-        let (read, status) = tokio::join!(stdout.read_to_end(&mut data), child.wait());
+        let read_fut = async {
+            let mut stdout = stdout;
+            let res = stdout.read_to_end(&mut data).await;
+            drop(stdout);
+            res
+        };
+        let (read, status) = tokio::join!(read_fut, child.wait());
         read.ok()?;
         (status.ok()?.success() && data.len() <= limit).then_some(data)
     }).await.ok()?
@@ -65,5 +71,17 @@ mod tests {
         for dir in std::fs::read_dir(&root.0).unwrap().map(Result::unwrap) {
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),0);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_closes_stdout_immediately_when_output_exceeds_limit() {
+        let file = File::open("/dev/null").unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            run("sh", file, &["-c", "dd if=/dev/zero bs=4096 count=100 2>/dev/null"], 1024),
+        )
+        .await;
+        assert_eq!(res.unwrap(), None);
     }
 }

@@ -72,16 +72,31 @@ fn coerce(value: &Value, kind: &str) -> Result<Value, Response> {
     let list=compact.ends_with("[]")||compact.starts_with("Array")||(value.is_array()&&compact.contains("Array<"));
     if !list&&(kind.starts_with("number")||matches!(kind,"int"|"float")) {
         if value.is_number() { return Ok(value.clone()); }
-        let text=value.as_str().ok_or_else(wrong)?.trim();
-        if let Ok(n)=text.parse::<i64>() { return Ok(json!(n)); }
-        if let Ok(n)=text.parse::<u64>() { return Ok(json!(n)); }
-        let n=text.parse::<f64>().ok().filter(|n|n.is_finite()).ok_or_else(wrong)?;
-        return Ok(json!(n));
+        if let Some(text)=value.as_str().map(str::trim) {
+            if let Ok(n)=text.parse::<i64>() { return Ok(json!(n)); }
+            if let Ok(n)=text.parse::<u64>() { return Ok(json!(n)); }
+            if let Some(n)=text.parse::<f64>().ok().filter(|n|n.is_finite()) { return Ok(json!(n)); }
+            if compact.contains("|string") {
+                if compact.contains("Array<") && text.starts_with('[') {
+                    let out:Value=serde_json::from_str(text).map_err(|_|wrong())?;
+                    if !out.is_array(){return Err(wrong());}
+                    return Ok(out);
+                }
+                return Ok(value.clone());
+            }
+        }
+        return Err(wrong());
     }
     if !list&&kind.starts_with("boolean") {
         return match value {
-            Value::Bool(_)=>Ok(value.clone()),Value::String(v)=>Ok(json!(matches!(v.trim().to_ascii_lowercase().as_str(),"1"|"true"|"yes"|"on"))),
-            Value::Number(n) if n.as_i64()==Some(0)||n.as_i64()==Some(1)=>Ok(json!(n.as_i64()==Some(1))),_=>Err(wrong()),
+            Value::Bool(_)=>Ok(value.clone()),
+            Value::String(v)=>match v.trim().to_ascii_lowercase().as_str() {
+                "1"|"true"|"yes"|"on" => Ok(json!(true)),
+                "0"|"false"|"no"|"off" => Ok(json!(false)),
+                _ => Err(wrong()),
+            },
+            Value::Number(n) if n.as_i64()==Some(0)||n.as_i64()==Some(1)=>Ok(json!(n.as_i64()==Some(1))),
+            _=>Err(wrong()),
         };
     }
     let kind=compact;
@@ -115,18 +130,23 @@ fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
     for (key,expr) in &spec.params {
         let op=expr[0].as_str().unwrap();let name=expr.get(1).and_then(Value::as_str).unwrap_or("");
         let value=input.get(name).filter(|v|!v.is_null()&&*v!="");
+        let arg_kind = spec.args.iter().find(|a| a.name == name).map_or("", |a| a.kind.as_str());
         let v=match op {
             "lit"=>Some(expr[1].clone()),"now"=>Some(json!((crate::auth::now()*1000.0) as u64)),
             "ctx"=>Some(match name{"imei"=>json!(chat.device()),"uid"=>json!(chat.own()),"language"=>json!("vi"),_=>Value::Null}),
             "arg"=>match value {
-                Some(v)=>Some(coerce(v,spec.args.iter().find(|a|a.name==name).map_or("",|a|a.kind.as_str()))?),
+                Some(v)=>Some(coerce(v,arg_kind)?),
                 None=>expr.get(2).cloned().or_else(||spec.defaults.get(name).cloned()),
             },
             _=>match value {
                 None=>None,Some(v)=>Some(match op {
                     "bool01"=>json!(u8::from(coerce(v,"boolean")?.as_bool().unwrap())),
-                    "num"=>coerce(v,"number")?,"str"=>json!(v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string())),
-                    "json"=>json!(coerce(v,"")?.to_string()),
+                    "num"=>coerce(v,"number")?,
+                    "str"=>{
+                        let v=coerce(v,if arg_kind.is_empty(){"string"}else{arg_kind})?;
+                        json!(v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string()))
+                    },
+                    "json"=>json!(coerce(v,arg_kind)?.to_string()),
                     "join"=>if let Some(items)=v.as_array(){json!(items.iter().map(|v|v.as_str().map(str::to_owned).ok_or_else(||bad("join can chuoi"))).collect::<Result<Vec<_>,_>>()?.join(","))}else{json!(send::text(input,name)?)},
                     _=>unreachable!("validated registry expression"),
                 }),

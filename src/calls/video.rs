@@ -138,9 +138,11 @@ async fn encode(source:Source,profile:Profile,generation:u64,allow_loopback:bool
 pub struct Pictures {
     latest:Mutex<Option<VideoPicture>>,pub output:tokio::sync::watch::Sender<Option<VideoPicture>>,
     generation:AtomicU64,closed:AtomicBool,pub errors:AtomicU64,pub need_key:AtomicBool,
+    #[cfg(test)]
+    active_runners:std::sync::atomic::AtomicUsize,
 }
 impl Pictures {
-    pub fn new()->Arc<Self>{let (output,_)=tokio::sync::watch::channel(None);Arc::new(Self {latest:Mutex::new(None),output,generation:AtomicU64::new(0),closed:AtomicBool::new(false),errors:AtomicU64::new(0),need_key:AtomicBool::new(false)})}
+    pub fn new()->Arc<Self>{let (output,_)=tokio::sync::watch::channel(None);Arc::new(Self {latest:Mutex::new(None),output,generation:AtomicU64::new(0),closed:AtomicBool::new(false),errors:AtomicU64::new(0),need_key:AtomicBool::new(false),#[cfg(test)] active_runners:std::sync::atomic::AtomicUsize::new(0)})}
     pub fn latest(&self)->Option<Vec<u8>>{if self.closed.load(Ordering::Acquire){return None;}self.latest.lock().unwrap().as_ref().filter(|p|p.at.elapsed()<=FRESH).map(|p|p.jpeg.as_ref().clone())}
     pub fn clear(&self){let mut latest=self.latest.lock().unwrap();self.generation.fetch_add(1,Ordering::AcqRel);*latest=None;self.output.send_replace(None);}
     pub fn close(&self){self.closed.store(true,Ordering::Release);self.clear();}
@@ -161,9 +163,18 @@ struct Msg {bytes:Vec<u8>,key:bool,generation:u64,codec:h264::Codec}
 const QUEUE:usize=8;
 const MIN_PICTURE_GAP:Duration=Duration::from_millis(40);
 pub struct Decoder {tx:mpsc::SyncSender<Msg>,stop:Arc<AtomicBool>,worker:Option<thread::JoinHandle<()>>,started:bool,pictures:Arc<Pictures>}
-struct Running {child:tokio::process::Child,stdin:tokio::process::ChildStdin,codec:h264::Codec,generation:u64,reader:tokio::task::JoinHandle<()>}
+struct Running {
+    child:tokio::process::Child,stdin:tokio::process::ChildStdin,codec:h264::Codec,generation:u64,reader:tokio::task::JoinHandle<()>,
+    #[cfg(test)]
+    pictures:Arc<Pictures>,
+}
 impl Running {
-    async fn stop(self){let Running{mut child,stdin,reader,..}=self;drop(stdin);reader.abort();let _=child.kill().await;let _=child.wait().await;}
+    async fn stop(self){
+        let Running{mut child,stdin,reader,#[cfg(test)] pictures,..}=self;
+        drop(stdin);reader.abort();let _=child.kill().await;let _=child.wait().await;
+        #[cfg(test)]
+        pictures.active_runners.fetch_sub(1,Ordering::AcqRel);
+    }
 }
 /// Tách các JPEG liền nhau (SOI FFD8 … EOI FFD9) khỏi bộ đệm; phần dở dang để lại.
 fn split_jpegs(buffer:&mut Vec<u8>)->Vec<Vec<u8>> {
@@ -181,21 +192,27 @@ fn spawn_decoder(codec:h264::Codec,generation:u64,pictures:Arc<Pictures>)->Resul
     let mut child=tokio::process::Command::new(binary).args(stream_args(codec)).stdin(Stdio::piped()).stdout(Stdio::piped())
         .stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|_|())?;
     let stdin=child.stdin.take().ok_or(())?;let mut output=child.stdout.take().ok_or(())?;
+    #[cfg(test)]
+    let reader_pictures=pictures.clone();
+    #[cfg(not(test))]
+    let reader_pictures=pictures;
     let reader=tokio::spawn(async move {
         let mut buffer=Vec::with_capacity(65536);let mut chunk=[0u8;32768];let mut last:Option<Instant>=None;
         loop {
             let n=match output.read(&mut chunk).await {Ok(0)|Err(_)=>break,Ok(n)=>n};
             buffer.extend_from_slice(&chunk[..n]);
             for jpeg in split_jpegs(&mut buffer) {
-                if jpeg.len()>MAX_JPEG {pictures.errors.fetch_add(1,Ordering::Relaxed);continue;}
+                if jpeg.len()>MAX_JPEG {reader_pictures.errors.fetch_add(1,Ordering::Relaxed);continue;}
                 if last.is_some_and(|at|at.elapsed()<MIN_PICTURE_GAP){continue;}   // trần ~25 ảnh/giây: không bơm ảnh dư cho trình duyệt
-                last=Some(Instant::now());pictures.publish(jpeg,generation);
+                last=Some(Instant::now());reader_pictures.publish(jpeg,generation);
             }
-            if buffer.len()>MAX_JPEG*2 {buffer.clear();pictures.errors.fetch_add(1,Ordering::Relaxed);}
+            if buffer.len()>MAX_JPEG*2 {buffer.clear();reader_pictures.errors.fetch_add(1,Ordering::Relaxed);}
         }
-        pictures.need_key.store(true,Ordering::Release);   // ffmpeg thoát/đứt ống ⇒ lần sau phải bắt đầu lại từ khung khoá
+        reader_pictures.need_key.store(true,Ordering::Release);   // ffmpeg thoát/đứt ống ⇒ lần sau phải bắt đầu lại từ khung khoá
     });
-    Ok(Running {child,stdin,codec,generation,reader})
+    #[cfg(test)]
+    pictures.active_runners.fetch_add(1,Ordering::AcqRel);
+    Ok(Running {child,stdin,codec,generation,reader,#[cfg(test)] pictures})
 }
 impl Decoder {
     pub fn new(pictures:Arc<Pictures>)->Result<Self,()> {
@@ -203,17 +220,36 @@ impl Decoder {
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|())?;
         let worker=thread::Builder::new().name("zrs-video".into()).spawn(move||runtime.block_on(async move {
             let mut running:Option<Running>=None;
+            let mut oneshot:Option<(u64,Arc<AtomicBool>,tokio::task::JoinHandle<()>)>=None;
             while !cancelled.load(Ordering::Acquire) {
+                let cur_gen=shared.generation.load(Ordering::Acquire);
+                if running.as_ref().is_some_and(|r|r.generation!=cur_gen||r.reader.is_finished()) {
+                    if let Some(old)=running.take(){old.stop().await;}
+                }
+                if oneshot.as_ref().is_some_and(|(g,_,h)|*g!=cur_gen||h.is_finished()) {
+                    if let Some((_,flag,handle))=oneshot.take() {
+                        flag.store(true,Ordering::Release);
+                        let _=handle.await;
+                    }
+                }
                 match rx.try_recv() {
                     Ok(msg)=>{
+                        if msg.generation!=cur_gen {continue;}
                         if running.as_ref().is_some_and(|r|r.codec!=msg.codec||r.generation!=msg.generation||r.reader.is_finished()) {
                             if let Some(old)=running.take(){old.stop().await;}
                         }
                         if running.is_none() {
                             if !msg.key {shared.need_key.store(true,Ordering::Release);continue;}
-                            {   // Hình đầu tiên: giải mã riêng khung khoá này ngay, không chờ tiến trình liên tục dò luồng; ảnh của luồng (mới hơn) luôn thắng.
+                            if shared.latest.lock().unwrap().is_none() {   // Hình đầu tiên: giải mã riêng khung khoá này ngay, không chờ tiến trình liên tục dò luồng; ảnh của luồng (mới hơn) luôn thắng.
+                                if let Some((_,flag,handle))=oneshot.take() {
+                                    flag.store(true,Ordering::Release);
+                                    let _=handle.await;
+                                }
+                                let one_stop=Arc::new(AtomicBool::new(false));
+                                let one_stop_task=one_stop.clone();
                                 let (bytes,codec,generation,pictures,stop)=(msg.bytes.clone(),msg.codec,msg.generation,shared.clone(),cancelled.clone());
-                                tokio::spawn(async move {if let Ok(jpeg)=decode(bytes,0,codec,&stop).await {pictures.publish_if_empty(jpeg,generation);}});
+                                let handle=tokio::spawn(async move {if let Ok(jpeg)=decode_with_cancel(bytes,0,codec,&stop,&one_stop_task).await {pictures.publish_if_empty(jpeg,generation);}});
+                                oneshot=Some((generation,one_stop,handle));
                             }
                             match spawn_decoder(msg.codec,msg.generation,shared.clone()) {Ok(r)=>running=Some(r),Err(())=>{shared.errors.fetch_add(1,Ordering::Relaxed);shared.need_key.store(true,Ordering::Release);continue;}}
                         }
@@ -227,6 +263,10 @@ impl Decoder {
                     Err(mpsc::TryRecvError::Disconnected)=>break,
                     Err(mpsc::TryRecvError::Empty)=>tokio::time::sleep(Duration::from_millis(4)).await,
                 }
+            }
+            if let Some((_,flag,handle))=oneshot.take() {
+                flag.store(true,Ordering::Release);
+                let _=handle.await;
             }
             if let Some(old)=running.take(){old.stop().await;}
         })).map_err(|_|())?;
@@ -252,6 +292,9 @@ pub fn decode_args(index:usize,codec:h264::Codec)->Vec<String> {
         .chain(["-frames:v","1","-q:v","7","-c:v","mjpeg","-threads","1","-f","image2pipe","pipe:1"].into_iter().map(str::to_owned)).collect()
 }
 async fn decode(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&AtomicBool)->Result<Vec<u8>,()> {
+    decode_with_cancel(bytes,index,codec,stop,stop).await
+}
+async fn decode_with_cancel(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&AtomicBool,local_stop:&AtomicBool)->Result<Vec<u8>,()> {
     if bytes.is_empty()||bytes.len()>MAX_GOP||index>=60{return Err(());}
     let binary=std::env::var_os("FFMPEG_BIN").unwrap_or_else(||"ffmpeg".into());
     let mut child=tokio::process::Command::new(binary).args(decode_args(index,codec)).stdin(Stdio::piped()).stdout(Stdio::piped())
@@ -264,7 +307,7 @@ async fn decode(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&AtomicBool)->R
         if data.len()>MAX_JPEG||!data.starts_with(&[0xff,0xd8])||!data.ends_with(&[0xff,0xd9]){return Err(());}
         if !child.wait().await.map_err(|_|())?.success(){return Err(());}Ok(data)
     };
-    let cancel=async{while !stop.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(10)).await;}};
+    let cancel=async{while !stop.load(Ordering::Acquire)&&!local_stop.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(10)).await;}};
     let result=tokio::select! {result=tokio::time::timeout(Duration::from_secs(2),operation)=>result.unwrap_or(Err(())),_=cancel=>Err(())};
     if result.is_err(){let _=child.kill().await;let _=child.wait().await;}result
 }
@@ -395,5 +438,27 @@ mod tests {
         assert!(!decoder.frame(h264::Frame {key:false,bytes:vec![1;MAX_GOP+1],codec:h264::Codec::H264}),"khung quá lớn bị từ chối");
         assert!(!decoder.frame(h264::Frame {key:false,bytes:vec![1],codec:h264::Codec::H264}),"và sau đó phải đợi khung khoá");
         let start=Instant::now();drop(decoder);assert!(start.elapsed()<Duration::from_secs(1));assert!(pictures.latest().is_none());
+    }
+    #[test]
+    fn decoder_reset_stops_idle_persistent_ffmpeg_and_reaps_on_drop(){
+        let frames=synthetic_frames();
+        let pictures=Pictures::new();
+        let mut decoder=Decoder::new(pictures.clone()).unwrap();
+        assert!(decoder.frame(h264::Frame {key:true,bytes:frames[0].clone(),codec:h264::Codec::H264}));
+        let start=Instant::now();
+        while pictures.active_runners.load(Ordering::Acquire)!=1 {
+            assert!(start.elapsed()<Duration::from_secs(5),"persistent ffmpeg did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        decoder.reset();
+        let stop_start=Instant::now();
+        while pictures.active_runners.load(Ordering::Acquire)!=0 {
+            assert!(stop_start.elapsed()<Duration::from_secs(2),"reset did not stop idle persistent ffmpeg");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let drop_start=Instant::now();
+        drop(decoder);
+        assert!(drop_start.elapsed()<Duration::from_secs(1));
+        assert!(pictures.latest().is_none());
     }
 }

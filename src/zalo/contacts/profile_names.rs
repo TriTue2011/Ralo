@@ -272,6 +272,7 @@ impl ProfileNames {
 
     async fn work(self: Arc<Self>, todo: Vec<String>) {
         let mut changed = false;
+        let mut dirty = false;
         let len = todo.len();
         for (idx, uid) in todo.iter().enumerate() {
             if !self.valid.load(Ordering::Acquire) {
@@ -282,7 +283,23 @@ impl ProfileNames {
                 break;
             }
             let res = (self.lookup)(uid.clone()).await;
-            let raw_name = res.unwrap_or_default();
+            if !self.valid.load(Ordering::Acquire) {
+                let mut st = self.state.lock().unwrap();
+                for rem in &todo[idx..] {
+                    st.pending.remove(rem);
+                }
+                break;
+            }
+            let raw_name = match res {
+                Ok(raw_name) => raw_name,
+                Err(_) => {
+                    self.state.lock().unwrap().pending.remove(uid);
+                    if !self.pause.is_zero() && idx + 1 < len {
+                        tokio::time::sleep(self.pause).await;
+                    }
+                    continue;
+                }
+            };
             let cleaned: String = raw_name
                 .chars()
                 .filter(|c| !c.is_control())
@@ -314,6 +331,7 @@ impl ProfileNames {
                     },
                 );
                 st.pending.remove(uid);
+                dirty = true;
             }
             if !name.is_empty() {
                 self.book.remember_profile(uid, &name);
@@ -323,13 +341,15 @@ impl ProfileNames {
                 tokio::time::sleep(self.pause).await;
             }
         }
-        let blob = {
-            let st = self.state.lock().unwrap();
-            serde_json::to_vec(&st.entries)
-        };
-        if let Ok(bytes) = blob {
-            let path = self.path.clone();
-            let _ = tokio::task::spawn_blocking(move || storage::write_private_atomic(&path, &bytes)).await;
+        if dirty && self.valid.load(Ordering::Acquire) {
+            let blob = {
+                let st = self.state.lock().unwrap();
+                serde_json::to_vec(&st.entries)
+            };
+            if let Ok(bytes) = blob {
+                let path = self.path.clone();
+                let _ = tokio::task::spawn_blocking(move || storage::write_private_atomic(&path, &bytes)).await;
+            }
         }
         if changed && self.valid.load(Ordering::Acquire) {
             self.events
@@ -464,5 +484,58 @@ mod tests {
         );
         assert_eq!(pn2.name("stranger-1"), "Khach La 1");
         assert_eq!(book2.name("user", "stranger-1").as_deref(), Some("Khach La 1"));
+    }
+
+    #[tokio::test]
+    async fn profile_names_does_not_cache_lookup_errors_and_retries_on_next_ensure() {
+        let root = Fixture::new();
+        let book = Arc::new(ContactBook::default());
+        let events = Arc::new(EventHub::default());
+        let sub = events.subscribe(Some("fake-own".into())).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let lookup: LookupFn = Arc::new(move |_uid: String| {
+            let c = c.clone();
+            Box::pin(async move {
+                let n = c.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    Err("timeout".into())
+                } else {
+                    Ok("Khach Sau Loi".into())
+                }
+            })
+        });
+
+        let pn = ProfileNames::open(
+            &root.0,
+            "fake-own".into(),
+            book.clone(),
+            events,
+            valid,
+            lookup,
+            Duration::ZERO,
+        );
+        pn.ensure(&["stranger-err".into()]);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::Relaxed) == 0
+                || pn.state.lock().unwrap().pending.contains("stranger-err")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pn.name("stranger-err"), "");
+        assert!(!root.0.join(FILENAME).exists());
+
+        pn.ensure(&["stranger-err".into()]);
+        let ev = tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .unwrap();
+        assert_eq!(ev["type"], "names");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(pn.name("stranger-err"), "Khach Sau Loi");
+        assert_eq!(book.name("user", "stranger-err").as_deref(), Some("Khach Sau Loi"));
     }
 }

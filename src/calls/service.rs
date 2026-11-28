@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path, sync::{Arc, Mutex, atomic::{AtomicU32, Ordering}}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::Path, sync::{Arc, Mutex, atomic::{AtomicU32, Ordering}}, time::{Duration, Instant}};
 
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -55,6 +55,7 @@ pub struct CallService {
     event_dedup: Mutex<EventDedup>,
     batch_gate:Mutex<()>,
     answer_gate: AsyncMutex<()>,
+    answering: Mutex<HashSet<u32>>,
     answered_results: Mutex<HashMap<u32, Value>>,
     media: Option<Arc<dyn MediaTransport>>,
     min_ring: Duration,
@@ -76,6 +77,52 @@ pub struct CallService {
     pcm_rem:Mutex<HashMap<u32,Vec<u8>>>,
 }
 
+struct AnsweringGuard<'a> {
+    service: &'a CallService,
+    call_id: u32,
+}
+
+impl<'a> AnsweringGuard<'a> {
+    fn new(service: &'a CallService, call_id: u32) -> Self {
+        service.answering.lock().unwrap().insert(call_id);
+        Self { service, call_id }
+    }
+}
+
+impl Drop for AnsweringGuard<'_> {
+    fn drop(&mut self) {
+        self.service.answering.lock().unwrap().remove(&self.call_id);
+    }
+}
+
+struct OutgoingGuard<'a> {
+    service: &'a CallService,
+    call_id: u32,
+    armed: bool,
+}
+
+impl Drop for OutgoingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.service.finish(self.call_id, "request_aborted");
+        }
+    }
+}
+
+struct AnswerMediaGuard<'a> {
+    service: &'a CallService,
+    call_id: u32,
+    armed: bool,
+}
+
+impl Drop for AnswerMediaGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.service.stop_media(self.call_id);
+        }
+    }
+}
+
 impl CallService {
     pub fn new(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>, dir: &Path) -> Arc<Self> {
         Self::new_with_trace(chat, hooks, events, media, dir, Arc::new(CallTrace::new(dir)))
@@ -84,7 +131,7 @@ impl CallService {
     pub fn new_with_trace(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>, dir: &Path, trace: Arc<CallTrace>) -> Arc<Self> {
         Arc::new(Self { own: chat.own(), chat, hooks, events, store: Arc::new(CallStore::default()),
             offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()),
-            answer_gate: AsyncMutex::new(()), answered_results: Mutex::new(HashMap::new()), media,
+            answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()), media,
             min_ring:env_seconds("ZALO_PC_INCOMING_MIN_RING_SECONDS",3.0,15.0),connect_wait:env_seconds("ZALO_PC_INCOMING_CONNECT_WAIT",3.0,30.0),
             select_timeout:env_seconds("ZALO_PC_RELAY_SELECT_TIMEOUT",5.0,30.0),ring_timeout:Duration::from_secs(super::RING_TIMEOUT_SECONDS),
             incoming_ring_timeout:env_seconds("ZALO_PC_INCOMING_RING_TIMEOUT",60.0,300.0),
@@ -98,11 +145,15 @@ impl CallService {
 
     pub fn trace(&self) -> &Arc<CallTrace> { &self.trace }
 
+    fn is_answering(&self, call_id: u32) -> bool {
+        self.answering.lock().unwrap().contains(&call_id)
+    }
+
     #[cfg(test)]
     pub fn with_min_ring(self: &Arc<Self>, duration: Duration) -> Arc<Self> {
         Arc::new(Self { own: self.own.clone(), chat: self.chat.clone(), hooks: self.hooks.clone(), events: self.events.clone(),
             store: self.store.clone(), offers: Mutex::new(self.offers.lock().unwrap().clone()),incoming_raw:Mutex::new(self.incoming_raw.lock().unwrap().clone()),
-            event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answered_results: Mutex::new(HashMap::new()),
+            event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()),
             media: self.media.clone(), min_ring: duration,connect_wait:Duration::ZERO,select_timeout:self.select_timeout,ring_timeout:self.ring_timeout,
             incoming_ring_timeout:self.incoming_ring_timeout,
             answer_order:self.answer_order,answer_retry:self.answer_retry,early_p2p:self.early_p2p,
@@ -220,7 +271,7 @@ impl CallService {
                 }
                 "answer" | "accept" => {
                     let cur_status = self.store.find(event.call_id).map(|c| c.status).unwrap_or_else(|| "none".into());
-                    if cur_status == "incoming" {
+                    if cur_status == "incoming" && !self.is_answering(event.call_id) {
                         self.trace.note(
                             event.call_id,
                             "accepted_elsewhere",
@@ -233,14 +284,14 @@ impl CallService {
                             "signal_rx",
                             &format!("via={via} act={} status={cur_status}", safe_act(&event.action)),
                         );
-                        if norm == "answer" {
+                        if norm == "answer" && cur_status == "sent" {
                             self.peer_answer(event.call_id);
                         }
                     }
                 }
                 "answerack" => {
                     let cur_status = self.store.find(event.call_id).map(|c| c.status).unwrap_or_else(|| "none".into());
-                    if cur_status == "incoming" {
+                    if cur_status == "incoming" && !self.is_answering(event.call_id) {
                         self.trace.note(
                             event.call_id,
                             "accepted_elsewhere",
@@ -262,7 +313,7 @@ impl CallService {
                         "busy",
                         &format!("via={via} direction=rx act={} status={cur_status}", safe_act(&event.action)),
                     );
-                    if cur_status == "incoming" {
+                    if matches!(cur_status.as_str(), "incoming" | "sent") {
                         self.finish(event.call_id, "busy");
                     }
                 }
@@ -373,35 +424,48 @@ impl CallService {
             }
         }
         let peer = self.resolve_peer(call_type, &event.caller_id, &event.caller_name);
-        if let Some(active) = self.store.active() {
-            let active_id = active.call_id.parse::<u32>().unwrap();
-            if matches!(active.status.as_str(), "sent" | "answered") && self.media_sessions.lock().unwrap().contains_key(&active_id) {
-                if let Some(entry) = self.store.busy(event.call_id, &peer, &event.caller_id, call_type, now) {
-                    self.trace.note(
-                        event.call_id,
-                        "busy",
-                        &format!("via={via} active_call_id={active_id} call_type={call_type}"),
-                    );
-                    self.changed(&entry, "ended");
-                    let chat = self.chat.clone();
-                    let trace = self.trace.clone();
-                    tokio::spawn(async move {
-                        let r1 = chat.voicecall("cancel", json!({"callerId":event.caller_id,"callId":event.call_id,"callType":if call_type == "video" { 3 } else { 1 },"status":0,"imei":chat.device()})).await;
-                        let r2 = chat.voicecall("endcall", json!({"uidTo":event.caller_id,"callId":event.call_id,"status":3,"imei":chat.device()})).await;
-                        let detail = match (&r1, &r2) {
-                            (Ok(_), Ok(_)) => "async=true signal=cancel_endcall ok=true".into(),
-                            (Err(e), _) | (_, Err(e)) => format!("async=true signal=cancel_endcall ok=false {}", chat_error_detail(e)),
-                        };
-                        trace.note(event.call_id, "busy", &detail);
-                    });
-                }
-                return;
+        let live = self.live_calls();
+        let busy_active = {
+            let sessions = self.media_sessions.lock().unwrap();
+            live.iter().find_map(|c| {
+                let cid = c.call_id.parse::<u32>().ok()?;
+                (matches!(c.status.as_str(), "sent" | "answered") && sessions.contains_key(&cid)).then_some(cid)
+            })
+        };
+        if let Some(active_id) = busy_active {
+            if let Some(entry) = self.store.busy(event.call_id, &peer, &event.caller_id, call_type, now) {
+                self.trace.note(
+                    event.call_id,
+                    "busy",
+                    &format!("via={via} active_call_id={active_id} call_type={call_type}"),
+                );
+                self.changed(&entry, "ended");
+                let chat = self.chat.clone();
+                let trace = self.trace.clone();
+                tokio::spawn(async move {
+                    let r1 = chat.voicecall("cancel", json!({"callerId":event.caller_id,"callId":event.call_id,"callType":if call_type == "video" { 3 } else { 1 },"status":0,"imei":chat.device()})).await;
+                    let r2 = chat.voicecall("endcall", json!({"uidTo":event.caller_id,"callId":event.call_id,"status":3,"imei":chat.device()})).await;
+                    let detail = match (&r1, &r2) {
+                        (Ok(_), Ok(_)) => "async=true signal=cancel_endcall ok=true".into(),
+                        (Err(e), _) | (_, Err(e)) => format!("async=true signal=cancel_endcall ok=false {}", chat_error_detail(e)),
+                    };
+                    trace.note(event.call_id, "busy", &detail);
+                });
             }
-            self.trace.note(active_id, "supersede", &format!("by_call_id={} via={via}", event.call_id));
-            self.trace.note(event.call_id, "supersede", &format!("replaced_call_id={active_id} via={via}"));
-            self.finish(active_id, "superseded_by_new_call");
+            return;
         }
-        let Some(entry) = self.store.incoming(event.call_id, &peer, &event.caller_id, call_type, now) else { return; };
+        for old in &live {
+            if let Ok(old_id) = old.call_id.parse::<u32>() {
+                self.trace.note(old_id, "supersede", &format!("by_call_id={} via={via}", event.call_id));
+                self.trace.note(event.call_id, "supersede", &format!("replaced_call_id={old_id} via={via}"));
+                self.finish(old_id, "superseded_by_new_call");
+            }
+        }
+        let (entry, superseded) = self.store.incoming_taking_superseded(event.call_id, &peer, &event.caller_id, call_type, now);
+        for old in &superseded {
+            self.cleanup_superseded(old);
+        }
+        let Some(entry) = entry else { return; };
         self.trace.note(
             event.call_id,
             "incoming_request",
@@ -483,8 +547,11 @@ impl CallService {
     }
 
     pub fn mark_answered_api(self:&Arc<Self>,requested:Option<u32>)->Option<Value> {
-        let target=requested.and_then(|id|self.store.find(id).filter(|call|matches!(call.status.as_str(),"sent"|"answered")))
-            .or_else(||self.store.active())?;
+        let target = match requested {
+            // «incoming» phải được: HA báo đã nghe cuộc gọi ĐẾN qua /api/call/answered (test m7_ops). Chỉ chặn cuộc đã kết thúc/không liên quan.
+            Some(id) => self.store.find(id).filter(|call| matches!(call.status.as_str(), "incoming" | "sent" | "answered")),
+            None => self.store.active(),
+        }?;
         let call_id=target.call_id.parse::<u32>().ok()?;
         self.transition_peer_answer(call_id,"api",true);
         let entry=self.store.find(call_id).filter(|call|call.status=="answered")?;
@@ -506,6 +573,9 @@ impl CallService {
             runtime.spawn(async move {
                 tokio::time::sleep(delay).await;
                 let Some(service) = weak.upgrade() else { return; };
+                while service.is_answering(call_id) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 if service.store.find(call_id).is_none_or(|entry| entry.status != "incoming") { return; }
                 if let Some(entry) = service.finish(call_id, "ring_timeout") {
                     service.trace.note(call_id, "ring_timeout", &format!("direction=in timeout_ms={} call_type={}", delay.as_millis(), entry.call_type));
@@ -524,6 +594,23 @@ impl CallService {
         self.finish(call_id, reason);
     }
 
+    fn cleanup_superseded(&self, entry: &super::CallEntry) {
+        let Ok(call_id) = entry.call_id.parse::<u32>() else { return; };
+        self.offers.lock().unwrap().remove(&call_id);
+        self.incoming_raw.lock().unwrap().remove(&call_id);
+        self.media_sessions.lock().unwrap().remove(&call_id);
+        self.connected.lock().unwrap().remove(&call_id);
+        self.device_options.lock().unwrap().remove(&call_id);
+        self.media_state.lock().unwrap().remove(&call_id);
+        self.call_gains.lock().unwrap().remove(&call_id);
+        self.pcm_rem.lock().unwrap().remove(&call_id);
+        self.answered_results.lock().unwrap().remove(&call_id);
+        if let Some(media) = &self.media {
+            let _ = media.stop(call_id);
+        }
+        self.changed(entry, "ended");
+    }
+
     fn finish(&self,call_id:u32,reason:&str)->Option<super::CallEntry> {
         let entry=self.store.end(call_id,reason,crate::auth::now())?;
         let final_media=self.media.as_ref().and_then(|m|m.snapshot(call_id));
@@ -531,6 +618,7 @@ impl CallService {
         self.media_sessions.lock().unwrap().remove(&call_id);self.connected.lock().unwrap().remove(&call_id);
         self.device_options.lock().unwrap().remove(&call_id);self.media_state.lock().unwrap().remove(&call_id);
         self.call_gains.lock().unwrap().remove(&call_id);self.pcm_rem.lock().unwrap().remove(&call_id);
+        self.answered_results.lock().unwrap().remove(&call_id);
         if let Some(media)=&self.media {let _=media.stop(call_id);}
         self.changed(&entry,"ended");
         if let Some(status)=logend_status(&entry) {
@@ -717,15 +805,32 @@ impl CallService {
                 alloc_preview.as_ref().is_some_and(|r| r.peer_session.is_some()),
             ),
         );
-        for active in self.live_calls(){
-            let old_id=active.call_id.parse().unwrap();
-            self.trace.note(old_id, "supersede", &format!("by_call_id={call_id}"));
-            self.trace.note(call_id, "supersede", &format!("replaced_call_id={old_id}"));
-            self.finish(old_id,"superseded_by_new_call");
-            if active.call_type!="group"{let _=self.send_end(&active).await;}
+        let prev_live = self.live_calls();
+        for active in &prev_live {
+            if let Ok(old_id) = active.call_id.parse::<u32>() {
+                self.trace.note(old_id, "supersede", &format!("by_call_id={call_id}"));
+                self.trace.note(call_id, "supersede", &format!("replaced_call_id={old_id}"));
+                self.finish(old_id, "superseded_by_new_call");
+            }
         }
-        let entry = self.store.outgoing(call_id, &peer, callee, call_type, crate::auth::now());
+        let (entry, extra_superseded) = self.store.outgoing_taking_superseded(call_id, &peer, callee, call_type, crate::auth::now());
+        for old in &extra_superseded {
+            self.cleanup_superseded(old);
+        }
+        let mut outgoing_guard = OutgoingGuard { service: self, call_id, armed: true };
         let shape = describe_shape(&allocation);
+        for active in prev_live.iter().chain(extra_superseded.iter()) {
+            if active.call_type != "group" {
+                let _ = self.send_end(active).await;
+            }
+        }
+        if !self.chat.is_active() || !self.store.find(call_id).is_some_and(|e| e.status == "sent") {
+            if !self.chat.is_active() {
+                let _ = self.finish(call_id, "session_ended");
+            }
+            outgoing_guard.armed = false;
+            return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":"request_aborted","ended_reason":"request_aborted"}));
+        }
         let mut request_sent = false;
         let mut request_error = String::new();
         let mut rejected=false;
@@ -733,8 +838,10 @@ impl CallService {
             if relay.session_id.is_empty()||relay.local_session.is_none(){
                 self.trace.note(call_id, "relay_info", "has_relay=false reason=thieu_phien_media");
                 self.trace.note(call_id, "outgoing_result", "request_sent=false reason=thieu_phien_media");
-                self.store.request_result(call_id,false,"thieu_phien_media");self.changed(&self.store.find(call_id).unwrap(),"sent");
-                return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":"thieu_phien_media"}));
+                self.store.request_result(call_id,false,"thieu_phien_media");
+                self.finish(call_id, "thieu_phien_media");
+                outgoing_guard.armed = false;
+                return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":"thieu_phien_media","ended_reason":"thieu_phien_media"}));
             }
             let server_key=relay.srtp_key.is_some();
             relay.srtp_key=relay.srtp_key.or_else(||super::relay::key_from_session(&relay.session_id));
@@ -762,8 +869,10 @@ impl CallService {
                         &format_relay_timeout_note(0, CallRole::Caller, &relay, false, Some(error.error()), &diag),
                     );
                     self.trace.note(call_id, "outgoing_result", &format!("request_sent=false reason={}", trace::safe_reason(error.error())));
-                    self.store.request_result(call_id,false,error.error());self.changed(&self.store.find(call_id).unwrap(),"sent");
-                    return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":error.error()}));
+                    self.store.request_result(call_id,false,error.error());
+                    self.finish(call_id, error.error());
+                    outgoing_guard.armed = false;
+                    return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":error.error(),"ended_reason":error.error()}));
                 }
                 let sel_t0 = Instant::now();
                 match self.wait_relay_selected(call_id, self.select_timeout).await {
@@ -805,6 +914,13 @@ impl CallService {
                         self.store.diagnostic(call_id, json!({"relay_selected": false, "relay_select_timeout": true, "relay_diag": diag}));
                     }
                 }
+                if !self.chat.is_active() || !self.store.find(call_id).is_some_and(|e| matches!(e.status.as_str(), "sent" | "answered")) {
+                    if !self.chat.is_active() {
+                        let _ = self.finish(call_id, "session_ended");
+                    }
+                    outgoing_guard.armed = false;
+                    return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":"request_aborted","ended_reason":"request_aborted"}));
+                }
             }
             let env_profile=std::env::var("ZALO_PC_EXTEND_PROFILE").unwrap_or_else(|_|"native".into());let profile=body["extend_profile"].as_str().filter(|s|!s.is_empty()).unwrap_or(&env_profile);
             let extend=super::relay::extend(&relay,profile,call_type=="video",false,&Value::Null,!server_key&&mode=="key");
@@ -821,13 +937,22 @@ impl CallService {
             let request = json!({"calleeId":callee,"rtcpAddress":relay.rtcp_address,"rtpAddress":relay.rtp_address,
                 "codec":codec,"session":relay.session_id,"callId":call_id,"imei":self.chat.device(),"extendData":extend,"subCommand":3});
             let step2 = self.chat.voicecall("request", request).await;
-            if let Some(media)=&self.media {
-                let _=media.set_hold_media(call_id,false);
-                self.trace.note(call_id, "media_hold", "hold=false");
+            if !self.store.find(call_id).is_some_and(|e| matches!(e.status.as_str(), "sent" | "answered")) {
+                if step2.as_ref().is_ok_and(|r| !Self::request_step_rejected(r)) {
+                    let _ = self.send_cancel(call_id, call_type).await;
+                }
+                outgoing_guard.armed = false;
+                return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":"request_aborted","ended_reason":"request_aborted"}));
             }
             match step2 {
                 Ok(response) => {
-                    rejected=Self::request_step_rejected(&response);request_sent=!rejected;if rejected{request_error="server_rejected".into();}
+                    rejected=Self::request_step_rejected(&response);request_sent=!rejected;
+                    if rejected {
+                        request_error="server_rejected".into();
+                    } else if let Some(media)=&self.media {
+                        let _=media.set_hold_media(call_id,false);
+                        self.trace.note(call_id, "media_hold", "hold=false");
+                    }
                     let code = response.get("status").or_else(|| response.get("error_code")).and_then(Value::as_i64).unwrap_or(0);
                     self.trace.note(call_id, "outgoing_11301", &format!("op=resp code={code} ok={request_sent} rejected={rejected}"));
                 }
@@ -850,13 +975,25 @@ impl CallService {
             ),
         );
         self.store.request_result(call_id, request_sent, &request_error);
-        self.changed(&self.store.find(call_id).unwrap_or(entry), "sent");
         if rejected {
+            self.changed(&self.store.find(call_id).unwrap_or(entry), "sent");
             self.trace.note(call_id, "error", "from=outgoing_11301 reason=server_rejected");
-            self.finish(call_id,"server_rejected");let _=self.send_cancel(call_id,call_type).await;
+            self.finish(call_id,"server_rejected");
+            outgoing_guard.armed = false;
+            let _=self.send_cancel(call_id,call_type).await;
             return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":request_error,"ended_reason":"server_rejected"}));
         }
-        if request_sent { self.arm_ring_timeout(call_id); }
+        if !request_sent {
+            self.finish(call_id, &request_error);
+            outgoing_guard.armed = false;
+            return Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":false,"request_error":request_error,"ended_reason":request_error}));
+        }
+        let latest = self.store.find(call_id).unwrap_or(entry);
+        if latest.status == "sent" {
+            self.changed(&latest, "sent");
+            self.arm_ring_timeout(call_id);
+        }
+        outgoing_guard.armed = false;
         Ok(json!({"ok":true,"call_id":call_id,"data_shape":shape,"request_sent":request_sent,"request_error":request_error}))
     }
 
@@ -895,17 +1032,18 @@ impl CallService {
         let gate_t0 = Instant::now();
         let _guard = self.answer_gate.lock().await;
         if let Some(call_id) = resolved_id {
-            let still_incoming = self.store.find(call_id).is_some_and(|call| call.direction == "in" && call.status == "incoming");
-            if !still_incoming {
+            let is_answered = self.store.find(call_id).is_some_and(|call| call.direction == "in" && call.status == "answered");
+            if is_answered {
                 if let Some(mut result) = self.answered_results.lock().unwrap().get(&call_id).cloned() {
                     self.trace.note(call_id, "answer_gate", &format!("already=true wait_ms={}", gate_t0.elapsed().as_millis()));
                     result["already"] = json!(true); return Ok(result);
                 }
             }
         }
-        let active = self.store.snapshot()["active"].clone();
-        let target = requested.and_then(|id| self.store.find(id)).filter(|call| call.status == "incoming")
-            .or_else(|| serde_json::from_value::<super::CallEntry>(active).ok().filter(|call| call.status == "incoming"));
+        let target = match requested {
+            Some(id) => self.store.find(id).filter(|call| call.status == "incoming"),
+            None => serde_json::from_value::<super::CallEntry>(self.store.snapshot()["active"].clone()).ok().filter(|call| call.status == "incoming"),
+        };
         let Some(target) = target else {
             let detail = format!(
                 "ok=false wait_ms={} requested={} reason=no_incoming_call",
@@ -1063,12 +1201,15 @@ impl CallService {
             make_body(relay,&codec,extend)
         };
         let mut early_response=None;
+        let mut media_guard = AnswerMediaGuard { service: self, call_id, armed: false };
+        let mut _answering_guard: Option<AnsweringGuard<'_>> = None;
         if experiment == 0 {
             if self.media.is_some() {
                 let hold = has_event_relay && mode.hold;
                 let mut first_diag: Option<Value> = None;
                 let mut selected = match self.start_media(call_id, &relay, role, hold) {
                     Ok(()) => {
+                        media_guard.armed = true;
                         let sel_t0 = Instant::now();
                         let res = self.wait_relay_selected(call_id, self.select_timeout).await;
                         let wait_ms = sel_t0.elapsed().as_millis();
@@ -1113,6 +1254,7 @@ impl CallService {
                 };
                 if selected.is_err() {
                     self.stop_media(call_id);
+                    media_guard.armed = false;
                     if role == CallRole::Callee && allocated.rtp_address.is_empty() && skip {
                         if let Err(err) = self.require_incoming(call_id) {
                             self.trace.note(call_id, "fallback", "aborted=true reason=no_incoming_call");
@@ -1178,6 +1320,7 @@ impl CallService {
                     let mut second_diag: Option<Value> = None;
                     selected = match self.start_media(call_id, &relay, role, hold) {
                         Ok(()) => {
+                            media_guard.armed = true;
                             let sel_t0 = Instant::now();
                             let res = self.wait_relay_selected(call_id, self.select_timeout).await;
                             let wait_ms = sel_t0.elapsed().as_millis();
@@ -1222,6 +1365,7 @@ impl CallService {
                     };
                     if selected.is_err() {
                         self.stop_media(call_id);
+                        media_guard.armed = false;
                         let mut diag = second_diag.unwrap_or_else(|| self.build_relay_diag(call_id, &relay, role, None));
                         if let Some(prev) = first_diag {
                             diag["first_attempt"] = prev;
@@ -1232,6 +1376,7 @@ impl CallService {
                 }
                 if let Err(err) = self.require_incoming(call_id) {
                     self.stop_media(call_id);
+                    media_guard.armed = false;
                     self.trace.note(call_id, "answer_gate", "aborted=true after=relay_selected reason=no_incoming_call");
                     return Err(err);
                 }
@@ -1241,7 +1386,7 @@ impl CallService {
                 }
             }
         } else {
-            let start_transport=|relay:&mut RelayInfo,role:&mut CallRole|->Result<(),CallServiceError>{
+            let mut start_transport=|relay:&mut RelayInfo,role:&mut CallRole|->Result<(),CallServiceError>{
                 if self.media.is_none(){return Ok(());}
                 let hold=has_event_relay&&mode.hold&&!matches!(experiment,1|2);
                 if let Err(error)=self.start_media(call_id,relay,*role,hold) {
@@ -1271,8 +1416,10 @@ impl CallService {
                         return Err(error2);
                     }
                 }
+                media_guard.armed = true;
                 Ok(())
             };
+            _answering_guard = Some(AnsweringGuard::new(self, call_id));
             match experiment {
                 1=>{
                     let exp_body = experimental_body(&relay);
@@ -1313,6 +1460,9 @@ impl CallService {
                 extend=format!("{}{}",data,if early{"\n"}else{""});
             }
         }
+        if _answering_guard.is_none() {
+            _answering_guard = Some(AnsweringGuard::new(self, call_id));
+        }
         let response = match early_response {
             Some(response)=>response,
             None=>self.experimental_answer(call_id, role, early, experiment, &relay.rtp_address, &relay.rtcp_address, relay.session_id.len(), make_body(&relay,&codec,extend)).await,
@@ -1338,6 +1488,7 @@ impl CallService {
                 self.trace.note(call_id, "answer_result", &format!("ok=false {detail}"));
                 self.trace.note(call_id, "error", &format!("from=answer11303 {detail}"));
                 self.stop_media(call_id);
+                media_guard.armed = false;
                 return Err(CallServiceError::Upstream(error));
             }
         };
@@ -1347,6 +1498,17 @@ impl CallService {
             let reason = if warning.is_some() { "zalo_answer_-101" } else { "recovered" };
             self.trace.note(call_id, "answer_mode", &format!("step_changed={prev}->{next} reason={reason}"));
         }
+        let Some(entry) = self.store.answered(call_id, "api", crate::auth::now()) else {
+            self.stop_media(call_id);
+            media_guard.armed = false;
+            self.trace.note(call_id, "error", "from=answer_complete reason=no_incoming_call");
+            return Err(CallServiceError::Business("no_incoming_call"));
+        };
+        media_guard.armed = false;
+        if let Some(media)=&self.media {media.mark_answered(call_id);}
+        if warning.is_some(){self.trace.record(&entry,"warning");}
+        self.changed(&entry, "answered");
+        self.offers.lock().unwrap().remove(&call_id);
         let start=Instant::now();
         let receiver=self.connected.lock().unwrap().get(&call_id).map(|tx|tx.subscribe());
         let connected=if let Some(mut rx)=receiver {
@@ -1354,15 +1516,6 @@ impl CallService {
         }else{false};
         let wait_ms = start.elapsed().as_millis() as u64;
         self.trace.note(call_id, "connect_wait", &format!("connected={connected} wait_ms={wait_ms}"));
-        let Some(entry) = self.store.answered(call_id, "api", crate::auth::now()) else {
-            self.stop_media(call_id);
-            self.trace.note(call_id, "error", "from=answer_complete reason=no_incoming_call");
-            return Err(CallServiceError::Business("no_incoming_call"));
-        };
-        if let Some(media)=&self.media {media.mark_answered(call_id);}
-        if warning.is_some(){self.trace.record(&entry,"warning");}
-        self.changed(&entry, "answered");
-        self.offers.lock().unwrap().remove(&call_id);
         let mut result = json!({"ok":true,"call_id":call_id,"status":entry.status,"answered_at":entry.answered_at,
             "answer_source":entry.answer_source,"connected":connected,"connect_wait_ms":wait_ms,"answer_mode":mode.step});
         if let Some(warning) = warning { result["warning"] = json!(warning); }
@@ -1430,8 +1583,10 @@ impl CallService {
     }
 
     pub async fn reject(&self, requested: Option<u32>) -> Result<Value, CallServiceError> {
-        let target = requested.and_then(|id| self.store.find(id)).filter(|entry| entry.direction == "in" && entry.status == "incoming")
-            .or_else(|| self.store.snapshot()["active"].as_object().and_then(|_| serde_json::from_value(self.store.snapshot()["active"].clone()).ok()).filter(|entry: &super::CallEntry| entry.direction == "in"&&entry.status=="incoming"));
+        let target = match requested {
+            Some(id) => self.store.find(id).filter(|entry| entry.direction == "in" && entry.status == "incoming"),
+            None => self.store.active().filter(|entry| entry.direction == "in" && entry.status == "incoming"),
+        };
         let Some(target) = target else {
             let detail = format!("ok=false requested={} reason=no_incoming_call", requested.map_or_else(|| "-".into(), |id| id.to_string()));
             if let Some(cid) = requested.filter(|id| self.store.has_call(*id)) {
@@ -1469,8 +1624,10 @@ impl CallService {
     }
 
     pub async fn end(&self, requested: Option<u32>) -> Result<Value, CallServiceError> {
-        let target = requested.and_then(|id| self.store.find(id)).filter(|entry| matches!(entry.status.as_str(),"sent"|"answered"))
-            .or_else(|| serde_json::from_value::<super::CallEntry>(self.store.snapshot()["active"].clone()).ok());
+        let target = match requested {
+            Some(id) => self.store.find(id).filter(|entry| super::LIVE_STATUSES.contains(&entry.status.as_str())),
+            None => self.store.active(),
+        };
         let Some(target) = target else {
             let detail = format!("ok=false requested={} reason=no_live_call", requested.map_or_else(|| "-".into(), |id| id.to_string()));
             if let Some(cid) = requested.filter(|id| self.store.has_call(*id)) {
@@ -1498,7 +1655,7 @@ impl CallService {
     async fn send_cancel(&self,call_id:u32,call_type:&str)->Result<Value,chat::Error>{self.chat.voicecall("cancel",json!({"callerId":self.own,"callId":call_id,"callType":if call_type == "video" { 3 } else { 1 },"status":0,"imei":self.chat.device()})).await}
     async fn send_end(&self,entry:&super::CallEntry)->Result<Value,chat::Error>{
         let call_id=entry.call_id.parse::<u32>().unwrap();
-        if entry.status=="sent"{self.send_cancel(call_id,&entry.call_type).await}
+        if entry.status=="sent" || (entry.direction=="out" && entry.answered_at.is_none()){self.send_cancel(call_id,&entry.call_type).await}
         else{self.chat.voicecall("endcall",json!({"uidTo":entry.thread_id,"callId":call_id,"status":3,"imei":self.chat.device()})).await}
     }
 

@@ -70,7 +70,7 @@ impl Poll {
 async fn load(chat: &Chat, book: &crate::zalo::contacts::ContactBook, id: &str) -> Result<(Group, Vec<Poll>), Response> {
     let data = chat.request(true, GROUP, "/api/group/getmg", json!({"grids":[id],"avatar_size":160,
         "member_avatar_size":160,"mpage":1,"mcount":50,"imei":chat.device()})).await
-        .map_err(|e| send::bad(&e.to_string()))?;
+        .map_err(send::upstream)?;
     let g = data.get(id).unwrap_or(&data);
     if !g.is_object() {
         return Err(send::bad("Không đọc được thông tin nhóm"));
@@ -105,7 +105,7 @@ async fn load(chat: &Chat, book: &crate::zalo::contacts::ContactBook, id: &str) 
     for page in 1..=5 {
         let data = chat.request(false, BOARD, "/api/board/list", json!({"group_id":id,"board_type":0,
             "page":page,"count":PAGE_SIZE,"last_id":0,"last_type":0,"imei":chat.device()})).await
-            .map_err(|e| send::bad(&e.to_string()))?;
+            .map_err(send::upstream)?;
         let items = array(&data["items"]);
         let before = polls.len();
         polls.extend(items.iter().filter_map(Poll::from_board).filter(|poll| seen.insert(poll.id.clone())));
@@ -295,5 +295,12 @@ mod tests {
         let got = send(&app,"POST",remove,&cookie,r#"{"confirm":true,"all":true}"#).await;
         assert_eq!((got.0, got.2), (400, json!({"error":"Danh sách thành viên của nhóm chưa đủ (nhóm lớn): không xoá theo danh sách thiếu"})));
         assert_eq!(capture.calls.lock().unwrap().iter().filter(|(_, path, _)| path == "/api/group/kickout").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn poll_load_maps_upstream_error_to_502() {
+        let (app, _root, _fake, capture, cookie) = setup().await;
+        *capture.reply.lock().unwrap() = Some((503, json!({})));
+        assert_eq!(send(&app, "GET", "/api/group/123/polls", &cookie, "").await.0, 502);
     }
 }

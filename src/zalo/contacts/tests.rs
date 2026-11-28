@@ -180,3 +180,15 @@ async fn fetch_profile_v2_uses_getprofiles_post_contract() {
         "imei": "fake-device"
     }));
 }
+
+#[test]
+fn contact_book_empty_friend_name_falls_back_to_profile() {
+    let book = ContactBook::default();
+    book.update_contacts(&json!({
+        "friends": {"rows": [{"id": "12345", "name": ""}]},
+        "groups": {"rows": []}
+    }));
+    book.remember_profile("12345", "Ten Hop Le");
+    assert_eq!(book.name("user", "12345").as_deref(), Some("Ten Hop Le"));
+    assert_eq!(book.display_name("user", "12345", "own", ""), "Ten Hop Le");
+}

@@ -405,12 +405,12 @@ pub fn parse_rtcp(mut p:&[u8], own:u32)->Option<(u32,bool)> {
         let n=(u16::from_be_bytes([p[2],p[3]]) as usize+1)*4;
         if n<4 || n>p.len(){return None;}
         let count=(p[0]&31) as usize;
-        if matches!(p[1],202|203) && count==0 && n==4 {p=&p[n..];continue;}
+        if matches!(p[1],202|203) && count==0 {p=&p[n..];continue;}
         if n<8 {return None;}
         let id=u32::from_be_bytes(p[4..8].try_into().ok()?);
         if (p[1]==200 && n<28+24*count)||(p[1]==201 && n<8+24*count)
             ||(p[1]==203 && n<4+4*count){return None;}
-        if id!=own {peer=Some(id);bye|=p[1]==203;}p=&p[n..];
+        if id!=own { if peer.is_some_and(|prev| prev != id) { return None; } peer=Some(id); bye|=p[1]==203; }p=&p[n..];
     }
     peer.map(|id|(id,bye))
 }
@@ -436,11 +436,10 @@ pub fn video_key_requested(mut packets: &[u8], peer: u32, own: u32) -> bool {
 }
 
 pub fn note_video_feedback(mut packets:&[u8],peer:u32,own:u32,feedback:&mut super::video::Feedback) {
-    while packets.len()>=8 {
+    while packets.len()>=4 {
         let len=(usize::from(u16::from_be_bytes([packets[2],packets[3]]))+1)*4;
         let Some(packet)=packets.get(..len) else{return;};
-        if len<8{return;}
-        if packet[4..8]==peer.to_be_bytes() {
+        if len>=8 && packet[4..8]==peer.to_be_bytes() {
             let count=usize::from(packet[0]&31);
             match packet[1] {
                 205 if count==1&&len>=12&&packet[8..12]==own.to_be_bytes()=>feedback.nack+=1,
@@ -599,5 +598,39 @@ mod tests {
             out = ov.push(s, s);
         }
         assert_eq!(out, (5..14).collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn parse_rtcp_rejects_conflicting_ssrc_bye_and_skips_padded_sc0_sdes_and_bye() {
+        let own = 0x11111111;
+        let peer = 0x22222222;
+        let other: u32 = 0x33333333;
+
+        let mut conflict = rtcp(peer, 320, 1, 10, [0; 4], 1700000000.25, false)[5..].to_vec();
+        conflict.extend([0x81, 203, 0, 1]);
+        conflict.extend(other.to_be_bytes());
+        assert_eq!(parse_rtcp(&conflict, own), None);
+
+        let mut padded = vec![0x80, 201, 0, 1];
+        padded.extend(peer.to_be_bytes());
+        padded.extend([0xa0, 202, 0, 1, 0, 0, 0, 4]);
+        padded.extend([0xa0, 203, 0, 1, 0, 0, 0, 4]);
+        assert_eq!(parse_rtcp(&padded, own), Some((peer, false)));
+    }
+
+    #[test]
+    fn note_video_feedback_continues_past_four_byte_empty_sdes() {
+        let own = 0x11111111;
+        let peer = 0x22222222;
+        let mut compound = vec![0x80, 202, 0, 0];
+        let pli = video_pli(peer, own, [0; 4]);
+        compound.extend_from_slice(&pli[13..]);
+        let mut nack = vec![0x81, 205, 0, 2];
+        nack.extend(peer.to_be_bytes());
+        nack.extend(own.to_be_bytes());
+        compound.extend(nack);
+        let mut feedback = super::super::video::Feedback::default();
+        note_video_feedback(&compound, peer, own, &mut feedback);
+        assert_eq!((feedback.pli, feedback.nack), (1, 1));
     }
 }

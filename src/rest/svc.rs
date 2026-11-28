@@ -37,7 +37,12 @@ fn reaction(body:&Value)->Result<(i64,String),Response>{
         "sleepy"=>(38,"|-)"),"wipe"=>(39,":wipe"),"dig"=>(42,":-dig"),"anguish"=>(44,"&-("),"handclap"=>(46,":handclap"),"angry_face"=>(47,">-("),
         "f_chair"=>(48,":-f"),"l_chair"=>(49,":-l"),"r_chair"=>(50,":-r"),"silent"=>(52,";-x"),"surprise"=>(53,":-o"),"embarrassed"=>(54,";-s"),
         "afraid"=>(60,";-a"),"sad2"=>(61,":-<"),"big_laugh"=>(62,":))"),"rich"=>(63,"$-)"),"beer"=>(99,"/-beer"),
-        _=>{let icon=id(body,"r_icon")?;let value=body["r_type"].as_i64().or_else(||body["r_type"].as_str()?.parse().ok()).ok_or_else(||bad("r_type phai la so"))?;return Ok((value,icon));},
+        "none"=>(-1,""),
+        _=>{
+            let value=body["r_type"].as_i64().or_else(||body["r_type"].as_str()?.trim().parse::<i64>().ok()).ok_or_else(||bad("r_type phai la so"))?;
+            let icon=if value==-1{text(body,"r_icon")?.trim().to_owned()}else{id(body,"r_icon")?};
+            return Ok((value,icon));
+        },
     };Ok((mapped.0,mapped.1.into()))
 }
 pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String>,request:Request)->Response {
@@ -53,7 +58,7 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
     let result = if let Some(reason) = &entry.manual {
         return unavailable(entry.python_name.as_deref().unwrap_or(&action), "manual", reason);
     } else if let Some(spec) = &entry.wire {
-        let (thread, group) = match service_thread(&action, &entry.thread, &body) {
+        let (thread, group) = match service_thread(&action, &entry.thread, &body, spec.uses_thread()) {
             Ok(context) => context,
             Err(response) => return response,
         };
@@ -85,8 +90,20 @@ fn unavailable(action: &str, status: &str, reason: &str) -> Response {
     (StatusCode::CONFLICT, Json(json!({"error":reason,"service":action,"status":status}))).into_response()
 }
 
-fn service_thread(action: &str, restriction: &str, input: &Value) -> Result<(String, bool), Response> {
+fn service_thread(action: &str, restriction: &str, input: &Value, needs_thread: bool) -> Result<(String, bool), Response> {
     if restriction == "none" { return Ok((String::new(), false)); }
+    if !needs_thread {
+        let has_type = input.get("type").is_some_and(|v| !v.is_null() && *v != "");
+        if has_type {
+            let kind = send::kind(input)?;
+            if restriction != "both" && restriction != kind {
+                let reason = if restriction == "group" { "Thao tác này chỉ áp dụng cho nhóm." }
+                    else { "Thao tác này chỉ áp dụng cho hội thoại 1-1." };
+                return Err(unavailable(action, "unsupported", reason));
+            }
+        }
+        return Ok((String::new(), restriction == "group"));
+    }
     let thread = id(input, "thread_id")?;
     let kind = send::kind(input)?;
     if restriction != "both" && restriction != kind {
@@ -95,6 +112,64 @@ fn service_thread(action: &str, restriction: &str, input: &Value) -> Result<(Str
         return Err(unavailable(action, "unsupported", reason));
     }
     Ok((thread, kind == "group"))
+}
+
+fn client_msg_type(msg_type: &str) -> u64 {
+    match msg_type {
+        "webchat" => 1,
+        "chat.voice" => 31,
+        "chat.photo" => 32,
+        "chat.sticker" => 36,
+        "chat.doodle" => 37,
+        "chat.recommended" | "chat.link" => 38,
+        "chat.location.new" => 43,
+        "chat.video.msg" => 44,
+        "share.file" => 46,
+        "chat.gif" => 49,
+        _ => 1,
+    }
+}
+
+fn prepare_qmsg(msg_type: &str, content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_owned();
+    }
+    if msg_type == "chat.todo" {
+        return content
+            .get("params")
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|parsed| parsed.pointer("/item/content").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+    }
+    String::new()
+}
+
+fn prepare_qmsg_attach(msg_type: &str, content: &Value, property_ext: Option<&Value>) -> Option<Value> {
+    if content.is_string() {
+        return property_ext.filter(|v| v.is_object()).cloned();
+    }
+    if msg_type == "chat.todo" {
+        return Some(json!({
+            "properties": {
+                "color": 0,
+                "size": 0,
+                "type": 0,
+                "subType": 0,
+                "ext": r#"{"shouldParseLinkOrContact":0}"#
+            }
+        }));
+    }
+    let obj = content.as_object()?;
+    let mut out = obj.clone();
+    if let Some(thumb) = obj.get("thumb").filter(|v| !v.is_null()) {
+        out.insert("thumbUrl".into(), thumb.clone());
+    }
+    if let Some(href) = obj.get("href").filter(|v| !v.is_null()) {
+        out.insert("oriUrl".into(), href.clone());
+        out.insert("normalUrl".into(), href.clone());
+    }
+    Some(Value::Object(out))
 }
 
 async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,Response>{
@@ -124,6 +199,7 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,R
         ("add_reaction",false)=>("","/api/message/reaction"),("add_reaction",true)=>("","/api/group/reaction"),_=>return Err(error(StatusCode::NOT_IMPLEMENTED,"chua_trien_khai")),
     };
     let mut body=json!({});body[if kind=="group"{"grid"}else{"toid"}]=json!(thread);
+    let mut reaction_info: Option<(String, String, String)> = None;
     match action {
         "undo_message"=>{
             id(input,"msg_id")?;body["msgId"]=input["msg_id"].clone();body["clientId"]=json!(new_client_id());
@@ -131,25 +207,62 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,R
             if kind=="group"{body["visibility"]=json!(0);body["imei"]=json!(chat.device());}
         },
         "delete_message"=>{
-            let msg=id(input,"msg_id")?;let cli=id(input,"cli_msg_id")?;let owner=if input.get("owner_id").is_none(){chat.own()}else{id(input,"owner_id")?};
+            let msg=id(input,"msg_id")?;let cli=id(input,"cli_msg_id")?;let owner=if input.get("owner_id").is_none_or(|v|v.is_null()||v.as_str().is_some_and(|s|s.trim().is_empty())){chat.own()}else{id(input,"owner_id")?};
             let only_me=match input.get("only_me"){None|Some(Value::Null)=>true,Some(Value::Bool(v))=>*v,Some(Value::String(v))=>match v.to_lowercase().as_str(){"true"|"1"|"yes"|"on"=>true,"false"|"0"|"no"|"off"=>false,_=>return Err(bad("only_me phai la bool"))},_=>return Err(bad("only_me phai la bool"))};
             body["cliMsgId"]=json!(new_client_id().to_string());body["msgs"]=json!([{"cliMsgId":cli,"globalMsgId":msg,"ownerId":owner,"destId":thread}]);body["onlyMe"]=json!(if only_me{1}else{0});body["imei"]=json!(chat.device());      // Python gửi imei ở cả 1-1 lẫn nhóm (vector thật xác nhận; bản sửa «bỏ imei ở nhóm» trước đó là đọc nhầm)
         },
         "send_typing_event"=>{body["imei"]=json!(chat.device());if kind!="group"{body["destType"]=json!("USER");}},
         "quote_message"=>{
             body["message"]=json!(id(input,"text")?);body["clientId"]=json!(new_client_id());body["qmsgOwner"]=json!(id(input,"qmsg_owner")?);body["qmsgId"]=input["msg_id"].clone();id(input,"msg_id")?;
-            for (from,to,default) in [("qmsg_cli_id","qmsgCliId",0),("qmsg_type","qmsgType",1),("qmsg_ts","qmsgTs",0)]{body[to]=json!(number(input,from,default)?);}
-            body["qmsg"]=json!(text(input,"qmsg")?);
-            if kind=="group"{body["language"]=json!("vi");body["visibility"]=json!(0);}else{body["imei"]=json!(chat.device());if input.get("ttl").is_some(){body["qmsgTTL"]=json!(ttl(input)?);}}
+            for (from,to,default) in [("qmsg_cli_id","qmsgCliId",0),("qmsg_ts","qmsgTs",0)]{body[to]=json!(number(input,from,default)?);}
+            let msg_type=text(input,"qmsg_msg_type")?.trim();
+            if msg_type=="group.poll"{return Err(bad("khong_ho_tro_trich_dan_binh_chon"));}
+            let qmsg_type:u64=if !msg_type.is_empty(){client_msg_type(msg_type)}else{number(input,"qmsg_type",1)?};
+            body["qmsgType"]=json!(qmsg_type);
+            let content=input.get("qmsg_content").filter(|v|!v.is_null());
+            if msg_type=="webchat"&&content.is_some_and(|v|!v.is_string()){return Err(bad("khong_ho_tro_trich_dan_webchat"));}
+            let qmsg=match content{Some(c)=>prepare_qmsg(msg_type,c),None=>text(input,"qmsg")?.to_owned()};
+            body["qmsg"]=json!(qmsg);
+            if kind=="group"{
+                body["language"]=json!("vi");body["visibility"]=json!(0);
+                if let Some(c)=content{
+                    let prop_ext=input.get("qmsg_property_ext").filter(|v|!v.is_null());
+                    if let Some(attach)=prepare_qmsg_attach(msg_type,c,prop_ext){body["qmsgAttach"]=json!(attach.to_string());}
+                }
+                // trả lời trong nhóm kèm nhắc tên: cùng dạng mentionInfo như gửi chữ (chat.rs::send_text), thiếu thì điện thoại không báo người được nhắc
+                let ments=crate::zalo::chat::mentions(body["message"].as_str().unwrap_or(""),&input["mentions"]).map_err(send::bad)?;
+                if !ments.is_empty(){body["mentionInfo"]=json!(serde_json::to_string(&ments).unwrap());}
+            }else{body["imei"]=json!(chat.device());if input.get("ttl").is_some(){body["qmsgTTL"]=json!(ttl(input)?);}}
+            // 27/11: hội thoại bật «tin tự xoá» mà trả lời không kèm ttl ⇒ Zalo báo «phiên bản chưa hỗ trợ Tin nhắn tự xóa» (đo trên app thật).
+            let conv_ttl=chat.conversation_ttl(&thread).await;if conv_ttl>0{body["ttl"]=json!(conv_ttl);}
         },
         "add_reaction"=>{
-            id(input,"msg_id")?;id(input,"cli_msg_id")?;let cli=number(input,"cli_msg_id",0)?;let (rtype,icon)=reaction(input)?;
+            let msg_id=id(input,"msg_id")?;id(input,"cli_msg_id")?;let cli=number(input,"cli_msg_id",0)?;let (rtype,icon)=reaction(input)?;
+            let stored_icon=if rtype==-1{String::new()}else{icon.clone()};
             let item=json!({"rMsg":[{"gMsgID":input["msg_id"],"cMsgID":cli,"msgType":number(input,"msg_type",1)?}],"rIcon":icon,"rType":rtype,"source":6});
             body["react_list"]=json!([{"message":item.to_string(),"clientId":cli}]);if kind=="group"{body["imei"]=json!(chat.device());}
+            reaction_info=Some((msg_id,cli.to_string(),stored_icon));
         },_=>unreachable!(),
     }
     let reaction_host=if action=="add_reaction"{Some(chat.reaction_host().map_err(send::upstream)?)}else{None};
     let data=chat.request(true,reaction_host.as_deref().unwrap_or(host),path,body).await.map_err(send::upstream)?;
+    if let Some((msg_id,cli_id,stored_icon))=reaction_info {
+        let own=receive.chat.own();
+        let reactions_store=receive.ingress.reactions.clone();
+        let (k,t,mid,sender,ic)=(kind.to_owned(),thread.clone(),msg_id.clone(),own.clone(),stored_icon.clone());
+        let _=tokio::task::spawn_blocking(move || reactions_store.update(vec![[k,t,mid,sender,ic]])).await;
+        receive.ingress.events.publish_for(&own,json!({
+            "type":"reaction",
+            "data":{
+                "thread_id":thread,
+                "message_id":msg_id,
+                "cli_msg_id":cli_id,
+                "sender_id":own,
+                "icon":stored_icon,
+                "thread_type":if kind=="group"{1}else{0},
+            }
+        }));
+    }
     if matches!(action,"undo_message"|"delete_message"){
         let store=receive.ingress.store.clone();let k=kind.to_owned();let t=thread.clone();let ids=json!({"msgId":input["msg_id"],"cliMsgId":input["cli_msg_id"]});let delete=action=="delete_message";
         let changed=tokio::task::spawn_blocking(move ||store.change_message(&k,&t,&ids,delete)).await.map_err(|_|error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin"))?.map_err(|_|error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin"))?;

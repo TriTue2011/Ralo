@@ -11,7 +11,7 @@ pub enum Codec {H264,Hevc}
 impl Codec {
     pub fn demuxer(self)->&'static str {match self {Self::H264=>"h264",Self::Hevc=>"hevc"}}
     fn detect(nal:&[u8])->Self {
-        if nal.len()>=2&&nal[1]==1&&matches!(nal[0],0x40|0x42|0x44|0x26|0x28|0x02|0x4e){Self::Hevc}else{Self::H264}
+        if nal.len()>=2&&nal[1]==1&&matches!(nal[0],0x40|0x42|0x44|0x46|0x26|0x28|0x02|0x4e){Self::Hevc}else{Self::H264}
     }
 }
 pub struct Frame {pub bytes:Vec<u8>,pub key:bool,pub codec:Codec}
@@ -161,5 +161,22 @@ mod tests {
         let mut start=vec![0x1c,0x80];start.extend(&au[..8]);let mut end=vec![0x1c,0x40];end.extend(&au[8..]);
         assert!(rx.push(1,1,false,&start,now).is_empty());assert_eq!(rx.push(2,1,true,&end,now)[0].bytes,au);
         assert_eq!(rx.push(3,2,true,&au,now).len(),1);
+    }
+    #[test]
+    fn hevc_stream_starting_with_aud_is_detected_as_hevc_not_dropped(){
+        let now=Instant::now();let mut rx=Receiver::default();
+        let au=[
+            0,0,0,1,0x46,0x01,0x10,
+            0,0,0,1,0x40,0x01,0x0c,
+            0,0,0,1,0x42,0x01,0x01,
+            0,0,0,1,0x44,0x01,0xc0,
+            0,0,0,1,0x26,0x01,0xaf,
+        ];
+        let frames=rx.push(1,9000,true,&au,now);
+        assert_eq!(frames.len(),1);
+        assert_eq!(frames[0].codec,Codec::Hevc);
+        assert!(frames[0].key);
+        assert!(!rx.need_key);
+        assert_eq!(rx.dropped,0);
     }
 }

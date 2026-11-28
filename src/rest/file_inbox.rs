@@ -8,6 +8,11 @@ use super::{App, error, m7_account, send};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_VIEW_OVERRIDE: (Duration, crate::calls::source::ZaloFileHttpPolicy);
+}
+
 struct Thread { kind: String, id: String }
 
 impl Thread {
@@ -126,12 +131,19 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
     }
     let source = file.view_url(want_thumb);
     if source.is_empty() { return error(StatusCode::NOT_FOUND, "tin khong co anh/video de xem"); }
-    let fetched = match receive.file_inbox.fetch(source, request.headers().get(header::RANGE).cloned(), LOCAL_TIMEOUT).await {
+    #[cfg(test)]
+    let (view_timeout, view_policy) = TEST_VIEW_OVERRIDE
+        .try_with(|v| *v)
+        .unwrap_or((LOCAL_TIMEOUT, crate::calls::source::ZaloFileHttpPolicy::default()));
+    #[cfg(not(test))]
+    let (view_timeout, view_policy) = (LOCAL_TIMEOUT, crate::calls::source::ZaloFileHttpPolicy::default());
+    let fetched = match receive.file_inbox.fetch_with_policy(source, request.headers().get(header::RANGE).cloned(), view_timeout, view_policy).await {
         Ok(value) => value,
         Err(err) => {
             eprintln!("[file_view] thread={}:{} msg_id={} loi={}", file.kind, file.thread, id, err.message());
             let status = match err {
                 Error::Blocked => StatusCode::FORBIDDEN,
+                Error::Timeout => StatusCode::GATEWAY_TIMEOUT,
                 Error::Upstream(410) => StatusCode::GONE,
                 // 5xx từ CDN Zalo (server lỗi/quá tải): trả BAD_GATEWAY để phân biệt với "tin không tồn tại" (404)
                 Error::Upstream(500..=599) | Error::Network | Error::Integrity | Error::Local => StatusCode::BAD_GATEWAY,
@@ -217,6 +229,7 @@ pub(super) async fn redownload(State(app): State<Arc<App>>, request: Request) ->
     let name = file.name.clone();
     match receive.file_inbox.download(file).await {
         Ok(size) => Json(json!({"ok":true,"file_name":name,"size_bytes":size,"status":"downloaded"})).into_response(),
+        Err(err @ Error::Timeout) => error(StatusCode::GATEWAY_TIMEOUT, &err.message()),
         Err(err) => error(StatusCode::BAD_GATEWAY, &err.message()),
     }
 }
@@ -233,7 +246,11 @@ pub(super) async fn forward(State(app): State<Arc<App>>, request: Request) -> Re
     let data = match local(&receive, file.clone()).await {
         Some(data) => data,
         None if file.view_url(false).is_empty() => return absent(),
-        None => match receive.file_inbox.fetch_full(&file).await { Ok(data) => data, Err(err) => return error(StatusCode::NOT_FOUND,&err.message()) },
+        None => match receive.file_inbox.fetch_full(&file).await {
+            Ok(data) => data,
+            Err(err @ Error::Timeout) => return error(StatusCode::GATEWAY_TIMEOUT, &err.message()),
+            Err(err) => return error(StatusCode::NOT_FOUND, &err.message()),
+        },
     };
     let name = &file.name;
     let ttl = receive.chat.conversation_ttl(&dest.id).await;
@@ -550,5 +567,143 @@ mod tests {
         assert_eq!(data.as_ref(), VIDEO_BYTES);
 
         assert_eq!(send(&app, "GET", &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=vid503&account=two"), &cookie, "").await.0, 502);
+    }
+
+    #[tokio::test]
+    async fn file_view_slow_first_byte_3_5s_succeeds_and_always_hang_returns_504() {
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/slow35", get(|| async {
+                tokio::time::sleep(Duration::from_millis(3500)).await;
+                ([(header::CONTENT_TYPE, "video/mp4")], b"slow-video".as_slice()).into_response()
+            }))
+            .route("/hang", get(|| async {
+                std::future::pending::<axum::response::Response>().await
+            }))).await;
+
+        let root = Fixture::new();
+        let second = Accounts::open(&root.0, None).prepare_additional("two").unwrap();
+        for (dir, uid) in [(&root.0, "one"), (&second, "two")] {
+            let data = json!({"uid":uid,"zpw_sek":format!("fake-{uid}"),"client":"pc","device_id":"fake-device",
+                "zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg=="});
+            write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
+        }
+        let base = format!("http://{}", fake.addr);
+        let thread = "7953696368991176113";
+        let store = crate::store::Store::open(&second, "two").unwrap();
+        assert!(store.record("group", thread, &json!({
+            "id": "vid-slow35",
+            "kind": "video",
+            "file_name": "slow.mp4",
+            "file_url": format!("{base}/slow35")
+        })).unwrap());
+        assert!(store.record("group", thread, &json!({
+            "id": "vid-hang",
+            "kind": "video",
+            "file_name": "hang.mp4",
+            "file_url": format!("{base}/hang")
+        })).unwrap());
+        drop(store);
+
+        let app = router_with_endpoints(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(fake.addr));
+        let cookie = login_ok(&app).await;
+
+        let (code, headers, data) = bytes(
+            &app,
+            &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=vid-slow35&account=two"),
+            &cookie,
+            "",
+        ).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(data.as_ref(), b"slow-video");
+
+        let fast_fail_policy = crate::calls::source::ZaloFileHttpPolicy {
+            connect_timeout: Duration::from_millis(500),
+            first_byte_timeout: Duration::from_millis(80),
+            chunk_read_timeout: Duration::from_millis(80),
+            max_retries: 2,
+            backoff_base: Duration::from_millis(15),
+        };
+        let (hang_code, _, hang_body) = TEST_VIEW_OVERRIDE.scope((Duration::from_secs(5), fast_fail_policy), async {
+            send(&app, "GET", &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=vid-hang&account=two"), &cookie, "").await
+        }).await;
+        assert_eq!(hang_code, 504);
+        assert_eq!(hang_body["error"], "may chu Zalo phan hoi cham (het gio)");
+    }
+
+    #[tokio::test]
+    async fn file_view_retries_when_first_connection_hangs_and_second_responds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn read_headers(stream: &mut TcpStream) -> bool {
+            let mut buf = Vec::with_capacity(512);
+            let mut tmp = [0u8; 256];
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 8192 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break; };
+                let idx = hits_srv.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    let _ = read_headers(&mut stream).await;
+                    held.push(stream);
+                } else if read_headers(&mut stream).await {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\nConnection: close\r\n\r\nretry-good").await;
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+
+        let root = Fixture::new();
+        let second = Accounts::open(&root.0, None).prepare_additional("two").unwrap();
+        for (dir, uid) in [(&root.0, "one"), (&second, "two")] {
+            let data = json!({"uid":uid,"zpw_sek":format!("fake-{uid}"),"client":"pc","device_id":"fake-device",
+                "zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg=="});
+            write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
+        }
+        let thread = "7953696368991176113";
+        let store = crate::store::Store::open(&second, "two").unwrap();
+        assert!(store.record("group", thread, &json!({
+            "id": "vid-retry",
+            "kind": "video",
+            "file_name": "retry.mp4",
+            "file_url": format!("http://{addr}/retry-video")
+        })).unwrap());
+        drop(store);
+
+        let app = router_with_endpoints(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(addr));
+        let cookie = login_ok(&app).await;
+        let policy = crate::calls::source::ZaloFileHttpPolicy {
+            connect_timeout: Duration::from_millis(500),
+            first_byte_timeout: Duration::from_millis(120),
+            chunk_read_timeout: Duration::from_millis(200),
+            max_retries: 2,
+            backoff_base: Duration::from_millis(20),
+        };
+        let (code, headers, data) = TEST_VIEW_OVERRIDE.scope((Duration::from_secs(5), policy), async {
+            bytes(&app, &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=vid-retry&account=two"), &cookie, "").await
+        }).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(data.as_ref(), b"retry-good");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 }

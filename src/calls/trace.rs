@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -121,13 +122,9 @@ impl CallTrace {
             }
         );
         let path = self.root.join(format!("{call_id}.log"));
-        let mut old = fs::read(&path).unwrap_or_default();
-        if old.len() + line.len() <= self.max {
-            old.extend_from_slice(line.as_bytes());
-            if storage::write_private_atomic(&path, &old).is_err() {
-                return;
-            }
-        }
+        let Ok((_, created_new)) = append_private_line(&path, line.as_bytes(), self.max) else {
+            return;
+        };
         if is_bad(entry) || event == "warning" {
             let loi_path = self.root.join(format!("{call_id}.loi"));
             let reason = safe_reason(&entry.detail);
@@ -135,19 +132,21 @@ impl CallTrace {
                 let _ = storage::write_private_atomic(&loi_path, format!("{reason}\n").as_bytes());
             }
         }
-        let active = guard
-            .started
-            .iter()
-            .filter(|(_, (_, done))| !done)
-            .map(|(id, _)| *id)
-            .collect::<Vec<_>>();
-        self.prune(&active);
-        if done {
-            guard.audio_in_logged.remove(&call_id);
+        if created_new || done {
+            let active = guard
+                .started
+                .iter()
+                .filter(|(_, (_, done))| !done)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            self.prune(&active);
+            if done {
+                guard.audio_in_logged.remove(&call_id);
+            }
+            guard
+                .started
+                .retain(|id, (_, done)| !*done || self.root.join(format!("{id}.log")).exists());
         }
-        guard
-            .started
-            .retain(|id, (_, done)| !*done || self.root.join(format!("{id}.log")).exists());
     }
 
     pub fn note(&self, call_id: u32, stage: &str, detail: &str) {
@@ -166,7 +165,7 @@ impl CallTrace {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut guard = self.state.lock().unwrap();
         let (t, done) = {
-            let state = guard.started.entry(call_id).or_insert_with(|| (Instant::now(), false));
+            let state = guard.started.entry(call_id).or_insert_with(|| (Instant::now(), true));
             (state.0.elapsed().as_secs_f64(), state.1)
         };
         let day = now.as_secs() % 86400;
@@ -189,13 +188,9 @@ impl CallTrace {
             )
         };
         let path = self.root.join(format!("{call_id}.log"));
-        let mut old = fs::read(&path).unwrap_or_default();
-        if old.len() + line.len() <= self.max {
-            old.extend_from_slice(line.as_bytes());
-            if storage::write_private_atomic(&path, &old).is_err() {
-                return;
-            }
-        }
+        let Ok((_, created_new)) = append_private_line(&path, line.as_bytes(), self.max) else {
+            return;
+        };
         if matches!(stage, "error" | "media_error" | "relay_timeout") {
             let loi_path = self.root.join(format!("{call_id}.loi"));
             if !loi_path.exists() {
@@ -203,19 +198,21 @@ impl CallTrace {
                 let _ = storage::write_private_atomic(&loi_path, format!("{reason}\n").as_bytes());
             }
         }
-        let active = guard
-            .started
-            .iter()
-            .filter(|(_, (_, done))| !done)
-            .map(|(id, _)| *id)
-            .collect::<Vec<_>>();
-        self.prune(&active);
-        if done {
-            guard.audio_in_logged.remove(&call_id);
+        if created_new || done {
+            let active = guard
+                .started
+                .iter()
+                .filter(|(_, (_, done))| !done)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            self.prune(&active);
+            if done {
+                guard.audio_in_logged.remove(&call_id);
+            }
+            guard
+                .started
+                .retain(|id, (_, done)| !*done || self.root.join(format!("{id}.log")).exists());
         }
-        guard
-            .started
-            .retain(|id, (_, done)| !*done || self.root.join(format!("{id}.log")).exists());
     }
 
     pub fn note_general(&self, stage: &str, detail: &str) {
@@ -254,22 +251,27 @@ impl CallTrace {
             return;
         }
         let path = self.root.join(format!("{GENERAL_ID}.log"));
-        let mut buf = fs::read(&path).unwrap_or_default();
-        if buf.len() + line.len() > self.max {
-            let keep_tail = (self.max / 2).min(self.max - line.len());
-            if keep_tail == 0 {
-                buf.clear();
-            } else {
-                let start_idx = buf.len().saturating_sub(keep_tail);
-                if let Some(nl) = buf[start_idx..].iter().position(|&b| b == b'\n') {
-                    buf.drain(..start_idx + nl + 1);
-                } else {
+        let cur_len = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+        if cur_len.saturating_add(line.len()) <= self.max {
+            let _ = append_private_line(&path, line.as_bytes(), self.max);
+        } else {
+            let mut buf = fs::read(&path).unwrap_or_default();
+            if buf.len() + line.len() > self.max {
+                let keep_tail = (self.max / 2).min(self.max - line.len());
+                if keep_tail == 0 {
                     buf.clear();
+                } else {
+                    let start_idx = buf.len().saturating_sub(keep_tail);
+                    if let Some(nl) = buf[start_idx..].iter().position(|&b| b == b'\n') {
+                        buf.drain(..start_idx + nl + 1);
+                    } else {
+                        buf.clear();
+                    }
                 }
             }
+            buf.extend_from_slice(line.as_bytes());
+            let _ = storage::write_private_atomic(&path, &buf);
         }
-        buf.extend_from_slice(line.as_bytes());
-        let _ = storage::write_private_atomic(&path, &buf);
     }
 
     pub fn list(&self, store: &CallStore) -> Value {
@@ -354,6 +356,23 @@ impl CallTrace {
             }
         }
     }
+}
+
+fn append_private_line(path: &Path, line: &[u8], max: usize) -> std::io::Result<(bool, bool)> {
+    let cur_len = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+    if cur_len.saturating_add(line.len()) > max {
+        return Ok((false, false));
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(line)?;
+    Ok((true, cur_len == 0))
 }
 
 fn is_numeric_call_stem(stem: &str) -> bool {
@@ -897,5 +916,86 @@ mod tests {
         assert!(trace.read("+501").is_none());
         assert!(trace.read("../501").is_none());
         assert!(trace.read("not-an-id").is_none());
+    }
+
+    #[test]
+    fn note_only_calls_are_pruned_and_do_not_leak_started_state() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 65536);
+        for id in 1..=20u32 {
+            trace.note(id, "incoming_request", "ignored=true");
+        }
+        let log_count = fs::read_dir(root.0.join("calltrace"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("log"))
+            .count();
+        assert!(log_count <= 2, "expected <= 2 .log files, got {log_count}");
+        assert!(trace.state.lock().unwrap().started.len() <= 2);
+    }
+
+    #[test]
+    fn append_respects_max_bytes_and_preserves_0600_mode() {
+        let root = Fixture::new();
+        let max = 256;
+        let trace = CallTrace::with_limits(&root.0, 2, 5, max);
+
+        for step in 0..20 {
+            trace.note(701, "incoming_request", &format!("step={step}"));
+        }
+        let note_path = root.0.join("calltrace/701.log");
+        let note_bytes = fs::read(&note_path).unwrap();
+        assert!(!note_bytes.is_empty());
+        assert!(note_bytes.len() <= max);
+        assert!(String::from_utf8_lossy(&note_bytes).contains("step=0"));
+
+        let mut entry = CallEntry {
+            call_id: "702".into(),
+            peer: "p".into(),
+            thread_id: "t".into(),
+            call_type: "audio".into(),
+            direction: "in".into(),
+            status: "incoming".into(),
+            started_at: 0.0,
+            ended_at: None,
+            detail: String::new(),
+            request_sent: None,
+            request_detail: String::new(),
+            answered_at: None,
+            answer_source: String::new(),
+            diag: json!({}),
+            error_kind: String::new(),
+        };
+        for i in 0..20 {
+            entry.status = if i == 19 { "ended".into() } else { "incoming".into() };
+            trace.record(&entry, "incoming");
+        }
+        let record_path = root.0.join("calltrace/702.log");
+        let record_bytes = fs::read(&record_path).unwrap();
+        assert!(!record_bytes.is_empty());
+        assert!(record_bytes.len() <= max);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&note_path, &record_path] {
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+
+        for step in 0..20 {
+            trace.note_general("rest_call", &format!("step={step}"));
+        }
+        let chung_path = root.0.join("calltrace/_chung.log");
+        let chung_bytes = fs::read(&chung_path).unwrap();
+        assert!(chung_bytes.len() <= max);
+        let chung_text = String::from_utf8(chung_bytes).unwrap();
+        assert!(chung_text.contains("step=19"));
+        assert!(!chung_text.contains("step=0"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&chung_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 }

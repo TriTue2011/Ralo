@@ -92,7 +92,7 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
         (raw_msg.trim().to_owned(),None)
     };
     if message.trim().is_empty(){return bad("message rong");}
-    let ttl=match ttl(&body){Ok(v)=>v,Err(e)=>return e};
+    let ttl=match ttl(&body){Ok(0)=>receive.chat.conversation_ttl(&id).await,Ok(n)=>n,Err(e)=>return e};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
     let mentions=if kind=="group"{match chat::mentions(&message,&body["mentions"]){Ok(v)=>v,Err(e)=>return bad(e)}}else{Vec::new()};
     match receive.chat.send_text(kind,&id,&message,ttl,mentions,styles).await {
         Ok(sent)=>{
@@ -110,7 +110,7 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
     if link.is_empty(){return bad("link rong");}
     for key in ["message","title","desc","thumbnail","thumb"]{if let Err(e)=text(&body,key){return e;}}
     let recall_after=match recall::parse_after(body.get("recall_after")){Ok(v)=>v,Err(e)=>return bad(e)};
-    let ttl=match ttl(&body){Ok(v)=>v,Err(e)=>return e};
+    let ttl=match ttl(&body){Ok(0)=>receive.chat.conversation_ttl(&id).await,Ok(n)=>n,Err(e)=>return e};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
     match receive.chat.send_link(kind,&id,&body,ttl).await {
         Ok(sent)=>{let message=text(&body,"message").unwrap();
             match record_with_recall(&receive,kind,&id,sent,"text",if message.is_empty(){link}else{message},"",recall_after).await {Ok(value)=>Json(value).into_response(),Err(e)=>e}},

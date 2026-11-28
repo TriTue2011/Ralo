@@ -73,7 +73,7 @@ pub(crate) async fn request(chat: &Chat, method: Method, host: &str, path: &str,
         if let Some(enc) = encoded { url.query_pairs_mut().append_pair("params", &enc); }
         String::new()
     };
-    let (status, payload) = if matches!(method, Method::Get) || !encrypted {
+    let (status, payload) = if matches!(method, Method::Get) {
         chat.http.get_json(url, Duration::from_secs(30)).await?
     } else {
         chat.http.post_form(url, form, Duration::from_secs(30)).await?
@@ -88,5 +88,56 @@ fn scalar(value: &Value) -> String {
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
         _ => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    use axum::{Json, Router, extract::Request, routing::any};
+    use serde_json::json;
+    use super::*;
+    use crate::{
+        test_support::FakeZalo,
+        zalo::{file_async::FileAsync, http::{ZaloEndpoints, ZaloHttp}, session::Session},
+    };
+
+    #[tokio::test]
+    async fn post_unencrypted_sends_http_post_with_query_params() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let log = seen.clone();
+        let fake = FakeZalo::spawn(Router::new().route("/svc", any(move |req: Request| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push((
+                    req.method().as_str().to_owned(),
+                    req.uri().query().unwrap_or("").to_owned(),
+                ));
+                Json(json!({"error_code": 0, "data": {"ok": true}}))
+            }
+        }))).await;
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "uid": "u1", "zpw_sek": "fake-cookie", "client": "web"
+        })).unwrap();
+        let chat = Chat::new(
+            http,
+            endpoints,
+            session,
+            (30, 695),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(FileAsync::default()),
+        );
+        let params = json!({"foo": "bar", "flag": true});
+        let res = request(&chat, Method::Post, "https://chat-wpa.zalo.me", "/svc", Some(&params), false, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(res, json!({"ok": true}));
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "POST");
+        assert!(captured[0].1.contains("foo=bar"));
+        assert!(captured[0].1.contains("flag=True"));
     }
 }

@@ -12,7 +12,7 @@ use base64::{Engine as _, engine::general_purpose::{STANDARD, STANDARD_NO_PAD}};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, sync::mpsc, time::{Instant, timeout}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::mpsc, time::{Instant, timeout}};
 use tokio_tungstenite::{client_async_tls_with_config, tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig}};
 
 use super::http::{Error as HttpError, ZaloEndpoints};
@@ -258,6 +258,19 @@ pub async fn listen_with_hooks<F>(
 ) where
     F: Fn(&'static str, &str) + Send + Sync + 'static,
 {
+    listen_with_outbound(endpoints, options, events, status, None, on_state).await;
+}
+
+pub async fn listen_with_outbound<F>(
+    endpoints: ZaloEndpoints,
+    options: Options,
+    events: mpsc::Sender<Value>,
+    status: Arc<Mutex<Status>>,
+    outbound_slot: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>>,
+    on_state: F,
+) where
+    F: Fn(&'static str, &str) + Send + Sync + 'static,
+{
     status.lock().unwrap().ping_seconds = options.ping.as_secs_f64();
     let hook = StateHook { last: Mutex::new("idle"), callback: on_state };
     if options.urls.is_empty() {
@@ -269,10 +282,29 @@ pub async fn listen_with_hooks<F>(
     let mut index = 0;
     let mut duplicates = 0;
     loop {
+        if events.is_closed() {
+            status.lock().unwrap().state = "disabled";
+            hook.notify("disabled", "kenh_nhan_da_dong");
+            return;
+        }
         status.lock().unwrap().state = "connecting";
         hook.notify("connecting", "");
         let began = Instant::now();
-        let result = connection(&endpoints, &options, &options.urls[index % options.urls.len()], &events, &status, &hook).await;
+        let result = connection_with_outbound(
+            &endpoints,
+            &options,
+            &options.urls[index % options.urls.len()],
+            &events,
+            &status,
+            &hook,
+            outbound_slot.clone(),
+        )
+        .await;
+        if events.is_closed() {
+            status.lock().unwrap().state = "disabled";
+            hook.notify("disabled", "kenh_nhan_da_dong");
+            return;
+        }
         let error = result.err().unwrap_or(Error::Network);
         let err_text = error.to_string();
         { let mut state = status.lock().unwrap(); state.last_error = err_text.clone(); }
@@ -345,11 +377,84 @@ fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Value> {
     } else {
         return None;
     };
-    if matches!(cmd, 502 | 522 | 603) {
+    // 524 (đo thật 27/11 19:35, đọc nhóm trên điện thoại): {clearUnreads:[{idTo,isGroup,lastMsgId,ts,type}], seens, groupSeens, …}
+    // 504 (đo thật 28/11 07:00:30, cùng dạng 524): {clearUnreads:[{idTo,isGroup,lastMsgId,ts,type}], delivereds, seens…} — trước đây bị bỏ qua.
+    if matches!(cmd, 502 | 504 | 522 | 524 | 601 | 602 | 603 | 610 | 611 | 612) {
         payload["_ws_cmd"] = json!(cmd);
         payload["_ws_sub"] = json!(sub);
     }
     Some(payload)
+}
+
+struct OutboundGuard(Option<Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>>);
+
+impl Drop for OutboundGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            *slot.lock().unwrap() = None;
+        }
+    }
+}
+
+async fn connect_via_proxy(proxy_url: &str, target_host: &str, target_port: u16) -> Result<TcpStream, Error> {
+    let proxy = reqwest::Url::parse(proxy_url).map_err(|_| Error::Network)?;
+    if proxy.scheme() != "http" {
+        return Err(Error::Network);
+    }
+    let proxy_host = proxy.host_str().ok_or(Error::Network)?;
+    let proxy_port = proxy.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((proxy_host, proxy_port)).await.map_err(|_| Error::Network)?;
+    let mut stream = None;
+    for addr in addrs {
+        if let Ok(Ok(socket)) = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+            stream = Some(socket);
+            break;
+        }
+    }
+    let mut stream = stream.ok_or(Error::Network)?;
+    let target = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if !proxy.username().is_empty() || proxy.password().is_some() {
+        let user = percent_encoding::percent_decode_str(proxy.username())
+            .decode_utf8()
+            .map_err(|_| Error::Network)?;
+        let pass = percent_encoding::percent_decode_str(proxy.password().unwrap_or(""))
+            .decode_utf8()
+            .map_err(|_| Error::Network)?;
+        let creds = STANDARD.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {creds}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.map_err(|_| Error::Network)?;
+
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        if head.len() >= 8192 {
+            return Err(Error::Network);
+        }
+        let n = stream.read(&mut byte).await.map_err(|_| Error::Network)?;
+        if n == 0 {
+            return Err(Error::Network);
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let line_end = head.windows(2).position(|w| w == b"\r\n").ok_or(Error::Network)?;
+    let status_line = std::str::from_utf8(&head[..line_end]).map_err(|_| Error::Network)?;
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let status = parts.next().unwrap_or("");
+    if !proto.starts_with("HTTP/") || status != "200" {
+        return Err(Error::Network);
+    }
+    Ok(stream)
 }
 
 async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
@@ -359,6 +464,18 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
     events: &mpsc::Sender<Value>,
     status: &Mutex<Status>,
     hook: &StateHook<F>,
+) -> Result<(), Error> {
+    connection_with_outbound(endpoints, options, base, events, status, hook, None).await
+}
+
+async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
+    endpoints: &ZaloEndpoints,
+    options: &Options,
+    base: &str,
+    events: &mpsc::Sender<Value>,
+    status: &Mutex<Status>,
+    hook: &StateHook<F>,
+    outbound_slot: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>>,
 ) -> Result<(), Error> {
     let mut url = endpoints.ws_url(base).map_err(|_| Error::Target)?;
     let has_type = url.query_pairs().any(|(k, _)| k == "zpw_type");
@@ -374,10 +491,20 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
     let connect = async {
         let addresses = endpoints.ws_addresses(url.as_str()).await.map_err(|error| if error == HttpError::BlockedUrl { Error::Target } else { Error::Network })?;
         // Dùng đúng địa chỉ vừa kiểm; TLS vẫn xác minh hostname từ request.
-        let mut stream = None;
-        for address in addresses {
-            if let Ok(socket) = TcpStream::connect(address).await { stream = Some(socket); break; }
-        }
+        let stream = if let Some(proxy_url) = endpoints.active_proxy() {
+            let target_host = url.host_str().ok_or(Error::Target)?;
+            let target_port = url.port_or_known_default().ok_or(Error::Target)?;
+            connect_via_proxy(&proxy_url, target_host, target_port).await?
+        } else {
+            let mut socket = None;
+            for address in addresses {
+                if let Ok(Ok(connected)) = timeout(Duration::from_secs(3), TcpStream::connect(address)).await {
+                    socket = Some(connected);
+                    break;
+                }
+            }
+            socket.ok_or(Error::Network)?
+        };
         let mut request = url.as_str().into_client_request().map_err(|_| Error::Target)?;
         for (name, value) in [("Origin", "https://chat.zalo.me"), ("Cookie", options.cookie.as_str()),
             ("User-Agent", options.user_agent.as_str()), ("Accept-Language", "vi"), ("Cache-Control", "no-cache"), ("Pragma", "no-cache")] {
@@ -385,7 +512,7 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
                 value.parse().map_err(|_| Error::Target)?);
         }
         let config = WebSocketConfig { max_message_size: Some(MAX_PAYLOAD), max_frame_size: Some(MAX_PAYLOAD), ..WebSocketConfig::default() };
-        client_async_tls_with_config(request, stream.ok_or(Error::Network)?, Some(config), None).await.map_err(|_| Error::Network)
+        client_async_tls_with_config(request, stream, Some(config), None).await.map_err(|_| Error::Network)
     };
     let (mut socket, _) = timeout(Duration::from_secs(10), connect).await.map_err(|_| Error::Network)??;
     {
@@ -394,6 +521,8 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
         state.last_rx = Some(now);
         state.last_pong = Some(now);
     }
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let _outbound_guard = OutboundGuard(outbound_slot.clone());
     let mut key: Option<Vec<u8>> = None;
     let hello_deadline = Instant::now() + options.hello;
     let mut last_pong = Instant::now();
@@ -402,6 +531,9 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(hello_deadline), if key.is_none() => return Err(Error::HelloTimeout),
+            Some(frame) = out_rx.recv(), if key.is_some() => {
+                socket.send(Message::Binary(frame)).await.map_err(|_| Error::Network)?;
+            }
             _ = heartbeat.tick() => {
                 if key.is_some() {
                     if last_pong.elapsed() > options.ping * 3 { return Err(Error::PongTimeout); }
@@ -445,6 +577,12 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
                         if !matches!(cmd, 1 | 2 | 501 | 521 | 551) {
                             let khoa: Vec<&str> = body.as_object().map(|o| o.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
                             eprintln!("[ws] goi cmd={cmd} sub={sub} khoa={khoa:?} co={}", body.to_string().len());
+                            // Gói CHƯA xử lý (620/621…): giải mã và ghi CẤU TRÚC (tên trường, act, số phần tử) — không ghi giá trị/nội dung.
+                            if !matches!(cmd, 501 | 502 | 504 | 521 | 522 | 524 | 551 | 601 | 602 | 603 | 610 | 611 | 612) {   // chỉ gói LẠ; đo 27/11: hình nền điện thoại KHÔNG đồng bộ (4 lần đổi, 0 gói liên quan)
+                                if let Ok(decoded) = decode(&body, key.as_deref()) {
+                                    eprintln!("[ws] cau_truc cmd={cmd} {}", cau_truc(&decoded, 0));
+                                }
+                            }
                         }
                         if cmd == 3000 {
                             status.lock().unwrap().last_close = Some(CloseInfo { code: 3000, reason: "cmd_3000".into(), at: now });
@@ -458,6 +596,10 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
                             let decoded = b64(body["key"].as_str().ok_or(Error::Key)?)?;
                             if !matches!(decoded.len(), 16 | 24 | 32) { return Err(Error::Key); }
                             key = Some(decoded);
+                            if let Some(slot) = &outbound_slot {
+                                *slot.lock().unwrap() = Some(out_tx.clone());
+                            }
+                            last_pong = Instant::now();
                             {
                                 let mut state = status.lock().unwrap();
                                 state.state = "connected";
@@ -468,7 +610,7 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
                                 state.kicked = false;
                             }
                             hook.notify("connected", "");
-                        } else if matches!(cmd, 501 | 502 | 521 | 522 | 551 | 601 | 603 | 612) {
+                        } else if matches!(cmd, 501 | 502 | 504 | 521 | 522 | 524 | 551 | 601 | 602 | 603 | 610 | 611 | 612) {
                             match decode(&body, key.as_deref()) {
                                 Ok(decoded) => {
                                     if let Some(payload) = ws_event_payload(cmd, sub, &decoded) {
@@ -493,6 +635,22 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
                 }
             }
         }
+    }
+}
+
+/// Mô tả cấu trúc JSON để chẩn đoán: tên khoá + kiểu; chuỗi chỉ ghi khi là trường loại hành động (act, act_type, type, cmd, …) và ngắn.
+pub(crate) fn cau_truc(v: &Value, sau: usize) -> String {
+    const LOAI: [&str; 8] = ["act", "act_type", "action", "type", "cmd", "event", "msgType", "actType"];
+    if sau > 3 { return "…".into(); }
+    match v {
+        Value::Object(o) => format!("{{{}}}", o.iter().take(14).map(|(k, x)| match x {
+            Value::String(t) if LOAI.contains(&k.as_str()) && t.len() <= 32 => format!("{k}={t:?}"),
+            Value::String(t) if t.trim_start().starts_with('{') || t.trim_start().starts_with('[') =>
+                serde_json::from_str::<Value>(t).map(|j| format!("{k}:json{}", cau_truc(&j, sau + 1))).unwrap_or_else(|_| format!("{k}:str")),
+            _ => format!("{k}:{}", cau_truc(x, sau + 1)),
+        }).collect::<Vec<_>>().join(",")),
+        Value::Array(a) => format!("[{}×{}]", a.len(), a.first().map(|x| cau_truc(x, sau + 1)).unwrap_or_default()),
+        Value::String(_) => "str".into(), Value::Number(_) => "num".into(), Value::Bool(_) => "bool".into(), Value::Null => "null".into(),
     }
 }
 

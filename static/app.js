@@ -12,6 +12,8 @@ let detailCall = null; // the call shown in the detail view (may be
 // an active call reloaded from /api/calls, not started here)
 let ending = false; // an End request is in flight — ignore taps.
 let calling = false; // a call request is in flight — ignore taps:
+let callReqInFlight = false;
+let recStarting = false;
 // without this, a double tap on "Gọi" fires two concurrent
 // /api/call/request calls (different callIds — epoch seconds plus
 // the server's monotonic guard), so the peer's phone gets TWO
@@ -53,8 +55,83 @@ function scheduleStaleRefresh() {
   clearStaleRefresh();
   staleRefreshTimer = setTimeout(() => {
     staleRefreshTimer = null;
-    loadMain();
+    loadMain(false, true);
   }, 3000);
+}
+
+// -- desktop modal fallback (WKWebView blocks window.confirm / prompt) ---
+let desktopPlatform = "";
+function _uiModalDialog(msg, isPrompt, defVal) {
+  return new Promise((resolve) => {
+    const ov = document.createElement("div");
+    ov.className = "modal-overlay";
+    ov.style.display = "flex";
+    ov.setAttribute("role", "dialog");
+    ov.setAttribute("aria-modal", "true");
+    const box = document.createElement("div");
+    box.className = "modal-box";
+    const textEl = document.createElement("div");
+    textEl.className = "modal-sub";
+    textEl.style.whiteSpace = "pre-wrap";
+    textEl.textContent = String(msg == null ? "" : msg);
+    box.appendChild(textEl);
+    let inp = null;
+    if (isPrompt) {
+      inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "modal-select";
+      inp.value = defVal == null ? "" : String(defVal);
+      box.appendChild(inp);
+    }
+    const row = document.createElement("div");
+    row.className = "modal-row";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn btn-secondary";
+    cancel.textContent = "Hủy";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.className = "btn btn-primary";
+    ok.textContent = "OK";
+    row.appendChild(cancel);
+    row.appendChild(ok);
+    box.appendChild(row);
+    ov.appendChild(box);
+    document.body.appendChild(ov);
+
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKey);
+      if (ov.remove) ov.remove();
+      else if (ov.parentNode) ov.parentNode.removeChild(ov);
+      resolve(val);
+    };
+    const onKey = (e) => {
+      if (!e) return;
+      if (e.key === "Escape") {
+        if (e.preventDefault) e.preventDefault();
+        finish(isPrompt ? null : false);
+      } else if (e.key === "Enter" && e.target !== cancel) {
+        if (e.preventDefault) e.preventDefault();
+        finish(isPrompt ? inp.value : true);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    cancel.onclick = () => finish(isPrompt ? null : false);
+    ok.onclick = () => finish(isPrompt ? inp.value : true);
+    if (inp) inp.focus();
+    else ok.focus();
+  });
+}
+function uiConfirm(msg) {
+  if (desktopPlatform !== "macos") return Promise.resolve(window.confirm(msg));
+  return _uiModalDialog(msg, false, "");
+}
+function uiPrompt(msg, defVal = "") {
+  if (desktopPlatform !== "macos") return Promise.resolve(window.prompt(msg, defVal));
+  return _uiModalDialog(msg, true, defVal);
 }
 
 // -- views ---------------------------------------------------------------
@@ -67,7 +144,15 @@ function scheduleStaleRefresh() {
 // trang QR dù phiên vẫn còn (lỗi 2026-11-05).
 const VIEWS = ["view-loading", "view-login", "view-main", "view-calls", "view-call",
                "view-chat", "view-webhooks", "view-services", "view-devices", "view-account", "view-polls"];
+let currentView = "";
 function show(view) {
+  currentView = view;
+  if (view !== "view-login" && typeof stopQrPoll === "function") stopQrPoll();
+  if (view === "view-login") {
+    clearStaleRefresh();
+    if (typeof stopInboxTimer === "function") stopInboxTimer();
+    if (typeof stopChatPoll === "function") stopChatPoll();
+  }
   VIEWS.forEach((v) => { $(v).style.display = (v === view ? "" : "none"); });
   // No contacts to search before login — hide the search box there.
   $("search").style.display =
@@ -116,7 +201,29 @@ async function apiForm(path, form, timeoutMs = API_FORM_TIMEOUT_MS) {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const r = await fetch(path, { method: "POST", body: form, signal: ctrl.signal });
-    return r.json();
+    if (r.status === 401) {
+      window.location.href = (window.__zIng || "") + "/login";
+      throw new Error("chua_dang_nhap_app");
+    }
+    if (typeof r.text === "function") {
+      const txt = await r.text();
+      if (!txt) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return {};
+      }
+      try {
+        return JSON.parse(txt);
+      } catch (err) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        throw new Error("Máy chủ trả về dữ liệu không hợp lệ");
+      }
+    }
+    try {
+      return await r.json();
+    } catch (err) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      throw new Error("Máy chủ trả về dữ liệu không hợp lệ");
+    }
   } catch (e) {
     if (e && e.name === "AbortError") {
       throw new Error("hết thời gian chờ " + Math.round(timeoutMs / 1000)
@@ -219,7 +326,7 @@ function allRows() {
   const g = (contacts.groups.rows || []).map((r) => ({ ...r, type: "group" }));
   return { f, g, all: f.concat(g) };
 }
-const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Ralo", "Nhóm Ralo"]);
+const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Ralo", "Nhóm Ralo", "Thành viên nhóm"]);
 function isRealName(v, id) {
   const s = String(v == null ? "" : v).trim();
   return !!s && s !== String(id || "") && !NAME_PLACEHOLDERS.has(s);
@@ -235,8 +342,13 @@ function displayName(c) {
   const rows = type === "group" ? (contacts.groups.rows || []) : allRows().all;
   const hit = tid ? rows.find((r) => String(r.id) === tid) : null;
   if (hit && isRealName(hit.name, tid)) return String(hit.name).trim();
+  if (typeof currentThread !== "undefined" && currentThread && currentThread.type === "group" && Array.isArray(currentThread.top_members)) {
+    const gm = currentThread.top_members.find((m) => m && String(m.id) === tid);
+    if (gm && isRealName(gm.name, tid)) return String(gm.name).trim();
+  }
   if (isRealName(c.name, tid)) return String(c.name).trim();
   if (isRealName(c.sender_name, tid)) return String(c.sender_name).trim();
+  if (c.inGroup) return "Thành viên nhóm";
   const stranger = Boolean(c.stranger || c.contact_status === "stranger");
   return placeholderName(type, stranger);
 }
@@ -383,6 +495,9 @@ function startInboxTimer() {
     inboxTimer = setInterval(refreshInboxSummary, 6000);
     refreshInboxSummary();
   }
+}
+function stopInboxTimer() {
+  if (inboxTimer) { clearInterval(inboxTimer); inboxTimer = null; }
 }
 
 // -- trang thai kenh sync o chan khung chat ---------------------------
@@ -534,7 +649,7 @@ function updateContactsMeta(data) {
   el.className = "contacts-meta";
 }
 
-async function loadMain(force) {
+async function loadMain(force, background) {
   clearStaleRefresh();
   // Quyết định view theo phiên TRƯỚC khi vẽ view chính: chỉ khi
   // /api/status trả về mới biết đã đăng nhập hay chưa. Trong lúc
@@ -546,12 +661,23 @@ async function loadMain(force) {
   try {
     st = await api("/api/status");
   } catch (e) {
-    $("loading-text").textContent =
-      "Không kết nối được máy chủ. Thử tải lại trang.";
-    show("view-loading");
-    stopCallsTimers();
+    const onMainOrLoading = $("view-main").style.display !== "none" || $("view-loading").style.display !== "none";
+    if (!background || onMainOrLoading) {
+      $("loading-text").textContent =
+        "Không kết nối được máy chủ. Thử tải lại trang.";
+      show("view-loading");
+      stopCallsTimers();
+      stopInboxTimer();
+    }
     return;
   }
+  try {
+    const ar = await fetch("/api/app/status");
+    if (ar && ar.ok) {
+      const s = await ar.json();
+      desktopPlatform = s && s.desktop ? s.desktop : "";
+    }
+  } catch (e) { /* giu desktopPlatform hien tai */ }
   $("who").textContent = st.login
     ? ("Đã đăng nhập: " + (st.phonenum || "tài khoản Ralo")) : "Chưa đăng nhập";
   // Chan khung chat phan anh dung trang thai sync that tu /api/status
@@ -575,35 +701,43 @@ async function loadMain(force) {
     }
     show("view-login");
     stopCallsTimers();
+    stopInboxTimer();
     return;
   }
   // force=true only from an intentional "Tải lại" tap: the server
   // skips the TTL then, but still honours the 429 backoff. Every
   // other loadMain() call (tab switch, back from a call, end call)
   // is a plain load and is served from the server cache in TTL.
-  const data = await api("/api/contacts" + (force ? "?force=1" : ""));
   const err = $("contacts-error");
-  if (data.error) {
-    // 429 with no cache to serve: a dry error, but with the wait
-    // stated and the reload button locked until it passes.
-    if (data.retry_after_seconds) setContactsBackoff(data.retry_after_seconds);
-    err.hidden = false;
-    $("contacts-error-text").textContent = "Lỗi tải danh bạ: " + data.error;
-    updateContactsMeta(null);
-  } else {
-    // A 429 WITH cache still returns rows (source cache-after-429):
-    // show the list, not an error — plus the wait, in the meta line.
-    if (data.rate_limited && data.retry_after_seconds) {
-      setContactsBackoff(data.retry_after_seconds);
+  try {
+    const data = await api("/api/contacts" + (force ? "?force=1" : ""));
+    if (data.error) {
+      // 429 with no cache to serve: a dry error, but with the wait
+      // stated and the reload button locked until it passes.
+      if (data.retry_after_seconds) setContactsBackoff(data.retry_after_seconds);
+      err.hidden = false;
+      $("contacts-error-text").textContent = "Lỗi tải danh bạ: " + data.error;
+      updateContactsMeta(null);
+    } else {
+      // A 429 WITH cache still returns rows (source cache-after-429):
+      // show the list, not an error — plus the wait, in the meta line.
+      if (data.rate_limited && data.retry_after_seconds) {
+        setContactsBackoff(data.retry_after_seconds);
+      }
+      err.hidden = true;
+      contacts = data;
+      updateContactsMeta(data);
+      // Stale-while-revalidate: danh bạ cũ vừa hiện ngay; hẹn tải
+      // lại sau 3 giây để lấy bản mới mà lần làm mới nền vừa ghi
+      // vào cache (xem scheduleStaleRefresh). Không hẹn khi dữ liệu
+      // đã tươi / còn trong TTL — chỉ khi stale mới cần lần tải nữa.
+      if (data.stale) scheduleStaleRefresh();
     }
-    err.hidden = true;
-    contacts = data;
-    updateContactsMeta(data);
-    // Stale-while-revalidate: danh bạ cũ vừa hiện ngay; hẹn tải
-    // lại sau 3 giây để lấy bản mới mà lần làm mới nền vừa ghi
-    // vào cache (xem scheduleStaleRefresh). Không hẹn khi dữ liệu
-    // đã tươi / còn trong TTL — chỉ khi stale mới cần lần tải nữa.
-    if (data.stale) scheduleStaleRefresh();
+  } catch (e) {
+    if (e && e.message === "chua_dang_nhap_app") return;
+    err.hidden = false;
+    $("contacts-error-text").textContent = "Lỗi tải danh bạ: " + (e && e.message ? e.message : e);
+    updateContactsMeta(null);
   }
   updateReloadButton();
   renderList();
@@ -611,7 +745,8 @@ async function loadMain(force) {
   await loadCalls();
   startCallsTimers();
   startInboxTimer();
-  show("view-main");
+  const onMainOrLoading = $("view-main").style.display !== "none" || $("view-loading").style.display !== "none";
+  if (!background || onMainOrLoading) show("view-main");
 }
 
 // -- services: the 96 addon services, grouped, acting on the
@@ -915,7 +1050,7 @@ function svcSpecialForm(s, cat) {
     const b = svcMk("button", "btn " + (danger ? "btn-danger-outline" : "btn-secondary") + " svc-run", text);
     b.type = "button";
     b.onclick = async () => {
-      if (confirmText && !window.confirm(confirmText)) return;
+      if (confirmText && !(await uiConfirm(confirmText))) return;
       b.disabled = true;
       try { await fn(); } catch (e) { svcResult("Lỗi: " + (e.message || e), false); } finally { b.disabled = false; }
     };
@@ -1061,8 +1196,8 @@ async function runSvc(s, inputs, btn) {
     svcResult("Chọn một thread trước (ở ô Thread thao tác).", false);
     return;
   }
-  if (s.danger && !window.confirm(
-      "Thao tác “" + s.label + "” không hoàn tác được. Chạy tiếp?")) {
+  if (s.danger && !(await uiConfirm(
+      "Thao tác “" + s.label + "” không hoàn tác được. Chạy tiếp?"))) {
     return;
   }
   const body = {};
@@ -1289,8 +1424,10 @@ function historyRow(c) {
 }
 
 async function loadCalls() {
+  let updated = false;
   try {
-    callsData = await api("/api/calls");
+    const next = await api("/api/calls");
+    if (next && Array.isArray(next.calls)) { callsData = next; updated = true; }
   } catch (e) { /* keep the last good data; the rail stays as-is */ }
   renderCalls();
   // The live call ended somewhere else (ring timeout on the server,
@@ -1301,15 +1438,19 @@ async function loadCalls() {
   // viewing a history entry's detail (detailCall without
   // currentCall) must stay put, and the view only switches when
   // the call view is actually visible.
-  if (currentCall && !callsData.active) {
+  if (updated && !callReqInFlight && currentCall && !callsData.active) {
     const gone = !callsData.calls.some((c) =>
       String(c.call_id) === String(currentCall.callId)
       && (c.status === "sent" || c.status === "answered"));
     if (gone) {
       currentCall = null;
       detailCall = null;
+      stopCallMedia();
       if ($("view-call").style.display !== "none") show("view-main");
     }
+  }
+  if ($("view-call").style.display !== "none" && (currentCall || detailCall)) {
+    renderCallDetail();
   }
 }
 
@@ -1341,8 +1482,23 @@ function chatThreadParam() {
   return "?type=" + (currentThread.type === "group" ? "group" : "user");
 }
 
+let threadSeq = 0;
+const _localPhotoUrls = new Set();
+function revokeLocalPhotoUrls() {
+  if (typeof URL !== "undefined" && URL.revokeObjectURL) {
+    for (const u of _localPhotoUrls) {
+      try { URL.revokeObjectURL(u); } catch (e) {}
+    }
+  }
+  _localPhotoUrls.clear();
+}
 function openThread(row) {
+  threadSeq++;
   currentThread = row;
+  _rendered = [];
+  _threadFiles = {};
+  $("chat-history").innerHTML = "";
+  revokeLocalPhotoUrls();
   const av = $("chat-avatar");
   av.className = "avatar " + tintFor(row.id);
   av.textContent = initials(row.name, row.id);
@@ -1352,9 +1508,11 @@ function openThread(row) {
   // Member count: only show when known (>0). The group rows' member
   // list can be empty while the real count is not (topMember is
   // partial) — showing "0 thanh vien" would be wrong.
+  const memberCount = row.type === "group"
+    ? ((typeof row.member_count === "number") ? row.member_count : (row.members ? row.members.length : 0))
+    : 0;
   $("chat-members").textContent =
-    (row.type === "group" && row.members && row.members.length > 0)
-      ? (" · " + row.members.length + " thành viên") : "";
+    memberCount > 0 ? (" · " + memberCount + " thành viên") : "";
   $("chat-input").value = "";
   setReplyTo(null);                              // doi cuoc tro chuyen: bo tra loi dang cho
   chatLastTime = 0;
@@ -1381,23 +1539,33 @@ async function pollChatOnce() {
     return;
   }
   if (chatPollBusy) return;
+  const target = currentThread;
+  const curSeq = () => (typeof threadSeq === "number" ? threadSeq : 0);
+  const seq = curSeq();
+  const param = "?type=" + (target.type === "group" ? "group" : "user");
   chatPollBusy = true;
   try {
     // after = moc moi nhat - 1 giay: tin den cung giay voi tin
     // moi nhat da ve van khong lot (dedup theo id o duoi lo
     // trung lap).
-    const data = await api("/api/thread/" + encodeURIComponent(currentThread.id)
-      + "/updates" + chatThreadParam() + "&after=" + Math.max(0, chatLastTime - 1));
+    const data = await api("/api/thread/" + encodeURIComponent(target.id)
+      + "/updates" + param + "&after=" + Math.max(0, chatLastTime - 1));
+    if (seq !== curSeq()) return;
     if (data.error || !data.messages || !data.messages.length) return;
-    const cur = chatRenderedMessages();
-    const seen = new Set(cur.map((m) => String(m.id || m.client_id || "")));
-    const fresh = data.messages.filter(
+    let cur = chatRenderedMessages();
+    let seen = new Set(cur.map((m) => String(m.id || m.client_id || "")));
+    let fresh = data.messages.filter(
       (m) => !seen.has(String(m.id || m.client_id || "")));
     if (fresh.length) {
       // File moi den co the da tai xong o server: lay lai
       // trang thai file truoc khi ve de nut Tai xuong hien dung.
-      await refreshThreadFiles();
-      renderMessages([...cur, ...fresh]);
+      await refreshThreadFiles(seq, target);
+      if (seq !== curSeq()) return;
+      cur = chatRenderedMessages();
+      seen = new Set(cur.map((m) => String(m.id || m.client_id || "")));
+      fresh = data.messages.filter(
+        (m) => !seen.has(String(m.id || m.client_id || "")));
+      if (fresh.length) renderMessages([...cur, ...fresh]);
     }
   } catch (e) { /* tick sau thu lai; khong bao gio pha khung chat */ }
   finally { chatPollBusy = false; }
@@ -1414,6 +1582,7 @@ function startChatPoll() {
 // va tin cua thread dang mo (the Tele: «tin moi co ngay khi mo man hinh»).
 function resumeRefresh() {
   try {
+    if (typeof currentView === "string" && (currentView === "view-login" || currentView === "view-loading")) return;
     if (typeof refreshInboxSummary === "function") refreshInboxSummary();
     if (typeof loadCalls === "function" && callsTimer) loadCalls();
     if (currentThread && $("view-chat").style.display !== "none") pollChatOnce();
@@ -1446,12 +1615,15 @@ function fileDownloadUrl(m) {
 function fileRecord(m) {
   return (m && m.id && _threadFiles[String(m.id)]) || null;
 }
-async function refreshThreadFiles() {
-  if (!currentThread) return;
+async function refreshThreadFiles(expectedSeq, expectedTarget) {
+  const target = expectedTarget || currentThread;
+  const seq = expectedSeq !== undefined ? expectedSeq : threadSeq;
+  if (!target) return;
   try {
     const data = await api("/api/file/list?thread_type="
-      + (currentThread.type === "group" ? "group" : "user")
-      + "&thread_id=" + encodeURIComponent(currentThread.id));
+      + (target.type === "group" ? "group" : "user")
+      + "&thread_id=" + encodeURIComponent(target.id));
+    if (seq !== threadSeq) return;
     const map = {};
     for (const f of (data.files || [])) map[String(f.msg_id)] = f;
     _threadFiles = map;
@@ -1505,11 +1677,13 @@ function openForwardDialog(m) {
     const row = document.createElement("div");
     row.className = "modal-row";
     const send = document.createElement("button");
-    send.className = "btn-primary";
+    send.type = "button";
+    send.className = "btn btn-primary";
     send.textContent = "Gửi";
     send.onclick = () => submitForward();
     const cancel = document.createElement("button");
-    cancel.className = "btn-secondary";
+    cancel.type = "button";
+    cancel.className = "btn btn-secondary";
     cancel.textContent = "Hủy";
     cancel.onclick = () => { ov.style.display = "none"; };
     row.appendChild(send);
@@ -1685,7 +1859,61 @@ function drawPollCard(card, gid, poll) {
   card.appendChild(btn);
 }
 
+function msgRichness(m) {
+  if (!m) return -1;
+  let s = 0;
+  if (m.recalled) s += 120;
+  if (m.localUrl) s += 110;
+  const c = m.raw && m.raw.content;
+  if (m.file_url || (c && typeof c === "object" && (c.href || c.hd))) s += 100;
+  if (m.thumb_url || (c && typeof c === "object" && c.thumb)) s += 40;
+  if (c && typeof c === "object") s += 30;
+  if (m.raw && (m.raw.extraData || m.raw.actionId || m.raw.cmd)) s += 20;
+  if (m.direction === "out" || m.sender_id === "me") s += 10;
+  return s;
+}
+function dedupMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  if (messages.length < 2) return messages;
+  const seen = new Set();
+  let hasDup = false;
+  for (const m of messages) {
+    if (!m) continue;
+    const key = m.kind === "system" ? String(m.id || "") : String(m.id || m.client_id || "");
+    if (!key) continue;
+    if (seen.has(key)) { hasDup = true; break; }
+    seen.add(key);
+  }
+  if (!hasDup) return messages;
+  const out = [];
+  const byId = new Map();
+  for (const m of messages) {
+    if (!m) continue;
+    const key = m.kind === "system" ? String(m.id || "") : String(m.id || m.client_id || "");
+    if (!key) { out.push(m); continue; }
+    const idx = byId.get(key);
+    if (idx === undefined) {
+      byId.set(key, out.length);
+      out.push(m);
+    } else {
+      const prev = out[idx];
+      if (m.recalled || (!prev.recalled && msgRichness(m) > msgRichness(prev))) {
+        const winner = Object.assign({}, m);
+        if (!winner.localUrl && prev.localUrl) winner.localUrl = prev.localUrl;
+        if (!winner.recalled) {
+          if (!winner.file_url && prev.file_url) winner.file_url = prev.file_url;
+          if (!winner.thumb_url && prev.thumb_url) winner.thumb_url = prev.thumb_url;
+        }
+        out[idx] = winner;
+      } else if (!prev.localUrl && m.localUrl) {
+        out[idx] = Object.assign({}, prev, { localUrl: m.localUrl });
+      }
+    }
+  }
+  return out;
+}
 function renderMessages(messages) {
+  messages = dedupMessages(messages);
   const box = $("chat-history");
   box.innerHTML = "";
   const lastPoll = lastPollEventIndexes(messages);
@@ -1709,7 +1937,7 @@ function renderMessages(messages) {
     if (!out && currentThread.type === "group" && (Boolean(m.sender_name) || Boolean(m.sender_id))) {
       const who = document.createElement("div");
       who.className = "bubble-who";
-      who.textContent = displayName({ id: m.sender_id, name: m.sender_name, type: "user" });
+      who.textContent = displayName({ id: m.sender_id, name: m.sender_name, type: "user", inGroup: true });
       div.appendChild(who);
     }
     const rec = fileRecord(m);
@@ -1745,8 +1973,41 @@ function renderMessages(messages) {
       if (rec && rec.status === "downloaded") {
         const a = document.createElement("a");
         a.className = "btn-text";
-        a.href = fileDownloadUrl(m);
+        const dlUrl = fileDownloadUrl(m);
+        a.href = dlUrl;
         a.textContent = "Tải xuống";
+        a.onclick = async (e) => {
+          if (e && e.preventDefault) e.preventDefault();
+          const notice = $("chat-notice");
+          try {
+            const r = await fetch(dlUrl);
+            if (!r.ok) {
+              let msg = "HTTP " + r.status;
+              try {
+                const d = await r.json();
+                if (d && d.error) msg = d.error;
+              } catch (err) {}
+              notice.hidden = false;
+              notice.textContent = "Tải xuống lỗi: " + msg;
+              return;
+            }
+            const blob = await r.blob();
+            const blobUrl = URL.createObjectURL(blob);
+            const tmp = document.createElement("a");
+            tmp.href = blobUrl;
+            tmp.download = m.file_name || m.text || "file";
+            tmp.style.display = "none";
+            document.body.appendChild(tmp);
+            tmp.click();
+            if (tmp.remove) tmp.remove();
+            setTimeout(() => {
+              try { URL.revokeObjectURL(blobUrl); } catch (err) {}
+            }, 10000);
+          } catch (err) {
+            notice.hidden = false;
+            notice.textContent = "Tải xuống lỗi: " + (err && err.message ? err.message : err);
+          }
+        };
         actions.appendChild(a);
         const fwd = document.createElement("button");
         fwd.className = "btn-text";
@@ -1803,26 +2064,30 @@ function renderMessages(messages) {
 }
 
 async function loadThreadHistory() {
-  if (!currentThread) return;
+  const target = currentThread;
+  if (!target) return;
+  const seq = threadSeq;
+  const param = "?type=" + (target.type === "group" ? "group" : "user");
   const notice = $("chat-notice");
   // Mo thread: lay lai trang thai sync that de chan khung chat
   // khong giu cau cu tu luc load trang (kenh co the vua mo
   // duoc nho vong retry nen / nut "Thu ket noi lai").
   try {
     const st = await api("/api/status");
+    if (seq !== threadSeq) return;
     updateSyncNote(st.sync);
-  } catch (e) { /* giu cau hien tai; lich su van tai ben duoi */ }
+  } catch (e) { if (seq !== threadSeq) return; /* giu cau hien tai; lich su van tai ben duoi */ }
   try {
-    const data = await api("/api/thread/" + encodeURIComponent(currentThread.id)
-      + "/history" + chatThreadParam() + "&count=50");
+    const data = await api("/api/thread/" + encodeURIComponent(target.id)
+      + "/history" + param + "&count=50");
+    if (seq !== threadSeq) return;
     if (data.error) {
       notice.hidden = false;
       notice.textContent = "Lỗi tải lịch sử: " + data.error;
       renderMessages([]);
       return;
     }
-    if (_lastSendError && currentThread
-        && String(_lastSendError.threadId) === String(currentThread.id)) {
+    if (_lastSendError && String(_lastSendError.threadId) === String(target.id)) {
       // Loi gui vua hien o chinh thread nay thang thong bao lich
       // su: mo lai thread khong duoc xoa banner loi (loi cam
       // 07/11 — user gui anh loi, mo lai doan chat de goi thi
@@ -1837,7 +2102,9 @@ async function loadThreadHistory() {
     }
     // File cua thread (de bong bong file hien nut Tai xuong /
     // Chuyen tiep): lay truoc khi ve lan dau.
-    await refreshThreadFiles();
+    await refreshThreadFiles(seq, target);
+    if (seq !== threadSeq) return;
+    revokeLocalPhotoUrls();
     renderMessages(data.messages || []);
     // Mo thread = da doc: server da xoa unread; cap nhat lai huy
     // hieu o thread list (khong doi lan refresh 15 giay).
@@ -1846,11 +2113,12 @@ async function loadThreadHistory() {
     const ids = (data.messages || [])
       .map((m) => m.id).filter((id) => id && id !== "me");
     if (ids.length) {
-      api("/api/thread/" + encodeURIComponent(currentThread.id) + "/seen",
-        "POST", { type: currentThread.type === "group" ? "group" : "user", msg_ids: ids })
+      api("/api/thread/" + encodeURIComponent(target.id) + "/seen",
+        "POST", { type: target.type === "group" ? "group" : "user", msg_ids: ids })
         .catch(() => {});
     }
   } catch (e) {
+    if (seq !== threadSeq) return;
     notice.hidden = false;
     notice.textContent = "Lỗi tải lịch sử: " + (e && e.message ? e.message : e);
     renderMessages([]);
@@ -1916,24 +2184,40 @@ function setReplyTo(m) {
   $("chat-input").focus();
 }
 function threadParams() { return { thread_id: String(currentThread.id), type: currentThread.type === "group" ? "group" : "user" }; }
-async function sendReply(text, input) {
+async function sendReply(text, input, targetArg) {
+  const target = targetArg || (currentThread ? { id: currentThread.id, type: currentThread.type } : null);
+  if (!target) return;
   const m = _replyTo, raw = msgRaw(m);
-  const r = await api("/api/svc/quote_message", "POST", Object.assign(threadParams(), {
-    text: text, msg_id: String(m.id), qmsg_owner: String(raw.uidFrom || m.sender_id), qmsg_cli_id: String(raw.cliMsgId),
-    qmsg_type: 1, qmsg_ts: Number(raw.ts || 0) || 0, qmsg: String(m.text || ""),
-  }));
-  if (r && r.error) {
-    $("chat-notice").hidden = false;
-    $("chat-notice").textContent = "Lỗi trả lời: " + r.error;
-    input.value = text;
-    return;
+  const params = { thread_id: String(target.id), type: target.type === "group" ? "group" : "user" };
+  try {
+    const r = await api("/api/svc/quote_message", "POST", Object.assign(params, {
+      text: text, msg_id: String(m.id), qmsg_owner: String(raw.uidFrom || m.sender_id), qmsg_cli_id: String(raw.cliMsgId),
+      qmsg_type: 1, qmsg_ts: Number(raw.ts || 0) || 0, qmsg: String(m.text || ""),
+    }));
+    const sameThread = Boolean(currentThread && String(currentThread.id) === String(target.id));
+    if (r && r.error) {
+      if (sameThread) {
+        $("chat-notice").hidden = false;
+        $("chat-notice").textContent = "Lỗi trả lời: " + r.error;
+        input.value = text;
+      }
+      return;
+    }
+    if (sameThread) {
+      setReplyTo(null);
+      $("chat-notice").hidden = true;
+      await loadThreadHistory();
+    }
+  } catch (e) {
+    if (currentThread && String(currentThread.id) === String(target.id)) {
+      $("chat-notice").hidden = false;
+      $("chat-notice").textContent = "Lỗi trả lời: " + (e && e.message ? e.message : e);
+      input.value = text;
+    }
   }
-  setReplyTo(null);
-  $("chat-notice").hidden = true;
-  await loadThreadHistory();
 }
 async function undoMessage(m) {
-  if (!currentThread || !confirm("Thu hồi tin này? Người nhận sẽ thấy tin đã bị thu hồi.")) return;
+  if (!currentThread || !(await uiConfirm("Thu hồi tin này? Người nhận sẽ thấy tin đã bị thu hồi."))) return;
   const raw = msgRaw(m);
   const r = await api("/api/svc/undo_message", "POST", Object.assign(threadParams(), { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId) }));
   if (r && r.error) {
@@ -1984,27 +2268,43 @@ function decorateBubbles(messages) {
 
 async function sendChatText() {
   if (!currentThread) return;
+  const target = { id: currentThread.id, type: currentThread.type };
   const input = $("chat-input");
   const text = input.value.trim();
   if (!text) return;
   input.value = "";
-  if (_replyTo) return sendReply(text, input);                                // dang tra loi mot tin: gui kieu quote
-  const r = await api("/api/thread/" + encodeURIComponent(currentThread.id) + "/send",
-    "POST", { type: currentThread.type === "group" ? "group" : "user", message: text });
-  if (r.error) {
-    $("chat-notice").hidden = false;
-    $("chat-notice").textContent = "Lỗi gửi tin: " + r.error;
-    _setSendError("Lỗi gửi tin: " + r.error);
-    input.value = text;
-    return;
-  }
-  // The message just sent shows at once (local echo from the server).
-  if (r.message) {
-    _setSendError(null);
-    const box = $("chat-history");
-    const cur = Array.from(box.querySelectorAll(".bubble")).length;
-    if (cur === 0) $("chat-empty").hidden = true;
-    renderMessages([...chatRenderedMessages(), r.message]);
+  if (_replyTo) return sendReply(text, input, target);                                // dang tra loi mot tin: gui kieu quote
+  try {
+    const r = await api("/api/thread/" + encodeURIComponent(target.id) + "/send",
+      "POST", { type: target.type === "group" ? "group" : "user", message: text });
+    const sameThread = Boolean(currentThread && String(currentThread.id) === String(target.id));
+    if (r && r.error) {
+      if (sameThread) {
+        $("chat-notice").hidden = false;
+        $("chat-notice").textContent = "Lỗi gửi tin: " + r.error;
+        input.value = text;
+      }
+      _setSendError("Lỗi gửi tin: " + r.error, target.id);
+      return;
+    }
+    // The message just sent shows at once (local echo from the server).
+    if (r && r.message) {
+      _setSendError(null, target.id);
+      if (sameThread) {
+        const box = $("chat-history");
+        const cur = Array.from(box.querySelectorAll(".bubble")).length;
+        if (cur === 0) $("chat-empty").hidden = true;
+        renderMessages([...chatRenderedMessages(), r.message]);
+      }
+    }
+  } catch (e) {
+    const errText = e && e.message ? e.message : String(e);
+    if (currentThread && String(currentThread.id) === String(target.id)) {
+      $("chat-notice").hidden = false;
+      $("chat-notice").textContent = "Lỗi gửi tin: " + errText;
+      input.value = text;
+    }
+    _setSendError("Lỗi gửi tin: " + errText, target.id);
   }
 }
 
@@ -2016,11 +2316,11 @@ function chatRenderedMessages() { return _rendered; }
 // rendered timestamp — the /updates poll asks only for newer.
 const _renderMessagesOrig = renderMessages;
 renderMessages = function (messages) {
-  _rendered = messages || [];
+  _rendered = dedupMessages(messages || []);
   for (const m of _rendered) {
     if (m.time && m.time > chatLastTime) chatLastTime = m.time;
   }
-  _renderMessagesOrig(messages);
+  _renderMessagesOrig(_rendered);
   decorateBubbles(_rendered);
 };
 
@@ -2056,10 +2356,15 @@ function attachNotice(msg) {
 // loi cua thread nay khong hien sang thread khac; xoa khi gui
 // thanh cong o chinh thread do.
 let _lastSendError = null; // { threadId, text } | null
-function _setSendError(text) {
-  _lastSendError = text
-    ? { threadId: currentThread && currentThread.id, text }
-    : null;
+function _setSendError(text, threadId) {
+  const tid = threadId !== undefined ? threadId : (currentThread && currentThread.id);
+  if (!text) {
+    if (!threadId || (_lastSendError && String(_lastSendError.threadId) === String(tid))) {
+      _lastSendError = null;
+    }
+    return;
+  }
+  _lastSendError = { threadId: tid, text };
 }
 // Kiem tra truoc khi gui: tra ve loi tieng Viet cu the, "" neu dat.
 function attachCheck(file) {
@@ -2097,24 +2402,26 @@ function nextGroupLayoutId() {
   return String(_lastGroupLayoutId);
 }
 
-async function sendChatFile(file, photoBundle) {
+async function sendChatFile(file, photoBundle, targetArg, keepDisabled) {
   // Tra ve {ok, error} de luong gui nhieu file (sendChatFiles) tong
   // hop duoc; hanh vi hien thi (notice) giu nguyen nhu cu.
   // photoBundle (neu co): {groupLayoutId, totalItemInGroup,
   // isGroupLayout, idInGroup} — chi cho anh trong batch >1 anh,
   // gui kem FormData de server merge vao params 11152/11164.
-  if (!currentThread) {
+  const target = targetArg || (currentThread ? { id: currentThread.id, type: currentThread.type } : null);
+  if (!target) {
     attachNotice("Chưa mở đoạn chat nào — hãy chọn một cuộc trò chuyện rồi gửi file.");
     return { ok: false, error: "Chưa mở đoạn chat nào." };
   }
+  const sameThreadNow = () => Boolean(currentThread && String(currentThread.id) === String(target.id));
   const bad = attachCheck(file);
-  if (bad) { attachNotice(bad); return { ok: false, error: bad }; }
+  if (bad) { if (sameThreadNow()) attachNotice(bad); return { ok: false, error: bad }; }
   const btn = $("btn-chat-attach");
   btn.disabled = true;
-  attachNotice("Đang gửi file “" + file.name + "”…");
+  if (sameThreadNow()) attachNotice("Đang gửi file “" + file.name + "”…");
   try {
     const form = new FormData();
-    form.append("type", currentThread.type === "group" ? "group" : "user");
+    form.append("type", target.type === "group" ? "group" : "user");
     const isPhoto = isPhotoFile(file);
     form.append("kind", isPhoto ? "photo" : "file");
     if (isPhoto) {
@@ -2122,11 +2429,22 @@ async function sendChatFile(file, photoBundle) {
       const dims = await new Promise((resolve) => {
         const img = new Image();
         let done = false;
-        const finish = (d) => { if (!done) { done = true; resolve(d); } };
+        let probeTimer = null;
+        const probeUrl = (typeof URL !== "undefined" && URL.createObjectURL) ? URL.createObjectURL(file) : "";
+        const finish = (d) => {
+          if (done) return;
+          done = true;
+          if (probeTimer) clearTimeout(probeTimer);
+          if (probeUrl && typeof URL !== "undefined" && URL.revokeObjectURL) {
+            try { URL.revokeObjectURL(probeUrl); } catch (e) {}
+          }
+          resolve(d);
+        };
         img.onload = () => finish({ w: img.naturalWidth, h: img.naturalHeight });
         img.onerror = () => finish({ w: 0, h: 0 });
-        img.src = URL.createObjectURL(file);
-        setTimeout(() => finish({ w: 0, h: 0 }), IMAGE_DIMS_TIMEOUT_MS);
+        probeTimer = setTimeout(() => finish({ w: 0, h: 0 }), IMAGE_DIMS_TIMEOUT_MS);
+        if (probeUrl) img.src = probeUrl;
+        else finish({ w: 0, h: 0 });
       });
       form.append("width", String(dims.w));
       form.append("height", String(dims.h));
@@ -2138,26 +2456,31 @@ async function sendChatFile(file, photoBundle) {
       }
     }
     form.append("file", file, file.name);
-    const r = await apiForm("/api/thread/" + encodeURIComponent(currentThread.id) + "/sendfile", form);
+    const r = await apiForm("/api/thread/" + encodeURIComponent(target.id) + "/sendfile", form);
+    const same = sameThreadNow();
     if (r && r.error) {
-      attachNotice("Lỗi gửi file: " + r.error);
-      _setSendError("Lỗi gửi file: " + r.error);
+      if (same) attachNotice("Lỗi gửi file: " + r.error);
+      _setSendError("Lỗi gửi file: " + r.error, target.id);
       return { ok: false, error: r.error };
     }
     if (r && r.message) {
-      $("chat-notice").hidden = true;
-      _setSendError(null);
-      if (isPhoto && typeof URL !== "undefined" && URL.createObjectURL) {
-        // Hien anh vua gui dang hinh, khong phai dang chu "Da gui
-        // anh: <ten file>" — blob URL cua file vua chon, chi song
-        // trong phien (tai lai lich su thi ve chu nhu cu).
-        r.message.localUrl = URL.createObjectURL(file);
+      if (same) $("chat-notice").hidden = true;
+      _setSendError(null, target.id);
+      if (same) {
+        if (isPhoto && typeof URL !== "undefined" && URL.createObjectURL) {
+          // Hien anh vua gui dang hinh, khong phai dang chu "Da gui
+          // anh: <ten file>" — blob URL cua file vua chon, chi song
+          // trong phien (tai lai lich su thi ve chu nhu cu).
+          const u = URL.createObjectURL(file);
+          r.message.localUrl = u;
+          _localPhotoUrls.add(u);
+        }
+        renderMessages([...chatRenderedMessages(), r.message]);
       }
-      renderMessages([...chatRenderedMessages(), r.message]);
       return { ok: true };
     }
-    attachNotice("Máy chủ trả về không rõ kết quả gửi file — hãy mở lại đoạn chat để kiểm tra.");
-    _setSendError("Máy chủ trả về không rõ kết quả gửi file — hãy mở lại đoạn chat để kiểm tra.");
+    if (same) attachNotice("Máy chủ trả về không rõ kết quả gửi file — hãy mở lại đoạn chat để kiểm tra.");
+    _setSendError("Máy chủ trả về không rõ kết quả gửi file — hãy mở lại đoạn chat để kiểm tra.", target.id);
     return { ok: false, error: "Máy chủ trả về không rõ kết quả." };
   } catch (e) {
     // fetch bi tu choi (mat mang / server khong tra loi) hoac tra ve
@@ -2165,13 +2488,15 @@ async function sendChatFile(file, photoBundle) {
     // khong catch), nguoi dung khong thay gi — gio luon hien loi
     // cu the (loi live 23:00 +07).
     const errText = e && e.message ? e.message : String(e);
-    attachNotice("Lỗi gửi file: " + errText
-      + " — hãy kiểm tra mạng rồi gửi lại.");
+    if (sameThreadNow()) {
+      attachNotice("Lỗi gửi file: " + errText
+        + " — hãy kiểm tra mạng rồi gửi lại.");
+    }
     _setSendError("Lỗi gửi file: " + errText
-      + " — hãy kiểm tra mạng rồi gửi lại.");
+      + " — hãy kiểm tra mạng rồi gửi lại.", target.id);
     return { ok: false, error: errText };
   } finally {
-    btn.disabled = false;
+    if (!keepDisabled) btn.disabled = false;
   }
 }
 
@@ -2188,11 +2513,13 @@ async function sendChatFile(file, photoBundle) {
 async function sendChatFiles(files) {
   const list = Array.prototype.slice.call(files || []);
   if (!list.length) return;
-  if (list.length === 1) { await sendChatFile(list[0]); return; }
   if (!currentThread) {
     attachNotice("Chưa mở đoạn chat nào — hãy chọn một cuộc trò chuyện rồi gửi file.");
     return;
   }
+  const target = { id: currentThread.id, type: currentThread.type };
+  if (list.length === 1) { await sendChatFile(list[0], null, target); return; }
+  const sameThreadNow = () => Boolean(currentThread && String(currentThread.id) === String(target.id));
   const photoCount = list.filter((f) => isPhotoFile(f)).length;
   const groupLayoutId = photoCount > 1 ? nextGroupLayoutId() : null;
   let photoIndex = 0;
@@ -2203,7 +2530,7 @@ async function sendChatFiles(files) {
   try {
     for (let i = 0; i < list.length; i++) {
       const file = list[i];
-      attachNotice("Đang gửi " + (i + 1) + "/" + list.length + ": “" + file.name + "”…");
+      if (sameThreadNow()) attachNotice("Đang gửi " + (i + 1) + "/" + list.length + ": “" + file.name + "”…");
       let bundle = null;
       if (groupLayoutId && isPhotoFile(file)) {
         bundle = { groupLayoutId: groupLayoutId,
@@ -2211,23 +2538,24 @@ async function sendChatFiles(files) {
                    isGroupLayout: 1, idInGroup: photoIndex };
         photoIndex++;
       }
-      const r = await sendChatFile(file, bundle);
+      const r = await sendChatFile(file, bundle, target, true);
       if (r && r.ok) okCount++;
       else failed.push({ name: file.name, error: (r && r.error) || "không rõ lỗi" });
     }
   } finally {
     btn.disabled = false;
   }
+  const same = sameThreadNow();
   const failedText = failed.map((f) => "“" + f.name + "” (" + f.error + ")").join(", ");
   if (failed.length === 0) {
-    attachNotice("Đã gửi " + okCount + "/" + list.length + " file.");
-    _setSendError(null);
+    if (same) attachNotice("Đã gửi " + okCount + "/" + list.length + " file.");
+    _setSendError(null, target.id);
   } else if (okCount === 0) {
-    attachNotice("Không gửi được file nào (0/" + list.length + "): " + failedText + ".");
-    _setSendError("Không gửi được file nào (0/" + list.length + "): " + failedText + ".");
+    if (same) attachNotice("Không gửi được file nào (0/" + list.length + "): " + failedText + ".");
+    _setSendError("Không gửi được file nào (0/" + list.length + "): " + failedText + ".", target.id);
   } else {
-    attachNotice("Đã gửi " + okCount + "/" + list.length + " file. Lỗi: " + failedText + ".");
-    _setSendError("Đã gửi " + okCount + "/" + list.length + " file. Lỗi: " + failedText + ".");
+    if (same) attachNotice("Đã gửi " + okCount + "/" + list.length + " file. Lỗi: " + failedText + ".");
+    _setSendError("Đã gửi " + okCount + "/" + list.length + " file. Lỗi: " + failedText + ".", target.id);
   }
 }
 
@@ -2242,21 +2570,30 @@ async function toggleRecord() {
   const btn = $("btn-chat-record");
   const state = $("chat-rec-state");
   if (mediaRecorder && mediaRecorder.state === "recording") {
-    mediaRecorder.stop();
+    try { mediaRecorder.stop(); } catch (e) {}
     return;
   }
-  if (window.isSecureContext === false || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+  if (recStarting) return;
+  if (window.isSecureContext === false || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
     state.hidden = false;
     state.textContent = window.isSecureContext === false
       ? "Trình duyệt chặn micro trên HTTP thường — chỉ cho phép qua HTTPS (Home Assistant Ingress / reverse proxy) hoặc localhost."
       : "Trình duyệt này không hỗ trợ ghi âm (cần micro + HTTPS/localhost).";
     return;
   }
+  if (!currentThread) return;
+  const target = { id: currentThread.id, type: currentThread.type };
+  let stream = null;
+  recStarting = true;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-      ? "audio/webm;codecs=opus"
-      : (MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "");
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mime = typeof MediaRecorder.isTypeSupported === "function"
+      ? (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : (MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : (MediaRecorder.isTypeSupported("audio/mp4") ? "audio/mp4" : "")))
+      : "";
     mediaRecorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
     recChunks = [];
     mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size) recChunks.push(e.data); };
@@ -2266,7 +2603,8 @@ async function toggleRecord() {
       stream.getTracks().forEach((t) => t.stop());
       btn.textContent = "● Ghi âm";
       state.hidden = true;
-      const blob = new Blob(recChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      const recType = mediaRecorder.mimeType || (recChunks[0] && recChunks[0].type) || mime || "audio/webm";
+      const blob = new Blob(recChunks, { type: recType });
       if (!blob.size) {
         state.hidden = false;
         state.textContent = "Ghi âm không thu được âm thanh nào — thử lại.";
@@ -2275,7 +2613,7 @@ async function toggleRecord() {
       const ext = (blob.type || "").includes("mp4") ? "mp4" : "webm";
       const file = new File([blob], "voice." + ext, { type: blob.type || "audio/webm" });
       const form = new FormData();
-      form.append("type", currentThread.type === "group" ? "group" : "user");
+      form.append("type", target.type === "group" ? "group" : "user");
       form.append("file", file, file.name);
       // Server doi sang AAC (ffmpeg) roi moi gui qua duong hai
       // buoc — buoc nay co the mat vai giay voi ban ghi dai.
@@ -2285,21 +2623,24 @@ async function toggleRecord() {
       try {
         // 180 giay: server doi sang AAC truoc khi gui nen co the
         // lau hon gui file thuong (apiForm mac dinh 90 giay).
-        r = await apiForm("/api/thread/" + encodeURIComponent(currentThread.id) + "/sendvoice", form, 180000);
+        r = await apiForm("/api/thread/" + encodeURIComponent(target.id) + "/sendvoice", form, 180000);
       } catch (e) {
         state.textContent = "Lỗi gửi tin nhắn thoại: không tới được máy chủ (" + (e && e.message ? e.message : e) + "). Bản ghi vẫn ở trình duyệt — bấm ghi âm lại để gửi.";
         return;
       }
       state.hidden = true;
-      if (r.error) {
-        $("chat-notice").hidden = false;
-        $("chat-notice").textContent = "Lỗi gửi tin nhắn thoại: " + r.error;
-        _setSendError("Lỗi gửi tin nhắn thoại: " + r.error);
+      const sameThread = Boolean(currentThread && String(currentThread.id) === String(target.id));
+      if (r && r.error) {
+        if (sameThread) {
+          $("chat-notice").hidden = false;
+          $("chat-notice").textContent = "Lỗi gửi tin nhắn thoại: " + r.error;
+        }
+        _setSendError("Lỗi gửi tin nhắn thoại: " + r.error, target.id);
         return;
       }
-      if (r.message) {
-        _setSendError(null);
-        renderMessages([...chatRenderedMessages(), r.message]);
+      if (r && r.message) {
+        _setSendError(null, target.id);
+        if (sameThread) renderMessages([...chatRenderedMessages(), r.message]);
       }
     };
     mediaRecorder.start();
@@ -2313,8 +2654,12 @@ async function toggleRecord() {
         + ":" + String(s % 60).padStart(2, "0") + " — bấm “■ Dừng” để gửi.";
     }, 1000);
   } catch (e) {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (recTimer) { clearInterval(recTimer); recTimer = null; }
     state.hidden = false;
     state.textContent = "Không mở được micro: " + (e && e.message ? e.message : e);
+  } finally {
+    recStarting = false;
   }
 }
 
@@ -2348,10 +2693,13 @@ async function pollQr() {
   if (s.state === "error") { st.textContent = "Lỗi: " + (s.error || "?"); clearInterval(pollTimer); }
 }
 
+function stopQrPoll() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
 function startQr() {
   $("btn-qr-again").style.display = "none";
   api("/api/qr/new", "POST").then(() => {
-    if (pollTimer) clearInterval(pollTimer);
+    stopQrPoll();
     pollTimer = setInterval(pollQr, 3000);
     pollQr();
   });
@@ -2418,6 +2766,9 @@ function renderCallDetail() {
 async function startCall(peer, kind) {
   if (calling) return; // double tap while a request is in flight.
   calling = true;
+  stopCallMedia();
+  const callId = Math.floor(Date.now() / 1000);
+  const call = { peer, callId, started_at: Date.now() / 1000 };
   try {
   // callId must be a JSON NUMBER in uint32 range (the native engine
   // stores it as %u) — epoch seconds. The old code sent
@@ -2425,54 +2776,61 @@ async function startCall(peer, kind) {
   // uint32 range, one of the two 114 suspects (§7k). The server
   // normalizes again and returns the effective id, which we adopt
   // so /api/call/end carries the same callId the requestcall used.
-  const callId = Math.floor(Date.now() / 1000);
-  currentCall = { peer, callId, started_at: Date.now() / 1000 };
-  detailCall = currentCall;
+  currentCall = call;
+  detailCall = call;
   $("call-peer").textContent = callPeerName(peer);
   $("call-type").textContent = typePill(peer.type || "user");
   $("call-thread").textContent = peer.id;
   $("call-state").textContent = "Đang gửi yêu cầu gọi...";
   show("view-call");
-  // Calls are addressed by threadID (addon model): the row's id IS
-  // the threadId (userId for a friend, groupId for a group), and
-  // the tab decides which endpoint the server uses (1-1 requestcall
-  // vs group/requestcall). For a group, `partners` is the member
-  // list loaded with the contacts (getmg-v2 topMember) — the server
-  // rings those userIds.
-  // type_request follows the real client's makeCall enum
-  // (1-1 audio=1, group audio=5); 0 is not a valid call type and
-  // drew inner 114 from the real server (§7k). The server derives
-  // the same value from `type` and does not trust this field, but
-  // the request is sent self-consistent anyway.
-  const r = await api("/api/call/request", "POST",
-    { callee_id: peer.id, call_id: callId,
-      type_request: peer.type === "group" ? 5 : 1,
+  callReqInFlight = true;
+  let r;
+  try {
+    r = await api("/api/call/request", "POST",
+      { callee_id: peer.id, call_id: callId,
+        type_request: peer.type === "group" ? 5 : 1,
+        type: peer.type === "group" ? "group" : (kind === "video" ? "video" : "user"),
+        peer_name: isRealName(peer.name, peer.id) ? peer.name : "",
+        partners: peer.members || [] });
+  } finally {
+    callReqInFlight = false;
+  }
+  if (currentCall !== call) {
+    api("/api/call/end", "POST", {
+      uid_to: peer.id,
+      call_id: (r && r.call_id) || callId,
       type: peer.type === "group" ? "group" : (kind === "video" ? "video" : "user"),
-      peer_name: isRealName(peer.name, peer.id) ? peer.name : "",
-      partners: peer.members || [] });
-  if (r.call_id != null) {
-    currentCall.callId = r.call_id;
-    detailCall = currentCall;
+    }).catch(() => {});
+    return;
+  }
+  if (r && r.call_id != null) {
+    call.callId = r.call_id;
   }
   // Keep the step-2 outcome (§7l) on the call, so the detail view
   // can show it even before the first /api/calls poll returns it.
-  currentCall.requestSent = r.request_sent;
-  currentCall.requestError = r.request_error || "";
+  call.requestSent = r && r.request_sent;
+  call.requestError = (r && r.request_error) || "";
   // The state line must NOT claim "the other side is ringing"
   // when step 2 (11301) was not sent: the 22:58 live test showed
   // exactly that lie — requestcall (11300) accepted, request
   // (11301) failed on "relays: empty", and the state line still
   // said the far end was ringing. The detail view (renderCallDetail)
   // already shows the step-2 outcome; this line now agrees with it.
-  $("call-state").textContent = r.error
+  $("call-state").textContent = (r && r.error)
     ? ("Lỗi gọi: " + r.error)
-    : (r.request_sent === false
+    : (r && r.request_sent === false
       ? ("Đã gửi yêu cầu gọi (bước 1), nhưng bước 2 (11301) KHÔNG gửi được"
          + (r.request_error ? (": " + r.request_error) : "")
          + ". Bên kia có thể chưa đổ chuông.")
       : "Đã gửi yêu cầu gọi. Bên kia đang đổ chuông (tự ngắt sau ~30 giây nếu không trả lời) — tiếng sẽ có khi engine giai đoạn 2 gắn vào.");
+  if (r && r.error) currentCall = null;
   await loadCalls();
   renderCallDetail();
+  } catch (e) {
+    if (currentCall === call) {
+      $("call-state").textContent = "Lỗi gọi: " + (e && e.message ? e.message : e);
+      currentCall = null;
+    }
   } finally {
     calling = false;
   }
@@ -2527,6 +2885,7 @@ async function endCall() {
   // The POST + poll below reconcile with the server afterwards.
   currentCall = null;
   detailCall = null;
+  stopCallMedia();
   if (active) {
     active.status = "ended";
     active.ended_at = Date.now() / 1000;
@@ -2582,7 +2941,7 @@ function fillWebhookForm(cfg) {
 }
 async function loadWebhooks() {
   const cfg = await api("/api/webhooks");
-  if (cfg.error) { show("view-login"); stopCallsTimers(); return; }
+  if (cfg.error) { show("view-login"); stopCallsTimers(); stopInboxTimer(); return; }
   fillWebhookForm(cfg);
   show("view-webhooks");
 }
@@ -2636,7 +2995,7 @@ $("btn-chat-call").onclick = () => { if (currentThread) startCall(currentThread)
 $("btn-chat-refresh").onclick = loadThreadHistory;
 $("btn-sync-retry").onclick = retrySync;
 $("btn-chat-send").onclick = sendChatText;
-$("chat-input").onkeydown = (e) => { if (e.key === "Enter") sendChatText(); };
+$("chat-input").onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) sendChatText(); };
 $("chat-input").oninput = onChatInput;
 $("btn-chat-attach").onclick = () => $("chat-file").click();
 $("chat-file").onchange = (e) => {
@@ -2855,7 +3214,7 @@ async function removeNonVoters(all) {
   const count = all ? total : picked.length;
   if (!count) { pollsMsg("polls-error", "Chưa chọn ai.", true); return; }
   // Xac nhan: xoa nhieu nguoi thi phai go dung so luong; khong hoan tac duoc.
-  const typed = window.prompt("Xoá " + count + " người khỏi nhóm «" + pollsState.name + "». Không hoàn tác được.\nGõ đúng số " + count + " để xác nhận:");
+  const typed = await uiPrompt("Xoá " + count + " người khỏi nhóm «" + pollsState.name + "». Không hoàn tác được.\nGõ đúng số " + count + " để xác nhận:");
   if (typed === null) return;
   if (String(typed).trim() !== String(count)) { pollsMsg("polls-error", "Số xác nhận không khớp: không xoá ai.", true); return; }
   pollsMsg("polls-error", "");
@@ -2981,7 +3340,9 @@ $("btn-listen").onclick = () => {
 
 // Mic trinh duyet: getUserMedia -> PCM16 16 kHz -> POST moi 100 ms.
 let browserMic = null;
+let browserMicStarting = false;
 async function startBrowserMic() {
+  if (browserMicStarting) return;
   const id = liveCallId();
   if (!id) return;
   if (window.isSecureContext === false || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -2990,14 +3351,24 @@ async function startBrowserMic() {
       : "Trình duyệt không cho dùng mic (cần HTTPS hoặc localhost).";
     return;
   }
+  stopBrowserMic();
+  browserMicStarting = true;
+  let stream = null;
+  let ctx = null;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-    const ctx = new AudioContext();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    ctx = new AudioContext();
     if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    if (liveCallId() !== id) {
+      stream.getTracks().forEach((t) => t.stop());
+      ctx.close().catch(() => {});
+      return;
+    }
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(4096, 1, 1);
     let pending = new Int16Array(0);
     let micErrs = 0, micLastWarn = 0, lastErrKey = "";
+    let inFlight = 0;
     const reportMicErr = (key, msg, fatal) => {
       const now = Date.now();
       if (fatal || key !== lastErrKey || now - micLastWarn > 4000) {
@@ -3021,7 +3392,9 @@ async function startBrowserMic() {
       while (merged.length - off >= 1600) {          // 100 ms = 1600 mau
         const chunk = merged.slice(off, off + 1600);
         off += 1600;
-        fetch("/api/call/audio/in/" + id, { method: "POST", body: chunk.buffer })
+        if (inFlight >= 2) continue;
+        inFlight++;
+        fetch("/api/call/audio/in/" + encodeURIComponent(id), { method: "POST", body: chunk.buffer })
           .then(async (r) => {
             if (!browserMic) return;
             if (r.ok) { micErrs = 0; lastErrKey = ""; return; }
@@ -3035,7 +3408,8 @@ async function startBrowserMic() {
             if (!browserMic) return;
             micErrs++;
             reportMicErr("net", "Mất kết nối gửi tiếng mic: " + ((e && e.message) || "lỗi mạng"), false);
-          });
+          })
+          .finally(() => { inFlight = Math.max(0, inFlight - 1); });
       }
       pending = merged.slice(off);
     };
@@ -3043,7 +3417,11 @@ async function startBrowserMic() {
     browserMic = { stream, ctx, proc, src };
     $("call-media-state").textContent = "Đang phát mic trình duyệt…";
   } catch (e) {
-    $("call-media-state").textContent = "Không mở được mic: " + (e.message || e);
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (ctx && ctx.close) ctx.close().catch(() => {});
+    $("call-media-state").textContent = "Không mở được mic: " + (e && e.message ? e.message : e);
+  } finally {
+    browserMicStarting = false;
   }
 }
 function stopBrowserMic() {
@@ -3052,6 +3430,17 @@ function stopBrowserMic() {
   browserMic.stream.getTracks().forEach((t) => t.stop());
   browserMic.ctx.close().catch(() => {});
   browserMic = null;
+}
+function stopCallMedia() {
+  stopBrowserMic();
+  const a = $("call-audio");
+  if (a) {
+    try { if (typeof a.pause === "function") a.pause(); } catch (e) {}
+    if (typeof a.removeAttribute === "function") a.removeAttribute("src");
+    else a.src = "";
+    if (a.dataset) delete a.dataset.src;
+    try { if (typeof a.load === "function") a.load(); } catch (e) {}
+  }
 }
 $("btn-mic-browser").onclick = startBrowserMic;
 

@@ -81,4 +81,152 @@ mod tests {
         remove.store(true, Ordering::Relaxed);
         await_reactions(&app, &selected, &cookie, json!({})).await;
     }
+
+    #[tokio::test]
+    async fn ws_cmd_612_real_wire_reactions_persist_and_return_via_api_reaction_list() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
+        use crate::zalo::ws;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let fake_ws = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let key = STANDARD.encode([b'x'; 32]);
+            socket.send(WsMessage::Binary(ws::encode(1, 1, &json!({"key": key})))).await.unwrap();
+
+            let frame_user = json!({
+                "data": {
+                    "reacts": [
+                        {
+                            "actionId": "9001001",
+                            "cliMsgId": "c9001001",
+                            "idTo": "0",
+                            "msgId": "9001001",
+                            "msgType": "chat.reaction",
+                            "ts": "1793984355844",
+                            "uidFrom": "2006620018766825736",
+                            "content": json!({
+                                "rIcon": "/-heart",
+                                "rMsg": [{"cMsgID": 1793984341001_u64, "gMsgID": "8537370937379", "msgType": 1}],
+                                "rType": 5,
+                                "source": 6
+                            }).to_string()
+                        },
+                        {
+                            "actionId": "9001002",
+                            "cliMsgId": "c9001002",
+                            "idTo": "7602591761395115371",
+                            "msgId": "9001002",
+                            "msgType": "chat.reaction",
+                            "ts": "1793984355844",
+                            "uidFrom": "0",
+                            "content": json!({
+                                "rIcon": ":-h",
+                                "rMsg": [{"cMsgID": 1793984341063_u64, "gMsgID": "8460448471161", "msgType": 5}],
+                                "rType": 20,
+                                "source": 6
+                            }).to_string()
+                        }
+                    ],
+                    "reactGroups": []
+                }
+            });
+            socket
+                .send(WsMessage::Binary(ws::encode(612, 0, &json!({"encrypt": 0, "data": frame_user.to_string()}))))
+                .await
+                .unwrap();
+
+            let frame_group = json!({
+                "data": {
+                    "reacts": [],
+                    "reactGroups": [
+                        {
+                            "actionId": "9001003",
+                            "cliMsgId": "c9001003",
+                            "idTo": "7953696368991176113",
+                            "msgId": "9001003",
+                            "msgType": "chat.reaction",
+                            "ts": "1793984355845",
+                            "uidFrom": "2006620018766825736",
+                            "content": json!({
+                                "rMsg": [{"cMsgID": 1793984341099_u64, "gMsgID": "8537370937399", "msgType": 1}],
+                                "rType": 3,
+                                "source": 6
+                            }).to_string()
+                        }
+                    ]
+                }
+            });
+            socket
+                .send(WsMessage::Binary(ws::encode(612, 1, &json!({"encrypt": 0, "data": frame_group.to_string()}))))
+                .await
+                .unwrap();
+
+            loop {
+                tokio::select! {
+                    _ = &mut done_rx => break,
+                    frame = socket.next() => {
+                        match frame {
+                            Some(Ok(WsMessage::Ping(p))) => { let _ = socket.send(WsMessage::Pong(p)).await; }
+                            Some(Ok(WsMessage::Close(_))) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let root = Fixture::new();
+        let session = json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": STANDARD.encode([b'x'; 32]),
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{ws_addr}/ws")]
+        });
+        write_private_atomic(&root.0.join("session.json"), session.to_string().as_bytes()).unwrap();
+
+        let app = router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "1")]).unwrap(),
+            ZaloEndpoints::loopback(ws_addr),
+        );
+        let cookie = login_ok(&app).await;
+
+        async fn await_reactions(app: &Router, path: &str, cookie: &str, expected: Value) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let (code, _, data) = send(app, "GET", path, cookie, "").await;
+                    assert_eq!(code, 200);
+                    if data["reactions"] == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        let expected_peer = json!({"8537370937379": {"2006620018766825736": "/-heart"}});
+        let expected_self_thread = json!({"8460448471161": {"fake-own": ":-h"}});
+        let expected_group = json!({"8537370937399": {"2006620018766825736": "/-strong"}});
+
+        await_reactions(&app, "/api/reaction/list?thread_type=user&thread_id=2006620018766825736", &cookie, expected_peer.clone()).await;
+        await_reactions(&app, "/api/reaction/list?thread_type=user&thread_id=7602591761395115371", &cookie, expected_self_thread.clone()).await;
+        await_reactions(&app, "/api/reaction/list?thread_type=group&thread_id=7953696368991176113", &cookie, expected_group.clone()).await;
+
+        let persisted = crate::zalo::reaction::Reactions::open(&root.0, "fake-own");
+        assert_eq!(persisted.for_thread("user", "2006620018766825736"), expected_peer);
+        assert_eq!(persisted.for_thread("user", "7602591761395115371"), expected_self_thread);
+        assert_eq!(persisted.for_thread("group", "7953696368991176113"), expected_group);
+
+        let _ = done_tx.send(());
+        drop(app);
+        let _ = fake_ws.await;
+    }
 }

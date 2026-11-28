@@ -9,6 +9,8 @@ pub(super) struct Capture { pub(super) calls:Arc<Mutex<Vec<(String,String,Value)
 impl Capture {fn new()->Self{Self {calls:Arc::new(Mutex::new(Vec::new())),reply:Arc::new(Mutex::new(None))}}}
 async fn fake(State(state):State<Capture>,request:Request)->Response {
     let method=request.method().to_string();let path=request.uri().path().to_owned();
+    // Tra ttl «tin tự xoá» của hội thoại (chat.rs::conversation_ttl): không phải lượt gửi — không ghi vào calls, trả không hội thoại nào bật.
+    if path.ends_with("/conv/autodelete/getConvers"){return Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":{"convers":[]}})).unwrap()})).into_response();}
     let query=reqwest::Url::parse(&format!("http://fake.invalid{}",request.uri())).unwrap();
     let q:std::collections::HashMap<_,_>=query.query_pairs().into_owned().collect();
     assert_eq!(q.get("zpw_ver").unwrap(),"697");assert_eq!(q.get("zpw_type").unwrap(),"24");
