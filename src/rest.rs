@@ -336,11 +336,16 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
     let (logged_in, uid, phonenum, client) = app.zalo.summary();
     let receive=app.zalo.receive_status();
-    Json(json!({
+    let mut body = json!({
         "version":app.config.version,"login":logged_in,"uid":uid,"phonenum":phonenum,"app_user":app.config.username,
         "client":client,"sync":receive["sync"],"sync_error":receive["sync_error"],"ctrl":receive["ctrl"],"ctrl_error":receive["ctrl_error"],"native_app":app.config.native_app,"ui":app.config.ui,
         "deps":{},"engine":info_api::engine(&app),"health":receive["health"],"ws":receive["ws"],"keepalive":{"opened":0,"state":app.zalo.keepalive_state()},"sync_lag_ms":{},"receipts":{}
-    })).into_response()
+    });
+    let s2m = app.zalo.send2me_id();
+    if !s2m.is_empty() {
+        body["send2me_id"] = json!(s2m);
+    }
+    Json(body).into_response()
 }
 
 async fn qr_new(State(app): State<Arc<App>>, request: Request) -> Response {

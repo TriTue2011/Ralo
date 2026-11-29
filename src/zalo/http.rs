@@ -1,4 +1,4 @@
-use std::{fmt, io, net::IpAddr, path::PathBuf, sync::{Arc,Mutex}, time::Duration};
+use std::{fmt, fs::OpenOptions, io::{self, Write}, net::IpAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 use reqwest::{cookie::Jar, dns::{Name, Resolve, Resolving}, header, Client, StatusCode, Url};
 use serde_json::Value;
@@ -151,6 +151,7 @@ pub enum Error {
     Network,
     InvalidJson,
     TooLarge,
+    Io,
 }
 
 impl fmt::Display for Error {
@@ -165,6 +166,7 @@ impl fmt::Display for Error {
             Self::Network => "loi_ket_noi_zalo",
             Self::InvalidJson => "phan_hoi_zalo_khong_phai_json",
             Self::TooLarge => "phan_hoi_zalo_qua_lon",
+            Self::Io => "loi_ghi_tep_http",
         })
     }
 }
@@ -241,6 +243,18 @@ impl ZaloHttp {
             .map_err(|_| Error::Timeout)?
     }
 
+    pub async fn get_to_file(
+        &self,
+        url: Url,
+        dest: &Path,
+        timeout: Duration,
+        max_bytes: u64,
+    ) -> Result<(StatusCode, u64), Error> {
+        tokio::time::timeout(timeout, self.request_to_file(url, dest, max_bytes))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
     pub async fn get_json_with_options(&self, url: Url, timeout: Duration, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
         tokio::time::timeout(timeout, self.request_json(url, None, false, user_agent, send_origin)).await.map_err(|_| Error::Timeout)?
     }
@@ -261,41 +275,149 @@ impl ZaloHttp {
         tokio::time::timeout(timeout,self.request_json(url,Some((content_type,body)),false,user_agent,send_origin)).await.map_err(|_|Error::Timeout)?
     }
 
-    async fn request_raw(&self, mut url: Url, form: Option<(String,Vec<u8>)>, user_agent: Option<&str>, send_origin: bool, max_bytes: usize) -> Result<(StatusCode, Vec<u8>), Error> {
+    async fn send_with_redirects(
+        &self,
+        mut url: Url,
+        form: Option<(String, Vec<u8>)>,
+        user_agent: Option<&str>,
+        send_origin: bool,
+    ) -> Result<reqwest::Response, Error> {
         for hop in 0..=MAX_REDIRECTS {
             self.endpoints.check(&url)?;
-            let client=self.request_client(&url).await?;
-            let mut request = if let Some((content_type,body)) = &form {
-                client.post(url.clone()).header(header::CONTENT_TYPE,content_type).body(body.clone())
-            } else { client.get(url.clone()) };
+            let client = self.request_client(&url).await?;
+            let mut request = if let Some((content_type, body)) = &form {
+                client.post(url.clone()).header(header::CONTENT_TYPE, content_type).body(body.clone())
+            } else {
+                client.get(url.clone())
+            };
             if let Some(agent) = user_agent {
                 let value = header::HeaderValue::from_str(agent).map_err(|_| Error::Client)?;
                 request = request.header(header::USER_AGENT, value);
             }
             if send_origin && !url.path().contains("/api/voicecall/") {
-                request = request.header(header::ORIGIN,"https://chat.zalo.me");
+                request = request.header(header::ORIGIN, "https://chat.zalo.me");
             }
-            if let Some(cookie) = &self.session_cookie { request = request.header(header::COOKIE,cookie); }
-            let mut reply = request.send().await.map_err(|e| if e.is_timeout() { Error::Timeout } else { Error::Network })?;
+            if let Some(cookie) = &self.session_cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            let reply = request
+                .send()
+                .await
+                .map_err(|e| if e.is_timeout() { Error::Timeout } else { Error::Network })?;
             let status = reply.status();
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
-                if form.is_some() { return Err(Error::BlockedUrl); }
-                let location = reply.headers().get(header::LOCATION).and_then(|v| v.to_str().ok())
+                if form.is_some() {
+                    return Err(Error::BlockedUrl);
+                }
+                let location = reply
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
                     .ok_or(Error::BlockedUrl)?;
-                if hop == MAX_REDIRECTS { return Err(Error::RedirectLimit); }
+                if hop == MAX_REDIRECTS {
+                    return Err(Error::RedirectLimit);
+                }
                 url = url.join(location).map_err(|_| Error::BlockedUrl)?;
                 continue;
             }
-            if status != StatusCode::OK { return Ok((status, Vec::new())); }
-
-            let mut bytes = Vec::new();
-            while let Some(chunk) = reply.chunk().await.map_err(|e| if e.is_timeout() { Error::Timeout } else { Error::Network })? {
-                if chunk.len() > max_bytes.saturating_sub(bytes.len()) { return Err(Error::TooLarge); }
-                bytes.extend_from_slice(&chunk);
-            }
-            return Ok((status, bytes));
+            return Ok(reply);
         }
         unreachable!()
+    }
+
+    async fn request_raw(
+        &self,
+        url: Url,
+        form: Option<(String, Vec<u8>)>,
+        user_agent: Option<&str>,
+        send_origin: bool,
+        max_bytes: usize,
+    ) -> Result<(StatusCode, Vec<u8>), Error> {
+        let mut reply = self.send_with_redirects(url, form, user_agent, send_origin).await?;
+        let status = reply.status();
+        if status != StatusCode::OK {
+            return Ok((status, Vec::new()));
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply
+            .chunk()
+            .await
+            .map_err(|e| if e.is_timeout() { Error::Timeout } else { Error::Network })?
+        {
+            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+                return Err(Error::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((status, bytes))
+    }
+
+    async fn request_to_file(
+        &self,
+        url: Url,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<(StatusCode, u64), Error> {
+        struct PartialFileGuard<'a> {
+            path: &'a Path,
+            active: bool,
+        }
+        impl Drop for PartialFileGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = std::fs::remove_file(self.path);
+                }
+            }
+        }
+
+        let mut reply = self.send_with_redirects(url, None, None, true).await?;
+        let status = reply.status();
+        if status != StatusCode::OK {
+            return Ok((status, 0));
+        }
+        if reply.content_length().is_some_and(|len| len > max_bytes) {
+            return Err(Error::TooLarge);
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(dest).map_err(|_| Error::Io)?;
+        let mut guard = PartialFileGuard { path: dest, active: true };
+        let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
+        let mut written: u64 = 0;
+
+        loop {
+            let chunk = match reply.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(e) => {
+                    drop(writer);
+                    return Err(if e.is_timeout() { Error::Timeout } else { Error::Network });
+                }
+            };
+            if (chunk.len() as u64) > max_bytes.saturating_sub(written) {
+                drop(writer);
+                return Err(Error::TooLarge);
+            }
+            if writer.write_all(&chunk).is_err() {
+                drop(writer);
+                return Err(Error::Io);
+            }
+            written += chunk.len() as u64;
+        }
+        if writer.flush().is_err() {
+            drop(writer);
+            return Err(Error::Io);
+        }
+        drop(writer);
+        guard.active = false;
+        Ok((status, written))
     }
 
     async fn request_json(&self, url: Url, form: Option<(String,Vec<u8>)>, allow_empty: bool, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
@@ -467,6 +589,51 @@ mod tests {
         assert_eq!(http.get_bytes(endpoints.auth_url("/redir", ""), TIMEOUT, 16).await.unwrap(), (StatusCode::OK, vec![1, 2, 3, 4, 5]));
         assert_eq!(http.get_bytes(endpoints.auth_url("/err", ""), TIMEOUT, 16).await.unwrap(), (StatusCode::NOT_FOUND, Vec::new()));
         assert_eq!(http.get_bytes(endpoints.auth_url("/ok", ""), TIMEOUT, 4).await, Err(Error::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn get_to_file_streams_to_disk_enforces_limit_and_cleans_on_error() {
+        let root = crate::test_support::Fixture::new();
+        let server = FakeZalo::spawn(Router::new()
+            .route("/big", get(|| async { vec![0x5Au8; 100_000] }))
+            .route("/redir", get(|| async { Redirect::temporary("/big") }))
+            .route("/err", get(|| async { StatusCode::NOT_FOUND }))).await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let http = ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap();
+
+        let big_path = root.0.join("big.bin");
+        assert_eq!(
+            http.get_to_file(endpoints.auth_url("/big", ""), &big_path, TIMEOUT, 200_000).await.unwrap(),
+            (StatusCode::OK, 100_000)
+        );
+        assert_eq!(std::fs::read(&big_path).unwrap(), vec![0x5Au8; 100_000]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&big_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let redir_path = root.0.join("redir.bin");
+        assert_eq!(
+            http.get_to_file(endpoints.auth_url("/redir", ""), &redir_path, TIMEOUT, 200_000).await.unwrap(),
+            (StatusCode::OK, 100_000)
+        );
+        assert_eq!(std::fs::read(&redir_path).unwrap(), vec![0x5Au8; 100_000]);
+
+        let err_path = root.0.join("err.bin");
+        assert_eq!(
+            http.get_to_file(endpoints.auth_url("/err", ""), &err_path, TIMEOUT, 200_000).await.unwrap(),
+            (StatusCode::NOT_FOUND, 0)
+        );
+        assert!(!err_path.exists());
+
+        let too_big_path = root.0.join("too_big.bin");
+        assert_eq!(
+            http.get_to_file(endpoints.auth_url("/big", ""), &too_big_path, TIMEOUT, 50_000).await,
+            Err(Error::TooLarge)
+        );
+        assert!(!too_big_path.exists());
     }
 
     #[tokio::test]

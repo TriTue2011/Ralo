@@ -54,6 +54,9 @@ async fn text_user_group_mention_wire_sqlite_and_burst_ids(){
     }
     let history=send(&app,"GET","/api/thread/g-raw-id/history?type=group",&cookie,"").await.2;
     assert_eq!(history["messages"].as_array().unwrap().len(),2);
+    // 29/11 chủ máy «tôi đánh mới cũng bị»: bản lưu tin tự gửi phải mang mentions như tin nhận, không thì web không tô màu @Tên.
+    let tagged=history["messages"].as_array().unwrap().iter().find(|m|m["text"]=="😀 @Tên").expect("tin gắn thẻ phải có trong lịch sử");
+    assert_eq!((tagged["mentions"][0]["uid"].as_str(),tagged["mentions"][0]["pos"].as_u64(),tagged["mentions"][0]["len"].as_u64()),(Some("fake-peer"),Some(3),Some(4)));
     let mut tasks=Vec::new();for _ in 0..50{let app=app.clone();let cookie=cookie.clone();tasks.push(tokio::spawn(async move {send(&app,"POST","/api/thread/fake-peer/send",&cookie,r#"{"message":"FAKE-CONTENT-MUST-NOT-BE-LOGGED"}"#).await.0}));}
     for task in tasks{assert_eq!(task.await.unwrap(),200);}
     let mut ids:Vec<_>=state.calls.lock().unwrap().iter().map(|(_,_,v)|v["clientId"].as_u64().unwrap()).collect();let count=ids.len();ids.sort_unstable();ids.dedup();assert_eq!(ids.len(),count);

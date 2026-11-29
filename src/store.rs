@@ -1,8 +1,9 @@
 //! Schema và khóa chống trùng tương thích message_store.py (Python).
-use std::{fs::{self, OpenOptions}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::{HashMap, HashSet}, fs::{self, OpenOptions}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use crate::{auth, zalo::{contacts::{ContactBook, PLACEHOLDER_GROUP_MEMBER, is_placeholder_name, is_valid_display_name, placeholder_for}, cursor::text}};
+use crate::{auth, zalo::{contacts::{ContactBook, ContactMeta, PLACEHOLDER_GROUP_MEMBER, classify_contact_meta, is_placeholder_name, is_valid_display_name, placeholder_for}, cursor::text}};
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
@@ -51,6 +52,67 @@ fn utc_date_ymd(unix_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+fn is_placeholder_sender_name(s: &str) -> bool {
+    matches!(s.trim(), "" | "Thành viên nhóm" | "Người lạ")
+}
+
+fn is_placeholder_media_text(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t == "sendBubbleMessage" {
+        return true;
+    }
+    const PREFIXES: [&str; 6] = [
+        "[Hình ảnh]",
+        "[Video]",
+        "[Tập tin]",
+        "[Tin nhắn thoại]",
+        "[Liên kết]",
+        "[Sticker]",
+    ];
+    PREFIXES.iter().any(|p| {
+        t.strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
+fn is_missing_or_empty(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        _ => false,
+    }
+}
+
+fn merge_missing_keys(
+    old_obj: &mut serde_json::Map<String, Value>,
+    new_obj: &serde_json::Map<String, Value>,
+    keys: Option<&[&str]>,
+) -> bool {
+    let mut changed = false;
+    match keys {
+        Some(list) => {
+            for &k in list {
+                if let Some(nv) = new_obj.get(k)
+                    && !is_missing_or_empty(Some(nv))
+                    && is_missing_or_empty(old_obj.get(k))
+                {
+                    old_obj.insert(k.to_string(), nv.clone());
+                    changed = true;
+                }
+            }
+        }
+        None => {
+            for (k, nv) in new_obj {
+                if !is_missing_or_empty(Some(nv)) && is_missing_or_empty(old_obj.get(k)) {
+                    old_obj.insert(k.clone(), nv.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn message_richness(v: &Value, sender_id: &str, own_uid: &str, own_uin: Option<&str>, raw_len: usize) -> (u32, usize) {
     let mut score: u32 = 0;
     if v["recalled"] == true {
@@ -80,6 +142,21 @@ fn message_richness(v: &Value, sender_id: &str, own_uid: &str, own_uin: Option<&
     if !v["raw"]["extraData"].is_null() || !v["raw"]["actionId"].is_null() || !v["raw"]["cmd"].is_null() {
         score += 20;
     }
+    if v["mentions"].as_array().is_some_and(|a| !a.is_empty()) {
+        score += 25;
+    }
+    if v["reply_to"].is_object() || v["raw"]["quote"].is_object() {
+        score += 20;
+    }
+    if !v["file_size"].is_null() {
+        score += 5;
+    }
+    if v["call_record"].is_object() || v["theme"].is_object() || !text(&v["poll_id"]).is_empty() {
+        score += 15;
+    }
+    if v["ttl"].as_i64().is_some_and(|t| t > 0) {
+        score += 5;
+    }
     if sender_id == own_uid {
         score += 15;
     }
@@ -98,6 +175,331 @@ fn message_richness(v: &Value, sender_id: &str, own_uid: &str, own_uin: Option<&
     (score, raw_len)
 }
 
+fn has_enrichable_fields(message: &Value) -> bool {
+    let has_str = |k: &str| message.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_obj = |k: &str| message.get(k).is_some_and(Value::is_object);
+    let has_non_null = |k: &str| message.get(k).is_some_and(|v| !v.is_null());
+    let raw = message.get("raw");
+    let new_content = raw.and_then(|r| r.get("content")).filter(|v| !v.is_null());
+    let incoming_is_sticker = first(&message["raw"], &["msgType", "type"]) == "chat.sticker"
+        || message["kind"].as_str() == Some("sticker");
+    let new_content_rich = new_content.is_some_and(|c| {
+        c.is_object() || (incoming_is_sticker && crate::ingress::sticker_info("chat.sticker", c).is_some())
+    });
+    has_str("file_url")
+        || has_str("thumb_url")
+        || has_obj("sticker")
+        || message.get("mentions").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        || has_obj("reply_to")
+        || raw.and_then(|r| r.get("quote")).is_some_and(Value::is_object)
+        || raw.and_then(|r| r.get("extraData")).is_some_and(|v| !v.is_null())
+        || raw.and_then(|r| r.get("propertyExt")).is_some_and(|v| !v.is_null())
+        || new_content_rich
+        || has_str("file_name")
+        || has_non_null("file_size")
+        || has_str("file_ext")
+        || has_non_null("file_checksum")
+        || has_non_null("f_type")
+        || has_obj("call_record")
+        || has_str("poll_id")
+        || has_obj("theme")
+        || message.get("ttl").and_then(Value::as_i64).is_some_and(|t| t > 0)
+        || (message["kind"].as_str().is_some_and(|k| k != "text")
+            && message
+                .get("sender_name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !is_placeholder_sender_name(s)))
+}
+
+fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
+    if old_json["recalled"] == true {
+        return false;
+    }
+    let has_file_url = message.get("file_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_thumb_url = message.get("thumb_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_sticker = message.get("sticker").is_some_and(Value::is_object);
+    let new_content = message.get("raw").and_then(|r| r.get("content")).filter(|v| !v.is_null());
+    let new_extra = message.get("raw").and_then(|r| r.get("extraData")).filter(|v| !v.is_null() && v.as_str() != Some(""));
+    let new_prop = message.get("raw").and_then(|r| r.get("propertyExt")).filter(|v| !v.is_null() && v.as_str() != Some(""));
+    let mut changed = false;
+    let mut got_media_url = false;
+    if has_file_url && old_json.get("file_url").and_then(Value::as_str).unwrap_or("").is_empty() {
+        old_json["file_url"] = message["file_url"].clone();
+        changed = true;
+        got_media_url = true;
+    }
+    if has_thumb_url && old_json.get("thumb_url").and_then(Value::as_str).unwrap_or("").is_empty() {
+        old_json["thumb_url"] = message["thumb_url"].clone();
+        changed = true;
+        got_media_url = true;
+    }
+    if got_media_url && let Some(obj) = old_json.as_object_mut() {
+        obj.remove("local_only");
+    }
+
+    for key in ["file_name", "file_ext"] {
+        let new_v = text(&message[key]);
+        if !new_v.is_empty() && text(&old_json[key]).is_empty() {
+            old_json[key] = json!(new_v);
+            changed = true;
+        }
+    }
+    for key in ["file_size", "file_checksum", "f_type"] {
+        if let Some(v) = message.get(key).filter(|v| !v.is_null() && v.as_str() != Some(""))
+            && old_json.get(key).is_none_or(|o| o.is_null() || o.as_str() == Some(""))
+        {
+            old_json[key] = v.clone();
+            changed = true;
+        }
+    }
+
+    if let Some(new_mentions) = message.get("mentions").filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        && old_json.get("mentions").and_then(Value::as_array).is_none_or(Vec::is_empty)
+    {
+        old_json["mentions"] = new_mentions.clone();
+        changed = true;
+    }
+
+    if old_json.get("reply_to").is_none_or(Value::is_null) {
+        if message.get("reply_to").is_some_and(Value::is_object) {
+            old_json["reply_to"] = message["reply_to"].clone();
+            changed = true;
+        }
+    } else if let Some(new_rt) = message.get("reply_to").and_then(Value::as_object)
+        && let Some(old_rt) = old_json.get_mut("reply_to").and_then(Value::as_object_mut)
+    {
+        const REPLY_KEYS: [&str; 9] = [
+            "owner",
+            "text",
+            "global_msg_id",
+            "client_id",
+            "thumb",
+            "attach_kind",
+            "attach_name",
+            "sticker_id",
+            "sticker_cat_id",
+        ];
+        if merge_missing_keys(old_rt, new_rt, Some(&REPLY_KEYS)) {
+            changed = true;
+        }
+    }
+
+    let new_gmid = first(message, &["global_msg_id"]);
+    if !new_gmid.is_empty() && first(old_json, &["global_msg_id"]).is_empty() {
+        old_json["global_msg_id"] = json!(new_gmid);
+        changed = true;
+    }
+    let new_cid = first(message, &["client_id"]);
+    if !new_cid.is_empty() && first(old_json, &["client_id"]).is_empty() {
+        old_json["client_id"] = json!(new_cid);
+        changed = true;
+    }
+
+    if let Some(raw_obj) = old_json.get_mut("raw").and_then(Value::as_object_mut) {
+        if let Some(new_raw_mentions) = message
+            .get("raw")
+            .and_then(|r| r.get("mentions"))
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            && raw_obj.get("mentions").and_then(Value::as_array).is_none_or(Vec::is_empty)
+        {
+            raw_obj.insert("mentions".to_string(), new_raw_mentions.clone());
+            changed = true;
+        }
+
+        if let Some(new_quote) = message.get("raw").and_then(|r| r.get("quote")).filter(|v| v.is_object()) {
+            if raw_obj.get("quote").is_none_or(Value::is_null) {
+                raw_obj.insert("quote".to_string(), new_quote.clone());
+                changed = true;
+            } else if let Some(new_q_obj) = new_quote.as_object()
+                && let Some(old_q_obj) = raw_obj.get_mut("quote").and_then(Value::as_object_mut)
+                && merge_missing_keys(old_q_obj, new_q_obj, None)
+            {
+                changed = true;
+            }
+        }
+
+        if let Some(content) = new_content {
+            let incoming_is_sticker = first(&message["raw"], &["msgType", "type"]) == "chat.sticker"
+                || message["kind"].as_str() == Some("sticker");
+            let incoming_has_sticker = incoming_is_sticker
+                && crate::ingress::sticker_info("chat.sticker", content).is_some();
+            if raw_obj.get("content").is_some_and(Value::is_object) {
+                if let Some(new_c_obj) = content.as_object()
+                    && let Some(old_c_obj) = raw_obj.get_mut("content").and_then(Value::as_object_mut)
+                {
+                    const CONTENT_KEYS: &[&str] = &[
+                        "href",
+                        "thumb",
+                        "thumbUrl",
+                        "oriUrl",
+                        "normalUrl",
+                        "hd",
+                        "fileUrl",
+                        "url",
+                        "title",
+                        "description",
+                        "params",
+                        "action",
+                        "id",
+                        "catId",
+                        "type",
+                        "stickerWebpUrl",
+                        "stickerSpriteUrl",
+                        "stickerGifUrl",
+                        "stickerUrl",
+                        "totalFrames",
+                        "duration",
+                        "ext",
+                        "fkey",
+                        "source",
+                        "checksum",
+                        "version",
+                        "data",
+                        "backgroundUrl",
+                        "actionBarColor",
+                        "msg",
+                    ];
+                    if merge_missing_keys(old_c_obj, new_c_obj, Some(CONTENT_KEYS)) {
+                        changed = true;
+                    }
+                }
+            } else {
+                let old_is_replaceable = match raw_obj.get("content") {
+                    None | Some(Value::Null) => true,
+                    Some(v) if v.is_string() => {
+                        content.is_object()
+                            || (incoming_has_sticker
+                                && crate::ingress::sticker_info("chat.sticker", v).is_none())
+                    }
+                    _ => false,
+                };
+                if old_is_replaceable && (content.is_object() || incoming_has_sticker) {
+                    raw_obj.insert("content".to_string(), content.clone());
+                    changed = true;
+                }
+            }
+        }
+        if let Some(extra) = new_extra
+            && is_missing_or_empty(raw_obj.get("extraData"))
+        {
+            raw_obj.insert("extraData".to_string(), extra.clone());
+            changed = true;
+        }
+        if let Some(prop) = new_prop
+            && is_missing_or_empty(raw_obj.get("propertyExt"))
+        {
+            raw_obj.insert("propertyExt".to_string(), prop.clone());
+            changed = true;
+        }
+        let new_dname = text(&message["raw"]["dName"]);
+        if !new_dname.is_empty() && is_missing_or_empty(raw_obj.get("dName")) {
+            raw_obj.insert("dName".to_string(), json!(new_dname));
+            changed = true;
+        }
+        let new_msg_type = text(&message["raw"]["msgType"]);
+        let old_msg_type = raw_obj.get("msgType").map(text).unwrap_or_default();
+        if !new_msg_type.is_empty()
+            && new_msg_type != "webchat"
+            && (old_msg_type.is_empty() || old_msg_type == "webchat")
+        {
+            raw_obj.insert("msgType".to_string(), json!(new_msg_type));
+            changed = true;
+        }
+        let new_raw_gmid = first(&message["raw"], &["globalMsgId"]);
+        let old_raw_gmid = raw_obj.get("globalMsgId").map(text).unwrap_or_default();
+        if !new_raw_gmid.is_empty() && (old_raw_gmid.is_empty() || old_raw_gmid == "0") {
+            raw_obj.insert("globalMsgId".to_string(), message["raw"]["globalMsgId"].clone());
+            changed = true;
+        }
+        let new_raw_cid = first(&message["raw"], &["cliMsgId", "cliMsgID"]);
+        let old_raw_cid = raw_obj.get("cliMsgId").map(text).unwrap_or_default();
+        if !new_raw_cid.is_empty() && (old_raw_cid.is_empty() || old_raw_cid == "0") {
+            let val = message["raw"]
+                .get("cliMsgId")
+                .filter(|v| !text(v).is_empty() && text(v) != "0")
+                .cloned()
+                .unwrap_or_else(|| json!(new_raw_cid));
+            raw_obj.insert("cliMsgId".to_string(), val);
+            changed = true;
+        }
+    }
+
+    let old_sender_name = text(&old_json["sender_name"]);
+    if is_placeholder_sender_name(&old_sender_name) {
+        let candidate = [first(message, &["sender_name"]), text(&message["raw"]["dName"])]
+            .into_iter()
+            .find(|s| !is_placeholder_sender_name(s));
+        if let Some(name) = candidate {
+            old_json["sender_name"] = json!(name);
+            changed = true;
+        }
+    }
+
+    if has_sticker && old_json.get("sticker").is_none_or(Value::is_null) {
+        old_json["sticker"] = message["sticker"].clone();
+        old_json["kind"] = json!("sticker");
+        let cur_t = text(&old_json["text"]);
+        if cur_t.is_empty() || cur_t == "sendBubbleMessage" || cur_t.trim_start().starts_with('{') {
+            old_json["text"] = json!("[Sticker]");
+        }
+        changed = true;
+    }
+
+    let old_kind = old_json["kind"].as_str().unwrap_or("");
+    let new_kind = message["kind"].as_str().unwrap_or("");
+    if !new_kind.is_empty()
+        && new_kind != "text"
+        && (old_kind.is_empty()
+            || old_kind == "text"
+            || (old_kind == "file" && matches!(new_kind, "photo" | "video" | "voice" | "sticker")))
+    {
+        old_json["kind"] = json!(new_kind);
+        changed = true;
+    }
+
+    let old_t = text(&old_json["text"]);
+    let new_t = text(&message["text"]);
+    if !new_t.is_empty()
+        && (is_placeholder_media_text(&old_t)
+            || (old_json["kind"] == "sticker" && old_t.trim_start().starts_with('{')))
+        && (!is_placeholder_media_text(&new_t) || old_t.is_empty())
+    {
+        old_json["text"] = json!(new_t);
+        changed = true;
+    }
+
+    if message.get("call_record").is_some_and(Value::is_object)
+        && old_json.get("call_record").is_none_or(Value::is_null)
+    {
+        old_json["call_record"] = message["call_record"].clone();
+        changed = true;
+    }
+    let new_poll_id = text(&message["poll_id"]);
+    if !new_poll_id.is_empty() && text(&old_json["poll_id"]).is_empty() {
+        old_json["poll_id"] = json!(new_poll_id);
+        changed = true;
+    }
+    let new_pq = text(&message["poll_question"]);
+    if !new_pq.is_empty() && text(&old_json["poll_question"]).is_empty() {
+        old_json["poll_question"] = json!(new_pq);
+        changed = true;
+    }
+    if message.get("theme").is_some_and(Value::is_object)
+        && old_json.get("theme").is_none_or(Value::is_null)
+    {
+        old_json["theme"] = message["theme"].clone();
+        changed = true;
+    }
+    if let Some(new_ttl) = message.get("ttl").and_then(Value::as_i64).filter(|t| *t > 0)
+        && old_json.get("ttl").and_then(Value::as_i64).is_none_or(|t| t <= 0)
+    {
+        old_json["ttl"] = json!(new_ttl);
+        changed = true;
+    }
+
+    changed
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error { Io, Database, Account, TooLarge }
 impl std::fmt::Display for Error {
@@ -106,6 +508,110 @@ impl std::fmt::Display for Error {
     }
 }
 impl From<rusqlite::Error> for Error { fn from(_: rusqlite::Error) -> Self { Self::Database } }
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCheckpoint {
+    #[serde(default)]
+    pub last_seq_id: i64,
+    #[serde(default)]
+    pub last_sync_at: i64,
+    #[serde(default)]
+    pub full_completed: bool,
+    #[serde(default)]
+    pub thread_watermarks: HashMap<String, (u64, i64)>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ThreadStats {
+    pub count: u64,
+    pub max_ts: f64,
+    pub min_ts: f64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct HistoryBatchResult {
+    pub added: usize,
+    pub enriched: usize,
+    pub dups: usize,
+    pub skipped_too_large: usize,
+    pub threads: HashSet<(String, String)>,
+    pub read_points: usize,
+    pub dedup_us: u64,
+    pub insert_us: u64,
+    pub trim_us: u64,
+    pub mark_read_us: u64,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim_allocator_memory() -> bool {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` của glibc an toàn đa luồng, chỉ trả các trang rảnh về OS.
+    unsafe { malloc_trim(0) != 0 }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim_allocator_memory() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_rss_kib() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(tok) = rest.split_whitespace().next()
+                && let Ok(kb) = tok.parse::<u64>()
+            {
+                return Some(kb);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_rss_kib() -> Option<u64> {
+    None
+}
+
+struct DedupCandidates {
+    msg_id_col: String,
+    global_id_col: String,
+    candidate_ids: Vec<String>,
+    client_ids: Vec<String>,
+}
+
+fn collect_dedup_candidates(message: &Value) -> DedupCandidates {
+    let raw_msg_id = first(&message["raw"], &["msgId", "msgID"]);
+    let raw_global_id = first(&message["raw"], &["globalMsgId"]);
+    let msg_id_col = {
+        let m = first(message, &["id", "client_id"]);
+        if m.is_empty() { raw_msg_id.clone() } else { m }
+    };
+    let global_id_col = text(&message["global_msg_id"]);
+    let mut candidate_ids: Vec<String> = Vec::new();
+    for s in [&msg_id_col, &global_id_col, &raw_msg_id, &raw_global_id] {
+        if !s.is_empty() && s != "0" && !candidate_ids.contains(s) {
+            candidate_ids.push(s.clone());
+        }
+    }
+    let top_client_id = first(message, &["client_id"]);
+    let raw_client_id = first(&message["raw"], &["cliMsgId", "cliMsgID"]);
+    let mut client_ids: Vec<String> = Vec::new();
+    for s in [&top_client_id, &raw_client_id] {
+        if !s.is_empty() && s != "0" && !candidate_ids.contains(s) && !client_ids.contains(s) {
+            client_ids.push(s.clone());
+        }
+    }
+    DedupCandidates {
+        msg_id_col,
+        global_id_col,
+        candidate_ids,
+        client_ids,
+    }
+}
 
 pub struct Store { conn: Mutex<Connection>, path: PathBuf, uid: String, dir: PathBuf, contacts: Mutex<Option<Arc<ContactBook>>> }
 
@@ -141,7 +647,7 @@ impl Store {
             if saved.is_some_and(|saved| !saved.is_empty() && saved != uid) { return Err(Error::Account); }
         }
         let had_reads: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reads')",[],|r| r.get(0))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=16777216;")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=16777216; PRAGMA cache_size=-8000; PRAGMA temp_store=FILE;")?;
         let page_size: u64 = conn.query_row("PRAGMA page_size",[],|r|r.get(0))?;
         conn.pragma_update(None,"max_page_count",(1024 * 1024 * 1024u64) / page_size)?;
         conn.execute_batch(SCHEMA)?;
@@ -184,7 +690,13 @@ impl Store {
             if backup_path.exists() {
                 backup_path = PathBuf::from(format!("{}.truoc-don-trung-{date}-{now_s}", path.display()));
             }
-            fs::copy(path, &backup_path).map_err(|_| Error::Io)?;
+            // Không chép được bản sao lưu (đĩa đầy, ổ chỉ đọc…) ⇒ BỎ QUA di trú lần này, KHÔNG làm hỏng việc mở kho — tài khoản vẫn nhận tin;
+            // lần khởi động sau còn chỗ thì làm tiếp (soát 29/11: ENOSPC từng làm cả tài khoản không chạy).
+            if let Err(e) = fs::copy(path, &backup_path) {
+                eprintln!("[kho] bo_qua_don_trung: khong_sao_luu_duoc loi={}", e.kind());
+                let _ = fs::remove_file(&backup_path);
+                return Ok(());
+            }
             #[cfg(unix)] {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
@@ -319,30 +831,38 @@ impl Store {
             e["thread_type"].as_str() == Some(kind) && e["thread_id"].as_str() == Some(thread)
         });
         let key = dedup_key(message);
-        let raw_msg_id = first(&message["raw"], &["msgId", "msgID"]);
-        let raw_global_id = first(&message["raw"], &["globalMsgId"]);
-        let msg_id_col = {
-            let m = first(message, &["id", "client_id"]);
-            if m.is_empty() { raw_msg_id.clone() } else { m }
-        };
-        let global_id_col = text(&message["global_msg_id"]);
-        let mut candidate_ids: Vec<String> = Vec::new();
-        for s in [&msg_id_col, &global_id_col, &raw_msg_id, &raw_global_id] {
-            if !s.is_empty() && s != "0" && !candidate_ids.contains(s) {
-                candidate_ids.push(s.clone());
-            }
-        }
+        let cands = collect_dedup_candidates(message);
+        let sender_col = text(&message["sender_id"]);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut existing_key: Option<String> = None;
-        for cid in &candidate_ids {
+        for cid in &cands.candidate_ids {
             existing_key = tx.query_row(
-                "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=?) LIMIT 1",
-                params![kind, thread, cid, cid],
+                "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND msg_id=? AND msg_id <> '' LIMIT 1",
+                params![kind, thread, cid],
                 |r| r.get(0),
             ).optional()?;
+            if existing_key.is_none() {
+                existing_key = tx.query_row(
+                    "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND global_msg_id=? AND global_msg_id <> '' LIMIT 1",
+                    params![kind, thread, cid],
+                    |r| r.get(0),
+                ).optional()?;
+            }
             if existing_key.is_some() {
                 break;
+            }
+        }
+        if existing_key.is_none() {
+            for cid in &cands.client_ids {
+                existing_key = tx.query_row(
+                    "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND msg_id=? AND msg_id <> '' AND (global_msg_id='' OR ?='' OR sender_id=?) LIMIT 1",
+                    params![kind, thread, cid, &sender_col, &sender_col],
+                    |r| r.get(0),
+                ).optional()?;
+                if existing_key.is_some() {
+                    break;
+                }
             }
         }
         let (inserted, target_key): (usize, String) = if let Some(found_key) = existing_key {
@@ -350,78 +870,45 @@ impl Store {
         } else {
             let n = tx.execute(
                 "INSERT OR IGNORE INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                params![kind, thread, &key, text(&message["sender_id"]), &msg_id_col, &global_id_col, first(message, &["msg_type", "kind"]), first_text(message, &["text", "file_name"]), message["time"].as_f64().unwrap_or(0.0), raw],
+                params![kind, thread, &key, &sender_col, &cands.msg_id_col, &cands.global_id_col, first(message, &["msg_type", "kind"]), first_text(message, &["text", "file_name"]), message["time"].as_f64().unwrap_or(0.0), raw],
             )?;
             (n, key)
         };
-        if inserted == 0 {
-            let has_file_url = message.get("file_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-            let has_thumb_url = message.get("thumb_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-            let has_sticker = message.get("sticker").is_some_and(Value::is_object);
-            let new_content = message.get("raw").and_then(|r| r.get("content")).filter(|v| !v.is_null());
-            let new_extra = message.get("raw").and_then(|r| r.get("extraData")).filter(|v| !v.is_null());
-            if has_file_url || has_thumb_url || has_sticker || new_content.is_some() || new_extra.is_some() {
-                let old_raw: Option<String> = tx.query_row(
-                    "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",
-                    params![kind, thread, &target_key], |r| r.get(0)).optional()?;
-                if let Some(old_s) = old_raw && let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s)
-                    && old_json["recalled"] != true {
-                    let mut changed = false;
-                    if has_file_url && old_json.get("file_url").and_then(Value::as_str).unwrap_or("").is_empty() {
-                        old_json["file_url"] = message["file_url"].clone();
-                        changed = true;
-                    }
-                    if has_thumb_url && old_json.get("thumb_url").and_then(Value::as_str).unwrap_or("").is_empty() {
-                        old_json["thumb_url"] = message["thumb_url"].clone();
-                        changed = true;
-                    }
-                    if let Some(raw_obj) = old_json.get_mut("raw").and_then(Value::as_object_mut) {
-                        if let Some(content) = new_content {
-                            let old_content = raw_obj.get("content");
-                            let incoming_has_href = content.get("href").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-                            let incoming_is_sticker = first(&message["raw"], &["msgType", "type"]) == "chat.sticker"
-                                || message["kind"].as_str() == Some("sticker");
-                            let incoming_has_sticker = incoming_is_sticker
-                                && crate::ingress::sticker_info("chat.sticker", content).is_some();
-                            let old_missing_or_incomplete = match old_content {
-                                None => true,
-                                Some(v) if v.is_null() => true,
-                                Some(Value::String(s)) => incoming_has_sticker && (s.is_empty() || s == "[Sticker]" || s == "{}"),
-                                Some(v) if v.is_object() => {
-                                    (incoming_has_href && v.get("href").and_then(Value::as_str).unwrap_or("").is_empty())
-                                        || (incoming_has_sticker && first(v, &["id", "stickerId", "sticker_id"]).is_empty())
-                                }
-                                _ => false,
-                            };
-                            if old_missing_or_incomplete {
-                                raw_obj.insert("content".to_string(), content.clone());
-                                changed = true;
-                            }
-                        }
-                        if let Some(extra) = new_extra && raw_obj.get("extraData").is_none_or(Value::is_null) {
-                            raw_obj.insert("extraData".to_string(), extra.clone());
-                            changed = true;
-                        }
-                    }
-                    if has_sticker && old_json.get("sticker").is_none_or(Value::is_null) {
-                        old_json["sticker"] = message["sticker"].clone();
-                        old_json["kind"] = json!("sticker");
-                        let cur_t = text(&old_json["text"]);
-                        if cur_t.is_empty() || cur_t == "sendBubbleMessage" || cur_t.trim_start().starts_with('{') {
-                            old_json["text"] = json!("[Sticker]");
-                        }
-                        changed = true;
-                    }
-                    if changed && let Ok(updated_raw) = serde_json::to_string(&old_json) && updated_raw.len() <= MAX_MESSAGE {
-                        let _ = tx.execute(
-                            "UPDATE messages SET raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
-                            params![updated_raw, kind, thread, &target_key]);
-                    }
-                }
+        if inserted == 0 && has_enrichable_fields(message) {
+            let old_raw: Option<String> = tx.query_row(
+                "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+                params![kind, thread, &target_key],
+                |r| r.get(0),
+            ).optional()?;
+            if let Some(old_s) = old_raw
+                && let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s)
+                && merge_duplicate_message(&mut old_json, message)
+                && let Ok(updated_raw) = serde_json::to_string(&old_json)
+                && updated_raw.len() <= MAX_MESSAGE
+            {
+                let _ = tx.execute(
+                    "UPDATE messages SET msg_type=?, content=?, global_msg_id=CASE WHEN global_msg_id='' THEN ? ELSE global_msg_id END, raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+                    params![
+                        first(&old_json, &["msg_type", "kind"]),
+                        first_text(&old_json, &["text", "file_name"]),
+                        text(&old_json["global_msg_id"]),
+                        updated_raw,
+                        kind,
+                        thread,
+                        &target_key,
+                    ],
+                );
             }
         }
         if inserted > 0 && max > 0 && !exempt {
-            tx.execute("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT -1 OFFSET ?)", params![kind,thread,max])?;
+            let count: u64 = tx.query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_type=? AND thread_id=?",
+                params![kind, thread],
+                |r| r.get(0),
+            )?;
+            if count > max {
+                tx.execute("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT -1 OFFSET ?)", params![kind,thread,max])?;
+            }
         }
         tx.commit()?;
         Ok(inserted > 0)
@@ -533,6 +1020,12 @@ impl Store {
         Ok(removed)
     }
 
+    /// Thời điểm tin mới nhất đang có trong hội thoại (None nếu chưa có tin nào).
+    pub fn latest_ts(&self, kind: &str, thread: &str) -> Result<Option<f64>, Error> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=?", params![kind, thread], |r| r.get::<_, Option<f64>>(0))?)
+    }
+
     pub fn change_message(&self, kind: &str, thread: &str, content: &Value, delete: bool) -> Result<Vec<String>, Error> {
         let items = content.as_array().cloned().unwrap_or_else(||vec![content.clone()]);
         let mut conn=self.conn.lock().unwrap();let tx=conn.transaction()?;let mut changed=Vec::new();
@@ -577,6 +1070,63 @@ impl Store {
         }))
     }
 
+    pub fn thread_message_count(&self, kind: &str, thread: &str) -> Result<u64, Error> {
+        let conn = self.conn.lock().unwrap();
+        let count: u64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE thread_type=? AND thread_id=?",
+            params![kind, thread],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn oldest_global_msg_id(&self, kind: &str, thread: &str) -> Result<Option<String>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT global_msg_id, CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT) FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts ASC, rowid ASC LIMIT 20",
+        )?;
+        let mut rows = stmt.query(params![kind, thread])?;
+        let is_valid = |s: &str| {
+            let t = s.trim();
+            !t.is_empty() && t != "0" && t.bytes().all(|b| b.is_ascii_digit())
+        };
+        let mut fallback: Option<String> = None;
+        while let Some(row) = rows.next()? {
+            let g_id: Option<String> = row.get(0)?;
+            let raw_id: Option<String> = row.get(1)?;
+            if let Some(id) = g_id.filter(|s| is_valid(s)) {
+                return Ok(Some(id.trim().to_owned()));
+            }
+            if fallback.is_none()
+                && let Some(id) = raw_id.filter(|s| is_valid(s))
+            {
+                fallback = Some(id.trim().to_owned());
+            }
+        }
+        Ok(fallback)
+    }
+
+    pub fn thread_is_oa_or_bot(&self, kind: &str, thread: &str) -> Result<bool, Error> {
+        if kind != "user" || thread.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC, rowid DESC LIMIT 5",
+        )?;
+        let mut rows = stmt.query(params![kind, thread])?;
+        while let Some(row) = rows.next()? {
+            let raw_str: String = row.get(0)?;
+            if let Ok(val) = serde_json::from_str::<Value>(&raw_str) {
+                let meta = crate::zalo::contacts::classify_contact_meta(&val, false, false);
+                if meta.is_oa || meta.is_bot {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn threads(&self) -> Result<Vec<Value>, Error> {
         let book = self.contacts.lock().unwrap().clone();
         let conn = self.conn.lock().unwrap();
@@ -585,22 +1135,47 @@ impl Store {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let kind: String = row.get(0)?; let thread: String = row.get(1)?;
-            let (incoming,unread): (u64,u64) = conn.query_row("SELECT COUNT(*),COALESCE(SUM(ts>COALESCE((SELECT ts FROM reads WHERE thread_type=? AND thread_id=?),0)),0) FROM messages WHERE thread_type=? AND thread_id=? AND ((?='group' AND sender_id NOT IN (?,'me','')) OR (?='user' AND sender_id=?))",params![kind,thread,kind,thread,kind,self.uid,kind,thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let is_cloud = kind == "user" && book.as_ref().is_some_and(|b| b.is_send2me(&thread));
+            let (mut incoming, mut unread): (u64,u64) = conn.query_row("SELECT COUNT(*),COALESCE(SUM(ts>COALESCE((SELECT ts FROM reads WHERE thread_type=? AND thread_id=?),0)),0) FROM messages WHERE thread_type=? AND thread_id=? AND ((?='group' AND sender_id NOT IN (?,'me','')) OR (?='user' AND sender_id=?))",params![kind,thread,kind,thread,kind,self.uid,kind,thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
             let latest: String = conn.query_row("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",params![kind,thread],|r|r.get(0))?;
             let last: Value = crate::ingress::heal(&serde_json::from_str(&latest).unwrap_or(json!({})), &self.uid);
             let contact_name = book.as_ref().and_then(|b| b.name(&kind, &thread));
-            let incoming_name = if contact_name.is_none() && kind == "user" {
+            let latest_incoming: Option<Value> = if kind == "user" {
                 conn.query_row(
                     "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND sender_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",
                     params![kind, thread, thread], |r| r.get::<_, String>(0),
-                ).optional()?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| {
-                    let name = first(&v, &["sender_name"]);
+                ).optional()?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            } else {
+                None
+            };
+            let incoming_name = if contact_name.is_none() && kind == "user" {
+                latest_incoming.as_ref().and_then(|v| {
+                    let name = first(v, &["sender_name"]);
                     let name = if name.is_empty() { first(&v["raw"], &["dName", "displayName", "zaloName"]) } else { name };
                     is_valid_display_name(&name, &thread).then_some(name)
                 })
             } else {
                 None
             };
+            let meta = if kind == "user" {
+                let mut m = classify_contact_meta(&last, is_cloud, false);
+                if let Some(v) = &latest_incoming {
+                    m.merge(&classify_contact_meta(v, is_cloud, false));
+                }
+                if let Some(bm) = book.as_ref().and_then(|b| b.meta(&thread)) {
+                    m.merge(&bm);
+                }
+                if is_cloud {
+                    m.merge(&ContactMeta::cloud());
+                }
+                m
+            } else {
+                ContactMeta::default()
+            };
+            if is_cloud || meta.is_cloud {
+                incoming = 0;
+                unread = 0;
+            }
             let raw_sender = text(&last["sender_name"]);
             let last_out = last["is_self"].as_bool().unwrap_or(false);
             let sid = text(&last["sender_id"]);
@@ -628,9 +1203,11 @@ impl Store {
                 .or(incoming_name)
                 .or(last_fallback)
                 .unwrap_or_else(|| placeholder_for(&kind, status).to_owned());
-            out.push(json!({"thread_type":kind,"thread_id":thread,"count":row.get::<_,u64>(2)?,"incoming_count":incoming,"unread":unread,
+            let mut entry = json!({"thread_type":kind,"thread_id":thread,"count":row.get::<_,u64>(2)?,"incoming_count":incoming,"unread":unread,
                 "first_ts":row.get::<_,f64>(3)?,"last_ts":row.get::<_,f64>(4)?,"last_text":first_text(&last,&["text","file_name"]),
-                "last_out":last_out,"last_sender_name":resolved_sender,"name":display_name}));
+                "last_out":last_out,"last_sender_name":resolved_sender,"name":display_name});
+            meta.attach_to_value(&mut entry);
+            out.push(entry);
         }
         Ok(out)
     }
@@ -776,6 +1353,327 @@ impl Store {
         let (rows, threads, oldest): (u64,u64,f64) = conn.query_row("SELECT COUNT(*),COUNT(DISTINCT thread_type || '|' || thread_id),COALESCE(MIN(CASE WHEN ts>0 THEN ts END),0) FROM messages",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let bytes: u64 = ["","-wal","-shm"].iter().map(|suffix|fs::metadata(format!("{}{suffix}",self.path.display())).map(|m|m.len()).unwrap_or(0)).sum();
         Ok(json!({"messages":rows,"threads":threads,"messages_bytes":bytes,"files_bytes":0,"sync_bytes":0,"oldest_ts":oldest}))
+    }
+
+    pub fn get_sync_checkpoint(&self) -> Result<SyncCheckpoint, Error> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='phone_sync_checkpoint_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) if !s.trim().is_empty() => {
+                Ok(serde_json::from_str::<SyncCheckpoint>(&s).unwrap_or_default())
+            }
+            _ => Ok(SyncCheckpoint::default()),
+        }
+    }
+
+    pub fn save_sync_checkpoint(&self, cp: &SyncCheckpoint) -> Result<(), Error> {
+        let raw = serde_json::to_string(cp).map_err(|_| Error::Database)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('phone_sync_checkpoint_v1',?)",
+            params![raw],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_sync_checkpoint(&self) -> Result<(), Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM meta WHERE key='phone_sync_checkpoint_v1'", [])?;
+        Ok(())
+    }
+
+    pub fn thread_stats(&self) -> Result<HashMap<(String, String), ThreadStats>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT thread_type, thread_id, COUNT(*), COALESCE(MAX(ts), 0.0), COALESCE(MIN(ts), 0.0) FROM messages GROUP BY thread_type, thread_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                ThreadStats {
+                    count: r.get::<_, u64>(2)?,
+                    max_ts: r.get::<_, f64>(3)?,
+                    min_ts: r.get::<_, f64>(4)?,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (kind, thread, stats) = row?;
+            out.insert((kind, thread), stats);
+        }
+        Ok(out)
+    }
+
+    pub fn record_history_batch(
+        &self,
+        items: &[(String, String, Value)],
+        read_upto: &HashMap<(String, String), f64>,
+        read_to_latest: &HashSet<(String, String)>,
+        seen_events: &[(String, String, Option<f64>, Option<String>)],
+    ) -> Result<HistoryBatchResult, Error> {
+        let settings = self.retention();
+        let max: u64 = settings["max_per_thread"].as_u64().unwrap_or(20000);
+        let exempt_set: HashSet<(String, String)> = settings["exceptions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let kind = e["thread_type"].as_str()?;
+                let thread = e["thread_id"].as_str()?;
+                Some((kind.to_owned(), thread.to_owned()))
+            })
+            .collect();
+
+        let mut res = HistoryBatchResult::default();
+        let mut inserted_threads: HashSet<(String, String)> = HashSet::new();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt_find_msgid = tx.prepare(
+                "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND msg_id=? AND msg_id <> '' LIMIT 1",
+            )?;
+            let mut stmt_find_gmsgid = tx.prepare(
+                "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND global_msg_id=? AND global_msg_id <> '' LIMIT 1",
+            )?;
+            let mut stmt_find_client_msgid = tx.prepare(
+                "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND msg_id=? AND msg_id <> '' AND (global_msg_id='' OR ?='' OR sender_id=?) LIMIT 1",
+            )?;
+            let mut stmt_insert = tx.prepare(
+                "INSERT OR IGNORE INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            )?;
+            let mut stmt_select_raw = tx.prepare(
+                "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+            )?;
+            let mut stmt_update_raw = tx.prepare(
+                "UPDATE messages SET msg_type=?, content=?, global_msg_id=CASE WHEN global_msg_id='' THEN ? ELSE global_msg_id END, raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+            )?;
+            let mut stmt_count_thread = tx.prepare(
+                "SELECT COUNT(*) FROM messages WHERE thread_type=? AND thread_id=?",
+            )?;
+            let mut stmt_trim_thread = tx.prepare(
+                "DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT -1 OFFSET ?)",
+            )?;
+            let mut stmt_max_ts = tx.prepare(
+                "SELECT COALESCE(MAX(ts), 0.0) FROM messages WHERE thread_type=? AND thread_id=?",
+            )?;
+            let mut stmt_find_ts_msgid = tx.prepare(
+                "SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=? AND msg_id=? AND msg_id <> ''",
+            )?;
+            let mut stmt_find_ts_gmsgid = tx.prepare(
+                "SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=? AND global_msg_id=? AND global_msg_id <> ''",
+            )?;
+            let mut stmt_find_ts_raw = tx.prepare(
+                "SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=? AND CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?",
+            )?;
+            let mut stmt_upsert_read = tx.prepare(
+                "INSERT INTO reads(thread_type,thread_id,ts) VALUES(?,?,?) ON CONFLICT(thread_type,thread_id) DO UPDATE SET ts = MAX(reads.ts, excluded.ts)",
+            )?;
+
+            for (kind, thread, message) in items {
+                let raw = serde_json::to_string(message).map_err(|_| Error::Database)?;
+                if raw.len() > MAX_MESSAGE {
+                    res.skipped_too_large += 1;
+                    continue;
+                }
+                let key = dedup_key(message);
+                let cands = collect_dedup_candidates(message);
+                let sender_col = text(&message["sender_id"]);
+
+                let t_dedup = Instant::now();
+                let mut existing_key: Option<String> = None;
+                for cid in &cands.candidate_ids {
+                    for stmt in [&mut stmt_find_msgid, &mut stmt_find_gmsgid] {
+                        existing_key = stmt
+                            .query_row(params![kind, thread, cid], |r| r.get::<_, String>(0))
+                            .optional()?;
+                        if existing_key.is_some() {
+                            break;
+                        }
+                    }
+                    if existing_key.is_some() {
+                        break;
+                    }
+                }
+                if existing_key.is_none() {
+                    for cid in &cands.client_ids {
+                        existing_key = stmt_find_client_msgid
+                            .query_row(
+                                params![kind, thread, cid, &sender_col, &sender_col],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?;
+                        if existing_key.is_some() {
+                            break;
+                        }
+                    }
+                }
+                res.dedup_us += t_dedup.elapsed().as_micros() as u64;
+
+                let t_ins = Instant::now();
+                let (inserted, target_key): (usize, String) = if let Some(found_key) = existing_key {
+                    (0usize, found_key)
+                } else {
+                    let n = stmt_insert.execute(params![
+                        kind,
+                        thread,
+                        &key,
+                        &sender_col,
+                        &cands.msg_id_col,
+                        &cands.global_id_col,
+                        first(message, &["msg_type", "kind"]),
+                        first_text(message, &["text", "file_name"]),
+                        message["time"].as_f64().unwrap_or(0.0),
+                        raw,
+                    ])?;
+                    (n, key)
+                };
+                if inserted > 0 {
+                    res.added += 1;
+                    res.threads.insert((kind.clone(), thread.clone()));
+                    inserted_threads.insert((kind.clone(), thread.clone()));
+                } else {
+                    res.dups += 1;
+                    if has_enrichable_fields(message) {
+                        let old_raw: Option<String> = stmt_select_raw
+                            .query_row(params![kind, thread, &target_key], |r| r.get::<_, String>(0))
+                            .optional()?;
+                        if let Some(old_s) = old_raw
+                            && let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s)
+                            && merge_duplicate_message(&mut old_json, message)
+                            && let Ok(updated_raw) = serde_json::to_string(&old_json)
+                            && updated_raw.len() <= MAX_MESSAGE
+                        {
+                            if stmt_update_raw
+                                .execute(params![
+                                    first(&old_json, &["msg_type", "kind"]),
+                                    first_text(&old_json, &["text", "file_name"]),
+                                    text(&old_json["global_msg_id"]),
+                                    updated_raw,
+                                    kind,
+                                    thread,
+                                    &target_key,
+                                ])
+                                .is_ok()
+                            {
+                                res.enriched += 1;
+                                res.threads.insert((kind.clone(), thread.clone()));
+                            }
+                        }
+                    }
+                }
+                res.insert_us += t_ins.elapsed().as_micros() as u64;
+            }
+
+            if max > 0 {
+                let t_trim = Instant::now();
+                for pair in &inserted_threads {
+                    if exempt_set.contains(pair) {
+                        continue;
+                    }
+                    let count: u64 = stmt_count_thread
+                        .query_row(params![&pair.0, &pair.1], |r| r.get::<_, u64>(0))?;
+                    if count > max {
+                        stmt_trim_thread.execute(params![&pair.0, &pair.1, max])?;
+                    }
+                }
+                res.trim_us += t_trim.elapsed().as_micros() as u64;
+            }
+
+            let t_read = Instant::now();
+            let mut final_reads: HashMap<(String, String), f64> = HashMap::new();
+            let mut push_read = |kind: &str, thread: &str, ts: f64| {
+                if !ts.is_finite() || ts <= 0.0 {
+                    return;
+                }
+                final_reads
+                    .entry((kind.to_owned(), thread.to_owned()))
+                    .and_modify(|prev| {
+                        if ts > *prev {
+                            *prev = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            };
+
+            for ((kind, thread), &raw_ts) in read_upto {
+                if raw_ts.is_finite() && raw_ts > 0.0 {
+                    let ts = if raw_ts > 1e12 { raw_ts / 1000.0 } else { raw_ts };
+                    push_read(kind, thread, ts);
+                }
+            }
+
+            let now = auth::now();
+            for (kind, thread) in read_to_latest {
+                let max_msg: f64 = stmt_max_ts
+                    .query_row(params![kind, thread], |r| r.get::<_, f64>(0))
+                    .unwrap_or(0.0);
+                push_read(kind, thread, now.max(max_msg));
+            }
+
+            for (kind, thread, up_to_ts, msg_id) in seen_events {
+                let by_ts = up_to_ts
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .map(|t| if t > 1e12 { t / 1000.0 } else { t });
+                let mid_opt = msg_id.as_deref().filter(|s| !s.is_empty());
+                let target_ts = if let Some(ts) = by_ts {
+                    ts
+                } else if let Some(mid) = mid_opt {
+                    let mut best_ts: Option<f64> = None;
+                    for stmt in [&mut stmt_find_ts_msgid, &mut stmt_find_ts_gmsgid] {
+                        if let Some(t) = stmt
+                            .query_row(params![kind, thread, mid], |r| r.get::<_, Option<f64>>(0))
+                            .optional()?
+                            .flatten()
+                            .filter(|t| t.is_finite() && *t > 0.0)
+                        {
+                            best_ts = Some(best_ts.map_or(t, |prev| prev.max(t)));
+                        }
+                    }
+                    if best_ts.is_none() {
+                        best_ts = stmt_find_ts_raw
+                            .query_row(params![kind, thread, mid], |r| r.get::<_, Option<f64>>(0))
+                            .optional()?
+                            .flatten()
+                            .filter(|t| t.is_finite() && *t > 0.0);
+                    }
+                    let Some(ts) = best_ts else {
+                        continue;
+                    };
+                    ts
+                } else {
+                    let max_msg: f64 = stmt_max_ts
+                        .query_row(params![kind, thread], |r| r.get::<_, f64>(0))
+                        .unwrap_or(0.0);
+                    now.max(max_msg)
+                };
+                push_read(kind, thread, target_ts);
+            }
+
+            for ((kind, thread), ts) in &final_reads {
+                stmt_upsert_read.execute(params![kind, thread, ts])?;
+            }
+            res.read_points = final_reads.len();
+            res.mark_read_us += t_read.elapsed().as_micros() as u64;
+        }
+        tx.commit()?;
+        Ok(res)
+    }
+
+    /// Xả WAL, thu hồi page cache SQLite và trả trang heap rảnh của glibc về OS sau nhập hàng loạt / dọn tin.
+    pub fn release_memory(&self) -> bool {
+        {
+            let conn = self.conn.lock().unwrap();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+        }
+        trim_allocator_memory()
     }
 }
 
@@ -1491,6 +2389,553 @@ mod tests {
             message_richness(&recalled_stk, "peer-1", "uid-real", None, recalled_s.len())
                 > message_richness(&rich_stk, "peer-1", "uid-real", None, rich_s.len())
         );
+    }
+
+    #[test]
+    fn sync_checkpoint_persists_across_reopen() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        assert_eq!(store.get_sync_checkpoint().unwrap(), SyncCheckpoint::default());
+
+        let mut watermarks = HashMap::new();
+        watermarks.insert("user:peer-1".to_string(), (42u64, 1_700_000_123i64));
+        watermarks.insert("group:grp-9".to_string(), (100u64, 1_700_000_456i64));
+        let cp = SyncCheckpoint {
+            last_seq_id: 987_654i64,
+            last_sync_at: 1_700_000_999i64,
+            full_completed: true,
+            thread_watermarks: watermarks,
+        };
+        store.save_sync_checkpoint(&cp).unwrap();
+        assert_eq!(store.get_sync_checkpoint().unwrap(), cp);
+        drop(store);
+
+        let reopened = Store::open(&root.0, "fake-own").unwrap();
+        assert_eq!(reopened.get_sync_checkpoint().unwrap(), cp);
+    }
+
+    #[test]
+    fn duplicate_with_mentions_enriches_poor_record_live_and_batch() {
+        // 29/11: tin từ sao lưu điện thoại / bản lưu tự gửi cũ thiếu mentions ⇒ bản đầy đủ cùng msg_id phải bổ sung, không bị bỏ vì trùng.
+        let root = crate::test_support::Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let poor = |id: &str| json!({"id":id,"sender_id":"peer","text":"@Tên chào","time":100.0,"kind":"text","raw":{"msgId":id,"content":"@Tên chào"}});
+        let rich = |id: &str| json!({"id":id,"sender_id":"peer","text":"@Tên chào","time":100.0,"kind":"text",
+            "mentions":[{"uid":"fake-peer","pos":0,"len":4,"type":0}],"raw":{"msgId":id,"content":"@Tên chào"}});
+        assert!(store.record("group", "g-1", &poor("m-1")).unwrap());
+        assert!(!store.record("group", "g-1", &rich("m-1")).unwrap());
+        assert!(store.record("group", "g-1", &poor("m-2")).unwrap());
+        let items = vec![("group".to_string(), "g-1".to_string(), rich("m-2"))];
+        store.record_history_batch(&items, &HashMap::new(), &HashSet::new(), &[]).unwrap();
+        let (h, _) = store.history("group", "g-1", 5, 0, None).unwrap();
+        assert_eq!(h.len(), 2, "không được nhân đôi tin");
+        for m in &h {
+            assert_eq!(m["mentions"][0]["uid"], "fake-peer", "{m}");
+        }
+    }
+
+    #[test]
+    fn record_history_batch_dedup_enrichment_reads_and_20k_perf() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "uid-own").unwrap();
+        store
+            .update_retention(&json!({
+                "max_per_thread": 20000,
+                "exceptions": [{"thread_type": "user", "thread_id": "u-exempt", "days": 0}]
+            }))
+            .unwrap();
+
+        let poor_stk = json!({
+            "id": "stk-b1",
+            "global_msg_id": "g-stk-b1",
+            "sender_id": "u1",
+            "kind": "system",
+            "text": "[Sticker]",
+            "time": 1_700_000_100.0,
+            "sticker": null,
+            "raw": {"msgId": "stk-b1", "globalMsgId": "g-stk-b1", "msgType": "chat.sticker", "content": "[Sticker]"}
+        });
+        let rich_stk_dup = json!({
+            "id": "stk-b1-alt",
+            "global_msg_id": "g-stk-b1",
+            "sender_id": "u1",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "time": 1_700_000_100.0,
+            "sticker": {"id": "777", "cat_id": "12", "type": 1},
+            "raw": {"msgId": "stk-b1-alt", "globalMsgId": "g-stk-b1", "msgType": "chat.sticker", "content": {"catId": 12, "id": 777, "type": 1}}
+        });
+        let plain_1 = json!({
+            "id": "txt-1",
+            "sender_id": "u1",
+            "text": "hello",
+            "time": 1_700_000_110.0,
+            "raw": {"msgId": "txt-1", "content": "hello"}
+        });
+        let plain_dup = json!({
+            "id": "txt-1",
+            "sender_id": "u1-alt",
+            "text": "hello dup",
+            "time": 1_700_000_110.0,
+            "raw": {"msgId": "txt-1", "content": "hello dup"}
+        });
+        let u2_msg1 = json!({
+            "id": "u2-m1",
+            "global_msg_id": "u2-g1",
+            "sender_id": "u2",
+            "text": "m1",
+            "time": 200.0,
+            "raw": {"msgId": "u2-m1", "globalMsgId": "u2-g1"}
+        });
+        let u2_msg2 = json!({
+            "id": "u2-m2",
+            "sender_id": "u2",
+            "text": "m2",
+            "time": 250.0,
+            "raw": {"msgId": "u2-m2"}
+        });
+        let mut oversized = json!({
+            "id": "big-1",
+            "sender_id": "u1",
+            "time": 300.0,
+            "raw": {"msgId": "big-1"}
+        });
+        oversized["text"] = json!("x".repeat(MAX_MESSAGE));
+
+        let items = vec![
+            ("user".to_string(), "u1".to_string(), poor_stk),
+            ("user".to_string(), "u1".to_string(), rich_stk_dup),
+            ("user".to_string(), "u1".to_string(), plain_1),
+            ("user".to_string(), "u1".to_string(), plain_dup),
+            ("user".to_string(), "u2".to_string(), u2_msg1),
+            ("user".to_string(), "u2".to_string(), u2_msg2),
+            ("user".to_string(), "u1".to_string(), oversized),
+        ];
+
+        let mut read_upto = HashMap::new();
+        read_upto.insert(("user".to_string(), "u1".to_string()), 1_700_000_105_000.0f64); // ms -> 1_700_000_105.0s
+        let mut read_to_latest = HashSet::new();
+        read_to_latest.insert(("user".to_string(), "u-exempt".to_string()));
+        let seen_events = vec![
+            ("user".to_string(), "u2".to_string(), None, Some("u2-g1".to_string())),
+            ("user".to_string(), "u2".to_string(), None, Some("missing-msg-id".to_string())),
+        ];
+
+        let res = store
+            .record_history_batch(&items, &read_upto, &read_to_latest, &seen_events)
+            .unwrap();
+        assert_eq!(res.added, 4);
+        assert_eq!(res.dups, 2);
+        assert_eq!(res.skipped_too_large, 1);
+        assert_eq!(res.read_points, 3);
+        assert!(res.threads.contains(&("user".to_string(), "u1".to_string())));
+        assert!(res.threads.contains(&("user".to_string(), "u2".to_string())));
+
+        let (u1_hist, _) = store.history("user", "u1", 10, 0, None).unwrap();
+        assert_eq!(u1_hist.len(), 2);
+        assert_eq!(u1_hist[0]["kind"], "sticker");
+        assert_eq!(u1_hist[0]["sticker"], json!({"id": "777", "cat_id": "12", "type": 1}));
+        assert_eq!(u1_hist[1]["text"], "hello");
+
+        let stats = store.thread_stats().unwrap();
+        let u1_stats = stats.get(&("user".to_string(), "u1".to_string())).unwrap();
+        assert_eq!(u1_stats.count, 2);
+        assert_eq!(u1_stats.min_ts, 1_700_000_100.0);
+        assert_eq!(u1_stats.max_ts, 1_700_000_110.0);
+
+        let u2_stats = stats.get(&("user".to_string(), "u2".to_string())).unwrap();
+        assert_eq!(u2_stats.count, 2);
+        assert_eq!(u2_stats.min_ts, 200.0);
+        assert_eq!(u2_stats.max_ts, 250.0);
+
+        // u1 has reads.ts=1_700_000_105.0 (only txt-1 at 1_700_000_110.0 unread -> 1); u2 has reads.ts=200.0 (only m2 at 250.0 unread -> 1).
+        let (changed_u1, left_u1) = store.mark_read_up_to("user", "u1", Some(1_700_000_105.0), None).unwrap();
+        assert!(!changed_u1);
+        assert_eq!(left_u1, 1);
+        let (changed_u2, left_u2) = store.mark_read_up_to("user", "u2", Some(200.0), None).unwrap();
+        assert!(!changed_u2);
+        assert_eq!(left_u2, 1);
+
+        // 20,000-message batch benchmark
+        let total_20k: usize = 20_000usize;
+        let mut batch_20k = Vec::with_capacity(total_20k);
+        for i in 0usize..total_20k {
+            let thread = format!("perf-t-{}", i % 50usize);
+            let ts = 1_700_000_000.0f64 + (i as f64);
+            let mid = format!("perf-m-{i}");
+            batch_20k.push((
+                "group".to_string(),
+                thread,
+                json!({
+                    "id": mid,
+                    "global_msg_id": format!("perf-g-{i}"),
+                    "sender_id": "peer-perf",
+                    "text": "tin nhan dong bo nhanh",
+                    "time": ts,
+                    "raw": {"msgId": format!("perf-m-{i}")}
+                }),
+            ));
+        }
+        let empty_upto = HashMap::new();
+        let empty_latest = HashSet::new();
+        let t0 = Instant::now();
+        let perf_res = store
+            .record_history_batch(&batch_20k, &empty_upto, &empty_latest, &[])
+            .unwrap();
+        let secs = t0.elapsed().as_secs_f64().max(1e-6f64);
+        let msgs_per_min = (perf_res.added as f64 / secs) * 60.0f64;
+        assert_eq!(perf_res.added, total_20k);
+        assert!(
+            msgs_per_min >= 10_000.0f64,
+            "expected >= 10000 msgs/min, got {msgs_per_min:.1}"
+        );
+    }
+
+    #[test]
+    fn release_memory_truncates_wal_and_reclaims_rss_after_bulk_import() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let rss_before = process_rss_kib();
+
+        let padding = "x".repeat(1450usize);
+        for batch_idx in 0usize..10usize {
+            let mut batch: Vec<(String, String, Value)> = Vec::with_capacity(2_000usize);
+            for item_idx in 0usize..2_000usize {
+                let idx = batch_idx * 2_000usize + item_idx;
+                let thread = format!("rss-t-{}", idx % 40usize);
+                let ts = 1_700_000_000.0f64 + (idx as f64);
+                let mid = format!("rss-m-{idx}");
+                batch.push((
+                    "group".to_string(),
+                    thread,
+                    json!({
+                        "id": mid,
+                        "global_msg_id": format!("rss-g-{idx}"),
+                        "sender_id": "peer-rss",
+                        "text": format!("tin nhan dong bo {idx}"),
+                        "time": ts,
+                        "raw": {
+                            "msgId": format!("rss-m-{idx}"),
+                            "payload": padding,
+                        }
+                    }),
+                ));
+            }
+            let res = store
+                .record_history_batch(&batch, &HashMap::new(), &HashSet::new(), &[])
+                .unwrap();
+            assert_eq!(res.added, 2_000usize);
+            drop(batch);
+        }
+        drop(padding);
+
+        let rss_after_import = process_rss_kib();
+        let trimmed = store.release_memory();
+        let rss_after_release = process_rss_kib();
+        eprintln!(
+            "[test_rss] before={rss_before:?} after_import={rss_after_import:?} after_release={rss_after_release:?} trimmed={trimmed}"
+        );
+
+        assert_eq!(store.usage().unwrap()["messages"].as_u64(), Some(20_000u64));
+        let wal_path = root.0.join("messages.db-wal");
+        if wal_path.exists() {
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0u64);
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert!(trimmed);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert!(rss_after_release.unwrap() < rss_after_import.unwrap());
+    }
+
+    #[test]
+    fn poor_backup_messages_enrich_media_mentions_quote_caption_without_duplicating() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "uid-own").unwrap();
+
+        // 1) Store::record: poor photo from backup ("[Hình ảnh] chú thích", missing file_url/thumb_url/mentions/reply_to, string raw.content)
+        let poor_rec = json!({
+            "id": "m-photo-rec-1",
+            "sender_id": "peer-1",
+            "kind": "text",
+            "text": "[Hình ảnh] chú thích",
+            "time": 100.0,
+            "local_only": true,
+            "raw": {
+                "msgId": "m-photo-rec-1",
+                "msgType": "webchat",
+                "content": "[Hình ảnh] chú thích"
+            }
+        });
+        assert!(store.record("group", "grp-enrich", &poor_rec).unwrap());
+
+        let rich_rec = json!({
+            "id": "m-photo-rec-1",
+            "global_msg_id": "g-rec-1",
+            "sender_id": "peer-1",
+            "kind": "photo",
+            "text": "chú thích",
+            "time": 100.0,
+            "file_name": "pic.jpg",
+            "file_ext": "jpg",
+            "file_size": 4096,
+            "file_url": "https://cdn.example/pic.jpg",
+            "thumb_url": "https://cdn.example/pic_t.jpg",
+            "mentions": [{"uid": "u2", "pos": 0, "len": 3, "type": 0}],
+            "reply_to": {"owner": "u3", "text": "tin gốc", "global_msg_id": "g0", "client_id": "c0", "thumb": "https://cdn.example/q.jpg", "attach_kind": "photo"},
+            "raw": {
+                "msgId": "m-photo-rec-1",
+                "globalMsgId": "g-rec-1",
+                "msgType": "chat.photo",
+                "mentions": [{"uid": "u2", "pos": 0, "len": 3, "type": 0}],
+                "quote": {"ownerId": "u3", "msg": "tin gốc", "globalMsgId": "g0", "cliMsgId": "c0", "cliMsgType": 32},
+                "content": {"href": "https://cdn.example/pic.jpg", "thumb": "https://cdn.example/pic_t.jpg", "description": "chú thích"}
+            }
+        });
+        assert!(!store.record("group", "grp-enrich", &rich_rec).unwrap());
+
+        let (hist_rec, _) = store.history("group", "grp-enrich", 10, 0, None).unwrap();
+        assert_eq!(hist_rec.len(), 1);
+        assert_eq!(hist_rec[0]["kind"], "photo");
+        assert_eq!(hist_rec[0]["text"], "chú thích");
+        assert_eq!(hist_rec[0]["file_url"], "https://cdn.example/pic.jpg");
+        assert_eq!(hist_rec[0]["thumb_url"], "https://cdn.example/pic_t.jpg");
+        assert!(hist_rec[0].get("local_only").is_none());
+        assert_eq!(hist_rec[0]["mentions"], json!([{"uid": "u2", "pos": 0, "len": 3, "type": 0}]));
+        assert_eq!(hist_rec[0]["reply_to"]["global_msg_id"], "g0");
+        assert!(hist_rec[0]["raw"]["content"].is_object());
+        assert_eq!(hist_rec[0]["raw"]["content"]["href"], "https://cdn.example/pic.jpg");
+
+        // 2) Store::record_history_batch: poor backup row enriched via batch
+        let poor_batch = json!({
+            "id": "m-photo-batch-1",
+            "sender_id": "peer-2",
+            "kind": "text",
+            "text": "[Hình ảnh] ảnh batch",
+            "time": 200.0,
+            "local_only": true,
+            "raw": {
+                "msgId": "m-photo-batch-1",
+                "msgType": "webchat",
+                "content": "[Hình ảnh] ảnh batch"
+            }
+        });
+        let empty_upto = HashMap::new();
+        let empty_latest = HashSet::new();
+        let res1 = store
+            .record_history_batch(
+                &[("user".to_string(), "u-batch".to_string(), poor_batch)],
+                &empty_upto,
+                &empty_latest,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res1.added, 1);
+        assert_eq!(res1.enriched, 0);
+
+        let rich_batch = json!({
+            "id": "m-photo-batch-1",
+            "global_msg_id": "g-batch-1",
+            "sender_id": "peer-2",
+            "kind": "photo",
+            "text": "ảnh batch",
+            "time": 200.0,
+            "file_name": "batch.jpg",
+            "file_ext": "jpg",
+            "file_size": 8192,
+            "file_url": "https://cdn.example/batch.jpg",
+            "thumb_url": "https://cdn.example/batch_t.jpg",
+            "mentions": [{"uid": "u9", "pos": 0, "len": 4, "type": 0}],
+            "reply_to": {"owner": "u8", "text": "gốc", "global_msg_id": "gb0", "client_id": "cb0"},
+            "raw": {
+                "msgId": "m-photo-batch-1",
+                "globalMsgId": "g-batch-1",
+                "msgType": "chat.photo",
+                "mentions": [{"uid": "u9", "pos": 0, "len": 4, "type": 0}],
+                "quote": {"ownerId": "u8", "msg": "gốc", "globalMsgId": "gb0", "cliMsgId": "cb0"},
+                "content": {"href": "https://cdn.example/batch.jpg", "thumb": "https://cdn.example/batch_t.jpg", "description": "ảnh batch"}
+            }
+        });
+        let res2 = store
+            .record_history_batch(
+                &[("user".to_string(), "u-batch".to_string(), rich_batch)],
+                &empty_upto,
+                &empty_latest,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res2.added, 0);
+        assert!(res2.enriched > 0);
+        assert!(res2.threads.contains(&("user".to_string(), "u-batch".to_string())));
+
+        let (hist_batch, _) = store.history("user", "u-batch", 10, 0, None).unwrap();
+        assert_eq!(hist_batch.len(), 1);
+        assert_eq!(hist_batch[0]["kind"], "photo");
+        assert_eq!(hist_batch[0]["text"], "ảnh batch");
+        assert_eq!(hist_batch[0]["file_url"], "https://cdn.example/batch.jpg");
+        assert!(hist_batch[0].get("local_only").is_none());
+        assert!(hist_batch[0]["raw"]["content"].is_object());
+        assert_eq!(hist_batch[0]["mentions"], json!([{"uid": "u9", "pos": 0, "len": 4, "type": 0}]));
+        assert_eq!(hist_batch[0]["reply_to"]["global_msg_id"], "gb0");
+
+        // Verify SQLite columns msg_type, content, global_msg_id updated for both rows
+        let conn = store.conn.lock().unwrap();
+        let (col_type_1, col_content_1, col_gmid_1): (String, String, String) = conn
+            .query_row(
+                "SELECT msg_type, content, global_msg_id FROM messages WHERE thread_type='group' AND thread_id='grp-enrich' AND msg_id='m-photo-rec-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(col_type_1, "photo");
+        assert_eq!(col_content_1, "chú thích");
+        assert_eq!(col_gmid_1, "g-rec-1");
+
+        let (col_type_2, col_content_2, col_gmid_2): (String, String, String) = conn
+            .query_row(
+                "SELECT msg_type, content, global_msg_id FROM messages WHERE thread_type='user' AND thread_id='u-batch' AND msg_id='m-photo-batch-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(col_type_2, "photo");
+        assert_eq!(col_content_2, "ảnh batch");
+        assert_eq!(col_gmid_2, "g-batch-1");
+        drop(conn);
+
+        // 3) Old row stored only with cliMsgId (id="cli-999", global_msg_id="", sender_name="")
+        //    followed by rich row with id="g-999", global_msg_id="g-999", client_id="cli-999", sender_name="An"
+        //    -> must match via client_ids and enrich sender_name, global_msg_id, media, etc. without duplicating.
+        let poor_cli_rec = json!({
+            "id": "cli-999",
+            "global_msg_id": "",
+            "sender_id": "peer-cli",
+            "sender_name": "",
+            "kind": "text",
+            "text": "[Hình ảnh]",
+            "time": 300.0,
+            "raw": {
+                "msgId": "cli-999",
+                "cliMsgId": "cli-999",
+                "msgType": "webchat",
+                "content": {"href": "https://cdn.example/base.jpg"}
+            }
+        });
+        assert!(store.record("user", "u-cli-rec", &poor_cli_rec).unwrap());
+
+        let rich_cli_rec = json!({
+            "id": "g-999",
+            "global_msg_id": "g-999",
+            "client_id": "cli-999",
+            "sender_id": "peer-cli",
+            "sender_name": "An",
+            "kind": "photo",
+            "text": "ảnh cli",
+            "time": 300.0,
+            "file_url": "https://cdn.example/cli999.jpg",
+            "thumb_url": "https://cdn.example/cli999_t.jpg",
+            "raw": {
+                "msgId": "g-999",
+                "globalMsgId": "g-999",
+                "cliMsgId": "cli-999",
+                "dName": "An",
+                "msgType": "chat.photo",
+                "content": {
+                    "oriUrl": "https://cdn.example/cli999_ori.jpg",
+                    "thumbUrl": "https://cdn.example/cli999_t.jpg"
+                }
+            }
+        });
+        assert!(!store.record("user", "u-cli-rec", &rich_cli_rec).unwrap());
+
+        let (hist_cli_rec, _) = store.history("user", "u-cli-rec", 10, 0, None).unwrap();
+        assert_eq!(hist_cli_rec.len(), 1);
+        assert_eq!(hist_cli_rec[0]["sender_name"], "An");
+        assert_eq!(hist_cli_rec[0]["global_msg_id"], "g-999");
+        assert_eq!(hist_cli_rec[0]["kind"], "photo");
+        assert_eq!(hist_cli_rec[0]["text"], "ảnh cli");
+        assert_eq!(hist_cli_rec[0]["file_url"], "https://cdn.example/cli999.jpg");
+        assert_eq!(hist_cli_rec[0]["raw"]["content"]["oriUrl"], "https://cdn.example/cli999_ori.jpg");
+
+        // Same client_ids matching via record_history_batch
+        let poor_cli_batch = json!({
+            "id": "cli-998",
+            "global_msg_id": "",
+            "sender_id": "peer-cli-b",
+            "sender_name": "Thành viên nhóm",
+            "kind": "text",
+            "text": "[Hình ảnh]",
+            "time": 310.0,
+            "raw": {
+                "msgId": "cli-998",
+                "cliMsgId": "cli-998",
+                "msgType": "webchat",
+                "content": "[Hình ảnh]"
+            }
+        });
+        let res_cli_1 = store
+            .record_history_batch(
+                &[("group".to_string(), "g-cli-batch".to_string(), poor_cli_batch)],
+                &empty_upto,
+                &empty_latest,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res_cli_1.added, 1);
+
+        let rich_cli_batch = json!({
+            "id": "g-998",
+            "global_msg_id": "g-998",
+            "client_id": "cli-998",
+            "sender_id": "peer-cli-b",
+            "sender_name": "An",
+            "kind": "photo",
+            "text": "ảnh cli batch",
+            "time": 310.0,
+            "file_url": "https://cdn.example/cli998.jpg",
+            "raw": {
+                "msgId": "g-998",
+                "globalMsgId": "g-998",
+                "cliMsgId": "cli-998",
+                "dName": "An",
+                "msgType": "chat.photo",
+                "content": {"href": "https://cdn.example/cli998.jpg"}
+            }
+        });
+        let res_cli_2 = store
+            .record_history_batch(
+                &[("group".to_string(), "g-cli-batch".to_string(), rich_cli_batch)],
+                &empty_upto,
+                &empty_latest,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res_cli_2.added, 0);
+        assert_eq!(res_cli_2.enriched, 1);
+
+        let (hist_cli_batch, _) = store.history("group", "g-cli-batch", 10, 0, None).unwrap();
+        assert_eq!(hist_cli_batch.len(), 1);
+        assert_eq!(hist_cli_batch[0]["sender_name"], "An");
+        assert_eq!(hist_cli_batch[0]["global_msg_id"], "g-998");
+        assert_eq!(hist_cli_batch[0]["kind"], "photo");
+    }
+
+    #[test]
+    fn reset_sync_checkpoint_clears_checkpoint_and_keeps_messages() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        assert!(store.record("user", "peer-1", &message(1, 100.0)).unwrap());
+        let cp = SyncCheckpoint {
+            last_seq_id: 123i64,
+            last_sync_at: 456i64,
+            full_completed: true,
+            thread_watermarks: HashMap::new(),
+        };
+        store.save_sync_checkpoint(&cp).unwrap();
+        assert_eq!(store.get_sync_checkpoint().unwrap(), cp);
+
+        store.reset_sync_checkpoint().unwrap();
+        assert_eq!(store.get_sync_checkpoint().unwrap(), SyncCheckpoint::default());
+        assert_eq!(store.history("user", "peer-1", 10, 0, None).unwrap().0.len(), 1);
     }
 }
 

@@ -192,3 +192,91 @@ fn contact_book_empty_friend_name_falls_back_to_profile() {
     assert_eq!(book.name("user", "12345").as_deref(), Some("Ten Hop Le"));
     assert_eq!(book.display_name("user", "12345", "own", ""), "Ten Hop Le");
 }
+
+#[test]
+fn classify_contact_meta_detects_cloud_bot_oa_verified_and_ignores_plain_numeric_type() {
+    let normal = classify_contact_meta(&json!({"userId": "u1", "type": 1, "oaInfo": {}, "oaStatus": 0, "verifyStatus": 0, "status": "hi"}), false, false);
+    assert!(normal.is_empty());
+    let mut normal_obj = json!({"id": "u1"});
+    normal.attach_to_value(&mut normal_obj);
+    assert_eq!(normal_obj, json!({"id": "u1"}));
+
+    let cloud = classify_contact_meta(&json!({"userId": "s2m"}), true, false);
+    assert_eq!(cloud, ContactMeta::cloud());
+
+    let bot = classify_contact_meta(&json!({"userId": "bot-1", "isZaloBot": 1, "description": "Tro ly\nAI"}), false, false);
+    assert!(bot.is_bot && bot.is_oa && bot.verified);
+    assert_eq!(bot.account_kind, "bot");
+    assert_eq!(bot.description, "Tro lyAI");
+
+    let oa = classify_contact_meta(&json!({"userId": "oa-1", "oaInfo": {"description": "Trang chinh thuc"}, "status": "ignored"}), false, false);
+    assert!(oa.is_oa && !oa.is_bot && oa.verified);
+    assert_eq!(oa.account_kind, "oa");
+    assert_eq!(oa.description, "Trang chinh thuc");
+
+    let page_oa = classify_contact_meta(&json!({"uidFrom": "oa-2"}), false, true);
+    assert!(page_oa.is_oa && page_oa.verified);
+    assert_eq!(page_oa.account_kind, "oa");
+
+    let verified = classify_contact_meta(&json!({"userId": "v-1", "isVerified": "yes", "bio": "x".repeat(250)}), false, false);
+    assert!(!verified.is_oa && !verified.is_bot && verified.verified);
+    assert_eq!(verified.account_kind, "verified");
+    assert_eq!(verified.description.chars().count(), 200);
+
+    let mut merged = ContactMeta::oa();
+    merged.merge(&ContactMeta::bot());
+    assert_eq!(merged.account_kind, "bot");
+    merged.merge(&ContactMeta::cloud());
+    assert_eq!(merged.account_kind, "cloud");
+}
+
+#[test]
+fn contact_book_tracks_send2me_and_special_metadata_before_and_after_sync() {
+    let book = ContactBook::default();
+    book.set_send2me_id("cloud-999");
+    assert_eq!(book.send2me_id(), "cloud-999");
+    assert!(book.is_send2me("cloud-999"));
+    assert_eq!(book.contact_status("user", "cloud-999", "own"), "cloud");
+    assert_eq!(book.name("user", "cloud-999").as_deref(), Some(MY_DOCUMENTS_NAME));
+
+    book.remember_meta("oa-1", ContactMeta::oa());
+    book.remember_meta("bot-1", ContactMeta::bot());
+    assert_eq!(book.contact_status("user", "oa-1", "own"), "oa");
+    assert_eq!(book.contact_status("user", "bot-1", "own"), "bot");
+    assert!(book.is_oa_or_bot("oa-1"));
+    assert!(book.is_oa_or_bot("bot-1"));
+    assert!(!book.is_oa_or_bot("cloud-999"));
+    assert_eq!(book.special_contacts().len(), 3);
+}
+
+#[tokio::test]
+async fn contacts_get_prepends_my_documents_and_preserves_oa_bot_fields() {
+    let fake = FakeZalo::spawn(Router::new()
+        .route("/api/social/friend/getfriends", get(|| async {
+            Json(response(json!([
+                {"userId": "bot-1", "displayName": "Zalo Bot", "avatar": "", "isZaloBot": true, "oaInfo": {"description": "Bot ho tro"}},
+                {"userId": "peer-1", "displayName": "Ban A", "avatar": ""}
+            ])))
+        }))
+        .route("/api/group/getlg/v4", get(|| async { Json(response(json!({"gridVerMap": {}}))) }))).await;
+    let endpoints = ZaloEndpoints::loopback(fake.addr);
+    let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+    let s2m_session: Session = serde_json::from_value(json!({
+        "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": key(),
+        "device_id": "fake-device", "client": "pc", "send2me_id": "cloud-999"
+    })).unwrap();
+    let contacts = Contacts::new(http, endpoints, s2m_session, (24, 697));
+    let data = contacts.get(false).await.unwrap();
+    let rows = data["friends"]["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], "cloud-999");
+    assert_eq!(rows[0]["name"], MY_DOCUMENTS_NAME);
+    assert_eq!(rows[0]["is_cloud"], true);
+    assert_eq!(rows[0]["account_kind"], "cloud");
+    assert_eq!(rows[1]["id"], "bot-1");
+    assert_eq!(rows[1]["is_bot"], true);
+    assert_eq!(rows[1]["is_oa"], true);
+    assert_eq!(rows[1]["description"], "Bot ho tro");
+    assert!(rows[2].get("is_oa").is_none());
+    assert_eq!(contacts.book().contact_status("user", "cloud-999", "fake-own"), "cloud");
+    assert_eq!(contacts.book().contact_status("user", "bot-1", "fake-own"), "bot");
+}

@@ -264,6 +264,34 @@ async fn ws_routes_seen_and_group_event_frames_502_522_603_with_cmd_and_sub() {
 }
 
 #[tokio::test]
+async fn ws_routes_read_state_by_content_for_unlisted_cmd_613_and_ignores_other_unlisted() {
+    // Đo thật 28/11 15:52 & 16:21: đọc trên điện thoại ⇒ cmd=613 {data:{clearUnreads:[{idTo,isGroup,lastCliMsgId,lastMsgId,ts,type}],lastActionId,more}}
+    // — trước đây bị bỏ vì 613 không nằm trong danh sách số cmd ⇒ web kẹt «chưa đọc».
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let other = json!({"data": {"wallpaper": {"id": 3}}});
+        let clear = json!({"data": {"clearUnreads": [{"idTo": "grp-9", "isGroup": 1, "lastCliMsgId": "1", "lastMsgId": "8537", "ts": 1700000300000i64, "type": 0}],
+            "lastActionId": "42", "more": 0}});
+        ws.send(Message::Binary(encode(620, 0, &packed(&other, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(613, 0, &packed(&clear, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr), options(addr), tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+    let p = rx.recv().await.expect("gói 613 mang clearUnreads phải được chuyển vào ingress");
+    assert_eq!(p["clearUnreads"][0]["idTo"], "grp-9");
+    assert!(rx.try_recv().is_err(), "gói lạ không mang trạng thái đã đọc (620) không được chuyển");
+    let st = state.lock().unwrap();
+    assert_eq!((st.routed_ctrl, st.routed_sync, st.decode_errors), (1, 0, 0));
+}
+
+#[tokio::test]
 async fn ws_routes_reaction_frames_612_sub_0_and_1_with_cmd_sub_and_routed_ctrl() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -415,4 +443,57 @@ async fn ws_stops_when_events_receiver_is_dropped_and_resets_pong_on_hello() {
     .unwrap();
     fake_b.await.unwrap();
     assert_eq!(result, Err(Error::Kicked));
+}
+
+#[tokio::test]
+async fn ws_routes_offline_message_frames_510_and_511_with_cmd_sub_and_routed_sync() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let offline_dm = json!({"data": {"msgs": [{"msgId": "off-dm-1", "content": "chao offline"}]}});
+        let offline_grp = json!({"data": {"groupMsgs": [{"msgId": "off-grp-1", "content": "nhom offline"}]}});
+        ws.send(Message::Binary(encode(510, 0, &packed(&offline_dm, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(511, 1, &packed(&offline_grp, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr), options(addr), tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+    let p510 = rx.recv().await.unwrap();
+    let p511 = rx.recv().await.unwrap();
+    assert_eq!((p510["_ws_cmd"].as_u64(), p510["_ws_sub"].as_u64()), (Some(510), Some(0)));
+    assert_eq!(p510["msgs"][0]["msgId"], "off-dm-1");
+    assert_eq!((p511["_ws_cmd"].as_u64(), p511["_ws_sub"].as_u64()), (Some(511), Some(1)));
+    assert_eq!(p511["groupMsgs"][0]["msgId"], "off-grp-1");
+    let st = state.lock().unwrap();
+    assert_eq!((st.routed_sync, st.routed_ctrl, st.decode_errors), (2, 0, 0));
+}
+
+#[tokio::test]
+async fn ws_routes_page_msgs_on_unlisted_cmd_550_as_routed_sync() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let page = json!({"data": {"pageMsgs": [{"msgId": "oa-1", "uidFrom": "page-1", "content": {"msg": "Thong bao OA"}}]}});
+        let other = json!({"data": {"empty": true}});
+        ws.send(Message::Binary(encode(550, 0, &packed(&other, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(550, 1, &packed(&page, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr), options(addr), tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+    let p = rx.recv().await.expect("pageMsgs on unlisted cmd 550 must be routed");
+    assert_eq!(p["pageMsgs"][0]["msgId"], "oa-1");
+    assert!(rx.try_recv().is_err());
+    let st = state.lock().unwrap();
+    assert_eq!((st.routed_sync, st.routed_ctrl, st.decode_errors), (1, 0, 0));
 }

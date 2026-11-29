@@ -116,6 +116,7 @@ const code = `
     schema: {}
   };
   var api = async (url, method, body) => {
+    if (window.mockApiReject && method === "POST") throw window.mockApiReject;
     if (method === "POST") {
       window.sent.push({ url, method, body });
       return { ok: true, status: window.mockStatus };
@@ -215,7 +216,79 @@ eval(code);
     assert.equal(document.getElementById("hs-import"), undefined);
     assert.ok(!doneTxt.includes("Nhập vào khung chat"));
 
-    console.log("XAC_MINH_THANH_CONG: Tat ca 4 ca kiem thu UI dong bo lich su chat deu dat 100%!");
+    // 5. #hs-resync khóa khi busy, mở khi rảnh và bấm gửi POST /api/history-sync/start { full: true }; enriched_messages hiển thị "Tin đã làm giàu"
+    window.sent.length = 0;
+    window.mockStatus = {
+      stage: "downloading",
+      detail: "Đang tải gói dữ liệu",
+      busy: true,
+      progress: 50,
+      can_retry: false,
+      files: [],
+      schema: {}
+    };
+    await window.go();
+    const resyncBusyBtn = document.getElementById("hs-resync");
+    assert.ok(resyncBusyBtn, "phải dựng nút #hs-resync");
+    assert.equal(resyncBusyBtn.disabled, true, "#hs-resync phải khóa khi busy");
+    resyncBusyBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(window.sent, [], "khi busy không gửi yêu cầu resync");
+
+    window.sent.length = 0;
+    window.mockStatus = {
+      stage: "done",
+      detail: "Đã giải mã xong",
+      busy: false,
+      progress: 100,
+      can_retry: false,
+      synced_threads: 5,
+      added_messages: 10,
+      enriched_messages: 42,
+      files: ["zalo.db"],
+      schema: { "zalo.db": { messages: { rows: 120 } } }
+    };
+    await window.go();
+    const enrichedTxt = document.getElementById("set-history").textContent;
+    assert.ok(enrichedTxt.includes("Tin đã làm giàu"), "phải hiển thị nhãn 'Tin đã làm giàu'");
+    assert.ok(enrichedTxt.includes("42"), "phải hiển thị số enriched_messages = 42");
+    const resyncBtn = document.getElementById("hs-resync");
+    assert.ok(resyncBtn && !resyncBtn.disabled, "#hs-resync phải bật khi không busy");
+    resyncBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(window.sent, [{ url: "/api/history-sync/start", method: "POST", body: { full: true } }]);
+
+    // enriched_messages: 0 không hiện dòng "Tin đã làm giàu"; api reject không văng unhandled rejection mà hiện lỗi
+    window.mockStatus = {
+      stage: "done",
+      detail: "Đã giải mã xong",
+      busy: false,
+      progress: 100,
+      can_retry: false,
+      synced_threads: 5,
+      added_messages: 10,
+      enriched_messages: 0,
+      files: [],
+      schema: {}
+    };
+    await window.go();
+    assert.ok(!document.getElementById("set-history").textContent.includes("Tin đã làm giàu"), "enriched_messages: 0 không hiện 'Tin đã làm giàu'");
+
+    let unhandled = false;
+    const onUnhandled = () => { unhandled = true; };
+    process.once("unhandledRejection", onUnhandled);
+    window.mockApiReject = new Error("mat_ket_noi");
+    try {
+      document.getElementById("hs-resync").click();
+      await new Promise(r => setTimeout(r, 30));
+      assert.equal(unhandled, false, "reject khi bấm #hs-resync không được văng unhandledRejection");
+      assert.ok(document.getElementById("set-history").textContent.includes("mat_ket_noi"), "lỗi reject phải hiện trong status note");
+    } finally {
+      window.mockApiReject = null;
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+
+    console.log("XAC_MINH_THANH_CONG: Tat ca 5 ca kiem thu UI dong bo lich su chat deu dat 100%!");
   } finally {
     window.stopHsTimer();
   }

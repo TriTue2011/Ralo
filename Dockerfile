@@ -21,12 +21,6 @@ COPY static ./static
 RUN cargo build --release --locked --bin zalo-rs \
     && strip /src/target/release/zalo-rs
 
-# Gói nhị phân cho add-on loader (kho riêng): image.yml xuất stage này ra tệp (--output type=local) rồi gắn vào GitHub Release
-# dưới tên zalo-rs-linux-<amd64|arm64>.tar.gz. Không ảnh hưởng image chạy (stage cuối vẫn là runtime).
-FROM scratch AS binary
-COPY --from=builder /src/target/release/zalo-rs /zalo-rs
-COPY docker/entrypoint.sh /entrypoint.sh
-
 FROM debian:bookworm-slim AS runtime
 
 ARG APP_VERSION=""
@@ -60,6 +54,7 @@ RUN chmod 0755 /usr/local/bin/zalo-rs /usr/local/bin/zalo-rs-entrypoint
 ENV ZALO_PC_HOST=0.0.0.0 \
     ZALO_PC_PORT=8080 \
     ZALO_PC_DATA_DIR=/data \
+    MALLOC_ARENA_MAX=2 \
     ZALO_PC_VERSION=${APP_VERSION}
 
 # Không đặt USER: khởi động bằng root để entrypoint chown thư mục dữ liệu rồi hạ quyền xuống zalo (10001) — như docker-entrypoint.py của bản Python.

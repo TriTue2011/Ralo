@@ -366,6 +366,19 @@ pub async fn listen_with_outbound<F>(
     }
 }
 
+/// Gói mang trạng thái «đã đọc» của chính tài khoản (đọc ở điện thoại/thiết bị khác) — cùng các khoá ingress::self_seen_events đọc.
+fn carries_read_state(payload: &Value) -> bool {
+    ["clearUnreads", "clearUnreadInfo"].iter().any(|k| payload.get(*k).is_some_and(|v| !v.is_null()))
+        || payload["statusMap"].get("clearUnreads").is_some()
+        || payload["statusMap"].as_str().is_some_and(|s| s.contains("clearUnreads"))
+}
+
+fn carries_messages(payload: &Value) -> bool {
+    ["msgs", "pageMsgs", "groupMsgs"]
+        .iter()
+        .any(|k| payload.get(*k).and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
+}
+
 fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Value> {
     let raw_data = &decoded["data"];
     let parsed_str = raw_data.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
@@ -379,7 +392,7 @@ fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Value> {
     };
     // 524 (đo thật 27/11 19:35, đọc nhóm trên điện thoại): {clearUnreads:[{idTo,isGroup,lastMsgId,ts,type}], seens, groupSeens, …}
     // 504 (đo thật 28/11 07:00:30, cùng dạng 524): {clearUnreads:[{idTo,isGroup,lastMsgId,ts,type}], delivereds, seens…} — trước đây bị bỏ qua.
-    if matches!(cmd, 502 | 504 | 522 | 524 | 601 | 602 | 603 | 610 | 611 | 612) {
+    if matches!(cmd, 502 | 504 | 510 | 511 | 522 | 524 | 601 | 602 | 603 | 610 | 611 | 612) {
         payload["_ws_cmd"] = json!(cmd);
         payload["_ws_sub"] = json!(sub);
     }
@@ -578,7 +591,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                             let khoa: Vec<&str> = body.as_object().map(|o| o.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
                             eprintln!("[ws] goi cmd={cmd} sub={sub} khoa={khoa:?} co={}", body.to_string().len());
                             // Gói CHƯA xử lý (620/621…): giải mã và ghi CẤU TRÚC (tên trường, act, số phần tử) — không ghi giá trị/nội dung.
-                            if !matches!(cmd, 501 | 502 | 504 | 521 | 522 | 524 | 551 | 601 | 602 | 603 | 610 | 611 | 612) {   // chỉ gói LẠ; đo 27/11: hình nền điện thoại KHÔNG đồng bộ (4 lần đổi, 0 gói liên quan)
+                            if !matches!(cmd, 501 | 502 | 504 | 510 | 511 | 521 | 522 | 524 | 551 | 601 | 602 | 603 | 610 | 611 | 612) {   // chỉ gói LẠ; đo 27/11: hình nền điện thoại KHÔNG đồng bộ (4 lần đổi, 0 gói liên quan)
                                 if let Ok(decoded) = decode(&body, key.as_deref()) {
                                     eprintln!("[ws] cau_truc cmd={cmd} {}", cau_truc(&decoded, 0));
                                 }
@@ -610,7 +623,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                                 state.kicked = false;
                             }
                             hook.notify("connected", "");
-                        } else if matches!(cmd, 501 | 502 | 504 | 521 | 522 | 524 | 551 | 601 | 602 | 603 | 610 | 611 | 612) {
+                        } else if matches!(cmd, 501 | 502 | 504 | 510 | 511 | 521 | 522 | 524 | 551 | 601 | 602 | 603 | 610 | 611 | 612) {
                             match decode(&body, key.as_deref()) {
                                 Ok(decoded) => {
                                     if let Some(payload) = ws_event_payload(cmd, sub, &decoded) {
@@ -618,7 +631,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
                                         state.last_event_at = Some(crate::auth::now());
-                                        if matches!(cmd, 501 | 551 | 521) {
+                                        if matches!(cmd, 501 | 510 | 511 | 551 | 521) {
                                             state.routed_sync += 1;
                                         } else {
                                             state.routed_ctrl += 1;
@@ -628,6 +641,24 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                                     }
                                 }
                                 _ => status.lock().unwrap().decode_errors += 1,
+                            }
+                        } else if !matches!(cmd, 1 | 2)
+                            && let Some(payload) = decode(&body, key.as_deref())
+                                .ok()
+                                .and_then(|decoded| ws_event_payload(cmd, sub, &decoded))
+                                .filter(|p| carries_read_state(p) || carries_messages(p))
+                        {
+                            // Định tuyến THEO NỘI DUNG, không theo số cmd: Zalo báo «đã đọc ở thiết bị khác» qua nhiều số gói
+                            // (đo thật 28/11: 524, 504, rồi 613 — mỗi lần thiếu một số là web kẹt «chưa đọc»). Ingress đọc clearUnreads theo nội dung.
+                            let is_msg = carries_messages(&payload);
+                            events.send(payload).await.map_err(|_| Error::Network)?;
+                            let mut state = status.lock().unwrap();
+                            state.events += 1;
+                            state.last_event_at = Some(crate::auth::now());
+                            if is_msg {
+                                state.routed_sync += 1;
+                            } else {
+                                state.routed_ctrl += 1;
                             }
                         }
                     }

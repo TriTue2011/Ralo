@@ -11,12 +11,16 @@ pub(super) struct ProfileCache { pub(super) entries:HashMap<String,Entry>,pub(su
 
 pub(super) fn valid_id(id:&str)->bool { !id.trim().is_empty() && id.len()<=128 && !id.chars().any(char::is_control) }
 pub(super) fn profile(value:&Value,fallback:&str)->Option<Value> {
+    let orig = value;
     let value=if value["profile"].is_object(){&value["profile"]}else{value};
     let id=first(value,&["id","userId","uid"]);let id=if id.is_empty(){fallback.to_owned()}else{id};
     if !valid_id(&id){return None;}
     let name:String=first(value,&["displayName","dName","zaloName","name","display_name","zalo_name"]).chars().filter(|c|!c.is_control()).take(256).collect();
     let avatar:String=first(value,&["avatar","avt","fullAvt"]).chars().filter(|c|!c.is_control()).take(4096).collect();
-    Some(json!({"id":id,"name":name,"avatar":avatar}))
+    let mut row = json!({"id":id,"name":name,"avatar":avatar});
+    let meta = super::classify_contact_meta(orig, false, false);
+    meta.attach_to_value(&mut row);
+    Some(row)
 }
 fn rows(raw:&Value)->Vec<Value> {
     let data=["changed_profiles","profiles","items","data"].iter().find_map(|key|raw.get(key).filter(|v|v.is_array()||v.is_object())).unwrap_or(raw);

@@ -479,11 +479,12 @@ impl SyncCoordinator {
                 if !self.valid.load(Ordering::Acquire) {
                     return Ok(false);
                 }
-                let (saved, has_endpoints, key, msg_urls, msg_sec, ctl_urls, ctl_sec, ws_urls) = {
+                let (saved, has_endpoints, key, msg_urls, msg_sec, ctl_urls, ctl_sec, ws_urls, s2m) = {
                     let mut sess = self.session.lock().unwrap();
                     let has_any = sess.apply_login_info(&config);
                     let (m_urls, m_sec) = sess.poll(Channel::Msg);
                     let (c_urls, c_sec) = sess.poll(Channel::Ctrl);
+                    let s2m = sess.send2me_id().trim().to_owned();
                     (
                         sess.clone(),
                         has_any,
@@ -493,8 +494,12 @@ impl SyncCoordinator {
                         c_urls.to_vec(),
                         c_sec,
                         sess.ws_urls(),
+                        s2m,
                     )
                 };
+                if !s2m.is_empty() {
+                    self.ingress.set_send2me_id(&s2m);
+                }
                 if !has_endpoints {
                     *self.refresh_error.lock().unwrap() = "no_endpoints_from_server".into();
                     if self.msg_config.lock().unwrap().urls.is_empty() {
@@ -785,6 +790,29 @@ impl Receive {
         book.set_ensurer(profile_names.ensurer());
         ingress.store.set_contacts(book.clone());
         ingress.set_contacts(book.clone());
+        book.set_send2me_id(session.send2me_id());
+        ingress.set_send2me_id(session.send2me_id());
+        {
+            let hydrate_store = ingress.store.clone();
+            let hydrate_book = book.clone();
+            workers.push(tokio::spawn(async move {
+                if let Ok(Ok(rows)) = tokio::task::spawn_blocking(move || hydrate_store.threads()).await {
+                    for row in rows {
+                        if row["thread_type"].as_str() != Some("user") {
+                            continue;
+                        }
+                        let tid = row["thread_id"].as_str().unwrap_or("");
+                        if tid.is_empty() {
+                            continue;
+                        }
+                        let meta = crate::zalo::contacts::classify_contact_meta(&row, false, false);
+                        if !meta.is_empty() {
+                            hydrate_book.remember_meta(tid, meta);
+                        }
+                    }
+                }
+            }));
+        }
         calls.set_contacts(book);
 
         let msg_config = poll_config(Channel::Msg);
@@ -807,6 +835,7 @@ impl Receive {
             let ps = phone_sync.clone();
             ingress.set_phone_sync_hook(Arc::new(move |data| ps.handle_control_batch(data)));
         }
+        phone_sync.spawn_resume_if_pending();
         let coordinator = Arc::new(SyncCoordinator {
             dir: settings.dir.clone(),
             session: Mutex::new(session.clone()),
@@ -849,6 +878,15 @@ impl Receive {
             sync_retry_interval: settings.sync_retry_interval,
         });
 
+        {
+            // đồng bộ điện thoại xong ⇒ bù đã đọc lại (Weak: không giữ vòng tham chiếu coordinator ↔ phone_sync)
+            let weak = Arc::downgrade(&coordinator);
+            phone_sync.set_on_done(Arc::new(move || {
+                if let Some(c) = weak.upgrade() {
+                    c.spawn_read_backfill();
+                }
+            }));
+        }
         *msg_worker.lock().unwrap() = coordinator.spawn_poll(Channel::Msg);
         *ctrl_worker.lock().unwrap() = coordinator.spawn_poll(Channel::Ctrl);
         coordinator.spawn_ws();
@@ -890,6 +928,44 @@ impl Receive {
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(300));
                         }
+                    }
+                }
+            }));
+
+            let s2m_valid = valid.clone();
+            let s2m_ingress = ingress.clone();
+            let s2m_phone_sync = phone_sync.clone();
+            let s2m_contacts = contacts.clone();
+            let s2m_store = ingress.store.clone();
+            let s2m_own = session.uid_text();
+            let s2m_delay = settings.contacts_warm_delay;
+            workers.push(tokio::spawn(async move {
+                tokio::time::sleep(s2m_delay + Duration::from_secs(1)).await;
+                if !s2m_valid.load(Ordering::Acquire) {
+                    return;
+                }
+                let s2m = s2m_contacts.book().send2me_id();
+                if s2m.is_empty() {
+                    return;
+                }
+                let s2m_clone = s2m.clone();
+                let count = tokio::task::spawn_blocking(move || {
+                    s2m_store.thread_message_count("user", &s2m_clone)
+                })
+                .await;
+                if matches!(count, Ok(Ok(0))) {
+                    let summary = s2m_phone_sync.sync_cloud_thread(&s2m, false, true, None, 4).await;
+                    if summary.added > 0 && s2m_valid.load(Ordering::Acquire) {
+                        s2m_ingress.events.publish_for(
+                            &s2m_own,
+                            json!({
+                                "type": "history_imported",
+                                "added": summary.added,
+                                "thread_type": "user",
+                                "thread_id": s2m,
+                                "source": "cloud"
+                            }),
+                        );
                     }
                 }
             }));
@@ -950,7 +1026,11 @@ impl Receive {
             loop {
                 if !prune_valid.load(Ordering::Acquire) { break; }
                 let store = prune_store.clone();
-                let _ = tokio::task::spawn_blocking(move || store.prune(crate::auth::now())).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.prune(crate::auth::now());
+                    store.release_memory();
+                })
+                .await;
                 tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
             }
         }));
@@ -1017,6 +1097,10 @@ impl Receive {
 
     pub fn end_reason(&self) -> Option<&'static str> {
         *self.coordinator.end_reason.lock().unwrap()
+    }
+
+    pub fn send2me_id(&self) -> String {
+        self.contacts.book().send2me_id()
     }
 
     pub fn status(&self) -> Value {

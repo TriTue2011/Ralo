@@ -288,6 +288,17 @@ async fn history_sync_routes_return_real_status_start_cancel_retry_and_import() 
     assert_eq!(cancelled["status"]["stage"],"cancelled");
     assert_eq!(cancelled["status"]["busy"],false);
 
+    let (code,_,started_full)=send(&app,"POST","/api/history-sync/start",&cookie,"{\"full\":true}").await;
+    assert_eq!(code,200);
+    assert_eq!(started_full["ok"],true);
+    assert!(started_full["status"]["stage"].as_str().is_some_and(|s|s!="idle"));
+
+    let (code,_,cancelled_full)=send(&app,"POST","/api/history-sync/cancel",&cookie,"{}").await;
+    assert_eq!(code,200);
+    assert_eq!(cancelled_full["ok"],true);
+    assert_eq!(cancelled_full["status"]["stage"],"cancelled");
+    assert_eq!(cancelled_full["status"]["busy"],false);
+
     let (code,_,retried)=send(&app,"POST","/api/history-sync/retry",&cookie,"{}").await;
     assert_eq!(code,409);
     assert!(retried["error"].is_string());
@@ -321,4 +332,198 @@ async fn absolute_form_uri_does_not_panic_in_receive_query() {
     ));
     let response=app.clone().oneshot(req).await.unwrap();
     assert_eq!(response.status(),axum::http::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn my_documents_and_oa_expose_cloud_endpoints_and_never_mark_strangers() {
+    let polled = Arc::new(AtomicBool::new(false));
+    let recent_hits = Arc::new(AtomicUsize::new(0));
+    let sms_hits = Arc::new(AtomicUsize::new(0));
+    let p = polled.clone();
+    let rh = recent_hits.clone();
+    let sh = sms_hits.clone();
+
+    let upstream = FakeZalo::spawn(
+        Router::new()
+            .route(
+                "/poll/",
+                get(move || {
+                    let p = p.clone();
+                    async move {
+                        let mut data = if !p.swap(true, Ordering::AcqRel) {
+                            json!({
+                                "pageMsgs": [{
+                                    "msgId": "oa-msg-1",
+                                    "uidFrom": "oa-123456",
+                                    "dName": "Zalo OA Test",
+                                    "idTo": "fake-own",
+                                    "content": "Tin nhan OA",
+                                    "ts": 1_700_000_200_000_i64,
+                                    "isOA": 1
+                                }]
+                            })
+                        } else {
+                            json!({})
+                        };
+                        data["lastActionId"] = json!("c-oa-1");
+                        Json(envelope(&data))
+                    }
+                }),
+            )
+            .route(
+                "/api/social/friend/getfriends",
+                get(|| async {
+                    Json(envelope(&json!([{"userId": "peer-1", "displayName": "Ban A", "avatar": ""}])))
+                }),
+            )
+            .route(
+                "/api/group/getlg/v4",
+                get(|| async { Json(envelope(&json!({"gridVerMap": {}}))) }),
+            )
+            .route(
+                "/api/conv/autodelete/getConvers",
+                get(|| async { Json(envelope(&json!({"convers": []}))) }),
+            )
+            .route(
+                "/api/cm/getrecentv2",
+                get(move |uri: axum::http::Uri| {
+                    let rh = rh.clone();
+                    async move {
+                        rh.fetch_add(1, Ordering::Relaxed);
+                        let req_body = reqwest::Url::parse(&format!("http://localhost{uri}"))
+                            .ok()
+                            .and_then(|u| {
+                                u.query_pairs()
+                                    .find(|(k, _)| k == "params")
+                                    .map(|(_, v)| v.into_owned())
+                            })
+                            .and_then(|enc| crypto::postlogin(&json!({"data": enc}), &fake_key()).ok())
+                            .unwrap_or(Value::Null);
+                        assert_eq!(req_body["groupId"], "2000999");
+                        assert_eq!(req_body["isOA"], 1);
+                        Json(envelope(&json!({
+                            "msgs": [{
+                                "msgId": "cloud-msg-1",
+                                "globalMsgId": "9001",
+                                "uidFrom": "fake-own",
+                                "idTo": "0",
+                                "content": "Luu tru cloud",
+                                "ts": 1_700_000_100_000_i64
+                            }],
+                            "hasMore": 0
+                        })))
+                    }
+                }),
+            )
+            .route(
+                "/api/message/sms",
+                get(move |uri: axum::http::Uri| {
+                    let sh = sh.clone();
+                    async move {
+                        sh.fetch_add(1, Ordering::Relaxed);
+                        let req_body = reqwest::Url::parse(&format!("http://localhost{uri}"))
+                            .ok()
+                            .and_then(|u| {
+                                u.query_pairs()
+                                    .find(|(k, _)| k == "params")
+                                    .map(|(_, v)| v.into_owned())
+                            })
+                            .and_then(|enc| crypto::postlogin(&json!({"data": enc}), &fake_key()).ok())
+                            .unwrap_or(Value::Null);
+                        assert_eq!(req_body["toid"], "2000999");
+                        assert_eq!(req_body["message"], "Ghi chu My Documents");
+                        Json(envelope(&json!({"msgId": "sent-cloud-1"})))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let root = Fixture::new();
+    let session: Session = serde_json::from_value(json!({
+        "uid": "fake-own",
+        "zpw_sek": "fake-cookie",
+        "zpw_enk": fake_key(),
+        "device_id": "fake-device",
+        "client": "pc",
+        "send2me_id": "2000999",
+        "poll_msg_urls": [format!("http://{}/poll", upstream.addr)]
+    }))
+    .unwrap();
+    SessionStore::new(&root.0).save(&session).unwrap();
+
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000")]).unwrap(),
+        ZaloEndpoints::loopback(upstream.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    let (code, _, st) = send(&app, "GET", "/api/status", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(st["send2me_id"], "2000999");
+
+    let convs = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let convs = send(&app, "GET", "/api/conversations", &cookie, "").await.2;
+            if convs["threads"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["thread_id"] == "oa-123456"))
+            {
+                break convs;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(convs["send2me_id"], "2000999");
+    let threads = convs["threads"].as_array().unwrap();
+    let cloud_row = threads.iter().find(|r| r["thread_id"] == "2000999").unwrap();
+    assert_eq!(cloud_row["count"], 0);
+    assert_eq!(cloud_row["name"], "My Documents");
+    assert_eq!(cloud_row["is_cloud"], true);
+    assert_eq!(cloud_row["verified"], true);
+    assert_eq!(cloud_row["stranger"], false);
+    assert_eq!(cloud_row["pinned_default"], true);
+    let oa_row = threads.iter().find(|r| r["thread_id"] == "oa-123456").unwrap();
+    assert_eq!(oa_row["is_oa"], true);
+    assert_eq!(oa_row["verified"], true);
+    assert_eq!(oa_row["stranger"], false);
+
+    let (code, _, contacts) = send(&app, "GET", "/api/contacts", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(contacts["send2me_id"], "2000999");
+    let friend_rows = contacts["friends"]["rows"].as_array().unwrap();
+    assert_eq!(friend_rows[0]["id"], "2000999");
+    assert_eq!(friend_rows[0]["name"], "My Documents");
+    assert_eq!(friend_rows[0]["is_cloud"], true);
+    let oa_contact = friend_rows.iter().find(|r| r["id"] == "oa-123456").unwrap();
+    assert_eq!(oa_contact["is_oa"], true);
+    assert_eq!(oa_contact["verified"], true);
+
+    let (code, _, watch) = send(&app, "GET", "/api/watch", &cookie, "").await;
+    assert_eq!(code, 200);
+    let strangers = watch["strangers"].as_array().unwrap();
+    assert!(!strangers.iter().any(|r| r["thread_id"] == "2000999" || r["thread_id"] == "oa-123456"));
+
+    let (code, _, hist) = send(&app, "GET", "/api/thread/2000999/history", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(hist["cloud_synced"], 1);
+    assert_eq!(hist["cloud_has_more"], false);
+    assert_eq!(hist["returned"], 1);
+    assert_eq!(hist["messages"][0]["id"], "cloud-msg-1");
+    assert_eq!(recent_hits.load(Ordering::Relaxed), 1);
+
+    let (code, _, sent) = send(
+        &app,
+        "POST",
+        "/api/thread/2000999/send",
+        &cookie,
+        r#"{"message":"Ghi chu My Documents"}"#,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(sent["ok"], true);
+    assert_eq!(sent["data"]["msgId"], "sent-cloud-1");
+    assert_eq!(sms_hits.load(Ordering::Relaxed), 1);
 }

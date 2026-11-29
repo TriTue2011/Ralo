@@ -11,6 +11,7 @@ pub const PLACEHOLDER_STRANGER: &str = "Người lạ";
 pub const PLACEHOLDER_USER: &str = "Người dùng Ralo";
 pub const PLACEHOLDER_GROUP: &str = "Nhóm Ralo";
 pub const PLACEHOLDER_GROUP_MEMBER: &str = "Thành viên nhóm";
+pub const MY_DOCUMENTS_NAME: &str = "My Documents";
 /// Tên giữ chỗ CŨ (trước khi đổi tên Ralo 27/11) còn trong DB — vẫn coi là «chưa biết tên» để được làm mới.
 const LEGACY_PLACEHOLDERS: [&str; 2] = ["Người dùng Zalo", "Nhóm Zalo"];
 
@@ -33,15 +34,314 @@ pub fn placeholder_for(kind: &str, status: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContactMeta {
+    pub account_kind: String,
+    pub is_cloud: bool,
+    pub is_oa: bool,
+    pub is_bot: bool,
+    pub verified: bool,
+    pub description: String,
+}
+
+impl ContactMeta {
+    pub fn is_empty(&self) -> bool {
+        self.account_kind.is_empty()
+            && !self.is_cloud
+            && !self.is_oa
+            && !self.is_bot
+            && !self.verified
+            && self.description.is_empty()
+    }
+
+    pub fn cloud() -> Self {
+        Self {
+            account_kind: "cloud".into(),
+            is_cloud: true,
+            verified: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn oa() -> Self {
+        Self {
+            account_kind: "oa".into(),
+            is_oa: true,
+            verified: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn bot() -> Self {
+        Self {
+            account_kind: "bot".into(),
+            is_oa: true,
+            is_bot: true,
+            verified: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn merge(&mut self, other: &ContactMeta) {
+        self.is_cloud |= other.is_cloud;
+        self.is_oa |= other.is_oa;
+        self.is_bot |= other.is_bot;
+        self.verified |= other.verified;
+        self.account_kind = if self.is_cloud {
+            "cloud"
+        } else if self.is_bot {
+            "bot"
+        } else if self.is_oa {
+            "oa"
+        } else if self.verified {
+            "verified"
+        } else {
+            ""
+        }
+        .to_owned();
+        if self.description.is_empty() && !other.description.is_empty() {
+            self.description = other.description.clone();
+        }
+    }
+
+    pub fn attach_to_object(&self, obj: &mut serde_json::Map<String, Value>) {
+        if !self.account_kind.is_empty() {
+            obj.insert("account_kind".to_owned(), json!(self.account_kind));
+        }
+        if self.is_cloud {
+            obj.insert("is_cloud".to_owned(), json!(true));
+        }
+        if self.is_oa {
+            obj.insert("is_oa".to_owned(), json!(true));
+        }
+        if self.is_bot {
+            obj.insert("is_bot".to_owned(), json!(true));
+        }
+        if self.verified {
+            obj.insert("verified".to_owned(), json!(true));
+        }
+        if !self.description.is_empty() {
+            obj.insert("description".to_owned(), json!(self.description));
+        }
+    }
+
+    pub fn attach_to_value(&self, val: &mut Value) {
+        if let Some(obj) = val.as_object_mut() {
+            self.attach_to_object(obj);
+        }
+    }
+}
+
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                i != 0
+            } else if let Some(u) = n.as_u64() {
+                u != 0
+            } else if let Some(f) = n.as_f64() {
+                f != 0.0 && f.is_finite()
+            } else {
+                false
+            }
+        }
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        }
+        _ => false,
+    }
+}
+
+fn pos_i64(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Number(n)) => {
+            n.as_i64().is_some_and(|i| i > 0) || n.as_u64().is_some_and(|u| u > 0)
+        }
+        Some(Value::String(s)) => s.trim().parse::<i64>().is_ok_and(|i| i > 0),
+        _ => false,
+    }
+}
+
+fn non_empty_id_or_pos(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            !t.is_empty() && t != "0"
+        }
+        Some(Value::Number(n)) => {
+            n.as_i64().is_some_and(|i| i > 0) || n.as_u64().is_some_and(|u| u > 0)
+        }
+        _ => false,
+    }
+}
+
+pub fn classify_contact_meta(item: &Value, is_send2me: bool, from_page_msgs: bool) -> ContactMeta {
+    let mut objs: Vec<&Value> = Vec::with_capacity(8);
+    if item.is_object() {
+        objs.push(item);
+        for sub in ["oaInfo", "oa_info", "oa", "raw", "profile"] {
+            if let Some(v) = item.get(sub).filter(|v| v.is_object()) {
+                objs.push(v);
+                if sub == "raw" || sub == "profile" {
+                    for nested in ["oaInfo", "oa_info", "oa"] {
+                        if let Some(nv) = v.get(nested).filter(|nv| nv.is_object()) {
+                            objs.push(nv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_cloud = is_send2me
+        || objs.iter().any(|o| {
+            truthy(o.get("is_cloud"))
+                || truthy(o.get("isCloud"))
+                || o.get("account_kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("cloud"))
+        });
+
+    let is_bot = objs.iter().any(|o| {
+        ["isZaloBot", "is_zalo_bot", "isBot", "is_bot"]
+            .iter()
+            .any(|k| truthy(o.get(*k)))
+            || o.get("source")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("zalo_bot"))
+            || o.get("account_kind")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("bot"))
+            || ["oaType", "oa_type", "accountType", "account_type"]
+                .iter()
+                .any(|k| {
+                    o.get(*k).and_then(Value::as_str).is_some_and(|s| {
+                        let t = s.trim();
+                        t.eq_ignore_ascii_case("bot") || t.eq_ignore_ascii_case("zalo_bot")
+                    })
+                })
+    });
+
+    let is_oa = from_page_msgs
+        || is_bot
+        || objs.iter().any(|o| {
+            ["isOA", "is_oa", "isOfficialAccount", "is_official_account"]
+                .iter()
+                .any(|k| truthy(o.get(*k)))
+                || ["oaInfo", "oa_info", "oa"]
+                    .iter()
+                    .any(|k| o.get(*k).and_then(Value::as_object).is_some_and(|m| !m.is_empty()))
+                || ["oaId", "oaid", "oa_id"]
+                    .iter()
+                    .any(|k| non_empty_id_or_pos(o.get(*k)))
+                || ["oaStatus", "oa_status"]
+                    .iter()
+                    .any(|k| pos_i64(o.get(*k)))
+                || o.get("account_kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("oa"))
+                || ["type", "userType", "user_type", "accountType", "account_type"]
+                    .iter()
+                    .any(|k| {
+                        o.get(*k).and_then(Value::as_str).is_some_and(|s| {
+                            matches!(
+                                s.trim().to_ascii_lowercase().as_str(),
+                                "oa" | "page" | "official" | "official_account"
+                            )
+                        })
+                    })
+        });
+
+    let verified = is_cloud
+        || is_bot
+        || is_oa
+        || objs.iter().any(|o| {
+            ["isVerified", "is_verified", "verified", "verify", "isVerify", "is_verify"]
+                .iter()
+                .any(|k| truthy(o.get(*k)))
+                || ["verifyStatus", "verify_status"]
+                    .iter()
+                    .any(|k| pos_i64(o.get(*k)))
+        });
+
+    let description = if is_oa || is_bot || (!is_cloud && verified) {
+        let clean_desc = |v: Option<&Value>| -> Option<String> {
+            let s = v?.as_str()?;
+            let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.chars().take(200).collect())
+            }
+        };
+        let mut found = None;
+        for parent in [item].into_iter().chain(
+            ["raw", "profile"]
+                .iter()
+                .filter_map(|k| item.get(*k).filter(|v| v.is_object())),
+        ) {
+            for sub in ["oaInfo", "oa_info", "oa"] {
+                if let Some(d) = clean_desc(parent.get(sub).and_then(|v| v.get("description"))) {
+                    found = Some(d);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_none() {
+            'outer: for key in ["description", "desc", "oaDesc", "status", "bio"] {
+                for o in &objs {
+                    if let Some(d) = clean_desc(o.get(key)) {
+                        found = Some(d);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        found.unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let account_kind = if is_cloud {
+        "cloud"
+    } else if is_bot {
+        "bot"
+    } else if is_oa {
+        "oa"
+    } else if verified {
+        "verified"
+    } else {
+        ""
+    }
+    .to_owned();
+
+    ContactMeta {
+        account_kind,
+        is_cloud,
+        is_oa,
+        is_bot,
+        verified,
+        description,
+    }
+}
+
 struct Cache { data:Option<Value>,at:Option<Instant>,fetched:u64,init:bool,retry:Option<Instant>,backoff:u64 }
 
 #[derive(Default)]
 struct BookInner {
     ready: bool,
     synced_at: f64,
+    send2me_id: String,
     friends: std::collections::HashMap<String, String>,
     groups: std::collections::HashMap<String, String>,
     profiles: std::collections::HashMap<String, String>,
+    meta: std::collections::HashMap<String, ContactMeta>,
     ensurer: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
 }
 
@@ -64,6 +364,78 @@ impl ContactBook {
         }
     }
 
+    pub fn set_send2me_id(&self, id: &str) {
+        let id = id.trim();
+        let mut inner = self.0.write().unwrap();
+        inner.send2me_id = id.to_owned();
+        if !id.is_empty() {
+            inner.meta.entry(id.to_owned()).or_default().merge(&ContactMeta::cloud());
+        }
+    }
+
+    pub fn send2me_id(&self) -> String {
+        self.0.read().unwrap().send2me_id.clone()
+    }
+
+    pub fn is_send2me(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let inner = self.0.read().unwrap();
+        !inner.send2me_id.is_empty() && inner.send2me_id == id
+    }
+
+    pub fn remember_meta(&self, id: &str, meta: ContactMeta) {
+        if !profiles::valid_id(id) || meta.is_empty() {
+            return;
+        }
+        let mut inner = self.0.write().unwrap();
+        if let Some(existing) = inner.meta.get_mut(id) {
+            existing.merge(&meta);
+        } else {
+            if inner.meta.len() >= 10000 {
+                if let Some(oldest) = inner.meta.keys().next().cloned() {
+                    inner.meta.remove(&oldest);
+                }
+            }
+            inner.meta.insert(id.to_owned(), meta);
+        }
+    }
+
+    pub fn meta(&self, id: &str) -> Option<ContactMeta> {
+        if id.is_empty() {
+            return None;
+        }
+        let inner = self.0.read().unwrap();
+        let stored = inner.meta.get(id).cloned();
+        if !inner.send2me_id.is_empty() && inner.send2me_id == id {
+            let mut m = ContactMeta::cloud();
+            if let Some(s) = stored {
+                m.merge(&s);
+            }
+            Some(m)
+        } else {
+            stored
+        }
+    }
+
+    pub fn is_oa_or_bot(&self, id: &str) -> bool {
+        self.meta(id).is_some_and(|m| m.is_oa || m.is_bot)
+    }
+
+    pub fn special_contacts(&self) -> Vec<(String, ContactMeta)> {
+        let inner = self.0.read().unwrap();
+        let mut out: Vec<(String, ContactMeta)> = inner
+            .meta
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !inner.send2me_id.is_empty() && !inner.meta.contains_key(&inner.send2me_id) {
+            out.push((inner.send2me_id.clone(), ContactMeta::cloud()));
+        }
+        out
+    }
+
     pub fn remember_profile(&self, id: &str, name: &str) {
         let name = name.trim();
         if !profiles::valid_id(id) || !is_valid_display_name(name, id) { return; }
@@ -75,10 +447,18 @@ impl ContactBook {
     }
 
     pub fn update_contacts(&self, data: &Value) {
+        let send2me_id = self.0.read().unwrap().send2me_id.clone();
         let mut friends = std::collections::HashMap::new();
+        let mut friend_metas = Vec::new();
         for row in data["friends"]["rows"].as_array().into_iter().flatten() {
             let id = text(&row["id"]);
-            if !id.is_empty() { friends.insert(id, text(&row["name"])); }
+            if !id.is_empty() {
+                friends.insert(id.clone(), text(&row["name"]));
+                let meta = classify_contact_meta(row, !send2me_id.is_empty() && id == send2me_id, false);
+                if !meta.is_empty() {
+                    friend_metas.push((id, meta));
+                }
+            }
         }
         let mut groups = std::collections::HashMap::new();
         let mut top_member_names = Vec::new();
@@ -98,6 +478,13 @@ impl ContactBook {
         inner.synced_at = crate::auth::now();
         inner.friends = friends;
         inner.groups = groups;
+        for (fid, meta) in friend_metas {
+            if let Some(existing) = inner.meta.get_mut(&fid) {
+                existing.merge(&meta);
+            } else if inner.meta.len() < 10000 {
+                inner.meta.insert(fid, meta);
+            }
+        }
         for (mid, mname) in top_member_names {
             if inner.profiles.len() >= 10000 && !inner.profiles.contains_key(&mid) { continue; }
             inner.profiles.entry(mid).or_insert(mname);
@@ -109,6 +496,17 @@ impl ContactBook {
         for row in rows {
             let id = text(&row["id"]);
             let name = text(&row["name"]);
+            if profiles::valid_id(&id) {
+                let is_s2m = !inner.send2me_id.is_empty() && id == inner.send2me_id;
+                let meta = classify_contact_meta(row, is_s2m, false);
+                if !meta.is_empty() {
+                    if let Some(existing) = inner.meta.get_mut(&id) {
+                        existing.merge(&meta);
+                    } else if inner.meta.len() < 10000 {
+                        inner.meta.insert(id.clone(), meta);
+                    }
+                }
+            }
             if profiles::valid_id(&id) && is_valid_display_name(&name, &id) {
                 if inner.profiles.len() >= 10000 && !inner.profiles.contains_key(&id) {
                     if let Some(oldest) = inner.profiles.keys().next().cloned() { inner.profiles.remove(&oldest); }
@@ -122,6 +520,18 @@ impl ContactBook {
         if kind == "group" { return "group"; }
         if id.is_empty() { return "unknown"; }
         let inner = self.0.read().unwrap();
+        let meta = inner.meta.get(id);
+        if (!inner.send2me_id.is_empty() && inner.send2me_id == id)
+            || meta.is_some_and(|m| m.is_cloud)
+        {
+            return "cloud";
+        }
+        if meta.is_some_and(|m| m.is_bot) {
+            return "bot";
+        }
+        if meta.is_some_and(|m| m.is_oa) {
+            return "oa";
+        }
         if !inner.ready { return "unknown"; }
         if id == own || inner.friends.contains_key(id) { "friend" } else { "stranger" }
     }
@@ -169,6 +579,13 @@ impl ContactBook {
         inner.friends.get(id).filter(|s| is_valid_display_name(s, id))
             .or_else(|| inner.profiles.get(id).filter(|s| is_valid_display_name(s, id)))
             .cloned()
+            .or_else(|| {
+                if !inner.send2me_id.is_empty() && inner.send2me_id == id {
+                    Some(MY_DOCUMENTS_NAME.to_owned())
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn display_name(&self, kind: &str, id: &str, own: &str, candidate: &str) -> String {
@@ -198,6 +615,29 @@ impl ContactBook {
         }
         PLACEHOLDER_GROUP_MEMBER.to_owned()
     }
+
+    pub fn display_name_cached(&self, kind: &str, id: &str, own: &str, candidate: &str) -> (String, bool) {
+        if is_valid_display_name(candidate, id) {
+            return (candidate.trim().to_owned(), false);
+        }
+        if let Some(name) = self.name(kind, id) {
+            return (name, false);
+        }
+        let status = self.contact_status(kind, id, own);
+        let needs = kind != "group" && !id.is_empty() && id != own && id != "0";
+        (placeholder_for(kind, status).to_owned(), needs)
+    }
+
+    pub fn group_sender_display_name_cached(&self, id: &str, own: &str, candidate: &str) -> (String, bool) {
+        if is_valid_display_name(candidate, id) {
+            return (candidate.trim().to_owned(), false);
+        }
+        if let Some(name) = self.name("user", id) {
+            return (name, false);
+        }
+        let needs = !id.is_empty() && id != own && id != "0";
+        (PLACEHOLDER_GROUP_MEMBER.to_owned(), needs)
+    }
 }
 
 pub struct Contacts {
@@ -210,7 +650,9 @@ pub enum Error { RateLimited(u64),Upstream }
 
 impl Contacts {
     pub fn new(http:Arc<ZaloHttp>,endpoints:ZaloEndpoints,session:Session,identity:(i64,i64))->Self {
-        Self {http,endpoints,session,identity,cache:tokio::sync::Mutex::new(Cache {data:None,at:None,fetched:0,init:true,retry:None,backoff:60}),profiles:Default::default(),book:Arc::default()}
+        let book = Arc::new(ContactBook::default());
+        book.set_send2me_id(session.send2me_id());
+        Self {http,endpoints,session,identity,cache:tokio::sync::Mutex::new(Cache {data:None,at:None,fetched:0,init:true,retry:None,backoff:60}),profiles:Default::default(),book}
     }
     pub fn book(&self)->Arc<ContactBook> { self.book.clone() }
     pub async fn fetch_profile_v2(&self, uid: &str) -> Result<String, String> {
@@ -265,7 +707,10 @@ impl Contacts {
         url.query_pairs_mut().append_pair("params",&encrypted);
         if init {url.query_pairs_mut().append_pair("init","1");}
         let friends=self.request(url,None).await?;
-        let friend_rows=friend_rows(&friends);
+        let s2m_session = self.session.send2me_id();
+        let s2m_book = self.book.send2me_id();
+        let s2m = if !s2m_session.is_empty() { s2m_session } else { &s2m_book };
+        let friend_rows=friend_rows(&friends, s2m);
         let groups=self.request(self.url("https://group-wpa.zalo.me","/api/group/getlg/v4")?,None).await?;
         let mut rows=Vec::new();let mut raw=groups.clone();
         if let Some(map)=groups["gridVerMap"].as_object().filter(|m|!m.is_empty()) {
@@ -299,13 +744,29 @@ fn metadata(mut data:Value,cached:bool,fetched:u64,at:Option<Instant>,retry:u64,
     data["rate_limited"]=json!(retry>0);data["stale"]=json!(stale);data["fetched_at"]=json!(fetched);
     data["age_seconds"]=json!(at.map(|t|t.elapsed().as_secs()).unwrap_or(0));data["retry_after_seconds"]=json!(retry);data
 }
-fn friend_rows(raw:&Value)->Vec<Value> {
+fn friend_rows(raw:&Value, send2me_id:&str)->Vec<Value> {
     let items=raw.as_array().or_else(||["friends","items","list","data","rows"].iter().find_map(|key|raw[key].as_array()));
-    items.into_iter().flatten().filter_map(|item|{
+    let mut rows:Vec<Value>=items.into_iter().flatten().filter_map(|item|{
+        let orig=item;
         let item=if item["profile"].is_object(){&item["profile"]}else{item};
-        let id=first(item,&["userId","id","uid"]);let name=first(item,&["displayName","dName","zaloName","name","display_name","zalo_name"]);
-        if id.is_empty()&&name.is_empty(){None}else{Some(json!({"id":id,"name":name,"avatar":first(item,&["avatar","avt","fullAvt"])}))}
-    }).collect()
+        let id=first(item,&["userId","id","uid"]);let mut name=first(item,&["displayName","dName","zaloName","name","display_name","zalo_name"]);
+        if id.is_empty()&&name.is_empty(){None}else{
+            let is_send2me=!send2me_id.is_empty()&&id==send2me_id;
+            if is_send2me && !is_valid_display_name(&name,&id) {
+                name=MY_DOCUMENTS_NAME.to_owned();
+            }
+            let meta=classify_contact_meta(orig,is_send2me,false);
+            let mut row=json!({"id":id,"name":name,"avatar":first(item,&["avatar","avt","fullAvt"])});
+            meta.attach_to_value(&mut row);
+            Some(row)
+        }
+    }).collect();
+    if !send2me_id.is_empty() && !rows.iter().any(|r| text(&r["id"]) == send2me_id) {
+        let mut cloud_row = json!({"id":send2me_id,"name":MY_DOCUMENTS_NAME,"avatar":""});
+        ContactMeta::cloud().attach_to_value(&mut cloud_row);
+        rows.insert(0, cloud_row);
+    }
+    rows
 }
 fn group_row(id:&str,info:&Value)->Value {
     let member_id=|v:&Value|if v.is_object(){first(v,&["id","userId","uid"])}else{text(v)};

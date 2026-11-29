@@ -10,6 +10,19 @@ fn first_text(value: &Value, keys: &[&str]) -> String {
     keys.iter().map(|key| text(&value[key])).find(|v| !v.is_empty()).unwrap_or_default()
 }
 
+fn is_http_url(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("https://") || t.starts_with("http://")
+}
+
+fn first_http_url(value: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .map(|key| text(&value[key]))
+        .find(|v| !v.is_empty() && v != "0" && is_http_url(v))
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default()
+}
+
 fn normalize_group_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('g')
@@ -498,7 +511,8 @@ pub fn self_group_membership(act: &str, inner: &Value, own: &str) -> Option<&'st
     let has_member_list = ["updateMembers", "members", "memberIds", "uids"]
         .iter()
         .any(|k| inner[k].as_array().is_some_and(|a| !a.is_empty()));
-    let actor_is_self = ["sourceId", "actorId", "uidFrom", "creatorId"]
+    // KHÔNG dùng creatorId: Zalo luôn gửi người TẠO nhóm, không phải người làm hành động (soát 29/11: người tạo nhóm bị coi «đã rời» khi người khác rời).
+    let actor_is_self = ["sourceId", "actorId", "uidFrom"]
         .iter()
         .any(|k| {
             let v = text(&inner[k]);
@@ -783,6 +797,12 @@ fn heal_reply_to(msg: &mut Value) {
 pub fn heal(message: &Value, own: &str) -> Value {
     let mut out = heal_inner(message, own);
     heal_reply_to(&mut out);
+    if out["recalled"] != true
+        && out["mentions"].is_null()
+        && out["raw"]["mentions"].as_array().is_some_and(|a| !a.is_empty())
+    {
+        out["mentions"] = out["raw"]["mentions"].clone();
+    }
     out
 }
 
@@ -829,9 +849,12 @@ pub fn messages(data: &Value, own: &str) -> Vec<Value> {
 
 fn messages_inner(data: &Value, own: &str, log_unknown: bool) -> Vec<Value> {
     let mut out = Vec::new();
-    for (key,kind) in [("msgs","user"),("pageMsgs","user"),("groupMsgs","group")] {
+    for (key,kind,from_page) in [("msgs","user",false),("pageMsgs","user",true),("groupMsgs","group",false)] {
         for raw in data[key].as_array().into_iter().flatten().filter(|v|v.is_object()) {
             let mut raw=raw.clone();
+            if from_page && raw.get("isOA").is_none() && raw.get("is_oa").is_none() {
+                raw["isOA"] = json!(true);
+            }
             let mut sender=text(&raw["uidFrom"]); let mut peer=text(&raw["idTo"]);
             if ((sender.is_empty() || sender=="0") && (peer.is_empty() || peer=="0")) || (sender=="0" && !own.is_empty()) {
                 sender=own.into(); if peer.is_empty() || peer=="0" { peer=own.into(); }
@@ -854,11 +877,28 @@ fn messages_inner(data: &Value, own: &str, log_unknown: bool) -> Vec<Value> {
                 "chat.voice"|"voice"|"voicemp3"|"mp3"=>"voice", "chat.video.msg"=>"video",
                 "chat.undo"=>"system", "chat.sticker"=>"sticker", _ if !file_name.is_empty()=>"file", _=>"text",
             };
-            let file_ext=text(&params["fileExt"]).to_lowercase();
-            if matches!(message_kind,"file"|"photo"|"voice"|"video") {
-                if file_name.is_empty() { file_name=text(&content["title"]); }
-                if !file_name.is_empty() && !file_ext.is_empty() && !file_name.to_lowercase().ends_with(&format!(".{file_ext}")) { file_name.push('.'); file_name.push_str(&file_ext); }
-                if !file_name.is_empty() { text_value=file_name.clone(); }
+            let file_ext = first(&params, &["fileExt", "file_ext", "ext"]).to_lowercase();
+            if matches!(message_kind, "file" | "photo" | "voice" | "video") {
+                if file_name.is_empty() {
+                    file_name = text(&content["title"]);
+                }
+                if !file_name.is_empty()
+                    && !file_ext.is_empty()
+                    && !file_name.to_lowercase().ends_with(&format!(".{file_ext}"))
+                {
+                    file_name.push('.');
+                    file_name.push_str(&file_ext);
+                }
+                if matches!(message_kind, "photo" | "video") && content.is_object() {
+                    let caption = first_text(content, &["description", "msg"]);
+                    if !caption.is_empty() {
+                        text_value = caption;
+                    } else if !file_name.is_empty() {
+                        text_value = file_name.clone();
+                    }
+                } else if !file_name.is_empty() {
+                    text_value = file_name.clone();
+                }
             }
             if msg_type=="chat.undo" { text_value="Một tin nhắn đã được thu hồi".into(); }
             if msg_type=="chat.sticker" && (text_value.is_empty() || (text_value.trim_start().starts_with('{') && parsed(content).is_object())) { text_value="[Sticker]".into(); }
@@ -872,6 +912,9 @@ fn messages_inner(data: &Value, own: &str, log_unknown: bool) -> Vec<Value> {
             if text_value.is_empty() && message_kind=="text" {
                 let sys=if content.is_object()||placeholder_text(&msg_type).is_some(){system_text(&msg_type,&content_dict,&raw)}else{String::new()};
                 if !sys.is_empty() { text_value=sys; message_kind="system"; }
+            }
+            if text_value.is_empty() && message_kind=="text" && content.is_object() {
+                text_value = first_text(content, &["description", "desc", "subTitle", "header"]);
             }
             let msg_id = first(&raw, &["msgId", "msgID", "messageId", "cliMsgId", "cliMsgID", "id", "msg_id"]);
             // Chẩn đoán (27/11): đổi hình nền ở điện thoại sinh tin hệ thống «X đổi hình nền» ở CẢ HAI bên nhưng KHÔNG vào DB — loại tin
@@ -891,12 +934,41 @@ fn messages_inner(data: &Value, own: &str, log_unknown: bool) -> Vec<Value> {
             let (poll_id,poll_question)=if message_kind=="system" { poll_ref(&msg_type,&content_dict) } else { (String::new(),String::new()) };
             // Chủ đề trò chuyện (chat.sync.theme, mã 29 trên điện thoại): dòng thông báo + thông tin chủ đề để tự áp hình nền (xem theme_sync.rs).
             let theme=if msg_type=="chat.sync.theme" { crate::theme_sync::parse(&content) } else { None };
-            if theme.is_some() && text_value.is_empty() { text_value="Đã đổi chủ đề trò chuyện".into(); message_kind="system"; }
+            // Có dữ liệu chủ đề ⇒ LUÔN là tin hệ thống (sao lưu điện thoại kèm chữ xem trước «… đã đổi chủ đề» nên trước đây rơi vào «text»).
+            if theme.is_some() { if text_value.is_empty() { text_value="Đã đổi chủ đề trò chuyện".into(); } message_kind="system"; }
             let ts=first(&raw,&["timestamp","createdAt","time","sentAt","ts"]).parse::<f64>().ok().filter(|n|n.is_finite());
             let time=ts.map(|n|if n>1e12 { (n/1000.0) as i64 } else { n as i64 });
             let is_self=!sender.is_empty() && sender==own;
-            let url=first(content,&["href"]); let url=if url.is_empty() { first(&raw,&["fileUrl","file_url","href"]) } else { url };
-            let thumb=first(content,&["thumb"]); let thumb=if thumb.is_empty() { first(&raw,&["thumbUrl","thumb"]) } else { thumb };
+            let mut url = first_http_url(content, &["href"]);
+            if url.is_empty() && matches!(message_kind, "file" | "photo" | "voice" | "video") {
+                url = first_http_url(content, &["oriUrl", "normalUrl", "hd", "fileUrl", "url"]);
+                if url.is_empty() {
+                    url = first_http_url(&params, &["hd", "oriUrl", "normalUrl", "href", "url"]);
+                }
+            }
+            if url.is_empty() {
+                url = first_http_url(&raw, &["fileUrl", "file_url", "href"]);
+            }
+            let mut thumb = first_http_url(content, &["thumb", "thumbUrl"]);
+            if thumb.is_empty() {
+                thumb = first_http_url(&params, &["thumb", "thumbUrl"]);
+            }
+            if thumb.is_empty() {
+                thumb = first_http_url(&raw, &["thumbUrl", "thumb"]);
+            }
+            let file_size = params
+                .get("fileSize")
+                .filter(|v| !v.is_null())
+                .or_else(|| params.get("size").filter(|v| !v.is_null()))
+                .or_else(|| params.get("file_size").filter(|v| !v.is_null()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let is_local_only = matches!(message_kind, "file" | "photo" | "voice" | "video")
+                && url.is_empty()
+                && thumb.is_empty()
+                && (raw["localOnly"] == true
+                    || content["local_only"] == true
+                    || content["localOnly"] == true);
             // Trả lời trích dẫn (raw["quote"], khớp TQuote thật của Zalo — ownerId/globalMsgId/cliMsgId/msg) và nhắc tên (raw["mentions"],
             // khớp TMention — uid/pos/len/type) đi THẲNG trong gói gửi về từ Zalo, không phải tự dựng: chỉ cần trích ra cho web dùng
             // (quoteBlock()/renderText() ở app.js vốn đã chờ đúng hai trường này, chỉ chưa ai cấp dữ liệu).
@@ -907,26 +979,54 @@ fn messages_inner(data: &Value, own: &str, log_unknown: bool) -> Vec<Value> {
                 Value::Null
             };
             let mentions=if raw["mentions"].is_array() { raw["mentions"].clone() } else { Value::Null };
-            let msg=json!({"id":msg_id,
+            let ttl = parse_i64_field(&raw, "ttl")
+                .filter(|n| *n > 0)
+                .or_else(|| parse_i64_field(&raw, "msgTtl").filter(|n| *n > 0));
+            let meta = crate::zalo::contacts::classify_contact_meta(&raw, false, from_page);
+            let mut msg=json!({"id":msg_id,
                 "client_id":first(&raw,&["cliMsgId","cliMsgID"]),"global_msg_id":text(&raw["globalMsgId"]),
                 "sender_id":sender,"sender_name":text(&raw["dName"]),"text":text_value,"time":time,"kind":message_kind,
                 "file_name":file_name,"file_url":if url.is_empty(){Value::Null}else{json!(url)},
                 "thumb_url":if thumb.is_empty(){Value::Null}else{json!(thumb)},
-                "file_size":params.get("fileSize").cloned().unwrap_or(Value::Null),"file_ext":file_ext,
+                "file_size":file_size,"file_ext":file_ext,
                 "file_checksum":params.get("checksum").cloned().unwrap_or(Value::Null),"f_type":params.get("fType").cloned().unwrap_or(Value::Null),
                 "poll_id":poll_id,"poll_question":poll_question,"theme":theme.unwrap_or(Value::Null),"call_record":call_record.clone().unwrap_or(Value::Null),"sticker":sticker.unwrap_or(Value::Null),
                 "reply_to":reply_to,"mentions":mentions,
                 "direction":if is_self{"out"}else{"in"},"is_self":is_self,"thread_type":kind,"thread_id":thread,"raw":raw});
+            if is_local_only {
+                msg["local_only"] = json!(true);
+            }
+            if let Some(t) = ttl {
+                msg["ttl"] = json!(t);
+            }
+            meta.attach_to_value(&mut msg);
             out.push(msg);
         }
     }
     out
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryIngestTimings {
+    pub parse_us: u64,
+    pub enrich_us: u64,
+    pub dedup_us: u64,
+    pub insert_us: u64,
+    pub trim_us: u64,
+    pub mark_read_us: u64,
+    pub total_us: u64,
+    pub input_rows: usize,
+    pub dups: usize,
+    pub skipped_too_large: usize,
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct HistoryIngestStats {
     pub added: usize,
+    pub enriched: usize,
     pub threads: std::collections::HashSet<(String, String)>,
     pub read_points: usize,
+    pub timings: HistoryIngestTimings,
 }
 
 pub struct Ingress {
@@ -941,15 +1041,17 @@ pub struct Ingress {
     // None: chưa lấy được danh bạ. Không khẳng định người lạ trong trạng thái này.
     pub friends: Mutex<Option<std::collections::HashSet<String>>>,
     contacts: Mutex<Option<Arc<ContactBook>>>,
+    send2me_id: Mutex<String>,
     receipts: Mutex<Option<tokio::sync::mpsc::Sender<(String,String,Value)>>>,
 }
 
 impl Ingress {
     /// Mã tài khoản Zalo của luồng nhận này (dùng để phát sự kiện đúng tài khoản).
     pub fn account(&self) -> &str { &self.own }
+    pub fn own_uid(&self) -> &str { &self.own }
     pub fn new(store: Arc<Store>,events: Arc<EventHub>,hooks: Arc<Webhooks>,own: String) -> Self {
         Self {store,events,hooks,own,files:Arc::new(crate::zalo::file_async::FileAsync::default()),gate:tokio::sync::Mutex::new(()),seen:Mutex::new(HashMap::new()),
-            call_service:Mutex::new(None),phone_sync_ctrl:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),receipts:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
+            call_service:Mutex::new(None),phone_sync_ctrl:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),send2me_id:Mutex::new(String::new()),receipts:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
     }
     pub(crate) fn with_reactions(mut self, dir: &std::path::Path) -> Self {
         self.reactions = Arc::new(crate::zalo::reaction::Reactions::open(dir, &self.own));
@@ -962,16 +1064,40 @@ impl Ingress {
     pub fn set_call_service(&self, service:Arc<crate::calls::service::CallService>) { *self.call_service.lock().unwrap()=Some(service); }
     pub fn set_phone_sync_hook(&self, hook: Arc<dyn Fn(&Value) + Send + Sync>) { *self.phone_sync_ctrl.lock().unwrap() = Some(hook); }
     pub fn set_receipts(&self, sender: tokio::sync::mpsc::Sender<(String,String,Value)>) { *self.receipts.lock().unwrap()=Some(sender); }
-    pub fn set_contacts(&self, book:Arc<ContactBook>) { *self.contacts.lock().unwrap()=Some(book); }
+    pub fn set_send2me_id(&self, id: &str) {
+        let trimmed = id.trim().to_owned();
+        *self.send2me_id.lock().unwrap() = trimmed.clone();
+        if let Some(book) = self.contacts.lock().unwrap().clone() {
+            book.set_send2me_id(&trimmed);
+        }
+    }
+    pub fn send2me_id(&self) -> String {
+        self.send2me_id.lock().unwrap().clone()
+    }
+    pub fn set_contacts(&self, book:Arc<ContactBook>) {
+        let s2m = self.send2me_id.lock().unwrap().clone();
+        if !s2m.is_empty() && book.send2me_id().is_empty() {
+            book.set_send2me_id(&s2m);
+        }
+        *self.contacts.lock().unwrap()=Some(book);
+    }
     pub fn contacts_ready(&self) -> bool {
         self.friends.lock().unwrap().is_some() || self.contacts.lock().unwrap().as_ref().is_some_and(|book|book.ready())
     }
     pub fn contact_status(&self, kind: &str, thread: &str) -> &'static str {
         if kind == "group" { return "group"; }
         if thread.is_empty() { return "unknown"; }
-        if let Some(book) = self.contacts.lock().unwrap().as_ref()
-            && book.ready() {
-            return book.contact_status(kind, thread, &self.own);
+        if self.send2me_id.lock().unwrap().as_str() == thread {
+            return "cloud";
+        }
+        if let Some(book) = self.contacts.lock().unwrap().as_ref() {
+            if book.ready() {
+                return book.contact_status(kind, thread, &self.own);
+            }
+            let status = book.contact_status(kind, thread, &self.own);
+            if status != "unknown" {
+                return status;
+            }
         }
         if let Some(ids) = self.friends.lock().unwrap().as_ref() {
             return if thread == self.own || ids.contains(thread) { "friend" } else { "stranger" };
@@ -1043,59 +1169,170 @@ impl Ingress {
         }
     }
 
+    fn enrich_sender_name_batch(
+        &self,
+        msg: &mut Value,
+        book: Option<&ContactBook>,
+        remembered: &mut std::collections::HashSet<(String, String)>,
+        missing_profiles: &mut std::collections::HashSet<String>,
+    ) {
+        if msg["is_self"] != true {
+            let sid = text(&msg["sender_id"]);
+            let cur_name = text(&msg["sender_name"]);
+            let is_group = msg["thread_type"].as_str() == Some("group");
+            if is_valid_display_name(&cur_name, &sid) {
+                if let Some(b) = book
+                    && remembered.insert((sid.clone(), cur_name.clone()))
+                {
+                    b.remember_profile(&sid, &cur_name);
+                }
+            } else if is_group {
+                if let Some(b) = book {
+                    let (name, needs_fetch) =
+                        b.group_sender_display_name_cached(&sid, &self.own, &cur_name);
+                    msg["sender_name"] = json!(name);
+                    if needs_fetch && missing_profiles.len() < 200 {
+                        missing_profiles.insert(sid);
+                    }
+                } else {
+                    msg["sender_name"] = json!(PLACEHOLDER_GROUP_MEMBER);
+                }
+            } else if let Some(b) = book {
+                let (name, needs_fetch) =
+                    b.display_name_cached("user", &sid, &self.own, &cur_name);
+                msg["sender_name"] = json!(name);
+                if needs_fetch && missing_profiles.len() < 200 {
+                    missing_profiles.insert(sid);
+                }
+            } else {
+                msg["sender_name"] = json!(placeholder_for("user", self.contact_status("user", &sid)));
+            }
+        }
+    }
+
+    /// Nhập BẢN SAO LƯU điện thoại (lưu trữ cũ): tin cũ hơn 10 phút coi như đã đọc.
     pub async fn ingest_history(&self, data: Value) -> Result<HistoryIngestStats, store::Error> {
-        let _gate = self.gate.lock().await;
+        self.ingest_history_with(data, true).await
+    }
+
+    /// Nhập DANH SÁCH TỪ MÁY CHỦ (get-last-msgs, cloud…): chỉ coi đã đọc tới tin mới nhất ĐÃ CÓ trong hội thoại trước lần nhập — tin mới hơn
+    /// là tin đến lúc offline, phải giữ chưa đọc (soát 29/11: QR lại thì tin bạn gửi lúc offline bị coi đã đọc).
+    pub async fn ingest_server_history(&self, data: Value) -> Result<HistoryIngestStats, store::Error> {
+        self.ingest_history_with(data, false).await
+    }
+
+    async fn ingest_history_with(&self, data: Value, archive: bool) -> Result<HistoryIngestStats, store::Error> {
+        let total_started = std::time::Instant::now();
         let book = self.contacts.lock().unwrap().clone();
-        let mut items = Vec::new();
-        for mut msg in messages(&data, &self.own) {
-            self.enrich_sender_name(&mut msg, book.as_deref());
+
+        let parse_started = std::time::Instant::now();
+        let parsed_msgs = messages(&data, &self.own);
+        let seen_events = self_seen_events(&data, &self.own);
+        drop(data);
+        let parse_us = parse_started.elapsed().as_micros() as u64;
+
+        let enrich_started = std::time::Instant::now();
+        let mut remembered: HashSet<(String, String)> = HashSet::new();
+        let mut missing_profiles: HashSet<String> = HashSet::new();
+        let mut items: Vec<(String, String, Value)> = Vec::with_capacity(parsed_msgs.len());
+        for mut msg in parsed_msgs {
             let kind = text(&msg["thread_type"]);
             let thread = text(&msg["thread_id"]);
             if kind.is_empty() || thread.is_empty() {
                 continue;
             }
+            if kind == "user"
+                && let Some(b) = book.as_deref()
+            {
+                let meta = crate::zalo::contacts::classify_contact_meta(&msg, false, false);
+                if !meta.is_empty() {
+                    b.remember_meta(&thread, meta);
+                }
+            }
+            self.enrich_sender_name_batch(
+                &mut msg,
+                book.as_deref(),
+                &mut remembered,
+                &mut missing_profiles,
+            );
+            // Thu hồi / xoá đi qua ĐỒNG BỘ: bỏ qua — đồng bộ chỉ THÊM tin mới chưa có, không sửa/xoá tin đang có trên app và không thêm bong bóng
+            // rỗng (chủ máy 29/11: «đồng bộ không phải tất cả mà chỉ tin mới khác với trên app», tin thu hồi «khi đồng bộ không mất»).
+            if matches!(msg["raw"]["msgType"].as_str(), Some("chat.delete") | Some("chat.undo")) {
+                continue;
+            }
             items.push((kind, thread, msg));
         }
-        let seen_events = self_seen_events(&data, &self.own);
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut added = 0usize;
-            let mut threads = std::collections::HashSet::new();
-            // Tin nhập từ LỊCH SỬ (bản sao lưu điện thoại / kéo máy chủ) không được thành «chưa đọc» — như ctdozlite
-            // unread.rs `unread_unknown_is_not_fabricated_from_history`. Đo thật 28/11: nhập 12.504 tin ⇒ hội thoại cũ hiện 17, 11… chưa đọc.
-            // Chỉ áp cho tin cũ hơn 10 phút để tin mới thật đến trong lúc đồng bộ vẫn giữ chưa đọc; mốc đọc không bao giờ lùi.
-            let cutoff = auth::now() - 600.0;
-            let mut read_upto: std::collections::HashMap<(String, String), f64> = std::collections::HashMap::new();
-            for (kind, thread, msg) in items {
-                if let Some(t) = msg["time"].as_f64().filter(|t| *t <= cutoff) {
-                    let e = read_upto.entry((kind.clone(), thread.clone())).or_insert(t);
-                    if t > *e { *e = t; }
-                }
-                let fresh = store.record(&kind, &thread, &msg)?;
-                if fresh {
-                    added += 1;
-                    threads.insert((kind.clone(), thread.clone()));
-                }
-                if msg["is_self"] == true {
-                    let ts = msg["time"].as_f64();
-                    if fresh || ts.is_some() {
-                        let _ = store.mark_read_up_to(&kind, &thread, ts, None);
+        if let Some(b) = book.as_deref()
+            && !missing_profiles.is_empty()
+        {
+            let missing_vec: Vec<String> = missing_profiles.into_iter().collect();
+            b.ensure_profiles(&missing_vec);
+        }
+        let enrich_us = enrich_started.elapsed().as_micros() as u64;
+
+        // Tin nhập từ LỊCH SỬ (bản sao lưu điện thoại / kéo máy chủ) không được thành «chưa đọc» — như ctdozlite
+        // unread.rs `unread_unknown_is_not_fabricated_from_history`. Đo thật 28/11: nhập 12.504 tin ⇒ hội thoại cũ hiện 17, 11… chưa đọc.
+        // Chỉ áp cho tin cũ hơn 10 phút để tin mới thật đến trong lúc đồng bộ vẫn giữ chưa đọc; mốc đọc không bao giờ lùi.
+        let cutoff = auth::now() - 600.0;
+        let known_latest: HashMap<(String, String), f64> = if archive {
+            HashMap::new()
+        } else {
+            let threads: HashSet<(String, String)> = items.iter().map(|(k, t, _)| (k.clone(), t.clone())).collect();
+            let store = self.store.clone();
+            tokio::task::spawn_blocking(move || {
+                threads.into_iter().filter_map(|(k, t)| store.latest_ts(&k, &t).ok().flatten().map(|ts| ((k, t), ts))).collect()
+            })
+            .await
+            .map_err(|_| store::Error::Database)?
+        };
+        let mut read_upto: HashMap<(String, String), f64> = HashMap::new();
+        let mut read_to_latest: HashSet<(String, String)> = HashSet::new();
+        for (kind, thread, msg) in &items {
+            if let Some(raw_t) = msg["time"].as_f64().filter(|t| t.is_finite() && *t > 0.0) {
+                let t = if raw_t > 1e12 { raw_t / 1000.0 } else { raw_t };
+                let history_read = if archive {
+                    t <= cutoff
+                } else {
+                    known_latest.get(&(kind.clone(), thread.clone())).is_some_and(|known| t <= *known)
+                };
+                if history_read || msg["is_self"] == true {
+                    let entry = read_upto.entry((kind.clone(), thread.clone())).or_insert(t);
+                    if t > *entry {
+                        *entry = t;
                     }
                 }
+            } else if msg["is_self"] == true {
+                read_to_latest.insert((kind.clone(), thread.clone()));
             }
-            for ((kind, thread), t) in read_upto {
-                let _ = store.mark_read_up_to(&kind, &thread, Some(t), None);
-            }
-            let mut read_points = 0usize;
-            for (kind, thread, ts, msg_id) in seen_events {
-                if store.mark_read_up_to(&kind, &thread, ts, msg_id.as_deref()).is_ok() {
-                    read_points += 1;
-                }
-            }
-            Ok(HistoryIngestStats { added, threads, read_points })
+        }
+
+        let input_rows = items.len();
+        let store = self.store.clone();
+        let _gate = self.gate.lock().await;
+        let batch_res = tokio::task::spawn_blocking(move || {
+            store.record_history_batch(&items, &read_upto, &read_to_latest, &seen_events)
         })
         .await
-        .map_err(|_| store::Error::Database)?
+        .map_err(|_| store::Error::Database)??;
+
+        Ok(HistoryIngestStats {
+            added: batch_res.added,
+            enriched: batch_res.enriched,
+            threads: batch_res.threads,
+            read_points: batch_res.read_points,
+            timings: HistoryIngestTimings {
+                parse_us,
+                enrich_us,
+                dedup_us: batch_res.dedup_us,
+                insert_us: batch_res.insert_us,
+                trim_us: batch_res.trim_us,
+                mark_read_us: batch_res.mark_read_us,
+                total_us: total_started.elapsed().as_micros() as u64,
+                input_rows,
+                dups: batch_res.dups,
+                skipped_too_large: batch_res.skipped_too_large,
+            },
+        })
     }
 
     pub async fn handle(&self,data: Value) -> Result<usize,store::Error> {
@@ -1120,8 +1357,17 @@ impl Ingress {
             {
                 service.handle_call_record(cid, msg["call_record"]["missed"] == true);
             }
-            self.enrich_sender_name(&mut msg, book.as_deref());
             let kind=text(&msg["thread_type"]); let thread=text(&msg["thread_id"]);
+            if kind == "user"
+                && !thread.is_empty()
+                && let Some(b) = book.as_deref()
+            {
+                let meta = crate::zalo::contacts::classify_contact_meta(&msg, false, false);
+                if !meta.is_empty() {
+                    b.remember_meta(&thread, meta);
+                }
+            }
+            self.enrich_sender_name(&mut msg, book.as_deref());
             let digest=auth::digest(&format!("{kind}|{thread}|{}|{}",store::dedup_key(&msg),text(&msg["raw"]["msgType"])));
             if self.known(&digest) { continue; }
             let store=self.store.clone(); let m=msg.clone(); let k=kind.clone(); let t=thread.clone();
@@ -1181,6 +1427,13 @@ impl Ingress {
                 }
                 for key in ["file_url","file_name","file_ext","file_size"] { if !msg[key].is_null() && msg[key]!="" { payload[key]=msg[key].clone(); } }
                 if msg["kind"]=="voice" { payload["voice_url"]=msg["file_url"].clone(); }
+                // Tin tới HA MUỘN (Ralo offline rồi kéo hàng chờ về, hoặc bộ nhận vừa nối lại): HA tự quyết theo từng automation —
+                // việc cần ngay đặt điều kiện tre_giay < N, việc cần cả tin muộn thì bỏ qua (chủ máy 29/11).
+                let tre = msg["time"].as_f64().filter(|t| t.is_finite() && *t > 0.0)
+                    .map(|t| if t > 1e12 { t / 1000.0 } else { t })
+                    .map(|t| (auth::now() - t).max(0.0).round() as u64).unwrap_or(0);
+                payload["tre_giay"]=json!(tre);
+                payload["tu_hang_cho"]=json!(via=="phone_sync_lp");
                 self.hooks.enqueue("message",payload);
             }
         }
@@ -1525,6 +1778,36 @@ mod tests {
         for _ in 0..3{ingress.handle(controls.clone()).await.unwrap();}
         assert_eq!(sub.next().await["type"],"group_event");assert_eq!(sub.next().await["type"],"reaction");
         assert!(tokio::time::timeout(Duration::from_millis(30),sub.next()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn message_webhook_carries_delay_and_backlog_flag_for_ha() {
+        // 29/11: tin tới HA muộn (Ralo offline rồi kéo hàng chờ) — HA cần tre_giay + tu_hang_cho để từng automation tự quyết.
+        use axum::{Json, Router, routing::post};
+        use crate::test_support::{FakeZalo, Fixture};
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec = received.clone();
+        let sink = FakeZalo::spawn(Router::new().route("/hook", post(move |Json(body): Json<Value>| {
+            let rec = rec.clone();
+            async move { rec.lock().unwrap().push(body); Json(json!({"ok":true})) }
+        }))).await;
+        let root = Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hooks = Webhooks::open(&root.0, &json!({"message_webhook_url": format!("http://{}/hook", sink.addr)}));
+        let ingress = Ingress::new(store, Arc::new(EventHub::default()), hooks, "fake-own".into());
+        let now = auth::now() as i64;
+        ingress.handle_from(json!({"msgs":[{"msgId":"live","uidFrom":"p","idTo":"fake-own","content":"moi","ts":now*1000}]}), "ws").await.unwrap();
+        ingress.handle_from(json!({"msgs":[{"msgId":"cu","uidFrom":"p","idTo":"fake-own","content":"luc offline","ts":(now-7200)*1000}]}), "phone_sync_lp").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while received.lock().unwrap().len() < 2 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        let p = received.lock().unwrap();
+        let live = p.iter().find(|x| x["message_id"] == "live").unwrap();
+        let cu = p.iter().find(|x| x["message_id"] == "cu").unwrap();
+        assert!(live["tre_giay"].as_u64().unwrap() < 60, "{live}");
+        assert_eq!(live["tu_hang_cho"], false);
+        assert!(cu["tre_giay"].as_u64().unwrap() >= 7100, "{cu}");
+        assert_eq!(cu["tu_hang_cho"], true);
     }
 
     #[tokio::test]
@@ -2427,5 +2710,341 @@ mod tests {
         })).unwrap();
         assert_eq!(gif_fallback["url"], "https://zalo-api.zadn.vn/emoticon/104.gif");
         assert_eq!(gif_fallback["gif_url"], "https://zalo-api.zadn.vn/emoticon/104.gif");
+    }
+
+    // Soát 29/11 (code-review các thay đổi lúc Claude hết hạn mức): ba lỗi người dùng thấy được của đường nhập lịch sử.
+    #[tokio::test]
+    async fn server_history_keeps_offline_messages_unread_but_archive_marks_read() {
+        let now = auth::now() as i64;
+        let unread_of = |store: &Store, tid: &str| -> u64 {
+            store.threads().unwrap().iter().find(|t| t["thread_id"] == tid).and_then(|t| t["unread"].as_u64()).unwrap_or(0)
+        };
+        for (archive, expected) in [(false, 1u64), (true, 0u64)] {
+            let root = crate::test_support::Fixture::new();
+            let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+            let ingress = Ingress::new(store.clone(), Arc::new(EventHub::default()), Webhooks::open(&root.0, &json!({})), "fake-own".into());
+            // đã có tin (đã đọc) lúc now-7200; offline; bạn gửi thêm lúc now-3600 (cũ hơn 10 phút)
+            ingress.handle(json!({"msgs":[{"msgId":"m-old","uidFrom":"peer-x","idTo":"fake-own","content":"cu","ts":(now-7200)*1000}]})).await.unwrap();
+            store.mark_read_up_to("user", "peer-x", Some((now - 7200) as f64), None).unwrap();   // đã đọc tới tin cũ (mark_read đặt mốc = BÂY GIỜ)
+            let list = json!({"msgs":[
+                {"msgId":"m-old","uidFrom":"peer-x","idTo":"fake-own","content":"cu","ts":(now-7200)*1000},
+                {"msgId":"m-offline","uidFrom":"peer-x","idTo":"fake-own","content":"luc offline","ts":(now-3600)*1000}]});
+            if archive { ingress.ingest_history(list).await.unwrap(); } else { ingress.ingest_server_history(list).await.unwrap(); }
+            assert_eq!(unread_of(&store, "peer-x"), expected, "archive={archive}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_skips_recall_and_delete_keeps_originals_without_blank_rows() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Ingress::new(store.clone(), Arc::new(EventHub::default()), Webhooks::open(&root.0, &json!({})), "fake-own".into());
+        ingress.handle(json!({"msgs":[
+            {"msgId":"m-a","cliMsgId":"c-a","uidFrom":"peer-y","idTo":"fake-own","content":"bi thu hoi","ts":1700000000000i64},
+            {"msgId":"m-b","cliMsgId":"c-b","uidFrom":"peer-y","idTo":"fake-own","content":"bi xoa","ts":1700000001000i64}]})).await.unwrap();
+        ingress.ingest_server_history(json!({"msgs":[
+            {"msgId":"m-undo","uidFrom":"peer-y","idTo":"fake-own","msgType":"chat.undo","content":{"globalMsgId":"m-a"},"ts":1700000002000i64},
+            {"msgId":"m-del","uidFrom":"peer-y","idTo":"fake-own","msgType":"chat.delete","content":[{"globalDelMsgId":"m-b","clientDelMsgId":"c-b"}],"ts":1700000003000i64}]})).await.unwrap();
+        // đồng bộ chỉ thêm tin mới: hai tin gốc giữ nguyên, không có bong bóng rỗng / dòng «đã thu hồi» lạc
+        let (history, _) = store.history("user", "peer-y", 50, 0, None).unwrap();
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert!(history.iter().all(|m| m["recalled"] != true && !text(&m["text"]).is_empty()), "{history:?}");
+        assert!(history.iter().any(|m| m["text"] == "bi thu hoi") && history.iter().any(|m| m["text"] == "bi xoa"));
+    }
+
+    #[test]
+    fn member_leave_with_own_creator_id_does_not_mark_self_left() {
+        let own = "fake-own";
+        // người khác rời nhóm do mình tạo: creatorId = mình nhưng sourceId = người rời ⇒ KHÔNG phải mình rời
+        assert_eq!(self_group_membership("leave", &json!({"sourceId":"peer-z","creatorId":own}), own), None);
+        assert_eq!(self_group_membership("member_leave", &json!({"creatorId":own}), own), None);
+        // chính mình rời vẫn nhận đúng
+        assert_eq!(self_group_membership("leave", &json!({"sourceId":own,"creatorId":"peer-z"}), own), Some("left"));
+    }
+
+    #[tokio::test]
+    async fn ingest_history_20k_perf_and_correctness() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "fake-own".into());
+
+        let now = auth::now() as i64;
+        let mut raw_msgs = Vec::with_capacity(20_000);
+        for t_idx in 0_i64..50_i64 {
+            let peer = format!("peer-{t_idx}");
+            for j in 0_i64..400_i64 {
+                let is_self = match t_idx {
+                    0 | 1 => false,
+                    2 => j == 399,
+                    _ => j % 5 == 0,
+                };
+                let ts_sec = match t_idx {
+                    0 => now - 3_600 - 400 + j,
+                    1 => {
+                        if j < 395 {
+                            now - 3_600 - 400 + j
+                        } else {
+                            now - 30 + (j - 395)
+                        }
+                    }
+                    2 => {
+                        if j < 395 {
+                            now - 3_600 - 400 + j
+                        } else if j < 399 {
+                            now - 60 + (j - 395)
+                        } else {
+                            now - 10
+                        }
+                    }
+                    _ => {
+                        if j < 390 {
+                            now - 3_600 - 400 + j
+                        } else {
+                            now - 120 + (j - 390)
+                        }
+                    }
+                };
+                let (uid_from, id_to) = if is_self {
+                    ("fake-own", peer.as_str())
+                } else {
+                    (peer.as_str(), "fake-own")
+                };
+                let mut item = json!({
+                    "msgId": format!("m-{t_idx}-{j}"),
+                    "cliMsgId": format!("c-{t_idx}-{j}"),
+                    "uidFrom": uid_from,
+                    "idTo": id_to,
+                    "dName": format!("User {t_idx}"),
+                    "content": format!("msg {t_idx}-{j}"),
+                    "ts": ts_sec * 1000
+                });
+                if j == 399 || (t_idx + j) % 20 == 0 {
+                    item["ttl"] = json!(86_400_000_i64);
+                }
+                raw_msgs.push(item);
+            }
+        }
+        let data = json!({ "msgs": raw_msgs });
+
+        let stats = ingress.ingest_history(data.clone()).await.unwrap();
+        assert_eq!(stats.added, 20_000);
+        assert_eq!(stats.threads.len(), 50);
+        assert_eq!(stats.timings.input_rows, 20_000);
+        assert_eq!(stats.timings.dups, 0);
+        assert_eq!(stats.timings.skipped_too_large, 0);
+
+        let elapsed_secs = stats.timings.total_us.max(1) as f64 / 1_000_000.0;
+        let msgs_per_min = (stats.added as f64 / elapsed_secs) * 60.0;
+        assert!(
+            msgs_per_min >= 10_000.0,
+            "expected >= 10_000 msgs/min, got {msgs_per_min:.1} (total_us={})",
+            stats.timings.total_us
+        );
+
+        let stats_dup = ingress.ingest_history(data).await.unwrap();
+        assert_eq!(stats_dup.added, 0);
+        assert_eq!(stats_dup.timings.dups, 20_000);
+        assert_eq!(stats_dup.timings.input_rows, 20_000);
+
+        let threads = store.threads().unwrap();
+        let find_unread = |tid: &str| -> u64 {
+            threads
+                .iter()
+                .find(|t| t["thread_type"] == "user" && t["thread_id"] == tid)
+                .and_then(|t| t["unread"].as_u64())
+                .expect("thread present")
+        };
+        assert_eq!(find_unread("peer-0"), 0);
+        assert_eq!(find_unread("peer-1"), 5);
+        assert_eq!(find_unread("peer-2"), 0);
+
+        let (history0, _) = store.history("user", "peer-0", 5, 0, None).unwrap();
+        assert_eq!(history0.last().unwrap()["ttl"], 86_400_000);
+    }
+
+    #[test]
+    fn photo_with_title_and_description_keeps_both_file_name_and_caption() {
+        let data = json!({
+            "msgs": [{
+                "uidFrom": "fake-peer",
+                "idTo": "fake-own",
+                "msgId": "ph-cap-1",
+                "msgType": "chat.photo",
+                "content": {
+                    "title": "IMG_2026",
+                    "description": "Chuyến đi Đà Lạt",
+                    "href": "https://img.example/dalat.jpg",
+                    "thumb": "https://img.example/dalat_thumb.jpg",
+                    "params": json!({"fileExt": "jpg", "size": 12345}).to_string()
+                }
+            }]
+        });
+        let msgs = messages(&data, "fake-own");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["kind"], "photo");
+        assert_eq!(msgs[0]["file_name"], "IMG_2026.jpg");
+        assert_eq!(msgs[0]["text"], "Chuyến đi Đà Lạt");
+        assert_eq!(msgs[0]["file_size"], 12345);
+        assert_eq!(msgs[0]["file_ext"], "jpg");
+    }
+
+    #[test]
+    fn photo_extracts_http_urls_and_rejects_local_paths_setting_local_only() {
+        let data = json!({
+            "msgs": [
+                {
+                    "uidFrom": "fake-peer",
+                    "idTo": "fake-own",
+                    "msgId": "ph-ori-1",
+                    "msgType": "chat.photo",
+                    "content": {
+                        "href": "/storage/emulated/0/a.jpg",
+                        "oriUrl": "https://cdn.example/ori.jpg",
+                        "thumbUrl": "https://cdn.example/thumb.jpg"
+                    }
+                },
+                {
+                    "uidFrom": "fake-peer",
+                    "idTo": "fake-own",
+                    "msgId": "ph-hd-2",
+                    "msgType": "chat.photo",
+                    "content": {
+                        "href": "file:///sdcard/b.jpg",
+                        "params": json!({"hd": "https://cdn.example/hd.jpg", "thumbUrl": "https://cdn.example/hd_t.jpg"}).to_string()
+                    }
+                },
+                {
+                    "uidFrom": "fake-peer",
+                    "idTo": "fake-own",
+                    "msgId": "ph-local-3",
+                    "msgType": "chat.photo",
+                    "localOnly": true,
+                    "content": {
+                        "href": "/storage/emulated/0/a.jpg",
+                        "thumb": "content://media/external/images/media/9"
+                    }
+                }
+            ]
+        });
+        let msgs = messages(&data, "fake-own");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["file_url"], "https://cdn.example/ori.jpg");
+        assert_eq!(msgs[0]["thumb_url"], "https://cdn.example/thumb.jpg");
+        assert!(msgs[0]["local_only"].is_null());
+
+        assert_eq!(msgs[1]["file_url"], "https://cdn.example/hd.jpg");
+        assert_eq!(msgs[1]["thumb_url"], "https://cdn.example/hd_t.jpg");
+        assert!(msgs[1]["local_only"].is_null());
+
+        assert!(msgs[2]["file_url"].is_null());
+        assert!(msgs[2]["thumb_url"].is_null());
+        assert_eq!(msgs[2]["local_only"], true);
+    }
+
+    #[test]
+    fn heal_restores_mentions_from_raw_mentions() {
+        let stored = json!({
+            "id": "m-ment-1",
+            "kind": "text",
+            "text": "@Bình xem nè",
+            "thread_type": "group",
+            "mentions": null,
+            "raw": {
+                "msgId": "m-ment-1",
+                "mentions": [{"uid": "fake-binh", "pos": 0, "len": 5, "type": 0}]
+            }
+        });
+        let healed = heal(&stored, "fake-own");
+        assert_eq!(
+            healed["mentions"],
+            json!([{"uid": "fake-binh", "pos": 0, "len": 5, "type": 0}])
+        );
+
+        let mut recalled = stored;
+        recalled["recalled"] = json!(true);
+        assert!(heal(&recalled, "fake-own")["mentions"].is_null());
+    }
+
+    #[tokio::test]
+    async fn page_msgs_card_fallback_meta_propagation_and_store_cloud_oa_threads() {
+        let data = json!({
+            "pageMsgs": [{
+                "uidFrom": "oa-99",
+                "idTo": "0",
+                "msgId": "oa-msg-1",
+                "globalMsgId": "9001",
+                "dName": "Dich Vu Cong",
+                "ts": 1700000100000_i64,
+                "content": {"description": "Hoa don thang 11 da san sang"}
+            }],
+            "msgs": [{
+                "uidFrom": "bot-77",
+                "idTo": "0",
+                "msgId": "bot-msg-1",
+                "globalMsgId": "9002",
+                "dName": "Zalo Bot",
+                "isZaloBot": true,
+                "ts": 1700000200000_i64,
+                "content": {"subTitle": "Tom tat nhanh"}
+            }]
+        });
+        let parsed = messages(&data, "fake-own");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["text"], "Tom tat nhanh");
+        assert_eq!(parsed[0]["is_bot"], true);
+        assert_eq!(parsed[0]["is_oa"], true);
+        assert_eq!(parsed[0]["account_kind"], "bot");
+        assert_eq!(parsed[1]["text"], "Hoa don thang 11 da san sang");
+        assert_eq!(parsed[1]["is_oa"], true);
+        assert_eq!(parsed[1]["account_kind"], "oa");
+        assert_eq!(parsed[1]["verified"], true);
+
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let book = Arc::new(ContactBook::default());
+        store.set_contacts(book.clone());
+        let ingress = Ingress::new(store.clone(), hub, hooks, "fake-own".into());
+        ingress.set_send2me_id("cloud-42");
+        assert_eq!(ingress.send2me_id(), "cloud-42");
+        assert_eq!(ingress.contact_status("user", "cloud-42"), "cloud");
+
+        ingress.set_contacts(book.clone());
+        assert_eq!(book.send2me_id(), "cloud-42");
+
+        ingress.handle(data).await.unwrap();
+        assert_eq!(ingress.contact_status("user", "oa-99"), "oa");
+        assert_eq!(ingress.contact_status("user", "bot-77"), "bot");
+        assert!(book.is_oa_or_bot("oa-99"));
+        assert!(book.is_oa_or_bot("bot-77"));
+
+        ingress.handle(json!({
+            "msgs": [
+                {"uidFrom": "cloud-42", "idTo": "fake-own", "msgId": "c1", "globalMsgId": "5001", "content": "ghi chu 1", "ts": 1700000300000_i64},
+                {"uidFrom": "cloud-42", "idTo": "fake-own", "msgId": "c2", "globalMsgId": "5002", "content": "ghi chu 2", "ts": 1700000400000_i64}
+            ]
+        })).await.unwrap();
+
+        assert_eq!(store.thread_message_count("user", "cloud-42").unwrap(), 2);
+        assert_eq!(store.oldest_global_msg_id("user", "cloud-42").unwrap().as_deref(), Some("5001"));
+
+        let threads = store.threads().unwrap();
+        let cloud_row = threads.iter().find(|t| t["thread_id"] == "cloud-42").unwrap();
+        assert_eq!(cloud_row["name"], crate::zalo::contacts::MY_DOCUMENTS_NAME);
+        assert_eq!(cloud_row["is_cloud"], true);
+        assert_eq!(cloud_row["account_kind"], "cloud");
+        assert_eq!(cloud_row["unread"], 0);
+        assert_eq!(cloud_row["incoming_count"], 0);
+
+        let oa_row = threads.iter().find(|t| t["thread_id"] == "oa-99").unwrap();
+        assert_eq!(oa_row["is_oa"], true);
+        assert_eq!(oa_row["account_kind"], "oa");
+
+        let bot_row = threads.iter().find(|t| t["thread_id"] == "bot-77").unwrap();
+        assert_eq!(bot_row["is_bot"], true);
+        assert_eq!(bot_row["account_kind"], "bot");
     }
 }

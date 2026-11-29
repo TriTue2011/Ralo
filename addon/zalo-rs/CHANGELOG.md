@@ -1,11 +1,4 @@
-# Nhật ký thay đổi — Add-on Ralo
-
-## 0.2.2
-
-- Loader thật (`docker/loader.sh`, image `ghcr.io/tritue2011/zalo-rs-loader`): tải nhị phân dựng sẵn `zalo-rs-linux-<arch>.tar.gz`
-  từ bản phát hành của kho riêng `TriTue2011/Ralo` bằng `github_token`; token hỏng/hết hạn vẫn chạy bản đã lưu.
-- Tab ở thanh bên Home Assistant (Ingress), cổng máy chủ mặc định 8096 — cài song song Zalo Calling không đè nhau.
-- Icon mới: chữ «Ralo» (R màu Rust ghép Zalo, chữ «o» là ống nghe).
+# Nhật ký thay đổi — Add-on Zalo RS
 
 ## 0.1.0
 

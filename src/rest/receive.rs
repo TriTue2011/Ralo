@@ -30,14 +30,122 @@ async fn database<F>(store:Arc<Store>,operation:F)->Response where F:FnOnce(&Sto
 pub(super) async fn contacts(State(app):State<Arc<App>>,headers:HeaderMap,uri:Uri)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
     match receive.contacts.get(query(&uri).get("force").is_some_and(|s|s=="1")).await {
-        Ok(value)=>{
+        Ok(mut value)=>{
             let ids=value["friends"]["rows"].as_array().into_iter().flatten().filter_map(|v|v["id"].as_str().map(str::to_owned)).collect();
             *receive.ingress.friends.lock().unwrap()=Some(ids);
+            let book = receive.contacts.book();
             if !value["cached"].as_bool().unwrap_or(false)
-                && let Some(active_groups) = receive.contacts.book().group_ids()
+                && let Some(active_groups) = book.group_ids()
             {
                 let store = receive.ingress.store.clone();
                 let _ = tokio::task::spawn_blocking(move || store.sync_active_groups(&active_groups, 60.0)).await;
+            }
+            let send2me_id = receive.send2me_id();
+            let special = book.special_contacts();
+            let store_for_threads = receive.ingress.store.clone();
+            let db_threads = tokio::task::spawn_blocking(move || store_for_threads.threads())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let mut seen_ids = std::collections::HashSet::new();
+            if let Some(rows) = value
+                .get_mut("friends")
+                .and_then(|f| f.get_mut("rows"))
+                .and_then(Value::as_array_mut)
+            {
+                for row in rows.iter_mut() {
+                    let id = row["id"].as_str().unwrap_or("").to_owned();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    seen_ids.insert(id.clone());
+                    let mut meta = crate::zalo::contacts::classify_contact_meta(
+                        row,
+                        !send2me_id.is_empty() && id == send2me_id,
+                        false,
+                    );
+                    if let Some(bm) = book.meta(&id) {
+                        meta.merge(&bm);
+                    }
+                    if meta.is_cloud
+                        && !crate::zalo::contacts::is_valid_display_name(
+                            row["name"].as_str().unwrap_or(""),
+                            &id,
+                        )
+                    {
+                        row["name"] = json!(crate::zalo::contacts::MY_DOCUMENTS_NAME);
+                    }
+                    meta.attach_to_value(row);
+                }
+                if !send2me_id.is_empty() && seen_ids.insert(send2me_id.clone()) {
+                    rows.insert(
+                        0,
+                        json!({
+                            "id": send2me_id,
+                            "name": crate::zalo::contacts::MY_DOCUMENTS_NAME,
+                            "avatar": "",
+                            "account_kind": "cloud",
+                            "is_cloud": true,
+                            "verified": true,
+                        }),
+                    );
+                }
+                for t in db_threads {
+                    if t["thread_type"].as_str() != Some("user") {
+                        continue;
+                    }
+                    let tid = t["thread_id"].as_str().unwrap_or("").to_owned();
+                    if tid.is_empty() {
+                        continue;
+                    }
+                    let mut meta = crate::zalo::contacts::classify_contact_meta(
+                        &t,
+                        !send2me_id.is_empty() && tid == send2me_id,
+                        false,
+                    );
+                    if let Some(bm) = book.meta(&tid) {
+                        meta.merge(&bm);
+                    }
+                    if (meta.is_oa || meta.is_bot || meta.is_cloud) && seen_ids.insert(tid.clone()) {
+                        let name = if meta.is_cloud {
+                            crate::zalo::contacts::MY_DOCUMENTS_NAME.to_owned()
+                        } else {
+                            t["name"]
+                                .as_str()
+                                .filter(|n| crate::zalo::contacts::is_valid_display_name(n, &tid))
+                                .map(str::to_owned)
+                                .or_else(|| book.name("user", &tid))
+                                .unwrap_or_else(|| {
+                                    if meta.is_bot {
+                                        "Zalo Bot".to_owned()
+                                    } else {
+                                        "Official Account".to_owned()
+                                    }
+                                })
+                        };
+                        let mut entry = json!({"id": tid, "name": name, "avatar": ""});
+                        meta.attach_to_value(&mut entry);
+                        rows.push(entry);
+                    }
+                }
+                for (id, meta) in special {
+                    if (meta.is_oa || meta.is_bot) && !id.is_empty() && seen_ids.insert(id.clone()) {
+                        let name = book.name("user", &id).unwrap_or_else(|| {
+                            if meta.is_bot {
+                                "Zalo Bot".to_owned()
+                            } else {
+                                "Official Account".to_owned()
+                            }
+                        });
+                        let mut entry = json!({"id": id, "name": name, "avatar": ""});
+                        meta.attach_to_value(&mut entry);
+                        rows.push(entry);
+                    }
+                }
+            }
+            if !send2me_id.is_empty() {
+                value["send2me_id"] = json!(send2me_id);
             }
             Json(value).into_response()
         }
@@ -98,14 +206,77 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
         Ok(n) if (1..=1000).contains(&n)=>n,_=>return error(StatusCode::BAD_REQUEST,"count phai la so nguyen tu 1 den 1000"),
     };
     let offset=match params.get("offset").map_or(Ok(0),|v|v.parse::<usize>()) {Ok(n) if n<=1000000=>n,_=>return error(StatusCode::BAD_REQUEST,"offset_khong_hop_le")};
+    let sync = params.get("sync").is_some_and(|s| s == "1" || s == "true");
+    let before = params
+        .get("before_global_msg_id")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let book=receive.contacts.book();
+    let mut is_cloud_or_oa = kind == "user" && (book.is_send2me(&id) || book.is_oa_or_bot(&id));
+    let mut cloud_summary = None;
+    if kind == "user" {
+        let store_q = receive.ingress.store.clone();
+        let id_q = id.clone();
+        let (local_count, oldest_gmid, db_is_oa) = tokio::task::spawn_blocking(move || {
+            let count = store_q.thread_message_count("user", &id_q).unwrap_or(0);
+            let oldest = if sync && offset > 0 {
+                store_q.oldest_global_msg_id("user", &id_q).ok().flatten()
+            } else {
+                None
+            };
+            let db_oa = if !is_cloud_or_oa {
+                store_q.thread_is_oa_or_bot("user", &id_q).unwrap_or(false)
+            } else {
+                false
+            };
+            (count, oldest, db_oa)
+        })
+        .await
+        .unwrap_or((0, None, false));
+        if db_is_oa {
+            is_cloud_or_oa = true;
+            book.remember_meta(&id, crate::zalo::contacts::ContactMeta::oa());
+        }
+        if is_cloud_or_oa && (sync || (offset == 0 && local_count == 0)) {
+            let cursor = before.or_else(|| if sync && offset > 0 { oldest_gmid } else { None });
+            let summary = tokio::time::timeout(
+                Duration::from_secs(15),
+                receive.phone_sync.sync_cloud_thread(
+                    &id,
+                    false,
+                    true,
+                    cursor.as_deref(),
+                    if sync { 3 } else { 2 },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| crate::zalo::phone_sync::CloudSyncSummary {
+                has_more: true,
+                error: Some("timeout".into()),
+                ..Default::default()
+            });
+            cloud_summary = Some(summary);
+        }
+    }
     let own=receive.chat.own();
     let events=receive.ingress.events.clone();
+    let is_cloud_thread = kind == "user" && book.is_send2me(&id);
     database(receive.ingress.store.clone(),move |store|{
-        let (mut messages,more)=store.history(&kind,&id,count,offset,None)?;mark_read_and_publish(store,&events,&own,&kind,&id)?;
+        let (mut messages,more)=store.history(&kind,&id,count,offset,None)?;
+        if !is_cloud_thread {
+            mark_read_and_publish(store,&events,&own,&kind,&id)?;
+        }
         enrich_messages(&book,&own,&kind,&mut messages);
-        Ok(json!({"returned":messages.len(),"messages":messages,"has_more":more,"unavailable":false,"notice":"Lịch sử cục bộ từ khi app bắt đầu lưu; chưa phải toàn bộ lịch sử điện thoại.",
-            "thread_id":id,"type":kind,"source":"db","requested":count,"fromCache":0,"next_offset":if more{Some(offset+count)}else{None}}))
+        let mut out = json!({"returned":messages.len(),"messages":messages,"has_more":more,"unavailable":false,"notice":"Lịch sử cục bộ từ khi app bắt đầu lưu; chưa phải toàn bộ lịch sử điện thoại.",
+            "thread_id":id,"type":kind,"source":"db","requested":count,"fromCache":0,"next_offset":if more{Some(offset+count)}else{None}});
+        if let Some(summary) = cloud_summary {
+            out["cloud_synced"] = json!(summary.added);
+            out["cloud_has_more"] = json!(summary.has_more);
+            if let Some(err) = summary.error {
+                out["cloud_error"] = json!(err);
+            }
+        }
+        Ok(out)
     }).await
 }
 pub(super) async fn updates(State(app):State<Arc<App>>,headers:HeaderMap,Path(id):Path<String>,uri:Uri)->Response {
@@ -140,6 +311,7 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,mode:&'static str)->Response
             synced_at > 0.0 && last_ts >= synced_at
         });
     }
+    let send2me_id = receive.send2me_id();
     let own=receive.chat.own();
     let mut missing=Vec::new();
     for row in &mut rows {
@@ -147,26 +319,97 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,mode:&'static str)->Response
         let kind=kind.as_str();
         let tid=row["thread_id"].as_str().unwrap_or("").to_owned();
         let status=receive.ingress.contact_status(kind,&tid);
-        row["stranger"]=json!(status=="stranger");
-        let cur=row["name"].as_str().unwrap_or("");
-        if !crate::zalo::contacts::is_valid_display_name(cur,&tid) {
+        let mut user_meta = None;
+        let effective_status = if kind == "user" {
+            let mut meta = crate::zalo::contacts::classify_contact_meta(
+                row,
+                !send2me_id.is_empty() && tid == send2me_id,
+                false,
+            );
+            if let Some(bm) = book.meta(&tid) {
+                meta.merge(&bm);
+            }
+            let is_special = meta.is_cloud || meta.is_oa || meta.is_bot;
+            user_meta = Some(meta);
+            if is_special { "friend" } else { status }
+        } else {
+            status
+        };
+        row["stranger"]=json!(effective_status=="stranger");
+        let cur=row["name"].as_str().unwrap_or("").to_owned();
+        if !crate::zalo::contacts::is_valid_display_name(&cur,&tid) {
             if let Some(resolved)=book.name(kind,&tid) {
                 row["name"]=json!(resolved);
+            } else if user_meta.as_ref().is_some_and(|m| m.is_cloud) {
+                row["name"]=json!(crate::zalo::contacts::MY_DOCUMENTS_NAME);
             } else {
                 if kind=="user" && !tid.is_empty() && tid!=own && tid!="0" && !missing.contains(&tid) {
-                    missing.push(tid);
+                    missing.push(tid.clone());
                 }
-                row["name"]=json!(crate::zalo::contacts::placeholder_for(kind,status));
+                row["name"]=json!(crate::zalo::contacts::placeholder_for(kind,effective_status));
+            }
+        }
+        if let Some(meta) = user_meta {
+            if !meta.is_empty() && !tid.is_empty() {
+                book.remember_meta(&tid, meta.clone());
+            }
+            meta.attach_to_value(row);
+            if meta.is_cloud || meta.is_oa || meta.is_bot {
+                row["stranger"] = json!(false);
+            }
+            if meta.is_cloud {
+                row["pinned_default"] = json!(true);
+                row["unread"] = json!(0);
+                row["incoming_count"] = json!(0);
+                let name_now = row["name"].as_str().unwrap_or("");
+                if !crate::zalo::contacts::is_valid_display_name(name_now, &tid) {
+                    row["name"] = json!(crate::zalo::contacts::MY_DOCUMENTS_NAME);
+                }
             }
         }
     }
     if !missing.is_empty() {
         book.ensure_profiles(&missing);
     }
+    if !send2me_id.is_empty()
+        && mode != "watch"
+        && !rows.iter().any(|r| {
+            r["thread_type"].as_str() == Some("user")
+                && r["thread_id"].as_str() == Some(send2me_id.as_str())
+        })
+    {
+        rows.push(json!({
+            "thread_type": "user",
+            "thread_id": send2me_id,
+            "count": 0,
+            "incoming_count": 0,
+            "unread": 0,
+            "first_ts": 0.0,
+            "last_ts": 0.0,
+            "last_text": "",
+            "last_out": false,
+            "last_sender_name": "",
+            "name": crate::zalo::contacts::MY_DOCUMENTS_NAME,
+            "stranger": false,
+            "account_kind": "cloud",
+            "is_cloud": true,
+            "verified": true,
+            "pinned_default": true
+        }));
+    }
     let unread:u64=rows.iter().filter_map(|r|r["unread"].as_u64()).sum();
-    if mode=="watch" {Json(json!({"ready":ready,"strangers":rows.into_iter().filter(|r|r["stranger"]==true&&r["incoming_count"].as_u64().unwrap_or(0)>0).collect::<Vec<_>>()})).into_response()}
+    if mode=="watch" {
+        let strangers:Vec<_>=rows.into_iter().filter(|r|r["stranger"]==true&&r["incoming_count"].as_u64().unwrap_or(0)>0&&r["is_cloud"]!=true&&r["is_oa"]!=true&&r["is_bot"]!=true).collect();
+        Json(json!({"ready":ready,"strangers":strangers})).into_response()
+    }
     else if mode=="inbox" {Json(json!({"threads":rows})).into_response()}
-    else {Json(json!({"threads":rows,"contacts_ready":ready,"unread_total":unread})).into_response()}
+    else {
+        let mut out=json!({"threads":rows,"contacts_ready":ready,"unread_total":unread});
+        if !send2me_id.is_empty() {
+            out["send2me_id"] = json!(send2me_id);
+        }
+        Json(out).into_response()
+    }
 }
 pub(super) async fn conversations(State(app):State<Arc<App>>,headers:HeaderMap)->Response {thread_list(app,headers,"conversations").await}
 pub(super) async fn watch(State(app):State<Arc<App>>,headers:HeaderMap)->Response {thread_list(app,headers,"watch").await}
@@ -323,9 +566,49 @@ pub(super) async fn history_sync_status(State(app): State<Arc<App>>, headers: He
     let receive = match receiving(&app, &headers) { Ok(r) => r, Err(e) => return e };
     Json(receive.phone_sync.status()).into_response()
 }
-pub(super) async fn history_sync_start(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let receive = match receiving(&app, &headers) { Ok(r) => r, Err(e) => return e };
-    match receive.phone_sync.start() {
+fn is_truthy_flag(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().is_some_and(|i| i != 0) || n.as_u64().is_some_and(|u| u != 0),
+        Value::String(s) => {
+            let t = s.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    }
+}
+pub(super) async fn history_sync_start(State(app): State<Arc<App>>, request: Request) -> Response {
+    let receive = match receiving(&app, request.headers()) { Ok(r) => r, Err(e) => return e };
+    let q = query(request.uri());
+    let mut full = ["full", "force_full", "resync", "enrich"].iter().any(|k| {
+        q.get(*k)
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+    });
+    let raw = match to_bytes(request.into_body(), MAX_JSON).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon"),
+    };
+    if !raw.iter().all(|b| b.is_ascii_whitespace()) {
+        let value: Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "json_khong_hop_le"),
+        };
+        if !value.is_object() {
+            return error(StatusCode::BAD_REQUEST, "json_phai_la_object");
+        }
+        if ["full", "force_full", "resync", "enrich"]
+            .iter()
+            .any(|k| value.get(*k).is_some_and(is_truthy_flag))
+        {
+            full = true;
+        }
+    }
+    let res = if full {
+        receive.phone_sync.start_full()
+    } else {
+        receive.phone_sync.start()
+    };
+    match res {
         Ok(st) => Json(json!({"ok":true,"status":st})).into_response(),
         Err(code) => error(StatusCode::CONFLICT, code),
     }

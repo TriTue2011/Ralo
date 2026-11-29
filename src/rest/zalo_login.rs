@@ -416,6 +416,27 @@ impl AccountRuntime {
         }
     }
 
+    pub(super) fn send2me_id(&self) -> String {
+        let state = self.state.lock().unwrap();
+        match &state.session {
+            Some(session)
+                if state
+                    .receive
+                    .as_ref()
+                    .is_none_or(|r| r.valid.load(std::sync::atomic::Ordering::Acquire)) =>
+            {
+                if let Some(receive) = &state.receive {
+                    let s2m = receive.send2me_id();
+                    if !s2m.is_empty() {
+                        return s2m;
+                    }
+                }
+                session.send2me_id().trim().to_owned()
+            }
+            _ => String::new(),
+        }
+    }
+
     pub(super) fn logout(&self) -> std::io::Result<()> {
         let had_session = {
             let mut state = self.state.lock().unwrap();

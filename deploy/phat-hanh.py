@@ -157,14 +157,6 @@ def main():
     txt = open(path, encoding="utf-8").read()
     moi = re.sub(r'(?m)^version\s*=\s*"\d+\.\d+\.\d+"', 'version = "%s"' % ver, txt, count=1)
     open(path, "w", encoding="utf-8").write(moi)
-    # Cargo.lock ghi lại phiên bản của chính gói zalo-rs: không sửa theo thì `cargo build --locked` (Dockerfile, CI) báo «lock file needs
-    # to be updated» — 27/11 Auto Release v0.2.0 chạy với PHAT_HANH_SKIP_BUILD_TEST (không cargo) nên khoá còn 0.1.0, Image/CI đỏ.
-    lpath = os.path.join(REPO, "Cargo.lock")
-    ltxt = open(lpath, encoding="utf-8").read()
-    lmoi = re.sub(r'(\[\[package\]\]\nname = "zalo-rs"\nversion = )"\d+\.\d+\.\d+"', r'\g<1>"%s"' % ver, ltxt, count=1)
-    if 'name = "zalo-rs"\nversion = "%s"' % ver not in lmoi:
-        die("không cập nhật được phiên bản zalo-rs trong Cargo.lock")
-    open(lpath, "w", encoding="utf-8").write(lmoi)
     # Add-on HA khai cùng số phiên bản: tests/contract/kiem_addon_ci.py bắt buộc addon/zalo-rs/config.yaml == Cargo.toml (CI job add-on đỏ nếu lệch).
     apath = os.path.join(REPO, "addon", "zalo-rs", "config.yaml")
     atxt = open(apath, encoding="utf-8").read()

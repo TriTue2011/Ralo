@@ -21,7 +21,12 @@ pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
     };
     let rows: Vec<_> = rows.into_iter().map(|(uid, runtime, label)| {
         let (login, _, phone, _) = runtime.summary();
-        json!({"default": uid == default,"uid":uid,"phonenum":phone,"login":login,"label":label})
+        let mut entry = json!({"default": uid == default,"uid":uid,"phonenum":phone,"login":login,"label":label});
+        let s2m = runtime.send2me_id();
+        if !s2m.is_empty() {
+            entry["send2me_id"] = json!(s2m);
+        }
+        entry
     }).collect();
     Json(json!({"accounts":rows,"default":default})).into_response()
 }
