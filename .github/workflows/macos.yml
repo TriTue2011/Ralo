@@ -153,7 +153,8 @@ jobs:
               exit 1
             fi
 
-            OPT_HITS="$(strings "$BIN" | grep -c '/opt/' || true)"
+            # Đường tìm ffmpeg lúc chạy (Homebrew/MacPorts, src/calls/video.rs) là hợp lệ — không phải dấu vết máy dựng.
+            OPT_HITS="$(strings "$BIN" | sed -E 's#/opt/(homebrew|local)/bin/ffmpeg##g' | grep -c '/opt/' || true)"
             echo "$BIN strings /opt/ hits: $OPT_HITS"
             test "$OPT_HITS" -eq 0
           done
