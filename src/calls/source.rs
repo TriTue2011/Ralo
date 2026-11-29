@@ -610,7 +610,7 @@ impl Input {
     }
 
     pub fn spawn(&mut self, args: Vec<String>) -> Result<Child, ()> {
-        let binary = std::env::var_os("FFMPEG_BIN").unwrap_or_else(|| "ffmpeg".into());
+        let binary = super::video::ffmpeg_bin();
         let stdin = if let Some(file) = self.file.take() { Stdio::from(file) }
             else if self.http.is_some() || self.browser.is_some() { Stdio::piped() } else { Stdio::null() };
         Command::new(binary).args(args).env_remove("http_proxy").env_remove("https_proxy")

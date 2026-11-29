@@ -23,15 +23,218 @@ fn first_http_url(value: &Value, keys: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-fn normalize_group_id(raw: &str) -> String {
+fn strip_group_id_prefix(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix('g')
-        && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_digit())
-    {
-        return rest.to_owned();
+    trimmed
+        .strip_prefix("group_")
+        .or_else(|| trimmed.strip_prefix('g'))
+        .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn has_group_id_prefix(raw: &str) -> bool {
+    strip_group_id_prefix(raw).is_some()
+}
+
+fn normalize_group_id(raw: &str) -> String {
+    strip_group_id_prefix(raw)
+        .unwrap_or_else(|| raw.trim())
+        .to_owned()
+}
+
+pub(crate) const E2EE_PHOTO_TEXT: &str = "Ảnh mã hoá đầu cuối — xem trên điện thoại";
+
+pub(crate) fn is_e2ee_flag(v: &Value) -> bool {
+    ["isE2EE", "is_e2ee", "e2ee"].iter().any(|&k| match v.get(k) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => {
+            n.as_i64().is_some_and(|x| x != 0) || n.as_u64().is_some_and(|x| x != 0)
+        }
+        Some(Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true")
+        }
+        _ => false,
+    })
+}
+
+fn first_media_param(sources: &[&Value], keys: &[&str]) -> Option<Value> {
+    for src in sources {
+        for &k in keys {
+            if let Some(v) = src
+                .get(k)
+                .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()))
+            {
+                return Some(v.clone());
+            }
+        }
     }
-    trimmed.to_owned()
+    None
+}
+
+fn first_clean_text(sources: &[&Value], keys: &[&str]) -> String {
+    for src in sources {
+        for &k in keys {
+            let v = text(&src[k]);
+            if !v.is_empty() && !crate::store::is_phone_local_media_ref(&v) {
+                return v;
+            }
+        }
+    }
+    String::new()
+}
+
+fn media_sync_extract_urls(media_info: &Value) -> (String, String) {
+    let ext = parsed(&media_info["mediaExtInfo"]);
+    let ext_data = parsed(&ext["data"]);
+    let params = parsed(&media_info["params"]);
+    const FILE_KEYS: &[&str] = &[
+        "oriUrl",
+        "normalUrl",
+        "hd",
+        "hdUrl",
+        "href",
+        "fileUrl",
+        "file_url",
+        "mUrl",
+        "url",
+    ];
+    const THUMB_KEYS: &[&str] = &["thumb", "thumbUrl", "thumb_url", "mThumb"];
+    let mut file_url = String::new();
+    let mut thumb_url = String::new();
+    for src in [media_info, &ext, &ext_data, &params] {
+        if file_url.is_empty() {
+            file_url = first_http_url(src, FILE_KEYS);
+        }
+        if thumb_url.is_empty() {
+            thumb_url = first_http_url(src, THUMB_KEYS);
+        }
+    }
+    (file_url, thumb_url)
+}
+
+pub(crate) fn carries_media_sync(payload: &Value) -> bool {
+    payload.is_object()
+        && payload["msgInfo"].is_object()
+        && !first(&payload["msgInfo"], &["msgType", "type"]).is_empty()
+        && payload["mediaInfo"].is_object()
+}
+
+pub(crate) fn carries_actionable_media_sync(payload: &Value) -> bool {
+    if !carries_media_sync(payload) {
+        return false;
+    }
+    let (file_url, thumb_url) = media_sync_extract_urls(&payload["mediaInfo"]);
+    is_e2ee_flag(&payload["msgInfo"]) || !file_url.is_empty() || !thumb_url.is_empty()
+}
+
+fn media_sync_raw_item(data: &Value) -> Option<(&'static str, Value)> {
+    if !carries_actionable_media_sync(data) {
+        return None;
+    }
+    let msg_info = &data["msgInfo"];
+    let media_info = &data["mediaInfo"];
+    let glb_msg_id = first(msg_info, &["glbMsgId", "globalMsgId", "msgId"]);
+    let cli_msg_id = first(msg_info, &["cliMsgId", "cliMsgID"]);
+    let msg_id = if !glb_msg_id.is_empty() {
+        glb_msg_id.clone()
+    } else {
+        cli_msg_id.clone()
+    };
+    if msg_id.is_empty() {
+        return None;
+    }
+    let raw_dest = text(&msg_info["destId"]);
+    let is_group = matches!(parse_i64_field(msg_info, "destType"), Some(1 | 4 | 6))
+        || msg_info["isGroup"] == 1
+        || msg_info["isGroup"] == true
+        || has_group_id_prefix(&raw_dest);
+    let kind: &'static str = if is_group { "group" } else { "user" };
+    let id_to = if is_group {
+        normalize_group_id(&raw_dest)
+    } else {
+        raw_dest
+    };
+    let src_id = text(&msg_info["srcId"]);
+    let msg_type = first(msg_info, &["msgType", "type"]);
+    let ts_val = [
+        msg_info.get("ts"),
+        data.get("ts"),
+        msg_info.get("cliTs"),
+        data.get("cliTs"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|v| !v.is_null() && text(v) != "0" && !text(v).is_empty())
+    .cloned()
+    .unwrap_or(Value::Null);
+    let ext = parsed(&media_info["mediaExtInfo"]);
+    let ext_data = parsed(&ext["data"]);
+    let mi_params = parsed(&media_info["params"]);
+    let mi_sources = [media_info, &ext, &ext_data, &mi_params];
+    let mut params_obj = serde_json::Map::new();
+    if let Some(sz) = media_info
+        .get("mediaSize")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or_else(|| first_media_param(&mi_sources, &["fileSize", "size"]))
+    {
+        params_obj.insert("fileSize".into(), sz);
+    }
+    let checksum = text(&media_info["checksum"]);
+    if !checksum.is_empty() {
+        params_obj.insert("checksum".into(), json!(checksum));
+    }
+    for (dst, keys) in [
+        ("fileExt", &["fileExt", "ext"][..]),
+        ("duration", &["duration"][..]),
+        ("video_width", &["video_width", "width"][..]),
+        ("video_height", &["video_height", "height"][..]),
+    ] {
+        if let Some(val) = first_media_param(&mi_sources, keys) {
+            params_obj.insert(dst.into(), val);
+        }
+    }
+    let (file_url, thumb_url) = media_sync_extract_urls(media_info);
+    let mut content_obj = serde_json::Map::new();
+    if !file_url.is_empty() {
+        content_obj.insert("href".into(), json!(file_url));
+    }
+    if !thumb_url.is_empty() {
+        content_obj.insert("thumb".into(), json!(thumb_url));
+    }
+    let title = first_clean_text(
+        &[msg_info, media_info, &ext, &ext_data, &mi_params],
+        &["title", "fileName", "file_name"],
+    );
+    if !title.is_empty() {
+        content_obj.insert("title".into(), json!(title));
+    }
+    let description = first_clean_text(
+        &[msg_info, media_info, &ext, &ext_data],
+        &["description", "desc", "msg"],
+    );
+    if !description.is_empty() {
+        content_obj.insert("description".into(), json!(description));
+    }
+    if !params_obj.is_empty() {
+        content_obj.insert("params".into(), Value::Object(params_obj));
+    }
+    let e2ee_val = ["isE2EE", "is_e2ee", "e2ee"]
+        .iter()
+        .find_map(|&k| msg_info.get(k).filter(|v| !v.is_null()))
+        .cloned()
+        .unwrap_or_else(|| msg_info["isE2EE"].clone());
+    let raw = json!({
+        "uidFrom": src_id,
+        "idTo": id_to,
+        "msgId": msg_id,
+        "globalMsgId": glb_msg_id,
+        "cliMsgId": cli_msg_id,
+        "msgType": msg_type,
+        "ts": ts_val,
+        "isE2EE": e2ee_val,
+        "content": Value::Object(content_obj),
+    });
+    Some((kind, raw))
 }
 
 fn should_skip_clear_unread(item: &Value) -> bool {
@@ -832,6 +1035,33 @@ fn heal_inner(message: &Value, own: &str) -> Value {
         }
         return message.clone();
     }
+    if message["recalled"] != true
+        && matches!(
+            message["kind"].as_str(),
+            Some("photo" | "video" | "voice" | "file")
+        )
+    {
+        let cur_fn = text(&message["file_name"]);
+        let cur_txt = text(&message["text"]);
+        let fn_local = crate::store::is_phone_local_media_ref(&cur_fn);
+        let txt_local = crate::store::is_phone_local_media_ref(&cur_txt);
+        if fn_local || txt_local {
+            let mut out = message.clone();
+            if fn_local {
+                out["file_name"] = json!("");
+            }
+            if txt_local {
+                out["text"] = json!("");
+            }
+            if text(&out["file_url"]).is_empty()
+                && text(&out["thumb_url"]).is_empty()
+                && out["e2ee"] != true
+            {
+                out["local_only"] = json!(true);
+            }
+            return out;
+        }
+    }
     let kind = message["kind"].as_str().unwrap_or("text");
     if kind != "text" && kind != "system" { return message.clone(); }
     let placeholder = message["text"] == "sendBubbleMessage";
@@ -849,161 +1079,299 @@ pub fn messages(data: &Value, own: &str) -> Vec<Value> {
     messages_inner(data, own, true)
 }
 
-fn messages_inner(data: &Value, own: &str, log_unknown: bool) -> Vec<Value> {
-    let mut out = Vec::new();
-    for (key,kind,from_page) in [("msgs","user",false),("pageMsgs","user",true),("groupMsgs","group",false)] {
-        for raw in data[key].as_array().into_iter().flatten().filter(|v|v.is_object()) {
-            let mut raw=raw.clone();
-            if from_page && raw.get("isOA").is_none() && raw.get("is_oa").is_none() {
-                raw["isOA"] = json!(true);
-            }
-            let mut sender=text(&raw["uidFrom"]); let mut peer=text(&raw["idTo"]);
-            if ((sender.is_empty() || sender=="0") && (peer.is_empty() || peer=="0")) || (sender=="0" && !own.is_empty()) {
-                sender=own.into(); if peer.is_empty() || peer=="0" { peer=own.into(); }
-                raw["uidFrom"]=json!(sender); raw["idTo"]=json!(peer);
-            }
-            if peer == "0" && !own.is_empty() && sender == own {
-                peer = own.into();
-                raw["idTo"] = json!(peer);
-            }
-            let thread=if kind=="group" { if peer.is_empty() || peer=="0" { sender.clone() } else { peer } }
-                else if !sender.is_empty() && sender!=own { sender.clone() } else if !peer.is_empty() && peer!="0" { peer } else { own.into() };
-            if thread.is_empty() || thread=="0" { continue; }
-            let content=&raw["content"]; let params=parsed(&content["params"]);
-            let mut text_value=if content.is_object() { first_text(content,&["msg","title"]) } else { first_text(&raw,&["message","content","text","body"]) };
-            let msg_type=first(&raw,&["msgType","type"]);
-            if msg_type == "chat.reaction" { continue; }
-            let mut file_name=first(&raw,&["fileName","file_name","title"]);
-            let message_kind=match msg_type.as_str() {
-                "share.file"|"file"|"sharefile"=>"file", "chat.photo"|"chat.gif"|"photo"|"image"=>"photo",
-                "chat.voice"|"voice"|"voicemp3"|"mp3"=>"voice", "chat.video.msg"=>"video",
-                "chat.undo"=>"system", "chat.sticker"=>"sticker", _ if !file_name.is_empty()=>"file", _=>"text",
-            };
-            let file_ext = first(&params, &["fileExt", "file_ext", "ext"]).to_lowercase();
-            if matches!(message_kind, "file" | "photo" | "voice" | "video") {
-                if file_name.is_empty() {
-                    file_name = text(&content["title"]);
-                }
-                if !file_name.is_empty()
-                    && !file_ext.is_empty()
-                    && !file_name.to_lowercase().ends_with(&format!(".{file_ext}"))
-                {
-                    file_name.push('.');
-                    file_name.push_str(&file_ext);
-                }
-                if matches!(message_kind, "photo" | "video") && content.is_object() {
-                    let caption = first_text(content, &["description", "msg"]);
-                    if !caption.is_empty() {
-                        text_value = caption;
-                    } else if !file_name.is_empty() {
-                        text_value = file_name.clone();
-                    }
-                } else if !file_name.is_empty() {
+fn normalize_raw_message(
+    mut raw: Value,
+    kind: &str,
+    from_page: bool,
+    own: &str,
+    log_unknown: bool,
+) -> Option<Value> {
+    if from_page && raw.get("isOA").is_none() && raw.get("is_oa").is_none() {
+        raw["isOA"] = json!(true);
+    }
+    let mut sender = text(&raw["uidFrom"]);
+    let mut peer = text(&raw["idTo"]);
+    if ((sender.is_empty() || sender == "0") && (peer.is_empty() || peer == "0"))
+        || (sender == "0" && !own.is_empty())
+    {
+        sender = own.into();
+        if peer.is_empty() || peer == "0" {
+            peer = own.into();
+        }
+        raw["uidFrom"] = json!(sender);
+        raw["idTo"] = json!(peer);
+    }
+    if peer == "0" && !own.is_empty() && sender == own {
+        peer = own.into();
+        raw["idTo"] = json!(peer);
+    }
+    let thread = if kind == "group" {
+        if peer.is_empty() || peer == "0" {
+            normalize_group_id(&sender)
+        } else {
+            normalize_group_id(&peer)
+        }
+    } else if !sender.is_empty() && sender != own {
+        sender.clone()
+    } else if !peer.is_empty() && peer != "0" {
+        peer
+    } else {
+        own.into()
+    };
+    if thread.is_empty() || thread == "0" {
+        return None;
+    }
+    let content = &raw["content"];
+    let params = parsed(&content["params"]);
+    let mut text_value = if content.is_object() {
+        first_text(content, &["msg", "title"])
+    } else {
+        first_text(&raw, &["message", "content", "text", "body"])
+    };
+    let msg_type = first(&raw, &["msgType", "type"]);
+    if msg_type == "chat.reaction" {
+        return None;
+    }
+    let mut file_name = first(&raw, &["fileName", "file_name", "title"]);
+    let message_kind = match msg_type.as_str() {
+        "share.file" | "file" | "sharefile" => "file",
+        "chat.photo" | "chat.gif" | "photo" | "image" => "photo",
+        "chat.voice" | "voice" | "voicemp3" | "mp3" => "voice",
+        "chat.video.msg" => "video",
+        "chat.undo" => "system",
+        "chat.sticker" => "sticker",
+        _ if !file_name.is_empty() => "file",
+        _ => "text",
+    };
+    let file_ext = first(&params, &["fileExt", "file_ext", "ext"]).to_lowercase();
+    let mut saw_local_ref = false;
+    if matches!(message_kind, "file" | "photo" | "voice" | "video") {
+        if file_name.is_empty() {
+            file_name = text(&content["title"]);
+        }
+        if crate::store::is_phone_local_media_ref(&file_name) {
+            file_name.clear();
+            saw_local_ref = true;
+        }
+        if crate::store::is_phone_local_media_ref(&text_value) {
+            text_value.clear();
+            saw_local_ref = true;
+        }
+        if !file_name.is_empty()
+            && !file_ext.is_empty()
+            && !file_name.to_lowercase().ends_with(&format!(".{file_ext}"))
+        {
+            file_name.push('.');
+            file_name.push_str(&file_ext);
+        }
+        if matches!(message_kind, "photo" | "video") && content.is_object() {
+            let caption = first_text(content, &["description", "msg"]);
+            if crate::store::is_phone_local_media_ref(&caption) {
+                saw_local_ref = true;
+                if !file_name.is_empty() {
                     text_value = file_name.clone();
                 }
+            } else if !caption.is_empty() {
+                text_value = caption;
+            } else if !file_name.is_empty() {
+                text_value = file_name.clone();
             }
-            if msg_type=="chat.undo" { text_value="Một tin nhắn đã được thu hồi".into(); }
-            if msg_type=="chat.sticker" && (text_value.is_empty() || (text_value.trim_start().starts_with('{') && parsed(content).is_object())) { text_value="[Sticker]".into(); }
-            let sticker = sticker_info(&msg_type, content);
-            // Bản ghi cuộc gọi (chat.recommended): chữ do CLIENT dựng («Cuộc gọi nhỡ», «Cuộc gọi · 1:02»), KHÔNG dùng `title` giữ chỗ «sendBubbleMessage».
-            let content_dict=if content.is_object(){content.clone()}else{json!({})};
-            let call_record=call_record_info(&msg_type,&content_dict);
-            let mut message_kind=message_kind;
-            if let Some(record)=&call_record { message_kind="system"; text_value=text(&record["text"]); }
-            // Tin hệ thống khác (bình chọn mới, đổi tên nhóm…): theo mẫu params.msg; không có chữ + không đoán thì giữ nguyên.
-            if text_value.is_empty() && message_kind=="text" {
-                let sys=if content.is_object()||placeholder_text(&msg_type).is_some(){system_text(&msg_type,&content_dict,&raw)}else{String::new()};
-                if !sys.is_empty() { text_value=sys; message_kind="system"; }
-            }
-            if text_value.is_empty() && message_kind=="text" && content.is_object() {
-                text_value = first_text(content, &["description", "desc", "subTitle", "header"]);
-            }
-            let msg_id = first(&raw, &["msgId", "msgID", "messageId", "cliMsgId", "cliMsgID", "id", "msg_id"]);
-            // Chẩn đoán (27/11): đổi hình nền ở điện thoại sinh tin hệ thống «X đổi hình nền» ở CẢ HAI bên nhưng KHÔNG vào DB — loại tin
-            // lạ, không chữ. Ghi LOẠI tin + tên trường (không giá trị) để biết đúng msgType mà tự áp hình nền.
-            if text_value.is_empty() && message_kind == "text" && log_unknown {
-                let dedup_id = if msg_id.is_empty() {
-                    format!("_:{thread}:{}", first(&raw, &["timestamp", "createdAt", "time", "sentAt", "ts"]))
-                } else {
-                    msg_id.clone()
-                };
-                if should_log_unknown_msg_type(&msg_type, &dedup_id) {
-                    let khoa_nd: Vec<String> = parsed(content).as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-                    let khoa_ts: Vec<String> = params.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-                    eprintln!("[tin] loai_la msgType={msg_type:?} msgId={msg_id:?} noi_dung={khoa_nd:?} params={khoa_ts:?}");
-                }
-            }
-            let (poll_id,poll_question)=if message_kind=="system" { poll_ref(&msg_type,&content_dict) } else { (String::new(),String::new()) };
-            // Chủ đề trò chuyện (chat.sync.theme, mã 29 trên điện thoại): dòng thông báo + thông tin chủ đề để tự áp hình nền (xem theme_sync.rs).
-            let theme=if msg_type=="chat.sync.theme" { crate::theme_sync::parse(&content) } else { None };
-            // Có dữ liệu chủ đề ⇒ LUÔN là tin hệ thống (sao lưu điện thoại kèm chữ xem trước «… đã đổi chủ đề» nên trước đây rơi vào «text»).
-            if theme.is_some() { if text_value.is_empty() { text_value="Đã đổi chủ đề trò chuyện".into(); } message_kind="system"; }
-            let ts=first(&raw,&["timestamp","createdAt","time","sentAt","ts"]).parse::<f64>().ok().filter(|n|n.is_finite());
-            let time=ts.map(|n|if n>1e12 { (n/1000.0) as i64 } else { n as i64 });
-            let is_self=!sender.is_empty() && sender==own;
-            let mut url = first_http_url(content, &["href"]);
-            if url.is_empty() && matches!(message_kind, "file" | "photo" | "voice" | "video") {
-                url = first_http_url(content, &["oriUrl", "normalUrl", "hd", "fileUrl", "url"]);
-                if url.is_empty() {
-                    url = first_http_url(&params, &["hd", "oriUrl", "normalUrl", "href", "url"]);
-                }
-            }
-            if url.is_empty() {
-                url = first_http_url(&raw, &["fileUrl", "file_url", "href"]);
-            }
-            let mut thumb = first_http_url(content, &["thumb", "thumbUrl"]);
-            if thumb.is_empty() {
-                thumb = first_http_url(&params, &["thumb", "thumbUrl"]);
-            }
-            if thumb.is_empty() {
-                thumb = first_http_url(&raw, &["thumbUrl", "thumb"]);
-            }
-            let file_size = params
-                .get("fileSize")
-                .filter(|v| !v.is_null())
-                .or_else(|| params.get("size").filter(|v| !v.is_null()))
-                .or_else(|| params.get("file_size").filter(|v| !v.is_null()))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let is_local_only = matches!(message_kind, "file" | "photo" | "voice" | "video")
-                && url.is_empty()
-                && thumb.is_empty()
-                && (raw["localOnly"] == true
-                    || content["local_only"] == true
-                    || content["localOnly"] == true);
-            // Trả lời trích dẫn (raw["quote"], khớp TQuote thật của Zalo — ownerId/globalMsgId/cliMsgId/msg) và nhắc tên (raw["mentions"],
-            // khớp TMention — uid/pos/len/type) đi THẲNG trong gói gửi về từ Zalo, không phải tự dựng: chỉ cần trích ra cho web dùng
-            // (quoteBlock()/renderText() ở app.js vốn đã chờ đúng hai trường này, chỉ chưa ai cấp dữ liệu).
-            let quote = &raw["quote"];
-            let reply_to = if quote.is_object() {
-                reply_to_from_quote(quote)
-            } else {
-                Value::Null
-            };
-            let mentions=if raw["mentions"].is_array() { raw["mentions"].clone() } else { Value::Null };
-            let ttl = parse_i64_field(&raw, "ttl")
-                .filter(|n| *n > 0)
-                .or_else(|| parse_i64_field(&raw, "msgTtl").filter(|n| *n > 0));
-            let meta = crate::zalo::contacts::classify_contact_meta(&raw, false, from_page);
-            let mut msg=json!({"id":msg_id,
-                "client_id":first(&raw,&["cliMsgId","cliMsgID"]),"global_msg_id":text(&raw["globalMsgId"]),
-                "sender_id":sender,"sender_name":text(&raw["dName"]),"text":text_value,"time":time,"kind":message_kind,
-                "file_name":file_name,"file_url":if url.is_empty(){Value::Null}else{json!(url)},
-                "thumb_url":if thumb.is_empty(){Value::Null}else{json!(thumb)},
-                "file_size":file_size,"file_ext":file_ext,
-                "file_checksum":params.get("checksum").cloned().unwrap_or(Value::Null),"f_type":params.get("fType").cloned().unwrap_or(Value::Null),
-                "poll_id":poll_id,"poll_question":poll_question,"theme":theme.unwrap_or(Value::Null),"call_record":call_record.clone().unwrap_or(Value::Null),"sticker":sticker.unwrap_or(Value::Null),
-                "reply_to":reply_to,"mentions":mentions,
-                "direction":if is_self{"out"}else{"in"},"is_self":is_self,"thread_type":kind,"thread_id":thread,"raw":raw});
-            if is_local_only {
-                msg["local_only"] = json!(true);
-            }
-            if let Some(t) = ttl {
-                msg["ttl"] = json!(t);
-            }
-            meta.attach_to_value(&mut msg);
-            out.push(msg);
+        } else if !file_name.is_empty() {
+            text_value = file_name.clone();
         }
+    }
+    if msg_type == "chat.undo" {
+        text_value = "Một tin nhắn đã được thu hồi".into();
+    }
+    if msg_type == "chat.sticker"
+        && (text_value.is_empty()
+            || (text_value.trim_start().starts_with('{') && parsed(content).is_object()))
+    {
+        text_value = "[Sticker]".into();
+    }
+    let sticker = sticker_info(&msg_type, content);
+    // Bản ghi cuộc gọi (chat.recommended): chữ do CLIENT dựng («Cuộc gọi nhỡ», «Cuộc gọi · 1:02»), KHÔNG dùng `title` giữ chỗ «sendBubbleMessage».
+    let content_dict = if content.is_object() {
+        content.clone()
+    } else {
+        json!({})
+    };
+    let call_record = call_record_info(&msg_type, &content_dict);
+    let mut message_kind = message_kind;
+    if let Some(record) = &call_record {
+        message_kind = "system";
+        text_value = text(&record["text"]);
+    }
+    // Tin hệ thống khác (bình chọn mới, đổi tên nhóm…): theo mẫu params.msg; không có chữ + không đoán thì giữ nguyên.
+    if text_value.is_empty() && message_kind == "text" {
+        let sys = if content.is_object() || placeholder_text(&msg_type).is_some() {
+            system_text(&msg_type, &content_dict, &raw)
+        } else {
+            String::new()
+        };
+        if !sys.is_empty() {
+            text_value = sys;
+            message_kind = "system";
+        }
+    }
+    if text_value.is_empty() && message_kind == "text" && content.is_object() {
+        text_value = first_text(content, &["description", "desc", "subTitle", "header"]);
+    }
+    let msg_id = first(
+        &raw,
+        &["msgId", "msgID", "messageId", "cliMsgId", "cliMsgID", "id", "msg_id"],
+    );
+    // Chẩn đoán (27/11): đổi hình nền ở điện thoại sinh tin hệ thống «X đổi hình nền» ở CẢ HAI bên nhưng KHÔNG vào DB — loại tin
+    // lạ, không chữ. Ghi LOẠI tin + tên trường (không giá trị) để biết đúng msgType mà tự áp hình nền.
+    if text_value.is_empty() && message_kind == "text" && log_unknown {
+        let dedup_id = if msg_id.is_empty() {
+            format!(
+                "_:{thread}:{}",
+                first(&raw, &["timestamp", "createdAt", "time", "sentAt", "ts"])
+            )
+        } else {
+            msg_id.clone()
+        };
+        if should_log_unknown_msg_type(&msg_type, &dedup_id) {
+            let khoa_nd: Vec<String> = parsed(content)
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            let khoa_ts: Vec<String> = params
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            eprintln!("[tin] loai_la msgType={msg_type:?} msgId={msg_id:?} noi_dung={khoa_nd:?} params={khoa_ts:?}");
+        }
+    }
+    let (poll_id, poll_question) = if message_kind == "system" {
+        poll_ref(&msg_type, &content_dict)
+    } else {
+        (String::new(), String::new())
+    };
+    // Chủ đề trò chuyện (chat.sync.theme, mã 29 trên điện thoại): dòng thông báo + thông tin chủ đề để tự áp hình nền (xem theme_sync.rs).
+    let theme = if msg_type == "chat.sync.theme" {
+        crate::theme_sync::parse(&content)
+    } else {
+        None
+    };
+    // Có dữ liệu chủ đề ⇒ LUÔN là tin hệ thống (sao lưu điện thoại kèm chữ xem trước «… đã đổi chủ đề» nên trước đây rơi vào «text»).
+    if theme.is_some() {
+        if text_value.is_empty() {
+            text_value = "Đã đổi chủ đề trò chuyện".into();
+        }
+        message_kind = "system";
+    }
+    let ts = first(&raw, &["timestamp", "createdAt", "time", "sentAt", "ts"])
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite());
+    let time = ts.map(|n| if n > 1e12 { (n / 1000.0) as i64 } else { n as i64 });
+    let is_self = !sender.is_empty() && sender == own;
+    let mut url = first_http_url(content, &["href"]);
+    if url.is_empty() && matches!(message_kind, "file" | "photo" | "voice" | "video") {
+        url = first_http_url(content, &["oriUrl", "normalUrl", "hd", "fileUrl", "url"]);
+        if url.is_empty() {
+            url = first_http_url(&params, &["hd", "oriUrl", "normalUrl", "href", "url"]);
+        }
+    }
+    if url.is_empty() {
+        url = first_http_url(&raw, &["fileUrl", "file_url", "href"]);
+    }
+    let mut thumb = first_http_url(content, &["thumb", "thumbUrl"]);
+    if thumb.is_empty() {
+        thumb = first_http_url(&params, &["thumb", "thumbUrl"]);
+    }
+    if thumb.is_empty() {
+        thumb = first_http_url(&raw, &["thumbUrl", "thumb"]);
+    }
+    let is_e2ee = is_e2ee_flag(&raw) || is_e2ee_flag(content);
+    let is_e2ee_unreadable = is_e2ee
+        && matches!(message_kind, "photo" | "video" | "voice" | "file")
+        && url.is_empty()
+        && thumb.is_empty();
+    if is_e2ee_unreadable && text_value.is_empty() {
+        text_value = match message_kind {
+            "photo" => E2EE_PHOTO_TEXT.into(),
+            "video" => "Video mã hoá đầu cuối — xem trên điện thoại".into(),
+            "voice" => "Tin nhắn thoại mã hoá đầu cuối — xem trên điện thoại".into(),
+            _ => "Tệp mã hoá đầu cuối — xem trên điện thoại".into(),
+        };
+    }
+    let file_size = params
+        .get("fileSize")
+        .filter(|v| !v.is_null())
+        .or_else(|| params.get("size").filter(|v| !v.is_null()))
+        .or_else(|| params.get("file_size").filter(|v| !v.is_null()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let is_local_only = !is_e2ee_unreadable
+        && matches!(message_kind, "file" | "photo" | "voice" | "video")
+        && url.is_empty()
+        && thumb.is_empty()
+        && (raw["localOnly"] == true
+            || content["local_only"] == true
+            || content["localOnly"] == true
+            || saw_local_ref);
+    // Trả lời trích dẫn (raw["quote"], khớp TQuote thật của Zalo — ownerId/globalMsgId/cliMsgId/msg) và nhắc tên (raw["mentions"],
+    // khớp TMention — uid/pos/len/type) đi THẲNG trong gói gửi về từ Zalo, không phải tự dựng: chỉ cần trích ra cho web dùng
+    // (quoteBlock()/renderText() ở app.js vốn đã chờ đúng hai trường này, chỉ chưa ai cấp dữ liệu).
+    let quote = &raw["quote"];
+    let reply_to = if quote.is_object() {
+        reply_to_from_quote(quote)
+    } else {
+        Value::Null
+    };
+    let mentions = if raw["mentions"].is_array() {
+        raw["mentions"].clone()
+    } else {
+        Value::Null
+    };
+    let ttl = parse_i64_field(&raw, "ttl")
+        .filter(|n| *n > 0)
+        .or_else(|| parse_i64_field(&raw, "msgTtl").filter(|n| *n > 0));
+    let meta = crate::zalo::contacts::classify_contact_meta(&raw, false, from_page);
+    let mut msg = json!({"id":msg_id,
+        "client_id":first(&raw,&["cliMsgId","cliMsgID"]),"global_msg_id":text(&raw["globalMsgId"]),
+        "sender_id":sender,"sender_name":text(&raw["dName"]),"text":text_value,"time":time,"kind":message_kind,
+        "file_name":file_name,"file_url":if url.is_empty(){Value::Null}else{json!(url)},
+        "thumb_url":if thumb.is_empty(){Value::Null}else{json!(thumb)},
+        "file_size":file_size,"file_ext":file_ext,
+        "file_checksum":params.get("checksum").cloned().unwrap_or(Value::Null),"f_type":params.get("fType").cloned().unwrap_or(Value::Null),
+        "poll_id":poll_id,"poll_question":poll_question,"theme":theme.unwrap_or(Value::Null),"call_record":call_record.clone().unwrap_or(Value::Null),"sticker":sticker.unwrap_or(Value::Null),
+        "reply_to":reply_to,"mentions":mentions,
+        "direction":if is_self{"out"}else{"in"},"is_self":is_self,"thread_type":kind,"thread_id":thread,"raw":raw});
+    if is_local_only {
+        msg["local_only"] = json!(true);
+    }
+    if is_e2ee_unreadable {
+        msg["e2ee"] = json!(true);
+    }
+    if let Some(t) = ttl {
+        msg["ttl"] = json!(t);
+    }
+    meta.attach_to_value(&mut msg);
+    Some(msg)
+}
+
+fn messages_inner(data: &Value, own: &str, log_unknown: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (key, kind, from_page) in [
+        ("msgs", "user", false),
+        ("pageMsgs", "user", true),
+        ("groupMsgs", "group", false),
+    ] {
+        for raw in data[key].as_array().into_iter().flatten().filter(|v| v.is_object()) {
+            if let Some(msg) = normalize_raw_message(raw.clone(), kind, from_page, own, log_unknown) {
+                out.push(msg);
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some((kind, raw)) = media_sync_raw_item(data)
+        && let Some(msg) = normalize_raw_message(raw, kind, false, own, log_unknown)
+    {
+        out.push(msg);
     }
     out
 }
@@ -1031,6 +1399,14 @@ pub struct HistoryIngestStats {
     pub timings: HistoryIngestTimings,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BatchStats {
+    pub messages: usize,
+    pub enriched: usize,
+    pub read_markers: usize,
+    pub read_decreased: usize,
+}
+
 pub struct Ingress {
     pub store: Arc<Store>, pub events: Arc<EventHub>, pub hooks: Arc<Webhooks>, own: String,
     pub files:Arc<crate::zalo::file_async::FileAsync>,
@@ -1040,6 +1416,7 @@ pub struct Ingress {
     gate: tokio::sync::Mutex<()>, seen: Mutex<HashMap<String,Instant>>,
     call_service: Mutex<Option<Arc<crate::calls::service::CallService>>>,
     phone_sync_ctrl: Mutex<Option<Arc<dyn Fn(&Value) + Send + Sync>>>,
+    missing_msg_catchup: Mutex<Option<Arc<dyn Fn(String, String, Option<String>) + Send + Sync>>>,
     // None: chưa lấy được danh bạ. Không khẳng định người lạ trong trạng thái này.
     pub friends: Mutex<Option<std::collections::HashSet<String>>>,
     contacts: Mutex<Option<Arc<ContactBook>>>,
@@ -1053,7 +1430,7 @@ impl Ingress {
     pub fn own_uid(&self) -> &str { &self.own }
     pub fn new(store: Arc<Store>,events: Arc<EventHub>,hooks: Arc<Webhooks>,own: String) -> Self {
         Self {store,events,hooks,own,files:Arc::new(crate::zalo::file_async::FileAsync::default()),gate:tokio::sync::Mutex::new(()),seen:Mutex::new(HashMap::new()),
-            call_service:Mutex::new(None),phone_sync_ctrl:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),send2me_id:Mutex::new(String::new()),receipts:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
+            call_service:Mutex::new(None),phone_sync_ctrl:Mutex::new(None),missing_msg_catchup:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),send2me_id:Mutex::new(String::new()),receipts:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
     }
     pub(crate) fn with_reactions(mut self, dir: &std::path::Path) -> Self {
         self.reactions = Arc::new(crate::zalo::reaction::Reactions::open(dir, &self.own));
@@ -1065,6 +1442,7 @@ impl Ingress {
     }
     pub fn set_call_service(&self, service:Arc<crate::calls::service::CallService>) { *self.call_service.lock().unwrap()=Some(service); }
     pub fn set_phone_sync_hook(&self, hook: Arc<dyn Fn(&Value) + Send + Sync>) { *self.phone_sync_ctrl.lock().unwrap() = Some(hook); }
+    pub fn set_missing_msg_catchup(&self, hook: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>) { *self.missing_msg_catchup.lock().unwrap() = Some(hook); }
     pub fn set_receipts(&self, sender: tokio::sync::mpsc::Sender<(String,String,Value)>) { *self.receipts.lock().unwrap()=Some(sender); }
     pub fn set_send2me_id(&self, id: &str) {
         let trimmed = id.trim().to_owned();
@@ -1121,11 +1499,17 @@ impl Ingress {
     async fn apply_read_markers_locked(
         &self,
         events: Vec<(String, String, Option<f64>, Option<String>)>,
+        trigger_catchup: bool,
     ) -> Result<(usize, usize), store::Error> {
         let found = events.len();
         let mut decreased = 0usize;
+        let catchup_hook = if trigger_catchup {
+            self.missing_msg_catchup.lock().unwrap().clone()
+        } else {
+            None
+        };
         for (kind, thread, ts, msg_id) in events {
-            let skey = format!("self_seen:{kind}:{thread}:{ts:?}:{msg_id:?}");
+            let skey = format!("self_seen:{kind}:{thread}:{ts:?}:{msg_id:?}:{trigger_catchup}");
             if self.known(&skey) {
                 continue;
             }
@@ -1133,8 +1517,16 @@ impl Ingress {
             let k = kind.clone();
             let t = thread.clone();
             let mid = msg_id.clone();
-            let (changed, remaining) = tokio::task::spawn_blocking(move || {
-                store.mark_read_up_to(&k, &t, ts, mid.as_deref())
+            let check_missing = trigger_catchup && catchup_hook.is_some();
+            let (changed, remaining, missing) = tokio::task::spawn_blocking(move || {
+                let (changed, remaining) = store.mark_read_up_to(&k, &t, ts, mid.as_deref())?;
+                let missing = match mid.as_deref() {
+                    Some(m) if check_missing && !m.is_empty() && m != "0" => {
+                        !store.has_message_id(&k, &t, m)?
+                    }
+                    _ => false,
+                };
+                Ok::<_, store::Error>((changed, remaining, missing))
             })
             .await
             .map_err(|_| store::Error::Database)??;
@@ -1148,19 +1540,30 @@ impl Ingress {
                     json!({"type":"mark_seen","thread_type":kind,"thread_id":thread,"unread":remaining,"at":auth::now()}),
                 );
             }
+            if missing && let Some(hook) = &catchup_hook {
+                let catchup_key = format!("catchup:{kind}:{thread}:{msg_id:?}");
+                if !self.known(&catchup_key) {
+                    self.remember(catchup_key);
+                    hook(kind.clone(), thread.clone(), msg_id.clone());
+                }
+            }
         }
         Ok((found, decreased))
     }
 
-    async fn apply_self_seen_locked(&self, data: &Value) -> Result<(usize, usize), store::Error> {
-        self.apply_read_markers_locked(self_seen_events(data, &self.own)).await
+    async fn apply_self_seen_locked(
+        &self,
+        data: &Value,
+        trigger_catchup: bool,
+    ) -> Result<(usize, usize), store::Error> {
+        self.apply_read_markers_locked(self_seen_events(data, &self.own), trigger_catchup).await
     }
 
     /// Chỉ áp mốc «đã đọc» từ một lô dữ liệu (lượt bù đã đọc khi khởi động / WS kết nối lại);
     /// KHÔNG nạp tin nhắn, KHÔNG phát webhook, KHÔNG xử lý control/reaction.
     pub async fn apply_self_seen_only(&self, data: &Value) -> Result<(usize, usize), store::Error> {
         let _gate = self.gate.lock().await;
-        self.apply_self_seen_locked(data).await
+        self.apply_self_seen_locked(data, false).await
     }
 
     /// Áp trạng thái «đã đọc» từ payload `lastMsgs`/statusMap khi khởi động hoặc kết nối lại:
@@ -1188,7 +1591,7 @@ impl Ingress {
             }
         }
         let _gate = self.gate.lock().await;
-        self.apply_read_markers_locked(events).await
+        self.apply_read_markers_locked(events, false).await
     }
 
     fn enrich_sender_name(&self, msg: &mut Value, book: Option<&ContactBook>) {
@@ -1385,6 +1788,16 @@ impl Ingress {
     }
 
     pub async fn handle_from(&self,data: Value, via: &str) -> Result<usize,store::Error> {
+        self.handle_from_with_stats(data, via).await.map(|stats| stats.messages)
+    }
+
+    pub async fn handle_from_with_stats(&self, data: Value, via: &str) -> Result<BatchStats, store::Error> {
+        enum IngressWrite {
+            Added,
+            Enriched(Value),
+            Changed(Vec<String>),
+            Skip,
+        }
         self.files.handle(&data);
         let phone_sync_hook = self.phone_sync_ctrl.lock().unwrap().clone();
         if let Some(hook) = phone_sync_hook {
@@ -1394,7 +1807,8 @@ impl Ingress {
         if let Some(service)=&call_service { service.handle_batch_from(&data, via); }
         let _gate=self.gate.lock().await;
         let book=self.contacts.lock().unwrap().clone();
-        let mut count=0;
+        let mut count=0usize;
+        let mut enriched_count=0usize;
         for mut msg in messages(&data,&self.own) {
             if let Some(service)=&call_service
                 && msg["call_record"].is_object()
@@ -1413,14 +1827,35 @@ impl Ingress {
                 }
             }
             self.enrich_sender_name(&mut msg, book.as_deref());
-            let digest=auth::digest(&format!("{kind}|{thread}|{}|{}",store::dedup_key(&msg),text(&msg["raw"]["msgType"])));
+            let has_file = !text(&msg["file_url"]).is_empty();
+            let has_thumb = !text(&msg["thumb_url"]).is_empty();
+            let has_sticker = msg["sticker"].is_object();
+            let has_e2ee = msg["e2ee"] == true;
+            let has_name = !text(&msg["file_name"]).is_empty();
+            let digest = auth::digest(&format!(
+                "{kind}|{thread}|{}|{}|{has_file}|{has_thumb}|{has_sticker}|{has_e2ee}|{has_name}",
+                store::dedup_key(&msg),
+                text(&msg["raw"]["msgType"])
+            ));
             if self.known(&digest) { continue; }
             let store=self.store.clone(); let m=msg.clone(); let k=kind.clone(); let t=thread.clone();
-            let (fresh,changed)=match tokio::task::spawn_blocking(move || {
+            let write=match tokio::task::spawn_blocking(move || {
+                let map_outcome = |res: crate::store::RecordOutcome| match res {
+                    crate::store::RecordOutcome::Inserted => IngressWrite::Added,
+                    crate::store::RecordOutcome::Enriched(v) => IngressWrite::Enriched(v),
+                    crate::store::RecordOutcome::Duplicate => IngressWrite::Skip,
+                };
                 match m["raw"]["msgType"].as_str() {
-                    Some("chat.delete") => Ok((false,store.change_message(&k,&t,&m["raw"]["content"],true)?)),
-                    Some("chat.undo") => {let ids=store.change_message(&k,&t,&m["raw"]["content"],false)?;if !ids.is_empty(){Ok((false,ids))}else{Ok((store.record(&k,&t,&m)?,Vec::new()))}}
-                    _=>Ok::<_,store::Error>((store.record(&k,&t,&m)?,Vec::new())),
+                    Some("chat.delete") => Ok(IngressWrite::Changed(store.change_message(&k,&t,&m["raw"]["content"],true)?)),
+                    Some("chat.undo") => {
+                        let ids=store.change_message(&k,&t,&m["raw"]["content"],false)?;
+                        if !ids.is_empty() {
+                            Ok(IngressWrite::Changed(ids))
+                        } else {
+                            Ok(map_outcome(store.record_with_outcome(&k,&t,&m)?))
+                        }
+                    }
+                    _ => Ok::<_,store::Error>(map_outcome(store.record_with_outcome(&k,&t,&m)?)),
                 }
             }).await {
                 Ok(Ok(res)) => res,
@@ -1433,8 +1868,23 @@ impl Ingress {
                 Err(_) => return Err(store::Error::Database),
             };
             self.remember(digest);
-            if !changed.is_empty(){self.events.publish_for(&self.own,json!({"type":if msg["raw"]["msgType"]=="chat.delete"{"delete"}else{"recall"},"thread_type":kind,"thread_id":thread,"msg_ids":changed,"at":auth::now()}));}
-            if !fresh { continue; }
+            match write {
+                IngressWrite::Changed(changed) => {
+                    if !changed.is_empty() {
+                        self.events.publish_for(&self.own,json!({"type":if msg["raw"]["msgType"]=="chat.delete"{"delete"}else{"recall"},"thread_type":kind,"thread_id":thread,"msg_ids":changed,"at":auth::now()}));
+                    }
+                    continue;
+                }
+                IngressWrite::Skip => continue,
+                IngressWrite::Enriched(merged) => {
+                    enriched_count += 1;
+                    let contact_status = self.contact_status(&kind, &thread);
+                    let stranger = contact_status == "stranger";
+                    self.events.publish_for(&self.own,json!({"type":"message","thread_type":kind,"thread_id":thread,"msg":merged,"stranger":stranger,"contact_status":contact_status,"received_at":auth::now()}));
+                    continue;
+                }
+                IngressWrite::Added => {}
+            }
             count+=1;
             if msg["is_self"] == true {
                 let store=self.store.clone();let k=kind.clone();let t=thread.clone();let ts=msg["time"].as_f64();
@@ -1539,7 +1989,7 @@ impl Ingress {
                 _ => {}
             }
         }
-        let _ = self.apply_self_seen_locked(&data).await?;
+        let (read_markers, read_decreased) = self.apply_self_seen_locked(&data, true).await?;
         let mut extracted = extract_reactions(&data, &self.own);
         for rec in &mut extracted {
             if rec.msg_id == rec.cli_msg_id && !rec.cli_msg_id.is_empty() {
@@ -1592,7 +2042,7 @@ impl Ingress {
                 payload,
             );
         }
-        Ok(count)
+        Ok(BatchStats { messages: count, enriched: enriched_count, read_markers, read_decreased })
     }
     fn control_event(&self, kind: &str, event: &Value, payload: Value) {
         self.control_event_keyed(kind, None, event, payload);
@@ -3172,5 +3622,465 @@ mod tests {
         let bot_row = threads.iter().find(|t| t["thread_id"] == "bot-77").unwrap();
         assert_eq!(bot_row["is_bot"], true);
         assert_eq!(bot_row["account_kind"], "bot");
+    }
+
+    #[test]
+    fn media_sync_620_e2ee_normalizes_user_and_group_without_leaking_secrets() {
+        let payload_user = json!({
+            "action": 1,
+            "actionType": 2,
+            "cliTs": 1795914720000i64,
+            "encryptInfo": {"algoVersion": 1, "encryptKey": "secret-enc-key", "keyVersion": 1},
+            "mediaInfo": {
+                "checksum": "abc123",
+                "mediaExtInfo": {"data": "encrypted-blob", "encryptInfo": {"algoVersion": 1}},
+                "mediaSize": 204800
+            },
+            "msgInfo": {
+                "cliMsgId": 1795914720001u64,
+                "destId": "peer-e2ee-1",
+                "destType": 0,
+                "glbMsgId": "9000123456",
+                "isE2EE": 1,
+                "msgType": "chat.photo",
+                "srcId": "peer-e2ee-1",
+                "ts": 1795914720123i64
+            },
+            "noiseId": "noise-1",
+            "ts": 1795914720200i64
+        });
+        assert!(carries_media_sync(&payload_user));
+        assert!(carries_actionable_media_sync(&payload_user));
+
+        let msgs = messages(&payload_user, "own-1");
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert_eq!(m["kind"], "photo");
+        assert_eq!(m["e2ee"], true);
+        assert!(m["local_only"].is_null());
+        assert_eq!(m["text"], E2EE_PHOTO_TEXT);
+        assert_eq!(m["global_msg_id"], "9000123456");
+        assert_eq!(m["client_id"], "1795914720001");
+        assert_eq!(m["file_size"], 204800);
+        assert_eq!(m["file_checksum"], "abc123");
+        assert_eq!(m["thread_type"], "user");
+        assert_eq!(m["thread_id"], "peer-e2ee-1");
+        assert_eq!(m["time"], 1795914720);
+        assert!(m["raw"].get("encryptKey").is_none());
+        assert!(m["raw"].get("encryptInfo").is_none());
+        assert!(m["raw"].get("mediaExtInfo").is_none());
+        assert!(m["raw"].get("noiseId").is_none());
+        let raw_s = m["raw"].to_string();
+        assert!(!raw_s.contains("secret-enc-key"));
+        assert!(!raw_s.contains("mediaExtInfo"));
+        assert!(!raw_s.contains("noise-1"));
+
+        let mut payload_group = payload_user.clone();
+        payload_group["msgInfo"]["destType"] = json!(1);
+        payload_group["msgInfo"]["destId"] = json!("g777888999");
+        let grp_msgs = messages(&payload_group, "own-1");
+        assert_eq!(grp_msgs.len(), 1);
+        assert_eq!(grp_msgs[0]["kind"], "photo");
+        assert_eq!(grp_msgs[0]["e2ee"], true);
+        assert!(grp_msgs[0]["local_only"].is_null());
+        assert_eq!(grp_msgs[0]["text"], E2EE_PHOTO_TEXT);
+        assert_eq!(grp_msgs[0]["global_msg_id"], "9000123456");
+        assert_eq!(grp_msgs[0]["client_id"], "1795914720001");
+        assert_eq!(grp_msgs[0]["file_size"], 204800);
+        assert_eq!(grp_msgs[0]["file_checksum"], "abc123");
+        assert_eq!(grp_msgs[0]["thread_type"], "group");
+        assert_eq!(grp_msgs[0]["thread_id"], "777888999");
+    }
+
+    #[test]
+    fn media_sync_620_non_e2ee_without_urls_is_ignored_and_with_urls_extracts() {
+        let non_e2ee_empty = json!({
+            "action": 1,
+            "mediaInfo": {
+                "mediaExtInfo": {"data": "encrypted-blob"},
+                "mediaSize": 1024
+            },
+            "msgInfo": {
+                "cliMsgId": 1795914720010u64,
+                "destId": "peer-plain-1",
+                "destType": 0,
+                "glbMsgId": "9000123499",
+                "isE2EE": 0,
+                "msgType": "chat.photo",
+                "srcId": "peer-plain-1",
+                "ts": 1795914720500i64
+            }
+        });
+        assert!(carries_media_sync(&non_e2ee_empty));
+        assert!(!carries_actionable_media_sync(&non_e2ee_empty));
+        assert!(messages(&non_e2ee_empty, "own-1").is_empty());
+
+        let non_e2ee_with_urls = json!({
+            "action": 1,
+            "mediaInfo": {
+                "mediaExtInfo": {
+                    "data": {
+                        "oriUrl": "https://cdn.example/p.jpg",
+                        "thumb": "https://cdn.example/t.jpg"
+                    }
+                },
+                "mediaSize": 4096
+            },
+            "msgInfo": {
+                "cliMsgId": 1795914720011u64,
+                "destId": "peer-plain-2",
+                "destType": 0,
+                "glbMsgId": "9000123500",
+                "isE2EE": 0,
+                "msgType": "chat.photo",
+                "srcId": "peer-plain-2",
+                "ts": 1795914720600i64
+            }
+        });
+        assert!(carries_actionable_media_sync(&non_e2ee_with_urls));
+        let msgs = messages(&non_e2ee_with_urls, "own-1");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["kind"], "photo");
+        assert_eq!(msgs[0]["file_url"], "https://cdn.example/p.jpg");
+        assert_eq!(msgs[0]["thumb_url"], "https://cdn.example/t.jpg");
+        assert!(msgs[0]["e2ee"].is_null());
+    }
+
+    #[test]
+    fn regular_msgs_e2ee_photo_without_url_gets_e2ee_flag_and_text() {
+        let data = json!({
+            "msgs": [{
+                "uidFrom": "peer-e2ee-2",
+                "idTo": "own-1",
+                "msgId": "m-e2ee-reg-1",
+                "globalMsgId": "9000123600",
+                "msgType": "chat.photo",
+                "isE2EE": 1,
+                "ts": 1795914720700i64,
+                "content": {}
+            }]
+        });
+        let msgs = messages(&data, "own-1");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["kind"], "photo");
+        assert_eq!(msgs[0]["e2ee"], true);
+        assert!(msgs[0]["local_only"].is_null());
+        assert_eq!(msgs[0]["text"], E2EE_PHOTO_TEXT);
+    }
+
+    #[tokio::test]
+    async fn handle_from_620_e2ee_does_not_duplicate_or_overwrite_existing_photo_url() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "own-1").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "own-1".into());
+
+        let existing = json!({
+            "msgs": [{
+                "uidFrom": "peer-e2ee-1",
+                "idTo": "own-1",
+                "msgId": "cli-orig-9000123456",
+                "globalMsgId": "9000123456",
+                "cliMsgId": "1795914720001",
+                "msgType": "chat.photo",
+                "ts": 1795914720100i64,
+                "content": {
+                    "oriUrl": "https://cdn.example/existing.jpg",
+                    "thumbUrl": "https://cdn.example/existing_t.jpg"
+                }
+            }]
+        });
+        assert_eq!(ingress.handle_from(existing, "ws:501").await.unwrap(), 1usize);
+
+        let sync_620 = json!({
+            "action": 1,
+            "actionType": 2,
+            "cliTs": 1795914720000i64,
+            "encryptInfo": {"algoVersion": 1, "encryptKey": "secret-enc-key", "keyVersion": 1},
+            "mediaInfo": {
+                "checksum": "abc123",
+                "mediaExtInfo": {"data": "encrypted-blob", "encryptInfo": {"algoVersion": 1}},
+                "mediaSize": 204800
+            },
+            "msgInfo": {
+                "cliMsgId": 1795914720001u64,
+                "destId": "peer-e2ee-1",
+                "destType": 0,
+                "glbMsgId": "9000123456",
+                "isE2EE": 1,
+                "msgType": "chat.photo",
+                "srcId": "peer-e2ee-1",
+                "ts": 1795914720123i64
+            },
+            "noiseId": "noise-1",
+            "ts": 1795914720200i64
+        });
+        assert_eq!(ingress.handle_from(sync_620, "ws:620").await.unwrap(), 0usize);
+
+        let (hist, _) = store.history("user", "peer-e2ee-1", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1usize);
+        assert_eq!(hist[0]["file_url"], "https://cdn.example/existing.jpg");
+        assert_eq!(hist[0]["thumb_url"], "https://cdn.example/existing_t.jpg");
+        assert!(hist[0]["e2ee"].is_null());
+    }
+
+    #[tokio::test]
+    async fn media_sync_620_self_video_normalizes_and_enriches_poor_backup_without_dup_or_ha_webhook() {
+        use axum::{Json, Router, routing::post};
+        use crate::test_support::{FakeZalo, Fixture};
+
+        let sync_620_self = json!({
+            "action": 1,
+            "mediaInfo": {
+                "mediaSize": 1048576,
+                "mediaExtInfo": {
+                    "data": {
+                        "hdUrl": "https://cdn.example/clip.mp4",
+                        "mThumb": "https://cdn.example/clip_thumb.jpg",
+                        "fileName": "clip_holiday",
+                        "fileExt": "mp4",
+                        "duration": 15,
+                        "width": 1280,
+                        "height": 720
+                    }
+                }
+            },
+            "msgInfo": {
+                "cliMsgId": 1795914800001u64,
+                "destId": "peer-vid-1",
+                "destType": 0,
+                "glbMsgId": "9000555111",
+                "isE2EE": 0,
+                "msgType": "chat.video.msg",
+                "srcId": "own-1",
+                "ts": 1795914800123i64
+            }
+        });
+        let parsed = messages(&sync_620_self, "own-1");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["kind"], "video");
+        assert_eq!(parsed[0]["file_url"], "https://cdn.example/clip.mp4");
+        assert_eq!(parsed[0]["thumb_url"], "https://cdn.example/clip_thumb.jpg");
+        assert_eq!(parsed[0]["file_size"], 1048576);
+        assert_eq!(parsed[0]["file_name"], "clip_holiday.mp4");
+        assert_eq!(parsed[0]["is_self"], true);
+
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec = received.clone();
+        let sink = FakeZalo::spawn(Router::new().route("/hook", post(move |Json(body): Json<Value>| {
+            let rec = rec.clone();
+            async move { rec.lock().unwrap().push(body); Json(json!({"ok":true})) }
+        }))).await;
+
+        let root = Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "own-1").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let sub = hub.subscribe(None).unwrap();
+        let hooks = Webhooks::open(&root.0, &json!({"message_webhook_url": format!("http://{}/hook", sink.addr)}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "own-1".into());
+
+        let poor_self = json!({
+            "msgs": [{
+                "uidFrom": "own-1",
+                "idTo": "peer-vid-1",
+                "msgId": "cli-poor-1",
+                "globalMsgId": "9000555111",
+                "cliMsgId": "1795914800001",
+                "msgType": "chat.video.msg",
+                "ts": 1795914800100i64,
+                "localOnly": true,
+                "content": {
+                    "title": "content://media/external/video/media/16648"
+                }
+            }]
+        });
+        assert_eq!(ingress.handle_from_with_stats(poor_self, "phone_sync").await.map(|s| (s.messages, s.enriched)).unwrap(), (1, 0));
+        let init_ev = sub.next().await;
+        assert_eq!(init_ev["type"], "message");
+        assert_eq!(init_ev["msg"]["local_only"], true);
+
+        assert_eq!(ingress.handle_from_with_stats(sync_620_self, "ws:620").await.map(|s| (s.messages, s.enriched)).unwrap(), (0, 1));
+        let rich_ev = sub.next().await;
+        assert_eq!(rich_ev["type"], "message");
+        assert_eq!(rich_ev["msg"]["file_url"], "https://cdn.example/clip.mp4");
+        assert_eq!(rich_ev["msg"]["thumb_url"], "https://cdn.example/clip_thumb.jpg");
+        assert_eq!(rich_ev["msg"]["file_name"], "clip_holiday.mp4");
+        assert!(rich_ev["msg"]["local_only"].is_null());
+
+        let (hist, _) = store.history("user", "peer-vid-1", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["file_url"], "https://cdn.example/clip.mp4");
+        assert_eq!(hist[0]["thumb_url"], "https://cdn.example/clip_thumb.jpg");
+        assert_eq!(hist[0]["file_size"], 1048576);
+        assert_eq!(hist[0]["file_name"], "clip_holiday.mp4");
+        assert!(hist[0]["local_only"].is_null());
+
+        let poor_in = messages(&json!({
+            "msgs": [{
+                "uidFrom": "peer-vid-2",
+                "idTo": "own-1",
+                "msgId": "cli-poor-in",
+                "globalMsgId": "9000555222",
+                "cliMsgId": "1795914800002",
+                "msgType": "chat.video.msg",
+                "ts": 1795914800200i64,
+                "localOnly": true,
+                "content": {
+                    "title": "content://media/external/video/media/16649"
+                }
+            }]
+        }), "own-1").remove(0);
+        store.record("user", "peer-vid-2", &poor_in).unwrap();
+
+        let sync_620_in = json!({
+            "action": 1,
+            "mediaInfo": {
+                "mediaSize": 2048,
+                "mediaExtInfo": {
+                    "data": {
+                        "hdUrl": "https://cdn.example/in.mp4",
+                        "mThumb": "https://cdn.example/in_t.jpg"
+                    }
+                }
+            },
+            "msgInfo": {
+                "cliMsgId": 1795914800002u64,
+                "destId": "own-1",
+                "destType": 0,
+                "glbMsgId": "9000555222",
+                "isE2EE": 0,
+                "msgType": "chat.video.msg",
+                "srcId": "peer-vid-2",
+                "ts": 1795914800220i64
+            }
+        });
+        assert_eq!(ingress.handle_from_with_stats(sync_620_in, "ws:620").await.map(|s| (s.messages, s.enriched)).unwrap(), (0, 1));
+        let in_ev = sub.next().await;
+        assert_eq!(in_ev["type"], "message");
+        assert_eq!(in_ev["msg"]["file_url"], "https://cdn.example/in.mp4");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(received.lock().unwrap().is_empty(), "enriched messages must not trigger HA webhook: {:?}", *received.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn cmd_613_clear_unreads_triggers_missing_msg_catchup_only_when_missing_and_not_in_seen_only() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "own-1").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "own-1".into());
+
+        let triggered = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let trig = triggered.clone();
+        ingress.set_missing_msg_catchup(Arc::new(move |kind, thread, msg_id| {
+            trig.lock().unwrap().push((kind, thread, msg_id));
+        }));
+
+        ingress.handle(json!({
+            "msgs": [{
+                "uidFrom": "peer-known",
+                "idTo": "own-1",
+                "msgId": "m-known-1",
+                "globalMsgId": "990012",
+                "content": "da co",
+                "ts": 1795914900000i64
+            }]
+        })).await.unwrap();
+
+        let seen_only_batch = json!({
+            "_ws_cmd": 613,
+            "clearUnreads": [
+                {"idTo": "peer-seen-only", "isGroup": 0, "lastMsgId": "990013", "ts": 1795914901000i64, "type": 0}
+            ]
+        });
+        ingress.apply_self_seen_only(&seen_only_batch).await.unwrap();
+        assert!(triggered.lock().unwrap().is_empty());
+
+        let handle_batch = json!({
+            "_ws_cmd": 613,
+            "clearUnreads": [
+                {"idTo": "peer-known", "isGroup": 0, "lastMsgId": "990012", "ts": 1795914900000i64, "type": 0},
+                {"idTo": "peer-missing", "isGroup": 0, "lastMsgId": "990011", "ts": 1795914902000i64, "type": 0}
+            ]
+        });
+        ingress.handle_from(handle_batch, "ws:613").await.unwrap();
+        assert_eq!(
+            *triggered.lock().unwrap(),
+            vec![("user".to_owned(), "peer-missing".to_owned(), Some("990011".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn normalize_and_heal_sanitize_phone_local_media_refs_but_preserve_slash_commands() {
+        let data = json!({
+            "msgs": [
+                {
+                    "uidFrom": "peer-1",
+                    "idTo": "own-1",
+                    "msgId": "vid-local-1",
+                    "msgType": "chat.video.msg",
+                    "content": {
+                        "title": "content://media/external/video/media/16648",
+                        "description": "content://media/external/video/media/16648"
+                    }
+                },
+                {
+                    "uidFrom": "peer-1",
+                    "idTo": "own-1",
+                    "msgId": "txt-cmd-1",
+                    "content": {
+                        "msg": "/help"
+                    }
+                }
+            ],
+            "groupMsgs": [
+                {
+                    "uidFrom": "peer-1",
+                    "idTo": "group_7953696368991176113",
+                    "msgId": "grp-cmd-1",
+                    "content": "/help"
+                }
+            ]
+        });
+        let msgs = messages(&data, "own-1");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["kind"], "video");
+        assert_eq!(msgs[0]["file_name"], "");
+        assert_eq!(msgs[0]["text"], "");
+        assert_eq!(msgs[0]["local_only"], true);
+
+        assert_eq!(msgs[1]["kind"], "text");
+        assert_eq!(msgs[1]["text"], "/help");
+        assert!(msgs[1]["local_only"].is_null());
+
+        assert_eq!(msgs[2]["thread_type"], "group");
+        assert_eq!(msgs[2]["thread_id"], "7953696368991176113");
+        assert_eq!(msgs[2]["text"], "/help");
+
+        let stored_poor = json!({
+            "id": "vid-stored-1",
+            "kind": "video",
+            "file_name": "content://media/external/video/media/16648",
+            "text": "content://media/external/video/media/16648",
+            "file_url": null,
+            "thumb_url": null,
+            "thread_type": "user",
+            "raw": {}
+        });
+        let healed_poor = heal(&stored_poor, "own-1");
+        assert_eq!(healed_poor["file_name"], "");
+        assert_eq!(healed_poor["text"], "");
+        assert_eq!(healed_poor["local_only"], true);
+
+        let stored_help = json!({
+            "id": "txt-stored-1",
+            "kind": "text",
+            "text": "/help",
+            "thread_type": "user",
+            "raw": {}
+        });
+        assert_eq!(heal(&stored_help, "own-1"), stored_help);
     }
 }

@@ -1,10 +1,10 @@
-use std::fmt::{self, Write};
+use std::{borrow::Cow, fmt::{self, Write}};
 
 use aes::{Aes128, Aes192, Aes256};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use md5::{Digest, Md5};
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{ser::SerializeMap, Serializer};
 use serde_json::Value;
 
@@ -51,7 +51,7 @@ fn upper_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>, Error> {
     macro_rules! cbc {
         ($aes:ty) => {
             cbc::Encryptor::<$aes>::new_from_slices(key, &IV)
@@ -67,21 +67,52 @@ fn encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>, Error> {
     })
 }
 
-pub fn session_encrypt(encoded_key: &str, value: &Value) -> Result<String, Error> {
-    let key = STANDARD.decode(encoded_key).map_err(|_| Error::KeyLength)?;
-    Ok(STANDARD.encode(encrypt(&key, &serde_json::to_vec(value).map_err(|_| Error::Decrypt)?)?))
+fn decode_flex_aes_key(raw: &str) -> Result<Vec<u8>, Error> {
+    let trimmed = raw.trim();
+    if let Ok(decoded) = STANDARD.decode(trimmed)
+        && matches!(decoded.len(), 16 | 32)
+    {
+        return Ok(decoded);
+    }
+    if matches!(trimmed.len(), 32 | 16) {
+        return Ok(trimmed.as_bytes().to_vec());
+    }
+    if let Ok(decoded) = STANDARD.decode(trimmed)
+        && decoded.len() == 24
+    {
+        return Ok(decoded);
+    }
+    if trimmed.len() == 24 {
+        return Ok(trimmed.as_bytes().to_vec());
+    }
+    Err(Error::KeyLength)
 }
 
-pub fn postlogin(payload: &Value, encoded_key: &str) -> Result<Value, Error> {
+pub(crate) fn session_encrypt_bytes(encoded_key: &str, plain: &[u8]) -> Result<String, Error> {
+    let key = STANDARD.decode(encoded_key).map_err(|_| Error::KeyLength)?;
+    Ok(STANDARD.encode(encrypt(&key, plain)?))
+}
+
+pub fn session_encrypt(encoded_key: &str, value: &Value) -> Result<String, Error> {
+    let json_bytes = serde_json::to_vec(value).map_err(|_| Error::Decrypt)?;
+    session_encrypt_bytes(encoded_key, &json_bytes)
+}
+
+pub(crate) fn encrypt_json_with_key(raw_key: &str, value: &Value) -> Result<String, Error> {
+    let key = decode_flex_aes_key(raw_key)?;
+    let plain = serde_json::to_vec(value).map_err(|_| Error::Decrypt)?;
+    Ok(STANDARD.encode(encrypt(&key, &plain)?))
+}
+
+fn postlogin_with_key_bytes(payload: &Value, key: &[u8]) -> Result<Value, Error> {
     if let Some(code) = payload.get("error_code") {
         if code.as_i64() != Some(0) { return Err(Error::Outer(code.as_i64())); }
     }
     let Some(encoded) = payload["data"].as_str() else { return Ok(payload["data"].clone()); };
     if encoded.is_empty() { return Ok(Value::Null); }
-    let key = STANDARD.decode(encoded_key).map_err(|_| Error::KeyLength)?;
     let mut bytes = STANDARD.decode(encoded).map_err(|_| Error::Decrypt)?;
     macro_rules! decrypt { ($aes:ty) => {
-        cbc::Decryptor::<$aes>::new_from_slices(&key, &IV).map_err(|_| Error::KeyLength)?
+        cbc::Decryptor::<$aes>::new_from_slices(key, &IV).map_err(|_| Error::KeyLength)?
             .decrypt_padded_mut::<Pkcs7>(&mut bytes).map_err(|_| Error::Decrypt)?
     }; }
     let plain = match key.len() { 16 => decrypt!(Aes128), 24 => decrypt!(Aes192), 32 => decrypt!(Aes256), _ => return Err(Error::KeyLength) };
@@ -90,6 +121,16 @@ pub fn postlogin(payload: &Value, encoded_key: &str) -> Result<Value, Error> {
         if code.as_i64() != Some(0) { return Err(Error::Inner(code.as_i64())); }
         Ok(inner["data"].clone())
     } else { Ok(inner) }
+}
+
+pub fn postlogin(payload: &Value, encoded_key: &str) -> Result<Value, Error> {
+    let key = STANDARD.decode(encoded_key).map_err(|_| Error::KeyLength)?;
+    postlogin_with_key_bytes(payload, &key)
+}
+
+pub(crate) fn decrypt_postlogin_with_key(payload: &Value, raw_key: &str) -> Result<Value, Error> {
+    let key = decode_flex_aes_key(raw_key)?;
+    postlogin_with_key_bytes(payload, &key)
 }
 
 fn request_json(params: &[(&str, Value)]) -> Vec<u8> {
@@ -179,7 +220,12 @@ impl Envelope {
     pub fn data(&self, payload: &Value) -> Result<Value, Error> {
         let data = &payload["data"];
         let (Some(key), Some(encoded)) = (&self.response_key, data.as_str()) else { return Ok(data.clone()); };
-        let mut bytes = STANDARD.decode(encoded).map_err(|_| Error::Decrypt)?;
+        let decoded_b64: Cow<'_, str> = if encoded.contains('%') {
+            percent_decode_str(encoded).decode_utf8().map_err(|_| Error::Decrypt)?
+        } else {
+            Cow::Borrowed(encoded)
+        };
+        let mut bytes = STANDARD.decode(decoded_b64.as_ref()).map_err(|_| Error::Decrypt)?;
         let plain = cbc::Decryptor::<Aes256>::new(key.into(), (&IV).into())
             .decrypt_padded_mut::<Pkcs7>(&mut bytes).map_err(|_| Error::Decrypt)?;
         let inner: Value = serde_json::from_slice(plain).map_err(|_| Error::Decrypt)?;
@@ -238,5 +284,47 @@ mod tests {
         assert_eq!(v2.decode(&json!({"error_code":0,"data":denied})), Err(Error::Inner(Some(114))));
         assert_eq!(v2.decode(&json!({"error_code":19000,"data":denied})), Err(Error::Outer(Some(19000))));
         assert_eq!(v2.decode(&json!({"error_code":0,"data":"%%"})), Err(Error::Decrypt));
+    }
+
+    #[test]
+    fn envelope_decodes_percent_encoded_base64_data() {
+        let v2 = encrypted_envelope("reqqr", &vector_params(), (30, 695), KEY, "30,imei-thu,1700000000123", "a07e93c511").unwrap();
+        let percent_encoded_plain = "yv3O9IMFjrQ68g30NOa13%2FR7Pfw5Qmo1IYq0ANi%2B0HM%3D";
+        assert_eq!(
+            v2.decode(&json!({"error_code":0,"data":percent_encoded_plain})),
+            Ok(json!({"base64_qr":"fake-png"}))
+        );
+        assert_eq!(v2.decode(&json!({"error_code":0,"data":"%%"})), Err(Error::Decrypt));
+        assert_eq!(v2.decode(&json!({"error_code":0,"data":"%FF"})), Err(Error::Decrypt));
+    }
+
+    #[test]
+    fn empty_bytes_encryption_differs_from_json_empty_string_and_flex_keys_round_trip() {
+        let key16_b64 = "MDEyMzQ1Njc4OWFiY2RlZg==";
+        let empty_raw = session_encrypt_bytes(key16_b64, b"").unwrap();
+        let empty_json = session_encrypt(key16_b64, &json!("")).unwrap();
+        assert_ne!(empty_raw, empty_json);
+
+        let key_bytes = STANDARD.decode(key16_b64).unwrap();
+        let mut cipher = STANDARD.decode(&empty_raw).unwrap();
+        let plain = cbc::Decryptor::<Aes128>::new_from_slices(&key_bytes, &IV)
+            .unwrap()
+            .decrypt_padded_mut::<Pkcs7>(&mut cipher)
+            .unwrap();
+        assert!(plain.is_empty());
+
+        let key32_b64 = STANDARD.encode(KEY);
+        let key32_ascii = std::str::from_utf8(KEY).unwrap();
+        for flex_key in [key16_b64, &key32_b64, key32_ascii] {
+            let sample = json!({"hello": "zcloud", "count": 2});
+            let enc = encrypt_json_with_key(flex_key, &sample).unwrap();
+            let decoded = decrypt_postlogin_with_key(
+                &json!({"error_code": 0, "data": enc}),
+                flex_key,
+            )
+            .unwrap();
+            assert_eq!(decoded, sample);
+        }
+        assert_eq!(decode_flex_aes_key("short"), Err(Error::KeyLength));
     }
 }

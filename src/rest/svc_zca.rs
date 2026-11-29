@@ -20,6 +20,8 @@ pub(super) struct Spec {
     encrypted: bool,
     #[serde(default)]
     query: BTreeMap<String, Value>,
+    #[serde(default)]
+    raw_empty_params: bool,
 }
 fn encrypted_default() -> bool { true }
 #[derive(Deserialize)]
@@ -27,20 +29,71 @@ struct Argument { name: String, #[serde(rename="type")] kind: String, required: 
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Builder { Translate, TranslateSuggest }
+enum Builder { Translate, TranslateSuggest, UpdateTranslateSetting, DeleteAvatar, ScanUrl }
+
+fn thread_kind(value: &Value) -> Result<u8, Response> {
+    match crate::zalo::cursor::text(value).trim().to_ascii_lowercase().as_str() {
+        "" if value.is_null() || *value == "" => Ok(0),
+        "0" | "user" => Ok(0),
+        "1" | "group" => Ok(1),
+        _ => Err(bad("type phai la 0/user hoac 1/group")),
+    }
+}
+
+fn update_translate_setting(input: &Value) -> Result<Value, Response> {
+    let thread_key = if input.get("threadId").is_some_and(|v| !v.is_null() && *v != "") {
+        "threadId"
+    } else {
+        "thread_id"
+    };
+    let thread_id = super::id(input, thread_key)?;
+    let kind = thread_kind(&input["type"])?;
+    let mut settings_obj = match input.get("settings") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::String(s)) if s.trim().is_empty() => serde_json::Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(Value::is_object)
+            .and_then(|v| v.as_object().cloned())
+            .ok_or_else(|| bad("settings phai la object JSON"))?,
+        Some(_) => return Err(bad("settings phai la object JSON")),
+    };
+    for key in ["auto", "suggest"] {
+        if let Some(v) = input.get(key).filter(|v| !v.is_null() && *v != "") {
+            let flag = coerce(v, "boolean").map_err(|_| bad(&format!("{key} phai la boolean")))?;
+            settings_obj.insert(key.to_owned(), flag);
+        }
+    }
+    for key in ["srcLang", "desLang"] {
+        if let Some(v) = input.get(key).filter(|v| !v.is_null() && *v != "") {
+            let text = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad(&format!("{key} phai la chuoi khac rong")))?;
+            settings_obj.insert(key.to_owned(), json!(text));
+        }
+    }
+    if settings_obj.is_empty() {
+        return Err(bad("thieu settings"));
+    }
+    Ok(json!({"threadId": thread_id, "type": kind, "settings": Value::Object(settings_obj)}))
+}
 
 fn translate(builder: Builder, input: &Value) -> Result<Value, Response> {
+    if matches!(builder, Builder::UpdateTranslateSetting) {
+        return update_translate_setting(input);
+    }
+    if !matches!(builder, Builder::Translate | Builder::TranslateSuggest) {
+        return Err(bad("builder khong hop le"));
+    }
     let thread = super::id(input, "threadId")?;
     let required_text = |key| {
         let text = send::text(input, key)?;
         if text.is_empty() { Err(bad(&format!("thieu {key}"))) } else { Ok(text) }
     };
-    let kind = match crate::zalo::cursor::text(&input["type"]).trim().to_ascii_lowercase().as_str() {
-        "" if input["type"].is_null() || input["type"] == "" => 0,
-        "0" | "user" => 0,
-        "1" | "group" => 1,
-        _ => return Err(bad("type phai la 0/user hoac 1/group")),
-    };
+    let kind = thread_kind(&input["type"])?;
     let items = match &input["immutableItems"] {
         Value::Null => json!([]),
         Value::Array(_) => input["immutableItems"].clone(),
@@ -64,6 +117,65 @@ fn translate(builder: Builder, input: &Value) -> Result<Value, Response> {
         params["msgId"] = json!(super::id(input, "msgId")?);
     }
     Ok(params)
+}
+
+fn build_custom(chat: &Chat, builder: Builder, input: &Value) -> Result<Value, Response> {
+    match builder {
+        Builder::DeleteAvatar => {
+            let raw = input.get("photoId").filter(|v| !v.is_null() && *v != "")
+                .ok_or_else(|| bad("thieu photoId"))?;
+            let parse_array = |arr: &[Value]| -> Result<Vec<String>, Response> {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item {
+                        Value::String(s) => {
+                            let t = s.trim();
+                            if t.is_empty() { return Err(bad("photoId sai kieu")); }
+                            out.push(t.to_owned());
+                        }
+                        Value::Number(n) => out.push(n.to_string()),
+                        _ => return Err(bad("photoId sai kieu")),
+                    }
+                }
+                Ok(out)
+            };
+            let ids: Vec<String> = match raw {
+                Value::String(s) => {
+                    let s = s.trim();
+                    if s.starts_with('[') {
+                        let arr: Vec<Value> = serde_json::from_str(s).map_err(|_| bad("photoId sai kieu"))?;
+                        parse_array(&arr)?
+                    } else {
+                        s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect()
+                    }
+                }
+                Value::Number(n) => vec![n.to_string()],
+                Value::Array(arr) => parse_array(arr)?,
+                _ => return Err(bad("photoId sai kieu")),
+            };
+            if ids.is_empty() { return Err(bad("thieu photoId")); }
+            if ids.len() > 200 { return Err(bad("qua_nhieu_id")); }
+            let del_photos = Value::Array(ids.into_iter().map(|id| json!({"photoId": id})).collect()).to_string();
+            Ok(json!({"delPhotos": del_photos, "imei": chat.device()}))
+        }
+        Builder::ScanUrl => {
+            let raw = send::text(input, "url")?.trim().to_owned();
+            if raw.is_empty() { return Err(bad("thieu url")); }
+            if raw.len() > 2048 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(bad("url khong hop le"));
+            }
+            let parsed = reqwest::Url::parse(&raw).map_err(|_| bad("url khong hop le"))?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || !parsed.host_str().is_some_and(|h| !h.is_empty())
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(bad("url chi ho tro http/https hop le"));
+            }
+            Ok(json!({"url": raw}))
+        }
+        _ => translate(builder, input),
+    }
 }
 
 fn coerce(value: &Value, kind: &str) -> Result<Value, Response> {
@@ -116,6 +228,9 @@ fn coerce(value: &Value, kind: &str) -> Result<Value, Response> {
 }
 
 fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
+    if matches!(spec.builder, Some(Builder::DeleteAvatar | Builder::ScanUrl)) {
+        return build_custom(chat, spec.builder.unwrap(), input);
+    }
     if let Some(raw)=input.get("params").filter(|v|!v.is_null()&&*v!="") {
         let raw=if let Some(s)=raw.as_str(){serde_json::from_str::<Value>(s).map_err(|_|bad("params phai la JSON"))?}else{raw.clone()};
         if !raw.is_object(){return Err(bad("params phai la object JSON"));}
@@ -138,6 +253,18 @@ fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
                 Some(v)=>Some(coerce(v,arg_kind)?),
                 None=>expr.get(2).cloned().or_else(||spec.defaults.get(name).cloned()),
             },
+            "arg_or_ctx" => {
+                let fallback_ctx = expr.get(2).and_then(Value::as_str).unwrap_or("");
+                match value {
+                    Some(v) => Some(coerce(v, arg_kind)?),
+                    None => Some(match fallback_ctx {
+                        "uid" => json!(chat.own()),
+                        "imei" => json!(chat.device()),
+                        "language" => json!("vi"),
+                        _ => Value::Null,
+                    }),
+                }
+            }
             _=>match value {
                 None=>None,Some(v)=>Some(match op {
                     "bool01"=>json!(u8::from(coerce(v,"boolean")?.as_bool().unwrap())),
@@ -160,6 +287,16 @@ fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
 pub(super) async fn run(chat: &Chat, action: &str, spec: &Spec, input: &Value) -> Result<Value, Response> {
     if spec.danger&&!matches!(input.get("confirm"),Some(Value::Bool(true)))&&input["confirm"]!="true"&&input["confirm"]!="1"&&input["confirm"]!=1 {
         return Err(bad("can confirm: true"));
+    }
+    let has_raw_params = input
+        .get("params")
+        .is_some_and(|v| !v.is_null() && *v != "" && !v.as_object().is_some_and(|m| m.is_empty()));
+    if spec.raw_empty_params && !has_raw_params {
+        let host = spec.endpoint.1.resolve(chat).map_err(send::upstream)?
+            .ok_or_else(|| super::unavailable(action, "unsupported", "Domain dịch vụ chưa có trong service map của phiên; cần đăng nhập lại để lấy map."))?;
+        return svc_transport::request_empty_aes(chat, spec.endpoint.0, &host, &spec.endpoint.2, &spec.query)
+            .await
+            .map_err(send::upstream);
     }
     let body=params(chat,spec,input)?;
     let host = spec.endpoint.1.resolve(chat).map_err(send::upstream)?

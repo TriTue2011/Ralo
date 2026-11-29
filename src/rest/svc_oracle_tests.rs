@@ -62,7 +62,11 @@ async fn upstream(State(state):State<Oracle>,request:Request)->Response {
         let form=reqwest::Url::parse(&format!("http://fake.invalid/?{}",String::from_utf8(body.to_vec()).unwrap())).unwrap();
         form.query_pairs().find(|(k,_)|k=="params").unwrap().1.into_owned()
     };
-    let body=crypto::postlogin(&json!({"data":encoded}),KEY).unwrap();same(&body,&expected["body"],expected["path"].as_str().unwrap());
+    if expected["raw_empty_params"] == true {
+        assert_eq!(encoded, crypto::session_encrypt_bytes(KEY, b"").unwrap());
+    } else {
+        let body=crypto::postlogin(&json!({"data":encoded}),KEY).unwrap();same(&body,&expected["body"],expected["path"].as_str().unwrap());
+    }
     }
     let reply=expected.get("reply").cloned().unwrap_or(json!({"fake":"reply","items":[{"id":"fake-result"}]}));
     Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":reply})).unwrap()})).into_response()
@@ -121,8 +125,13 @@ async fn zca_raw_confirmation_and_type_validation_do_not_send() {
             for params in [Value::Null,json!([]),json!(true),json!("{broken")]{
                 assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,json!({"params":params,"confirm":true}).to_string()).await.0,400,"{action}");
             }
-            if spec["builder"].is_string() {
-                for (key, value) in [("type", json!(true)), ("immutableItems", json!("{}")), ("text", json!([]))] {
+            if let Some(builder) = spec["builder"].as_str() {
+                let bad_cases = if builder == "update_translate_setting" {
+                    [("type", json!(true)), ("settings", json!([])), ("threadId", json!(true))]
+                } else {
+                    [("type", json!(true)), ("immutableItems", json!("{}")), ("text", json!([]))]
+                };
+                for (key, value) in bad_cases {
                     let mut input=entry["cases"][1]["input"].clone();
                     input[key]=value;
                     assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,input.to_string()).await.0,400,"{action}: {key}");
@@ -142,11 +151,21 @@ async fn zca_raw_confirmation_and_type_validation_do_not_send() {
 #[tokio::test]
 async fn svc_boundary_auth_types_and_upstream_error_codes() {
     let (app,_root,_fake,state,cookie)=setup().await;
-    for action in ["export_session","get_cookie","scan_u_r_l"] {
+    for action in ["export_session","get_cookie","get_context"] {
         if !include_str!("svc_catalog.json").contains(&format!("\"{action}\":{{")){continue;}
         let response=send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await;
         assert_eq!(response.0,409);let body=response.2.to_string();assert!(!body.contains("fake-cookie"));assert!(!body.contains(KEY));
     }
+    for body in [
+        "{}",
+        r#"{"url":"file:///etc/passwd"}"#,
+        r#"{"url":"javascript:alert(1)"}"#,
+        r#"{"url":"https://user:pass@example.com"}"#,
+        r#"{"params":{"url":"file:///etc/passwd"}}"#,
+    ] {
+        assert_eq!(send(&app,"POST","/api/svc/scan_u_r_l",&cookie,body).await.0,400,"{body}");
+    }
+    assert!(state.calls.lock().unwrap().is_empty());
     assert_eq!(send(&app,"POST","/api/svc/parse_link",&cookie,"{}").await.0,400,"parse_link đã mở: thiếu link là lỗi 400, không còn 409 manual");
     for action in ["Bad","a-b","a.b","a%20b"] {assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,404);}
     for body in ["[]","{",r#"{"user_id":{}}"#,r#"{"user_id":[]}"#,r#"{"user_id":true}"#] {

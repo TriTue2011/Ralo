@@ -48,6 +48,35 @@ impl Host {
     }
 }
 
+async fn send_wire(
+    chat: &Chat,
+    method: Method,
+    mut url: reqwest::Url,
+    encoded: Option<String>,
+) -> Result<(reqwest::StatusCode, Value), Error> {
+    let form = if matches!(method, Method::Post) {
+        encoded
+            .map(|enc| {
+                format!(
+                    "params={}",
+                    percent_encoding::utf8_percent_encode(&enc, percent_encoding::NON_ALPHANUMERIC)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        if let Some(enc) = encoded {
+            url.query_pairs_mut().append_pair("params", &enc);
+        }
+        String::new()
+    };
+    let res = if matches!(method, Method::Get) {
+        chat.http.get_json(url, Duration::from_secs(30)).await?
+    } else {
+        chat.http.post_form(url, form, Duration::from_secs(30)).await?
+    };
+    Ok(res)
+}
+
 pub(crate) async fn request(chat: &Chat, method: Method, host: &str, path: &str,
     params: Option<&Value>, encrypted: bool, query: &BTreeMap<String, Value>) -> Result<Value, Error> {
     chat.active()?;
@@ -67,18 +96,53 @@ pub(crate) async fn request(chat: &Chat, method: Method, host: &str, path: &str,
         }
         None
     };
-    let form = if matches!(method, Method::Post) && encrypted {
-        encoded.map(|enc| format!("params={}", percent_encoding::utf8_percent_encode(&enc, percent_encoding::NON_ALPHANUMERIC))).unwrap_or_default()
-    } else {
-        if let Some(enc) = encoded { url.query_pairs_mut().append_pair("params", &enc); }
-        String::new()
-    };
-    let (status, payload) = if matches!(method, Method::Get) {
-        chat.http.get_json(url, Duration::from_secs(30)).await?
-    } else {
-        chat.http.post_form(url, form, Duration::from_secs(30)).await?
-    };
+    let (status, payload) = send_wire(chat, method, url, encoded).await?;
     chat.decode(status, payload)
+}
+
+pub(crate) async fn request_empty_aes(
+    chat: &Chat,
+    method: Method,
+    host: &str,
+    path: &str,
+    query: &BTreeMap<String, Value>,
+) -> Result<Value, Error> {
+    chat.active()?;
+    let mut url = chat.url(host, path)?;
+    for (key, value) in query {
+        url.query_pairs_mut().append_pair(key, &scalar(value));
+    }
+    let enc = crypto::session_encrypt_bytes(chat.session.encryption_key(), b"")?;
+    let (status, payload) = send_wire(chat, method, url, Some(enc)).await?;
+    chat.decode(status, payload)
+}
+
+pub(crate) async fn request_with_key(
+    chat: &Chat,
+    method: Method,
+    host: &str,
+    path: &str,
+    params: Option<&Value>,
+    raw_key: Option<&str>,
+    query: &BTreeMap<String, Value>,
+) -> Result<Value, Error> {
+    chat.active()?;
+    let mut url = chat.url(host, path)?;
+    for (key, value) in query {
+        url.query_pairs_mut().append_pair(key, &scalar(value));
+    }
+    let key = raw_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| chat.session.encryption_key());
+    let encoded = params
+        .map(|p| crypto::encrypt_json_with_key(key, p))
+        .transpose()?;
+    let (status, payload) = send_wire(chat, method, url, encoded).await?;
+    if status != reqwest::StatusCode::OK {
+        return Err(Error::Status(status.as_u16()));
+    }
+    Ok(crypto::decrypt_postlogin_with_key(&payload, key)?)
 }
 
 // urllib.urlencode renders booleans as Python's True/False.

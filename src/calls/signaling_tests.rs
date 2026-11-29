@@ -413,10 +413,10 @@ async fn setup_b35(
     let mut http = ZaloHttp::new(endpoints.clone(), "zalo-pc-qr/1.0").unwrap();
     http.session_cookie("zpw_sek", "fake-cookie").unwrap();
     let session: Session = serde_json::from_value(json!({
-        "zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "synthetic-device", "uid": "fake-own", "client": "web"
+        "zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "synthetic-device", "uid": "fake-own", "client": "pc"
     })).unwrap();
     let chat = Arc::new(Chat::new(
-        Arc::new(http), endpoints, session, (30, 695),
+        Arc::new(http), endpoints, session, (24, 697),
         Arc::new(std::sync::atomic::AtomicBool::new(true)),
         Arc::new(crate::zalo::file_async::FileAsync::default()),
     ));
@@ -1769,5 +1769,154 @@ async fn fresh_service_immediate_incoming_answers_without_unready_bg_tasks_and_t
     ] {
         assert!(!log.contains(secret), "secret `{secret}` leaked in:\n{log}");
     }
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn web_session_incoming_call_sends_zero_voicecall_and_emits_sse_and_webhook_notice() {
+    let root = Fixture::new();
+    let wire = Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        hooks: Arc::new(Mutex::new(Vec::new())),
+        answer_code: 0,
+        request_status: 0,
+        redirect: false,
+        token: URL_SAFE_NO_PAD.encode([31u8; 115]),
+        allocation_key: Arc::new(Mutex::new(None)),
+        timeline: Default::default(),
+    };
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/api/voicecall/{*path}", get(signal))
+            .route("/hook", post(hook))
+            .with_state(wire.clone()),
+    )
+    .await;
+    let endpoints = ZaloEndpoints::loopback(server.addr);
+    let mut http = ZaloHttp::new(endpoints.clone(), "synthetic-agent").unwrap();
+    http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+    let session: Session = serde_json::from_value(json!({
+        "zpw_sek": "fake-cookie",
+        "zpw_enk": KEY,
+        "device_id": "synthetic-device",
+        "uid": "fake-own",
+        "client": "web",
+    }))
+    .unwrap();
+    let chat = Arc::new(Chat::new(
+        Arc::new(http),
+        endpoints,
+        session,
+        (30, 695),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        Arc::new(crate::zalo::file_async::FileAsync::default()),
+    ));
+    let hooks = Webhooks::open(
+        &root.0,
+        &json!({"call_webhook_url": format!("http://{}/hook", server.addr)}),
+    );
+    let media = Arc::new(FakeMedia::default());
+    let service = CallService::new(
+        chat,
+        hooks,
+        Arc::new(EventHub::default()),
+        Some(media.clone()),
+        &root.0,
+    );
+    let sse = service.events.subscribe(None).unwrap();
+
+    let incoming = event("request", 951);
+    service.handle_batch(&incoming);
+    service.handle_batch(&incoming);
+    let group_batch = json!({
+        "controls": [{
+            "content": {
+                "act_type": "voip",
+                "data": {"act": "group_request", "callId": 952, "hostCall": "fake-host", "groupId": "fake-group"}
+            }
+        }]
+    });
+    service.handle_batch(&group_batch);
+    service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip","data":"{\"act\":\"cancel_call\",\"callId\":951}"}}]}));
+    service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip","data":"{\"act\":\"answer\",\"callId\":951}"}}]}));
+    flush().await;
+
+    assert!(wire.requests.lock().unwrap().is_empty());
+    assert!(media.starts.lock().unwrap().is_empty());
+    assert!(service.store.active().is_none());
+
+    let entry = service.store.find(951).unwrap();
+    assert_eq!(entry.status, "ended");
+    assert_eq!(entry.detail, WEB_INCOMING_DETAIL);
+    assert_eq!(entry.diag["web_only"], true);
+
+    let group_entry = service.store.find(952).unwrap();
+    assert_eq!(group_entry.status, "ended");
+    assert_eq!(group_entry.detail, WEB_INCOMING_DETAIL);
+    assert_eq!(group_entry.diag["web_only"], true);
+
+    let sse_ev = tokio::time::timeout(Duration::from_secs(2), sse.next()).await.unwrap();
+    assert_eq!(sse_ev["type"], "call");
+    assert_eq!(sse_ev["call_id"], "951");
+    assert_eq!(sse_ev["web_only"], true);
+    assert_eq!(sse_ev["notice"], WEB_INCOMING_NOTICE);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while wire.hooks.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let hooks_guard = wire.hooks.lock().unwrap();
+        let hook_951 = hooks_guard.iter().find(|h| h["call_id"] == "951").unwrap();
+        assert_eq!(hook_951["event"], "call");
+        assert_eq!(hook_951["type"], "call.incoming");
+        assert_eq!(hook_951["call_id"], "951");
+        assert_eq!(hook_951["detail"], WEB_INCOMING_DETAIL);
+        assert_eq!(hook_951["web_only"], true);
+        assert_eq!(hook_951["notice"], WEB_INCOMING_NOTICE);
+        let serialized = hook_951.to_string();
+        for secret in ["fake-cookie", "127.0.0.1:4400"] {
+            assert!(!serialized.contains(secret), "secret `{secret}` leaked in hook: {serialized}");
+        }
+    }
+
+    assert!(matches!(
+        service.ensure_pc_session(),
+        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
+    ));
+    assert!(matches!(
+        service.request(&json!({"callee_id": "fake-peer"})).await,
+        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
+    ));
+    assert!(matches!(
+        service.answer(Some(951)).await,
+        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
+    ));
+    assert!(matches!(
+        service.reject(Some(951)).await,
+        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
+    ));
+    assert!(matches!(
+        service.end(Some(951)).await,
+        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
+    ));
+    assert!(matches!(
+        service.upgrade_video(951).await,
+        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
+    ));
+    assert!(matches!(
+        service.control_media(951, "start", "mic", json!({})).await,
+        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
+    ));
+    assert!(matches!(
+        service.send_audio(951, b"x"),
+        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
+    ));
+    assert!(service.mark_answered_api(Some(951)).is_none());
+    flush().await;
+    assert!(wire.requests.lock().unwrap().is_empty());
     service.shutdown();
 }

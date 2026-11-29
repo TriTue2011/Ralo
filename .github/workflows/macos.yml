@@ -250,9 +250,9 @@ jobs:
               --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/zalo-rs"
           else
             # Ký ad-hoc để Gatekeeper không báo file hỏng
-            codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos" || true
-            codesign --force --sign - "$APP_BUNDLE" || true
-            codesign --force --sign - "$STAGE/zalo-rs" || true
+            codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
+            codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE"
+            codesign --force --sign - "$STAGE/zalo-rs"
           fi
 
           # 5. Đóng gói tar.gz

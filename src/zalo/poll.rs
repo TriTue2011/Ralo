@@ -22,6 +22,7 @@ impl Default for Status { fn default()->Self {Self {state:"idle",last_error:Stri
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BackfillSummary {
     pub batches: usize,
+    pub messages: usize,
     pub markers: usize,
     pub decreased: usize,
 }
@@ -66,7 +67,9 @@ impl Poller {
     }
 
     /// Lượt «bù đã đọc» một lần bằng con trỏ tạm mới (`Cursor::default()`), tối đa `max_batches` lô theo `more`.
-    /// KHÔNG ghi `sync_cursor.json`, KHÔNG nạp tin nhắn — chỉ áp mốc đã đọc qua `Ingress::apply_self_seen_only`.
+    /// KHÔNG ghi `sync_cursor.json`, nhưng mọi lô lấy về từ `lp_chat` đều đi qua
+    /// `Ingress::handle_from_with_stats(data, "msg_poll_backfill")` để không bao giờ làm mất tin nhắn/sự kiện
+    /// nếu máy chủ chỉ giao một lần, đồng thời vẫn áp toàn bộ mốc đã đọc (`clearUnreads`/`clearUnreadInfo`/`statusMap`).
     /// Lỗi mạng / giải mã ở lượt bù chỉ ghi nhật ký rồi bỏ qua, không làm hỏng phiên.
     pub async fn backfill_read_state(
         mut self,
@@ -86,37 +89,41 @@ impl Poller {
             match self.once().await {
                 Ok(Outcome::Batch(data)) => {
                     summary.batches += 1;
-                    match ingress.apply_self_seen_only(&data).await {
-                        Ok((markers, decreased)) => {
-                            summary.markers += markers;
-                            summary.decreased += decreased;
+                    let has_more = batch_has_more(&data);
+                    let mut next_cursor = self.cursor.clone();
+                    next_cursor.update(&data);
+                    match ingress.handle_from_with_stats(data, "msg_poll_backfill").await {
+                        Ok(stats) => {
+                            summary.messages += stats.messages;
+                            summary.markers += stats.read_markers;
+                            summary.decreased += stats.read_decreased;
                         }
                         Err(_) => {
                             eprintln!(
-                                "[bu_da_doc] nguon=lp_chat lo={} moc={} giam={} loi=luu_tru",
-                                summary.batches, summary.markers, summary.decreased
+                                "[bu_da_doc] nguon=lp_chat lo={} tin={} moc={} giam={} loi=luu_tru",
+                                summary.batches, summary.messages, summary.markers, summary.decreased
                             );
                             return summary;
                         }
                     }
-                    self.cursor.update(&data);
-                    if !batch_has_more(&data) {
+                    self.cursor = next_cursor;
+                    if !has_more {
                         break;
                     }
                 }
                 Ok(Outcome::Empty) | Ok(Outcome::Rotated) => break,
                 Err(err) => {
                     eprintln!(
-                        "[bu_da_doc] nguon=lp_chat lo={} moc={} giam={} loi={err}",
-                        summary.batches, summary.markers, summary.decreased
+                        "[bu_da_doc] nguon=lp_chat lo={} tin={} moc={} giam={} loi={err}",
+                        summary.batches, summary.messages, summary.markers, summary.decreased
                     );
                     return summary;
                 }
             }
         }
         eprintln!(
-            "[bu_da_doc] nguon=lp_chat lo={} moc={} giam={}",
-            summary.batches, summary.markers, summary.decreased
+            "[bu_da_doc] nguon=lp_chat lo={} tin={} moc={} giam={}",
+            summary.batches, summary.messages, summary.markers, summary.decreased
         );
         summary
     }
@@ -328,7 +335,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backfill_read_state_drains_clear_unreads_without_touching_cursor_store_or_adding_messages_or_rewinding() {
+    async fn backfill_read_state_drains_clear_unreads_and_stores_messages_without_touching_cursor_store_or_rewinding() {
         use axum::http::Uri;
 
         let root = crate::test_support::Fixture::new();
@@ -403,7 +410,8 @@ mod tests {
                                     {"idTo": "peer-keep", "isGroup": 0, "lastMsgId": "999", "ts": 1700000099000i64, "type": 2, "sct": 1}
                                 ],
                                 "msgs": [
-                                    {"msgId": "m-should-not-store", "uidFrom": "peer-1", "idTo": "fake-own", "content": "khong duoc luu", "ts": 1700000090000i64}
+                                    {"msgId": "u2", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin 2", "ts": 1700000020000i64},
+                                    {"msgId": "m-lp-new", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin moi qua lp", "ts": 1700000090000i64}
                                 ]
                             }
                         }))
@@ -449,6 +457,7 @@ mod tests {
             summary,
             BackfillSummary {
                 batches: 2,
+                messages: 1,
                 markers: 3,
                 decreased: 2,
             }
@@ -464,15 +473,24 @@ mod tests {
                 .as_u64()
                 .unwrap()
         };
-        assert_eq!(unread_of("peer-1"), 0);
+        assert_eq!(unread_of("peer-1"), 1);
         assert_eq!(unread_of("7953696368991176113"), 0);
         assert_eq!(unread_of("peer-keep"), 1);
-        assert_eq!(store.history("user", "peer-1", 10, 0, None).unwrap().0.len(), 2);
+        let (hist_p1, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert_eq!(hist_p1.len(), 3);
+        assert!(hist_p1.iter().any(|m| m["id"] == "m-lp-new"));
 
         let ev1 = sub.next().await;
+        assert_eq!(ev1["type"], "message");
+        assert_eq!(ev1["msg"]["id"], "m-lp-new");
         let ev2 = sub.next().await;
-        assert_eq!(ev1["type"], "mark_seen");
         assert_eq!(ev2["type"], "mark_seen");
+        assert_eq!(ev2["thread_id"], "peer-1");
+        assert_eq!(ev2["unread"], 1);
+        let ev3 = sub.next().await;
+        assert_eq!(ev3["type"], "mark_seen");
+        assert_eq!(ev3["thread_id"], "7953696368991176113");
+        assert_eq!(ev3["unread"], 0);
         assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
 
         assert_eq!(
@@ -645,5 +663,135 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
         assert_eq!(bad_hits.load(Ordering::Relaxed), 1);
         assert!(good_hits.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_backfill_and_main_poller_never_lose_one_shot_message() {
+        use axum::http::Uri;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        let root = crate::test_support::Fixture::new();
+        let cursors = Arc::new(CursorStore::open(&root.0));
+        let saved_cursor = Cursor::from_value(&json!({"lastActionId": "500000"}));
+        cursors.save(Channel::Msg, "fake-own", &saved_cursor).unwrap();
+
+        let delivered = Arc::new(AtomicBool::new(false));
+        let backfill_served = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let d = delivered.clone();
+        let bs = backfill_served.clone();
+        let n = notify.clone();
+        let h = hits.clone();
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/one-shot/",
+            get(move |uri: Uri| {
+                let d = d.clone();
+                let bs = bs.clone();
+                let n = n.clone();
+                let h = h.clone();
+                async move {
+                    let params = uri
+                        .query()
+                        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("params=")))
+                        .unwrap_or("");
+                    let is_backfill = params.starts_with("1,1,");
+                    if !is_backfill {
+                        let wait = n.notified();
+                        tokio::pin!(wait);
+                        wait.as_mut().enable();
+                        if !bs.load(Ordering::Acquire) {
+                            let _ = tokio::time::timeout(Duration::from_millis(1000), wait).await;
+                        }
+                    }
+                    h.fetch_add(1, Ordering::Relaxed);
+                    let data = if !d.swap(true, Ordering::AcqRel) {
+                        json!({
+                            "lastActionId": "500001",
+                            "more": 0,
+                            "msgs": [
+                                {"msgId": "m-one-shot", "uidFrom": "peer-race", "idTo": "fake-own", "content": "tin-mot-lan", "ts": 1700000100000i64}
+                            ]
+                        })
+                    } else {
+                        json!({"lastActionId": "500001", "more": 0, "msgs": []})
+                    };
+                    if is_backfill {
+                        bs.store(true, Ordering::Release);
+                        n.notify_waiters();
+                    }
+                    Json(json!({"error_code": 0, "data": data}))
+                }
+            }),
+        ))
+        .await;
+
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let store = Arc::new(crate::store::Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(
+            store.clone(),
+            Arc::new(crate::events::EventHub::default()),
+            crate::webhooks::Webhooks::open(&root.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let valid = Arc::new(AtomicBool::new(true));
+        let status = Arc::new(Mutex::new(Status::default()));
+
+        let mut main_poller = Poller::new(
+            vec![format!("http://{}/one-shot", fake.addr)],
+            1,
+            endpoints.clone(),
+            http.clone(),
+            String::new(),
+            (30, 695),
+            saved_cursor,
+        );
+        main_poller.poll_pause = Duration::from_millis(5);
+        let backfill_poller = Poller::new(
+            vec![format!("http://{}/one-shot", fake.addr)],
+            1,
+            endpoints,
+            http,
+            String::new(),
+            (30, 695),
+            Cursor::from_value(&json!({"lastActionId": "500000"})),
+        );
+
+        let main_task = tokio::spawn(main_poller.run(
+            Channel::Msg,
+            "fake-own".into(),
+            cursors.clone(),
+            ingress.clone(),
+            status,
+            valid.clone(),
+        ));
+        let backfill_task = tokio::spawn(backfill_poller.backfill_read_state(
+            ingress,
+            valid.clone(),
+            5,
+        ));
+
+        let summary = backfill_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !cursors.load(Channel::Msg, "fake-own").param().starts_with("500001,") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        valid.store(false, Ordering::Release);
+        main_task.abort();
+
+        assert!(backfill_served.load(Ordering::Acquire));
+        assert!(hits.load(Ordering::Relaxed) >= 2);
+        assert_eq!(summary.batches, 1);
+        assert_eq!(summary.messages, 1);
+        let (hist, _) = store.history("user", "peer-race", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["id"], "m-one-shot");
+        assert_eq!(hist[0]["text"], "tin-mot-lan");
     }
 }

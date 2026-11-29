@@ -1,9 +1,9 @@
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{http::valid_cookie_value, qr_login::{ClientKind, LoginResult, ServerFlags}};
+use super::{http::{valid_cookie_name, valid_cookie_value}, qr_login::{ClientKind, LoginResult, ServerFlags}};
 use crate::storage::write_private_atomic;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -31,6 +31,10 @@ pub struct Session {
     send2me_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     uin: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    web_cookies: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    user_agent: String,
 }
 
 impl Default for Session {
@@ -42,7 +46,8 @@ impl Default for Session {
             poll_msg_timeout: 30, poll_ctl_timeout: 30,
             trusted_device: json!({"self_g":false,"qr_format_trust_device":false,"logo_qr":true}),
             login_type: "qr".into(), status: "chua_dang_nhap".into(), client: String::new(),
-            send2me_id: String::new(), uin: String::new(),
+            send2me_id: String::new(), uin: String::new(), web_cookies: BTreeMap::new(),
+            user_agent: String::new(),
         }
     }
 }
@@ -103,15 +108,41 @@ fn extract_explicit_uin(map: &serde_json::Map<String, Value>) -> Option<String> 
     })
 }
 
+fn extract_service_map(config: &serde_json::Map<String, Value>) -> Option<Value> {
+    let mut merged = serde_json::Map::new();
+    for key in ["zpw_service_map", "zpw_service_map_new", "zpw_service_map_v3"] {
+        if let Some(Value::Object(map)) = config.get(key) {
+            for (k, v) in map {
+                let has_url = v.as_str().is_some_and(|s| !s.trim().is_empty())
+                    || v.as_array().is_some_and(|a| {
+                        a.iter().any(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    });
+                if has_url {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    (!merged.is_empty()).then_some(Value::Object(merged))
+}
+
 impl Session {
     pub fn from_login(result: LoginResult, flags: Option<&ServerFlags>) -> Self {
-        let LoginResult { options, grant, config } = result;
+        let saved_ua = match result.options.client {
+            ClientKind::Web => result.options.effective_user_agent(),
+            ClientKind::Pc => String::new(),
+        };
+        let LoginResult { options, grant, config, web_cookies } = result;
         let conf = config.get("zpw_conf");
         let zpw_sek = string(&grant["zpw_sek"]);
         let uin = extract_explicit_uin(&config)
             .or_else(|| grant.as_object().and_then(extract_explicit_uin))
             .or_else(|| extract_uin_from_zpw_sek(&zpw_sek))
             .unwrap_or_default();
+        let filtered_web_cookies = web_cookies
+            .into_iter()
+            .filter(|(k, v)| k != &options.cookie_name && valid_cookie_name(k) && valid_cookie_value(v))
+            .collect();
         let mut session = Self {
             device_id: options.device_id, computer: options.computer,
             uid: grant["uid"].clone(), dkey: grant["dkey"].clone(), phonenum: string(&grant["profile"]["phonenum"]),
@@ -120,10 +151,11 @@ impl Session {
             poll_msg_urls: urls(config.get("zpw_chts_new")), poll_ctl_urls: urls(config.get("zpw_ctrs_new")),
             poll_msg_timeout: poll_timeout(conf, "lp_msg_timeout"), poll_ctl_timeout: poll_timeout(conf, "lp_ctl_timeout"),
             status: "da_dang_nhap".into(), client: options.client.name().into(),
-            send2me_id: config.get("send2me_id").map(string).unwrap_or_default(), uin, ..Self::default()
+            send2me_id: config.get("send2me_id").map(string).unwrap_or_default(), uin,
+            web_cookies: filtered_web_cookies, user_agent: saved_ua, ..Self::default()
         };
-        if let Some(map) = config.get("zpw_service_map_new").filter(|v| v.is_object()) {
-            session.service_map = map.clone();
+        if let Some(map) = extract_service_map(&config) {
+            session.service_map = map;
         }
         if let Some(ws) = config.get("zpw_ws").filter(|v| v.is_string() || v.is_array()) {
             session.ws_endpoint = ws.clone();
@@ -149,9 +181,29 @@ impl Session {
     }
 
     pub fn cookie(&self) -> &str { &self.zpw_sek }
+    pub fn cookie_header(&self, cookie_name: &str) -> String {
+        let mut parts = Vec::with_capacity(1 + self.web_cookies.len());
+        parts.push(format!("{cookie_name}={}", self.zpw_sek));
+        for (k, v) in &self.web_cookies {
+            if k != cookie_name && valid_cookie_name(k) && valid_cookie_value(v) {
+                parts.push(format!("{k}={v}"));
+            }
+        }
+        parts.join("; ")
+    }
     pub fn encryption_key(&self) -> &str { &self.zpw_enk }
     pub fn computer_name(&self) -> &str { &self.computer }
     pub fn send2me_id(&self) -> &str { &self.send2me_id }
+    pub fn saved_user_agent(&self) -> Option<&str> {
+        (!self.user_agent.is_empty()).then_some(self.user_agent.as_str())
+    }
+
+    pub fn user_agent(&self, identity: (i64, i64)) -> String {
+        let client = self
+            .client()
+            .unwrap_or_else(|| ClientKind::from_identity(identity));
+        client.resolve_user_agent(identity, self.saved_user_agent())
+    }
     pub fn apply_login_info(&mut self, config: &serde_json::Map<String, Value>) -> bool {
         let conf = config.get("zpw_conf");
         let msg_urls = urls(config.get("zpw_chts_new"));
@@ -177,8 +229,8 @@ impl Session {
         if let Some(s2m) = config.get("send2me_id").map(string).filter(|s| !s.is_empty()) {
             self.send2me_id = s2m;
         }
-        if let Some(map) = config.get("zpw_service_map_new").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
-            self.service_map = map.clone();
+        if let Some(map) = extract_service_map(config) {
+            self.service_map = map;
         }
         if let Some(ws) = config.get("zpw_ws").filter(|v| v.as_str().is_some_and(|s| !s.is_empty()) || !urls(Some(*v)).is_empty()) {
             self.ws_endpoint = ws.clone();
@@ -194,6 +246,27 @@ impl Session {
     }
     pub(crate) fn service(&self,name:&str)->Option<&str>{
         self.service_map[name].as_str().or_else(||self.service_map[name].as_array()?.first()?.as_str())
+    }
+    pub(crate) fn service_urls(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |s: &str| {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing.as_str() == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        };
+        match self.service_map.get(name) {
+            Some(Value::String(s)) => push_unique(s),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_unique(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
     }
     pub fn ws_urls(&self) -> Vec<String> {
         if let Some(url) = self.ws_endpoint.as_str().filter(|u| !u.is_empty()) { vec![url.into()] }
@@ -238,13 +311,15 @@ mod tests {
         let store = SessionStore::new(&dir.0);
         let result = LoginResult {
             options: LoginOptions { client: ClientKind::Pc, identity: (24, 697), device_id: "fake-device".into(),
-                computer: "fake-computer".into(), logged_uid: None, cookie_name: "zpw_sek".into(), cipher_key: None },
+                computer: "fake-computer".into(), logged_uid: None, cookie_name: "zpw_sek".into(), cipher_key: None,
+                user_agent: String::new() },
             grant: json!({"uid":123,"dkey":"fake-key","profile":{"phonenum":"fake-phone"},
                 "zpw_sek":"fake-cookie","zpw_kt":"fake-refresh"}),
             config: json!({"zpw_enk":"fake-aes","zpw_service_map_new":{"fake":["https://example.invalid"]},
                 "zpw_ws":["wss://example.invalid/ws"], "zpw_chts_new":["https://example.invalid/msg"],
                 "zpw_ctrs_new":["https://example.invalid/ctl"], "zpw_conf":{"lp_msg_timeout":"15","lp_ctl_timeout":-1}})
                 .as_object().unwrap().clone(),
+            web_cookies: BTreeMap::new(),
         };
         store.save(&Session::from_login(result, None)).unwrap();
         #[cfg(unix)] {
@@ -348,9 +423,11 @@ mod tests {
                 logged_uid: None,
                 cookie_name: "zpw_sek".into(),
                 cipher_key: None,
+                user_agent: String::new(),
             },
             grant,
             config: cfg.as_object().unwrap().clone(),
+            web_cookies: BTreeMap::new(),
         };
 
         let s_cfg = Session::from_login(
@@ -403,5 +480,247 @@ mod tests {
         let empty = serde_json::Map::new();
         inferred.apply_login_info(&empty);
         assert_eq!(inferred.uin_text(), "900000311");
+    }
+
+    #[test]
+    fn from_login_and_apply_login_info_merge_service_map_v3_and_ignore_empty() {
+        let mk = |cfg: Value| LoginResult {
+            options: LoginOptions {
+                client: ClientKind::Pc,
+                identity: (24, 697),
+                device_id: "dev-1".into(),
+                computer: "pc-1".into(),
+                logged_uid: None,
+                cookie_name: "zpw_sek".into(),
+                cipher_key: None,
+                user_agent: String::new(),
+            },
+            grant: json!({"uid": "100", "zpw_sek": "fake-cookie"}),
+            config: cfg.as_object().unwrap().clone(),
+            web_cookies: BTreeMap::new(),
+        };
+
+        let s_empty = Session::from_login(
+            mk(json!({
+                "zpw_service_map": {},
+                "zpw_service_map_new": {},
+                "zpw_service_map_v3": {}
+            })),
+            None,
+        );
+        assert_eq!(s_empty.service_map, json!({}));
+        assert!(s_empty.service("file").is_none());
+
+        let mut session = Session::from_login(
+            mk(json!({
+                "zpw_service_map": {"legacy": ["https://legacy.zalo.me"], "chat": ["https://chat-v1.zalo.me"], "file": ["https://file-v1.zalo.me"]},
+                "zpw_service_map_new": {"chat": ["https://chat-new.zalo.me"], "file": ["https://file-new.zalo.me"]},
+                "zpw_service_map_v3": {"file": ["https://file-v3.zalo.me"], "sticker": "https://sticker-v3.zalo.me"}
+            })),
+            None,
+        );
+        assert_eq!(session.service("legacy"), Some("https://legacy.zalo.me"));
+        assert_eq!(session.service("chat"), Some("https://chat-new.zalo.me"));
+        assert_eq!(session.service("file"), Some("https://file-v3.zalo.me"));
+        assert_eq!(session.service("sticker"), Some("https://sticker-v3.zalo.me"));
+
+        let empty_update = json!({
+            "zpw_service_map": {},
+            "zpw_service_map_new": {},
+            "zpw_service_map_v3": {}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        session.apply_login_info(&empty_update);
+        assert_eq!(session.service("file"), Some("https://file-v3.zalo.me"));
+
+        let v3_update = json!({
+            "zpw_service_map_new": {"file": ["https://file-new2.zalo.me"], "group": ["https://group-new2.zalo.me"]},
+            "zpw_service_map_v3": {"file": ["https://file-v3-updated.zalo.me"]}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        session.apply_login_info(&v3_update);
+        assert_eq!(session.service("file"), Some("https://file-v3-updated.zalo.me"));
+        assert_eq!(session.service("group"), Some("https://group-new2.zalo.me"));
+    }
+
+    #[test]
+    fn extract_service_map_does_not_clobber_with_empty_v3_entries() {
+        let cfg = json!({
+            "zpw_service_map": {
+                "file": ["https://file-v1.zalo.me"],
+                "chat": "https://chat-v1.zalo.me"
+            },
+            "zpw_service_map_new": {
+                "group_cloud_message": ["https://group-cloud-new.zalo.me"],
+                "file": ["https://file-new.zalo.me"]
+            },
+            "zpw_service_map_v3": {
+                "group_cloud_message": [],
+                "file": "",
+                "chat": null
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let merged = extract_service_map(&cfg).unwrap();
+        assert_eq!(
+            merged["group_cloud_message"],
+            json!(["https://group-cloud-new.zalo.me"])
+        );
+        assert_eq!(merged["file"], json!(["https://file-new.zalo.me"]));
+        assert_eq!(merged["chat"], json!("https://chat-v1.zalo.me"));
+    }
+
+    #[test]
+    fn service_urls_returns_deduped_urls_from_array_and_single_string() {
+        let session: Session = serde_json::from_value(json!({
+            "uid": "u1",
+            "zpw_sek": "fake-cookie",
+            "client": "pc",
+            "service_map": {
+                "file": [" https://f1.zalo.me ", "", "   ", "https://f2.zalo.me", "https://f1.zalo.me", 123, "https://f2.zalo.me "],
+                "single": "  https://single.zalo.me  ",
+                "blank": "   "
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            session.service_urls("file"),
+            vec!["https://f1.zalo.me".to_owned(), "https://f2.zalo.me".to_owned()]
+        );
+        assert_eq!(
+            session.service_urls("single"),
+            vec!["https://single.zalo.me".to_owned()]
+        );
+        assert!(session.service_urls("blank").is_empty());
+        assert!(session.service_urls("missing").is_empty());
+    }
+
+    #[test]
+    fn web_cookies_round_trip_and_cookie_header_formats_pc_and_web() {
+        let dir = Fixture::new();
+        let store = SessionStore::new(&dir.0);
+
+        let pc = Session::from_login(
+            LoginResult {
+                options: LoginOptions {
+                    client: ClientKind::Pc,
+                    identity: (24, 697),
+                    device_id: "pc-dev".into(),
+                    computer: "ZaloPC".into(),
+                    logged_uid: None,
+                    cookie_name: "zpw_sek".into(),
+                    cipher_key: None,
+                    user_agent: String::new(),
+                },
+                grant: json!({"uid": "100", "zpw_sek": "pc-sek"}),
+                config: serde_json::Map::new(),
+                web_cookies: BTreeMap::new(),
+            },
+            None,
+        );
+        assert_eq!(pc.cookie_header("zpw_sek"), "zpw_sek=pc-sek");
+
+        let mut web_cookies = BTreeMap::new();
+        web_cookies.insert("zpsid".into(), "fake-zpsid".into());
+        web_cookies.insert("_zlang".into(), "vn".into());
+        web_cookies.insert("zpw_sek".into(), "ignored-dup".into());
+        web_cookies.insert("bad name".into(), "bad".into());
+        web_cookies.insert("good".into(), "bad;val".into());
+
+        let web = Session::from_login(
+            LoginResult {
+                options: LoginOptions {
+                    client: ClientKind::Web,
+                    identity: (30, 695),
+                    device_id: "web-dev".into(),
+                    computer: "Web".into(),
+                    logged_uid: None,
+                    cookie_name: "zpw_sek".into(),
+                    cipher_key: None,
+                    user_agent: String::new(),
+                },
+                grant: json!({"uid": "200", "zpw_sek": "web-sek"}),
+                config: serde_json::Map::new(),
+                web_cookies,
+            },
+            None,
+        );
+        store.save(&web).unwrap();
+        let restored = store.load().unwrap();
+        assert_eq!(restored.cookie_header("zpw_sek"), "zpw_sek=web-sek; _zlang=vn; zpsid=fake-zpsid");
+    }
+
+    #[test]
+    fn web_session_persists_custom_user_agent_and_legacy_defaults_safely() {
+        let dir = Fixture::new();
+        let store = SessionStore::new(&dir.0);
+        let firefox_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0";
+        let web_result = LoginResult {
+            options: LoginOptions {
+                client: ClientKind::Web,
+                identity: (30, 695),
+                device_id: "fake-web-device".into(),
+                computer: "Web".into(),
+                logged_uid: None,
+                cookie_name: "zpw_sek".into(),
+                cipher_key: None,
+                user_agent: firefox_ua.into(),
+            },
+            grant: json!({"uid": "123", "dkey": "fake-key", "zpw_sek": "fake-cookie"}),
+            config: serde_json::Map::new(),
+            web_cookies: BTreeMap::new(),
+        };
+        store.save(&Session::from_login(web_result, None)).unwrap();
+        let saved_json: Value = serde_json::from_slice(&fs::read(&store.0).unwrap()).unwrap();
+        assert_eq!(saved_json["user_agent"], firefox_ua);
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.saved_user_agent(), Some(firefox_ua));
+        assert_eq!(loaded.user_agent((30, 695)), firefox_ua);
+
+        write_private_atomic(
+            &store.0,
+            br#"{"uid":"123","zpw_sek":"fake-cookie","client":"web"}"#,
+        )
+        .unwrap();
+        let legacy = store.load().unwrap();
+        assert_eq!(legacy.saved_user_agent(), None);
+        assert_eq!(legacy.user_agent((30, 695)), crate::zalo::qr_login::WEB_USER_AGENT);
+
+        write_private_atomic(
+            &store.0,
+            br#"{"uid":"123","zpw_sek":"fake-cookie","client":"web","user_agent":"curl/8.0\nBad: 1"}"#,
+        )
+        .unwrap();
+        let garbage = store.load().unwrap();
+        assert_eq!(garbage.user_agent((30, 695)), crate::zalo::qr_login::WEB_USER_AGENT);
+
+        let pc_result = LoginResult {
+            options: LoginOptions {
+                client: ClientKind::Pc,
+                identity: (24, 697),
+                device_id: "fake-pc-device".into(),
+                computer: "WIN-PC".into(),
+                logged_uid: None,
+                cookie_name: "zpw_sek".into(),
+                cipher_key: None,
+                user_agent: firefox_ua.into(),
+            },
+            grant: json!({"uid": "123", "dkey": "fake-key", "zpw_sek": "fake-cookie"}),
+            config: serde_json::Map::new(),
+            web_cookies: BTreeMap::new(),
+        };
+        store.save(&Session::from_login(pc_result, None)).unwrap();
+        let pc_json: Value = serde_json::from_slice(&fs::read(&store.0).unwrap()).unwrap();
+        assert!(pc_json.get("user_agent").is_none());
+        let pc_loaded = store.load().unwrap();
+        assert_eq!(pc_loaded.saved_user_agent(), None);
+        assert_eq!(pc_loaded.user_agent((24, 697)), "ZaloPC-win32-24v697");
     }
 }

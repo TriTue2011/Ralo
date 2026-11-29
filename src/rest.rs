@@ -134,6 +134,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/call/audio/tap/{token}",get(call_api::audio_out))
         .route("/api/call/audio/in/{call_id}",post(call_api::audio_in))
         .route("/api/call/video/in/{call_id}",post(call_api::video_in))
+        .route("/api/call/client_trace",post(call_api::client_trace))
         .route("/api/settings/devices",get(call_api::devices).post(call_api::save_devices))
         .route("/api/settings/ha_devices",get(call_api::ha_devices_get).post(call_api::ha_devices))
         .route("/api/calltrace",get(call_api::calltrace))
@@ -355,10 +356,21 @@ async fn qr_new(State(app): State<Arc<App>>, request: Request) -> Response {
     };
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     if body.get("add").is_some_and(|value|!value.is_boolean()) {return error(StatusCode::BAD_REQUEST,"add_phai_la_bool");}
-    let client = body["client"].as_str().and_then(ClientKind::parse);
+    // Gửi kiểu sai ⇒ 400. KHÔNG gửi kiểu (tích hợp HA custom_components/ralo/api.py:289 gửi `{}`) ⇒ giữ hành vi cũ:
+    // dùng kiểu của phiên hiện tại (Claude 29/11 — không phá đường đang chạy).
+    let client = match body.get("client").filter(|v| !v.is_null()) {
+        Some(v) => match v.as_str().and_then(ClientKind::parse) {
+            Some(c) => c,
+            None => return error(StatusCode::BAD_REQUEST, "client_khong_hop_le"),
+        },
+        None => ClientKind::parse(app.zalo.summary().3).unwrap_or_default(),
+    };
+    let user_agent = crate::zalo::qr_login::sanitize_web_user_agent(
+        body.get("user_agent").and_then(Value::as_str),
+    );
     let add=body["add"].as_bool().unwrap_or(false);
     let owner=app.clone();let source=app.zalo.clone();
-    app.qr.start(client, &app.zalo, add, Box::new(move |session, protocol| {
+    app.qr.start(client, user_agent, &app.zalo, add, Box::new(move |session, protocol| {
         account_api::install(&owner, &source, add, session, protocol)
     }));
     Json(json!({"ok":true})).into_response()
@@ -567,6 +579,12 @@ mod tests {
             }
         };
 
+        for bad in [r#"{"client":"bad"}"#, r#"{"client":24}"#] {
+            let (status, _, body) = send(&app, "POST", "/api/qr/new", &cookie, bad).await;
+            assert_eq!((status, body), (400, json!({"error":"client_khong_hop_le"})));
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
         let (status, _, body) = send(&app, "POST", "/api/qr/new", &cookie, r#"{"client":"pc"}"#).await;
         assert_eq!((status, body), (200, json!({"ok":true})));
         let scanned = qr_state("scanned").await;
@@ -574,7 +592,7 @@ mod tests {
         assert_eq!(scanned["countdown"], 9);
         assert!(scanned["qr_image"].as_str().unwrap().starts_with("data:image/png;base64,"));
         assert!(!root.0.join("session.json").exists());
-        assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, "{}").await.2, json!({"ok":true}));
+        assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, r#"{"client":"pc"}"#).await.2, json!({"ok":true}));
         confirm.notify_one();
         let done = qr_state("done").await;
         assert_eq!(done["uid"], "fake-uid");
@@ -585,7 +603,7 @@ mod tests {
         let restarted = router_with_endpoints(root.config(&[]).unwrap(), endpoints);
         assert_eq!(send(&restarted, "GET", "/api/status", &cookie, "").await.2["login"], true);
 
-        assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, "{}").await.0, 200);
+        assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, r#"{"client":"pc"}"#).await.0, 200);
         qr_state("scanned").await;
         assert_eq!(send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await.0, 200);
         confirm.notify_one();

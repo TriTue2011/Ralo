@@ -31,7 +31,7 @@ pub fn decode_args()->Vec<&'static str> {
 /// No file/URL protocols inside uploaded files. Child is killed on cancellation.
 pub async fn file_pcm(bytes:Vec<u8>)->Result<Vec<i16>,()> {
     if bytes.is_empty()||bytes.len()>MAX_FILE{return Err(());}
-    let binary=std::env::var_os("FFMPEG_BIN").unwrap_or_else(||"ffmpeg".into());
+    let binary=super::video::ffmpeg_bin();
     let mut child=tokio::process::Command::new(binary).args(decode_args())
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|_|())?;
     let mut input=child.stdin.take().ok_or(())?;let mut output=child.stdout.take().ok_or(())?;

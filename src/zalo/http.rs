@@ -15,11 +15,20 @@ pub struct ZaloEndpoints {
     proxy_store: Option<PathBuf>,
     #[cfg(test)]
     loopback: bool,
+    #[cfg(test)]
+    loopback_extra: Vec<Url>,
 }
 
 impl Default for ZaloEndpoints {
     fn default() -> Self {
-        Self { auth: Url::parse(AUTH).unwrap(), proxy_store:None, #[cfg(test)] loopback: false }
+        Self {
+            auth: Url::parse(AUTH).unwrap(),
+            proxy_store: None,
+            #[cfg(test)]
+            loopback: false,
+            #[cfg(test)]
+            loopback_extra: Vec::new(),
+        }
     }
 }
 
@@ -63,7 +72,24 @@ impl ZaloEndpoints {
     #[cfg(test)]
     pub(crate) fn loopback(addr: std::net::SocketAddr) -> Self {
         assert!(addr.ip().is_loopback());
-        Self { auth: Url::parse(&format!("http://{addr}")).unwrap(), proxy_store:None, loopback: true }
+        Self {
+            auth: Url::parse(&format!("http://{addr}")).unwrap(),
+            proxy_store: None,
+            loopback: true,
+            loopback_extra: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loopback_multi(addr: std::net::SocketAddr, extra: &[std::net::SocketAddr]) -> Self {
+        assert!(addr.ip().is_loopback());
+        assert!(extra.iter().all(|a| a.ip().is_loopback()));
+        Self {
+            auth: Url::parse(&format!("http://{addr}")).unwrap(),
+            proxy_store: None,
+            loopback: true,
+            loopback_extra: extra.iter().map(|a| Url::parse(&format!("http://{a}")).unwrap()).collect(),
+        }
     }
 
     pub fn auth_url(&self, path: &str, query: &str) -> Url {
@@ -73,9 +99,28 @@ impl ZaloEndpoints {
         url
     }
 
+    pub fn web_url(&self, host: &str, path: &str, query: &str) -> Result<Url, Error> {
+        let mut url = self.service_url(host, path)?;
+        if !query.is_empty() {
+            url.set_query(Some(query));
+        }
+        Ok(url)
+    }
+
     pub(crate) fn service_url(&self, host: &str, path: &str) -> Result<Url, Error> {
         #[cfg(test)]
-        if self.loopback { return Ok(self.auth_url(path,"")); }
+        if self.loopback {
+            if !self.loopback_extra.is_empty() {
+                if let Ok(parsed) = Url::parse(&format!("{host}{path}")) {
+                    if parsed.origin() == self.auth.origin()
+                        || self.loopback_extra.iter().any(|u| u.origin() == parsed.origin())
+                    {
+                        return Ok(parsed);
+                    }
+                }
+            }
+            return Ok(self.auth_url(path, ""));
+        }
         self.server_url(&format!("{host}{path}"))
     }
 
@@ -91,7 +136,13 @@ impl ZaloEndpoints {
         }
         #[cfg(test)]
         if self.loopback {
-            return if url.origin() == self.auth.origin() { Ok(()) } else { Err(Error::BlockedUrl) };
+            return if url.origin() == self.auth.origin()
+                || self.loopback_extra.iter().any(|u| u.origin() == url.origin())
+            {
+                Ok(())
+            } else {
+                Err(Error::BlockedUrl)
+            };
         }
         if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
             return Err(Error::BlockedUrl);
@@ -141,7 +192,7 @@ impl Resolve for PublicDns {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     BlockedUrl,
     RedirectLimit,
@@ -152,6 +203,22 @@ pub enum Error {
     InvalidJson,
     TooLarge,
     Io,
+}
+
+impl Error {
+    pub(crate) fn kind_str(self) -> &'static str {
+        match self {
+            Self::BlockedUrl => "blocked_url",
+            Self::RedirectLimit => "redirect_limit",
+            Self::Client => "client",
+            Self::Cookie => "cookie",
+            Self::Timeout => "timeout",
+            Self::Network => "network",
+            Self::InvalidJson => "invalid_json",
+            Self::TooLarge => "too_large",
+            Self::Io => "io",
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -171,17 +238,166 @@ impl fmt::Display for Error {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedError {
+    pub error: Error,
+    pub kind: &'static str,
+    pub host: String,
+}
+
+fn host_of(url: &Url) -> String {
+    match (url.host_str(), url.port()) {
+        (Some(h), Some(p)) => format!("{h}:{p}"),
+        (Some(h), None) => h.to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn detailed(error: Error, kind: &'static str, url: &Url) -> DetailedError {
+    DetailedError { error, kind, host: host_of(url) }
+}
+
+pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        return "timeout";
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = current {
+        if let Some(io_err) = src.downcast_ref::<io::Error>() {
+            match io_err.kind() {
+                io::ErrorKind::TimedOut => return "timeout",
+                io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::AddrNotAvailable => return "connect",
+                _ => {}
+            }
+        }
+        let msg = src.to_string().to_ascii_lowercase();
+        if [
+            "dns",
+            "failed to lookup address",
+            "lookup address information",
+            "name or service not known",
+            "nodename nor servname",
+            "no such host",
+            "temporary failure in name resolution",
+            "getaddrinfo",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle))
+        {
+            return "dns";
+        }
+        if [
+            "tls",
+            "ssl",
+            "rustls",
+            "webpki",
+            "certificate",
+            "handshake",
+            "unknown issuer",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle))
+        {
+            return "tls";
+        }
+        if [
+            "connection refused",
+            "connection reset",
+            "network is unreachable",
+            "no route to host",
+            "host is unreachable",
+            "tcp connect error",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle))
+        {
+            return "connect";
+        }
+        current = src.source();
+    }
+    if err.is_connect() {
+        "connect"
+    } else if err.is_body() || err.is_decode() {
+        "body"
+    } else if err.is_redirect() {
+        "redirect"
+    } else if err.is_builder() {
+        "builder"
+    } else if err.is_request() {
+        "request"
+    } else {
+        "network"
+    }
+}
+
 pub struct ZaloHttp {
     client: Client,
     jar: Arc<Jar>,
     endpoints: ZaloEndpoints,
     session_cookie: Option<header::HeaderValue>,
+    captured_cookies: Mutex<std::collections::BTreeMap<String, String>>,
     proxy_client: Mutex<Option<(String,Client)>>,
     user_agent:String,
 }
 
+pub(super) fn valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
+                        | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
 pub(super) fn valid_cookie_value(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+}
+
+fn parse_set_cookie_pair(raw: &str) -> Option<(String, Option<String>)> {
+    let mut parts = raw.split(';');
+    let pair = parts.next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    let value = value.trim();
+    if !valid_cookie_name(name) {
+        return None;
+    }
+    let expired = parts.any(|attr| {
+        attr.trim()
+            .split_once('=')
+            .is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("max-age")
+                    && v.trim().parse::<i64>().is_ok_and(|n| n <= 0)
+            })
+    });
+    if expired || value.is_empty() {
+        return Some((name.to_owned(), None));
+    }
+    if valid_cookie_value(value) {
+        Some((name.to_owned(), Some(value.to_owned())))
+    } else {
+        None
+    }
+}
+
+fn set_cookie_domain(raw: &str) -> Option<&str> {
+    for attr in raw.split(';').skip(1) {
+        let trimmed = attr.trim();
+        if trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("domain=")) {
+            let domain = trimmed[7..].trim().trim_start_matches('.');
+            if !domain.is_empty() {
+                return Some(domain);
+            }
+        }
+    }
+    None
 }
 
 impl ZaloHttp {
@@ -196,32 +412,148 @@ impl ZaloHttp {
             .connect_timeout(Duration::from_secs(10))
             .referer(false).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
             .build().map_err(|_| Error::Client)?;
-        Ok(Self { client, jar, endpoints, session_cookie: None,proxy_client:Mutex::new(None),user_agent:user_agent.into() })
+        Ok(Self {
+            client,
+            jar,
+            endpoints,
+            session_cookie: None,
+            captured_cookies: Mutex::new(std::collections::BTreeMap::new()),
+            proxy_client: Mutex::new(None),
+            user_agent: user_agent.into(),
+        })
     }
 
-    async fn request_client(&self,url:&Url)->Result<Client,Error> {
-        let active=self.endpoints.active_proxy();
-        let Some(proxy)=active else {self.proxy_client.lock().unwrap().take();return Ok(self.client.clone());};
+    async fn request_client_detailed(&self, url: &Url) -> Result<Client, DetailedError> {
+        let active = self.endpoints.active_proxy();
+        let Some(proxy) = active else {
+            self.proxy_client.lock().unwrap().take();
+            return Ok(self.client.clone());
+        };
         // URL và redirect vẫn qua allowlist. Kiểm DNS đích cả khi CONNECT sẽ do proxy phân giải.
         #[cfg(test)]
-        let check_dns=!self.endpoints.loopback;
+        let check_dns = !self.endpoints.loopback;
         #[cfg(not(test))]
-        let check_dns=true;
+        let check_dns = true;
         if check_dns {
-            let host=url.host_str().ok_or(Error::BlockedUrl)?;
-            let addresses:Vec<_>=tokio::net::lookup_host((host,443)).await.map_err(|_|Error::Network)?.collect();
-            if addresses.is_empty()||addresses.iter().any(|addr|!public_ip(addr.ip())){return Err(Error::BlockedUrl);}
+            let host = url
+                .host_str()
+                .ok_or_else(|| detailed(Error::BlockedUrl, Error::BlockedUrl.kind_str(), url))?;
+            let addresses: Vec<_> = tokio::net::lookup_host((host, 443))
+                .await
+                .map_err(|_| detailed(Error::Network, "dns", url))?
+                .collect();
+            if addresses.is_empty() || addresses.iter().any(|addr| !public_ip(addr.ip())) {
+                return Err(detailed(Error::BlockedUrl, Error::BlockedUrl.kind_str(), url));
+            }
         }
-        let mut cached=self.proxy_client.lock().unwrap();
-        if let Some((key,client))=&*cached {if key==&proxy{return Ok(client.clone());}}
-        let client=proxy_client(&proxy,&self.user_agent,self.jar.clone())?;
-        *cached=Some((proxy,client.clone()));Ok(client)
+        let mut cached = self.proxy_client.lock().unwrap();
+        if let Some((key, client)) = &*cached {
+            if key == &proxy {
+                return Ok(client.clone());
+            }
+        }
+        let client = proxy_client(&proxy, &self.user_agent, self.jar.clone())
+            .map_err(|err| detailed(err, err.kind_str(), url))?;
+        *cached = Some((proxy, client.clone()));
+        Ok(client)
+    }
+
+    #[allow(dead_code)]
+    async fn request_client(&self, url: &Url) -> Result<Client, Error> {
+        self.request_client_detailed(url).await.map_err(|e| e.error)
     }
 
     pub fn session_cookie(&mut self, name: &str, value: &str) -> Result<(), Error> {
         if header::HeaderName::from_bytes(name.as_bytes()).is_err() || !valid_cookie_value(value) { return Err(Error::Cookie); }
         self.session_cookie = Some(format!("{name}={value}").parse().map_err(|_| Error::Cookie)?);
         Ok(())
+    }
+
+    pub fn session_cookie_header(&mut self, header_value: &str) -> Result<(), Error> {
+        if header_value.contains(['\r', '\n']) {
+            return Err(Error::Cookie);
+        }
+        let mut pairs = Vec::new();
+        for part in header_value.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((name, val)) = part.split_once('=') else {
+                return Err(Error::Cookie);
+            };
+            let name = name.trim();
+            let val = val.trim();
+            if !valid_cookie_name(name) || !valid_cookie_value(val) {
+                return Err(Error::Cookie);
+            }
+            pairs.push(format!("{name}={val}"));
+        }
+        if pairs.is_empty() {
+            return Err(Error::Cookie);
+        }
+        self.session_cookie = Some(pairs.join("; ").parse().map_err(|_| Error::Cookie)?);
+        Ok(())
+    }
+
+    pub fn captured_cookies(&self) -> std::collections::BTreeMap<String, String> {
+        self.captured_cookies.lock().unwrap().clone()
+    }
+
+    pub fn apply_captured_cookies_to(&self, target: &Url) {
+        if self.endpoints.check(target).is_err() {
+            return;
+        }
+        let snapshot = self.captured_cookies.lock().unwrap().clone();
+        let secure = if target.scheme() == "https" { "; Secure" } else { "" };
+        for (name, value) in snapshot {
+            if valid_cookie_name(&name) && valid_cookie_value(&value) {
+                self.jar.add_cookie_str(&format!("{name}={value}; Path=/{secure}"), target);
+            }
+        }
+    }
+
+    fn record_set_cookies(&self, url: &Url, headers: &header::HeaderMap) {
+        let mut updates = Vec::new();
+        for value in headers.get_all(header::SET_COOKIE) {
+            let Ok(raw) = value.to_str() else {
+                continue;
+            };
+            let parsed = parse_set_cookie_pair(raw);
+            if let Some(ref pair) = parsed {
+                updates.push(pair.clone());
+            }
+            if is_zalo_domain(url) {
+                if let Some(domain) = set_cookie_domain(raw) {
+                    if let Ok(target) = Url::parse(&format!("https://{domain}/")) {
+                        if is_zalo_domain(&target) {
+                            self.jar.add_cookie_str(raw, &target);
+                        }
+                    }
+                }
+            }
+            #[cfg(test)]
+            if self.endpoints.loopback {
+                if let Some((name, Some(val))) = &parsed {
+                    if set_cookie_domain(raw).is_some_and(|d| d == "zalo.me" || d.ends_with(".zalo.me")) {
+                        self.jar.add_cookie_str(&format!("{name}={val}; Path=/"), url);
+                    }
+                }
+            }
+        }
+        if !updates.is_empty() {
+            let mut guard = self.captured_cookies.lock().unwrap();
+            for (name, val) in updates {
+                match val {
+                    Some(v) => {
+                        guard.insert(name, v);
+                    }
+                    None => {
+                        guard.remove(&name);
+                    }
+                }
+            }
+        }
     }
 
     pub fn set_auth_cookie(&self, name: &str, value: &str) -> Result<(), Error> {
@@ -235,6 +567,13 @@ impl ZaloHttp {
 
     pub async fn get_json(&self, url: Url, timeout: Duration) -> Result<(StatusCode, Value), Error> {
         self.get_json_with_options(url, timeout, None, true).await
+    }
+
+    pub async fn get_json_detailed(&self, url: Url, timeout: Duration) -> Result<(StatusCode, Value), DetailedError> {
+        let host = host_of(&url);
+        tokio::time::timeout(timeout, self.request_json_detailed(url, None, false, None, true))
+            .await
+            .map_err(|_| DetailedError { error: Error::Timeout, kind: "timeout", host })?
     }
 
     pub async fn get_bytes(&self, url: Url, timeout: Duration, max_bytes: usize) -> Result<(StatusCode, Vec<u8>), Error> {
@@ -267,6 +606,22 @@ impl ZaloHttp {
         self.post_body(url,"application/x-www-form-urlencoded".into(),form.into_bytes(),timeout).await
     }
 
+    pub async fn post_form_detailed(&self, url: Url, form: String, timeout: Duration) -> Result<(StatusCode, Value), DetailedError> {
+        let host = host_of(&url);
+        tokio::time::timeout(
+            timeout,
+            self.request_json_detailed(
+                url,
+                Some(("application/x-www-form-urlencoded".into(), form.into_bytes())),
+                false,
+                None,
+                true,
+            ),
+        )
+        .await
+        .map_err(|_| DetailedError { error: Error::Timeout, kind: "timeout", host })?
+    }
+
     pub async fn post_body(&self,url:Url,content_type:String,body:Vec<u8>,timeout:Duration)->Result<(StatusCode,Value),Error>{
         self.post_body_with_options(url, content_type, body, timeout, None, true).await
     }
@@ -275,54 +630,218 @@ impl ZaloHttp {
         tokio::time::timeout(timeout,self.request_json(url,Some((content_type,body)),false,user_agent,send_origin)).await.map_err(|_|Error::Timeout)?
     }
 
-    async fn send_with_redirects(
+    pub async fn get_text_with_headers(
+        &self,
+        url: Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<(StatusCode, String), Error> {
+        let (status, bytes) = tokio::time::timeout(
+            timeout,
+            self.request_raw_detailed_with_headers(url, None, None, false, MAX_JSON, headers),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| e.error)?;
+        Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    pub async fn get_status_with_headers(
+        &self,
+        url: Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<StatusCode, Error> {
+        let reply = tokio::time::timeout(
+            timeout,
+            self.send_with_redirects_detailed(url, None, None, false, headers),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| e.error)?;
+        Ok(reply.status())
+    }
+
+    pub async fn get_json_with_headers(
+        &self,
+        url: Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<(StatusCode, Value), Error> {
+        tokio::time::timeout(
+            timeout,
+            self.request_json_detailed_with_headers(url, None, false, None, false, headers),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| e.error)
+    }
+
+    pub async fn post_form_with_headers(
+        &self,
+        url: Url,
+        form: String,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<(StatusCode, Value), Error> {
+        tokio::time::timeout(
+            timeout,
+            self.request_json_detailed_with_headers(
+                url,
+                Some(("application/x-www-form-urlencoded".into(), form.into_bytes())),
+                false,
+                None,
+                false,
+                headers,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| e.error)
+    }
+
+    async fn send_with_redirects_detailed(
         &self,
         mut url: Url,
         form: Option<(String, Vec<u8>)>,
         user_agent: Option<&str>,
         send_origin: bool,
-    ) -> Result<reqwest::Response, Error> {
+        extra_headers: &[(&str, &str)],
+    ) -> Result<reqwest::Response, DetailedError> {
+        let mut redirect_referer: Option<String> = None;
+        let initial_id_referer = extra_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("referer") && v.contains("id.zalo.me"));
         for hop in 0..=MAX_REDIRECTS {
-            self.endpoints.check(&url)?;
-            let client = self.request_client(&url).await?;
+            self.endpoints.check(&url).map_err(|e| detailed(e, e.kind_str(), &url))?;
+            let client = self.request_client_detailed(&url).await?;
             let mut request = if let Some((content_type, body)) = &form {
                 client.post(url.clone()).header(header::CONTENT_TYPE, content_type).body(body.clone())
             } else {
                 client.get(url.clone())
             };
             if let Some(agent) = user_agent {
-                let value = header::HeaderValue::from_str(agent).map_err(|_| Error::Client)?;
+                let value = header::HeaderValue::from_str(agent)
+                    .map_err(|_| detailed(Error::Client, Error::Client.kind_str(), &url))?;
                 request = request.header(header::USER_AGENT, value);
             }
-            if send_origin && !url.path().contains("/api/voicecall/") {
+            for &(k, v) in extra_headers {
+                if redirect_referer.is_some() && k.eq_ignore_ascii_case("referer") {
+                    continue;
+                }
+                let name = header::HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes())
+                    .map_err(|_| detailed(Error::Client, Error::Client.kind_str(), &url))?;
+                let val = header::HeaderValue::from_str(v)
+                    .map_err(|_| detailed(Error::Client, Error::Client.kind_str(), &url))?;
+                request = request.header(name, val);
+            }
+            if let Some(ref ref_val) = redirect_referer {
+                request = request.header(header::REFERER, ref_val.as_str());
+            }
+            if send_origin
+                && !url.path().contains("/api/voicecall/")
+                && !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("origin"))
+            {
                 request = request.header(header::ORIGIN, "https://chat.zalo.me");
             }
             if let Some(cookie) = &self.session_cookie {
                 request = request.header(header::COOKIE, cookie);
             }
-            let reply = request
-                .send()
-                .await
-                .map_err(|e| if e.is_timeout() { Error::Timeout } else { Error::Network })?;
+            let reply = request.send().await.map_err(|e| {
+                let kind = classify_reqwest_error(&e);
+                let error = if e.is_timeout() { Error::Timeout } else { Error::Network };
+                detailed(error, kind, &url)
+            })?;
+            self.record_set_cookies(&url, reply.headers());
             let status = reply.status();
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if form.is_some() {
-                    return Err(Error::BlockedUrl);
+                    return Err(detailed(Error::BlockedUrl, Error::BlockedUrl.kind_str(), &url));
                 }
                 let location = reply
                     .headers()
                     .get(header::LOCATION)
                     .and_then(|v| v.to_str().ok())
-                    .ok_or(Error::BlockedUrl)?;
+                    .ok_or_else(|| detailed(Error::BlockedUrl, Error::BlockedUrl.kind_str(), &url))?;
                 if hop == MAX_REDIRECTS {
-                    return Err(Error::RedirectLimit);
+                    return Err(detailed(Error::RedirectLimit, Error::RedirectLimit.kind_str(), &url));
                 }
-                url = url.join(location).map_err(|_| Error::BlockedUrl)?;
+                #[cfg(test)]
+                let is_id_hop = url.host_str().is_some_and(|h| h == "id.zalo.me")
+                    || initial_id_referer
+                    || (self.endpoints.loopback && url.path().starts_with("/account"));
+                #[cfg(not(test))]
+                let is_id_hop = url.host_str().is_some_and(|h| h == "id.zalo.me") || initial_id_referer;
+                if is_id_hop {
+                    redirect_referer = Some("https://id.zalo.me/".to_owned());
+                }
+                url = url
+                    .join(location)
+                    .map_err(|_| detailed(Error::BlockedUrl, Error::BlockedUrl.kind_str(), &url))?;
                 continue;
             }
             return Ok(reply);
         }
         unreachable!()
+    }
+
+    async fn send_with_redirects(
+        &self,
+        url: Url,
+        form: Option<(String, Vec<u8>)>,
+        user_agent: Option<&str>,
+        send_origin: bool,
+    ) -> Result<reqwest::Response, Error> {
+        self.send_with_redirects_detailed(url, form, user_agent, send_origin, &[])
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn request_raw_detailed_with_headers(
+        &self,
+        url: Url,
+        form: Option<(String, Vec<u8>)>,
+        user_agent: Option<&str>,
+        send_origin: bool,
+        max_bytes: usize,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(StatusCode, Vec<u8>), DetailedError> {
+        let mut reply = self
+            .send_with_redirects_detailed(url, form, user_agent, send_origin, extra_headers)
+            .await?;
+        let host = host_of(reply.url());
+        let status = reply.status();
+        if status != StatusCode::OK {
+            return Ok((status, Vec::new()));
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.chunk().await.map_err(|e| {
+            let kind = classify_reqwest_error(&e);
+            let error = if e.is_timeout() { Error::Timeout } else { Error::Network };
+            DetailedError { error, kind, host: host.clone() }
+        })? {
+            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+                return Err(DetailedError {
+                    error: Error::TooLarge,
+                    kind: Error::TooLarge.kind_str(),
+                    host,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((status, bytes))
+    }
+
+    async fn request_raw_detailed(
+        &self,
+        url: Url,
+        form: Option<(String, Vec<u8>)>,
+        user_agent: Option<&str>,
+        send_origin: bool,
+        max_bytes: usize,
+    ) -> Result<(StatusCode, Vec<u8>), DetailedError> {
+        self.request_raw_detailed_with_headers(url, form, user_agent, send_origin, max_bytes, &[]).await
     }
 
     async fn request_raw(
@@ -333,24 +852,9 @@ impl ZaloHttp {
         send_origin: bool,
         max_bytes: usize,
     ) -> Result<(StatusCode, Vec<u8>), Error> {
-        let mut reply = self.send_with_redirects(url, form, user_agent, send_origin).await?;
-        let status = reply.status();
-        if status != StatusCode::OK {
-            return Ok((status, Vec::new()));
-        }
-
-        let mut bytes = Vec::new();
-        while let Some(chunk) = reply
-            .chunk()
+        self.request_raw_detailed(url, form, user_agent, send_origin, max_bytes)
             .await
-            .map_err(|e| if e.is_timeout() { Error::Timeout } else { Error::Network })?
-        {
-            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
-                return Err(Error::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((status, bytes))
+            .map_err(|e| e.error)
     }
 
     async fn request_to_file(
@@ -420,14 +924,56 @@ impl ZaloHttp {
         Ok((status, written))
     }
 
-    async fn request_json(&self, url: Url, form: Option<(String,Vec<u8>)>, allow_empty: bool, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
-        let (status, bytes) = self.request_raw(url, form, user_agent, send_origin, MAX_JSON).await?;
-        if status != StatusCode::OK { return Ok((status, Value::Null)); }
+    async fn request_json_detailed_with_headers(
+        &self,
+        url: Url,
+        form: Option<(String, Vec<u8>)>,
+        allow_empty: bool,
+        user_agent: Option<&str>,
+        send_origin: bool,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(StatusCode, Value), DetailedError> {
+        let fallback_host = host_of(&url);
+        let (status, bytes) = self
+            .request_raw_detailed_with_headers(url, form, user_agent, send_origin, MAX_JSON, extra_headers)
+            .await?;
+        if status != StatusCode::OK {
+            return Ok((status, Value::Null));
+        }
         let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        if allow_empty && raw.iter().all(u8::is_ascii_whitespace) { return Ok((status, Value::Null)); }
-        let data = serde_json::from_slice::<Value>(raw).map_err(|_| Error::InvalidJson)?;
-        if !data.is_object() { return Err(Error::InvalidJson); }
+        if allow_empty && raw.iter().all(u8::is_ascii_whitespace) {
+            return Ok((status, Value::Null));
+        }
+        let data = serde_json::from_slice::<Value>(raw).map_err(|_| DetailedError {
+            error: Error::InvalidJson,
+            kind: Error::InvalidJson.kind_str(),
+            host: fallback_host.clone(),
+        })?;
+        if !data.is_object() {
+            return Err(DetailedError {
+                error: Error::InvalidJson,
+                kind: Error::InvalidJson.kind_str(),
+                host: fallback_host,
+            });
+        }
         Ok((status, data))
+    }
+
+    async fn request_json_detailed(
+        &self,
+        url: Url,
+        form: Option<(String, Vec<u8>)>,
+        allow_empty: bool,
+        user_agent: Option<&str>,
+        send_origin: bool,
+    ) -> Result<(StatusCode, Value), DetailedError> {
+        self.request_json_detailed_with_headers(url, form, allow_empty, user_agent, send_origin, &[]).await
+    }
+
+    async fn request_json(&self, url: Url, form: Option<(String,Vec<u8>)>, allow_empty: bool, user_agent: Option<&str>, send_origin: bool) -> Result<(StatusCode, Value), Error> {
+        self.request_json_detailed(url, form, allow_empty, user_agent, send_origin)
+            .await
+            .map_err(|e| e.error)
     }
 }
 
@@ -442,9 +988,9 @@ fn proxy_client(proxy:&str,agent:&str,jar:Arc<Jar>)->Result<Client,Error> {
         .build().map_err(|_|Error::Client)
 }
 
-pub(crate) async fn test_proxy(proxy:&str)->Value {
-    let started=std::time::Instant::now();
-    let client=match proxy_client(proxy,super::qr_login::WEB_USER_AGENT,Arc::new(Jar::default())) {
+pub(crate) async fn test_proxy(proxy: &str, user_agent: &str) -> Value {
+    let started = std::time::Instant::now();
+    let client = match proxy_client(proxy, user_agent, Arc::new(Jar::default())) {
         Ok(client)=>client,Err(_)=>return serde_json::json!({"ok":false,"error":"khong_tao_duoc_khach_proxy"}),
     };
     let result=tokio::time::timeout(Duration::from_secs(8),client.get(AUTH).send()).await;
@@ -648,5 +1194,211 @@ mod tests {
             http.get_json(endpoints.auth_url("/slow", ""), Duration::from_millis(30)).await,
             Err(Error::Timeout)
         );
+    }
+
+    #[tokio::test]
+    async fn get_json_detailed_classifies_connect_and_timeout_errors_without_leaking_query() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let endpoints = ZaloEndpoints::loopback_multi(dead_addr, &[]);
+        let http = ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap();
+        let det = http
+            .get_json_detailed(endpoints.auth_url("/api/test", "params=SECRET_PARAM"), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(det.error, Error::Network);
+        assert_eq!(det.kind, "connect");
+        assert_eq!(det.host, dead_addr.to_string());
+        assert!(!det.host.contains("SECRET_PARAM"));
+
+        let slow = FakeZalo::spawn(Router::new().route("/slow", get(|| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Json(json!({"ok": true}))
+        }))).await;
+        let slow_endpoints = ZaloEndpoints::loopback(slow.addr);
+        let slow_http = ZaloHttp::new(slow_endpoints.clone(), "fake-agent").unwrap();
+        let det = slow_http
+            .get_json_detailed(slow_endpoints.auth_url("/slow", ""), Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert_eq!(det.error, Error::Timeout);
+        assert_eq!(det.kind, "timeout");
+        assert_eq!(det.host, slow.addr.to_string());
+    }
+
+    #[test]
+    fn loopback_multi_routes_known_extra_host_and_falls_back_unknown_to_auth() {
+        let auth: std::net::SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let extra: std::net::SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let unknown: std::net::SocketAddr = "127.0.0.1:41003".parse().unwrap();
+        let endpoints = ZaloEndpoints::loopback_multi(auth, &[extra]);
+
+        let extra_url = endpoints.service_url(&format!("http://{extra}"), "/p").unwrap();
+        assert_eq!(extra_url.origin(), Url::parse(&format!("http://{extra}")).unwrap().origin());
+        assert_eq!(extra_url.path(), "/p");
+
+        let fallback_url = endpoints.service_url("https://tt-convers-wpa.chat.zalo.me", "/p").unwrap();
+        assert_eq!(fallback_url.origin(), Url::parse(&format!("http://{auth}")).unwrap().origin());
+        assert_eq!(fallback_url.path(), "/p");
+
+        assert_eq!(endpoints.server_url(&format!("http://{unknown}/p")), Err(Error::BlockedUrl));
+    }
+
+    #[test]
+    fn session_cookie_header_accepts_multiple_cookies_and_rejects_invalid() {
+        let mut http = ZaloHttp::new(ZaloEndpoints::default(), "fake-agent").unwrap();
+        assert!(http
+            .session_cookie_header("zpw_sek=fake-sek; zpsid=fake-sid; _zlang=vn")
+            .is_ok());
+        assert_eq!(
+            http.session_cookie.as_ref().and_then(|v| v.to_str().ok()),
+            Some("zpw_sek=fake-sek; zpsid=fake-sid; _zlang=vn")
+        );
+        assert!(http.session_cookie_header("ZPW.SEK_1-2=val1; zpsid=val2;").is_ok());
+        assert_eq!(http.session_cookie_header(""), Err(Error::Cookie));
+        assert_eq!(http.session_cookie_header("  ;  "), Err(Error::Cookie));
+        assert_eq!(
+            http.session_cookie_header("zpw_sek=abc\r\nX-Test: 1"),
+            Err(Error::Cookie)
+        );
+        assert_eq!(
+            http.session_cookie_header("zpw_sek=abc; zpsid=def\n"),
+            Err(Error::Cookie)
+        );
+        assert_eq!(
+            http.session_cookie_header("zpw_sek=abc; malformed"),
+            Err(Error::Cookie)
+        );
+        assert_eq!(http.session_cookie_header("=abc"), Err(Error::Cookie));
+        assert_eq!(http.session_cookie_header("zpw_sek="), Err(Error::Cookie));
+        assert_eq!(http.session_cookie_header("bad name=abc"), Err(Error::Cookie));
+    }
+
+    #[tokio::test]
+    async fn get_status_with_headers_sets_id_referer_captures_cookies_and_applies_within_endpoints() {
+        let foreign_hits = Arc::new(AtomicUsize::new(0));
+        let foreign = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/",
+                    get(|State(hits): State<Arc<AtomicUsize>>| async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({}))
+                    }),
+                )
+                .with_state(foreign_hits.clone()),
+        )
+        .await;
+
+        let seen_referers = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen_ref_clone = seen_referers.clone();
+        let chat = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/index.html",
+                    get(move |headers: HeaderMap| {
+                        let seen = seen_ref_clone.clone();
+                        async move {
+                            let refs: Vec<String> = headers
+                                .get_all(header::REFERER)
+                                .iter()
+                                .filter_map(|v| v.to_str().ok())
+                                .map(str::to_owned)
+                                .collect();
+                            seen.lock().unwrap().push(refs);
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .route(
+                    "/next",
+                    get(|headers: HeaderMap| async move {
+                        let cookie = headers
+                            .get(header::COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        Json(json!({
+                            "zpsid": cookie.contains("zpsid=fake-zpsid"),
+                            "zpw_sek": cookie.contains("zpw_sek=fake-sek"),
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let chat_index_url = format!("http://{}/index.html", chat.addr);
+        let id = FakeZalo::spawn(Router::new().route(
+            "/account/checksession",
+            get(move || {
+                let target = chat_index_url.clone();
+                async move {
+                    let mut headers = HeaderMap::new();
+                    headers.append(
+                        header::SET_COOKIE,
+                        "zpsid=fake-zpsid; Domain=.zalo.me; Path=/".parse().unwrap(),
+                    );
+                    headers.append(
+                        header::SET_COOKIE,
+                        "zpw_sek=fake-sek; Domain=.zalo.me; Path=/; Secure".parse().unwrap(),
+                    );
+                    headers.insert(header::LOCATION, target.parse().unwrap());
+                    (StatusCode::FOUND, headers)
+                }
+            }),
+        ))
+        .await;
+
+        let endpoints = ZaloEndpoints::loopback_multi(id.addr, &[chat.addr]);
+        let http = ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap();
+
+        let check_url = endpoints
+            .web_url(
+                &format!("http://{}", id.addr),
+                "/account/checksession",
+                "continue=https%3A%2F%2Fchat.zalo.me%2F",
+            )
+            .unwrap();
+        let status = http
+            .get_status_with_headers(
+                check_url,
+                &[("Referer", "https://id.zalo.me/login"), ("Accept", "text/html")],
+                TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            *seen_referers.lock().unwrap(),
+            vec![vec!["https://id.zalo.me/".to_owned()]]
+        );
+
+        let captured = http.captured_cookies();
+        assert_eq!(captured.get("zpsid").map(String::as_str), Some("fake-zpsid"));
+        assert_eq!(captured.get("zpw_sek").map(String::as_str), Some("fake-sek"));
+
+        let next_url = endpoints
+            .web_url(&format!("http://{}", chat.addr), "/next", "")
+            .unwrap();
+        http.apply_captured_cookies_to(&next_url);
+        assert_eq!(
+            http.get_json_with_headers(next_url, &[], TIMEOUT).await.unwrap().1,
+            json!({"zpsid": true, "zpw_sek": true})
+        );
+
+        let evil_url = Url::parse("https://evil.example/").unwrap();
+        http.apply_captured_cookies_to(&evil_url);
+        assert!(reqwest::cookie::CookieStore::cookies(&*http.jar, &evil_url).is_none());
+
+        let other_loopback = Url::parse("http://127.0.0.2/").unwrap();
+        http.apply_captured_cookies_to(&other_loopback);
+        assert!(reqwest::cookie::CookieStore::cookies(&*http.jar, &other_loopback).is_none());
+
+        // Cổng lạ trên cùng 127.0.0.1: jar theo RFC 6265 gộp theo host (bỏ qua cổng),
+        // nhưng mọi request tới foreign_url vẫn bị chặn bởi endpoints.check trước khi gửi.
+        let foreign_url = Url::parse(&format!("http://{}/", foreign.addr)).unwrap();
+        http.apply_captured_cookies_to(&foreign_url);
+        assert_eq!(http.get_json(foreign_url, TIMEOUT).await, Err(Error::BlockedUrl));
+        assert_eq!(foreign_hits.load(Ordering::Relaxed), 0);
     }
 }

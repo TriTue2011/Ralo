@@ -190,6 +190,10 @@ fn result(result: Result<Value, crate::calls::service::CallServiceError>) -> Res
             StatusCode::CONFLICT,
             Json(json!({"ok": false, "error": "upgrade_video_unsupported", "hint": "Zalo khong ho tro chuyen cuoc goi thoai sang video"})),
         ).into_response(),
+        Err(CallServiceError::Conflict(crate::zalo::chat::WEB_CALL_UNSUPPORTED_ERROR)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "error": crate::zalo::chat::WEB_CALL_UNSUPPORTED_ERROR, "hint": crate::zalo::chat::WEB_CALL_UNSUPPORTED_HINT})),
+        ).into_response(),
         Err(CallServiceError::Conflict(code)) => (
             StatusCode::CONFLICT,
             Json(json!({"ok": false, "error": code})),
@@ -207,6 +211,20 @@ fn result(result: Result<Value, crate::calls::service::CallServiceError>) -> Res
             error(status, &upstream_error.to_string())
         }
     }
+}
+
+pub(super) fn check_pc_session(
+    app: &App,
+    receive: &crate::receive::Receive,
+    caller: &str,
+    path: &str,
+) -> Result<(), Response> {
+    if let Err(err) = receive.calls.ensure_pc_session() {
+        let (status, code) = service_error_status_and_code(&err);
+        trace_rest_call(&app.zalo.trace, None, caller, path, status, Some(code), "");
+        return Err(result(Err(err)));
+    }
+    Ok(())
 }
 
 pub(super) async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -301,22 +319,149 @@ pub(super) async fn video_in(State(app): State<Arc<App>>, Path(id): Path<u32>, r
     }
     let bytes = match axum::body::to_bytes(request.into_body(), MAX_JPEG).await {
         Ok(b) => b,
-        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "khung_qua_lon"),
+        Err(_) => {
+            trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::PAYLOAD_TOO_LARGE, Some("khung_qua_lon"), &req_extra);
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "khung_qua_lon");
+        }
     };
-    let Some(receive) = app.zalo.receive() else { return error(StatusCode::CONFLICT, "chua_co_media"); };
+    let Some(receive) = app.zalo.receive() else {
+        trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::CONFLICT, Some("chua_co_media"), &req_extra);
+        return error(StatusCode::CONFLICT, "chua_co_media");
+    };
+    let log_id = existing_call_id(&receive, Some(id));
+    let extra = if log_id.is_none() { req_extra.as_str() } else { "" };
     match receive.calls.video_in(id, &bytes) {
-        Ok(()) => Json(json!({"ok":true,"call_id":id,"bytes":bytes.len()})).into_response(),
-        Err(FeedError::TooLarge) => error(StatusCode::PAYLOAD_TOO_LARGE, "khung_qua_lon"),
-        Err(FeedError::BadFrame) => error(StatusCode::BAD_REQUEST, "khung_khong_phai_jpeg"),
+        Ok(()) => {
+            if app.zalo.trace.should_log_video_in(id) {
+                trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::OK, None, extra);
+            }
+            Json(json!({"ok":true,"call_id":id,"bytes":bytes.len()})).into_response()
+        }
+        Err(FeedError::TooLarge) => {
+            trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::PAYLOAD_TOO_LARGE, Some("khung_qua_lon"), extra);
+            error(StatusCode::PAYLOAD_TOO_LARGE, "khung_qua_lon")
+        }
+        Err(FeedError::BadFrame) => {
+            trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::BAD_REQUEST, Some("khung_khong_phai_jpeg"), extra);
+            error(StatusCode::BAD_REQUEST, "khung_khong_phai_jpeg")
+        }
         Err(FeedError::TooFast) => error(StatusCode::TOO_MANY_REQUESTS, "khung_qua_nhanh"),
-        Err(FeedError::NoSource) => error(StatusCode::CONFLICT, "chua_co_media"),
+        Err(FeedError::NoSource) => {
+            trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::CONFLICT, Some("chua_co_media"), extra);
+            error(StatusCode::CONFLICT, "chua_co_media")
+        }
     }
+}
+
+fn safe_trace_token(raw: Option<&str>, max_len: usize) -> String {
+    let mut out = String::new();
+    if let Some(text) = raw {
+        for b in text.trim().bytes() {
+            if out.len() >= max_len {
+                break;
+            }
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                out.push(b as char);
+            } else if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    if trimmed.is_empty() { "-".to_owned() } else { trimmed.to_owned() }
+}
+
+pub(super) async fn client_trace(State(app): State<Arc<App>>, request: Request) -> Response {
+    if !super::authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let caller = caller_kind(&app, request.headers());
+    let body = match send::body(request).await {
+        Ok(body) => body,
+        Err(error) => return error,
+    };
+    let parsed_call_id: Option<u32> = body
+        .get("call_id")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse::<u64>().ok()))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    let target_id: u32 = app
+        .zalo
+        .receive()
+        .and_then(|r| existing_call_id(&r, parsed_call_id))
+        .unwrap_or(0);
+    let cam_stage = match body
+        .get("stage")
+        .or_else(|| body.get("cam_stage"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some(
+            s @ ("get_media_err"
+            | "get_media_fallback"
+            | "video_play_err"
+            | "video_no_frame"
+            | "canvas_encode_err"
+            | "canvas_fallback_dataurl"
+            | "post_err"
+            | "track_ended"
+            | "track_muted"
+            | "track_unmuted"
+            | "server_start_err"
+            | "first_frame_ok"
+            | "cam_stopped"),
+        ) => s,
+        _ => "other",
+    };
+    let err_name = safe_trace_token(body["error_name"].as_str(), 40);
+    let mut parts = vec![
+        format!("caller={caller}"),
+        format!("cam_stage={cam_stage}"),
+        format!("err_name={err_name}"),
+    ];
+    if let Some(status) = body.get("http_status").and_then(Value::as_u64).filter(|&n| n <= 999) {
+        parts.push(format!("http_status={status}"));
+    }
+    if let Some(w) = body.get("video_w").and_then(Value::as_u64).filter(|&n| n <= 16384) {
+        parts.push(format!("video_w={w}"));
+    }
+    if let Some(h) = body.get("video_h").and_then(Value::as_u64).filter(|&n| n <= 16384) {
+        parts.push(format!("video_h={h}"));
+    }
+    if let Some(rs) = body.get("ready_state").and_then(Value::as_u64).filter(|&n| n <= 4) {
+        parts.push(format!("ready_state={rs}"));
+    }
+    if let Some(fs) = body.get("frames_sent").and_then(Value::as_u64) {
+        parts.push(format!("frames_sent={fs}"));
+    }
+    if let Some(secure) = body
+        .get("secure_ctx")
+        .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0)))
+    {
+        parts.push(format!("secure_ctx={}", if secure { 1 } else { 0 }));
+    }
+    let desktop = safe_trace_token(body["desktop"].as_str(), 16);
+    if desktop != "-" {
+        parts.push(format!("desktop={desktop}"));
+    }
+    let encode_mode = safe_trace_token(body["encode_mode"].as_str(), 16);
+    if encode_mode != "-" {
+        parts.push(format!("encode_mode={encode_mode}"));
+    }
+    let cam_detail = safe_trace_token(body["detail"].as_str(), 40);
+    if cam_detail != "-" {
+        parts.push(format!("cam_detail={cam_detail}"));
+    }
+    let detail = parts.join(" ");
+    app.zalo.trace.note(target_id, "client_cam", &detail);
+    Json(json!({"ok": true})).into_response()
 }
 
 pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Response {
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
     let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
+    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
     let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     if let Some(kind) = body.get("type").filter(|value| !value.is_null()).and_then(Value::as_str) {
         if !matches!(kind, "user"|"video"|"group") {
@@ -380,6 +525,7 @@ pub(super) async fn answer(State(app): State<Arc<App>>, request: Request) -> Res
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
     let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
+    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
     let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
     let existing = existing_call_id(&receive, call_id);
@@ -459,6 +605,7 @@ pub(super) async fn reject(State(app): State<Arc<App>>, request: Request) -> Res
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
     let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
+    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
     let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
     let existing = existing_call_id(&receive, call_id);
@@ -482,6 +629,7 @@ pub(super) async fn end(State(app): State<Arc<App>>, request: Request) -> Respon
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
     let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
+    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
     let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
     let existing = existing_call_id(&receive, call_id);
@@ -510,6 +658,7 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
     let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
+    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
     let mut body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
     let existing = existing_call_id(&receive, call_id);
@@ -705,6 +854,7 @@ pub(super) async fn say(State(app): State<Arc<App>>, request: Request) -> Respon
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
     let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
+    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
     if request.headers().get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<usize>().ok()).is_some_and(|size| size > 8 * 1024 * 1024 + 4096) {
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::PAYLOAD_TOO_LARGE, Some("am_thanh_qua_lon"), "");
         return error(StatusCode::PAYLOAD_TOO_LARGE, "am_thanh_qua_lon");

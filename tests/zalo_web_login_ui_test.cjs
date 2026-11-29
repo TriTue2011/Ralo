@@ -174,6 +174,7 @@ function makeSandbox(opts = {}) {
     navigator: {
       mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) },
       clipboard: { writeText: async () => {} },
+      ...(typeof opts.userAgent === "string" ? { userAgent: opts.userAgent } : {}),
     },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
@@ -363,5 +364,238 @@ describe("Zalo Web/PC QR login UI clarifications and client flows", () => {
     statusPayload = { ...statusPayload, login: true, uid: "222", phonenum: "0900000002", client: "pc" };
     const accPcEl = await hook.setAccount();
     assert.ok(collectText(accPcEl).includes("0900000002 · 222 · PC"), "expected PC client label in setAccount()");
+  });
+
+  it("sends user_agent for web QR (not pc) with Firefox/macOS navigator.userAgent", async () => {
+    const firefoxMacUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0";
+    const qrPosts = [];
+    const { hook, intervals } = loadZaloApp({
+      userAgent: firefoxMacUa,
+      fetch: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith("/api/app/status")) return { ok: true, status: 200, json: async () => ({ logged_in: true, desktop: "" }) };
+        if (u.startsWith("/api/status")) return { ok: true, status: 200, json: async () => ({ login: false, sync: "stopped", ctrl: "stopped", ws: { state: "idle", active: false } }) };
+        if (u.startsWith("/api/accounts")) return { ok: true, status: 200, json: async () => ({ accounts: [] }) };
+        if (u.startsWith("/api/qr/new")) {
+          qrPosts.push({ url: u, method: init.method || "GET", body: JSON.parse(init.body) });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (u.startsWith("/api/qr/status")) return { ok: true, status: 200, json: async () => ({ state: "waiting", countdown: 90 }) };
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    await hook.boot();
+    await flushMicrotasks(20);
+    qrPosts.length = 0;
+
+    hook.startQr("web");
+    await flushMicrotasks();
+    assert.equal(qrPosts.length, 1);
+    assert.deepEqual(qrPosts[0].body, { client: "web", user_agent: firefoxMacUa });
+    if (hook.S.qrT && intervals.has(hook.S.qrT)) intervals.get(hook.S.qrT).cleared = true;
+
+    qrPosts.length = 0;
+    hook.startQr("pc");
+    await flushMicrotasks();
+    assert.equal(qrPosts.length, 1);
+    assert.deepEqual(qrPosts[0].body, { client: "pc" });
+    assert.equal("user_agent" in qrPosts[0].body, false);
+    if (hook.S.qrT && intervals.has(hook.S.qrT)) intervals.get(hook.S.qrT).cleared = true;
+
+    qrPosts.length = 0;
+    const accsEl = await hook.setAccounts();
+    findById(accsEl, "acc-add-web").click();
+    await flushMicrotasks();
+    assert.equal(qrPosts.length, 1);
+    assert.deepEqual(qrPosts[0].body, { client: "web", add: true, user_agent: firefoxMacUa });
+
+    qrPosts.length = 0;
+    findById(accsEl, "acc-add-pc").click();
+    await flushMicrotasks();
+    assert.equal(qrPosts.length, 1);
+    assert.deepEqual(qrPosts[0].body, { client: "pc", add: true });
+    assert.equal("user_agent" in qrPosts[0].body, false);
+  });
+
+  it("normalizes macOS WKWebView userAgent for web QR in startQr and #acc-add-web", async () => {
+    const wkUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+    const expectedUa = `${wkUa} Version/15.7 Safari/605.1.15`;
+    const qrPosts = [];
+    const { hook, intervals } = loadZaloApp({
+      userAgent: wkUa,
+      fetch: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith("/api/app/status")) return { ok: true, status: 200, json: async () => ({ logged_in: true, desktop: "" }) };
+        if (u.startsWith("/api/status")) return { ok: true, status: 200, json: async () => ({ login: false, sync: "stopped", ctrl: "stopped", ws: { state: "idle", active: false } }) };
+        if (u.startsWith("/api/accounts")) return { ok: true, status: 200, json: async () => ({ accounts: [] }) };
+        if (u.startsWith("/api/qr/new")) {
+          qrPosts.push({ url: u, method: init.method || "GET", body: JSON.parse(init.body) });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (u.startsWith("/api/qr/status")) return { ok: true, status: 200, json: async () => ({ state: "waiting", countdown: 90 }) };
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    await hook.boot();
+    await flushMicrotasks(20);
+    qrPosts.length = 0;
+
+    hook.startQr("web");
+    await flushMicrotasks();
+    assert.equal(qrPosts.length, 1);
+    assert.deepEqual(qrPosts[0].body, { client: "web", user_agent: expectedUa });
+    if (hook.S.qrT && intervals.has(hook.S.qrT)) intervals.get(hook.S.qrT).cleared = true;
+
+    qrPosts.length = 0;
+    const accsEl = await hook.setAccounts();
+    findById(accsEl, "acc-add-web").click();
+    await flushMicrotasks();
+    assert.equal(qrPosts.length, 1);
+    assert.deepEqual(qrPosts[0].body, { client: "web", add: true, user_agent: expectedUa });
+  });
+
+  it("hook.webQrUserAgent preserves standard browsers and maps WKWebView macOS versions", () => {
+    const { hook } = loadZaloApp();
+    const chromeMac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
+    const safariMac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+    const firefoxLinux = "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0";
+    const wkMac14 = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+    const wkMac15 = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_3) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+    const wkWithVer = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.0";
+    const wkIos = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+
+    assert.equal(hook.webQrUserAgent(""), "");
+    assert.equal(hook.webQrUserAgent("   "), "");
+    assert.equal(hook.webQrUserAgent(chromeMac), chromeMac);
+    assert.equal(hook.webQrUserAgent(safariMac), safariMac);
+    assert.equal(hook.webQrUserAgent(firefoxLinux), firefoxLinux);
+    assert.equal(hook.webQrUserAgent(wkMac14), `${wkMac14} Version/17.7 Safari/605.1.15`);
+    assert.equal(hook.webQrUserAgent(wkMac15), `${wkMac15} Version/18.3 Safari/605.1.15`);
+    assert.equal(hook.webQrUserAgent(wkWithVer), `${wkWithVer} Safari/605.1.15`);
+    assert.equal(hook.webQrUserAgent(wkIos), wkIos);
+  });
+
+  it("Web session hides/blocks calls across thread, info, contactMenu, startCall, callsPage, and setAccount", async () => {
+    const callPosts = [];
+    const statusPayload = {
+      login: true,
+      uid: "111",
+      phonenum: "0900000001",
+      client: "web",
+      sync: "running",
+      ctrl: "running",
+      ws: { state: "open", active: true },
+      engine: { ready: true, attached: false, detail: "Sẵn sàng" },
+    };
+
+    const { hook, getEl, sandbox } = loadZaloApp({
+      fetch: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith("/api/app/status")) return { ok: true, status: 200, json: async () => ({ logged_in: true, desktop: "" }) };
+        if (u.startsWith("/api/status")) return { ok: true, status: 200, json: async () => statusPayload };
+        if (u.startsWith("/api/call/request")) {
+          callPosts.push({ url: u, method: init.method || "GET", body: init.body });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    hook.S.status = statusPayload;
+    const row = { id: "u1", type: "user", name: "An" };
+
+    // 1. openThread -> #btn-call and #btn-video hidden, disabled, with Web tooltip
+    hook.openThread(row);
+    assert.equal(getEl("btn-call").hidden, true);
+    assert.equal(getEl("btn-call").disabled, true);
+    assert.equal(getEl("btn-call").title, "Gọi điện cần đăng nhập kiểu PC");
+    assert.equal(getEl("btn-video").hidden, true);
+    assert.equal(getEl("btn-video").disabled, true);
+    assert.equal(getEl("btn-video").title, "Gọi điện cần đăng nhập kiểu PC");
+
+    // 2. renderInfo -> no "Gọi thoại" or "Gọi video" buttons
+    hook.renderInfo(row);
+    const infoText = collectText(getEl("info"));
+    assert.equal(infoText.includes("Gọi thoại"), false, "Web session renderInfo must hide Gọi thoại");
+    assert.equal(infoText.includes("Gọi video"), false, "Web session renderInfo must hide Gọi video");
+
+    // 3. contactMenu -> no "Gọi thoại" or "Gọi video" menuitems
+    sandbox.document.body.children = [];
+    const anchor = sandbox.document.createElement("button");
+    anchor.getBoundingClientRect = () => ({ left: 0, right: 20, bottom: 20, top: 0 });
+    hook.contactMenu(anchor, row);
+    const menuText = collectText(sandbox.document.body);
+    assert.equal(menuText.includes("Gọi thoại"), false, "Web session contactMenu must hide Gọi thoại");
+    assert.equal(menuText.includes("Gọi video"), false, "Web session contactMenu must hide Gọi video");
+    assert.ok(menuText.includes("Nhắn tin"), "Web session contactMenu still shows Nhắn tin");
+
+    // 4. startCall(false) -> no POST /api/call/request, toast shows Web call tooltip
+    await hook.startCall(false);
+    assert.equal(callPosts.length, 0, "Web session startCall must not call POST /api/call/request");
+    assert.ok(getEl("toast").textContent.includes("Gọi điện cần đăng nhập kiểu PC"));
+
+    // 5. renderCallsPage() -> shows PC requirement note and "Nhận trên ĐT/PC" pill
+    hook.S.calls.calls = [{ call_id: "501", thread_id: "u1", peer: "An", type: "user", status: "ended", detail: "web_incoming_only", started_at: 1700000000, ended_at: 1700000000 }];
+    hook.renderCallsPage();
+    const callsText = collectText(getEl("calls-page"));
+    assert.ok(callsText.includes("Gọi điện cần đăng nhập kiểu PC"));
+    assert.ok(callsText.includes("Nhận trên ĐT/PC"));
+
+    // 6. setAccount() -> shows " · Web" and "Gọi điện cần đăng nhập kiểu PC"
+    const accWebEl = await hook.setAccount();
+    const accWebText = collectText(accWebEl);
+    assert.ok(accWebText.includes(" · Web"), "expected ' · Web' in setAccount()");
+    assert.ok(accWebText.includes("Gọi điện cần đăng nhập kiểu PC"), "expected Web call note in setAccount()");
+  });
+
+  it("PC session keeps call buttons, info actions, contactMenu items, and shows · PC in setAccount", async () => {
+    const statusPayload = {
+      login: true,
+      uid: "222",
+      phonenum: "0900000002",
+      client: "pc",
+      sync: "running",
+      ctrl: "running",
+      ws: { state: "open", active: true },
+      engine: { ready: true, attached: false, detail: "Sẵn sàng" },
+    };
+
+    const { hook, getEl, sandbox } = loadZaloApp({
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.startsWith("/api/app/status")) return { ok: true, status: 200, json: async () => ({ logged_in: true, desktop: "" }) };
+        if (u.startsWith("/api/status")) return { ok: true, status: 200, json: async () => statusPayload };
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    hook.S.status = statusPayload;
+    const row = { id: "u1", type: "user", name: "An" };
+
+    hook.openThread(row);
+    assert.equal(getEl("btn-call").hidden, false);
+    assert.equal(getEl("btn-call").disabled, false);
+    assert.equal(getEl("btn-call").title, "Gọi thoại");
+    assert.equal(getEl("btn-video").hidden, false);
+    assert.equal(getEl("btn-video").disabled, false);
+    assert.equal(getEl("btn-video").title, "Gọi video");
+
+    hook.renderInfo(row);
+    const infoText = collectText(getEl("info"));
+    assert.ok(infoText.includes("Gọi thoại"), "PC session renderInfo must show Gọi thoại");
+    assert.ok(infoText.includes("Gọi video"), "PC session renderInfo must show Gọi video");
+
+    sandbox.document.body.children = [];
+    const anchor = sandbox.document.createElement("button");
+    anchor.getBoundingClientRect = () => ({ left: 0, right: 20, bottom: 20, top: 0 });
+    hook.contactMenu(anchor, row);
+    const menuText = collectText(sandbox.document.body);
+    assert.ok(menuText.includes("Gọi thoại"), "PC session contactMenu must show Gọi thoại");
+    assert.ok(menuText.includes("Gọi video"), "PC session contactMenu must show Gọi video");
+
+    const accPcEl = await hook.setAccount();
+    assert.ok(collectText(accPcEl).includes(" · PC"), "expected ' · PC' in setAccount()");
   });
 });

@@ -64,7 +64,15 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
     let mut selector = query_account(request.uri());
     let raw_audio = path.starts_with("/api/call/audio/in/") || path.starts_with("/api/call/video/in/");
     let is_multipart_route = path.ends_with("/sendfile") || path.ends_with("/sendvoice")
-        || path == "/api/call/say" || path == "/api/settings/wallpapers/upload";
+        || path == "/api/call/say" || path == "/api/settings/wallpapers/upload"
+        || matches!(
+            path,
+            "/api/svc/change_account_avatar"
+                | "/api/svc/change_group_avatar"
+                | "/api/svc/upload_attachment"
+                | "/api/svc/upload_product_photo"
+                | "/api/svc/upload_backup_chunk"
+        );
     let multipart = is_multipart_route && request.headers().get("content-type").and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.as_bytes().get(..10).is_some_and(|p| p.eq_ignore_ascii_case(b"multipart/")));
     if request.method() == "POST" && !raw_audio && !multipart {

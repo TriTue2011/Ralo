@@ -56,9 +56,28 @@ fn is_placeholder_sender_name(s: &str) -> bool {
     matches!(s.trim(), "" | "Thành viên nhóm" | "Người lạ")
 }
 
+pub(crate) fn is_phone_local_media_ref(s: &str) -> bool {
+    let t = s.trim();
+    let starts_ascii = |prefix: &str| {
+        t.get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    };
+    if starts_ascii("content://") || starts_ascii("file://") {
+        return true;
+    }
+    const ANDROID_PREFIXES: [&str; 5] = [
+        "/storage/",
+        "/sdcard/",
+        "/mnt/sdcard/",
+        "/data/user/",
+        "/data/data/",
+    ];
+    ANDROID_PREFIXES.iter().any(|p| t.starts_with(p))
+}
+
 fn is_placeholder_media_text(s: &str) -> bool {
     let t = s.trim();
-    if t.is_empty() || t == "sendBubbleMessage" {
+    if t.is_empty() || t == "sendBubbleMessage" || is_phone_local_media_ref(t) {
         return true;
     }
     const PREFIXES: [&str; 6] = [
@@ -188,6 +207,7 @@ fn has_enrichable_fields(message: &Value) -> bool {
     });
     has_str("file_url")
         || has_str("thumb_url")
+        || message["e2ee"] == true
         || has_obj("sticker")
         || message.get("mentions").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
         || has_obj("reply_to")
@@ -222,6 +242,7 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
     let new_extra = message.get("raw").and_then(|r| r.get("extraData")).filter(|v| !v.is_null() && v.as_str() != Some(""));
     let new_prop = message.get("raw").and_then(|r| r.get("propertyExt")).filter(|v| !v.is_null() && v.as_str() != Some(""));
     let mut changed = false;
+    let old_has_media_url = !text(&old_json["file_url"]).is_empty() || !text(&old_json["thumb_url"]).is_empty();
     let mut got_media_url = false;
     if has_file_url && old_json.get("file_url").and_then(Value::as_str).unwrap_or("").is_empty() {
         old_json["file_url"] = message["file_url"].clone();
@@ -235,14 +256,42 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
     }
     if got_media_url && let Some(obj) = old_json.as_object_mut() {
         obj.remove("local_only");
+        obj.remove("e2ee");
     }
-
-    for key in ["file_name", "file_ext"] {
-        let new_v = text(&message[key]);
-        if !new_v.is_empty() && text(&old_json[key]).is_empty() {
-            old_json[key] = json!(new_v);
+    if !old_has_media_url && !got_media_url && message["e2ee"] == true {
+        if old_json["e2ee"] != true {
+            old_json["e2ee"] = json!(true);
             changed = true;
         }
+        if let Some(obj) = old_json.as_object_mut()
+            && obj.remove("local_only").is_some()
+        {
+            changed = true;
+        }
+        let old_txt = text(&old_json["text"]);
+        let new_txt = text(&message["text"]);
+        if is_placeholder_media_text(&old_txt) && !new_txt.is_empty() {
+            old_json["text"] = message["text"].clone();
+            changed = true;
+        }
+    }
+
+    let old_fn = text(&old_json["file_name"]);
+    let new_fn = text(&message["file_name"]);
+    if !new_fn.is_empty()
+        && !is_phone_local_media_ref(&new_fn)
+        && (old_fn.is_empty() || is_phone_local_media_ref(&old_fn))
+    {
+        old_json["file_name"] = json!(new_fn);
+        changed = true;
+    } else if got_media_url && is_phone_local_media_ref(&old_fn) {
+        old_json["file_name"] = json!("");
+        changed = true;
+    }
+    let new_ext = text(&message["file_ext"]);
+    if !new_ext.is_empty() && text(&old_json["file_ext"]).is_empty() {
+        old_json["file_ext"] = json!(new_ext);
+        changed = true;
     }
     for key in ["file_size", "file_checksum", "f_type"] {
         if let Some(v) = message.get(key).filter(|v| !v.is_null() && v.as_str() != Some(""))
@@ -362,6 +411,25 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                     if merge_missing_keys(old_c_obj, new_c_obj, Some(CONTENT_KEYS)) {
                         changed = true;
                     }
+                    for k in ["title", "description", "msg"] {
+                        if old_c_obj
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .is_some_and(is_phone_local_media_ref)
+                        {
+                            let repl = new_c_obj
+                                .get(k)
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty() && !is_phone_local_media_ref(s));
+                            if let Some(v) = repl {
+                                old_c_obj.insert(k.to_string(), json!(v));
+                                changed = true;
+                            } else if got_media_url {
+                                old_c_obj.insert(k.to_string(), json!(""));
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             } else {
                 let old_is_replaceable = match raw_obj.get("content") {
@@ -460,12 +528,21 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
     let old_t = text(&old_json["text"]);
     let new_t = text(&message["text"]);
     if !new_t.is_empty()
+        && !(old_has_media_url && message["e2ee"] == true && !has_file_url && !has_thumb_url)
         && (is_placeholder_media_text(&old_t)
             || (old_json["kind"] == "sticker" && old_t.trim_start().starts_with('{')))
         && (!is_placeholder_media_text(&new_t) || old_t.is_empty())
     {
         old_json["text"] = json!(new_t);
         changed = true;
+    } else if is_phone_local_media_ref(&old_t) && old_json["kind"].as_str() != Some("text") {
+        if !new_t.is_empty() && !is_phone_local_media_ref(&new_t) {
+            old_json["text"] = json!(new_t);
+            changed = true;
+        } else if got_media_url {
+            old_json["text"] = json!("");
+            changed = true;
+        }
     }
 
     if message.get("call_record").is_some_and(Value::is_object)
@@ -616,6 +693,22 @@ fn collect_dedup_candidates(message: &Value) -> DedupCandidates {
 pub struct Store { conn: Mutex<Connection>, path: PathBuf, uid: String, dir: PathBuf, contacts: Mutex<Option<Arc<ContactBook>>> }
 
 const RETENTION_NUMBERS: [(&str,u64);8] = [("messages_days",3650),("max_per_thread",500000),("files_days",3650),("sync_days",365),("stream_ttl_s",86400),("max_cache_mb",1_048_576),("keep_user_days",3650),("keep_group_days",3650)];
+
+#[derive(Debug, Clone)]
+pub enum RecordOutcome {
+    Inserted,
+    Enriched(Value),
+    Duplicate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoorMessageRef {
+    pub thread_type: String,
+    pub thread_id: String,
+    pub msg_id: String,
+    pub global_msg_id: String,
+    pub kind: String,
+}
 
 impl Store {
     pub fn set_contacts(&self, book: Arc<ContactBook>) { *self.contacts.lock().unwrap() = Some(book); }
@@ -823,6 +916,10 @@ impl Store {
     }
 
     pub fn record(&self, kind: &str, thread: &str, message: &Value) -> Result<bool, Error> {
+        Ok(matches!(self.record_with_outcome(kind, thread, message)?, RecordOutcome::Inserted))
+    }
+
+    pub fn record_with_outcome(&self, kind: &str, thread: &str, message: &Value) -> Result<RecordOutcome, Error> {
         let raw = serde_json::to_string(message).map_err(|_| Error::Database)?;
         if raw.len() > MAX_MESSAGE { return Err(Error::TooLarge); }
         let settings = self.retention();
@@ -874,6 +971,7 @@ impl Store {
             )?;
             (n, key)
         };
+        let mut enriched_value: Option<Value> = None;
         if inserted == 0 && has_enrichable_fields(message) {
             let old_raw: Option<String> = tx.query_row(
                 "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",
@@ -886,7 +984,7 @@ impl Store {
                 && let Ok(updated_raw) = serde_json::to_string(&old_json)
                 && updated_raw.len() <= MAX_MESSAGE
             {
-                let _ = tx.execute(
+                let updated_rows = tx.execute(
                     "UPDATE messages SET msg_type=?, content=?, global_msg_id=CASE WHEN global_msg_id='' THEN ? ELSE global_msg_id END, raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
                     params![
                         first(&old_json, &["msg_type", "kind"]),
@@ -897,7 +995,10 @@ impl Store {
                         thread,
                         &target_key,
                     ],
-                );
+                )?;
+                if updated_rows > 0 {
+                    enriched_value = Some(crate::ingress::heal(&old_json, &self.uid));
+                }
             }
         }
         if inserted > 0 && max > 0 && !exempt {
@@ -911,7 +1012,121 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(inserted > 0)
+        if inserted > 0 {
+            Ok(RecordOutcome::Inserted)
+        } else if let Some(val) = enriched_value {
+            Ok(RecordOutcome::Enriched(val))
+        } else {
+            Ok(RecordOutcome::Duplicate)
+        }
+    }
+
+    pub fn has_message_id(&self, kind: &str, thread: &str, msg_id: &str) -> Result<bool, Error> {
+        let mid = msg_id.trim();
+        if mid.is_empty() || mid == "0" {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let found: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=?))",
+            params![kind, thread, mid, mid],
+            |r| r.get(0),
+        )?;
+        Ok(found)
+    }
+
+    const POOR_MESSAGE_WHERE: &'static str = "COALESCE(json_extract(raw_json, '$.recalled'), 0) != 1 \
+       AND ( \
+         ( \
+           (msg_type IN ('sticker','chat.sticker') OR json_extract(raw_json,'$.kind')='sticker' OR json_extract(raw_json,'$.raw.msgType')='chat.sticker') \
+           AND COALESCE(CAST(json_extract(raw_json,'$.sticker.id') AS TEXT),'')='' \
+         ) \
+         OR ( \
+           (msg_type IN ('photo','video','voice','file','chat.photo','chat.video.msg','chat.voice','share.file','chat.gif') OR json_extract(raw_json,'$.kind') IN ('photo','video','voice','file')) \
+           AND COALESCE(json_extract(raw_json,'$.file_url'),'')='' \
+           AND COALESCE(json_extract(raw_json,'$.thumb_url'),'')='' \
+           AND COALESCE(json_extract(raw_json,'$.e2ee'),0)!=1 \
+         ) \
+       )";
+
+    fn map_poor_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PoorMessageRef> {
+        let thread_type: String = r.get(0)?;
+        let thread_id: String = r.get(1)?;
+        let msg_id: String = r.get(2)?;
+        let global_msg_id: String = r.get(3)?;
+        let msg_type: String = r.get(4)?;
+        let raw_kind: String = r.get(5)?;
+        let kind = if !raw_kind.trim().is_empty() {
+            raw_kind
+        } else {
+            match msg_type.as_str() {
+                "sticker" | "chat.sticker" => "sticker".to_owned(),
+                "photo" | "chat.photo" | "chat.gif" => "photo".to_owned(),
+                "video" | "chat.video.msg" => "video".to_owned(),
+                "voice" | "chat.voice" => "voice".to_owned(),
+                "file" | "share.file" => "file".to_owned(),
+                other => other.to_owned(),
+            }
+        };
+        Ok(PoorMessageRef {
+            thread_type,
+            thread_id,
+            msg_id,
+            global_msg_id,
+            kind,
+        })
+    }
+
+    pub fn find_poor_messages(&self, limit: usize) -> Result<Vec<PoorMessageRef>, Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64: i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT thread_type, thread_id, msg_id, global_msg_id, msg_type, CAST(COALESCE(json_extract(raw_json, '$.kind'), '') AS TEXT) \
+             FROM messages \
+             WHERE {} \
+             ORDER BY ts DESC, rowid DESC LIMIT ?",
+            Self::POOR_MESSAGE_WHERE
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![limit_i64], Self::map_poor_message_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn find_poor_group_messages(
+        &self,
+        limit: usize,
+        per_group_cap: usize,
+    ) -> Result<Vec<PoorMessageRef>, Error> {
+        if limit == 0 || per_group_cap == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64: i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let cap_i64: i64 = i64::try_from(per_group_cap).unwrap_or(i64::MAX);
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT thread_type, thread_id, msg_id, global_msg_id, msg_type, raw_kind \
+             FROM ( \
+               SELECT thread_type, thread_id, msg_id, global_msg_id, msg_type, \
+                      CAST(COALESCE(json_extract(raw_json, '$.kind'), '') AS TEXT) AS raw_kind, \
+                      ts, rowid AS rid, \
+                      ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ts DESC, rowid DESC) AS rn \
+               FROM messages \
+               WHERE thread_type = 'group' AND ({}) \
+             ) \
+             WHERE rn <= ? \
+             ORDER BY ts DESC, rid DESC LIMIT ?",
+            Self::POOR_MESSAGE_WHERE
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![cap_i64, limit_i64], Self::map_poor_message_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn history(&self, kind: &str, thread: &str, count: usize, offset: usize, after: Option<f64>) -> Result<(Vec<Value>,bool), Error> {
@@ -3026,6 +3241,461 @@ mod tests {
             store.unread_threads().unwrap(),
             vec![("user".into(), "peer-unread".into())]
         );
+    }
+
+    #[test]
+    fn duplicate_merge_handles_e2ee_flag_and_media_urls() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        // 1) Tin cũ thiếu URL được bổ sung e2ee: true + text E2EE, đồng thời bỏ local_only.
+        let old_missing_url = json!({
+            "id": "m-e2ee-1",
+            "global_msg_id": "g-e2ee-1",
+            "sender_id": "peer-1",
+            "kind": "photo",
+            "text": "[Hình ảnh]",
+            "local_only": true,
+            "time": 100.0,
+            "raw": {"msgId": "m-e2ee-1", "globalMsgId": "g-e2ee-1", "msgType": "chat.photo"}
+        });
+        assert!(store.record("user", "peer-1", &old_missing_url).unwrap());
+
+        let incoming_e2ee = json!({
+            "id": "m-e2ee-1",
+            "global_msg_id": "g-e2ee-1",
+            "sender_id": "peer-1",
+            "kind": "photo",
+            "text": crate::ingress::E2EE_PHOTO_TEXT,
+            "e2ee": true,
+            "time": 100.0,
+            "raw": {"msgId": "m-e2ee-1", "globalMsgId": "g-e2ee-1", "msgType": "chat.photo", "isE2EE": 1}
+        });
+        assert!(!store.record("user", "peer-1", &incoming_e2ee).unwrap());
+
+        let (hist1, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert_eq!(hist1.len(), 1);
+        assert_eq!(hist1[0]["e2ee"], true);
+        assert!(hist1[0].get("local_only").is_none());
+        assert_eq!(hist1[0]["text"], crate::ingress::E2EE_PHOTO_TEXT);
+
+        // 2) Tin cũ đã có file_url KHÔNG bị ghi đè e2ee: true (và không bị ghi đè text).
+        let old_with_url = json!({
+            "id": "m-e2ee-2",
+            "global_msg_id": "g-e2ee-2",
+            "sender_id": "peer-2",
+            "kind": "photo",
+            "text": "",
+            "file_url": "https://cdn.example/already.jpg",
+            "time": 200.0,
+            "raw": {"msgId": "m-e2ee-2", "globalMsgId": "g-e2ee-2", "msgType": "chat.photo"}
+        });
+        assert!(store.record("user", "peer-2", &old_with_url).unwrap());
+
+        let incoming_e2ee_dup = json!({
+            "id": "m-e2ee-2",
+            "global_msg_id": "g-e2ee-2",
+            "sender_id": "peer-2",
+            "kind": "photo",
+            "text": crate::ingress::E2EE_PHOTO_TEXT,
+            "e2ee": true,
+            "time": 200.0,
+            "raw": {"msgId": "m-e2ee-2", "globalMsgId": "g-e2ee-2", "msgType": "chat.photo", "isE2EE": 1}
+        });
+        assert!(!store.record("user", "peer-2", &incoming_e2ee_dup).unwrap());
+
+        let (hist2, _) = store.history("user", "peer-2", 10, 0, None).unwrap();
+        assert_eq!(hist2.len(), 1);
+        assert_eq!(hist2[0]["file_url"], "https://cdn.example/already.jpg");
+        assert!(hist2[0].get("e2ee").is_none());
+        assert_eq!(hist2[0]["text"], "");
+
+        // 3) Tin cũ có e2ee: true sau đó nhận bản mới có file_url -> xoá e2ee.
+        let old_e2ee = json!({
+            "id": "m-e2ee-3",
+            "global_msg_id": "g-e2ee-3",
+            "sender_id": "peer-3",
+            "kind": "photo",
+            "text": crate::ingress::E2EE_PHOTO_TEXT,
+            "e2ee": true,
+            "time": 300.0,
+            "raw": {"msgId": "m-e2ee-3", "globalMsgId": "g-e2ee-3", "msgType": "chat.photo", "isE2EE": 1}
+        });
+        assert!(store.record("user", "peer-3", &old_e2ee).unwrap());
+
+        let incoming_with_url = json!({
+            "id": "m-e2ee-3",
+            "global_msg_id": "g-e2ee-3",
+            "sender_id": "peer-3",
+            "kind": "photo",
+            "text": "ảnh rõ",
+            "file_url": "https://cdn.example/clear.jpg",
+            "thumb_url": "https://cdn.example/clear_t.jpg",
+            "time": 300.0,
+            "raw": {"msgId": "m-e2ee-3", "globalMsgId": "g-e2ee-3", "msgType": "chat.photo"}
+        });
+        assert!(!store.record("user", "peer-3", &incoming_with_url).unwrap());
+
+        let (hist3, _) = store.history("user", "peer-3", 10, 0, None).unwrap();
+        assert_eq!(hist3.len(), 1);
+        assert_eq!(hist3[0]["file_url"], "https://cdn.example/clear.jpg");
+        assert_eq!(hist3[0]["thumb_url"], "https://cdn.example/clear_t.jpg");
+        assert!(hist3[0].get("e2ee").is_none());
+    }
+
+    #[test]
+    fn backup_poor_sticker_and_content_uri_video_enriched_without_duplicates() {
+        assert!(is_phone_local_media_ref("content://media/external/video/media/16648"));
+        assert!(is_phone_local_media_ref(" CONTENT://media/external/images/media/1 "));
+        assert!(is_phone_local_media_ref("FILE:///storage/emulated/0/a.mp4"));
+        assert!(is_phone_local_media_ref("/storage/emulated/0/DCIM/a.mp4"));
+        assert!(is_phone_local_media_ref("/sdcard/Download/a.pdf"));
+        assert!(is_phone_local_media_ref("/mnt/sdcard/a.jpg"));
+        assert!(is_phone_local_media_ref("/data/user/0/com.zing.zalo/cache/a.mp4"));
+        assert!(is_phone_local_media_ref("/data/data/com.zing.zalo/files/a.mp4"));
+        assert!(!is_phone_local_media_ref("/help"));
+        assert!(!is_phone_local_media_ref("/start"));
+        assert!(!is_phone_local_media_ref("video.mp4"));
+
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "uid-own").unwrap();
+
+        let poor_stk_live = json!({
+            "id": "stk-live-1",
+            "global_msg_id": "g-stk-live-1",
+            "sender_id": "peer-1",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "time": 100.0,
+            "sticker": null,
+            "raw": {"msgId": "stk-live-1", "globalMsgId": "g-stk-live-1", "msgType": "chat.sticker", "content": "[Sticker]"}
+        });
+        let poor_vid_live = json!({
+            "id": "vid-live-1",
+            "global_msg_id": "g-vid-live-1",
+            "sender_id": "peer-1",
+            "kind": "video",
+            "text": "content://media/external/video/media/16648",
+            "file_name": "content://media/external/video/media/16648",
+            "time": 200.0,
+            "local_only": true,
+            "raw": {
+                "msgId": "vid-live-1",
+                "globalMsgId": "g-vid-live-1",
+                "msgType": "chat.video.msg",
+                "content": "content://media/external/video/media/16648"
+            }
+        });
+        assert!(matches!(
+            store.record_with_outcome("user", "peer-1", &poor_stk_live).unwrap(),
+            RecordOutcome::Inserted
+        ));
+        assert!(matches!(
+            store.record_with_outcome("user", "peer-1", &poor_vid_live).unwrap(),
+            RecordOutcome::Inserted
+        ));
+
+        let poor_stk_batch = json!({
+            "id": "stk-batch-1",
+            "global_msg_id": "g-stk-batch-1",
+            "sender_id": "peer-2",
+            "msg_type": "chat.sticker",
+            "kind": "",
+            "text": "[Sticker]",
+            "time": 300.0,
+            "sticker": null,
+            "raw": {"msgId": "stk-batch-1", "globalMsgId": "g-stk-batch-1", "msgType": "chat.sticker", "content": "[Sticker]"}
+        });
+        let poor_vid_batch = json!({
+            "id": "vid-batch-1",
+            "global_msg_id": "g-vid-batch-1",
+            "sender_id": "peer-2",
+            "kind": "video",
+            "text": "content://media/external/video/media/16648",
+            "file_name": "content://media/external/video/media/16648",
+            "time": 400.0,
+            "local_only": true,
+            "raw": {
+                "msgId": "vid-batch-1",
+                "globalMsgId": "g-vid-batch-1",
+                "msgType": "chat.video.msg",
+                "content": "content://media/external/video/media/16648"
+            }
+        });
+        let batch_add = store
+            .record_history_batch(
+                &[
+                    ("group".to_string(), "grp-1".to_string(), poor_stk_batch),
+                    ("group".to_string(), "grp-1".to_string(), poor_vid_batch),
+                ],
+                &HashMap::new(),
+                &HashSet::new(),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(batch_add.added, 2);
+
+        assert!(store.find_poor_messages(0).unwrap().is_empty());
+        let poor_found = store.find_poor_messages(10).unwrap();
+        assert_eq!(poor_found.len(), 4);
+        assert_eq!(
+            poor_found[0],
+            PoorMessageRef {
+                thread_type: "group".to_string(),
+                thread_id: "grp-1".to_string(),
+                msg_id: "vid-batch-1".to_string(),
+                global_msg_id: "g-vid-batch-1".to_string(),
+                kind: "video".to_string(),
+            }
+        );
+        assert_eq!(
+            poor_found[1],
+            PoorMessageRef {
+                thread_type: "group".to_string(),
+                thread_id: "grp-1".to_string(),
+                msg_id: "stk-batch-1".to_string(),
+                global_msg_id: "g-stk-batch-1".to_string(),
+                kind: "sticker".to_string(),
+            }
+        );
+        assert_eq!(store.find_poor_messages(2).unwrap().len(), 2);
+
+        // Làm giàu 2 tin live qua record_with_outcome
+        let rich_stk_live = json!({
+            "id": "stk-live-1",
+            "global_msg_id": "g-stk-live-1",
+            "sender_id": "peer-1",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "time": 100.0,
+            "sticker": {"id": "54321", "cat_id": "100", "type": 1},
+            "raw": {"msgId": "stk-live-1", "globalMsgId": "g-stk-live-1", "msgType": "chat.sticker", "content": {"catId": 100, "id": 54321, "type": 1}}
+        });
+        match store.record_with_outcome("user", "peer-1", &rich_stk_live).unwrap() {
+            RecordOutcome::Enriched(v) => {
+                assert_eq!(v["sticker"]["id"], "54321");
+            }
+            other => panic!("expected Enriched for sticker, got {other:?}"),
+        }
+        assert!(matches!(
+            store.record_with_outcome("user", "peer-1", &rich_stk_live).unwrap(),
+            RecordOutcome::Duplicate
+        ));
+
+        let rich_vid_live = json!({
+            "id": "vid-live-1",
+            "global_msg_id": "g-vid-live-1",
+            "sender_id": "peer-1",
+            "kind": "video",
+            "text": "[Video]",
+            "file_name": "clip.mp4",
+            "file_url": "https://cdn.example/v1.mp4",
+            "thumb_url": "https://cdn.example/v1.jpg",
+            "time": 200.0,
+            "raw": {
+                "msgId": "vid-live-1",
+                "globalMsgId": "g-vid-live-1",
+                "msgType": "chat.video.msg",
+                "content": {"href": "https://cdn.example/v1.mp4", "thumb": "https://cdn.example/v1.jpg"}
+            }
+        });
+        match store.record_with_outcome("user", "peer-1", &rich_vid_live).unwrap() {
+            RecordOutcome::Enriched(v) => {
+                assert_eq!(v["file_url"], "https://cdn.example/v1.mp4");
+                assert_eq!(v["file_name"], "clip.mp4");
+                assert_eq!(v["text"], "[Video]");
+                assert!(v.get("local_only").is_none());
+            }
+            other => panic!("expected Enriched for video, got {other:?}"),
+        }
+
+        // Làm giàu 2 tin batch qua record_history_batch (video mới không gửi file_name/text vẫn phải xóa content://)
+        let rich_stk_batch = json!({
+            "id": "stk-batch-1",
+            "global_msg_id": "g-stk-batch-1",
+            "sender_id": "peer-2",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "time": 300.0,
+            "sticker": {"id": "99999", "cat_id": "200", "type": 1},
+            "raw": {"msgId": "stk-batch-1", "globalMsgId": "g-stk-batch-1", "msgType": "chat.sticker", "content": {"catId": 200, "id": 99999, "type": 1}}
+        });
+        let rich_vid_batch = json!({
+            "id": "vid-batch-1",
+            "global_msg_id": "g-vid-batch-1",
+            "sender_id": "peer-2",
+            "kind": "video",
+            "text": "",
+            "file_name": "",
+            "file_url": "https://cdn.example/v2.mp4",
+            "thumb_url": "https://cdn.example/v2.jpg",
+            "time": 400.0,
+            "raw": {
+                "msgId": "vid-batch-1",
+                "globalMsgId": "g-vid-batch-1",
+                "msgType": "chat.video.msg",
+                "content": {"href": "https://cdn.example/v2.mp4", "thumb": "https://cdn.example/v2.jpg"}
+            }
+        });
+        let batch_enrich = store
+            .record_history_batch(
+                &[
+                    ("group".to_string(), "grp-1".to_string(), rich_stk_batch),
+                    ("group".to_string(), "grp-1".to_string(), rich_vid_batch),
+                ],
+                &HashMap::new(),
+                &HashSet::new(),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(batch_enrich.added, 0);
+        assert_eq!(batch_enrich.enriched, 2);
+
+        let (hist_live, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert_eq!(hist_live.len(), 2);
+        assert_eq!(hist_live[0]["sticker"]["id"], "54321");
+        assert_eq!(hist_live[1]["file_url"], "https://cdn.example/v1.mp4");
+        assert_eq!(hist_live[1]["file_name"], "clip.mp4");
+        assert!(hist_live[1].get("local_only").is_none());
+        assert!(!hist_live[1].to_string().contains("content://"));
+
+        let (hist_batch, _) = store.history("group", "grp-1", 10, 0, None).unwrap();
+        assert_eq!(hist_batch.len(), 2);
+        assert_eq!(hist_batch[0]["sticker"]["id"], "99999");
+        assert_eq!(hist_batch[1]["file_url"], "https://cdn.example/v2.mp4");
+        assert_eq!(hist_batch[1]["file_name"], "");
+        assert!(hist_batch[1].get("local_only").is_none());
+        assert!(!hist_batch[1].to_string().contains("content://"));
+
+        assert!(store.find_poor_messages(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn has_message_id_matches_msg_id_and_global_msg_id() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "uid-own").unwrap();
+        let msg = json!({
+            "id": "m-100",
+            "global_msg_id": "g-200",
+            "sender_id": "peer-1",
+            "text": "hello",
+            "time": 100.0,
+            "raw": {"msgId": "m-100", "globalMsgId": "g-200"}
+        });
+        assert!(store.record("user", "peer-1", &msg).unwrap());
+
+        assert!(store.has_message_id("user", "peer-1", "m-100").unwrap());
+        assert!(store.has_message_id("user", "peer-1", "g-200").unwrap());
+        assert!(store.has_message_id("user", "peer-1", " g-200 ").unwrap());
+        assert!(!store.has_message_id("user", "peer-1", "other").unwrap());
+        assert!(!store.has_message_id("user", "peer-2", "m-100").unwrap());
+        assert!(!store.has_message_id("group", "peer-1", "m-100").unwrap());
+        assert!(!store.has_message_id("user", "peer-1", "").unwrap());
+        assert!(!store.has_message_id("user", "peer-1", "   ").unwrap());
+        assert!(!store.has_message_id("user", "peer-1", "0").unwrap());
+    }
+
+    #[test]
+    fn find_poor_group_messages_ignores_users_and_caps_per_group() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "uid-own").unwrap();
+
+        let mk_poor_file = |id: &str, ts: f64| {
+            json!({
+                "id": id,
+                "global_msg_id": format!("g-{id}"),
+                "sender_id": "peer-1",
+                "kind": "file",
+                "text": "[Tập tin]",
+                "time": ts,
+                "raw": {"msgId": id, "globalMsgId": format!("g-{id}"), "msgType": "share.file", "content": "[Tập tin]"}
+            })
+        };
+
+        assert!(store.record("user", "peer-1", &mk_poor_file("u-1", 999.0)).unwrap());
+        assert!(store.record("group", "grp-a", &mk_poor_file("a-1", 100.0)).unwrap());
+        assert!(store.record("group", "grp-a", &mk_poor_file("a-2", 700.0)).unwrap());
+        assert!(store.record("group", "grp-a", &mk_poor_file("a-3", 800.0)).unwrap());
+        assert!(store.record("group", "grp-a", &mk_poor_file("a-4", 900.0)).unwrap());
+        assert!(store.record("group", "grp-b", &mk_poor_file("b-1", 200.0)).unwrap());
+        assert!(store.record("group", "grp-b", &mk_poor_file("b-2", 300.0)).unwrap());
+
+        assert!(store.find_poor_group_messages(0, 2).unwrap().is_empty());
+        assert!(store.find_poor_group_messages(10, 0).unwrap().is_empty());
+
+        let found = store.find_poor_group_messages(4, 2).unwrap();
+        let ids: Vec<(&str, &str)> = found
+            .iter()
+            .map(|r| (r.thread_id.as_str(), r.msg_id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("grp-a", "a-4"),
+                ("grp-a", "a-3"),
+                ("grp-b", "b-2"),
+                ("grp-b", "b-1"),
+            ]
+        );
+        assert!(found.iter().all(|r| r.thread_type == "group"));
+    }
+
+    #[test]
+    fn merge_duplicate_message_clears_local_content_title_and_keeps_text_kind() {
+        let mut old_media = json!({
+            "id": "f-1",
+            "kind": "file",
+            "file_name": "content://media/external/file/42",
+            "text": "content://media/external/file/42",
+            "raw": {
+                "msgId": "f-1",
+                "msgType": "share.file",
+                "content": {
+                    "title": "content://media/external/file/42",
+                    "description": "/storage/emulated/0/doc.pdf",
+                    "msg": "file:///sdcard/doc.pdf"
+                }
+            }
+        });
+        let incoming_media = json!({
+            "id": "f-1",
+            "kind": "file",
+            "file_url": "https://cdn.example/doc.pdf",
+            "file_name": "content://media/external/file/42",
+            "text": "",
+            "raw": {
+                "msgId": "f-1",
+                "msgType": "share.file",
+                "content": {
+                    "href": "https://cdn.example/doc.pdf",
+                    "title": ""
+                }
+            }
+        });
+
+        assert!(merge_duplicate_message(&mut old_media, &incoming_media));
+        assert_eq!(old_media["file_url"], "https://cdn.example/doc.pdf");
+        assert_eq!(old_media["file_name"], "");
+        assert_eq!(old_media["text"], "");
+        assert_eq!(old_media["raw"]["content"]["title"], "");
+        assert_eq!(old_media["raw"]["content"]["description"], "");
+        assert_eq!(old_media["raw"]["content"]["msg"], "");
+
+        let mut old_text = json!({
+            "id": "t-1",
+            "kind": "text",
+            "text": "content://shared/note",
+            "raw": {"msgId": "t-1", "msgType": "webchat"}
+        });
+        let incoming_text = json!({
+            "id": "t-1",
+            "kind": "text",
+            "file_url": "https://cdn.example/extra.png",
+            "text": "",
+            "raw": {"msgId": "t-1", "msgType": "webchat"}
+        });
+        assert!(merge_duplicate_message(&mut old_text, &incoming_text));
+        assert_eq!(old_text["text"], "content://shared/note");
     }
 }
 

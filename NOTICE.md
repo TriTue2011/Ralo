@@ -11,6 +11,10 @@ Mã trong kho này được viết lại độc lập cho dịch vụ chạy n�
 không có tệp nguồn nào trong `src/` được sao chép nguyên văn từ ctdozlite. Nếu về sau một đoạn mã được lấy lại từ ctdozlite,
 phải ghi tại đây tên tệp gốc, commit nguồn, sửa đổi, và kèm thông báo bản quyền MIT của tác giả gốc.
 
+Phần giao thức đăng nhập QR Zalo Web (`id.zalo.me`) trong `src/zalo/qr_login/web.rs` được tham khảo từ dự án **zca-js** v2.1.2,
+bản quyền (c) 2024 - 2025 RFS-ADRENO, truong9c2208, JustKemForFun, giấy phép **MIT**.
+Mã được viết lại độc lập bằng Rust và không sao chép nguyên văn tệp JS vào kho.
+
 ## Không phát tán lại
 - Mã JavaScript tải từ máy chủ Zalo và blob WebAssembly của ứng dụng Zalo PC (`libzproto_wasm_bg.*.wasm`) **không** nằm trong kho này
   và không được phép đóng gói lại; giấy phép của ctdozlite chỉ áp dụng cho mã Rust của dự án đó.

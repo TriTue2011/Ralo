@@ -25,20 +25,125 @@ pub(super) async fn diagnostics(State(app): State<Arc<App>>, headers: HeaderMap)
     Json(json!({"text":text})).into_response()
 }
 
+fn kiem_chung_state<'a>(raw: &'a Value, action: &str, is_manual: bool) -> &'a str {
+    if is_manual {
+        return "manual";
+    }
+    let val = raw.get(action).and_then(|v| {
+        v.as_str().or_else(|| v.get("status").and_then(Value::as_str))
+    });
+    match val {
+        Some("da_kiem_chung") | Some("verified") => "da_kiem_chung",
+        Some("noi_san") => "noi_san",
+        Some("moi_lam") => "moi_lam",
+        Some("zalo_404_bo") => "zalo_404_bo",
+        Some("co_tac_dung_chua_kiem") => "co_tac_dung_chua_kiem",
+        Some("manual") => "manual",
+        Some(s) if s.starts_with("loi_") => s,
+        _ => "chua_kiem_chung",
+    }
+}
+
+fn service_fields(meta: &Value) -> Value {
+    if let Some(fields) = meta.get("fields").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        return Value::Array(fields.clone());
+    }
+    let Some(zca) = meta.get("zca").and_then(Value::as_object) else {
+        return json!([]);
+    };
+    let mut synthesized: Vec<Value> = Vec::new();
+    if let Some(args) = zca.get("args").and_then(Value::as_array) {
+        for arg in args {
+            let Some(name) = arg.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let desc = arg.get("description").and_then(Value::as_str).unwrap_or("").trim();
+            let typ = arg.get("type").and_then(Value::as_str).unwrap_or("").trim();
+            let label = if !desc.is_empty() {
+                desc.to_owned()
+            } else if !typ.is_empty() {
+                format!("{name} ({typ})")
+            } else {
+                name.to_owned()
+            };
+            let required = arg.get("required").and_then(Value::as_bool).unwrap_or(false);
+            synthesized.push(json!({"key": name, "label": label, "required": required}));
+        }
+    }
+    if zca.get("mode").and_then(Value::as_str) == Some("raw") && zca.get("builder").is_none_or(Value::is_null) {
+        synthesized.push(json!({"key": "params", "label": "Tham số JSON (params)", "required": true}));
+    }
+    Value::Array(synthesized)
+}
+
 pub(super) fn catalog_value() -> Value {
     let metadata: Value = serde_json::from_str(include_str!("svc_catalog.json")).unwrap();
-    let services: Vec<_> = include_str!("svc_actions.txt").split_whitespace().map(|action| {
+    let kiem_chung_raw: Value = serde_json::from_str(include_str!("svc_kiem_chung.json")).unwrap();
+    let mut kiem_chung_map: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut kiem_chung_meta: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut kc_da: usize = 0_usize;
+    let mut kc_noi_san: usize = 0_usize;
+    let mut kc_moi_lam: usize = 0_usize;
+    let mut kc_chua: usize = 0_usize;
+    let mut kc_co_tac_dung: usize = 0_usize;
+    let mut kc_manual: usize = 0_usize;
+    let mut kc_404: usize = 0_usize;
+    let mut kc_loi: usize = 0_usize;
+    let services: Vec<Value> = include_str!("svc_actions.txt").split_whitespace().map(|action| {
         let supported = svc::IMPLEMENTED.contains(&action);
         let meta = &metadata[action];
+        let manual_reason = meta["manual"].as_str();
+        let kc_state = kiem_chung_state(&kiem_chung_raw, action, manual_reason.is_some());
+        match kc_state {
+            "manual" => kc_manual += 1_usize,
+            "da_kiem_chung" => kc_da += 1_usize,
+            "noi_san" => kc_noi_san += 1_usize,
+            "moi_lam" => kc_moi_lam += 1_usize,
+            "zalo_404_bo" => kc_404 += 1_usize,
+            "co_tac_dung_chua_kiem" => kc_co_tac_dung += 1_usize,
+            s if s.starts_with("loi_") => kc_loi += 1_usize,
+            _ => kc_chua += 1_usize,
+        }
+        kiem_chung_map.insert(action.to_owned(), Value::String(kc_state.to_owned()));
+        if let Some(obj) = kiem_chung_raw.get(action).and_then(Value::as_object) {
+            kiem_chung_meta.insert(action.to_owned(), Value::Object(obj.clone()));
+        }
+        let reason = if supported {
+            ""
+        } else {
+            manual_reason.unwrap_or("Chưa triển khai trong Rust; thao tác này trả HTTP 501.")
+        };
         json!({"action":action,"addon":action,"addon_no":null,"group":meta["group"].as_str().unwrap_or("khac"),
             "label":meta["label"].as_str().unwrap_or(action),"desc":"","status":if supported {"supported"} else {"manual"},
-            "fields":meta.get("fields").cloned().unwrap_or(json!([])),"thread":meta["thread"].as_str().unwrap_or("none"),
+            "fields":service_fields(meta),"thread":meta["thread"].as_str().unwrap_or("none"),
             "danger":meta["danger"].as_bool().unwrap_or(false),"body_unverified":false,"pc":null,
-            "reason":if supported {""} else {"Chưa triển khai trong Rust; thao tác này trả HTTP 501."}})
+            "reason":reason})
     }).collect();
-    let total = services.len();
-    json!({"services":services,"counts":{"supported":svc::IMPLEMENTED.len(),"manual":total-svc::IMPLEMENTED.len(),"total_96":0},
-        "groups":[{"id":"tin_nhan","label":"Tác động tin nhắn"},{"id":"nhan","label":"Nhãn / đang gõ"},{"id":"hoi_thoai","label":"Hội thoại / trạng thái"},{"id":"khac","label":"Tài khoản / hệ thống"}],
+    let total: usize = services.len();
+    json!({"services":services,"counts":{"total":total,"supported":svc::IMPLEMENTED.len(),"manual":total-svc::IMPLEMENTED.len(),"total_96":0,
+            "kiem_chung":Value::Object(kiem_chung_map),
+            "kiem_chung_meta":Value::Object(kiem_chung_meta),
+            "kiem_chung_counts":{"da_kiem_chung":kc_da,"noi_san":kc_noi_san,"moi_lam":kc_moi_lam,"chua_kiem_chung":kc_chua,"co_tac_dung_chua_kiem":kc_co_tac_dung,"manual":kc_manual,"zalo_404_bo":kc_404,"loi":kc_loi}},
+        "groups":[
+            {"id":"tin_nhan","label":"Tác động tin nhắn"},
+            {"id":"nhan","label":"Nhãn / đang gõ"},
+            {"id":"hoi_thoai","label":"Hội thoại / trạng thái"},
+            {"id":"nhom","label":"Nhóm"},
+            {"id":"ho_so","label":"Hồ sơ / bạn bè"},
+            {"id":"nhac","label":"Nhắc hẹn / tin nhanh"},
+            {"id":"business","label":"Kinh doanh / OA"},
+            {"id":"chat","label":"Trò chuyện mở rộng"},
+            {"id":"group","label":"Nhóm mở rộng"},
+            {"id":"friend","label":"Bạn bè mở rộng"},
+            {"id":"profile","label":"Tài khoản / hồ sơ"},
+            {"id":"board","label":"Bảng tin / bình chọn / việc"},
+            {"id":"sticker","label":"Nhãn dán / GIF"},
+            {"id":"call","label":"Cuộc gọi"},
+            {"id":"zcloud","label":"Đám mây (ZCloud)"},
+            {"id":"media","label":"Kho lưu trữ / tệp"},
+            {"id":"auth","label":"Xác thực / mã hóa"},
+            {"id":"sync","label":"Đồng bộ"}
+        ],
         "zca":{"apis":[]},"ui":crate::zalo::rich_text::ui_catalog()})
 }
 
@@ -65,6 +170,26 @@ mod tests {
         let services=catalog["services"].as_array().unwrap();
         assert_eq!(services.len(),include_str!("svc_actions.txt").split_whitespace().count());
         assert_eq!(services.iter().filter(|s|s["status"]=="supported").count(),9);
+        assert_eq!(catalog["counts"]["total"].as_u64(), Some(325_u64));
+        assert_eq!(catalog["counts"]["kiem_chung"].as_object().unwrap().len(), 325_usize);
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["manual"].as_u64(), Some(3_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["noi_san"].as_u64(), Some(24_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["moi_lam"].as_u64(), Some(53_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["da_kiem_chung"].as_u64(), Some(40_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["zalo_404_bo"].as_u64(), Some(6_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["loi"].as_u64(), Some(5_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["co_tac_dung_chua_kiem"].as_u64(), Some(124_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["chua_kiem_chung"].as_u64(), Some(70_u64));
+        let kc_map = catalog["counts"]["kiem_chung"].as_object().unwrap();
+        let kc_meta = catalog["counts"]["kiem_chung_meta"].as_object().unwrap();
+        assert_eq!(kc_meta.len(), 51_usize);
+        for (action, state) in kc_map {
+            let s = state.as_str().unwrap();
+            if s == "da_kiem_chung" || s == "zalo_404_bo" || s.starts_with("loi_") {
+                assert!(kc_meta.contains_key(action), "missing kiem_chung_meta for {action}");
+            }
+        }
+        assert_eq!(catalog["groups"].as_array().unwrap().len(), 18_usize);
         assert_eq!(catalog["ui"]["emoji"].as_object().unwrap().len(), 67);
         assert_eq!(catalog["ui"]["reactions"].as_array().unwrap().len(), 54);
         assert_eq!(catalog["ui"]["style"]["size"].as_array().unwrap().len(), 4);

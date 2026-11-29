@@ -528,3 +528,101 @@ async fn ws_routes_voip_controls_by_content_for_unlisted_cmd_and_preserves_contr
     let st = state.lock().unwrap();
     assert_eq!((st.routed_ctrl, st.routed_sync, st.decode_errors), (2, 0, 0));
 }
+
+fn sample_media_sync_frame(is_e2ee: u8, glb_msg_id: &str, cli_msg_id: u64) -> Value {
+    json!({
+        "data": {
+            "action": 1,
+            "actionType": 2,
+            "ts": 1795914720500_u64,
+            "msgInfo": {
+                "srcId": "111122223333",
+                "destId": "444455556666",
+                "destType": 3,
+                "msgType": "chat.photo",
+                "isE2EE": is_e2ee,
+                "glbMsgId": glb_msg_id,
+                "cliMsgId": cli_msg_id,
+                "ts": 1795914720100_u64
+            },
+            "mediaInfo": {
+                "mediaSize": 245760,
+                "encryptKey": "secret-aes-key-base64",
+                "noiseId": "secret-noise-id-999",
+                "checksum": "secret-checksum-abc",
+                "mediaExtInfo": {
+                    "data": "secret-ext-payload-xyz"
+                }
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn ws_routes_media_sync_620_by_content_when_e2ee_and_ignores_plain_620_and_621() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let mycloud = json!({"data": {"mycloudMedia": {"enabled": true}}});
+        let plain_620 = sample_media_sync_frame(0, "9000123455", 1795914720000_u64);
+        let e2ee_620 = sample_media_sync_frame(1, "9000123456", 1795914720001_u64);
+        let e2ee_699 = sample_media_sync_frame(1, "9000998877", 1795914720002_u64);
+        ws.send(Message::Binary(encode(621, 0, &packed(&mycloud, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(620, 0, &packed(&plain_620, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(620, 0, &packed(&e2ee_620, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(699, 0, &packed(&e2ee_699, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr), options(addr), tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+    let p620 = rx.recv().await.expect("gói 620 e2ee phải được chuyển vào ingress");
+    let p699 = rx.recv().await.expect("gói 699 mang msgInfo e2ee + mediaInfo phải được chuyển theo nội dung");
+    assert!(rx.try_recv().is_err(), "gói 621 và 620 isE2EE=0 không URL phải bị bỏ qua");
+    assert_eq!(p620["msgInfo"]["glbMsgId"], "9000123456");
+    assert_eq!(p620["msgInfo"]["cliMsgId"], 1795914720001_u64);
+    assert_eq!(p620["msgInfo"]["msgType"], "chat.photo");
+    assert_eq!(p699["msgInfo"]["glbMsgId"], "9000998877");
+    let st = state.lock().unwrap();
+    assert_eq!((st.routed_sync, st.routed_ctrl, st.decode_errors), (2, 0, 0));
+}
+
+#[test]
+fn ws_media_sync_trace_masks_ids_and_omits_secrets_and_suppresses_known_cau_truc() {
+    let payload = sample_media_sync_frame(0, "9000123456", 1795914720001_u64)["data"].clone();
+    let line = media_sync_trace_line(620, &payload, false);
+    assert!(line.contains("cmd=620"), "line={line}");
+    assert!(line.contains("isE2EE=0"), "line={line}");
+    assert!(line.contains("glb=\"…3456\""), "line={line}");
+    assert!(line.contains("cli=\"…0001\""), "line={line}");
+    assert!(line.contains("routed=0"), "line={line}");
+    for forbidden in [
+        "9000123456",
+        "1795914720001",
+        "encryptKey",
+        "secret-aes-key-base64",
+        "noiseId",
+        "secret-noise-id-999",
+        "checksum",
+        "secret-checksum-abc",
+        "srcId",
+        "111122223333",
+        "destId",
+        "444455556666",
+        "mediaExtInfo",
+        "secret-ext-payload-xyz",
+    ] {
+        assert!(!line.contains(forbidden), "trace không được lộ {forbidden}: {line}");
+    }
+    assert_eq!(mask_id(""), "");
+    assert_eq!(mask_id("1234"), "****");
+    assert_eq!(mask_id("aáạb1234"), "…1234");
+    assert!(!should_log_unknown_structure(&payload));
+    assert!(!should_log_unknown_structure(&json!({"mycloudMedia": {"enabled": true}})));
+    assert!(!should_log_unknown_structure(&json!({"clearUnreads": [{"idTo": "grp-9"}]})));
+    assert!(should_log_unknown_structure(&json!({"wallpaper": {"id": 3}})));
+}

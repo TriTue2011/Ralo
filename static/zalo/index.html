@@ -20,7 +20,7 @@
     <button class="rail-btn" data-tab="contacts" data-label="Danh bạ" aria-label="Danh bạ" title="Danh bạ"><span class="rail-ico"><span data-i="contact"></span></span><span class="rail-lbl" aria-hidden="true">Danh bạ</span></button>
     <button class="rail-btn" data-tab="calls" data-label="Cuộc gọi" aria-label="Cuộc gọi" title="Cuộc gọi"><span class="rail-ico"><span data-i="phone"></span></span><span class="rail-lbl" aria-hidden="true">Cuộc gọi</span><span class="dot live" id="dot-calls" hidden></span></button>
     <button class="rail-btn" data-tab="watch" data-label="Theo dõi" aria-label="Theo dõi người lạ" title="Theo dõi người lạ nhắn tin"><span class="rail-ico"><span data-i="eye"></span></span><span class="rail-lbl" aria-hidden="true">Theo dõi</span><span class="dot" id="dot-watch" hidden></span></button>
-    <button class="rail-btn" data-tab="services" data-label="Dịch vụ" aria-label="Dịch vụ (96)" title="96 dịch vụ"><span class="rail-ico"><span data-i="grid"></span></span><span class="rail-lbl" aria-hidden="true">Dịch vụ</span></button>
+    <button class="rail-btn" data-tab="services" data-label="Dịch vụ" aria-label="Dịch vụ" title="Dịch vụ"><span class="rail-ico"><span data-i="grid"></span></span><span class="rail-lbl" aria-hidden="true">Dịch vụ</span></button>
     <span class="rail-sp"></span>
     <button class="rail-btn" id="btn-cog" data-label="Cài đặt" aria-label="Cài đặt" aria-haspopup="menu" title="Cài đặt"><span class="rail-ico"><span data-i="cog"></span></span><span class="rail-lbl" aria-hidden="true">Cài đặt</span></button>
   </nav>
@@ -96,7 +96,7 @@
     <div class="pane" id="pane-contacts"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name" id="contacts-title">Danh sách bạn bè</div></div></header><div class="page" id="contacts-page"></div></div>
     <div class="pane" id="pane-calls"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Cuộc gọi</div><div class="head-sub" id="calls-sub"></div></div></header><div class="page" id="calls-page"></div></div>
     <div class="pane" id="pane-watch"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Theo dõi</div><div class="head-sub" id="watch-sub"></div></div></header><div class="page" id="watch-page"></div></div>
-    <div class="pane" id="pane-services"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">96 dịch vụ Ralo</div><div class="head-sub" id="svc-sub"></div></div></header><div class="page" id="svc-page"></div></div>
+    <div class="pane" id="pane-services"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name" id="svc-title">Dịch vụ Ralo</div><div class="head-sub" id="svc-sub"></div></div></header><div class="page" id="svc-page"></div></div>
     <div class="pane" id="pane-settings"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Cài đặt</div></div></header><div class="page" id="set-page"></div></div>
   </main>
 
@@ -127,6 +127,7 @@
     </div>
     <div id="qr-scan" hidden>
       <p style="margin:0 0 14px;color:var(--muted)">Mở Ralo trên điện thoại → <b>Quét mã QR</b>.</p>
+      <p id="qr-client-badge" class="inote" style="margin:0 0 8px;font-weight:600"></p>
       <div id="qr-slot"><div class="qrph">Đang tạo mã…</div></div>
       <p id="qr-status" style="margin:14px 0 8px;color:var(--muted);min-height:20px"></p>
       <div class="qracts">

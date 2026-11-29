@@ -13,7 +13,8 @@ struct Status {
     flags: Option<ServerFlags>,
     image: Option<(String, u64)>,
     result: Option<(String, String)>,
-    client: ClientKind,
+    client: Option<ClientKind>,
+    user_agent: Option<String>,
     generation: u64,
     worker: Option<tokio::task::JoinHandle<()>>,
     owner: Weak<AccountRuntime>,
@@ -29,24 +30,39 @@ pub(super) struct AccountQr {
 impl AccountQr {
     pub(super) fn new(endpoints: ZaloEndpoints) -> Self {
         Self { state: Mutex::new(Status { state: "idle", error: String::new(), wait_seconds: 0,
-            flags: None, image: None, result: None, client: ClientKind::Web, generation: 0, worker: None, owner: Weak::new(), add: false }),
+            flags: None, image: None, result: None, client: None, user_agent: None, generation: 0, worker: None, owner: Weak::new(), add: false }),
             network: tokio::sync::Mutex::new(()), endpoints }
     }
 
-    pub(super) fn start(self: &Arc<Self>, chosen: Option<ClientKind>, source: &Arc<AccountRuntime>, add: bool, complete: Complete) {
+    pub(super) fn start(self: &Arc<Self>, chosen: ClientKind, user_agent: Option<String>, source: &Arc<AccountRuntime>, add: bool, complete: Complete) {
+        let normalized_ua = (chosen == ClientKind::Web)
+            .then(|| {
+                qr_login::sanitize_web_user_agent(user_agent.as_deref())
+                    .filter(|ua| ua != qr_login::WEB_USER_AGENT)
+            })
+            .flatten();
         let mut state = self.state.lock().unwrap();
-        if chosen.is_none() && state.worker.is_some() && state.add == add && (add || state.owner.ptr_eq(&Arc::downgrade(source))) { return; }
+        if state.client == Some(chosen)
+            && state.user_agent == normalized_ua
+            && state.worker.is_some()
+            && state.add == add
+            && (add || state.owner.ptr_eq(&Arc::downgrade(source)))
+        {
+            return;
+        }
         state.generation += 1;
         if let Some(worker) = state.worker.take() { worker.abort(); }
         state.state = "waiting";
         state.owner = if add { Weak::new() } else { Arc::downgrade(source) };
         state.add = add;
         state.error.clear(); state.wait_seconds = 0; state.flags = None; state.image = None; state.result = None;
-        let options=match source.login_options(chosen, add) {
+        state.client = Some(chosen);
+        state.user_agent = normalized_ua.clone();
+        let options=match source.login_options(chosen, add, normalized_ua.as_deref()) {
             Ok(options)=>options,
             Err(error)=>{state.state="error";state.error=error.to_string();return;}
         };
-        state.client = options.client;
+        state.client = Some(options.client);
         let generation = state.generation;
         let qr = self.clone();
         state.worker = Some(tokio::spawn(async move { qr.run(generation, options, complete).await; }));
@@ -103,7 +119,7 @@ impl AccountQr {
         state.generation += 1;
         if let Some(worker) = state.worker.take() { worker.abort(); }
         state.state = "idle"; state.error.clear(); state.wait_seconds = 0;
-        state.flags = None; state.image = None; state.result = None;
+        state.flags = None; state.image = None; state.result = None; state.client = None; state.user_agent = None;
         state.owner = Weak::new(); state.add = false;
     }
 
@@ -112,15 +128,16 @@ impl AccountQr {
         state.generation += 1;
         if let Some(worker) = state.worker.take() { worker.abort(); }
         state.state = "idle"; state.error.clear(); state.wait_seconds = 0;
-        state.flags = None; state.image = None; state.result = None;
+        state.flags = None; state.image = None; state.result = None; state.client = None; state.user_agent = None;
         state.owner = Weak::new(); state.add = false;
     }
 
     pub(super) fn status(&self, selected: &AccountRuntime) -> Value {
         let state = self.state.lock().unwrap();
         let (_, uid, phone, client) = selected.summary();
+        let active_client = state.client.map(ClientKind::name).unwrap_or(client);
         let mut value = json!({"state": state.state, "error": state.error, "wait_seconds": state.wait_seconds,
-            "client": if state.state == "idle" { client } else { state.client.name() }});
+            "client": if state.state == "idle" { client } else { active_client }});
         if state.state == "idle" && state.error.is_empty() && !selected.has_session() {
             let notice = selected.session_end_notice();
             if !notice.is_empty() {

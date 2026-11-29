@@ -155,7 +155,7 @@ async fn p0_4_uid_switch_inherits_webhook_config_without_overwriting_existing() 
     }).to_string()).await.0, 200);
 
     // Quét QR UID mới (không ?add -> thay tài khoản mặc định sang "two").
-    assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, "{}").await.0, 200);
+    assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, r#"{"client":"pc"}"#).await.0, 200);
     wait_qr_state(&app, &cookie, "scanned").await;
     confirm.notify_one();
     wait_qr_state(&app, &cookie, "done").await;
@@ -169,7 +169,7 @@ async fn p0_4_uid_switch_inherits_webhook_config_without_overwriting_existing() 
         "message_webhook_url": "http://127.0.0.1:18123/custom-two"
     }).to_string()).await.0, 200);
     *grant.lock().unwrap() = ("two".into(), "fake-cookie-two-2".into());
-    assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, r#"{"add":true}"#).await.0, 200);
+    assert_eq!(send(&app, "POST", "/api/qr/new", &cookie, r#"{"client":"pc","add":true}"#).await.0, 200);
     wait_qr_state(&app, &cookie, "scanned").await;
     confirm.notify_one();
     wait_qr_state(&app, &cookie, "done").await;

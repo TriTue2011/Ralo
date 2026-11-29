@@ -16,7 +16,11 @@ pub(super) struct Wire {
     group_params: Option<Value>,
     builder: Option<String>,
     #[serde(default)]
+    require_confirm: bool,
+    #[serde(default)]
     no_params: bool,
+    #[serde(default)]
+    raw_empty_params: bool,
 }
 
 impl Wire {
@@ -45,9 +49,15 @@ pub(super) struct Entry {
     pub(super) thread: String,
     pub(super) wire: Option<Wire>,
     pub(super) legacy: Option<bool>,
+    #[serde(default)]
+    pub(super) upload: Option<bool>,
     pub(super) manual: Option<String>,
     pub(super) zca: Option<zca::Spec>,
     pub(super) python_name: Option<String>,
+    #[serde(default)]
+    pub(super) native: bool,
+    #[serde(default)]
+    pub(super) multistep: bool,
 }
 
 pub(super) static ENTRIES: LazyLock<BTreeMap<String, Entry>> = LazyLock::new(|| {
@@ -55,7 +65,22 @@ pub(super) static ENTRIES: LazyLock<BTreeMap<String, Entry>> = LazyLock::new(|| 
 });
 
 pub(super) async fn run(chat: &Chat, action: &str, wire: &Wire, input: &Value, thread: &str, is_group: bool) -> Result<Value, Response> {
+    if wire.require_confirm
+        && !matches!(input.get("confirm"), Some(Value::Bool(true)))
+        && input["confirm"] != "true"
+        && input["confirm"] != "1"
+        && input["confirm"] != 1
+    {
+        return Err(bad("can confirm: true"));
+    }
     let endpoint = if is_group { wire.group.as_ref().unwrap_or(&wire.endpoint) } else { &wire.endpoint };
+    if wire.raw_empty_params {
+        let host = endpoint.1.resolve(chat).map_err(send::upstream)?
+            .ok_or_else(|| super::unavailable(action, "unsupported", "Domain dịch vụ chưa có trong service map của phiên; cần đăng nhập lại để lấy map."))?;
+        return svc_transport::request_empty_aes(chat, endpoint.0, &host, &endpoint.2, &BTreeMap::new())
+            .await
+            .map_err(send::upstream);
+    }
     let template = if is_group { wire.group_params.as_ref().unwrap_or(&wire.params) } else { &wire.params };
     let body = if let Some(builder) = &wire.builder {
         builders::build(chat, builder, input, thread, is_group).await?

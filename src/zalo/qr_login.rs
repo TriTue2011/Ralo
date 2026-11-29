@@ -11,7 +11,20 @@ const CONFIRM_RECHECKS: usize = 3;
 const CONFIRM_GAP: Duration = Duration::from_secs(2);
 
 pub const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+pub const MAX_WEB_USER_AGENT_LEN: usize = 512;
 pub const WEB_COMPUTER_NAME: &str = "Web";
+
+pub fn sanitize_web_user_agent(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() <= MAX_WEB_USER_AGENT_LEN
+        && trimmed.starts_with("Mozilla/5.0")
+        && trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum ClientKind {
@@ -37,9 +50,13 @@ impl ClientKind {
         match self { Self::Web => (30, 695), Self::Pc => (24, 697) }
     }
 
-    pub fn user_agent(self, (kind, version): (i64, i64)) -> String {
+    pub fn user_agent(self, identity: (i64, i64)) -> String {
+        self.resolve_user_agent(identity, None)
+    }
+
+    pub fn resolve_user_agent(self, (kind, version): (i64, i64), custom: Option<&str>) -> String {
         match self {
-            Self::Web => WEB_USER_AGENT.into(),
+            Self::Web => sanitize_web_user_agent(custom).unwrap_or_else(|| WEB_USER_AGENT.into()),
             Self::Pc => format!("ZaloPC-win32-{kind}v{version}"),
         }
     }
@@ -65,7 +82,7 @@ pub fn new_device_id() -> Result<String, crypto::Error> {
     new_device_id_for(ClientKind::Web, ClientKind::Web.identity())
 }
 
-pub fn new_device_id_for(client: ClientKind, identity: (i64, i64)) -> Result<String, crypto::Error> {
+pub fn new_device_id_for_ua(user_agent: &str) -> Result<String, crypto::Error> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| crypto::Error::Random)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -78,12 +95,16 @@ pub fn new_device_id_for(client: ClientKind, identity: (i64, i64)) -> Result<Str
         &id[12..16],
         &id[16..20],
         &id[20..],
-        crypto::md5_hex(&client.user_agent(identity)),
+        crypto::md5_hex(user_agent),
     ))
 }
 
-pub fn device_id_matches_client(device_id: &str, client: ClientKind, identity: (i64, i64)) -> bool {
-    let expected_suffix = crypto::md5_hex(&client.user_agent(identity));
+pub fn new_device_id_for(client: ClientKind, identity: (i64, i64)) -> Result<String, crypto::Error> {
+    new_device_id_for_ua(&client.user_agent(identity))
+}
+
+pub fn device_id_matches_ua(device_id: &str, user_agent: &str) -> bool {
+    let expected_suffix = crypto::md5_hex(user_agent);
     let Some(prefix) = device_id.strip_suffix(&expected_suffix) else {
         return false;
     };
@@ -102,6 +123,10 @@ pub fn device_id_matches_client(device_id: &str, client: ClientKind, identity: (
             .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
 }
 
+pub fn device_id_matches_client(device_id: &str, client: ClientKind, identity: (i64, i64)) -> bool {
+    device_id_matches_ua(device_id, &client.user_agent(identity))
+}
+
 pub struct LoginOptions {
     pub client: ClientKind,
     pub identity: (i64, i64),
@@ -110,6 +135,16 @@ pub struct LoginOptions {
     pub logged_uid: Option<Value>,
     pub cookie_name: String,
     pub cipher_key: Option<Vec<u8>>,
+    pub user_agent: String,
+}
+
+impl LoginOptions {
+    pub fn effective_user_agent(&self) -> String {
+        self.client.resolve_user_agent(
+            self.identity,
+            (!self.user_agent.is_empty()).then_some(self.user_agent.as_str()),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -188,6 +223,7 @@ pub struct LoginResult {
     pub options: LoginOptions,
     pub grant: Value,
     pub config: serde_json::Map<String, Value>,
+    pub web_cookies: std::collections::BTreeMap<String, String>,
 }
 
 fn now_ms() -> u64 {
@@ -390,6 +426,9 @@ pub async fn fetch_login_info(
     computer: &str,
     cipher_key: Option<&[u8]>,
 ) -> Result<serde_json::Map<String, Value>, Error> {
+    if ClientKind::from_identity(identity) == ClientKind::Web {
+        return web::fetch_web_login_info(endpoints, http, identity, device_id, cipher_key).await;
+    }
     let params = [
         ("imei", json!(device_id)),
         ("computer_name", json!(computer)),
@@ -417,6 +456,9 @@ pub async fn fetch_login_info(
 
 pub async fn login(endpoints: &ZaloEndpoints, options: LoginOptions,
                    mut progress: impl FnMut(Progress)) -> Result<LoginResult, Error> {
+    if options.client == ClientKind::Web {
+        return web::login(endpoints, options, progress).await;
+    }
     let http = ZaloHttp::new(endpoints.clone(), &options.client.user_agent(options.identity))?;
     let flow = Flow { http, endpoints, options: &options };
     progress(Progress::Flags(flow.flags().await));
@@ -426,8 +468,10 @@ pub async fn login(endpoints: &ZaloEndpoints, options: LoginOptions,
     progress(Progress::Scanned);
     let grant = flow.confirm(&mut ticket, &mut progress).await?;
     let config = flow.login_info().await?;
-    Ok(LoginResult { options, grant, config })
+    Ok(LoginResult { options, grant, config, web_cookies: std::collections::BTreeMap::new() })
 }
+
+mod web;
 
 #[cfg(test)]
 mod tests;

@@ -9,6 +9,12 @@ mod wire;
 mod builders;
 #[path = "svc_zca.rs"]
 mod zca;
+#[path = "svc_native.rs"]
+mod native;
+#[path = "svc_multistep.rs"]
+mod multistep;
+#[path = "svc_upload.rs"]
+mod upload;
 
 pub(super) const IMPLEMENTED:&[&str]=&["add_reaction","undo_message","delete_message","forward_message","mark_seen","send_typing_event","quote_message","parse_link","get_auto_delete_chat"];
 fn id(body:&Value,key:&str)->Result<String,Response>{
@@ -51,13 +57,27 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
         || !include_str!("svc_actions.txt").split_whitespace().any(|a|a==action) {
         return error(StatusCode::NOT_FOUND,"action_khong_hop_le");
     }
-    let body=match send::body(request).await{Ok(v)=>v,Err(e)=>return e};
     let Some(entry) = wire::ENTRIES.get(&action) else {
         return error(StatusCode::NOT_IMPLEMENTED,"chua_trien_khai");
     };
-    let result = if let Some(reason) = &entry.manual {
+    if let Some(reason) = &entry.manual {
         return unavailable(entry.python_name.as_deref().unwrap_or(&action), "manual", reason);
-    } else if let Some(spec) = &entry.wire {
+    }
+    if entry.upload == Some(true) {
+        return match upload::run(&receive, &action, request).await {
+            Ok(data) => {
+                let mut response = json!({"ok": true, "action": action, "data": data});
+                if entry.python_name.is_some() {
+                    response["source"] = json!("zca");
+                    response["unverified"] = json!(true);
+                }
+                Json(response).into_response()
+            }
+            Err(e) => e,
+        };
+    }
+    let body=match send::body(request).await{Ok(v)=>v,Err(e)=>return e};
+    let result = if let Some(spec) = &entry.wire {
         let (thread, group) = match service_thread(&action, &entry.thread, &body, spec.uses_thread()) {
             Ok(context) => context,
             Err(response) => return response,
@@ -65,8 +85,12 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
         wire::run(&receive.chat, &action, spec, &body, &thread, group).await
     } else if let Some(spec) = &entry.zca {
         zca::run(&receive.chat, entry.python_name.as_deref().unwrap_or(&action), spec, &body).await
+    } else if entry.multistep {
+        multistep::run(&receive, &action, &body).await
     } else if entry.legacy == Some(true) {
         execute(&receive,&action,&body).await
+    } else if entry.native {
+        native::dispatch(&receive, &action, &body).await
     } else {
         return error(StatusCode::NOT_IMPLEMENTED,"chua_trien_khai");
     };
@@ -81,7 +105,10 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
             receive.ingress.events.publish_for(&receive.chat.own(), json!({"type":"thread_removed","thread_type":"group","thread_id":tid,"reason":action,"at":crate::auth::now()}));
         }
         let mut response=json!({"ok":true,"action":action,"data":data});
-        if entry.zca.is_some(){response["source"]=json!("zca");response["unverified"]=json!(true);}
+        if entry.zca.is_some() || entry.multistep {
+            response["source"]=json!("zca");
+            response["unverified"]=json!(true);
+        }
         Json(response).into_response()
     },Err(e)=>e}
 }

@@ -333,18 +333,24 @@ impl AccountRuntime {
         self.state.lock().unwrap().session.as_ref().map(Session::uid_text)
     }
 
-    pub(super) fn login_options(&self, chosen: Option<ClientKind>, add: bool) -> Result<LoginOptions, qr_login::Error> {
+    pub(super) fn login_options(
+        &self,
+        chosen: ClientKind,
+        add: bool,
+        requested_user_agent: Option<&str>,
+    ) -> Result<LoginOptions, qr_login::Error> {
         let state = self.state.lock().unwrap();
-        let client = chosen.unwrap_or(state.client);
-        let identity = chosen.map_or(state.identity, ClientKind::identity);
+        let client = chosen;
+        let identity = chosen.identity();
+        let user_agent = client.resolve_user_agent(identity, requested_user_agent);
         let current = state.session.as_ref().filter(|_| !add);
         let reusable_session = current.filter(|s| {
             s.client() == Some(client)
-                && qr_login::device_id_matches_client(&s.device_id, client, identity)
+                && qr_login::device_id_matches_ua(&s.device_id, &user_agent)
         });
         let device_id = match reusable_session {
             Some(s) => s.device_id.clone(),
-            None => qr_login::new_device_id_for(client, identity)?,
+            None => qr_login::new_device_id_for_ua(&user_agent)?,
         };
         let computer = match client {
             ClientKind::Web => qr_login::WEB_COMPUTER_NAME.to_owned(),
@@ -355,12 +361,21 @@ impl AccountRuntime {
         Ok(LoginOptions {
             client,
             identity,
+            user_agent,
             device_id,
             computer,
             logged_uid,
             cookie_name: self.cookie_name.clone(),
             cipher_key: self.cipher_key.clone(),
         })
+    }
+
+    pub(super) fn effective_user_agent(&self) -> String {
+        let state = self.state.lock().unwrap();
+        match &state.session {
+            Some(session) => session.user_agent(state.identity),
+            None => state.client.user_agent(state.identity),
+        }
     }
 
     pub(super) fn install(&self, session: Session, protocol: (i64, i64)) -> Result<(), &'static str> {
@@ -377,9 +392,7 @@ impl AccountRuntime {
                 receive.stop();
             }
             state.receive = None;
-            if let Some(client) = session.client() {
-                state.client = client;
-            }
+            state.client = session.client().unwrap_or_else(|| ClientKind::from_identity(protocol));
             state.identity = protocol;
             state.session = Some(session);
             state.receive_error.clear();

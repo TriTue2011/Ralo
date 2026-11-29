@@ -501,3 +501,315 @@ test("6. Video, file, voice thiếu URL có file_size / file_name vẫn hiện .
   assert.ok(voiceEl.textContent.includes("voice_01.aac"), "voice thiếu URL phải giữ tên tệp");
   assert.ok(voiceEl.textContent.includes("Tin nhắn thoại chỉ có trên điện thoại"), "voice thiếu URL có file_name vẫn phải hiện trạng thái điện thoại");
 });
+
+test("7. Ảnh E2EE thiếu URL dựng thẻ .photo-unavail.media-e2ee, không lặp .photo-cap và vẫn giữ chú thích/@mention riêng", () => {
+  const { hook } = createSandbox();
+  hook.S.uid = "100";
+  hook.S.cur = { id: "g1", type: "group", name: "Nhóm" };
+
+  const e2eeLabel = "Ảnh mã hoá đầu cuối — xem trên điện thoại";
+  for (const extra of [{ e2ee: true }, { raw: { isE2EE: 1 } }, { raw: { isE2EE: true } }]) {
+    const m = hook.normMsg(Object.assign({
+      id: "p-e2ee-1",
+      kind: "photo",
+      sender_id: "200",
+      time: 1700000050,
+      file_url: null,
+      thumb_url: null,
+      text: e2eeLabel,
+    }, extra));
+    const el = hook.bubbleBody(m);
+    const card = el.classList.contains("photo-unavail") ? el : el.querySelector(".photo-unavail");
+    assert.ok(card, "phải dựng thẻ .photo-unavail");
+    assert.ok(card.classList.contains("filecard") && card.classList.contains("media-unavail") && card.classList.contains("media-e2ee"), "phải có .filecard.media-unavail.photo-unavail.media-e2ee");
+
+    const iconSvg = card.querySelector("svg");
+    assert.ok(iconSvg, "phải có SVG icon");
+    assert.equal(iconSvg.getAttribute("data-i"), "image", "icon phải là image");
+    assert.equal(iconSvg.innerHTML, hook.ICONS.image, "SVG nội dung phải là ICONS.image");
+    assert.ok(card.textContent.includes(e2eeLabel), "phải chứa nhãn E2EE");
+    assert.ok(card.textContent.includes("Ralo không giải mã được ảnh mã hoá đầu cuối"), "phải chứa mô tả E2EE");
+    assert.equal(el.querySelector(".photo-cap"), null, "không được dựng .photo-cap trùng lặp nhãn E2EE");
+  }
+
+  const capText = "Ảnh bí mật gửi @Ngô Gia Qui";
+  const pos = capText.indexOf("Ngô Gia Qui");
+  const mWithCap = hook.normMsg({
+    id: "p-e2ee-cap",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000051,
+    file_url: null,
+    thumb_url: null,
+    e2ee: true,
+    text: capText,
+    mentions: [{ uid: "8888", pos, len: "Ngô Gia Qui".length }],
+  });
+  const elWithCap = hook.bubbleBody(mWithCap);
+  const cardWithCap = elWithCap.querySelector(".photo-unavail.media-e2ee");
+  assert.ok(cardWithCap, "vẫn phải dựng thẻ .photo-unavail.media-e2ee khi có chú thích riêng");
+  const cap = elWithCap.querySelector(".photo-cap");
+  assert.ok(cap, "phải dựng .photo-cap cho chú thích riêng khác nhãn E2EE");
+  assert.equal(cap.textContent, capText);
+  const mentionBtn = cap.querySelector("button.mention");
+  assert.ok(mentionBtn, "phải dựng button.mention trong .photo-cap");
+  assert.equal(mentionBtn.textContent, "Ngô Gia Qui");
+});
+
+test("8. mergeMsgs xoá e2ee khi nhận được file_url và thẻ trở thành <img>", () => {
+  const { hook } = createSandbox();
+  hook.S.uid = "100";
+  hook.S.cur = { id: "g1", type: "group", name: "Nhóm" };
+
+  // Trường hợp 1: bản e2ee: true trước, sau đó bản có file_url (thắng msgRichness)
+  const e2eeMsg = {
+    id: "m-e2ee-merge-1",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000060,
+    e2ee: true,
+    local_only: true,
+    text: "Ảnh mã hoá đầu cuối — xem trên điện thoại",
+  };
+  const resolvedMsg = {
+    id: "m-e2ee-merge-1",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000060,
+    file_url: "https://photo.zdn.vn/decrypted.jpg",
+    text: "",
+  };
+
+  assert.equal(hook.mergeMsgs([e2eeMsg], hook.S.cur), true);
+  assert.ok(hook.bubbleBody(hook.S.msgs[0]).classList.contains("media-e2ee"), "ban đầu phải dựng thẻ .media-e2ee");
+  assert.equal(hook.mergeMsgs([resolvedMsg], hook.S.cur), true);
+  assert.equal(hook.S.msgs.length, 1);
+  assert.equal("e2ee" in hook.S.msgs[0], false, "phải xoá thuộc tính e2ee sau khi có file_url");
+  assert.equal("local_only" in hook.S.msgs[0], false, "phải xoá thuộc tính local_only sau khi có file_url");
+  const imgEl = hook.bubbleBody(hook.S.msgs[0]);
+  assert.ok(imgEl.querySelector("img.photo") || imgEl.tagName === "IMG", "thẻ sau merge có file_url phải trở thành <img>");
+
+  // Trường hợp 2: prev thắng msgRichness (có mentions + reply_to, chưa có file_url/thumb_url)
+  hook.S.msgs = [];
+  const richPrev = {
+    id: "m-e2ee-merge-2",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000061,
+    local_only: true,
+    mentions: [{ uid: "300", pos: 0, len: 3 }],
+    reply_to: { id: "m-0", text: "Gốc" },
+    text: "@An",
+  };
+  const e2eeUpdate = {
+    id: "m-e2ee-merge-2",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000061,
+    e2ee: true,
+    text: "@An",
+  };
+  assert.equal(hook.mergeMsgs([richPrev], hook.S.cur), true);
+  assert.equal(hook.mergeMsgs([e2eeUpdate], hook.S.cur), true);
+  assert.equal(hook.S.msgs[0].e2ee, true, "prev thắng richness phải nhận e2ee = true khi chưa có file_url/thumb_url");
+  assert.equal("local_only" in hook.S.msgs[0], false, "phải xoá local_only khi chuyển sang e2ee");
+
+  // Sau đó có bản localUrl + e2ee (110) thắng file_url (100), file_url vẫn phải xoá e2ee trên prev
+  hook.S.msgs = [];
+  const e2eeWithLocal = {
+    id: "m-e2ee-merge-3",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000062,
+    e2ee: true,
+    local_only: true,
+    localUrl: "blob:local-e2ee",
+    text: "Ảnh mã hoá đầu cuối — xem trên điện thoại",
+  };
+  const fileUrlOnly = {
+    id: "m-e2ee-merge-3",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000062,
+    file_url: "https://photo.zdn.vn/decrypted3.jpg",
+    text: "",
+  };
+  assert.equal(hook.mergeMsgs([e2eeWithLocal], hook.S.cur), true);
+  assert.equal(hook.mergeMsgs([fileUrlOnly], hook.S.cur), true);
+  assert.equal("e2ee" in hook.S.msgs[0], false, "prev thắng richness vẫn phải xoá e2ee khi nhận file_url");
+  assert.equal("local_only" in hook.S.msgs[0], false, "prev thắng richness vẫn phải xoá local_only khi nhận file_url");
+  assert.equal(hook.S.msgs[0].file_url, "https://photo.zdn.vn/decrypted3.jpg");
+});
+
+test("9. Sticker sao lưu thiếu id dựng .sticker-unavail (không lộ '[Sticker]'), mergeMsgs bản có id nâng cấp thành .sticker-msg/.sticker-bare không nhân đôi", () => {
+  const { hook, getEl } = createSandbox();
+  hook.S.uid = "100";
+  hook.S.cur = { id: "g1", type: "group", name: "Nhóm" };
+
+  const poorSticker = {
+    id: "stk-backup-1",
+    kind: "sticker",
+    sender_id: "200",
+    time: 1700000070,
+    text: "[Sticker]",
+    sticker: null,
+    raw: { msgType: "chat.sticker", content: "[Sticker]" },
+  };
+  const richSticker = {
+    id: "stk-backup-1",
+    kind: "sticker",
+    sender_id: "200",
+    time: 1700000070,
+    text: "[Sticker]",
+    sticker: { cat_id: "11786", id: "43528", type: 3 },
+  };
+
+  assert.equal(hook.mergeMsgs([poorSticker], hook.S.cur), true);
+  hook.renderMsgs();
+  const msgsBox = getEl("msgs");
+  const unavailCard = msgsBox.querySelector(".filecard.media-unavail.sticker-unavail");
+  assert.ok(unavailCard, "phải dựng .filecard.media-unavail.sticker-unavail");
+  const iconSvg = unavailCard.querySelector("svg");
+  assert.ok(iconSvg && iconSvg.getAttribute("data-i") === "sticker", "phải dùng icon sticker");
+  assert.ok(unavailCard.textContent.includes("Sticker"));
+  assert.ok(unavailCard.textContent.includes("Sticker chỉ có trên điện thoại"));
+  assert.equal(msgsBox.textContent.includes("[Sticker]"), false, "không được hiện chữ thô '[Sticker]'");
+
+  assert.equal(hook.mergeMsgs([richSticker], hook.S.cur), true);
+  assert.equal(hook.S.msgs.length, 1, "không được nhân đôi tin khi nâng cấp sticker");
+  hook.renderMsgs();
+  assert.ok(msgsBox.querySelector(".sticker-bare"), "sau mergeMsgs phải dựng .sticker-bare");
+  assert.ok(msgsBox.querySelector(".sticker-msg"), "sau mergeMsgs phải dựng .sticker-msg");
+  assert.equal(msgsBox.querySelector(".sticker-unavail"), null, "không còn .sticker-unavail sau khi đã có id sticker");
+});
+
+test("10. Video sao lưu có đường dẫn content:// dựng .video-unavail với tiêu đề 'Video' (không lộ content://), mergeMsgs bản giàu chuyển thành <video> không nhân đôi", () => {
+  const { hook, getEl } = createSandbox();
+  hook.S.uid = "100";
+  hook.S.cur = { id: "g1", type: "group", name: "Nhóm" };
+
+  const poorVideo = {
+    id: "vid-backup-1",
+    kind: "video",
+    sender_id: "200",
+    time: 1700000080,
+    text: "content://media/external/video/media/16648",
+    file_name: "content://media/external/video/media/16648",
+    file_size: 14680064,
+    file_url: null,
+    thumb_url: null,
+  };
+  const richVideo = {
+    id: "vid-backup-1",
+    kind: "video",
+    sender_id: "200",
+    time: 1700000080,
+    text: "",
+    file_url: "https://video.zdn.vn/clip16648.mp4",
+    thumb_url: "https://video.zdn.vn/clip16648_t.jpg",
+    file_size: 14680064,
+  };
+
+  assert.equal(hook.mergeMsgs([poorVideo], hook.S.cur), true);
+  hook.renderMsgs();
+  const msgsBox = getEl("msgs");
+  const card = msgsBox.querySelector(".video-unavail");
+  assert.ok(card, "phải dựng .video-unavail");
+  const fname = card.querySelector(".fname");
+  assert.ok(fname, "phải có .fname");
+  assert.equal(fname.textContent, "Video", "tiêu đề phải là 'Video'");
+  assert.equal(fname.textContent.includes("content://"), false, "không được lộ content:// trong .fname");
+  assert.equal(msgsBox.querySelector(".photo-cap"), null, "không được hiện content:// trong .photo-cap");
+  assert.equal(msgsBox.textContent.includes("content://"), false, "không được lộ content:// trong giao diện");
+
+  assert.equal(hook.mergeMsgs([richVideo], hook.S.cur), true);
+  assert.equal(hook.S.msgs.length, 1, "không được nhân đôi tin khi làm giàu video");
+  assert.equal((hook.S.msgs[0].text || "").includes("content://"), false, "phải xoá content:// khỏi text");
+  assert.equal((hook.S.msgs[0].file_name || "").includes("content://"), false, "phải xoá content:// khỏi file_name");
+  hook.renderMsgs();
+  const vid = msgsBox.querySelector("video");
+  assert.ok(vid, "sau mergeMsgs với file_url/thumb_url phải dựng <video>");
+  assert.equal(msgsBox.querySelector(".video-unavail"), null, "không còn .video-unavail sau khi có file_url");
+  assert.equal(msgsBox.textContent.includes("content://"), false, "không được lộ content:// sau merge");
+});
+
+test("11. Video thiếu URL có text '[Video]' giữ tiêu đề 'Video'; mergeMsgs xoá content:// ngay cả khi dst giữ file_url hoặc src cũng mang content://", () => {
+  const { hook, getEl } = createSandbox();
+  hook.S.uid = "100";
+  hook.S.cur = { id: "g1", type: "group", name: "Nhóm" };
+
+  // 1) Video thiếu URL với text "[Video]" và file_name rỗng -> .fname phải là "Video"
+  const unavailPlaceholder = hook.normMsg({
+    id: "vid-placeholder-1",
+    kind: "video",
+    sender_id: "200",
+    time: 1700000090,
+    text: "[Video]",
+    file_name: "",
+    file_url: null,
+    thumb_url: null,
+  });
+  const cardEl = hook.bubbleBody(unavailPlaceholder);
+  const fname = cardEl.querySelector(".fname");
+  assert.ok(fname, "phải dựng .fname cho video thiếu URL");
+  assert.equal(fname.textContent, "Video", "video với text '[Video]' phải hiện tiêu đề 'Video', không lộ '[Video]'");
+  assert.equal(cardEl.querySelector(".photo-cap"), null, "text '[Video]' không được hiện .photo-cap");
+
+  // 2) mergeMsgs: dst là tin đến giàu hơn sở hữu file_url và vẫn mang content://, trong khi src cũng mang content://
+  const prevStale = {
+    id: "vid-stale-1",
+    kind: "video",
+    sender_id: "200",
+    time: 1700000091,
+    text: "content://media/external/video/media/777",
+    file_name: "content://media/external/video/media/777",
+    file_url: null,
+    thumb_url: null,
+  };
+  const incomingRicherWithStale = {
+    id: "vid-stale-1",
+    kind: "video",
+    sender_id: "200",
+    time: 1700000091,
+    text: "content://media/external/video/media/777",
+    file_name: "content://media/external/video/media/777",
+    file_url: "https://video.zdn.vn/clip777.mp4",
+    thumb_url: "https://video.zdn.vn/clip777_t.jpg",
+  };
+  assert.equal(hook.mergeMsgs([prevStale], hook.S.cur), true);
+  assert.equal(hook.mergeMsgs([incomingRicherWithStale], hook.S.cur), true);
+  assert.equal(hook.S.msgs.length, 1);
+  assert.equal(hook.S.msgs[0].file_name, "", "dst giữ file_url và src mang content:// vẫn phải xoá content:// khỏi file_name");
+  assert.equal(hook.S.msgs[0].text, "", "dst giữ file_url và src mang content:// vẫn phải xoá content:// khỏi text");
+
+  // 3) mergeMsgs: prev giàu hơn (đã có file_url + reply_to) nhưng mang content://, nhận src nghèo hơn cũng mang content://
+  const prevRichStale = {
+    id: "photo-stale-2",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000092,
+    text: "content://media/external/images/media/888",
+    file_name: "content://media/external/images/media/888",
+    file_url: "https://photo.zdn.vn/pic888.jpg",
+    reply_to: { id: "r1", text: "ok" },
+  };
+  const incomingPoorStale = {
+    id: "photo-stale-2",
+    kind: "photo",
+    sender_id: "200",
+    time: 1700000092,
+    text: "content://media/external/images/media/888",
+    file_name: "content://media/external/images/media/888",
+    file_url: null,
+  };
+  assert.equal(hook.mergeMsgs([prevRichStale], hook.S.cur), true);
+  assert.equal(hook.mergeMsgs([incomingPoorStale], hook.S.cur), true);
+  const mergedPhoto = hook.S.msgs.find((x) => x.id === "photo-stale-2");
+  assert.ok(mergedPhoto, "phải tìm thấy tin photo-stale-2 sau merge");
+  assert.equal(mergedPhoto.file_name, "", "prev giàu hơn giữ file_url phải xoá content:// khỏi file_name dù src mang content://");
+  assert.equal(mergedPhoto.text, "", "prev giàu hơn giữ file_url phải xoá content:// khỏi text dù src mang content://");
+
+  hook.renderMsgs();
+  const msgsBox = getEl("msgs");
+  assert.equal(msgsBox.textContent.includes("content://"), false, "giao diện không được lộ content://");
+});

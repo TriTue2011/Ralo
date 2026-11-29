@@ -10,6 +10,38 @@ const MAX_GOP:usize=2*1024*1024;
 const MAX_SOURCE_FRAME:usize=2*1024*1024;
 const SOURCE_BUFFER_LIMIT:usize=4*1024*1024;
 
+fn resolve_ffmpeg_bin(env_override:Option<std::ffi::OsString>,candidates:&[std::path::PathBuf])->std::ffi::OsString {
+    if let Some(bin)=env_override.filter(|v|!v.is_empty()) {
+        return bin;
+    }
+    for path in candidates {
+        if path.is_file() {
+            return path.as_os_str().to_os_string();
+        }
+    }
+    std::ffi::OsString::from("ffmpeg")
+}
+
+pub(crate) fn ffmpeg_bin()->std::ffi::OsString {
+    #[cfg(target_os = "macos")]
+    let candidates={
+        let mut list=Vec::new();
+        if let Ok(exe)=std::env::current_exe() {
+            if let Some(exe_dir)=exe.parent() {
+                list.push(exe_dir.join("ffmpeg"));
+                list.push(exe_dir.join("../Resources/ffmpeg"));
+            }
+        }
+        list.push(std::path::PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+        list.push(std::path::PathBuf::from("/usr/local/bin/ffmpeg"));
+        list.push(std::path::PathBuf::from("/opt/local/bin/ffmpeg"));
+        list
+    };
+    #[cfg(not(target_os = "macos"))]
+    let candidates:Vec<std::path::PathBuf>=Vec::new();
+    resolve_ffmpeg_bin(std::env::var_os("FFMPEG_BIN"),&candidates)
+}
+
 pub struct VideoFrame { pub bytes:Vec<u8>, pub key:bool, pub generation:u64 }
 
 #[derive(Clone,Copy)]
@@ -188,7 +220,7 @@ fn split_jpegs(buffer:&mut Vec<u8>)->Vec<Vec<u8>> {
     out
 }
 fn spawn_decoder(codec:h264::Codec,generation:u64,pictures:Arc<Pictures>)->Result<Running,()> {
-    let binary=std::env::var_os("FFMPEG_BIN").unwrap_or_else(||"ffmpeg".into());
+    let binary=ffmpeg_bin();
     let mut child=tokio::process::Command::new(binary).args(stream_args(codec)).stdin(Stdio::piped()).stdout(Stdio::piped())
         .stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|_|())?;
     let stdin=child.stdin.take().ok_or(())?;let mut output=child.stdout.take().ok_or(())?;
@@ -296,7 +328,7 @@ async fn decode(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&AtomicBool)->R
 }
 async fn decode_with_cancel(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&AtomicBool,local_stop:&AtomicBool)->Result<Vec<u8>,()> {
     if bytes.is_empty()||bytes.len()>MAX_GOP||index>=60{return Err(());}
-    let binary=std::env::var_os("FFMPEG_BIN").unwrap_or_else(||"ffmpeg".into());
+    let binary=ffmpeg_bin();
     let mut child=tokio::process::Command::new(binary).args(decode_args(index,codec)).stdin(Stdio::piped()).stdout(Stdio::piped())
         .stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|_|())?;
     let mut input=child.stdin.take().ok_or(())?;let mut output=child.stdout.take().ok_or(())?;
@@ -460,5 +492,20 @@ mod tests {
         drop(decoder);
         assert!(drop_start.elapsed()<Duration::from_secs(1));
         assert!(pictures.latest().is_none());
+    }
+    #[test]
+    fn resolve_ffmpeg_bin_prefers_env_then_existing_candidate_then_default() {
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let existing=std::env::temp_dir().join(format!("ralo-test-ffmpeg-{}-{nonce}",std::process::id()));
+        let missing=std::env::temp_dir().join(format!("ralo-test-ffmpeg-missing-{}-{nonce}",std::process::id()));
+        std::fs::write(&existing,b"stub").unwrap();
+        let candidates=[missing,existing.clone()];
+        let env_chosen=resolve_ffmpeg_bin(Some(std::ffi::OsString::from("/custom/ffmpeg")),&candidates);
+        let cand_chosen=resolve_ffmpeg_bin(Some(std::ffi::OsString::new()),&candidates);
+        let none_chosen=resolve_ffmpeg_bin(None,&candidates[..1]);
+        let _=std::fs::remove_file(&existing);
+        assert_eq!(env_chosen,std::ffi::OsString::from("/custom/ffmpeg"));
+        assert_eq!(cand_chosen,existing.as_os_str().to_os_string());
+        assert_eq!(none_chosen,std::ffi::OsString::from("ffmpeg"));
     }
 }

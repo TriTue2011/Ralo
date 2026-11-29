@@ -25,6 +25,7 @@ struct TraceState {
     started: HashMap<u32, (Instant, bool)>,
     general_started: Option<Instant>,
     audio_in_logged: HashSet<u32>,
+    video_in_logged: HashSet<u32>,
 }
 
 pub struct CallTrace {
@@ -49,6 +50,7 @@ impl CallTrace {
                 started: HashMap::new(),
                 general_started: None,
                 audio_in_logged: HashSet::new(),
+                video_in_logged: HashSet::new(),
             }),
             keep: value("ZALO_PC_CALLTRACE_KEEP", KEEP_GOOD),
             keep_bad: value("ZALO_PC_CALLTRACE_KEEP_BAD", KEEP_BAD),
@@ -64,6 +66,7 @@ impl CallTrace {
                 started: HashMap::new(),
                 general_started: None,
                 audio_in_logged: HashSet::new(),
+                video_in_logged: HashSet::new(),
             }),
             keep,
             keep_bad,
@@ -84,6 +87,13 @@ impl CallTrace {
             return false;
         }
         self.state.lock().unwrap().audio_in_logged.insert(call_id)
+    }
+
+    pub fn should_log_video_in(&self, call_id: u32) -> bool {
+        if self.keep == 0 || call_id == 0 {
+            return false;
+        }
+        self.state.lock().unwrap().video_in_logged.insert(call_id)
     }
 
     pub fn record(&self, entry: &CallEntry, event: &str) {
@@ -142,6 +152,7 @@ impl CallTrace {
             self.prune(&active);
             if done {
                 guard.audio_in_logged.remove(&call_id);
+                guard.video_in_logged.remove(&call_id);
             }
             guard
                 .started
@@ -208,6 +219,7 @@ impl CallTrace {
             self.prune(&active);
             if done {
                 guard.audio_in_logged.remove(&call_id);
+                guard.video_in_logged.remove(&call_id);
             }
             guard
                 .started
@@ -424,6 +436,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "outgoing_11301" => "outgoing_11301",
         "outgoing_result" => "outgoing_result",
         "rest_call" => "rest_call",
+        "client_cam" => "client_cam",
         "http_status" => "http_status",
         "error" => "error",
         _ => "update",
@@ -477,6 +490,9 @@ pub fn safe_reason(reason: &str) -> String {
         | "json_phai_la_object"
         | "am_thanh_qua_lon"
         | "am_thanh_rong"
+        | "khung_qua_lon"
+        | "khung_khong_phai_jpeg"
+        | "khung_qua_nhanh"
         | "thieu_file"
         | "call_id_exhausted"
         | "khong_tao_duoc_khoa_media"
@@ -498,6 +514,8 @@ pub fn safe_reason(reason: &str) -> String {
         | "chua_co_speaker_url"
         | "chua_co_camera"
         | "upgrade_video_unsupported"
+        | "goi_dien_can_dang_nhap_pc"
+        | "web_incoming_only"
         | "account_phai_la_chuoi"
         | "thiet_bi_ha_khong_co_trong_danh_sach"
         | "media_error"
@@ -689,6 +707,10 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "msg_polls"
                     | "keepalive_ok"
                     | "login_refresh"
+                    | "video_w"
+                    | "video_h"
+                    | "ready_state"
+                    | "frames_sent"
             ) {
                 let valid = v.len() <= 20
                     && v.bytes()
@@ -706,6 +728,25 @@ pub fn sanitize_detail(detail: &str) -> String {
                                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                         }));
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if matches!(
+                low.as_str(),
+                "cam_stage" | "secure_ctx" | "desktop" | "encode_mode"
+            ) {
+                let valid = !v.is_empty()
+                    && v.len() <= 40
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if matches!(low.as_str(), "err_name" | "cam_detail") {
+                let clean = sanitize_bare_value(v);
+                let valid = !clean.is_empty()
+                    && clean.len() <= 40
+                    && (clean == "<an>"
+                        || clean == "<local>"
+                        || clean
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')));
+                out.push(format!("{k}={}", if valid { clean } else { "<an>".into() }));
             } else if low == "caller" {
                 // NHÃN loại người gọi API (không phải bí mật): chỉ nhận đúng các nhãn đã biết, còn lại che.
                 out.push(format!("{k}={}", if matches!(v, "none" | "bearer" | "cookie" | "ingress" | "ha" | "unknown") { v } else { "<an>" }));
@@ -1185,5 +1226,90 @@ mod tests {
         for secret in ["FAKE_SECRET", "secret-session-val", "zpw_sek", "secret-tok"] {
             assert!(!with_secrets.contains(secret), "leaked `{secret}` in `{with_secrets}`");
         }
+    }
+
+    #[test]
+    fn client_cam_stage_fields_and_should_log_video_in_are_tracked_safely() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+
+        assert!(!trace.should_log_video_in(0));
+        assert!(trace.should_log_video_in(801));
+        assert!(!trace.should_log_video_in(801));
+
+        let disabled = CallTrace::with_limits(&root.0, 0, 5, 4096);
+        assert!(!disabled.should_log_video_in(801));
+
+        assert_eq!(safe_reason("khung_qua_lon"), "khung_qua_lon");
+        assert_eq!(safe_reason("khung_khong_phai_jpeg"), "khung_khong_phai_jpeg");
+        assert_eq!(safe_reason("khung_qua_nhanh"), "khung_qua_nhanh");
+
+        trace.note(
+            801,
+            "client_cam",
+            "caller=cookie cam_stage=get_media_err err_name=NotAllowedError video_w=640 video_h=480 \
+             ready_state=4 frames_sent=12 http_status=200 desktop=macos_webkit secure_ctx=1 encode_mode=canvas",
+        );
+        trace.note(
+            801,
+            "client_cam",
+            "cam_stage=bad/stage err_name=secret=leak cam_detail=too_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+             desktop=a:b video_w=640/480",
+        );
+        trace.note(
+            801,
+            "client_cam",
+            "cam_detail=192.168.1.25 err_name=0912345678 cam_detail=abcd1234abcd1234abcd1234abcd1234",
+        );
+
+        let body = trace.read("801").unwrap();
+        for expected in [
+            "stage=client_cam",
+            "caller=cookie",
+            "cam_stage=get_media_err",
+            "err_name=NotAllowedError",
+            "video_w=640",
+            "video_h=480",
+            "ready_state=4",
+            "frames_sent=12",
+            "http_status=200",
+            "desktop=macos_webkit",
+            "secure_ctx=1",
+            "encode_mode=canvas",
+            "cam_stage=<an>",
+            "err_name=<an>",
+            "cam_detail=<an>",
+            "cam_detail=<local>",
+            "desktop=<an>",
+            "video_w=<an>",
+        ] {
+            assert!(body.contains(expected), "missing `{expected}` in `{body}`");
+        }
+        assert!(!body.contains("bad/stage"));
+        assert!(!body.contains("secret=leak"));
+        assert!(!body.contains("too_long_"));
+        assert!(!body.contains("192.168.1.25"));
+        assert!(!body.contains("0912345678"));
+        assert!(!body.contains("abcd1234abcd1234abcd1234abcd1234"));
+
+        let ended = CallEntry {
+            call_id: "801".into(),
+            peer: "p".into(),
+            thread_id: "t".into(),
+            call_type: "video".into(),
+            direction: "out".into(),
+            status: "ended".into(),
+            started_at: 0.0,
+            ended_at: None,
+            detail: String::new(),
+            request_sent: None,
+            request_detail: String::new(),
+            answered_at: None,
+            answer_source: String::new(),
+            diag: json!({}),
+            error_kind: String::new(),
+        };
+        trace.record(&ended, "ended");
+        assert!(trace.should_log_video_in(801));
     }
 }

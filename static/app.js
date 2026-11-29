@@ -27,6 +27,8 @@ let recChunks = [];
 let recTimer = null;
 let lastTypingAt = 0;
 let pollTimer = null;
+let qrClient = null;
+let qrGen = 0;
 let callsTimer = null;
 let clockTimer = null;
 let svcCatalog = null; // /api/svc/catalog, loaded on first open
@@ -679,7 +681,10 @@ async function loadMain(force, background) {
     }
   } catch (e) { /* giu desktopPlatform hien tai */ }
   $("who").textContent = st.login
-    ? ("Đã đăng nhập: " + (st.phonenum || "tài khoản Ralo")) : "Chưa đăng nhập";
+    ? ((st.client === "pc" || st.client === "web")
+        ? ("Đã đăng nhập kiểu " + (st.client === "pc" ? "PC" : "Web") + ": " + (st.phonenum || "tài khoản Ralo"))
+        : ("Đã đăng nhập: " + (st.phonenum || "tài khoản Ralo")))
+    : "Chưa đăng nhập";
   // Chan khung chat phan anh dung trang thai sync that tu /api/status
   // (st.sync) — khong de text tinh "chua co" cu hien mai.
   updateSyncNote(st.sync);
@@ -1174,7 +1179,16 @@ function svcSpecialForm(s, cat) {
     return { form, ui: "button" };
   }
   if (name === "get_login_qr") {
-    btn("Lấy mã QR (đăng nhập lại)", async () => { show("view-login"); startQr(); }, true,
+    btn("Lấy mã QR (đăng nhập lại)", async () => {
+      qrClient = null;
+      qrGen++;
+      stopQrPoll();
+      show("view-login");
+      $("qr-img").style.display = "none";
+      $("qr-wait").style.display = "";
+      $("btn-qr-again").style.display = "none";
+      $("qr-status").textContent = "Hãy chọn kiểu đăng nhập (Web hoặc PC) trước khi lấy mã QR.";
+    }, true,
         "Đăng nhập lại bằng mã QR sẽ thay phiên Ralo hiện tại. Tiếp tục?");
     return { form, ui: "button" };
   }
@@ -2676,32 +2690,58 @@ function onChatInput() {
 }
 
 // -- QR flow ---------------------------------------------------------------
-async function pollQr() {
-  const s = await api("/api/qr/status");
+async function pollQr(gen, expectedClient) {
+  const myGen = gen === undefined ? qrGen : gen;
+  const chosen = expectedClient || qrClient;
+  let s;
+  try { s = await api("/api/qr/status"); } catch (e) { return; }
+  if (myGen !== qrGen || !qrClient || (chosen && qrClient !== chosen)) return;
+  if (s.client && chosen && s.client !== chosen && s.state !== "idle" && s.state !== "error") return;
   const st = $("qr-status");
+  const kind = (s.client === "pc" || chosen === "pc") ? "PC" : (s.client === "web" || chosen === "web") ? "Web" : "";
   if (s.qr_image) {
     $("qr-img").src = s.qr_image;
     $("qr-img").style.display = "";
     $("qr-wait").style.display = "none";
-    st.textContent = "Mã có hiệu lực khoảng " + (s.countdown || 90) + " giây. Quét bằng app Ralo.";
+    st.textContent = "Mã QR" + (kind ? " kiểu " + kind : "") + " có hiệu lực khoảng " + (s.countdown || 90) + " giây. Quét bằng app Ralo.";
   }
   if (s.state === "scanned") st.textContent = "Đã quét. Chờ bạn bấm xác nhận trên điện thoại...";
-  if (s.state === "done") { clearInterval(pollTimer); loadMain(); return; }
-  if (s.state === "expired") { st.textContent = "Mã đã hết hạn. Lấy mã mới."; $("btn-qr-again").style.display = ""; clearInterval(pollTimer); }
-  if (s.state === "rejected") { st.textContent = "Bạn đã từ chối trên điện thoại. Lấy mã mới để thử lại."; $("btn-qr-again").style.display = ""; clearInterval(pollTimer); }
-  if (s.state === "rate_limited") { st.textContent = "Tạo mã quá nhanh, chờ " + (s.wait_seconds || 90) + " giây rồi thử lại."; clearInterval(pollTimer); }
-  if (s.state === "error") { st.textContent = "Lỗi: " + (s.error || "?"); clearInterval(pollTimer); }
+  if (s.state === "done") { stopQrPoll(); qrClient = null; loadMain(); return; }
+  if (s.state === "expired") { st.textContent = "Mã đã hết hạn. Lấy mã mới."; $("btn-qr-again").style.display = ""; stopQrPoll(); }
+  if (s.state === "rejected") { st.textContent = "Bạn đã từ chối trên điện thoại. Lấy mã mới để thử lại."; $("btn-qr-again").style.display = ""; stopQrPoll(); }
+  if (s.state === "rate_limited") { st.textContent = "Tạo mã quá nhanh, chờ " + (s.wait_seconds || 90) + " giây rồi thử lại."; stopQrPoll(); }
+  if (s.state === "error") { st.textContent = "Lỗi: " + (s.error || "?"); $("btn-qr-again").style.display = ""; stopQrPoll(); }
 }
 
 function stopQrPoll() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 }
-function startQr() {
+function startQr(client) {
+  const chosen = (client === "web" || client === "pc") ? client : (qrClient === "web" || qrClient === "pc" ? qrClient : null);
+  if (!chosen) {
+    $("qr-status").textContent = "Hãy chọn kiểu đăng nhập (Web hoặc PC) trước khi lấy mã QR.";
+    return;
+  }
+  qrClient = chosen;
+  qrGen++;
+  const myGen = qrGen;
+  stopQrPoll();
   $("btn-qr-again").style.display = "none";
-  api("/api/qr/new", "POST").then(() => {
+  $("qr-status").textContent = "Đang tạo mã QR kiểu " + (chosen === "pc" ? "PC" : "Web") + "...";
+  api("/api/qr/new", "POST", { client: chosen }).then((x) => {
+    if (myGen !== qrGen || qrClient !== chosen) return;
+    if (x && x.error) {
+      $("qr-status").textContent = "Lỗi: " + x.error;
+      $("btn-qr-again").style.display = "";
+      return;
+    }
     stopQrPoll();
-    pollTimer = setInterval(pollQr, 3000);
-    pollQr();
+    pollTimer = setInterval(() => pollQr(myGen, chosen), 3000);
+    pollQr(myGen, chosen);
+  }).catch((e) => {
+    if (myGen !== qrGen || qrClient !== chosen) return;
+    $("qr-status").textContent = "Lỗi: " + ((e && e.message) || "lỗi mạng");
+    $("btn-qr-again").style.display = "";
   });
 }
 
@@ -3017,8 +3057,10 @@ function closeMenu() {
 }
 
 // -- wiring ---------------------------------------------------------------
-$("btn-qr").onclick = startQr;
-$("btn-qr-again").onclick = startQr;
+if ($("btn-qr-web")) $("btn-qr-web").onclick = () => startQr("web");
+if ($("btn-qr-pc")) $("btn-qr-pc").onclick = () => startQr("pc");
+if ($("btn-qr")) $("btn-qr").onclick = () => startQr(qrClient);
+if ($("btn-qr-again")) $("btn-qr-again").onclick = () => startQr(qrClient);
 $("btn-logout").onclick = () =>
   api("/api/logout", "POST").then(() => { window.location.href = (window.__zIng || "") + "/login"; })
     .catch(() => { window.location.href = (window.__zIng || "") + "/login"; });

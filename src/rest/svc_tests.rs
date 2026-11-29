@@ -1,6 +1,7 @@
 use super::*;
+use super::media_tests::upload_request;
 use super::{tests::{send,login_ok},send_tests::setup};
-use crate::{storage::write_private_atomic,store::Store,test_support::{FakeZalo,Fixture}};
+use crate::{storage::write_private_atomic,store::Store,test_support::{FakeZalo,Fixture},zalo::{crypto,http::ZaloEndpoints,ws}};
 
 #[tokio::test]
 async fn catalog_auth_unknown_deferred_validation_and_wire_methods(){
@@ -74,6 +75,10 @@ async fn core_messaging_services_send_exactly_what_python_sends(){
 mod oracle;
 #[path = "svc_transport_tests.rs"]
 mod transport;
+#[path = "svc_native_tests.rs"]
+mod native_tests;
+#[path = "svc_multistep_tests.rs"]
+mod multistep_tests;
 #[tokio::test]
 async fn recall_delete_local_rows_and_seen_v2_use_original_message(){
     let (app,root,_fake,state,cookie)=setup().await;
@@ -594,4 +599,705 @@ async fn quote_message_media_types_and_group_qmsg_attach() {
     let res = send(&app, "POST", "/api/svc/quote_message", &cookie, bad_webchat_payload.to_string()).await;
     assert_eq!(res.0, 400, "{}", res.2);
     assert_eq!(state.calls.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn upload_services_wire_contracts_and_security_rejections() {
+    use md5::{Digest, Md5};
+    use std::{collections::HashMap, time::Duration};
+    use tokio::sync::mpsc;
+
+    const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    type CapturedCall = (
+        String,
+        String,
+        HashMap<String, String>,
+        Option<Value>,
+        String,
+        String,
+        String,
+        Vec<u8>,
+    );
+
+    #[derive(Clone)]
+    struct UploadFake {
+        calls: Arc<Mutex<Vec<CapturedCall>>>,
+        events: mpsc::Sender<Value>,
+        receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<Value>>>,
+        file_url: Arc<Mutex<String>>,
+    }
+
+    async fn upload_socket(
+        State(state): State<UploadFake>,
+        upgrade: axum::extract::ws::WebSocketUpgrade,
+    ) -> Response {
+        use axum::extract::ws::Message;
+        upgrade.on_upgrade(move |mut socket| async move {
+            socket
+                .send(Message::Binary(ws::encode(1, 1, &json!({"key": KEY})).into()))
+                .await
+                .unwrap();
+            while let Some(batch) = state.receiver.lock().await.recv().await {
+                let payload = json!({"encrypt": 0, "data": json!({"data": batch}).to_string()});
+                if socket.send(Message::Binary(ws::encode(601, 0, &payload).into())).await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    async fn fake_upload(State(state): State<UploadFake>, request: Request) -> Response {
+        let method = request.method().to_string();
+        let path = request.uri().path().to_owned();
+        let ctype = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        if !ctype.starts_with("multipart/") {
+            return Json(json!({
+                "error_code": 0,
+                "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": {}})).unwrap()
+            }))
+            .into_response();
+        }
+        assert_eq!(request.headers()[header::COOKIE], "zpw_sek=fake-cookie");
+        let url = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
+        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("zpw_ver").map(String::as_str), Some("697"));
+        assert_eq!(query.get("zpw_type").map(String::as_str), Some("24"));
+        let encrypted_params_opt = query
+            .get("params")
+            .map(|enc| crypto::postlogin(&json!({"data": enc}), KEY).unwrap());
+        let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+        let parts = attachment::parse(&bytes, &ctype).unwrap();
+        assert_eq!(parts.files.len(), 1);
+        let (part_field, part) = parts.files.into_iter().next().unwrap();
+        state.calls.lock().unwrap().push((
+            method,
+            path.clone(),
+            query,
+            encrypted_params_opt.clone(),
+            part_field,
+            part.filename,
+            part.mime,
+            part.data,
+        ));
+        let reply = if path.ends_with("/photo_original/upload") {
+            json!({
+                "finished": 1,
+                "photoId": "fake-photo-1",
+                "normalUrl": "https://cdn.example/normal.jpg",
+                "hdUrl": "https://cdn.example/hd.jpg",
+                "thumbUrl": "https://cdn.example/thumb.jpg",
+                "chunkId": 1,
+                "clientFileId": 11
+            })
+        } else if path.ends_with("/asyncfile/upload") {
+            let client_id = encrypted_params_opt
+                .as_ref()
+                .and_then(|p| p.get("clientId"))
+                .cloned()
+                .unwrap_or(json!(1));
+            let file_id = format!("fake-file-{client_id}");
+            let file_url = state.file_url.lock().unwrap().clone();
+            let batch = json!({
+                "controls": [{
+                    "content": {
+                        "act_type": "file_done",
+                        "fileId": file_id,
+                        "data": json!({"url": file_url}).to_string()
+                    }
+                }]
+            });
+            let events = state.events.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = events.send(batch).await;
+            });
+            json!({
+                "finished": 1,
+                "fileId": file_id,
+                "chunkId": 1,
+                "clientFileId": 22
+            })
+        } else {
+            json!({"ok": true})
+        };
+        Json(json!({
+            "error_code": 0,
+            "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": reply})).unwrap()
+        }))
+        .into_response()
+    }
+
+    let (events, receiver) = mpsc::channel(16);
+    let state = UploadFake {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        events,
+        receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+        file_url: Arc::new(Mutex::new(String::new())),
+    };
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .route("/ws", get(upload_socket))
+            .fallback(fake_upload)
+            .with_state(state.clone()),
+    )
+    .await;
+    let expected_file_url = format!("http://{}/synthetic-file", fake.addr);
+    *state.file_url.lock().unwrap() = expected_file_url.clone();
+
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "service_map": {"backuppcmobile": [format!("http://{}", fake.addr)]},
+            "send2me_id": "fake-s2m",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+            "zpw_enk": KEY,
+            "uid": "fake-own",
+            "device_id": "fake-device",
+            "client": "pc",
+            "zpw_sek": "fake-cookie"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "1"), ("ZALO_PC_WS_BACKOFF_MS", "20")])
+            .unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(640_u32.to_be_bytes());
+    png.extend(360_u32.to_be_bytes());
+
+    // 1. change_account_avatar
+    let res = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/change_account_avatar",
+        &[("confirm", "true")],
+        Some(("avatar.png", "image/png", &png)),
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.1);
+    assert_eq!(res.1["ok"], true);
+    assert_eq!(res.1["action"], "change_account_avatar");
+    assert!(res.1.get("source").is_none());
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, query, params_opt, field, filename, mime, bytes) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/profile/upavatar");
+        assert!(!query.contains_key("type"));
+        let params = params_opt.as_ref().unwrap();
+        assert_eq!(params["avatarSize"], 120);
+        assert_eq!(params["language"], "vi");
+        let meta: Value = serde_json::from_str(params["metaData"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["origin"], json!({"width": 640, "height": 360}));
+        assert_eq!(meta["processed"], json!({"width": 640, "height": 360, "size": png.len()}));
+        assert_eq!(field, "fileContent");
+        assert_eq!(filename, "blob");
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, &png);
+    }
+
+    // 2. change_group_avatar
+    let res = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/change_group_avatar",
+        &[("thread_id", "g-100"), ("type", "group"), ("confirm", "true")],
+        Some(("gavatar.png", "image/png", &png)),
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.1);
+    assert_eq!(res.1["ok"], true);
+    assert_eq!(res.1["action"], "change_group_avatar");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, query, params_opt, field, filename, mime, bytes) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/group/upavatar");
+        assert!(!query.contains_key("type"));
+        let params = params_opt.as_ref().unwrap();
+        assert_eq!(params["grid"], "g-100");
+        assert_eq!(params["originWidth"], 640);
+        assert_eq!(params["originHeight"], 360);
+        assert_eq!(field, "fileContent");
+        assert_eq!(filename, "blob");
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, &png);
+    }
+
+    // 3. upload_attachment (image)
+    let res = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/upload_attachment",
+        &[("thread_id", "u-200"), ("type", "user")],
+        Some(("pic.png", "image/png", &png)),
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.1);
+    assert_eq!(res.1["ok"], true);
+    assert_eq!(res.1["action"], "upload_attachment");
+    assert_eq!(res.1["source"], "zca");
+    assert_eq!(res.1["unverified"], true);
+    assert_eq!(res.1["data"][0]["fileType"], "image");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, query, params_opt, field, filename, _, bytes) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/message/photo_original/upload");
+        assert_eq!(query.get("type").map(String::as_str), Some("2"));
+        let params = params_opt.as_ref().unwrap();
+        assert_eq!(params["toid"], "u-200");
+        assert_eq!(params["chunkId"], 1);
+        assert_eq!(params["totalChunk"], 1);
+        assert_eq!(field, "chunkContent");
+        assert_eq!(filename, "pic.png");
+        assert_eq!(bytes, &png);
+    }
+
+    // 4. upload_attachment (non-image, WS file_done)
+    let doc_bytes = b"hello-attachment-doc";
+    let expected_md5 = format!("{:x}", Md5::digest(doc_bytes));
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/upload_attachment",
+            &[("thread_id", "g-100"), ("type", "group")],
+            Some(("doc.txt", "text/plain", doc_bytes)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.0, 200, "{}", res.1);
+    assert_eq!(res.1["ok"], true);
+    assert_eq!(res.1["source"], "zca");
+    assert_eq!(res.1["data"][0]["fileType"], "others");
+    assert_eq!(res.1["data"][0]["fileUrl"], expected_file_url);
+    assert_eq!(res.1["data"][0]["checksum"], expected_md5);
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, query, params_opt, field, filename, _, bytes) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/group/asyncfile/upload");
+        assert_eq!(query.get("type").map(String::as_str), Some("11"));
+        let params = params_opt.as_ref().unwrap();
+        assert_eq!(params["grid"], "g-100");
+        assert_eq!(field, "chunkContent");
+        assert_eq!(filename, "doc.txt");
+        assert_eq!(bytes, doc_bytes);
+    }
+
+    // 5. upload_product_photo
+    let res = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/upload_product_photo",
+        &[],
+        Some(("prod.png", "image/png", &png)),
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.1);
+    assert_eq!(res.1["ok"], true);
+    assert_eq!(res.1["source"], "zca");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, query, params_opt, field, filename, _, bytes) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/product/upload/photo");
+        assert!(!query.contains_key("type"));
+        let params = params_opt.as_ref().unwrap();
+        assert_eq!(params["toid"], "fake-s2m");
+        assert_eq!(params["featureId"], 1);
+        assert_eq!(field, "chunkContent");
+        assert_eq!(filename, "undefined");
+        assert_eq!(bytes, &png);
+    }
+
+    // 6. upload_backup_chunk
+    let chunk_bytes = b"backup-chunk-bytes";
+    let res = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/upload_backup_chunk",
+        &[],
+        Some(("chunk.bin", "application/octet-stream", chunk_bytes)),
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.1);
+    assert_eq!(res.1["ok"], true);
+    assert_eq!(res.1["source"], "zca");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, query, params_opt, field, filename, _, bytes) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/backuppc2mb/upload");
+        assert!(!query.contains_key("params"));
+        assert!(!query.contains_key("type"));
+        assert!(params_opt.is_none());
+        assert_eq!(field, "chunkContent");
+        assert_eq!(filename, "chunk.bin");
+        assert_eq!(bytes, chunk_bytes);
+    }
+
+    // Security rejections (zero upstream calls)
+    let before = state.calls.lock().unwrap().len();
+    assert_eq!(
+        send(&app, "POST", "/api/svc/change_account_avatar", &cookie, "{}")
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/upload_attachment",
+            &[("thread_id", "u-1"), ("url", "http://127.0.0.1/x")],
+            Some(("doc.txt", "text/plain", b"hi")),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/upload_attachment",
+            &[("thread_id", "u-1"), ("path", "/etc/passwd")],
+            Some(("doc.txt", "text/plain", b"hi")),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/change_account_avatar",
+            &[],
+            Some(("a.png", "image/png", &png)),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/change_group_avatar",
+            &[("thread_id", "g-100"), ("type", "group")],
+            Some(("a.png", "image/png", &png)),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/change_account_avatar",
+            &[("confirm", "true")],
+            Some(("a.png", "image/png", b"not-an-image")),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/upload_product_photo",
+            &[],
+            Some(("p.png", "image/png", b"not-an-image")),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/upload_attachment",
+            &[("thread_id", "u-1"), ("type", "user")],
+            Some(("malware.exe", "application/octet-stream", b"MZ")),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        upload_request(
+            &app,
+            &cookie,
+            "/api/svc/upload_backup_chunk",
+            &[],
+            Some(("chunk.bin", "text/html", b"<html>")),
+        )
+        .await
+        .0,
+        400
+    );
+    let grp_user = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/change_group_avatar",
+        &[("thread_id", "u-1"), ("type", "user"), ("confirm", "true")],
+        Some(("a.png", "image/png", &png)),
+    )
+    .await;
+    assert_eq!(grp_user.0, 409);
+    assert_eq!(grp_user.1["status"], "unsupported");
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+
+    // upload_backup_chunk when backuppcmobile is absent from service_map -> 409 unsupported
+    let (app_no_map, _root2, _fake2, state2, cookie2) = setup().await;
+    let missing_map = upload_request(
+        &app_no_map,
+        &cookie2,
+        "/api/svc/upload_backup_chunk",
+        &[],
+        Some(("chunk.bin", "application/octet-stream", b"abc")),
+    )
+    .await;
+    assert_eq!(missing_map.0, 409);
+    assert_eq!(missing_map.1["status"], "unsupported");
+    assert!(state2.calls.lock().unwrap().is_empty());
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+    send(&app_no_map, "POST", "/api/zalo/logout", &cookie2, "{}").await;
+}
+
+#[tokio::test]
+async fn new_account_pin_biz_and_scan_url_services_validation() {
+    let (app, _root, _fake, state, cookie) = setup().await;
+
+    // 1. delete_avatar
+    assert_eq!(
+        send(&app, "POST", "/api/svc/delete_avatar", &cookie, r#"{"photoId":"p1,p2"}"#)
+            .await
+            .0,
+        400
+    );
+    assert!(state.calls.lock().unwrap().is_empty());
+    let res = send(
+        &app,
+        "POST",
+        "/api/svc/delete_avatar",
+        &cookie,
+        r#"{"photoId":"p1,p2","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    assert_eq!(res.2["source"], "zca");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/api/social/del-avatars");
+        assert_eq!(body["delPhotos"], r#"[{"photoId":"p1"},{"photoId":"p2"}]"#);
+        assert_eq!(body["imei"], "fake-device");
+    }
+
+    // 2. reuse_avatar
+    let before = state.calls.lock().unwrap().len();
+    assert_eq!(
+        send(&app, "POST", "/api/svc/reuse_avatar", &cookie, r#"{"photoId":"p1"}"#)
+            .await
+            .0,
+        400
+    );
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+    let res = send(
+        &app,
+        "POST",
+        "/api/svc/reuse_avatar",
+        &cookie,
+        r#"{"photoId":"p1","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/api/social/reuse-avatar");
+        assert_eq!(body["photoId"], "p1");
+        assert_eq!(body["isPostSocial"], 0);
+        assert_eq!(body["imei"], "fake-device");
+    }
+
+    // 3. update_hidden_convers_pin
+    let before = state.calls.lock().unwrap().len();
+    assert_eq!(
+        send(&app, "POST", "/api/svc/update_hidden_convers_pin", &cookie, r#"{"pin":"1234"}"#)
+            .await
+            .0,
+        400
+    );
+    for bad_pin in ["123", "12345", "abcd"] {
+        let res = send(
+            &app,
+            "POST",
+            "/api/svc/update_hidden_convers_pin",
+            &cookie,
+            json!({"pin": bad_pin, "confirm": true}).to_string(),
+        )
+        .await;
+        assert_eq!(res.0, 400);
+        assert!(
+            !res.2.to_string().contains(bad_pin),
+            "error response leaked invalid pin"
+        );
+    }
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+    let res = send(
+        &app,
+        "POST",
+        "/api/svc/update_hidden_convers_pin",
+        &cookie,
+        r#"{"pin":"1234","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    assert!(res.2.get("source").is_none());
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/api/hiddenconvers/update-pin");
+        assert_eq!(body["new_pin"], "81dc9bdb52d04dc20036dbd8313ed055");
+        assert_eq!(body["imei"], "fake-device");
+    }
+
+    // 4. reset_hidden_convers_pin
+    let before = state.calls.lock().unwrap().len();
+    assert_eq!(
+        send(&app, "POST", "/api/svc/reset_hidden_convers_pin", &cookie, "{}")
+            .await
+            .0,
+        400
+    );
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+    let res = send(
+        &app,
+        "POST",
+        "/api/svc/reset_hidden_convers_pin",
+        &cookie,
+        r#"{"confirm":true}"#,
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, _) = calls.last().unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/api/hiddenconvers/reset");
+    }
+
+    // 5. register_trial_biz_account & push_profile_verification_message
+    let before = state.calls.lock().unwrap().len();
+    for action in ["register_trial_biz_account", "push_profile_verification_message"] {
+        assert_eq!(
+            send(&app, "POST", &format!("/api/svc/{action}"), &cookie, "{}")
+                .await
+                .0,
+            400,
+            "{action}"
+        );
+    }
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+
+    let res = send(
+        &app,
+        "POST",
+        "/api/svc/register_trial_biz_account",
+        &cookie,
+        r#"{"confirm":true}"#,
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/social/profile/biz-register-trial-v2");
+        assert_eq!(body["uid"], "fake-own");
+        assert_eq!(body["language"], "vi");
+    }
+
+    let res = send(
+        &app,
+        "POST",
+        "/api/svc/push_profile_verification_message",
+        &cookie,
+        r#"{"confirm":true}"#,
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/social/ekyc/push-oa");
+        assert_eq!(body["uid"], "fake-own");
+        assert_eq!(body["groupName"], "");
+        assert_eq!(body["type"], 0);
+    }
+
+    // 6. scan_u_r_l
+    let before = state.calls.lock().unwrap().len();
+    for bad_body in [
+        r#"{"url":"ftp://example.com/a"}"#,
+        r#"{"url":"file:///etc/passwd"}"#,
+        r#"{"url":"javascript:alert(1)"}"#,
+        r#"{"url":"https://u:p@example.com"}"#,
+        r#"{"params":{"url":"file:///etc/passwd"}}"#,
+        r#"{"url":"ftp://example.com","params":{"url":"https://example.com"}}"#,
+    ] {
+        assert_eq!(
+            send(&app, "POST", "/api/svc/scan_u_r_l", &cookie, bad_body)
+                .await
+                .0,
+            400,
+            "{bad_body}"
+        );
+    }
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+
+    let res = send(
+        &app,
+        "POST",
+        "/api/svc/scan_u_r_l",
+        &cookie,
+        r#"{"url":"https://example.com/path?a=1"}"#,
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    assert_eq!(res.2["source"], "zca");
+    assert_eq!(res.2["unverified"], true);
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/message/scanurl");
+        assert_eq!(body, &json!({"url": "https://example.com/path?a=1"}));
+    }
 }

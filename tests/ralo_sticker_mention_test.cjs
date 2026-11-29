@@ -434,7 +434,7 @@ test("Bug 2.2: falls back to /api/stickers/detail/{id} when category lacks stick
   assert.deepEqual(imgs.map((img) => img.getAttribute("src")), [detailUrlA, detailUrlB]);
 });
 
-test("Bug 2.3: chat.sticker without id renders fallback text '[Sticker]' and NO <img>", async () => {
+test("Bug 2.3: chat.sticker without id renders .filecard.media-unavail.sticker-unavail with sticker icon and NO <img>", async () => {
   const { hook, getEl, stickerFetches } = createSandbox();
   hook.S.uid = "9100000000000002936";
   hook.S.cur = { id: "6115500000758", type: "user", name: "Peer" };
@@ -460,7 +460,15 @@ test("Bug 2.3: chat.sticker without id renders fallback text '[Sticker]' and NO 
   assert.equal(msgsBox.querySelectorAll("div.msg").length, 1);
   assert.equal(msgsBox.querySelectorAll("img").length, 0, "must NOT render any <img>");
   const bub = msgsBox.querySelector("div.bub");
-  assert.ok(bub.textContent.includes("[Sticker]"), `bubble text should contain [Sticker], got: ${bub.textContent}`);
+  assert.ok(bub, "unavailable sticker should render inside div.bub");
+  const card = bub.querySelector(".filecard.media-unavail.sticker-unavail");
+  assert.ok(card, "must render .filecard.media-unavail.sticker-unavail");
+  const iconSvg = card.querySelector("svg");
+  assert.ok(iconSvg, "must render sticker SVG icon");
+  assert.equal(iconSvg.getAttribute("data-i"), "sticker");
+  assert.ok(card.textContent.includes("Sticker"));
+  assert.ok(card.textContent.includes("Sticker chỉ có trên điện thoại"));
+  assert.equal(bub.textContent.includes("[Sticker]"), false, `bubble text must NOT contain raw [Sticker], got: ${bub.textContent}`);
 });
 
 test("Bug 2.4: legacy stored row (kind: 'system' + raw.msgType: 'chat.sticker') renders as sticker bubble with <img>, not .sysmsg", async () => {

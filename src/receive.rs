@@ -41,6 +41,9 @@ pub struct Settings {
     pub read_sync_interval: Duration,
     pub computer: String,
     pub cipher_key: Option<Vec<u8>>,
+    pub ws_3003_reconnect_delay: Duration,
+    pub ws_3003_repeat_window: Duration,
+    pub ws_3003_probe_retry_delay: Duration,
 }
 
 impl Settings {
@@ -62,8 +65,40 @@ impl Settings {
             read_sync_interval: Duration::from_millis(config.read_sync_interval_ms),
             computer: config.zalo_computer.clone(),
             cipher_key: config.zalo_cipher_key.clone(),
+            ws_3003_reconnect_delay: Duration::from_secs(5),
+            ws_3003_repeat_window: Duration::from_secs(60),
+            ws_3003_probe_retry_delay: Duration::from_millis(500),
         }
     }
+}
+
+const WS_3003_PROBE_MAX_RETRIES: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionProbeOutcome {
+    Alive,
+    AuthFailed,
+    NetworkExhausted,
+    Stopped,
+}
+
+struct ResetAtomicBool(Arc<AtomicBool>);
+
+impl Drop for ResetAtomicBool {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn is_ws_3003_probe_auth_error(err: &crate::zalo::chat::Error) -> bool {
+    crate::zalo::chat::keep_alive_auth_error(err)
+        || matches!(
+            err,
+            crate::zalo::chat::Error::Crypto(
+                crate::zalo::crypto::Error::Outer(Some(-69 | 102))
+                    | crate::zalo::crypto::Error::Inner(Some(-69 | 102))
+            )
+        )
 }
 
 #[derive(Clone)]
@@ -84,6 +119,7 @@ struct SyncCoordinator {
     identity: (i64, i64),
     endpoints: ZaloEndpoints,
     http: Arc<ZaloHttp>,
+    chat: Arc<crate::zalo::chat::Chat>,
     ingress: Arc<Ingress>,
     health: Arc<AccountHealth>,
     valid: Arc<AtomicBool>,
@@ -98,8 +134,15 @@ struct SyncCoordinator {
     ctrl_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     ws_worker: Mutex<Option<JoinHandle<()>>>,
     ws_consumer: Mutex<Option<JoinHandle<()>>>,
+    ws_3003_worker: Mutex<Option<JoinHandle<()>>>,
     read_backfill_worker: Mutex<Option<JoinHandle<()>>>,
     ws_disconnected: AtomicBool,
+    ws_3003_checking: Arc<AtomicBool>,
+    ws_paused_3003: AtomicBool,
+    ws_3003_last_reconnect: Mutex<Option<Instant>>,
+    ws_3003_reconnect_delay: Duration,
+    ws_3003_repeat_window: Duration,
+    ws_3003_probe_retry_delay: Duration,
     ws_outbound: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     ws_urls: Mutex<Vec<String>>,
     ws_enabled: bool,
@@ -151,6 +194,9 @@ impl SyncCoordinator {
             }
         }
         if let Some(task) = self.read_backfill_worker.lock().unwrap().as_ref() {
+            task.abort();
+        }
+        if let Some(task) = self.ws_3003_worker.lock().unwrap().as_ref() {
             task.abort();
         }
         if !self.ws.lock().unwrap().kicked
@@ -263,6 +309,11 @@ impl SyncCoordinator {
             self.ws.lock().unwrap().state = "disabled";
             return;
         }
+        if self.ws_paused_3003.load(Ordering::Acquire)
+            || self.ws_3003_checking.load(Ordering::Acquire)
+        {
+            return;
+        }
         {
             let ws = self.ws.lock().unwrap();
             if ws.kicked || ws.duplicates >= 3 {
@@ -301,6 +352,11 @@ impl SyncCoordinator {
             Some(self.ws_outbound.clone()),
             move |state, note| {
                 let Some(c) = coord.upgrade() else { return; };
+                let is_kicked_3003 = state == "disabled" && c.ws.lock().unwrap().kicked;
+                if is_kicked_3003 {
+                    c.spawn_ws_3003_check();
+                    return;
+                }
                 if matches!(state, "connected" | "standdown" | "disabled" | "backoff") {
                     let detail = if note.is_empty() {
                         state.to_owned()
@@ -316,9 +372,6 @@ impl SyncCoordinator {
                     } else if matches!(state, "backoff" | "standdown") {
                         c.ws_disconnected.store(true, Ordering::Release);
                     }
-                }
-                if state == "disabled" && c.ws.lock().unwrap().kicked {
-                    c.revoke("kicked_out", health::REASON_REMOTE_REVOKED, "ws_bi_da");
                 }
             },
         )));
@@ -341,6 +394,126 @@ impl SyncCoordinator {
             while let Some(data) = receiver.recv().await {
                 if ingress.handle_from(data, "ws").await.is_err() {
                     ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
+                }
+            }
+        }));
+    }
+
+    async fn probe_session_after_3003(&self) -> SessionProbeOutcome {
+        for attempt in 0..=WS_3003_PROBE_MAX_RETRIES {
+            if !self.valid.load(Ordering::Acquire) {
+                return SessionProbeOutcome::Stopped;
+            }
+            match self.chat.keep_alive().await {
+                Ok(_) => return SessionProbeOutcome::Alive,
+                Err(crate::zalo::chat::Error::LoggedOut) => return SessionProbeOutcome::Stopped,
+                Err(err) if is_ws_3003_probe_auth_error(&err) => {
+                    return SessionProbeOutcome::AuthFailed;
+                }
+                Err(_) => {
+                    if attempt < WS_3003_PROBE_MAX_RETRIES {
+                        tokio::time::sleep(self.ws_3003_probe_retry_delay).await;
+                    }
+                }
+            }
+        }
+        SessionProbeOutcome::NetworkExhausted
+    }
+
+    fn spawn_ws_3003_check(self: &Arc<Self>) {
+        if !self.valid.load(Ordering::Acquire) {
+            return;
+        }
+        if self.ws_3003_checking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let checking_guard = ResetAtomicBool(self.ws_3003_checking.clone());
+        let mut worker = self.ws_3003_worker.lock().unwrap();
+        if !self.valid.load(Ordering::Acquire) {
+            return;
+        }
+        let coord = Arc::clone(self);
+        *worker = Some(tokio::spawn(async move {
+            let checking_guard = checking_guard;
+            let (close_code, close_reason) = {
+                let ws = coord.ws.lock().unwrap();
+                ws.last_close
+                    .as_ref()
+                    .map(|c| (c.code, c.reason.clone()))
+                    .unwrap_or((3003_u16, String::new()))
+            };
+            let outcome = coord.probe_session_after_3003().await;
+            if !coord.valid.load(Ordering::Acquire) {
+                return;
+            }
+            match outcome {
+                SessionProbeOutcome::Stopped => {}
+                SessionProbeOutcome::AuthFailed | SessionProbeOutcome::NetworkExhausted => {
+                    let outcome_label = if outcome == SessionProbeOutcome::AuthFailed {
+                        "loi_xac_thuc"
+                    } else {
+                        "loi_mang_het_thu"
+                    };
+                    eprintln!(
+                        "[ws] 3003_kiem_phien {} code={close_code} ly_do={close_reason:?} ket_qua={outcome_label} noi_lai=false",
+                        crate::auth::now() as u64
+                    );
+                    coord.health.record("ws", "disabled: bi da (3003)");
+                    coord.revoke("kicked_out", health::REASON_REMOTE_REVOKED, "ws_bi_da");
+                }
+                SessionProbeOutcome::Alive => {
+                    let repeated_within_window = coord
+                        .ws_3003_last_reconnect
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|at| at.elapsed() < coord.ws_3003_repeat_window);
+                    if repeated_within_window {
+                        coord.ws_paused_3003.store(true, Ordering::Release);
+                        {
+                            let mut ws = coord.ws.lock().unwrap();
+                            ws.state = "disabled";
+                            ws.kicked = false;
+                            ws.last_error = "ws_tam_dung_3003".into();
+                        }
+                        coord.health.record("ws", "ws_tam_dung_3003");
+                        eprintln!(
+                            "[ws] 3003_kiem_phien {} code={close_code} ly_do={close_reason:?} ket_qua=phien_con_song noi_lai=false hanh_dong=ws_tam_dung_3003",
+                            crate::auth::now() as u64
+                        );
+                        return;
+                    }
+                    {
+                        let mut ws = coord.ws.lock().unwrap();
+                        ws.state = "backoff";
+                        ws.kicked = false;
+                        ws.last_error = "3003_phien_con_song".into();
+                    }
+                    coord.health.record("ws", "3003_phien_con_song");
+                    eprintln!(
+                        "[ws] 3003_kiem_phien {} code={close_code} ly_do={close_reason:?} ket_qua=phien_con_song noi_lai=true cho_ms={}",
+                        crate::auth::now() as u64,
+                        coord.ws_3003_reconnect_delay.as_millis()
+                    );
+                    tokio::time::sleep(coord.ws_3003_reconnect_delay).await;
+                    if !coord.valid.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let prev_worker = coord.ws_worker.lock().unwrap().take();
+                    if let Some(task) = prev_worker {
+                        let _ = task.await;
+                    }
+                    if !coord.valid.load(Ordering::Acquire) {
+                        return;
+                    }
+                    *coord.ws_3003_last_reconnect.lock().unwrap() = Some(Instant::now());
+                    coord.ws_disconnected.store(true, Ordering::Release);
+                    {
+                        let mut ws = coord.ws.lock().unwrap();
+                        ws.reconnects += 1;
+                        ws.kicked = false;
+                    }
+                    drop(checking_guard);
+                    coord.spawn_ws();
                 }
             }
         }));
@@ -625,7 +798,12 @@ impl SyncCoordinator {
         };
         if refreshed && self.valid.load(Ordering::Acquire) {
             self.spawn_ws();
-            self.spawn_read_backfill(true);
+            let (cursors, uid) = {
+                let cfg = self.msg_config.lock().unwrap();
+                (cfg.cursors.clone(), cfg.uid.clone())
+            };
+            let has_saved_cursor = cursors.load(Channel::Msg, &uid) != Cursor::default();
+            self.spawn_read_backfill(has_saved_cursor);
         }
         let status = self.msg.lock().unwrap();
         json!({"ok": sync && status.state == "running", "sync": status.state, "sync_error": status.last_error})
@@ -726,12 +904,10 @@ impl Receive {
             )
             .map_err(|_| "khong_mo_duoc_kho_tin")?,
         );
-        let client = session
-            .client()
-            .unwrap_or_else(|| qr_login::ClientKind::from_identity(identity));
-        let user_agent = client.user_agent(identity);
+        let user_agent = session.user_agent(identity);
         let mut http = ZaloHttp::new(endpoints.clone(), &user_agent).map_err(|_| "khong_tao_duoc_http_nhan")?;
-        http.session_cookie(&settings.cookie_name, session.cookie()).map_err(|_| "cookie_zalo_khong_hop_le")?;
+        let cookie_header = session.cookie_header(&settings.cookie_name);
+        http.session_cookie_header(&cookie_header).map_err(|_| "cookie_zalo_khong_hop_le")?;
         let http = Arc::new(http);
         let cursors = Arc::new(CursorStore::open(&settings.dir));
         let ws = Arc::new(Mutex::new(ws::Status {
@@ -746,7 +922,7 @@ impl Receive {
             &settings.dir,
             &session.uid_text(),
             endpoints.clone(),
-            &format!("{}={}", settings.cookie_name, session.cookie()),
+            &cookie_header,
             &user_agent,
             valid.clone(),
         ));
@@ -862,6 +1038,14 @@ impl Receive {
             let ps = phone_sync.clone();
             ingress.set_phone_sync_hook(Arc::new(move |data| ps.handle_control_batch(data)));
         }
+        {
+            let ps = Arc::downgrade(&phone_sync);
+            ingress.set_missing_msg_catchup(Arc::new(move |kind, thread_id, msg_id| {
+                if let Some(ps) = ps.upgrade() {
+                    ps.request_thread_catchup(kind, thread_id, msg_id);
+                }
+            }));
+        }
         phone_sync.spawn_resume_if_pending();
         let keepalive_ok = Arc::new(AtomicU64::new(0));
         let login_refreshes = Arc::new(AtomicU64::new(0));
@@ -872,6 +1056,7 @@ impl Receive {
             identity,
             endpoints,
             http,
+            chat: chat.clone(),
             ingress: ingress.clone(),
             health,
             valid: valid.clone(),
@@ -886,8 +1071,15 @@ impl Receive {
             ctrl_worker: ctrl_worker.clone(),
             ws_worker: Mutex::new(None),
             ws_consumer: Mutex::new(None),
+            ws_3003_worker: Mutex::new(None),
             read_backfill_worker: Mutex::new(None),
             ws_disconnected: AtomicBool::new(false),
+            ws_3003_checking: Arc::new(AtomicBool::new(false)),
+            ws_paused_3003: AtomicBool::new(false),
+            ws_3003_last_reconnect: Mutex::new(None),
+            ws_3003_reconnect_delay: settings.ws_3003_reconnect_delay,
+            ws_3003_repeat_window: settings.ws_3003_repeat_window,
+            ws_3003_probe_retry_delay: settings.ws_3003_probe_retry_delay,
             ws_outbound,
             ws_urls: Mutex::new(session.ws_urls()),
             ws_enabled: settings.ws_enabled,
@@ -896,7 +1088,7 @@ impl Receive {
             ws_max_backoff: settings.ws_max_backoff,
             poll_backoff: settings.poll_backoff,
             poll_max_backoff: settings.poll_max_backoff,
-            cookie_header: format!("{}={}", settings.cookie_name, session.cookie()),
+            cookie_header,
             user_agent,
             computer: settings.computer.clone(),
             cipher_key: settings.cipher_key.clone(),
@@ -1219,6 +1411,9 @@ impl Receive {
         if let Some(worker) = self.coordinator.ws_consumer.lock().unwrap().as_ref() {
             worker.abort();
         }
+        if let Some(worker) = self.coordinator.ws_3003_worker.lock().unwrap().as_ref() {
+            worker.abort();
+        }
         if let Some(worker) = self.coordinator.read_backfill_worker.lock().unwrap().as_ref() {
             worker.abort();
         }
@@ -1474,6 +1669,20 @@ mod tests {
         use tokio_tungstenite::{accept_async, tungstenite::protocol::{CloseFrame, frame::coding::CloseCode}};
         use futures_util::SinkExt;
 
+        let keepalive_hits = Arc::new(AtomicUsize::new(0));
+        let kh = keepalive_hits.clone();
+        let fake_http = FakeZalo::spawn(Router::new().route(
+            "/keepalive",
+            get(move || {
+                let kh = kh.clone();
+                async move {
+                    kh.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({"error_code": 600, "data": {}}))
+                }
+            }),
+        ))
+        .await;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws_addr = listener.local_addr().unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
@@ -1481,8 +1690,13 @@ mod tests {
         let fake_ws = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             acc.fetch_add(1, Ordering::Relaxed);
-            let mut ws = accept_async(stream).await.unwrap();
-            let _ = ws.close(Some(CloseFrame { code: CloseCode::Library(3003), reason: "kicked".into() })).await;
+            let mut socket = accept_async(stream).await.unwrap();
+            let _ = socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::Library(3003),
+                    reason: "kicked".into(),
+                }))
+                .await;
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
 
@@ -1495,16 +1709,18 @@ mod tests {
             "device_id": "fake-dev",
             "client": "pc",
             "ws_endpoint": [format!("ws://{ws_addr}/ws")]
-        })).unwrap();
+        }))
+        .unwrap();
         let receive = Receive::start(
             &Settings::from_config(&config),
             &session,
-            ZaloEndpoints::loopback(ws_addr),
+            ZaloEndpoints::loopback_multi(fake_http.addr, &[ws_addr]),
             (24, 697),
             Webhooks::open(&root.0, &json!({})),
             Arc::new(EventHub::default()),
             None,
-        ).unwrap();
+        )
+        .unwrap();
 
         tokio::time::timeout(Duration::from_secs(3), async {
             let revoked = receive.revoked_notifier();
@@ -1514,16 +1730,382 @@ mod tests {
                     _ = tokio::time::sleep(Duration::from_millis(10)) => (),
                 }
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         fake_ws.await.unwrap();
 
         assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(keepalive_hits.load(Ordering::Relaxed), 1);
         assert_eq!(receive.end_reason(), Some(health::REASON_REMOTE_REVOKED));
         let st = receive.status();
         assert_eq!(st["sync"], "kicked_out");
         assert_eq!(st["ws"]["kicked"], true);
         assert_eq!(st["ws"]["active"], false);
         assert_eq!(st["ws"]["last_close"]["code"], 3003);
+        assert_eq!(st["ws"]["last_error"], "ws_bi_da");
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_close_3003_with_alive_session_reconnects_once_without_revoking() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{
+            accept_async,
+            tungstenite::{
+                Message,
+                protocol::{CloseFrame, frame::coding::CloseCode},
+            },
+        };
+        use futures_util::{SinkExt, StreamExt};
+
+        let keepalive_hits = Arc::new(AtomicUsize::new(0));
+        let kh = keepalive_hits.clone();
+        let fake_http = FakeZalo::spawn(Router::new().route(
+            "/keepalive",
+            get(move || {
+                let kh = kh.clone();
+                async move {
+                    kh.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({
+                        "error_code": 0,
+                        "data": crypto::session_encrypt(
+                            KEY,
+                            &json!({"error_code": 0, "data": {"ok": true}})
+                        ).unwrap()
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let acc = accepts.clone();
+        let fake_ws = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                acc.fetch_add(1, Ordering::Relaxed);
+                let mut socket = accept_async(stream).await.unwrap();
+                let _ = socket
+                    .send(Message::Binary(ws::encode(1, 1, &json!({"key": KEY}))))
+                    .await;
+                if idx == 0 {
+                    let _ = socket
+                        .close(Some(CloseFrame {
+                            code: CloseCode::Library(3003),
+                            reason: "other-client".into(),
+                        }))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                } else {
+                    while let Some(Ok(frame)) = socket.next().await {
+                        if let Message::Ping(p) = frame {
+                            let _ = socket.send(Message::Pong(p)).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "1")]).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_3003_reconnect_delay = Duration::from_millis(40);
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{ws_addr}/ws")]
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &settings,
+            &session,
+            ZaloEndpoints::loopback_multi(fake_http.addr, &[ws_addr]),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(accepts.load(Ordering::Relaxed) == 2
+                && receive.status()["ws"]["state"] == "connected")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(receive.valid.load(Ordering::Acquire));
+        assert!(receive.end_reason().is_none());
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        assert_eq!(keepalive_hits.load(Ordering::Relaxed), 1);
+        let st = receive.status();
+        assert_eq!(st["ws"]["state"], "connected");
+        assert_eq!(st["ws"]["active"], true);
+        assert_eq!(st["ws"]["kicked"], false);
+        assert!(
+            receive
+                .coordinator
+                .health
+                .summary(20)["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["kind"] == "ws" && ev["detail"] == "3003_phien_con_song")
+        );
+
+        receive.stop();
+        fake_ws.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_repeated_3003_within_60s_pauses_ws_keeps_http_poll_and_does_not_revoke() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{
+            accept_async,
+            tungstenite::{
+                Message,
+                protocol::{CloseFrame, frame::coding::CloseCode},
+            },
+        };
+        use futures_util::SinkExt;
+
+        let keepalive_hits = Arc::new(AtomicUsize::new(0));
+        let kh = keepalive_hits.clone();
+        let poll_hits = Arc::new(AtomicUsize::new(0));
+        let fake_http = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/keepalive",
+                    get(move || {
+                        let kh = kh.clone();
+                        async move {
+                            kh.fetch_add(1, Ordering::Relaxed);
+                            Json(json!({
+                                "error_code": 0,
+                                "data": crypto::session_encrypt(
+                                    KEY,
+                                    &json!({"error_code": 0, "data": {"ok": true}})
+                                ).unwrap()
+                            }))
+                        }
+                    }),
+                )
+                .route("/msg/", get(poll))
+                .with_state(poll_hits.clone()),
+        )
+        .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let acc = accepts.clone();
+        let fake_ws = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let idx = acc.fetch_add(1, Ordering::Relaxed);
+                let mut socket = accept_async(stream).await.unwrap();
+                let _ = socket
+                    .send(Message::Binary(ws::encode(1, 1, &json!({"key": KEY}))))
+                    .await;
+                if idx == 0 {
+                    let _ = socket
+                        .close(Some(CloseFrame {
+                            code: CloseCode::Library(3003),
+                            reason: "kick-1".into(),
+                        }))
+                        .await;
+                } else {
+                    let _ = socket
+                        .send(Message::Binary(ws::encode(3003, 1, &json!({}))))
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "1")]).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_3003_reconnect_delay = Duration::from_millis(30);
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{ws_addr}/ws")],
+            "poll_msg_urls": [format!("http://{}/msg", fake_http.addr)]
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &settings,
+            &session,
+            ZaloEndpoints::loopback_multi(fake_http.addr, &[ws_addr]),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(accepts.load(Ordering::Relaxed) == 2
+                && receive.status()["ws"]["last_error"] == "ws_tam_dung_3003"
+                && receive.status()["ws"]["state"] == "disabled")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            receive
+                .coordinator
+                .health
+                .summary(20)["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["kind"] == "ws" && ev["detail"] == "3003_phien_con_song")
+        );
+
+        let polls_at_pause = poll_hits.load(Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while poll_hits.load(Ordering::Relaxed) <= polls_at_pause {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        receive.coordinator.spawn_ws();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert!(receive.valid.load(Ordering::Acquire));
+        assert!(receive.end_reason().is_none());
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        assert_eq!(keepalive_hits.load(Ordering::Relaxed), 2);
+        let st = receive.status();
+        assert_eq!(st["sync"], "running");
+        assert_eq!(st["ws"]["state"], "disabled");
+        assert_eq!(st["ws"]["active"], false);
+        assert_eq!(st["ws"]["kicked"], false);
+        assert_eq!(st["ws"]["last_error"], "ws_tam_dung_3003");
+        assert_eq!(
+            receive
+                .coordinator
+                .health
+                .last("ws")
+                .map(|ev| ev.detail)
+                .as_deref(),
+            Some("ws_tam_dung_3003")
+        );
+
+        receive.stop();
+        fake_ws.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_close_3003_probe_network_error_retries_twice_then_revokes() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{
+            accept_async,
+            tungstenite::protocol::{CloseFrame, frame::coding::CloseCode},
+        };
+        use futures_util::SinkExt;
+
+        let keepalive_hits = Arc::new(AtomicUsize::new(0));
+        let kh = keepalive_hits.clone();
+        let fake_http = FakeZalo::spawn(Router::new().route(
+            "/keepalive",
+            get(move || {
+                let kh = kh.clone();
+                async move {
+                    kh.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error_code": 500})))
+                }
+            }),
+        ))
+        .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let acc = accepts.clone();
+        let fake_ws = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acc.fetch_add(1, Ordering::Relaxed);
+            let mut socket = accept_async(stream).await.unwrap();
+            let _ = socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::Library(3003),
+                    reason: "kicked-net".into(),
+                }))
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "1")]).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_3003_probe_retry_delay = Duration::from_millis(10);
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{ws_addr}/ws")]
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &settings,
+            &session,
+            ZaloEndpoints::loopback_multi(fake_http.addr, &[ws_addr]),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let revoked = receive.revoked_notifier();
+            while receive.valid.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = revoked.notified() => (),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => (),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        fake_ws.await.unwrap();
+
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(keepalive_hits.load(Ordering::Relaxed), 3);
+        assert_eq!(receive.end_reason(), Some(health::REASON_REMOTE_REVOKED));
+        let st = receive.status();
+        assert_eq!(st["sync"], "kicked_out");
+        assert_eq!(st["ws"]["kicked"], true);
+        assert_eq!(st["ws"]["active"], false);
+        assert_eq!(st["ws"]["last_close"]["code"], 3003);
+        assert_eq!(st["ws"]["last_error"], "ws_bi_da");
         receive.stop();
     }
 
@@ -2047,9 +2629,13 @@ mod tests {
     #[tokio::test]
     async fn web_refresh_poll_endpoints_sends_web_computer_name_and_web_user_agent() {
         use std::collections::HashMap;
+        use aes::Aes256;
         use axum::http::{HeaderMap, Uri, header};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+        use md5::{Digest, Md5};
 
-        let captured: Arc<Mutex<Option<(String, String, HashMap<String, String>)>>> =
+        let captured: Arc<Mutex<Option<(String, String, String, HashMap<String, String>)>>> =
             Arc::new(Mutex::new(None));
         let fake = FakeZalo::spawn(Router::new().route(
             "/api/login/getLoginInfo",
@@ -2061,10 +2647,11 @@ mod tests {
                         let host = headers[header::HOST].to_str().unwrap().to_owned();
                         let ua = headers[header::USER_AGENT].to_str().unwrap().to_owned();
                         let origin = headers[header::ORIGIN].to_str().unwrap().to_owned();
+                        let cookie = headers[header::COOKIE].to_str().unwrap().to_owned();
                         let url = reqwest::Url::parse(&format!("http://fake.invalid{uri}")).unwrap();
                         let query: HashMap<String, String> =
                             url.query_pairs().into_owned().collect();
-                        *captured.lock().unwrap() = Some((ua, origin, query));
+                        *captured.lock().unwrap() = Some((ua, origin, cookie, query));
                         Json(json!({
                             "error_code": 0,
                             "data": {
@@ -2090,6 +2677,7 @@ mod tests {
             "client": "web",
             "computer": "DESKTOP-OLD",
             "device_id": "fake-web-id",
+            "web_cookies": {"zpsid": "fake-zpsid"},
         }))
         .unwrap();
         let receive = Receive::start(
@@ -2106,13 +2694,381 @@ mod tests {
         let ok = receive.coordinator.refresh_poll_endpoints().await.unwrap();
         assert!(ok);
 
-        let (ua, origin, query) = captured.lock().unwrap().take().unwrap();
-        assert_eq!(query.get("computer_name").map(String::as_str), Some("Web"));
+        let (ua, origin, cookie, query) = captured.lock().unwrap().take().unwrap();
+        assert!(cookie.contains("zpw_sek=fake-cookie"));
+        assert!(cookie.contains("zpsid=fake-zpsid"));
+        assert_eq!(query.get("enc_ver").map(String::as_str), Some("v2"));
+        assert_eq!(query.get("nretry").map(String::as_str), Some("0"));
         assert_eq!(query.get("type").map(String::as_str), Some("30"));
         assert_eq!(query.get("client_version").map(String::as_str), Some("695"));
-        assert_eq!(query.get("imei").map(String::as_str), Some("fake-web-id"));
+        assert_eq!(query.get("zpw_type").map(String::as_str), Some("30"));
+        assert_eq!(query.get("zpw_ver").map(String::as_str), Some("695"));
+        let zcid = query.get("zcid").unwrap();
+        let zcid_ext = query.get("zcid_ext").unwrap();
+        let digest = format!("{:X}", Md5::digest(zcid_ext.as_bytes()));
+        let mut key = [0u8; 32];
+        for (b, d) in key.iter_mut().zip(
+            digest
+                .bytes()
+                .step_by(2)
+                .take(8)
+                .chain(zcid.bytes().step_by(2).take(12))
+                .chain(zcid.bytes().rev().step_by(2).take(12)),
+        ) {
+            *b = d;
+        }
+        let mut encrypted = STANDARD.decode(query.get("params").unwrap()).unwrap();
+        let plain = cbc::Decryptor::<Aes256>::new((&key).into(), (&[0u8; 16]).into())
+            .decrypt_padded_mut::<Pkcs7>(&mut encrypted)
+            .unwrap();
+        let decrypted: Value = serde_json::from_slice(plain).unwrap();
+        assert_eq!(decrypted["computer_name"], "Web");
+        assert_eq!(decrypted["imei"], "fake-web-id");
         assert_eq!(ua, qr_login::WEB_USER_AGENT);
         assert_eq!(origin, "https://chat.zalo.me");
+
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn web_session_saved_user_agent_used_for_refresh_chat_poll_file_and_ws() {
+        use axum::{
+            extract::ws::{Message as AxumWsMessage, WebSocketUpgrade},
+            http::{HeaderMap, header},
+        };
+
+        let firefox_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0";
+        let refresh_ua: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let keepalive_ua: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let poll_ua: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let ws_ua: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let file_ua: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/api/login/getLoginInfo",
+                    get({
+                        let refresh_ua = refresh_ua.clone();
+                        move |headers: HeaderMap| {
+                            let refresh_ua = refresh_ua.clone();
+                            async move {
+                                let host = headers[header::HOST].to_str().unwrap().to_owned();
+                                let ua = headers
+                                    .get(header::USER_AGENT)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                *refresh_ua.lock().unwrap() = Some(ua);
+                                Json(json!({
+                                    "error_code": 0,
+                                    "data": {
+                                        "zpw_enk": KEY,
+                                        "zpw_chts_new": [format!("http://{host}/99100")],
+                                        "zpw_ctrs_new": [format!("http://{host}/99101")],
+                                    }
+                                }))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/keepalive",
+                    get({
+                        let keepalive_ua = keepalive_ua.clone();
+                        move |headers: HeaderMap| {
+                            let keepalive_ua = keepalive_ua.clone();
+                            async move {
+                                let ua = headers
+                                    .get(header::USER_AGENT)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                *keepalive_ua.lock().unwrap() = Some(ua);
+                                Json(json!({
+                                    "error_code": 0,
+                                    "data": crypto::session_encrypt(
+                                        KEY,
+                                        &json!({"error_code": 0, "data": {"ok": true}}),
+                                    ).unwrap()
+                                }))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/99100/",
+                    get({
+                        let poll_ua = poll_ua.clone();
+                        move |headers: HeaderMap| {
+                            let poll_ua = poll_ua.clone();
+                            async move {
+                                let ua = headers
+                                    .get(header::USER_AGENT)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                *poll_ua.lock().unwrap() = Some(ua);
+                                Json(json!({
+                                    "error_code": 0,
+                                    "data": crypto::session_encrypt(
+                                        KEY,
+                                        &json!({"error_code": 0, "data": {"lastActionId": "2"}}),
+                                    ).unwrap()
+                                }))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/99101/",
+                    get(|| async {
+                        Json(json!({
+                            "error_code": 0,
+                            "data": crypto::session_encrypt(
+                                KEY,
+                                &json!({"error_code": 0, "data": {"lastActionId": "2"}}),
+                            ).unwrap()
+                        }))
+                    }),
+                )
+                .route(
+                    "/ws",
+                    get({
+                        let ws_ua = ws_ua.clone();
+                        move |headers: HeaderMap, upgrade: WebSocketUpgrade| {
+                            let ws_ua = ws_ua.clone();
+                            async move {
+                                let ua = headers
+                                    .get(header::USER_AGENT)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                *ws_ua.lock().unwrap() = Some(ua);
+                                upgrade.on_upgrade(move |mut socket| async move {
+                                    let _ = socket
+                                        .send(AxumWsMessage::Binary(
+                                            ws::encode(1, 1, &json!({"key": KEY})).into(),
+                                        ))
+                                        .await;
+                                    while let Some(Ok(frame)) = socket.recv().await {
+                                        if let AxumWsMessage::Ping(p) = frame {
+                                            let _ = socket.send(AxumWsMessage::Pong(p)).await;
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/file.bin",
+                    get({
+                        let file_ua = file_ua.clone();
+                        move |headers: HeaderMap| {
+                            let file_ua = file_ua.clone();
+                            async move {
+                                let ua = headers
+                                    .get(header::USER_AGENT)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                *file_ua.lock().unwrap() = Some(ua);
+                                b"hello-file".to_vec()
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "1"),
+                ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000"),
+                ("ZALO_PC_POLL_BACKOFF_MS", "10"),
+                ("ZALO_PC_POLL_MAX_BACKOFF_MS", "20"),
+            ])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "client": "web",
+            "computer": "Web",
+            "device_id": "fake-web-id",
+            "user_agent": firefox_ua,
+            "poll_msg_urls": [format!("http://{}/99100", fake.addr)],
+            "poll_ctl_urls": [format!("http://{}/99101", fake.addr)],
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (30, 695),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        assert!(receive.coordinator.refresh_poll_endpoints().await.unwrap());
+        let ka = receive.chat.keep_alive().await.unwrap();
+        assert_eq!(ka["ok"], true);
+        let fetched = receive
+            .file_inbox
+            .fetch(&format!("http://{}/file.bin", fake.addr), None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(fetched.data, b"hello-file");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while poll_ua.lock().unwrap().is_none() || ws_ua.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(refresh_ua.lock().unwrap().as_deref(), Some(firefox_ua));
+        assert_eq!(keepalive_ua.lock().unwrap().as_deref(), Some(firefox_ua));
+        assert_eq!(poll_ua.lock().unwrap().as_deref(), Some(firefox_ua));
+        assert_eq!(ws_ua.lock().unwrap().as_deref(), Some(firefox_ua));
+        assert_eq!(file_ua.lock().unwrap().as_deref(), Some(firefox_ua));
+
+        receive.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_backfill_concurrent_with_main_poller_keeps_one_shot_poll_message() {
+        use axum::http::Uri;
+        use tokio::sync::Notify;
+
+        let root = Fixture::new();
+        CursorStore::open(&root.0)
+            .save(
+                Channel::Msg,
+                "fake-own",
+                &Cursor::from_value(&json!({"lastActionId": "500000"})),
+            )
+            .unwrap();
+
+        let delivered = Arc::new(AtomicBool::new(false));
+        let backfill_served = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/lp/",
+            get({
+                let delivered = delivered.clone();
+                let backfill_served = backfill_served.clone();
+                let notify = notify.clone();
+                move |uri: Uri| {
+                    let delivered = delivered.clone();
+                    let backfill_served = backfill_served.clone();
+                    let notify = notify.clone();
+                    async move {
+                        let params = uri
+                            .query()
+                            .unwrap_or("")
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("params="))
+                            .unwrap_or("");
+                        let is_backfill = params.starts_with("1,1,");
+                        if !is_backfill {
+                            let wait = notify.notified();
+                            tokio::pin!(wait);
+                            wait.as_mut().enable();
+                            if !backfill_served.load(Ordering::Acquire) {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(1000), wait).await;
+                            }
+                        }
+                        let data = if !delivered.swap(true, Ordering::AcqRel) {
+                            json!({
+                                "lastActionId": "500001",
+                                "more": 0,
+                                "msgs": [{
+                                    "msgId": "m-race-receive",
+                                    "uidFrom": "peer-race",
+                                    "idTo": "fake-own",
+                                    "content": "tin-backfill-khong-mat",
+                                    "ts": 1700000100000_i64
+                                }]
+                            })
+                        } else {
+                            json!({
+                                "lastActionId": "500001",
+                                "more": 0
+                            })
+                        };
+                        if is_backfill {
+                            backfill_served.store(true, Ordering::Release);
+                            notify.notify_waiters();
+                        }
+                        Json(json!({
+                            "error_code": 0,
+                            "data": crypto::session_encrypt(
+                                KEY,
+                                &json!({"error_code": 0, "data": data}),
+                            ).unwrap()
+                        }))
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "0"),
+                ("ZALO_PC_POLL_BACKOFF_MS", "5"),
+                ("ZALO_PC_POLL_MAX_BACKOFF_MS", "15"),
+            ])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "poll_msg_urls": [format!("http://{}/lp", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(receive.coordinator.backfill_done.load(Ordering::Acquire)
+                && CursorStore::open(&root.0)
+                    .load(Channel::Msg, "fake-own")
+                    .param()
+                    .starts_with("500001,"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(backfill_served.load(Ordering::Acquire));
+        let (msgs, _) = receive
+            .ingress
+            .store
+            .history("user", "peer-race", 10, 0, None)
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["id"], "m-race-receive");
+        assert_eq!(msgs[0]["text"], "tin-backfill-khong-mat");
 
         receive.stop();
     }

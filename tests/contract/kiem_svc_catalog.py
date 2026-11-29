@@ -20,7 +20,11 @@ SOURCE = ROOT / "tham-khao/python-app/zalo_pc_app"
 TABLE = ROOT / "src/rest/svc_catalog.json"
 HOSTS = {"conversation": "convers", "group_board": "board", "file": "file",
          **{k: k for k in ("chat", "group", "profile", "friend", "alias", "label", "sticker")}}
-RAW_BUILDERS = {"translateMessage": "translate", "translateMessageSuggest": "translate_suggest"}
+RAW_BUILDERS = {
+    "translateMessage": "translate",
+    "translateMessageSuggest": "translate_suggest",
+    "updateTranslateSetting": "update_translate_setting",
+}
 SECURITY = {
     "parse_link": "Xử lý URL ngoài cần ghim DNS và chặn chuyển hướng; endpoint Zalo tự tải URL nên chưa bảo đảm được chính sách source.rs.",
     "change_group_avatar": "Tải avatar lên từ tệp/URL cần multipart và kiểm nguồn bằng DNS ghim; JSON gateway chưa có đường upload được duyệt.",
@@ -39,7 +43,7 @@ SECURITY = {
     "upload_backup_chunk": "Tải phân mảnh sao lưu lên bằng BodyInit/multipart, khác JSON đã mã hóa; chưa có đường upload được duyệt.",
     "upload_product_photo": "Tải ảnh sản phẩm từ tệp/URL có thể đọc tệp cục bộ hoặc mạng nội bộ; chưa có đường upload được duyệt.",
 }
-TECHNICAL = {"get_stickers": "AES chuỗi rỗng cần gọi crypto::encrypt đang private tại src/zalo/crypto.rs:54; BRIEF-TIEP chỉ mở mod.rs và khai báo chat/http/session. Cần quyền nới hàm này; không viết lại mật mã."}
+TECHNICAL = {}
 
 
 def registry_host(entry):
@@ -125,9 +129,24 @@ def refresh_svc(table, names):
     table["get_unread_mark"]["wire"]["params"] = {}
     table["vote_poll"]["thread"] = "group"
     for action in names:
+        if table.get(action, {}).get("native") or table.get(action, {}).get("multistep"):
+            continue
         source = py["OPS"][action]
+        prev = table.get(action, {})
         if action in SECURITY or action in TECHNICAL:
             table[action] = {"manual": (SECURITY | TECHNICAL)[action], "manual_category": "security" if action in SECURITY else "technical"}
+        elif action == "get_stickers":
+            table[action] = {
+                "thread": source["thread"],
+                "label": source["label"],
+                "group": source["group"],
+                "fields": source["fields"],
+                "danger": source["danger"],
+                "kind": "svc",
+                "cases": prev.get("cases", []),
+                "wire": prev.get("wire", {"endpoint": ["GET", "sticker", "/api/message/sticker/category/list"], "raw_empty_params": True}),
+            }
+            continue
         entry=table[action]
         entry.update({k:source[k] for k in ("thread","label","group","fields","danger")})
         entry["kind"]="svc"
@@ -162,12 +181,17 @@ def refresh_zca(table,names):
     registry=json.loads((SOURCE/"zca_registry.json").read_text())["apis"]
     by={re.sub(r"(?<!^)(?=[A-Z])","_",e["name"]).lower():e for e in registry}
     for name in sorted(names):
+        existing=table.get(name,{})
+        if existing.get("native") or existing.get("multistep"):
+            continue
         e=by[name]
         entry={"kind":"zca","thread":"none","group":e["domain"],"label":e["summary"],"fields":[],"danger":e["danger"],"cases":[],"python_name":e["name"]}
-        reason=SECURITY.get(name) or (e.get("reason") if e["mode"]=="manual" else None)
+        reason=SECURITY.get(name) or (e.get("reason") if e["mode"]=="manual" and not existing.get("zca") else None)
         if reason:
             entry["manual"]=reason
             entry["manual_category"]="registry" if e["mode"]=="manual" else "security"
+        elif existing.get("zca") and e["mode"]=="manual":
+            entry=existing
         else:
             host = registry_host(e)
             defaults=py["signature_defaults"](e.get("signature"))
@@ -180,11 +204,17 @@ def refresh_zca(table,names):
                                           "metadata": {"immutableItems": []}}]}}]
                 if builder := RAW_BUILDERS.get(e["name"]):
                     entry["zca"]["builder"] = builder
-                    fields = {"threadId": "fake-thread", "srcLang": "vi", "desLang": "en", "text": "fake-text"}
-                    if builder == "translate":
-                        fields["msgId"] = "fake-message"
-                    inputs += [fields, {**fields, "type": "group", "reqId": "fake-request",
-                                        "immutableItems": '[{"value":"fake-item"}]'}]
+                    if builder == "update_translate_setting":
+                        inputs += [
+                            {"threadId": "fake-thread", "settings": {"auto": False, "suggest": True, "srcLang": "vi", "desLang": "en"}},
+                            {"threadId": "fake-thread", "type": "group", "settings": '{"auto":true,"srcLang":"en","desLang":"vi"}'},
+                        ]
+                    else:
+                        fields = {"threadId": "fake-thread", "srcLang": "vi", "desLang": "en", "text": "fake-text"}
+                        if builder == "translate":
+                            fields["msgId"] = "fake-message"
+                        inputs += [fields, {**fields, "type": "group", "reqId": "fake-request",
+                                            "immutableItems": '[{"value":"fake-item"}]'}]
                 for data in inputs:
                     expected = py["build_params"](e, data, {"imei": "fake-device", "uid": "fake-own", "language": "vi"})
                     entry["cases"].append({"input":data,"method":e.get("method","GET"),"path":e["path"],"body":expected,"reads":[]})
@@ -274,7 +304,7 @@ def main():
     registry=json.loads((SOURCE/"zca_registry.json").read_text())["apis"]
     registry={e["name"]:e for e in registry}
     for name,e in table.items():
-        modes=[k for k in ("wire","zca","legacy","manual") if e.get(k)]
+        modes=[k for k in ("wire","zca","legacy","native","multistep","manual") if e.get(k)]
         assert len(modes)==1,(name,modes)
         assert e.get("thread") in ("none","user","group","both")
         if modes[0] in ("wire","zca"):
@@ -304,7 +334,7 @@ def main():
             if e["zca"]["mode"]=="template":
                 assert all(v[0] in ("lit","now","ctx","arg","bool01","str","num","json","join") for v in e["zca"]["params"].values()),name
     for kind,names in groups.items():
-        done=sorted(n for n in names if n in table and any(table[n].get(k) for k in ("wire","zca","legacy")))
+        done=sorted(n for n in names if n in table and any(table[n].get(k) for k in ("wire","zca","legacy","native","multistep")))
         manual=sorted(n for n in names if n in table and table[n].get("manual"))
         pending=sorted(names-set(done)-set(manual))
         print(f"{kind}: implemented={len(done)}/{len(names)}; manual={len(manual)}; pending={len(pending)}")
@@ -326,9 +356,9 @@ def main():
         path=ROOT/"docs/M9.md"
         marker="\n## Số đo bảng thực thi\n"
         plan=path.read_text().split(marker)[0]
-        lines=["", "## Số đo bảng thực thi", "", "Sinh bằng `python3 -B tests/contract/kiem_svc_catalog.py --report`; số thực thi chỉ tính `wire`/`legacy`/`zca`, không tính `manual`.", "", "| Loại | Tổng | Thực thi | Manual | Chưa có mục |", "|---|---:|---:|---:|---:|"]
+        lines=["", "## Số đo bảng thực thi", "", "Sinh bằng `python3 -B tests/contract/kiem_svc_catalog.py --report`; số thực thi chỉ tính `wire`/`legacy`/`zca`/`native`/`multistep`, không tính `manual`.", "", "| Loại | Tổng | Thực thi | Manual | Chưa có mục |", "|---|---:|---:|---:|---:|"]
         for kind,names in groups.items():
-            done=sum(any(table[n].get(k) for k in ("wire","legacy","zca")) for n in names)
+            done=sum(any(table[n].get(k) for k in ("wire","legacy","zca","native","multistep")) for n in names)
             manual=sum(bool(table[n].get("manual")) for n in names)
             lines.append(f"| {kind} | {len(names)} | {done} | {manual} | {len(names)-done-manual} |")
         lines.extend(["",f"Registry toàn bộ: {total_registry}/{len(registry)} manual; tập HA: {catalog_registry}/{len(groups['zca'])}.","","| Nguồn manual | Trước | Sau |","|---|---:|---:|"])
@@ -337,10 +367,18 @@ def main():
         if before_table:
             lines.extend(["", "### Từng mục manual đã mở so với mốc trước", "", "| Action | Loại | Chế độ mới | Điểm nối |", "|---|---|---|---|"])
             for name,entry in sorted(table.items()):
-                if before_table[name].get("manual") and not entry.get("manual"):
-                    mode="wire" if entry.get("wire") else entry["zca"]["mode"]
-                    endpoint=(entry.get("wire") or entry.get("zca"))["endpoint"]
-                    lines.append(f"| `{name}` | {entry['kind']} | {mode} | `{endpoint[0]} {endpoint[2]}` |")
+                if before_table.get(name, {}).get("manual") and not entry.get("manual"):
+                    if entry.get("native"):
+                        mode = "native"
+                        lines.append(f"| `{name}` | {entry['kind']} | {mode} | `POST /api/svc/{name}` |")
+                    elif entry.get("multistep"):
+                        lines.append(f"| `{name}` | {entry['kind']} | multistep | `multistep` |")
+                    elif entry.get("legacy"):
+                        lines.append(f"| `{name}` | {entry['kind']} | legacy | `POST /api/svc/{name}` |")
+                    else:
+                        mode="wire" if entry.get("wire") else entry["zca"]["mode"]
+                        endpoint=(entry.get("wire") or entry.get("zca"))["endpoint"]
+                        lines.append(f"| `{name}` | {entry['kind']} | {mode} | `{endpoint[0]} {endpoint[2]}` |")
         lines.extend(["", "### Các nhóm đã làm", "", "| Loại / nhóm | Thực thi | Manual |", "|---|---:|---:|"])
         counts=Counter((e["kind"],e["group"],"manual" if e.get("manual") else "done") for e in table.values())
         for kind,group in sorted({(e["kind"],e["group"]) for e in table.values()}):
@@ -352,7 +390,7 @@ def main():
             "", "### Khác Python và giới hạn", "",
             "- Giá trị sai kiểu tại biên JSON trả 400. Lỗi HTTP và lỗi ở hai lớp phản hồi Zalo trả 502, giữ mã số và bỏ thông báo có thể chứa dữ liệu nhạy cảm.",
             "- `parse_link` ở trạng thái manual vì không thể ghim DNS cho việc tải URL diễn ra tại máy chủ Zalo.",
-            "- GET không params, POST_QUERY, query bổ sung, GET tham số không mã hóa và domain theo service map đã có transport. Riêng AES chuỗi rỗng của get_stickers còn chặn bởi quyền crypto.rs; không tính đã làm.",
+            "- GET không params, POST_QUERY, query bổ sung, GET tham số không mã hóa, AES chuỗi rỗng và domain theo service map đã có transport.",
             "- Domain PC được ưu tiên như Python; các dịch vụ khác lấy map phiên trước rồi mới dùng fixed_domain trong registry. Thiếu cả hai trả 409 unsupported. Domain bị chặn trả 502 và không gửi mạng.",
             "- `translate_message` và `translate_message_suggest` có builder tương ứng với Python. `translate_message_auto` cần object `params`. Kết quả dịch bất đồng bộ chưa được kiểm.",
             "- Ba action group_cloud_message trả dữ liệu tin nhắn nhóm qua phiên, không cấp viewer key hay tải URL ngoài; đã bỏ chặn chỉ dựa vào tên cloud. Các API zcloud manual giữ nguyên chế độ registry.",

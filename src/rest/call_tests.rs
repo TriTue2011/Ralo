@@ -1200,3 +1200,148 @@ async fn upgrade_video_incoming_and_zalo_minus100_return_409_without_redundant_p
     send(&app2, "POST", "/api/call/end", &cookie2, json!({"call_id": id}).to_string()).await;
     send(&app2, "POST", "/api/zalo/logout", &cookie2, "{}").await;
 }
+
+#[tokio::test]
+async fn web_session_rejects_call_endpoints_with_clear_error_without_hitting_voicecall() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_handler = hits.clone();
+    let fake = FakeZalo::spawn(Router::new().route(
+        "/api/voicecall/{*path}",
+        axum::routing::any(move || {
+            let hits_handler = hits_handler.clone();
+            async move {
+                hits_handler.fetch_add(1, Ordering::Relaxed);
+                "{}"
+            }
+        }),
+    ))
+    .await;
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "zpw_sek": "fake-web-cookie",
+            "zpw_enk": CALL_KEY,
+            "uid": "fake-own",
+            "client": "web",
+            "device_id": "synthetic-device",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    let (req_code, _, req_body) = send(
+        &app,
+        "POST",
+        "/api/call/request",
+        &cookie,
+        r#"{"callee_id":"peer-1"}"#,
+    )
+    .await;
+    assert_eq!(req_code, 409, "{req_body}");
+    assert_eq!(req_body["ok"], false, "{req_body}");
+    assert_eq!(req_body["error"], "goi_dien_can_dang_nhap_pc", "{req_body}");
+    assert_eq!(req_body["hint"], "Gọi điện cần đăng nhập kiểu PC", "{req_body}");
+
+    let (ans_code, _, ans_body) = send(&app, "POST", "/api/call/answer", &cookie, "{}").await;
+    assert_eq!(ans_code, 409, "{ans_body}");
+    assert_eq!(ans_body["ok"], false, "{ans_body}");
+    assert_eq!(ans_body["error"], "goi_dien_can_dang_nhap_pc", "{ans_body}");
+    assert_eq!(ans_body["hint"], "Gọi điện cần đăng nhập kiểu PC", "{ans_body}");
+
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test]
+async fn web_session_rejects_call_routes_with_409_and_incoming_sends_zero_voicecall() {
+    let fake = CallIngressFake::default();
+    let any_voice_signals = Arc::new(AtomicUsize::new(0));
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/99101/", get(ctrl_poll))
+            .route(
+                "/api/voicecall/{*path}",
+                axum::routing::any({
+                    let any_voice_signals = any_voice_signals.clone();
+                    move || {
+                        let any_voice_signals = any_voice_signals.clone();
+                        async move {
+                            any_voice_signals.fetch_add(1, Ordering::Relaxed);
+                            Json(call_envelope(json!({"ok": true})))
+                        }
+                    }
+                }),
+            )
+            .route("/hook", post(call_webhook))
+            .with_state(fake.clone()),
+    )
+    .await;
+    let root = Fixture::new();
+    let session = serde_json::to_vec(&json!({
+        "uid": "fake-own",
+        "zpw_sek": "fake-cookie",
+        "zpw_enk": CALL_KEY,
+        "device_id": "synthetic-device",
+        "client": "web",
+        "poll_ctl_urls": [format!("http://{}/99101", server.addr)],
+    }))
+    .unwrap();
+    write_private_atomic(&root.0.join("session.json"), &session).unwrap();
+    write_private_atomic(
+        &root.0.join("webhooks.json"),
+        &serde_json::to_vec(&json!({"call_webhook_url": format!("http://{}/hook", server.addr)})).unwrap(),
+    )
+    .unwrap();
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(server.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    until_call(|| fake.polls.load(Ordering::Relaxed) > 0 && fake.webhooks.lock().unwrap().len() == 1).await;
+
+    let (code, _, calls) = send(&app, "GET", "/api/calls", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(calls["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(calls["calls"][0]["status"], "ended");
+    assert_eq!(calls["calls"][0]["detail"], "web_incoming_only");
+    assert!(calls["active"].is_null());
+
+    let hook = fake.webhooks.lock().unwrap()[0].clone();
+    assert_eq!(hook["type"], "call.incoming");
+    assert_eq!(hook["web_only"], true);
+    assert_eq!(hook["notice"], "Cuộc gọi đến — nhận trên điện thoại/Zalo PC");
+
+    for (path, payload) in [
+        ("/api/call/request", r#"{"callee_id":"synthetic-peer"}"#),
+        ("/api/call/answer", r#"{"call_id":777}"#),
+        ("/api/call/answered", r#"{"call_id":777}"#),
+        ("/api/call/reject", r#"{"call_id":777}"#),
+        ("/api/call/end", r#"{"call_id":777}"#),
+        ("/api/call/media", r#"{"action":"start","target":"mic"}"#),
+        ("/api/call/upgrade_video", r#"{"call_id":777,"camera_url":"test"}"#),
+        ("/api/call/video", r#"{"call_id":777,"action":"start"}"#),
+    ] {
+        let (code, _, body) = send(&app, "POST", path, &cookie, payload).await;
+        assert_eq!(code, 409, "expected 409 for {path}, got {code}: {body}");
+        assert_eq!(body["ok"], false, "{path}: {body}");
+        assert_eq!(body["error"], "goi_dien_can_dang_nhap_pc", "{path}: {body}");
+        assert_eq!(body["hint"], "Gọi điện cần đăng nhập kiểu PC", "{path}: {body}");
+    }
+
+    let (code, say_body) = multipart(&app, &cookie).await;
+    assert_eq!(code, 409, "{say_body}");
+    assert_eq!(say_body["ok"], false, "{say_body}");
+    assert_eq!(say_body["error"], "goi_dien_can_dang_nhap_pc", "{say_body}");
+    assert_eq!(say_body["hint"], "Gọi điện cần đăng nhập kiểu PC", "{say_body}");
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(any_voice_signals.load(Ordering::Relaxed), 0);
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}

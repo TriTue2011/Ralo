@@ -99,7 +99,11 @@ impl FileInbox {
         valid: Arc<std::sync::atomic::AtomicBool>) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, HeaderValue::from_str(cookie).expect("cookie already validated"));
-        headers.insert(header::USER_AGENT, HeaderValue::from_str(agent).expect("static user agent"));
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_str(agent)
+                .unwrap_or_else(|_| HeaderValue::from_static(super::qr_login::WEB_USER_AGENT)),
+        );
         Self { dir: dir.into(), namespace: format!("m7-downloads-{}", crate::auth::digest(uid)),
             endpoints, headers, slots: Semaphore::new(2), valid }
     }

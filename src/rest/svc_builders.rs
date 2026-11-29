@@ -103,6 +103,14 @@ pub(super) async fn build(chat: &Chat, builder: &str, input: &Value, thread: &st
                 let mut body=json!({"objectData":out.to_string()});if !edit{body["imei"]=json!(imei);}body
             }
         }
+        "hidden_pin" => {
+            let pin = send::text(input, "pin")?.trim();
+            if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("pin phai gom dung 4 chu so"));
+            }
+            let hashed = crate::zalo::crypto::md5_hex(pin);
+            json!({"new_pin": hashed, "imei": imei})
+        }
         _=>return Err(unavailable(builder,"manual","Builder chưa được triển khai.")),
     })
 }

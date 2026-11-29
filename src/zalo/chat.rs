@@ -6,6 +6,8 @@ use super::{crypto,http::{ZaloEndpoints,ZaloHttp},session::Session};
 pub const CHAT:&str="https://chat-wpa.zalo.me";
 pub const GROUP:&str="https://group-wpa.zalo.me";
 pub const FILES:&str="https://files-wpa.zalo.me";
+pub const WEB_CALL_UNSUPPORTED_ERROR: &str = "goi_dien_can_dang_nhap_pc";
+pub const WEB_CALL_UNSUPPORTED_HINT: &str = "Gọi điện cần đăng nhập kiểu PC";
 static LAST_ID:AtomicU64=AtomicU64::new(0);
 
 pub fn new_client_id()->u64 { next_id(&LAST_ID,(crate::auth::now()*1000.0) as u64) }
@@ -41,6 +43,14 @@ impl Chat {
     pub fn own(&self)->String {self.session.uid_text()}
     pub fn device(&self)->&str {&self.session.device_id}
     pub fn is_active(&self)->bool {self.valid.load(Ordering::Acquire)}
+    pub fn client_kind(&self) -> super::qr_login::ClientKind {
+        self.session
+            .client()
+            .unwrap_or_else(|| super::qr_login::ClientKind::from_identity(self.identity))
+    }
+    pub fn is_web_session(&self) -> bool {
+        self.client_kind() == super::qr_login::ClientKind::Web
+    }
     pub fn reaction_host(&self)->Result<String,Error>{
         let Some(raw)=self.session.service("reaction").filter(|s|!s.trim().is_empty())else{return Ok("https://reaction.chat.zalo.me".into());};
         let host=if raw.contains("://"){raw.trim().to_owned()}else{format!("https://{}",raw.trim())};
@@ -92,10 +102,13 @@ impl Chat {
         self.request(false,CHAT,"/keepalive",json!({"imei":self.session.device_id})).await
     }
     pub async fn voicecall(&self,path:&str,body:Value)->Result<Value,Error> {
+        if self.is_web_session() {
+            return Err(Error::Protocol(WEB_CALL_UNSUPPORTED_ERROR));
+        }
         let kind=std::env::var("ZALO_PC_CALL_CLIENT").unwrap_or_else(|_|"pc".into());
         let version_override=std::env::var("ZALO_PC_CALL_VERSION").ok();
-        let (ty,version,ua)=resolve_voicecall_identity(&kind,version_override.as_deref(),self.identity);
-        self.request_as_with_options(false,"https://voicecall-wpa.zalo.me",&format!("/api/voicecall/{path}"),body,(ty,version),Some(ua),false).await
+        let (ty,version,ua)=resolve_voicecall_identity(&kind,version_override.as_deref(),self.identity,self.session.saved_user_agent());
+        self.request_as_with_options(false,"https://voicecall-wpa.zalo.me",&format!("/api/voicecall/{path}"),body,(ty,version),Some(&ua),false).await
     }
     pub async fn send_text(&self,kind:&str,id:&str,message:&str,ttl:u64,mentions:Vec<Value>,styles:Option<Value>)->Result<Sent,Error> {
         let client_id=new_client_id();
@@ -158,15 +171,21 @@ pub(crate) fn resolve_voicecall_identity(
     kind: &str,
     version_override: Option<&str>,
     login_identity: (i64, i64),
-) -> (i64, i64, &'static str) {
+    web_user_agent: Option<&str>,
+) -> (i64, i64, String) {
     let (ty, default_ver, ua) = match kind.trim().to_ascii_lowercase().as_str() {
-        "web" => (30, 695, super::qr_login::WEB_USER_AGENT),
-        "mobile" => (25, 693, "ZaloPC-win32-24v697"),
+        "web" => (
+            30,
+            695,
+            super::qr_login::ClientKind::Web.resolve_user_agent((30, 695), web_user_agent),
+        ),
+        "mobile" => (25, 693, super::qr_login::ClientKind::Pc.user_agent((24, 697))),
         "auto" => {
-            let ua = if login_identity.0 == 30 { super::qr_login::WEB_USER_AGENT } else { "ZaloPC-win32-24v697" };
+            let ua = super::qr_login::ClientKind::from_identity(login_identity)
+                .resolve_user_agent(login_identity, web_user_agent);
             (login_identity.0, login_identity.1, ua)
         }
-        _ => (24, 697, "ZaloPC-win32-24v697"),
+        _ => (24, 697, super::qr_login::ClientKind::Pc.user_agent((24, 697))),
     };
     let version = version_override
         .map(str::trim)
@@ -266,11 +285,43 @@ mod tests {
 
     #[test]
     fn voicecall_identity_resolves_pc_mobile_web_and_auto() {
-        assert_eq!(resolve_voicecall_identity("pc", None, (30, 695)), (24, 697, "ZaloPC-win32-24v697"));
-        assert_eq!(resolve_voicecall_identity("mobile", None, (30, 695)), (25, 693, "ZaloPC-win32-24v697"));
-        assert_eq!(resolve_voicecall_identity("web", None, (24, 697)), (30, 695, crate::zalo::qr_login::WEB_USER_AGENT));
-        assert_eq!(resolve_voicecall_identity("auto", None, (30, 695)), (30, 695, crate::zalo::qr_login::WEB_USER_AGENT));
-        assert_eq!(resolve_voicecall_identity("auto", Some("701"), (24, 697)), (24, 701, "ZaloPC-win32-24v697"));
+        let firefox_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0";
+        assert_eq!(
+            resolve_voicecall_identity("pc", None, (30, 695), Some(firefox_ua)),
+            (24, 697, "ZaloPC-win32-24v697".to_owned())
+        );
+        assert_eq!(
+            resolve_voicecall_identity("mobile", None, (30, 695), Some(firefox_ua)),
+            (25, 693, "ZaloPC-win32-24v697".to_owned())
+        );
+        assert_eq!(
+            resolve_voicecall_identity("web", None, (24, 697), None),
+            (30, 695, crate::zalo::qr_login::WEB_USER_AGENT.to_owned())
+        );
+        assert_eq!(
+            resolve_voicecall_identity("web", None, (24, 697), Some(firefox_ua)),
+            (30, 695, firefox_ua.to_owned())
+        );
+        assert_eq!(
+            resolve_voicecall_identity("web", None, (24, 697), Some("curl/8.0\nBad: 1")),
+            (30, 695, crate::zalo::qr_login::WEB_USER_AGENT.to_owned())
+        );
+        assert_eq!(
+            resolve_voicecall_identity("auto", None, (30, 695), None),
+            (30, 695, crate::zalo::qr_login::WEB_USER_AGENT.to_owned())
+        );
+        assert_eq!(
+            resolve_voicecall_identity("auto", None, (30, 695), Some(firefox_ua)),
+            (30, 695, firefox_ua.to_owned())
+        );
+        assert_eq!(
+            resolve_voicecall_identity("auto", None, (30, 695), Some("Bad\r\nAgent")),
+            (30, 695, crate::zalo::qr_login::WEB_USER_AGENT.to_owned())
+        );
+        assert_eq!(
+            resolve_voicecall_identity("auto", Some("701"), (24, 697), Some(firefox_ua)),
+            (24, 701, "ZaloPC-win32-24v697".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -282,6 +333,67 @@ mod tests {
         assert_eq!(chat.conversation_ttl("peer").await,0);
         let until=chat.ttl_cache.lock().await.0.unwrap();
         assert!(until>=before+Duration::from_secs(25));
+    }
+
+    #[tokio::test]
+    async fn web_session_blocks_voicecall_without_sending_pc_request() {
+        use std::sync::atomic::AtomicUsize;
+        use axum::{Router, routing::any};
+        use crate::test_support::FakeZalo;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        let server = FakeZalo::spawn(Router::new().route(
+            "/api/voicecall/{*path}",
+            any(move || {
+                let hits_handler = hits_handler.clone();
+                async move {
+                    hits_handler.fetch_add(1, Ordering::Relaxed);
+                    "{}"
+                }
+            }),
+        ))
+        .await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": "MDEyMzQ1Njc4OWFiY2RlZg==",
+            "device_id": "synthetic-device",
+            "uid": "fake-own",
+            "client": "web"
+        }))
+        .unwrap();
+        let chat = Chat::new(
+            http.clone(),
+            endpoints.clone(),
+            session,
+            (30, 695),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(crate::zalo::file_async::FileAsync::default()),
+        );
+        assert!(chat.is_web_session());
+        let err = chat.voicecall("requestcall", json!({})).await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(msg) if msg == WEB_CALL_UNSUPPORTED_ERROR), "{err}");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let pc_session: Session = serde_json::from_value(json!({
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": "MDEyMzQ1Njc4OWFiY2RlZg==",
+            "device_id": "synthetic-device",
+            "uid": "fake-own",
+            "client": "pc"
+        }))
+        .unwrap();
+        let chat_pc = Chat::new(
+            http,
+            endpoints,
+            pc_session,
+            (24, 697),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(crate::zalo::file_async::FileAsync::default()),
+        );
+        assert!(!chat_pc.is_web_session());
     }
 }
 

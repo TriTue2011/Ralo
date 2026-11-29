@@ -22,7 +22,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, mpsc},
+    sync::{Notify, Semaphore, mpsc},
     task::JoinHandle,
 };
 
@@ -3421,20 +3421,30 @@ fn extract_sqlite_rich_metadata(
         record_url_candidate(lp_http, false, &mut href, &mut thumb, &mut saw_local_path);
     }
 
-    let mut title = proto_attaches
-        .iter()
-        .filter_map(|a| a.title.as_deref())
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .map(str::to_owned);
+    let mut title: Option<String> = None;
+    for a in &proto_attaches {
+        if let Some(s) = a.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if crate::store::is_phone_local_media_ref(s) {
+                saw_local_path = true;
+            } else if title.is_none() {
+                title = Some(s.to_owned());
+            }
+        }
+    }
     if title.is_none() {
         for obj in &attach_objs {
             for k in ["title", "fileName", "file_name"] {
-                if let Some(s) = obj.get(k).and_then(Value::as_str)
-                    && !s.trim().is_empty()
-                {
-                    title = Some(s.trim().to_owned());
-                    break;
+                if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if crate::store::is_phone_local_media_ref(trimmed) {
+                        saw_local_path = true;
+                    } else {
+                        title = Some(trimmed.to_owned());
+                        break;
+                    }
                 }
             }
             if title.is_some() {
@@ -3443,20 +3453,30 @@ fn extract_sqlite_rich_metadata(
         }
     }
 
-    let mut description = proto_attaches
-        .iter()
-        .filter_map(|a| a.description.as_deref())
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .map(str::to_owned);
+    let mut description: Option<String> = None;
+    for a in &proto_attaches {
+        if let Some(s) = a.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if crate::store::is_phone_local_media_ref(s) {
+                saw_local_path = true;
+            } else if description.is_none() {
+                description = Some(s.to_owned());
+            }
+        }
+    }
     if description.is_none() {
         for obj in &attach_objs {
             for k in ["description", "desc"] {
-                if let Some(s) = obj.get(k).and_then(Value::as_str)
-                    && !s.trim().is_empty()
-                {
-                    description = Some(s.trim().to_owned());
-                    break;
+                if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if crate::store::is_phone_local_media_ref(trimmed) {
+                        saw_local_path = true;
+                    } else {
+                        description = Some(trimmed.to_owned());
+                        break;
+                    }
                 }
             }
             if description.is_some() {
@@ -3573,6 +3593,10 @@ fn extract_sqlite_rich_metadata(
     }
 
     let is_media = is_media_msg_type(&msg_type_str);
+    if is_media && crate::store::is_phone_local_media_ref(&text) {
+        saw_local_path = true;
+        text.clear();
+    }
     let has_http_href = href.is_some();
     let has_http_thumb = thumb.is_some();
     let local_only = (is_media && !has_http_href && !has_http_thumb)
@@ -4790,9 +4814,16 @@ async fn encrypted_request_detailed(
     host: &str,
     path: &str,
     body: &Value,
+    extra_query: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Value, String> {
     let mut url = service_url_with_identity(endpoints, host, path, identity)?;
+    if !extra_query.is_empty() {
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in extra_query {
+            qp.append_pair(k, v);
+        }
+    }
     let enc = crypto::session_encrypt(session.encryption_key(), body)
         .map_err(|_| "khoa_ma_hoa_loi".to_owned())?;
     let (status, payload) = if is_post {
@@ -4800,14 +4831,14 @@ async fn encrypted_request_detailed(
             "params={}",
             percent_encoding::utf8_percent_encode(&enc, percent_encoding::NON_ALPHANUMERIC)
         );
-        http.post_form(url, form, timeout)
+        http.post_form_detailed(url, form, timeout)
             .await
-            .map_err(|err| format!("http:{err}"))?
+            .map_err(|err| format!("http:{}", err.kind))?
     } else {
         url.query_pairs_mut().append_pair("params", &enc);
-        http.get_json(url, timeout)
+        http.get_json_detailed(url, timeout)
             .await
-            .map_err(|err| format!("http:{err}"))?
+            .map_err(|err| format!("http:{}", err.kind))?
     };
     if status != StatusCode::OK {
         return Err(format!("http_status:{}", status.as_u16()));
@@ -4830,7 +4861,24 @@ async fn encrypted_get_detailed(
     timeout: Duration,
 ) -> Result<Value, String> {
     encrypted_request_detailed(
-        false, endpoints, http, session, identity, host, path, body, timeout,
+        false, endpoints, http, session, identity, host, path, body, &[], timeout,
+    )
+    .await
+}
+
+async fn encrypted_get_detailed_with_query(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    session: &Session,
+    identity: (i64, i64),
+    host: &str,
+    path: &str,
+    body: &Value,
+    extra_query: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Value, String> {
+    encrypted_request_detailed(
+        false, endpoints, http, session, identity, host, path, body, extra_query, timeout,
     )
     .await
 }
@@ -4846,7 +4894,7 @@ async fn encrypted_post_detailed(
     timeout: Duration,
 ) -> Result<Value, String> {
     encrypted_request_detailed(
-        true, endpoints, http, session, identity, host, path, body, timeout,
+        true, endpoints, http, session, identity, host, path, body, &[], timeout,
     )
     .await
 }
@@ -5237,6 +5285,33 @@ fn normalize_cloud_batch_for(
                 }
             }
         }
+        if is_group
+            && !clean_id.is_empty()
+            && let Some(group_val) = obj.get(clean_id)
+        {
+            let group_node = parse_json_str(group_val);
+            if let Some(arr) = group_node.as_array() {
+                for item in arr {
+                    let mut m = item.clone();
+                    if m.is_object() && text(&m["idTo"]).is_empty() {
+                        m["idTo"] = json!(clean_id);
+                    }
+                    group_msgs.push(m);
+                }
+            } else if let Some(gobj) = group_node.as_object() {
+                for key in ["msgs", "groupMsgs", "messages"] {
+                    if let Some(arr) = gobj.get(key).and_then(Value::as_array) {
+                        for item in arr {
+                            let mut m = item.clone();
+                            if m.is_object() && text(&m["idTo"]).is_empty() {
+                                m["idTo"] = json!(clean_id);
+                            }
+                            group_msgs.push(m);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     json!({
@@ -5356,14 +5431,20 @@ fn push_classified_msg(
         || !text(&m["groupId"]).is_empty()
         || !text(&m["grid"]).is_empty();
     if is_group {
-        if text(&m["idTo"]).is_empty() {
-            let mut gid = crate::store::first(&m, &["groupId", "grid", "threadId"]);
-            if gid.is_empty() {
-                gid = hint_tid.unwrap_or_default().to_owned();
+        let cur_id_to = text(&m["idTo"]);
+        let raw_gid = if !cur_id_to.is_empty() && cur_id_to != "0" {
+            cur_id_to
+        } else {
+            let g = crate::store::first(&m, &["groupId", "grid", "threadId"]);
+            if g.is_empty() {
+                hint_tid.unwrap_or_default().to_owned()
+            } else {
+                g
             }
-            if !gid.is_empty() {
-                m["idTo"] = json!(gid);
-            }
+        };
+        let clean_gid = strip_group_prefix(&raw_gid);
+        if !clean_gid.is_empty() {
+            m["idTo"] = json!(clean_gid);
         }
         group_msgs.push(m);
     } else {
@@ -5615,18 +5696,14 @@ async fn fetch_autodelete_threads(
     session: &Session,
     identity: (i64, i64),
 ) -> Vec<(String, Option<bool>, i64)> {
-    let host = service_host(
-        session,
-        &["convers", "convers_api", "conversation"],
-        "https://tt-convers-wpa.chat.zalo.me",
-    );
+    let hosts = convers_service_hosts(session);
     let body = json!({ "imei": session.device_id });
-    let Ok(dec) = encrypted_get_detailed(
+    let Ok((dec, _)) = convers_get_across_hosts(
         endpoints,
         http,
         session,
         identity,
-        &host,
+        &hosts,
         "/api/conv/autodelete/getConvers",
         &body,
         Duration::from_secs(15),
@@ -5716,7 +5793,7 @@ async fn drain_lp_pass(
     cancel_flag: &AtomicBool,
     valid: &AtomicBool,
     added: &mut usize,
-    _enriched: &mut usize,
+    enriched: &mut usize,
     ttl_added: &mut usize,
     pages: &mut usize,
     threads: &mut HashSet<(String, String)>,
@@ -5771,10 +5848,11 @@ async fn drain_lp_pass(
             .map(|m| (text(&m["thread_type"]), text(&m["thread_id"])))
             .filter(|(k, t)| !k.is_empty() && !t.is_empty())
             .collect();
-        if let Ok(fresh) = ingress.handle_from(normalized, "phone_sync_lp").await {
+        if let Ok((fresh, enr)) = ingress.handle_from_with_stats(normalized, "phone_sync_lp").await.map(|s| (s.messages, s.enriched)) {
             *added += fresh;
+            *enriched += enr;
             *ttl_added += batch_ttl.min(fresh);
-            if fresh > 0 {
+            if fresh > 0 || enr > 0 {
                 threads.extend(batch_threads);
             }
         }
@@ -5883,14 +5961,62 @@ async fn drain_lp_chat(
     (added, enriched, threads, read_points)
 }
 
+const CONVERS_PC_HOST: &str = "https://tt-convers-wpa.chat.zalo.me";
+
+fn convers_service_hosts(session: &Session) -> Vec<String> {
+    let mut out = vec![CONVERS_PC_HOST.to_owned()];
+    for key in ["convers", "convers_api", "conversation"] {
+        for raw in session.service_urls(key) {
+            let norm = normalize_host(&raw);
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+fn safe_host_label(raw: &str) -> &str {
+    let label = host_label(raw);
+    if label.is_empty() { "-" } else { label }
+}
+
+async fn convers_get_across_hosts(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    session: &Session,
+    identity: (i64, i64),
+    hosts: &[String],
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(Value, String), (String, String)> {
+    let mut last_err = ("khong_co_host_convers".to_owned(), String::new());
+    for host in hosts {
+        match encrypted_get_detailed(endpoints, http, session, identity, host, path, body, timeout)
+            .await
+        {
+            Ok(val) => return Ok((val, host.clone())),
+            Err(err) => {
+                let retryable = is_retryable_cloud_host_err(&err);
+                last_err = (err, host.clone());
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn fetch_last_msgs_chunk(
     endpoints: &ZaloEndpoints,
     http: &ZaloHttp,
     session: &Session,
     identity: (i64, i64),
-    host: &str,
+    hosts: &[String],
     chunk: &[String],
-) -> Result<Value, String> {
+) -> Result<(Value, String), (String, String)> {
     let mut map = serde_json::Map::new();
     for id in chunk {
         let clean = strip_group_prefix(id);
@@ -5905,12 +6031,12 @@ async fn fetch_last_msgs_chunk(
         "threadIdLocalMsgId": serde_json::to_string(&map).unwrap_or_else(|_| "{}".into()),
         "imei": session.device_id,
     });
-    encrypted_get_detailed(
+    convers_get_across_hosts(
         endpoints,
         http,
         session,
         identity,
-        host,
+        hosts,
         "/api/preloadconvers/get-last-msgs",
         &body,
         Duration::from_secs(20),
@@ -5929,31 +6055,35 @@ async fn sync_last_msgs(
     cancel_flag: &AtomicBool,
     valid: &AtomicBool,
 ) -> (usize, usize, HashSet<(String, String)>, usize) {
-    let host = service_host(
-        session,
-        &["convers", "convers_api", "conversation"],
-        "https://tt-convers-wpa.chat.zalo.me",
-    );
+    let hosts = convers_service_hosts(session);
     let mut added = 0usize;
     let mut enriched = 0usize;
     let mut ttl_added = 0usize;
     let mut threads = HashSet::new();
     let mut read_points = 0usize;
+    let mut err_count = 0usize;
+    let mut last_err: Option<(String, String)> = None;
 
     if !contacts.book().ready() {
         let _ = contacts.get(false).await;
     }
 
-    if let Ok(data) = fetch_last_msgs_chunk(endpoints, http, session, identity, &host, &[]).await
-        && let Some(normalized) = normalize_last_msgs_payload(data)
-    {
-        let batch_ttl = count_ttl_in_batch(&normalized);
-        if let Ok(stats) = ingress.ingest_server_history(normalized).await {
-            added += stats.added;
-            enriched += stats.enriched;
-            ttl_added += batch_ttl.min(stats.added);
-            threads.extend(stats.threads);
-            read_points += stats.read_points;
+    match fetch_last_msgs_chunk(endpoints, http, session, identity, &hosts, &[]).await {
+        Ok((data, _)) => {
+            if let Some(normalized) = normalize_last_msgs_payload(data) {
+                let batch_ttl = count_ttl_in_batch(&normalized);
+                if let Ok(stats) = ingress.ingest_server_history(normalized).await {
+                    added += stats.added;
+                    enriched += stats.enriched;
+                    ttl_added += batch_ttl.min(stats.added);
+                    threads.extend(stats.threads);
+                    read_points += stats.read_points;
+                }
+            }
+        }
+        Err(e) => {
+            err_count += 1;
+            last_err = Some(e);
         }
     }
 
@@ -6063,29 +6193,37 @@ async fn sync_last_msgs(
         if cancel_flag.load(Ordering::Acquire) || !valid.load(Ordering::Acquire) {
             break;
         }
-        if let Ok(data) =
-            fetch_last_msgs_chunk(endpoints, http, session, identity, &host, chunk).await
-            && let Some(normalized) = normalize_last_msgs_payload(data)
-        {
-            let batch_ttl = count_ttl_in_batch(&normalized);
-            if let Ok(stats) = ingress.ingest_server_history(normalized).await {
-                added += stats.added;
-                enriched += stats.enriched;
-                ttl_added += batch_ttl.min(stats.added);
-                threads.extend(stats.threads);
-                read_points += stats.read_points;
+        match fetch_last_msgs_chunk(endpoints, http, session, identity, &hosts, chunk).await {
+            Ok((data, _)) => {
+                if let Some(normalized) = normalize_last_msgs_payload(data) {
+                    let batch_ttl = count_ttl_in_batch(&normalized);
+                    if let Ok(stats) = ingress.ingest_server_history(normalized).await {
+                        added += stats.added;
+                        enriched += stats.enriched;
+                        ttl_added += batch_ttl.min(stats.added);
+                        threads.extend(stats.threads);
+                        read_points += stats.read_points;
+                    }
+                }
+            }
+            Err(e) => {
+                err_count += 1;
+                last_err = Some(e);
             }
         }
     }
 
-    log_sync(
-        &session.uid_text(),
-        "pha_may_chu_last_msgs",
-        &format!(
-            "them={added} lam_giau={enriched} ttl_them={ttl_added} autodelete={ad_count} known={}",
-            known_ids.len()
-        ),
+    let mut summary_log = format!(
+        "them={added} lam_giau={enriched} ttl_them={ttl_added} autodelete={ad_count} known={}",
+        known_ids.len()
     );
+    if let Some((ref err, ref failed_host)) = last_err {
+        summary_log.push_str(&format!(
+            " err_chunks={err_count} host={} loi={err}",
+            safe_host_label(failed_host)
+        ));
+    }
+    log_sync(&session.uid_text(), "pha_may_chu_last_msgs", &summary_log);
     (added, enriched, threads, read_points)
 }
 
@@ -6149,16 +6287,16 @@ async fn apply_read_state_chunk(
     http: &ZaloHttp,
     session: &Session,
     identity: (i64, i64),
-    host: &str,
+    hosts: &[String],
     chunk: &[String],
     ingress: &Ingress,
     summary: &mut ReadStateSyncSummary,
     sample_keys: &mut Vec<String>,
-    last_error: &mut Option<String>,
+    last_error: &mut Option<(String, String)>,
 ) -> Result<bool, ()> {
     summary.requests += 1;
-    match fetch_last_msgs_chunk(endpoints, http, session, identity, host, chunk).await {
-        Ok(data) => {
+    match fetch_last_msgs_chunk(endpoints, http, session, identity, hosts, chunk).await {
+        Ok((data, _)) => {
             if sample_keys.is_empty() {
                 *sample_keys = collect_sample_keys(&data);
             }
@@ -6179,9 +6317,9 @@ async fn apply_read_state_chunk(
             }
             Ok(true)
         }
-        Err(err) => {
+        Err((err, failed_host)) => {
             let fatal = is_fatal_read_sync_error(&err);
-            *last_error = Some(err);
+            *last_error = Some((err, failed_host));
             Ok(!fatal)
         }
     }
@@ -6217,12 +6355,8 @@ pub async fn sync_read_state_via_last_msgs(
         return summary;
     }
 
-    let host = service_host(
-        session,
-        &["convers", "convers_api", "conversation"],
-        "https://tt-convers-wpa.chat.zalo.me",
-    );
-    let mut last_error: Option<String> = None;
+    let hosts = convers_service_hosts(session);
+    let mut last_error: Option<(String, String)> = None;
     let mut sample_keys: Vec<String> = Vec::new();
 
     match apply_read_state_chunk(
@@ -6230,7 +6364,7 @@ pub async fn sync_read_state_via_last_msgs(
         http,
         session,
         identity,
-        &host,
+        &hosts,
         &[],
         ingress,
         &mut summary,
@@ -6241,11 +6375,13 @@ pub async fn sync_read_state_via_last_msgs(
     {
         Ok(true) => {}
         Ok(false) => {
+            let (err, failed_host) = last_error
+                .as_ref()
+                .map(|(e, h)| (e.as_str(), safe_host_label(h)))
+                .unwrap_or(("", "-"));
             eprintln!(
-                "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam={} loi={}",
-                summary.threads,
-                summary.decreased,
-                last_error.as_deref().unwrap_or("")
+                "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam={} host={failed_host} loi={err}",
+                summary.threads, summary.decreased,
             );
             return summary;
         }
@@ -6274,7 +6410,7 @@ pub async fn sync_read_state_via_last_msgs(
                 http,
                 session,
                 identity,
-                &host,
+                &hosts,
                 chunk,
                 ingress,
                 &mut summary,
@@ -6291,10 +6427,11 @@ pub async fn sync_read_state_via_last_msgs(
     }
 
     if summary.markers == 0 && summary.decreased == 0 {
-        if let Some(err) = last_error {
+        if let Some((err, failed_host)) = last_error {
             eprintln!(
-                "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam=0 loi={err}",
-                summary.threads
+                "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam=0 host={} loi={err}",
+                summary.threads,
+                safe_host_label(&failed_host),
             );
         } else if !sample_keys.is_empty() {
             eprintln!(
@@ -6316,23 +6453,103 @@ pub async fn sync_read_state_via_last_msgs(
     summary
 }
 
+const CLOUD_GROUP_FALLBACK_HOST: &str = "https://tt-group-cm.chat.zalo.me";
+
+fn cloud_service_hosts(session: &Session) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["group_cloud_message", "cloud_msg"] {
+        for raw in session.service_urls(key) {
+            let norm = normalize_host(&raw);
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    let fallback = CLOUD_GROUP_FALLBACK_HOST.to_owned();
+    if !out.contains(&fallback) {
+        out.push(fallback);
+    }
+    out
+}
+
+fn host_label(raw: &str) -> &str {
+    let rest = raw.split("://").nth(1).unwrap_or(raw);
+    rest.split('/').next().unwrap_or(rest)
+}
+
+fn is_retryable_cloud_host_err(err: &str) -> bool {
+    matches!(
+        err,
+        "http_status:502"
+            | "http_status:503"
+            | "http_status:504"
+            | "http_status:404"
+            | "http:timeout"
+            | "http:dns"
+            | "http:connect"
+            | "http:tls"
+            | "http:body"
+            | "http:request"
+            | "http:network"
+            | "http:loi_ket_noi_zalo"
+            | "http:het_thoi_gian_cho_http"
+    )
+}
+
+async fn cloud_get_across_hosts(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    session: &Session,
+    identity: (i64, i64),
+    hosts: &[String],
+    path: &str,
+    body: &Value,
+) -> Result<(Value, String), (String, String)> {
+    let mut last_err = ("khong_co_host_cloud".to_owned(), String::new());
+    for host in hosts {
+        match encrypted_get_detailed_with_query(
+            endpoints,
+            http,
+            session,
+            identity,
+            host,
+            path,
+            body,
+            &[("nretry", "0")],
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            Ok(val) => return Ok((val, host.clone())),
+            Err(err) => {
+                let retryable = is_retryable_cloud_host_err(&err);
+                last_err = (err, host.clone());
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn fetch_cloud_page(
     endpoints: &ZaloEndpoints,
     http: &ZaloHttp,
     session: &Session,
     identity: (i64, i64),
-    host: &str,
+    hosts: &[String],
     clean_id: &str,
     global_msg_id: &str,
     is_old: bool,
     is_send2me: bool,
-) -> Result<Value, String> {
+) -> Result<Value, (String, String)> {
     let mut map = serde_json::Map::new();
     map.insert("groupId".into(), json!(clean_id));
     map.insert(
         "globalMsgId".into(),
         json!(if global_msg_id.is_empty() || global_msg_id == "0" {
-            "9223372036854775808"
+            "0"
         } else {
             global_msg_id
         }),
@@ -6350,17 +6567,201 @@ async fn fetch_cloud_page(
     } else {
         "/api/cm/getrecentv2"
     };
-    encrypted_get_detailed(
+    cloud_get_across_hosts(
         endpoints,
         http,
         session,
         identity,
-        host,
+        hosts,
         ep,
         &Value::Object(map),
-        Duration::from_secs(20),
     )
     .await
+    .map(|(val, _)| val)
+}
+
+async fn fetch_multi_group_cloud(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    session: &Session,
+    identity: (i64, i64),
+    hosts: &[String],
+    group_ids: &[&str],
+) -> Result<Value, (String, String)> {
+    let body = json!({
+        "groupIds": group_ids,
+    });
+    cloud_get_across_hosts(
+        endpoints,
+        http,
+        session,
+        identity,
+        hosts,
+        "/api/cm/mget",
+        &body,
+    )
+    .await
+    .map(|(val, _)| val)
+}
+
+async fn fetch_cloud_jump(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    session: &Session,
+    identity: (i64, i64),
+    hosts: &[String],
+    clean_id: &str,
+    global_msg_id: &str,
+) -> Result<Value, (String, String)> {
+    let body = json!({
+        "groupId": clean_id,
+        "globalMsgId": global_msg_id,
+        "count": 20,
+        "msgJump": 1,
+        "msgIds": [],
+        "imei": session.device_id,
+        "src": 3,
+    });
+    cloud_get_across_hosts(
+        endpoints,
+        http,
+        session,
+        identity,
+        hosts,
+        "/api/cm/rgetv2",
+        &body,
+    )
+    .await
+    .map(|(val, _)| val)
+}
+
+fn collect_batch_msg_ids(batch: &Value, thread_id: &str, seen: &mut HashSet<(String, String)>) {
+    for key in ["msgs", "pageMsgs", "groupMsgs"] {
+        if let Some(arr) = batch.get(key).and_then(Value::as_array) {
+            for item in arr {
+                for id_key in ["msgId", "globalMsgId", "msgID"] {
+                    let s = text(&item[id_key]);
+                    if !s.is_empty() && s != "0" {
+                        seen.insert((thread_id.to_owned(), s));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn enrich_poor_messages(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    session: &Session,
+    identity: (i64, i64),
+    ingress: &Ingress,
+    cancel_flag: &AtomicBool,
+    valid: &AtomicBool,
+) -> (usize, usize, HashSet<(String, String)>) {
+    let store_for_poor = ingress.store.clone();
+    let poor = tokio::task::spawn_blocking(move || store_for_poor.find_poor_group_messages(200, 3))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    if poor.is_empty() {
+        return (0, 0, HashSet::new());
+    }
+
+    let hosts = cloud_service_hosts(session);
+    let mut added = 0usize;
+    let mut enriched = 0usize;
+    let mut threads = HashSet::new();
+    let mut total_calls = 0usize;
+    let mut per_group_calls: HashMap<String, usize> = HashMap::new();
+    let mut seen_jump: HashSet<(String, String)> = HashSet::new();
+    let mut resolved_ids: HashSet<(String, String)> = HashSet::new();
+
+    for item in &poor {
+        if cancel_flag.load(Ordering::Acquire) || !valid.load(Ordering::Acquire) {
+            break;
+        }
+        if total_calls >= 30 {
+            break;
+        }
+        if item.thread_type != "group" {
+            continue;
+        }
+        let clean_id = strip_group_prefix(&item.thread_id).to_owned();
+        if clean_id.is_empty() {
+            continue;
+        }
+        let g_count = per_group_calls.get(&clean_id).copied().unwrap_or(0);
+        if g_count >= 3 {
+            continue;
+        }
+        let target_id = if !item.global_msg_id.is_empty()
+            && item.global_msg_id != "0"
+            && item.global_msg_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            item.global_msg_id.clone()
+        } else if !item.msg_id.is_empty()
+            && item.msg_id != "0"
+            && item.msg_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            item.msg_id.clone()
+        } else {
+            continue;
+        };
+        if resolved_ids.contains(&(clean_id.clone(), target_id.clone()))
+            || (!item.msg_id.is_empty()
+                && resolved_ids.contains(&(clean_id.clone(), item.msg_id.clone())))
+            || !seen_jump.insert((clean_id.clone(), target_id.clone()))
+        {
+            continue;
+        }
+
+        total_calls += 1;
+        *per_group_calls.entry(clean_id.clone()).or_insert(0) += 1;
+        match fetch_cloud_jump(
+            endpoints,
+            http,
+            session,
+            identity,
+            &hosts,
+            &clean_id,
+            &target_id,
+        )
+        .await
+        {
+            Ok(resp) => {
+                let batch = normalize_cloud_batch_for(&resp, true, &clean_id, false);
+                collect_batch_msg_ids(&batch, &clean_id, &mut resolved_ids);
+                if let Ok(stats) = ingress.ingest_server_history(batch).await {
+                    added += stats.added;
+                    enriched += stats.enriched;
+                    threads.extend(stats.threads);
+                }
+            }
+            Err((err, failed_host)) => {
+                log_sync(
+                    &session.uid_text(),
+                    "pha_may_chu_lam_giau_loi",
+                    &format!(
+                        "thread={clean_id} msg={target_id} host={} loi={err}",
+                        host_label(&failed_host)
+                    ),
+                );
+            }
+        }
+    }
+
+    log_sync(
+        &session.uid_text(),
+        "pha_may_chu_lam_giau",
+        &format!(
+            "ngheo={} goi={} them={added} lam_giau={enriched}",
+            poor.len(),
+            total_calls
+        ),
+    );
+    (added, enriched, threads)
 }
 
 async fn sync_cloud_and_groups(
@@ -6374,11 +6775,7 @@ async fn sync_cloud_and_groups(
     cancel_flag: &AtomicBool,
     valid: &AtomicBool,
 ) -> (usize, usize, HashSet<(String, String)>, usize) {
-    let host = service_host(
-        session,
-        &["cloud_msg", "group_cloud_message"],
-        "https://tt-group-cm.api.zaloapp.com",
-    );
+    let hosts = cloud_service_hosts(session);
     let mut added = 0usize;
     let mut enriched = 0usize;
     let mut threads = HashSet::new();
@@ -6453,7 +6850,7 @@ async fn sync_cloud_and_groups(
             http,
             session,
             identity,
-            &host,
+            &hosts,
             &clean_id,
             "0",
             false,
@@ -6462,11 +6859,49 @@ async fn sync_cloud_and_groups(
         .await
         {
             Ok(resp) => resp,
-            Err(err) => {
+            Err((err, failed_host)) => {
+                if is_group && is_retryable_cloud_host_err(&err) {
+                    match fetch_multi_group_cloud(
+                        endpoints,
+                        http,
+                        session,
+                        identity,
+                        &hosts,
+                        &[clean_id.as_str()],
+                    )
+                    .await
+                    {
+                        Ok(mget_resp) => {
+                            let batch = normalize_cloud_batch_for(&mget_resp, true, &clean_id, false);
+                            if let Ok(stats) = ingress.ingest_server_history(batch).await {
+                                added += stats.added;
+                                enriched += stats.enriched;
+                                threads.extend(stats.threads);
+                                read_points += stats.read_points;
+                            }
+                            continue;
+                        }
+                        Err((merr, mhost)) => {
+                            log_sync(
+                                &session.uid_text(),
+                                "pha_may_chu_cloud_loi",
+                                &format!(
+                                    "thread={clean_id} group={is_group} host={} loi={err} mget_host={} mget_loi={merr}",
+                                    host_label(&failed_host),
+                                    host_label(&mhost)
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
                 log_sync(
                     &session.uid_text(),
                     "pha_may_chu_cloud_loi",
-                    &format!("thread={clean_id} group={is_group} loi={err}"),
+                    &format!(
+                        "thread={clean_id} group={is_group} host={} loi={err}",
+                        host_label(&failed_host)
+                    ),
                 );
                 continue;
             }
@@ -6494,7 +6929,7 @@ async fn sync_cloud_and_groups(
                 http,
                 session,
                 identity,
-                &host,
+                &hosts,
                 &clean_id,
                 &cursor_id,
                 is_old,
@@ -6516,12 +6951,13 @@ async fn sync_cloud_and_groups(
                         read_points += stats.read_points;
                     }
                 }
-                Err(err) => {
+                Err((err, failed_host)) => {
                     log_sync(
                         &session.uid_text(),
                         "pha_may_chu_cloud_loi",
                         &format!(
-                            "thread={clean_id} group={is_group} cursor={cursor_id} loi={err}"
+                            "thread={clean_id} group={is_group} cursor={cursor_id} host={} loi={err}",
+                            host_label(&failed_host)
                         ),
                     );
                 }
@@ -6764,6 +7200,7 @@ impl SyncState {
 #[derive(Debug, Default, Clone)]
 pub struct CloudSyncSummary {
     pub added: usize,
+    pub enriched: usize,
     pub fetched: usize,
     pub has_more: bool,
     pub last_msg_id: Option<String>,
@@ -6788,6 +7225,8 @@ pub struct PhoneSync {
     worker: Mutex<Option<JoinHandle<()>>>,
     timeouts: Mutex<SyncTimeouts>,
     qr_wait_timeout: Mutex<Duration>,
+    catchup_recent: Arc<Mutex<HashMap<(String, String), (std::time::Instant, Option<String>)>>>,
+    catchup_sem: Arc<Semaphore>,
     /// Gọi khi một lượt đồng bộ nhập xong tin: chạy lại «bù đã đọc» để mốc đã đọc trên điện thoại (kể cả mốc chỉ có msg_id, trước đó chưa có tin
     /// trong kho để tra thời điểm) áp lên tin vừa nhập (chủ máy 29/11: «nếu điện thoại đọc rồi là đọc chứ»).
     on_done: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -6834,6 +7273,8 @@ impl PhoneSync {
                 server_phase_fresh: Duration::from_secs(120),
             }),
             qr_wait_timeout: Mutex::new(Duration::from_secs(10)),
+            catchup_recent: Arc::new(Mutex::new(HashMap::new())),
+            catchup_sem: Arc::new(Semaphore::new(4)),
             on_done: Mutex::new(None),
         }
     }
@@ -6876,6 +7317,239 @@ impl PhoneSync {
         self.state.lock().unwrap().to_json()
     }
 
+    pub fn request_thread_catchup(
+        self: &Arc<Self>,
+        kind: String,
+        thread_id: String,
+        missing_msg_id: Option<String>,
+    ) {
+        if !self.valid.load(Ordering::Acquire) {
+            return;
+        }
+        let clean_id = if kind == "group" {
+            strip_group_prefix(thread_id.trim()).to_owned()
+        } else {
+            thread_id.trim().to_owned()
+        };
+        if clean_id.is_empty() || clean_id == "0" {
+            return;
+        }
+        {
+            let now = std::time::Instant::now();
+            let mut recent = self.catchup_recent.lock().unwrap();
+            recent.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
+            if recent.len() >= 512
+                && let Some(oldest_key) = recent
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                recent.remove(&oldest_key);
+            }
+            let key = (kind.clone(), clean_id.clone());
+            if let Some((prev_at, prev_mid)) = recent.get(&key) {
+                let elapsed = now.duration_since(*prev_at);
+                if elapsed < Duration::from_secs(2)
+                    || (missing_msg_id.is_some()
+                        && *prev_mid == missing_msg_id
+                        && elapsed < Duration::from_secs(15))
+                {
+                    return;
+                }
+            }
+            recent.insert(key, (now, missing_msg_id.clone()));
+        }
+
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(_permit) = Arc::clone(&this.catchup_sem).acquire_owned().await else {
+                return;
+            };
+            if !this.valid.load(Ordering::Acquire) {
+                return;
+            }
+            let mut total_added = 0usize;
+            let mut total_enriched = 0usize;
+            let hosts = cloud_service_hosts(&this.session);
+            let conv_hosts = convers_service_hosts(&this.session);
+
+            if kind == "group" {
+                let mut fetched_ok = false;
+                if let Ok(resp) = fetch_cloud_page(
+                    &this.endpoints,
+                    &this.http,
+                    &this.session,
+                    this.identity,
+                    &hosts,
+                    &clean_id,
+                    "0",
+                    false,
+                    false,
+                )
+                .await
+                {
+                    let batch = normalize_cloud_batch_for(&resp, true, &clean_id, false);
+                    if let Ok(stats) = this.ingress.ingest_server_history(batch).await {
+                        total_added += stats.added;
+                        total_enriched += stats.enriched;
+                        fetched_ok = true;
+                    }
+                }
+                if (!fetched_ok || (total_added == 0 && total_enriched == 0))
+                    && this.valid.load(Ordering::Acquire)
+                {
+                    let chunk = [format!("group_{clean_id}")];
+                    if let Ok((data, _)) = fetch_last_msgs_chunk(
+                        &this.endpoints,
+                        &this.http,
+                        &this.session,
+                        this.identity,
+                        &conv_hosts,
+                        &chunk,
+                    )
+                    .await
+                        && let Some(normalized) = normalize_last_msgs_payload(data)
+                        && let Ok(stats) = this.ingress.ingest_server_history(normalized).await
+                    {
+                        total_added += stats.added;
+                        total_enriched += stats.enriched;
+                    }
+                }
+            } else {
+                let chunk = [clean_id.clone()];
+                if let Ok((data, _)) = fetch_last_msgs_chunk(
+                    &this.endpoints,
+                    &this.http,
+                    &this.session,
+                    this.identity,
+                    &conv_hosts,
+                    &chunk,
+                )
+                .await
+                    && let Some(normalized) = normalize_last_msgs_payload(data)
+                    && let Ok(stats) = this.ingress.ingest_server_history(normalized).await
+                {
+                    total_added += stats.added;
+                    total_enriched += stats.enriched;
+                }
+                let s2m_sess = this.session.send2me_id().trim().to_owned();
+                let book = this.contacts.book();
+                let s2m_book = book.send2me_id();
+                let is_s2m = (!s2m_sess.is_empty() && clean_id == s2m_sess)
+                    || (!s2m_book.trim().is_empty() && clean_id == s2m_book.trim());
+                let is_special = book
+                    .special_contacts()
+                    .into_iter()
+                    .any(|(id, m)| id == clean_id && (m.is_oa || m.is_bot));
+                if (is_s2m || is_special)
+                    && this.valid.load(Ordering::Acquire)
+                    && let Ok(resp) = fetch_cloud_page(
+                        &this.endpoints,
+                        &this.http,
+                        &this.session,
+                        this.identity,
+                        &hosts,
+                        &clean_id,
+                        "0",
+                        false,
+                        true,
+                    )
+                    .await
+                {
+                    let batch =
+                        normalize_cloud_batch_for(&resp, false, &clean_id, is_special && !is_s2m);
+                    if let Ok(stats) = this.ingress.ingest_server_history(batch).await {
+                        total_added += stats.added;
+                        total_enriched += stats.enriched;
+                    }
+                }
+            }
+
+            if (total_added > 0 || total_enriched > 0) && this.valid.load(Ordering::Acquire) {
+                if total_added > 0
+                    && let Some(ref mid) = missing_msg_id
+                    && !mid.is_empty()
+                    && mid != "0"
+                    && this.valid.load(Ordering::Acquire)
+                {
+                    let store_r = this.ingress.store.clone();
+                    let k_r = kind.clone();
+                    let t_r = clean_id.clone();
+                    let mid_r = mid.clone();
+                    if let Ok(Ok((true, remaining))) = tokio::task::spawn_blocking(move || {
+                        store_r.mark_read_up_to(&k_r, &t_r, None, Some(&mid_r))
+                    })
+                    .await
+                    {
+                        this.ingress.events.publish_for(
+                            &this.session.uid_text(),
+                            json!({
+                                "type": "mark_seen",
+                                "thread_type": kind,
+                                "thread_id": clean_id,
+                                "unread": remaining,
+                                "at": auth::now(),
+                            }),
+                        );
+                    }
+                }
+                let store_q = this.ingress.store.clone();
+                let k_q = kind.clone();
+                let t_q = clean_id.clone();
+                let hist = tokio::task::spawn_blocking(move || store_q.history(&k_q, &t_q, 5, 0, None))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|(msgs, _)| msgs)
+                    .unwrap_or_default();
+                let picked = if let Some(ref mid) = missing_msg_id {
+                    hist.iter()
+                        .find(|m| {
+                            text(&m["id"]) == *mid
+                                || text(&m["global_msg_id"]) == *mid
+                                || text(&m["client_id"]) == *mid
+                        })
+                        .cloned()
+                } else if total_added <= 1 {
+                    hist.into_iter().last()
+                } else {
+                    None
+                };
+                let picked_is_none = picked.is_none();
+                if let Some(msg) = picked {
+                    let contact_status = this.ingress.contact_status(&kind, &clean_id);
+                    let stranger = contact_status == "stranger";
+                    this.ingress.events.publish_for(
+                        &this.session.uid_text(),
+                        json!({
+                            "type": "message",
+                            "thread_type": kind,
+                            "thread_id": clean_id,
+                            "msg": msg,
+                            "stranger": stranger,
+                            "contact_status": contact_status,
+                            "received_at": auth::now(),
+                        }),
+                    );
+                }
+                if total_added > 1 || picked_is_none {
+                    this.ingress.events.publish_for(
+                        &this.session.uid_text(),
+                        json!({
+                            "type": "history_imported",
+                            "added": total_added,
+                            "enriched": total_enriched,
+                            "thread_type": kind,
+                            "thread_id": clean_id,
+                            "source": "catchup",
+                            "at": auth::now(),
+                        }),
+                    );
+                }
+            }
+        });
+    }
+
     pub async fn sync_cloud_thread(
         &self,
         thread_id: &str,
@@ -6894,11 +7568,7 @@ impl PhoneSync {
         if clean_id.is_empty() {
             return CloudSyncSummary::default();
         }
-        let host = service_host(
-            &self.session,
-            &["cloud_msg", "group_cloud_message"],
-            "https://tt-group-cm.api.zaloapp.com",
-        );
+        let hosts = cloud_service_hosts(&self.session);
         let s2m_session = self.session.send2me_id().trim();
         let s2m_book = self.contacts.book().send2me_id();
         let is_s2m = !is_group
@@ -6921,7 +7591,7 @@ impl PhoneSync {
                 &self.http,
                 &self.session,
                 self.identity,
-                &host,
+                &hosts,
                 &clean_id,
                 &cursor,
                 is_old,
@@ -6930,7 +7600,7 @@ impl PhoneSync {
             .await
             {
                 Ok(resp) => resp,
-                Err(e) => {
+                Err((e, _)) => {
                     summary.error = Some(e);
                     break;
                 }
@@ -6944,6 +7614,7 @@ impl PhoneSync {
             }
             if let Ok(stats) = self.ingress.ingest_server_history(batch).await {
                 summary.added += stats.added;
+                summary.enriched += stats.enriched;
             }
             let (has_more, _is_old, next_cursor) = parse_cloud_page_meta(&resp);
             summary.has_more = has_more;
@@ -8507,6 +9178,22 @@ impl PhoneSync {
         all_threads.extend(cm_threads);
 
         if !self.cancel_flag.load(Ordering::Acquire) && self.valid.load(Ordering::Acquire) {
+            let (jump_added, jump_enriched, jump_threads) = enrich_poor_messages(
+                &self.endpoints,
+                &self.http,
+                &self.session,
+                self.identity,
+                &self.ingress,
+                &self.cancel_flag,
+                &self.valid,
+            )
+            .await;
+            total_added += jump_added;
+            total_enriched += jump_enriched;
+            all_threads.extend(jump_threads);
+        }
+
+        if !self.cancel_flag.load(Ordering::Acquire) && self.valid.load(Ordering::Acquire) {
             let dir_buf = self.dir.clone();
             let uid_str = self.session.uid_text();
             if let Ok(cursor_after) = tokio::task::spawn_blocking(move || {
@@ -9472,6 +10159,164 @@ impl PhoneSync {
         phase_timings.nhap_ms += t_nhap.elapsed().as_millis() as u64;
         Ok((stats.added, stats.enriched, stats.threads))
     }
+
+    pub async fn pull_mobile_direct(
+        &self,
+        public_key: &str,
+        temp_key: &str,
+        from_seq_id: i64,
+        min_seq_id: i64,
+    ) -> Result<Value, String> {
+        if !self.valid.load(Ordering::Acquire) {
+            return Err("chua_dang_nhap".to_owned());
+        }
+        request_phone_sync_from(
+            &self.endpoints,
+            &self.http,
+            &self.session,
+            self.identity,
+            public_key,
+            temp_key,
+            from_seq_id,
+            min_seq_id,
+        )
+        .await
+    }
+
+    pub async fn cancel_pull_mobile_direct(&self, public_key: &str) -> Result<Value, String> {
+        if !self.valid.load(Ordering::Acquire) {
+            return Err("chua_dang_nhap".to_owned());
+        }
+        cancel_phone_sync(
+            &self.endpoints,
+            &self.http,
+            &self.session,
+            self.identity,
+            public_key,
+        )
+        .await
+    }
+
+    pub async fn download_transfer_sync_url(
+        &self,
+        url_str: &str,
+        import: bool,
+    ) -> Result<Value, &'static str> {
+        if !self.valid.load(Ordering::Acquire) {
+            return Err("chua_dang_nhap");
+        }
+        let url = self
+            .endpoints
+            .server_url(url_str)
+            .map_err(|_| "url_syncv2_bi_chan")?;
+        let (status, bytes) = self
+            .http
+            .get_bytes(url, Duration::from_secs(60), MAX_SYNC_BYTES)
+            .await
+            .map_err(|_| "loi_tai_syncv2")?;
+        if status != StatusCode::OK {
+            return Err("tai_syncv2_http_loi");
+        }
+        let raw_len = bytes.len();
+        let own_uid = self.session.uid_text();
+        let own_uin = self.session.uin_text();
+        let parsed = tokio::task::spawn_blocking(
+            move || -> Result<(usize, usize, Value), &'static str> {
+                let decompressed = decompress_sync_payload(&bytes);
+                let decompressed_len = decompressed.len();
+                drop(bytes);
+                if let Some(parts) = parse_sync_chunk(&decompressed) {
+                    let partitions = parts.len();
+                    let batch = sync_chunks_to_json_batch_with_uin(parts, &own_uid, &own_uin);
+                    Ok((decompressed_len, partitions, batch))
+                } else if let Ok(v) = serde_json::from_slice::<Value>(&decompressed)
+                    && v.is_object()
+                {
+                    Ok((decompressed_len, 1usize, v))
+                } else {
+                    Err("khong_phan_tich_duoc_syncv2")
+                }
+            },
+        )
+        .await
+        .map_err(|_| "khong_phan_tich_duoc_syncv2")??;
+        let (decompressed_len, partitions, batch) = parsed;
+        if !self.valid.load(Ordering::Acquire) {
+            return Err("chua_dang_nhap");
+        }
+        if import {
+            let stats = self
+                .ingress
+                .ingest_history(batch)
+                .await
+                .map_err(|_| "khong_luu_duoc_syncv2")?;
+            Ok(json!({
+                "bytes": raw_len,
+                "decompressed_bytes": decompressed_len,
+                "partitions": partitions,
+                "imported": true,
+                "added": stats.added,
+                "enriched": stats.enriched,
+                "threads": stats.threads.len(),
+            }))
+        } else {
+            Ok(json!({
+                "bytes": raw_len,
+                "decompressed_bytes": decompressed_len,
+                "partitions": partitions,
+                "imported": false,
+            }))
+        }
+    }
+
+    pub async fn download_sync_data_url(&self, url_str: &str) -> Result<Value, &'static str> {
+        if !self.valid.load(Ordering::Acquire) {
+            return Err("chua_dang_nhap");
+        }
+        let url = self
+            .endpoints
+            .server_url(url_str)
+            .map_err(|_| "url_backup_bi_chan")?;
+        let dir = self.dir.clone();
+        let work_guard = tokio::task::spawn_blocking(move || make_sync_work_dir(&dir))
+            .await
+            .map_err(|_| "khong_tao_thu_muc_tam")??;
+        let work_guard = Arc::new(work_guard);
+        let crypt_path = work_guard.0.join("backup.crypt");
+        let res = self
+            .http
+            .get_to_file(
+                url,
+                &crypt_path,
+                Duration::from_secs(60),
+                MAX_SYNC_BYTES as u64,
+            )
+            .await;
+        let (status, crypt_file_len) = match res {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = tokio::task::spawn_blocking(move || drop(work_guard)).await;
+                return Err("loi_tai_goi_backup");
+            }
+        };
+        if status != StatusCode::OK {
+            let _ = tokio::task::spawn_blocking(move || drop(work_guard)).await;
+            return Err("tai_backup_http_loi");
+        }
+        let crypt_for_extra = crypt_path.clone();
+        let extra = tokio::task::spawn_blocking(move || {
+            let _keep = work_guard;
+            zdb_extra_info_file(&crypt_for_extra)
+        })
+        .await
+        .ok()
+        .flatten();
+        Ok(json!({
+            "bytes": crypt_file_len,
+            "has_extra_info": extra.is_some(),
+            "encrypted_bytes": extra.map(|(n, _)| n).unwrap_or(crypt_file_len),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -9545,7 +10390,7 @@ mod tests {
     use super::*;
     use axum::{
         Json, Router,
-        http::Uri,
+        http::{HeaderMap, Method, StatusCode as AxumStatusCode, Uri, header},
         routing::{get, post},
     };
     use cbc::cipher::BlockEncryptMut;
@@ -13328,5 +14173,714 @@ mod tests {
                 .await;
         assert_eq!(summary2, ReadStateSyncSummary::default());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn cloud_service_hosts_prefers_group_cloud_message_and_uses_chat_zalo_me_fallback() {
+        let empty_sess: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY
+        }))
+        .unwrap();
+        let hosts_empty = super::cloud_service_hosts(&empty_sess);
+        assert_eq!(hosts_empty, vec!["https://tt-group-cm.chat.zalo.me".to_owned()]);
+        assert!(!hosts_empty.iter().any(|h| h.contains("api.zaloapp.com")));
+
+        let mapped_sess: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "service_map": {
+                "cloud_msg": ["https://legacy-cm.zalo.me"],
+                "group_cloud_message": ["https://tt-group-cm.chat.zalo.me", "https://backup-cm.chat.zalo.me"]
+            }
+        }))
+        .unwrap();
+        let hosts_mapped = super::cloud_service_hosts(&mapped_sess);
+        assert_eq!(
+            hosts_mapped,
+            vec![
+                "https://tt-group-cm.chat.zalo.me".to_owned(),
+                "https://backup-cm.chat.zalo.me".to_owned(),
+                "https://legacy-cm.zalo.me".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn poor_backup_sticker_and_video_enriched_by_cloud_recent_and_jump_without_duplication() {
+        let recent_hits = Arc::new(AtomicUsize::new(0));
+        let jump_hits = Arc::new(AtomicUsize::new(0));
+        let rh = recent_hits.clone();
+        let jh = jump_hits.clone();
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/lp_chat/",
+                    get(|| async {
+                        let data = json!({"error_code": 0, "data": {"more": 0, "msgs": []}});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                )
+                .route(
+                    "/api/conv/autodelete/getConvers",
+                    get(|| async {
+                        let data = json!({"error_code": 0, "data": {"convers": []}});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                )
+                .route(
+                    "/api/preloadconvers/get-last-msgs",
+                    get(|| async {
+                        let data = json!({"error_code": 0, "data": {"msgs": []}});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                )
+                .route(
+                    "/api/social/friend/getfriends",
+                    get(|| async {
+                        let data = json!({"error_code": 0, "data": []});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                )
+                .route(
+                    "/api/group/getlg/v4",
+                    get(|| async {
+                        let data = json!({"error_code": 0, "data": {"gridVerMap": {"888001": "1"}}});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                )
+                .route(
+                    "/api/group/getmg-v2",
+                    post(|| async {
+                        let data = json!({"error_code": 0, "data": {"gridInfoMap": {"888001": {"name": "Kinh Bắc Smarthome"}}}});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                )
+                .route(
+                    "/api/cm/getrecentv2",
+                    get(move |uri: Uri| {
+                        let rh = rh.clone();
+                        async move {
+                            rh.fetch_add(1, Ordering::Relaxed);
+                            let parsed_url = reqwest::Url::parse(&format!("http://localhost{uri}")).unwrap();
+                            let nretry = parsed_url
+                                .query_pairs()
+                                .find(|(k, _)| k == "nretry")
+                                .map(|(_, v)| v.into_owned());
+                            assert_eq!(nretry.as_deref(), Some("0"));
+                            let req_body = parsed_url
+                                .query_pairs()
+                                .find(|(k, _)| k == "params")
+                                .map(|(_, v)| v.into_owned())
+                                .and_then(|enc| crypto::postlogin(&json!({"data": enc}), KEY).ok())
+                                .unwrap_or(Value::Null);
+                            assert_eq!(req_body["globalMsgId"], "0");
+                            let group_msgs = if req_body["groupId"] == "888001" {
+                                json!([
+                                    {
+                                        "msgId": "8541484097930",
+                                        "globalMsgId": "8541484097930",
+                                        "uidFrom": "2002",
+                                        "idTo": "888001",
+                                        "msgType": "chat.sticker",
+                                        "content": {"catId": 11786, "id": 43528, "type": 3},
+                                        "ts": 1_795_932_343_000_i64
+                                    },
+                                    {
+                                        "msgId": "8541484099999",
+                                        "globalMsgId": "8541484099999",
+                                        "uidFrom": "1000",
+                                        "idTo": "888001",
+                                        "msgType": "chat.video.msg",
+                                        "content": {
+                                            "href": "https://f51.zdn.vn/vid.mp4",
+                                            "thumb": "https://f51.zdn.vn/th.jpg",
+                                            "params": "{\"fileSize\":14680064}"
+                                        },
+                                        "ts": 1_795_937_880_000_i64
+                                    }
+                                ])
+                            } else {
+                                json!([])
+                            };
+                            let data = json!({
+                                "error_code": 0,
+                                "data": {"groupMsgs": group_msgs, "hasMore": 0}
+                            });
+                            Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                        }
+                    }),
+                )
+                .route(
+                    "/api/cm/rgetv2",
+                    get(move |uri: Uri| {
+                        let jh = jh.clone();
+                        async move {
+                            jh.fetch_add(1, Ordering::Relaxed);
+                            let parsed_url = reqwest::Url::parse(&format!("http://localhost{uri}")).unwrap();
+                            let nretry = parsed_url
+                                .query_pairs()
+                                .find(|(k, _)| k == "nretry")
+                                .map(|(_, v)| v.into_owned());
+                            assert_eq!(nretry.as_deref(), Some("0"));
+                            let req_body = parsed_url
+                                .query_pairs()
+                                .find(|(k, _)| k == "params")
+                                .map(|(_, v)| v.into_owned())
+                                .and_then(|enc| crypto::postlogin(&json!({"data": enc}), KEY).ok())
+                                .unwrap_or(Value::Null);
+                            assert_eq!(req_body["groupId"], "888001");
+                            assert_eq!(req_body["globalMsgId"], "8541484000100");
+                            assert_eq!(req_body["msgJump"], 1);
+                            let data = json!({
+                                "error_code": 0,
+                                "data": {
+                                    "groupMsgs": [{
+                                        "msgId": "8541484000100",
+                                        "globalMsgId": "8541484000100",
+                                        "uidFrom": "2003",
+                                        "idTo": "888001",
+                                        "msgType": "chat.sticker",
+                                        "content": {"catId": 12000, "id": 99887, "type": 1},
+                                        "ts": 1_795_800_000_000_i64
+                                    }]
+                                }
+                            });
+                            Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "1000").unwrap());
+        let poor_sticker_recent = json!({
+            "id": "8541484097930",
+            "global_msg_id": "8541484097930",
+            "sender_id": "2002",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "sticker": Value::Null,
+            "time": 1_795_932_343.0_f64,
+            "thread_type": "group",
+            "thread_id": "888001",
+            "raw": {
+                "msgId": "8541484097930",
+                "globalMsgId": "8541484097930",
+                "uidFrom": "2002",
+                "idTo": "888001",
+                "msgType": "chat.sticker",
+                "content": "[Sticker]"
+            }
+        });
+        let poor_video = json!({
+            "id": "8541484099999",
+            "global_msg_id": "8541484099999",
+            "sender_id": "1000",
+            "kind": "video",
+            "text": "content://media/external/video/media/16648",
+            "file_name": "content://media/external/video/media/16648",
+            "local_only": true,
+            "time": 1_795_937_880.0_f64,
+            "thread_type": "group",
+            "thread_id": "888001",
+            "raw": {
+                "msgId": "8541484099999",
+                "globalMsgId": "8541484099999",
+                "uidFrom": "1000",
+                "idTo": "888001",
+                "msgType": "chat.video.msg",
+                "content": "[Video]"
+            }
+        });
+        let poor_sticker_old = json!({
+            "id": "8541484000100",
+            "global_msg_id": "8541484000100",
+            "sender_id": "2003",
+            "kind": "sticker",
+            "text": "[Sticker]",
+            "sticker": Value::Null,
+            "time": 1_795_800_000.0_f64,
+            "thread_type": "group",
+            "thread_id": "888001",
+            "raw": {
+                "msgId": "8541484000100",
+                "globalMsgId": "8541484000100",
+                "uidFrom": "2003",
+                "idTo": "888001",
+                "msgType": "chat.sticker",
+                "content": "[Sticker]"
+            }
+        });
+        assert!(store.record("group", "888001", &poor_sticker_recent).unwrap());
+        assert!(store.record("group", "888001", &poor_video).unwrap());
+        assert!(store.record("group", "888001", &poor_sticker_old).unwrap());
+        assert_eq!(store.find_poor_messages(50).unwrap().len(), 3);
+
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Arc::new(Ingress::new(store.clone(), hub, hooks, "1000".into()));
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "dev-1",
+            "poll_msg_urls": [format!("http://{}/lp_chat", fake.addr)],
+            "service_map": {"group_cloud_message": [format!("http://{}", fake.addr)]}
+        }))
+        .unwrap();
+        let contacts = Arc::new(Contacts::new(
+            http.clone(),
+            endpoints.clone(),
+            session.clone(),
+            (24, 697),
+        ));
+        let ps = PhoneSync::new(
+            root.0.clone(),
+            session,
+            endpoints,
+            http,
+            (24, 697),
+            ingress,
+            contacts,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(None)),
+        );
+
+        let (added, enriched, _) = ps.run_server_and_cloud_phases().await;
+        assert_eq!(added, 0);
+        assert_eq!(enriched, 3);
+        assert!(recent_hits.load(Ordering::Relaxed) >= 1);
+        assert_eq!(jump_hits.load(Ordering::Relaxed), 1);
+
+        let (msgs, _) = store.history("group", "888001", 20, 0, None).unwrap();
+        assert_eq!(msgs.len(), 3, "làm giàu không được nhân đôi bản ghi");
+        let s1 = msgs.iter().find(|m| m["id"] == "8541484097930").unwrap();
+        assert_eq!(s1["sticker"]["cat_id"], "11786");
+        assert_eq!(s1["sticker"]["id"], "43528");
+        let s2 = msgs.iter().find(|m| m["id"] == "8541484000100").unwrap();
+        assert_eq!(s2["sticker"]["cat_id"], "12000");
+        assert_eq!(s2["sticker"]["id"], "99887");
+        let vid = msgs.iter().find(|m| m["id"] == "8541484099999").unwrap();
+        assert_eq!(vid["file_url"], "https://f51.zdn.vn/vid.mp4");
+        assert_eq!(vid["thumb_url"], "https://f51.zdn.vn/th.jpg");
+        assert!(vid.get("local_only").is_none());
+        assert!(!vid["text"].as_str().unwrap_or("").contains("content://"));
+        assert!(!vid["file_name"].as_str().unwrap_or("").contains("content://"));
+        assert!(store.find_poor_messages(50).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_unreads_missing_msg_triggers_catchup_for_self_sent_video() {
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/api/preloadconvers/get-last-msgs",
+                    get(|| async {
+                        let data = json!({"error_code": 0, "data": {"msgs": []}});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                )
+                .route(
+                    "/api/cm/getrecentv2",
+                    get(|uri: Uri| async move {
+                        let parsed_url = reqwest::Url::parse(&format!("http://localhost{uri}")).unwrap();
+                        let req_body = parsed_url
+                            .query_pairs()
+                            .find(|(k, _)| k == "params")
+                            .map(|(_, v)| v.into_owned())
+                            .and_then(|enc| crypto::postlogin(&json!({"data": enc}), KEY).ok())
+                            .unwrap_or(Value::Null);
+                        let group_msgs = if req_body["groupId"] == "888002" {
+                            json!([{
+                                "msgId": "vid-self-613",
+                                "globalMsgId": "vid-self-613",
+                                "uidFrom": "1000",
+                                "idTo": "888002",
+                                "msgType": "chat.video.msg",
+                                "content": {
+                                    "href": "https://f51.zdn.vn/self.mp4",
+                                    "thumb": "https://f51.zdn.vn/self_t.jpg",
+                                    "params": "{\"fileSize\":14680064}"
+                                },
+                                "ts": 1_795_937_880_000_i64
+                            }])
+                        } else {
+                            json!([])
+                        };
+                        let data = json!({
+                            "error_code": 0,
+                            "data": {"groupMsgs": group_msgs, "hasMore": 0}
+                        });
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "1000").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let sub = hub.subscribe(None).unwrap();
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Arc::new(Ingress::new(store.clone(), hub, hooks, "1000".into()));
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "dev-1",
+            "service_map": {"group_cloud_message": [format!("http://{}", fake.addr)]}
+        }))
+        .unwrap();
+        let contacts = Arc::new(Contacts::new(
+            http.clone(),
+            endpoints.clone(),
+            session.clone(),
+            (24, 697),
+        ));
+        let ps = Arc::new(PhoneSync::new(
+            root.0.clone(),
+            session,
+            endpoints,
+            http,
+            (24, 697),
+            ingress.clone(),
+            contacts,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(None)),
+        ));
+        let ps_weak = Arc::downgrade(&ps);
+        ingress.set_missing_msg_catchup(Arc::new(move |kind, thread_id, msg_id| {
+            if let Some(p) = ps_weak.upgrade() {
+                p.request_thread_catchup(kind, thread_id, msg_id);
+            }
+        }));
+
+        let cmd613 = json!({
+            "_ws_cmd": 613,
+            "clearUnreads": [{
+                "idTo": "888002",
+                "isGroup": 1,
+                "lastMsgId": "vid-self-613",
+                "ts": 1_795_937_880_000_i64,
+                "type": 0
+            }]
+        });
+        assert_eq!(ingress.handle_from(cmd613, "ws").await.unwrap(), 0);
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let item = sub.next().await;
+                if item["type"] == "message" {
+                    break item;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ev["thread_type"], "group");
+        assert_eq!(ev["thread_id"], "888002");
+        assert_eq!(ev["msg"]["id"], "vid-self-613");
+        assert_eq!(ev["msg"]["file_url"], "https://f51.zdn.vn/self.mp4");
+
+        let (hist, _) = store.history("group", "888002", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["file_url"], "https://f51.zdn.vn/self.mp4");
+        assert_eq!(hist[0]["is_self"], true);
+    }
+
+    #[test]
+    fn convers_service_hosts_prioritizes_pc_host_over_broken_service_map_entry() {
+        let empty_sess: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY
+        }))
+        .unwrap();
+        assert_eq!(
+            super::convers_service_hosts(&empty_sess),
+            vec!["https://tt-convers-wpa.chat.zalo.me".to_owned()]
+        );
+
+        let broken_sess: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "service_map": {
+                "convers": ["https://convers-wpa.api.zalo.me"],
+                "conversation": ["https://tt-convers-wpa.zalo.me"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            super::convers_service_hosts(&broken_sess),
+            vec![
+                "https://tt-convers-wpa.chat.zalo.me".to_owned(),
+                "https://convers-wpa.api.zalo.me".to_owned(),
+                "https://tt-convers-wpa.zalo.me".to_owned(),
+            ]
+        );
+
+        let dedup_sess: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "service_map": {
+                "convers": ["https://tt-convers-wpa.chat.zalo.me", "https://convers-wpa.api.zalo.me"],
+                "conversation": ["https://tt-convers-wpa.chat.zalo.me"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            super::convers_service_hosts(&dedup_sess),
+            vec![
+                "https://tt-convers-wpa.chat.zalo.me".to_owned(),
+                "https://convers-wpa.api.zalo.me".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_state_and_server_phase_send_identical_get_last_msgs_request_and_report_error_kinds()
+    {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct CapturedReq {
+            method: String,
+            path: String,
+            zpw_ver: String,
+            zpw_type: String,
+            body: Value,
+            user_agent: String,
+            origin: String,
+            cookie: String,
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::<CapturedReq>::new()));
+        let captured_srv = captured.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let live = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/api/preloadconvers/get-last-msgs",
+                    get(move |method: Method, headers: HeaderMap, uri: Uri| {
+                        let captured_srv = captured_srv.clone();
+                        let hits_srv = hits_srv.clone();
+                        async move {
+                            let idx = hits_srv.fetch_add(1, Ordering::Relaxed);
+                            let url =
+                                reqwest::Url::parse(&format!("http://fake.invalid{uri}")).unwrap();
+                            let query: HashMap<String, String> =
+                                url.query_pairs().into_owned().collect();
+                            let body =
+                                crypto::postlogin(&json!({"data": query["params"]}), KEY).unwrap();
+                            let hdr = |name: axum::http::header::HeaderName| {
+                                headers
+                                    .get(name)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned()
+                            };
+                            captured_srv.lock().unwrap().push(CapturedReq {
+                                method: method.as_str().to_owned(),
+                                path: uri.path().to_owned(),
+                                zpw_ver: query.get("zpw_ver").cloned().unwrap_or_default(),
+                                zpw_type: query.get("zpw_type").cloned().unwrap_or_default(),
+                                body,
+                                user_agent: hdr(header::USER_AGENT),
+                                origin: hdr(header::ORIGIN),
+                                cookie: hdr(header::COOKIE),
+                            });
+                            let data = if idx == 0 {
+                                json!({
+                                    "error_code": 0,
+                                    "data": {
+                                        "statusMap": {
+                                            "clearUnreads": [
+                                                {"idTo": "peer-1", "isGroup": 0, "lastMsgId": "u1", "ts": 1700000010000_i64, "type": 0}
+                                            ]
+                                        }
+                                    }
+                                })
+                            } else {
+                                json!({"error_code": 0, "data": {"msgs": []}})
+                            };
+                            Json(json!({
+                                "error_code": 0,
+                                "data": crypto::session_encrypt(KEY, &data).unwrap()
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/api/social/friend/getfriends",
+                    get(|| async {
+                        let data = json!({"error_code": 0, "data": []});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                )
+                .route(
+                    "/api/group/getlg/v4",
+                    get(|| async {
+                        let data = json!({"error_code": 0, "data": {"version": 1, "gridVerMap": {}}});
+                        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &data).unwrap()}))
+                    }),
+                ),
+        )
+        .await;
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let endpoints = ZaloEndpoints::loopback_multi(live.addr, &[dead_addr]);
+        let mut http = ZaloHttp::new(endpoints.clone(), "ZaloPC-win32-24v697").unwrap();
+        http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+        let http = Arc::new(http);
+
+        let session: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "dev-1",
+            "client": "pc",
+            "service_map": {"conversation": [format!("http://{dead_addr}")]}
+        }))
+        .unwrap();
+
+        let root = Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "1000").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Arc::new(Ingress::new(store.clone(), hub, hooks, "1000".into()));
+        ingress
+            .handle(json!({
+                "msgs": [
+                    {"msgId": "u1", "uidFrom": "peer-1", "idTo": "1000", "content": "tin u1", "ts": 1700000010000_i64}
+                ]
+            }))
+            .await
+            .unwrap();
+
+        let valid = Arc::new(AtomicBool::new(true));
+        let summary =
+            sync_read_state_via_last_msgs(&endpoints, &http, &session, (24, 697), &ingress, &valid)
+                .await;
+        assert_eq!(summary.decreased, 1);
+
+        let contacts = Arc::new(Contacts::new(
+            http.clone(),
+            endpoints.clone(),
+            session.clone(),
+            (24, 697),
+        ));
+        let cancel_flag = AtomicBool::new(false);
+        let _ = sync_last_msgs(
+            &endpoints,
+            &http,
+            &session,
+            (24, 697),
+            &ingress,
+            &contacts,
+            &[],
+            &cancel_flag,
+            &valid,
+        )
+        .await;
+
+        let reqs = captured.lock().unwrap().clone();
+        assert!(reqs.len() >= 2, "reqs={reqs:?}");
+        assert_eq!(reqs[0], reqs[1]);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].path, "/api/preloadconvers/get-last-msgs");
+        assert_eq!(reqs[0].zpw_ver, "697");
+        assert_eq!(reqs[0].zpw_type, "24");
+        assert_eq!(
+            reqs[0].body,
+            json!({"threadIdLocalMsgId": "{}", "imei": "dev-1"})
+        );
+        assert_eq!(reqs[0].user_agent, "ZaloPC-win32-24v697");
+        assert_eq!(reqs[0].origin, "https://chat.zalo.me");
+        assert_eq!(reqs[0].cookie, "zpw_sek=fake-cookie");
+
+        let fallback_hosts = [format!("http://{dead_addr}"), format!("http://{}", live.addr)];
+        let (_, used_host) = super::fetch_last_msgs_chunk(
+            &endpoints,
+            &http,
+            &session,
+            (24, 697),
+            &fallback_hosts,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(used_host, format!("http://{}", live.addr));
+
+        let (err, failed_host) = super::fetch_last_msgs_chunk(
+            &endpoints,
+            &http,
+            &session,
+            (24, 697),
+            &[format!("http://{dead_addr}")],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "http:connect");
+        assert_eq!(super::host_label(&failed_host), dead_addr.to_string());
+        assert!(!err.contains("fake-cookie"));
+        assert!(!err.contains("params="));
+
+        let bad_gw = FakeZalo::spawn(Router::new().route(
+            "/api/preloadconvers/get-last-msgs",
+            get(|| async { AxumStatusCode::BAD_GATEWAY }),
+        ))
+        .await;
+        let bad_gw_ep = ZaloEndpoints::loopback(bad_gw.addr);
+        let mut bad_gw_http = ZaloHttp::new(bad_gw_ep.clone(), "ZaloPC-win32-24v697").unwrap();
+        bad_gw_http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+        let (err, _) = super::fetch_last_msgs_chunk(
+            &bad_gw_ep,
+            &bad_gw_http,
+            &session,
+            (24, 697),
+            &[format!("http://{}", bad_gw.addr)],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "http_status:502");
+
+        let slow = FakeZalo::spawn(Router::new().route(
+            "/api/preloadconvers/get-last-msgs",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Json(json!({"error_code": 0, "data": ""}))
+            }),
+        ))
+        .await;
+        let slow_ep = ZaloEndpoints::loopback(slow.addr);
+        let mut slow_http = ZaloHttp::new(slow_ep.clone(), "ZaloPC-win32-24v697").unwrap();
+        slow_http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+        let (err, _) = super::convers_get_across_hosts(
+            &slow_ep,
+            &slow_http,
+            &session,
+            (24, 697),
+            &[format!("http://{}", slow.addr)],
+            "/api/preloadconvers/get-last-msgs",
+            &json!({}),
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "http:timeout");
     }
 }

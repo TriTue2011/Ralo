@@ -37,7 +37,7 @@ pub(super) async fn post_proxy(State(app):State<Arc<App>>,request:Request)->Resp
         let url=app.proxy.url_of(body["id"].as_str().unwrap_or(""));
         let raw=url.map(Value::String).unwrap_or_else(||body.get("url").cloned().unwrap_or(json!("")));
         let url=match crate::proxy::validate(&raw){Ok(url)=>url,Err(code)=>return Json(json!({"ok":false,"error":code})).into_response()};
-        return Json(crate::zalo::http::test_proxy(&url).await).into_response();
+        return Json(crate::zalo::http::test_proxy(&url, &app.zalo.effective_user_agent()).await).into_response();
     }
     match app.proxy.update(&body){Ok(value)=>Json(value).into_response(),Err(code)=>error(StatusCode::BAD_REQUEST,code)}
 }

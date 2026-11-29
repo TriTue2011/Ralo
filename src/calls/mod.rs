@@ -111,6 +111,17 @@ impl CallStore {
         let entry=CallEntry::new(call_id,peer,thread_id,"group","in","incoming",now);push(&mut state.calls,entry.clone());Some(entry)
     }
 
+    pub fn web_incoming(&self, call_id: u32, peer: &str, thread_id: &str, call_type: &str, detail: &str, now: f64) -> Option<CallEntry> {
+        let mut state = self.state.lock().unwrap();
+        if state.calls.iter().any(|entry| entry.call_id == call_id.to_string()) { return None; }
+        let mut entry = CallEntry::new(call_id, peer, thread_id, call_type, "in", "ended", now);
+        entry.ended_at = Some(now);
+        entry.detail = detail.into();
+        entry.diag = json!({"web_only": true});
+        push(&mut state.calls, entry.clone());
+        Some(entry)
+    }
+
     pub fn outgoing(&self, call_id: u32, peer: &str, thread_id: &str, call_type: &str, now: f64) -> CallEntry {
         let mut state = self.state.lock().unwrap();
         let _ = supersede(&mut state.calls, now);

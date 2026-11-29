@@ -9,6 +9,7 @@ pub(super) async fn call_answered(State(app):State<Arc<App>>,request:Request)->a
     let caller = super::call_api::caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
     let receive=match super::call_api::receiving_traced(&app, &request, caller, &path, None){Ok(receive)=>receive,Err(error)=>return error};
+    if let Err(resp) = super::call_api::check_pc_session(&app, &receive, caller, &path) { return resp; }
     let body=match super::call_api::body_traced(&app.zalo.trace, request, caller, &path).await{Ok(body)=>body,Err(error)=>return error};
     let requested = match super::call_api::id_traced(&app.zalo.trace, &body, caller, &path) {
         Ok(id) => id,
