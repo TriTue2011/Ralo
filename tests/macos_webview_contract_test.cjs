@@ -168,4 +168,134 @@ describe("macOS WKWebView contract (src/bin/macos_app.rs)", () => {
     }
     assert.equal(depth, 0, `Unbalanced braces in macos_app.rs (final depth=${depth})`);
   });
+
+  it("uses EventLoopBuilder::<AppEvent>::with_user_event and dispatches video window commands via IPC", () => {
+    const src = readMacosApp();
+    assert.match(src, /EventLoopBuilder::<AppEvent>::with_user_event\(\)/);
+    assert.match(src, /\.with_ipc_handler\(/);
+    assert.match(src, /fn\s+parse_ipc_command\s*\(/);
+    for (const cmdType of [
+      "open_video_window",
+      "update_video_window",
+      "focus_video_window",
+      "close_video_window",
+      "dock_video_window",
+    ]) {
+      assert.ok(
+        src.includes(`"${cmdType}"`),
+        `Expected IPC command "${cmdType}" in macos_app.rs`
+      );
+    }
+  });
+
+  it("restricts video window navigation and URL construction strictly to /call-video on local origin", () => {
+    const src = readMacosApp();
+    assert.match(src, /fn\s+is_allowed_video_window_url\s*\(/);
+    assert.match(src, /fn\s+build_video_window_url\s*\(/);
+    assert.match(src, /fn\s+sanitize_call_id\s*\(/);
+    assert.match(src, /fn\s+sanitize_account_id\s*\(/);
+
+    const allowedFnMatch = src.match(/fn\s+is_allowed_video_window_url[\s\S]*?\n\}/);
+    assert.ok(allowedFnMatch, "Expected is_allowed_video_window_url function body");
+    assert.ok(
+      allowedFnMatch[0].includes('"/call-video"'),
+      "is_allowed_video_window_url must restrict path strictly to '/call-video'"
+    );
+    assert.ok(
+      allowedFnMatch[0].includes("is_local_origin"),
+      "is_allowed_video_window_url must verify local origin"
+    );
+  });
+
+  it("builds a resizable video window, notifies __raloMacVideoWindowClosed, persists bounds, and cleans up via about:blank", () => {
+    const src = readMacosApp();
+    assert.match(src, /fn\s+build_video_window\s*\(/);
+    assert.match(src, /\.with_resizable\(\s*true\s*\)/);
+    assert.match(src, /window\.__raloMacVideoWindowClosed/);
+    assert.match(src, /load_url\(\s*"about:blank"\s*\)/);
+    assert.match(src, /"video-window-bounds\.json"/);
+    assert.match(src, /fn\s+load_video_window_bounds\s*\(/);
+    assert.match(src, /fn\s+save_video_window_bounds\s*\(/);
+
+    const structMatch = src.match(/struct\s+VideoWindow\s*\{[\s\S]*?\n\}/);
+    assert.ok(structMatch, "Expected VideoWindow struct definition");
+    const webviewIdx = structMatch[0].indexOf("webview:");
+    const windowIdx = structMatch[0].indexOf("window:");
+    assert.ok(
+      webviewIdx !== -1 && windowIdx !== -1 && webviewIdx < windowIdx,
+      "VideoWindow must declare webview before window so WKWebView drops before NSWindow"
+    );
+  });
+
+  it("supports bidirectional IPC commands and callbacks with strict main/video WebView filtering", () => {
+    const src = readMacosApp();
+    for (const cmdType of ["call_control", "sync_video_state", "video_window_action"]) {
+      assert.ok(
+        src.includes(`"${cmdType}"`),
+        `Expected IPC command "${cmdType}" in macos_app.rs`
+      );
+    }
+    for (const cbName of [
+      "__raloMacVideoControl",
+      "__raloMacVideoState",
+      "__raloMacVideoUiAction",
+    ]) {
+      assert.ok(
+        src.includes(cbName),
+        `Expected JS bridge callback "${cbName}" in macos_app.rs`
+      );
+    }
+
+    assert.match(src, /enum\s+CallControlAction\s*\{/);
+    assert.match(src, /enum\s+VideoUiAction\s*\{/);
+    assert.match(src, /struct\s+VideoDeviceItem\s*\{/);
+    assert.match(src, /struct\s+VideoCallControlState\s*\{/);
+    assert.match(src, /fn\s+escape_js_json\s*\(/);
+    assert.match(src, /fn\s+serialize_call_control_js\s*\(/);
+    assert.match(src, /fn\s+serialize_video_control_state_js\s*\(/);
+    assert.match(src, /fn\s+serialize_video_ui_action_js\s*\(/);
+
+    const buildVideoMatch = src.match(/fn\s+build_video_window\s*\([\s\S]*?\n\}/);
+    assert.ok(buildVideoMatch, "Expected build_video_window function body");
+    const buildVideoBody = buildVideoMatch[0];
+    const videoIpcMatch = buildVideoBody.match(/\.with_ipc_handler\([\s\S]*?\)\s*\.build\(/);
+    assert.ok(videoIpcMatch, "Expected .with_ipc_handler inside build_video_window");
+    const videoIpc = videoIpcMatch[0];
+    assert.ok(
+      videoIpc.includes("VideoWindowCommand::Close") &&
+        videoIpc.includes("VideoWindowCommand::CallControl"),
+      "Video window IPC handler must only forward Close and CallControl"
+    );
+    for (const forbidden of ["VideoWindowCommand::Open", "VideoWindowCommand::SyncState", "VideoWindowCommand::UiAction"]) {
+      assert.equal(
+        videoIpc.includes(forbidden),
+        false,
+        `Video window IPC handler must NOT forward ${forbidden}`
+      );
+    }
+
+    const runAppMatch = src.match(/fn\s+run_macos_app\s*\([\s\S]*?\n\}/);
+    assert.ok(runAppMatch, "Expected run_macos_app function body");
+    const mainIpcMatch = runAppMatch[0].match(/\.with_ipc_handler\([\s\S]*?\)\s*\.build\(&window\)/);
+    assert.ok(mainIpcMatch, "Expected .with_ipc_handler for main window");
+    const mainIpc = mainIpcMatch[0];
+    for (const allowed of [
+      "VideoWindowCommand::Open",
+      "VideoWindowCommand::Update",
+      "VideoWindowCommand::Focus",
+      "VideoWindowCommand::Close",
+      "VideoWindowCommand::SyncState",
+      "VideoWindowCommand::UiAction",
+    ]) {
+      assert.ok(
+        mainIpc.includes(allowed),
+        `Main window IPC handler must forward ${allowed}`
+      );
+    }
+    assert.equal(
+      mainIpc.includes("VideoWindowCommand::CallControl"),
+      false,
+      "Main window IPC handler must NOT forward VideoWindowCommand::CallControl"
+    );
+  });
 });

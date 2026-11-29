@@ -129,6 +129,8 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/call/video",post(call_api::video))
         .route("/api/call/video/snapshot",get(call_video::snapshot))
         .route("/api/call/video/view",get(call_video::view))
+        .route("/api/call/video/self/snapshot",get(call_video::self_snapshot))
+        .route("/api/call/video/self/view",get(call_video::self_view))
         .route("/api/call/say",post(call_api::say))
         .route("/api/call/audio/out/{token}",get(call_api::audio_out))
         .route("/api/call/audio/tap/{token}",get(call_api::audio_out))

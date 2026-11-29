@@ -297,7 +297,9 @@ impl MediaTransport for UdpMedia {
     }
     fn stop(&self,id:u32)->Result<(),MediaError> {
         let session={let mut slot=self.session.lock().unwrap();if slot.as_ref().is_none_or(|s|s.id!=id){return Ok(());}slot.take().unwrap()};
-        session.shared.stop.store(true,Ordering::Release);if let Some(job)=session.shared.source.lock().unwrap().take(){job.abort();}
+        session.shared.stop.store(true,Ordering::Release);
+        if let Some(feed)=session.shared.cam_feed.lock().unwrap().as_ref(){feed.clear_preview();}
+        if let Some(job)=session.shared.source.lock().unwrap().take(){job.abort();}
         if let Some(job)=session.shared.sink.lock().unwrap().take(){job.abort();}
         if let Some(job)=session.shared.video_source.lock().unwrap().take(){job.abort();}
         let joined=session.worker.join();
@@ -405,6 +407,7 @@ impl MediaTransport for UdpMedia {
                 let mut job=s.video_source.lock().unwrap();
                 if let Some(job)=job.take(){job.abort();}
                 s.video_active.store(false,Ordering::Release);
+                if let Some(feed)=s.cam_feed.lock().unwrap().as_ref(){feed.clear_preview();}
                 s.state.lock().unwrap().video=None;
                 *s.camera.lock().unwrap()=Some(false);
             }
@@ -468,6 +471,18 @@ impl MediaTransport for UdpMedia {
         use subtle::ConstantTimeEq;let slot=self.session.lock().unwrap();let s=&slot.as_ref()?.shared;
         if s.stop.load(Ordering::Acquire)||!bool::from(s.video_token.as_bytes().ct_eq(token.as_bytes())){return None;}
         let rx=s.pictures.subscribe()?;s.keyframe.store(true,Ordering::Release);Some(rx)
+    }
+    fn self_video_snapshot(&self,id:u32)->Option<Option<Vec<u8>>>{
+        self.with(id,|s|{
+            if !s.video_active.load(Ordering::Acquire){return Ok(None);}
+            Ok(s.cam_feed.lock().unwrap().as_ref().and_then(|feed|feed.latest_preview()))
+        }).ok()
+    }
+    fn subscribe_self_video(&self,id:u32)->Option<tokio::sync::watch::Receiver<Option<VideoPicture>>>{
+        self.with(id,|s|{
+            if !s.video_active.load(Ordering::Acquire)||s.stop.load(Ordering::Acquire){return Ok(None);}
+            Ok(s.cam_feed.lock().unwrap().as_ref().and_then(|feed|feed.subscribe_preview()))
+        }).ok().flatten()
     }
     fn peer_video_state(&self,id:u32,enabled:bool){let _=self.with(id,|s|{*s.peer_camera.lock().unwrap()=Some(enabled);Ok(())});}
 }

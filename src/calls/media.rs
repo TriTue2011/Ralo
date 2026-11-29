@@ -86,6 +86,8 @@ pub trait MediaTransport: Send + Sync {
     fn video_in(&self,_call_id:u32,_jpeg:&[u8])->Result<(),super::browser_cam::FeedError>{Err(super::browser_cam::FeedError::NoSource)}
     fn video_snapshot(&self,_call_id:u32)->Option<Option<Vec<u8>>>{None}
     fn subscribe_video(&self,_token:&str)->Option<tokio::sync::watch::Receiver<Option<VideoPicture>>>{None}
+    fn self_video_snapshot(&self, _call_id: u32) -> Option<Option<Vec<u8>>> { None }
+    fn subscribe_self_video(&self, _call_id: u32) -> Option<tokio::sync::watch::Receiver<Option<VideoPicture>>> { None }
     fn peer_video_state(&self,_call_id:u32,_enabled:bool){}
 }
 

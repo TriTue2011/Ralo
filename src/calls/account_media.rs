@@ -111,6 +111,14 @@ impl MediaTransport for AccountMedia {
         self.transport.subscribe_video(token)
     }
 
+    fn self_video_snapshot(&self, call: u32) -> Option<Option<Vec<u8>>> {
+        self.with(call, |media| media.self_video_snapshot(call)).flatten()
+    }
+
+    fn subscribe_self_video(&self, call: u32) -> Option<watch::Receiver<Option<VideoPicture>>> {
+        self.with(call, |media| media.subscribe_self_video(call)).flatten()
+    }
+
     fn peer_video_state(&self, call: u32, enabled: bool) {
         self.with(call, |media| media.peer_video_state(call, enabled));
     }
@@ -165,6 +173,8 @@ mod tests {
         }
         fn configure_p2p(&self, _: u32, _: &serde_json::Value, _: &[std::net::Ipv4Addr]) -> Option<u16> { Some(4242) }
         fn video_snapshot(&self, _: u32) -> Option<Option<Vec<u8>>> { Some(Some(vec![1])) }
+        fn self_video_snapshot(&self, _: u32) -> Option<Option<Vec<u8>>> { Some(Some(vec![2])) }
+        fn subscribe_self_video(&self, _: u32) -> Option<watch::Receiver<Option<VideoPicture>>> { Some(watch::channel(None).1) }
     }
 
     #[test]
@@ -179,13 +189,19 @@ mod tests {
         assert!(owner.initial_init(5).is_some() && owner.configure_p2p(5, &offer, &hosts) == Some(4242));
         assert!(owner.relay_selected(5).is_some());
         assert_eq!(owner.video_snapshot(5), Some(Some(vec![1])));
+        assert_eq!(owner.self_video_snapshot(5), Some(Some(vec![2])));
+        assert!(owner.subscribe_self_video(5).is_some());
         assert_eq!(owner.diagnostics(5), Some(serde_json::json!({"probe_tx": 1})));
         assert!(owner.initial_init(6).is_none() && owner.configure_p2p(6, &offer, &hosts).is_none());
         assert!(owner.relay_selected(6).is_none());
+        assert!(owner.self_video_snapshot(6).is_none());
+        assert!(owner.subscribe_self_video(6).is_none());
         assert!(owner.diagnostics(6).is_none());
         assert!(other.initial_init(5).is_none() && other.configure_p2p(5, &offer, &hosts).is_none());
         assert!(other.relay_selected(5).is_none());
         assert!(other.video_snapshot(5).is_none());
+        assert!(other.self_video_snapshot(5).is_none());
+        assert!(other.subscribe_self_video(5).is_none());
         assert!(other.diagnostics(5).is_none());
     }
 

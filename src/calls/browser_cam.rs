@@ -13,12 +13,17 @@ pub enum FeedError { TooLarge, BadFrame, TooFast, NoSource }
 
 pub struct BrowserFeed {
     frame: watch::Sender<Arc<Vec<u8>>>,
+    preview: watch::Sender<Option<super::media::VideoPicture>>,
     pushes: Mutex<VecDeque<Instant>>,
 }
 
 impl BrowserFeed {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { frame: watch::Sender::new(Arc::new(BLACK.to_vec())), pushes: Mutex::new(VecDeque::new()) })
+        Arc::new(Self {
+            frame: watch::Sender::new(Arc::new(BLACK.to_vec())),
+            preview: watch::Sender::new(None),
+            pushes: Mutex::new(VecDeque::new()),
+        })
     }
 
     /// Nhận một khung JPEG hoàn chỉnh. Khung cũ bị thay (không xếp hàng); quá nhanh ⇒ từ chối.
@@ -30,8 +35,21 @@ impl BrowserFeed {
         while pushes.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1)) { pushes.pop_front(); }
         if pushes.len() >= MAX_FRAMES_PER_SECOND { return Err(FeedError::TooFast); }
         pushes.push_back(now);
-        self.frame.send_replace(Arc::new(jpeg.to_vec()));
+        let buf = Arc::new(jpeg.to_vec());
+        self.frame.send_replace(Arc::clone(&buf));
+        self.preview.send_replace(Some(super::media::VideoPicture { jpeg: buf, at: now }));
         Ok(())
+    }
+
+    pub fn clear_preview(&self) { self.preview.send_replace(None); }
+
+    pub fn latest_preview(&self) -> Option<Vec<u8>> {
+        self.preview.borrow().as_ref().filter(|p| p.at.elapsed() <= super::video::FRESH).map(|p| (*p.jpeg).clone())
+    }
+
+    pub fn subscribe_preview(&self) -> Option<watch::Receiver<Option<super::media::VideoPicture>>> {
+        if self.preview.receiver_count() >= 8 { return None; }
+        Some(self.preview.subscribe())
     }
 
     /// Ghi khung mới nhất vào ffmpeg mỗi 1/15 s cho tới khi ffmpeg đóng ống (lỗi ghi ⇒ dừng, không phải lỗi cuộc gọi).
@@ -74,5 +92,23 @@ mod tests {
         // `head` thoát sau 40 byte ⇒ ống đóng ⇒ feed phải kết thúc (không treo).
         tokio::time::timeout(Duration::from_secs(5), feed.clone().feed(stdin)).await.expect("feed không dừng khi ống đóng").unwrap();
         let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn preview_is_initially_none_updates_on_push_and_clears() {
+        let feed = BrowserFeed::new();
+        assert!(feed.latest_preview().is_none(), "mặc định không được trả black.jpg cho preview");
+        let mut rx = feed.subscribe_preview().unwrap();
+        assert!(rx.borrow().is_none());
+
+        feed.push(&jpeg(7)).unwrap();
+        assert_eq!(feed.latest_preview(), Some(jpeg(7)));
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow_and_update().as_ref().map(|p| (*p.jpeg).clone()), Some(jpeg(7)));
+
+        feed.clear_preview();
+        assert!(feed.latest_preview().is_none());
+        rx.changed().await.unwrap();
+        assert!(rx.borrow_and_update().is_none());
     }
 }

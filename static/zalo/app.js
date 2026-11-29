@@ -53,8 +53,11 @@ const ICONS = {
   help: '<circle cx="12" cy="12" r="8.5"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 16.5v.1"/>',
   logout: '<path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15 8l4 4-4 4M19 12H9"/>',
   mic: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>',
+  mic_off: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 10.6 5M18.5 11.5a6.5 6.5 0 0 1-.4 2.2M12 18v3M3.5 3.5l17 17"/>',
   speaker: '<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/>',
+  speaker_off: '<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9l5 6M21 9l-5 6"/>',
   cam: '<rect x="3.5" y="6.5" width="12" height="11" rx="2.2"/><path d="m15.5 11 5-3v8l-5-3z"/>',
+  cam_off: '<path d="M9.5 6.5H13a2.5 2.5 0 0 1 2.5 2.5v2.2M15.5 15a2.2 2.2 0 0 1-2.2 2.5H5.7A2.2 2.2 0 0 1 3.5 15.3V8.7a2.2 2.2 0 0 1 1.6-2.1M15.5 11l5-3v8l-5-3M3.5 3.5l17 17"/>',
   bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/>',
   heart: '<path d="M12 20.4s-7.5-4.7-9.2-9.2A5.2 5.2 0 0 1 12 6.6a5.2 5.2 0 0 1 9.2 4.6C19.5 15.7 12 20.4 12 20.4z"/>',
   heart_off: '<path d="M19.6 14.3C17.2 17.5 12 20.4 12 20.4s-7.5-4.7-9.2-9.2a5.2 5.2 0 0 1 3-6.5M9.2 4.8A5.2 5.2 0 0 1 12 6.6a5.2 5.2 0 0 1 9.2 4.6c-.2.7-.5 1.3-.9 2M3 3l18 18"/>',
@@ -69,6 +72,8 @@ const ICONS = {
   minimize: '<path d="M5 12h14"/>',
   restore: '<rect x="5" y="5" width="14" height="14" rx="2"/>',
   fit: '<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M8 9.5h8v5H8z"/>',
+  swap: '<path d="M7 7h11l-3-3M17 17H6l3 3"/>',
+  chev_down: '<path d="m7 10 5 5 5-5"/>',
 };
 function svg(name) {
   const s = document.createElementNS(NS, "svg");
@@ -205,6 +210,7 @@ const S = {
   groupPins: null, pinExpanded: false,
   stickerUrls: new Map(), stickerSpriteMeta: new Map(), stickerCatLoaded: new Set(), stickerCatInflight: new Map(), stickerDetailInflight: new Map(), stickerDetailFetched: new Set(),
   calls: { active: null, calls: [] },
+  macVideoWin: { open: false, callId: "", title: "", dockedCallId: "", ready: false, lastStateSig: "" },
   catalog: null, svcGroup: "all", svcQ: "", svcOpen: null, svcShowDead: false, svcCollapsed: {}, svcContext: null,
   chatSvcOpen: false, chatSvcMode: "thread", chatSvcAction: null, chatSvcMsg: null, chatSvcQ: "", composerSvcAction: null,
   setSec: "account", pending: [], replyTo: null, mentions: [], recalled: new Set(), deleted: new Set(), removedThreads: new Set(), reacts: {}, sel: null, ringId: "",
@@ -6308,7 +6314,7 @@ async function rejectCall(a) {
   await loadCalls();
 }
 // Nút bật/tắt mic, loa, camera của cuộc gọi: điều khiển THIẾT BỊ TRONG NHÀ (mic/loa R1, camera) qua /api/call/media và /api/call/video.
-S.cm = { id: "", mic: false, speaker: false, video: false, busy: "", gain: { mic: 100, speaker: 100 }, bmic: false, bcam: false, listen: false, loaded: false, t0: 0, pollT: 0, camDiag: null };
+S.cm = { id: "", mic: false, speaker: false, video: false, busy: "", gain: { mic: 100, speaker: 100 }, bmic: false, bcam: false, listen: false, loaded: false, t0: 0, pollT: 0, camDiag: null, devMenu: "" };
 // CỔNG THAO TÁC của cuộc gọi: cụm nút Mic / Loa / Camera / âm lượng CHỈ hiện khi (1) đã có trạng thái thật của cuộc này từ máy chủ và (2) máy chủ báo xong việc tự nối thiết bị
 // theo quy tắc (media.settling = false). Trước đây nút hiện ngay lúc bên kia nghe máy với trạng thái «tắt» đoán mò, trong khi HA còn đang nối mic/loa/camera: bấm nhanh thì bật chồng
 // lên bản tự nối → «không bật được» / luồng bật hai lần. Không thêm độ trễ cố định: chờ ĐÚNG sự kiện «xong» (đo 17/11: 0,1 s khi không có camera, ~2,1 s khi có camera). «Kết thúc» luôn hiện.
@@ -7277,6 +7283,11 @@ function cleanupVideoView(vv) {
   if (typeof vv._dragCleanup === "function") { vv._dragCleanup(); vv._dragCleanup = null; }
   if (typeof vv._fsCleanup === "function") { vv._fsCleanup(); vv._fsCleanup = null; }
   if (vv.selfVid) vv.selfVid.srcObject = null;
+  if (vv.img) {
+    vv.img.src = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    if (typeof vv.img.removeAttribute === "function") vv.img.removeAttribute("src");
+    else vv.img.src = "";
+  }
   if (isVideoFullscreen(vv)) {
     const ex = document.exitFullscreen || document.webkitExitFullscreen;
     if (typeof ex === "function") {
@@ -7458,15 +7469,218 @@ function videoView(a, mc) {
   }
   return S.vv.el;
 }
+function supportsSpeakerSinkSelect() {
+  if (typeof window !== "undefined" && window.LowLat && typeof LowLat.supported === "function" && LowLat.supported()) {
+    return (typeof AudioContext === "function" && AudioContext.prototype && "setSinkId" in AudioContext.prototype)
+      || (typeof webkitAudioContext === "function" && webkitAudioContext.prototype && "setSinkId" in webkitAudioContext.prototype);
+  }
+  return (typeof HTMLMediaElement === "function" && HTMLMediaElement.prototype && "setSinkId" in HTMLMediaElement.prototype)
+    || (typeof Audio === "function" && Audio.prototype && "setSinkId" in Audio.prototype);
+}
+function setCallGain(target, level) {
+  const clamped = Math.max(0, Math.min(300, Math.round(Number(level) || 0)));
+  const cur = (S.cm.gain && S.cm.gain[target]) ?? 100;
+  if (clamped === cur) return;
+  return changeGain(target, clamped - cur);
+}
+function selectMacCallDevice(kind, deviceId, label) {
+  if (!["mic", "cam", "spk"].includes(kind)) return;
+  const list = (S.devs && S.devs[kind]) || [];
+  const id = deviceId || "";
+  const item = id ? list.find((d) => d.id === id) : null;
+  const resolvedLabel = item ? item.label : (label || "");
+  setDevPref(kind, id, resolvedLabel);
+  if (restartOnPick[kind]) restartOnPick[kind](id);
+  renderCallCard();
+  syncMacVideoControlState();
+}
+function toggleMacSpeaker() {
+  const vol = (S.cm.gain && typeof S.cm.gain.speaker === "number") ? S.cm.gain.speaker : 100;
+  if (!S.cm.listen) {
+    toggleListen();
+    if (vol <= 0) setCallGain("speaker", 100);
+  } else if (vol <= 0) {
+    setCallGain("speaker", 100);
+  } else {
+    toggleListen();
+  }
+}
+let macDevsLoading = false;
+let macVolDebounceT = 0;
+function ensureMacDevsLoaded() {
+  if (S.devs || macDevsLoading) return;
+  macDevsLoading = true;
+  listDevices().then((d) => {
+    S.devs = d;
+    renderCallCard();
+    syncMacVideoControlState();
+  }).catch(() => {
+    if (!S.devs) S.devs = { mic: [], cam: [], spk: [] };
+  }).finally(() => { macDevsLoading = false; });
+}
+function macCallDevMenu(kind) {
+  if (S.cm.devMenu !== kind) return null;
+  if (!S.devs) {
+    ensureMacDevsLoaded();
+    return h("div", { class: "zcall-menu", role: "menu" }, h("div", { class: "zcall-menu-note" }, "Đang tải danh sách…"));
+  }
+  const list = S.devs[kind] || [];
+  const res = resolveCallDevice(kind, list);
+  const selectedId = (res.source === "saved" || res.source === "label") && res.device ? res.device.id : "";
+  const makeItem = (id, label, text) => {
+    const active = id === selectedId;
+    return h("button", {
+      type: "button",
+      role: "menuitemradio",
+      class: "zcall-menu-item" + (active ? " active" : ""),
+      "aria-checked": active ? "true" : "false",
+      onclick: (e) => {
+        if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+        S.cm.devMenu = "";
+        selectMacCallDevice(kind, id, label);
+      },
+    }, (active ? "✓ " : "") + text);
+  };
+  const items = [makeItem("", "", "Tự động (ưu tiên máy Mac, không có thì USB)")];
+  for (const d of list) items.push(makeItem(d.id, d.label, devOptionLabel(d)));
+  return h("div", { class: "zcall-menu", role: "menu" }, items);
+}
+function macCallControlBar(a) {
+  const isVideo = !!(a && isVideoCallActive(a));
+  const vol = (S.cm.gain && typeof S.cm.gain.speaker === "number") ? S.cm.gain.speaker : 100;
+  const micOn = !!S.cm.bmic, camOn = !!S.cm.bcam, spkOn = !!(S.cm.listen && vol > 0);
+  const canSpkPick = supportsSpeakerSinkSelect();
+  const fsActive = !!(S.vv && (isVideoFullscreen(S.vv) || S.vv.expanded));
+  const pickCaret = (kind, title) => h("button", {
+    type: "button",
+    class: "zcall-caret" + (S.cm.devMenu === kind ? " open" : ""),
+    "data-pick": kind,
+    "aria-expanded": S.cm.devMenu === kind ? "true" : "false",
+    "aria-haspopup": "menu",
+    title,
+    "aria-label": title,
+    onclick: (e) => {
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      S.cm.devMenu = S.cm.devMenu === kind ? "" : kind;
+      if (S.cm.devMenu && !S.devs) ensureMacDevsLoaded();
+      renderCallCard();
+    },
+  }, svg("chev_down"));
+  const volInput = h("input", {
+    type: "range",
+    class: "zcall-vol",
+    min: "0",
+    max: "300",
+    step: "10",
+    value: String(vol),
+    title: "Âm lượng loa: " + vol + "%",
+    "aria-label": "Âm lượng loa",
+    oninput: (e) => {
+      const raw = e && e.target ? e.target.value : vol;
+      const clamped = Math.max(0, Math.min(300, Math.round(Number(raw) || 0)));
+      if (e && e.target) e.target.title = "Âm lượng loa: " + clamped + "%";
+      clearTimeout(macVolDebounceT);
+      macVolDebounceT = setTimeout(() => { setCallGain("speaker", raw); }, 120);
+    },
+    onchange: (e) => {
+      clearTimeout(macVolDebounceT);
+      const raw = e && e.target ? e.target.value : vol;
+      setCallGain("speaker", raw);
+    },
+  });
+  volInput.value = String(vol);
+  return h("div", {
+    class: "zcall-bar zcall-card-bar",
+    role: "toolbar",
+    "aria-label": "Điều khiển cuộc gọi",
+    "data-mode": isVideo ? "video" : "voice",
+  },
+    h("div", { class: "zcall-grp", "data-kind": "mic" },
+      h("button", {
+        type: "button",
+        class: "zcall-btn " + (micOn ? "on" : "off"),
+        "data-ctrl": "mic",
+        "data-state": micOn ? "on" : "off",
+        "aria-pressed": micOn ? "true" : "false",
+        title: micOn ? "Tắt micro" : "Bật micro",
+        "aria-label": micOn ? "Tắt micro" : "Bật micro",
+        onclick: toggleBrowserMic,
+      }, svg(micOn ? "mic" : "mic_off"), h("span", { class: "sr-only" }, micOn ? "Mic máy này bật" : "Mic máy này tắt")),
+      pickCaret("mic", "Chọn micro"),
+      macCallDevMenu("mic")),
+    isVideo ? h("div", { class: "zcall-grp", "data-kind": "cam" },
+      h("button", {
+        type: "button",
+        class: "zcall-btn " + (camOn ? "on" : "off"),
+        "data-ctrl": "cam",
+        "data-state": camOn ? "on" : "off",
+        "aria-pressed": camOn ? "true" : "false",
+        disabled: !!S.cm.busy,
+        title: camOn ? "Tắt camera" : "Bật camera",
+        "aria-label": camOn ? "Tắt camera" : "Bật camera",
+        onclick: toggleBrowserCam,
+      }, svg(camOn ? "cam" : "cam_off"), h("span", { class: "sr-only" }, camOn ? "Camera máy này bật" : "Camera máy này tắt")),
+      pickCaret("cam", "Chọn camera"),
+      macCallDevMenu("cam")) : null,
+    h("div", { class: "zcall-grp zcall-spk", "data-kind": "spk" },
+      h("button", {
+        type: "button",
+        class: "zcall-btn " + (spkOn ? "on" : "off"),
+        "data-ctrl": "spk",
+        "data-state": spkOn ? "on" : "off",
+        "aria-pressed": spkOn ? "true" : "false",
+        title: spkOn ? "Tắt loa" : "Bật loa",
+        "aria-label": spkOn ? "Tắt loa" : "Bật loa",
+        onclick: toggleMacSpeaker,
+      }, svg(spkOn ? "speaker" : "speaker_off"), h("span", { class: "sr-only" }, spkOn ? "Nghe trên máy này bật" : "Nghe trên máy này tắt")),
+      volInput,
+      canSpkPick ? pickCaret("spk", "Chọn loa") : null,
+      canSpkPick ? macCallDevMenu("spk") : null),
+    isVideo ? h("button", {
+      type: "button",
+      class: "zcall-btn",
+      "data-ctrl": "swap",
+      title: "Đổi chỗ hình",
+      "aria-label": "Đổi chỗ hình",
+      onclick: () => {
+        if (S.vv) setVideoSwap(S.vv, !S.vv.swapped);
+        else if (macVideoWinOpen()) postMacIpc({ type: "video_window_action", action: "swap" });
+      },
+    }, svg("swap")) : null,
+    isVideo ? h("button", {
+      type: "button",
+      class: "zcall-btn",
+      "data-ctrl": "fs",
+      title: fsActive ? "Thu nhỏ toàn màn hình" : "Toàn màn hình",
+      "aria-label": fsActive ? "Thu nhỏ toàn màn hình" : "Toàn màn hình",
+      onclick: () => {
+        if (S.vv) toggleVideoFullscreen(S.vv);
+        else if (macVideoWinOpen()) postMacIpc({ type: "video_window_action", action: "fullscreen" });
+      },
+    }, svg(fsActive ? "compress" : "expand")) : null,
+    h("button", {
+      type: "button",
+      class: "zcall-btn zcall-hang end",
+      "data-ctrl": "hang",
+      title: "Kết thúc cuộc gọi",
+      "aria-label": "Kết thúc cuộc gọi",
+      onclick: endCall,
+    }, svg("hang")));
+}
 function mediaToggles() {
   const insecure = micInsecure(), mac = isMacDesktop();
+  const warn = insecure ? h("div", { class: "mic-warn warn", role: "note" }, micBlockedMsg()) : null;
+  const camWarn = S.cm.camDiag && S.cm.camDiag.text ? h("div", { class: "cam-diag warn", role: "alert" }, S.cm.camDiag.text) : null;
+  if (mac) {
+    return h("div", { class: "mt mac-call-mt" }, macCallControlBar(S.calls && S.calls.active), warn, camWarn);
+  }
   const own = [
-    ["bmic", "mic", "Mic máy này", toggleBrowserMic, insecure ? micBlockedMsg() : (mac ? "Nói vào mic của máy Mac sang bên kia" : "Nói vào mic của máy đang mở WebUI (điện thoại/máy tính) sang bên kia")],
-    ["bcam", "cam", "Camera máy này", toggleBrowserCam, insecure ? micBlockedMsg() : (mac ? "Gửi hình camera của máy Mac (tích hợp hoặc USB) sang bên kia" : "Gửi hình webcam của máy đang mở WebUI (USB hoặc có sẵn) sang bên kia")],
-    ["listen", "speaker", "Nghe trên máy này", toggleListen, mac ? "Nghe tiếng bên kia qua loa hoặc tai nghe của máy Mac" : "Nghe tiếng bên kia ngay trên máy đang mở WebUI"]
+    ["bmic", "mic", "Mic máy này", toggleBrowserMic, insecure ? micBlockedMsg() : "Nói vào mic của máy đang mở WebUI (điện thoại/máy tính) sang bên kia"],
+    ["bcam", "cam", "Camera máy này", toggleBrowserCam, insecure ? micBlockedMsg() : "Gửi hình webcam của máy đang mở WebUI (USB hoặc có sẵn) sang bên kia"],
+    ["listen", "speaker", "Nghe trên máy này", toggleListen, "Nghe tiếng bên kia ngay trên máy đang mở WebUI"]
   ].map(([key, icon, label, fn, tip]) =>
     h("button", { class: "tg" + (S.cm[key] ? " on" : ""), type: "button", "aria-pressed": S.cm[key] ? "true" : "false", title: tip, onclick: fn }, svg(icon), h("span", {}, label + (S.cm[key] ? " bật" : " tắt"))));
-  const row = mac ? null : h("div", { class: "tgs" }, [["mic", "mic", "Mic nhà"], ["speaker", "speaker", "Loa nhà"], ["video", "cam", "Camera nhà"]].map(([key, icon, label]) =>
+  const row = h("div", { class: "tgs" }, [["mic", "mic", "Mic nhà"], ["speaker", "speaker", "Loa nhà"], ["video", "cam", "Camera nhà"]].map(([key, icon, label]) =>
     h("button", { class: "tg" + (S.cm[key] ? " on" : ""), type: "button", "aria-pressed": S.cm[key] ? "true" : "false", disabled: !!S.cm.busy,
       title: label + " trong nhà (R1/camera): " + (S.cm[key] ? "đang bật, bấm để tắt" : "đang tắt, bấm để bật"), onclick: () => toggleMedia(key) },
       svg(icon), h("span", {}, label + (S.cm[key] ? " bật" : " tắt")))));
@@ -7477,8 +7691,6 @@ function mediaToggles() {
       h("span", { class: "gv", title: "Âm lượng " + label.toLowerCase() + " (100% = giữ nguyên)" }, label + " " + g + "%"),
       h("button", { type: "button", "aria-label": "Tăng âm lượng " + label.toLowerCase(), disabled: g >= 300, onclick: () => changeGain(key, 10) }, "+"));
   });
-  const warn = insecure ? h("div", { class: "mic-warn warn", role: "note" }, micBlockedMsg()) : null;
-  const camWarn = S.cm.camDiag && S.cm.camDiag.text ? h("div", { class: "cam-diag warn", role: "alert" }, S.cm.camDiag.text) : null;
   return h("div", { class: "mt" }, h("div", { class: "tgs own" }, own), warn, camWarn, row, h("div", { class: "gns" }, gains), callDevices());
 }
 setInterval(() => { const a = S.calls.active; if (a && (a.status === "answered" || a.answered_at)) refreshCallMedia(); }, 3000);
@@ -7498,6 +7710,137 @@ function openCallWindow() {
   return win;
 }
 function closeCallWindow() { setCallWinPref(false); try { if (callWinOpen()) S.callWin.close(); } catch (e) { /* ignore */ } S.callWin = null; renderCallCard(); }
+function macVideoWinSupported() {
+  return isMacDesktop() && typeof window !== "undefined" && typeof window.ipc === "object" && window.ipc !== null && typeof window.ipc.postMessage === "function";
+}
+function macVideoWinOpen() {
+  return macVideoWinSupported() && S.macVideoWin.open && !!S.macVideoWin.callId;
+}
+function postMacIpc(payload) {
+  try {
+    if (typeof window !== "undefined" && typeof window.ipc === "object" && window.ipc !== null && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(payload));
+      return true;
+    }
+  } catch (e) { /* ignore */ }
+  return false;
+}
+function isVideoCallActive(a, mc) {
+  const counters = mc || (a && a.media && a.media.counters);
+  return !!a && (a.type === "video" || !!(counters && counters.video_rx > 0));
+}
+function syncMacVideoWindow(a, answered, mc) {
+  if (!a || !answered || !isVideoCallActive(a, mc)) {
+    if (S.macVideoWin.open) {
+      S.macVideoWin.open = false;
+      S.macVideoWin.callId = "";
+      S.macVideoWin.title = "";
+      postMacIpc({ type: "close_video_window" });
+    }
+    S.macVideoWin.ready = false;
+    S.macVideoWin.lastStateSig = "";
+    if (!a) S.macVideoWin.dockedCallId = "";
+    return;
+  }
+  if (!macVideoWinSupported()) return;
+  const cid = String(a.call_id);
+  if (S.macVideoWin.dockedCallId === cid) return;
+  const title = peerName(a);
+  if (!S.macVideoWin.open || S.macVideoWin.callId !== cid) {
+    if (postMacIpc({ type: "open_video_window", call_id: cid, title, account: S.uid ? String(S.uid) : "" })) {
+      S.macVideoWin = { open: true, callId: cid, title, dockedCallId: "", ready: false, lastStateSig: "" };
+    }
+  } else if (S.macVideoWin.title !== title) {
+    S.macVideoWin.title = title;
+    postMacIpc({ type: "update_video_window", call_id: cid, title });
+  }
+}
+function openMacVideoWindow() {
+  const a = S.calls && S.calls.active;
+  if (!a || !macVideoWinSupported()) return;
+  const answered = a.status === "answered" || !!a.answered_at;
+  const mc = a.media && a.media.counters;
+  if (!answered || !isVideoCallActive(a, mc)) return;
+  S.macVideoWin.dockedCallId = "";
+  if (S.macVideoWin.open && S.macVideoWin.callId === String(a.call_id)) focusMacVideoWindow();
+  else syncMacVideoWindow(a, answered, mc);
+  renderCallCard();
+}
+function focusMacVideoWindow() {
+  if (macVideoWinOpen()) postMacIpc({ type: "focus_video_window" });
+}
+function dockMacVideoWindow() {
+  const a = S.calls && S.calls.active;
+  if (a) S.macVideoWin.dockedCallId = String(a.call_id);
+  S.macVideoWin.open = false;
+  S.macVideoWin.callId = "";
+  S.macVideoWin.title = "";
+  S.macVideoWin.ready = false;
+  S.macVideoWin.lastStateSig = "";
+  postMacIpc({ type: "close_video_window" });
+  renderCallCard();
+}
+function buildMacVideoControlState() {
+  const devs = S.devs || { mic: [], cam: [], spk: [] };
+  const selId = (k) => {
+    const res = resolveCallDevice(k, devs[k] || []);
+    return (res.source === "saved" || res.source === "label") && res.device ? res.device.id : "";
+  };
+  return {
+    mic: !!S.cm.bmic,
+    cam: !!S.cm.bcam,
+    speaker: !!S.cm.listen,
+    volume: (S.cm.gain && typeof S.cm.gain.speaker === "number") ? S.cm.gain.speaker : 100,
+    busy: String(S.cm.busy || ""),
+    can_select_speaker: supportsSpeakerSinkSelect(),
+    selected: { mic: selId("mic"), cam: selId("cam"), spk: selId("spk") },
+    devices: {
+      mic: (devs.mic || []).map((d) => ({ id: d.id, label: d.label, transport: d.transport || "" })),
+      cam: (devs.cam || []).map((d) => ({ id: d.id, label: d.label, transport: d.transport || "" })),
+      spk: (devs.spk || []).map((d) => ({ id: d.id, label: d.label, transport: d.transport || "" })),
+    },
+  };
+}
+function syncMacVideoControlState(force) {
+  if (!macVideoWinOpen() || !S.macVideoWin.ready) return;
+  const state = buildMacVideoControlState();
+  const sig = JSON.stringify(state);
+  if (!force && S.macVideoWin.lastStateSig === sig) return;
+  S.macVideoWin.lastStateSig = sig;
+  postMacIpc({ type: "sync_video_state", state });
+}
+function handleMacVideoControl(cmd) {
+  if (!cmd || typeof cmd !== "object") return;
+  S.macVideoWin.ready = true;
+  switch (cmd.action) {
+    case "toggle_mic": toggleBrowserMic(); break;
+    case "toggle_cam": toggleBrowserCam(); break;
+    case "toggle_speaker": toggleMacSpeaker(); break;
+    case "set_volume": setCallGain("speaker", cmd.level); break;
+    case "select_device": selectMacCallDevice(cmd.kind, cmd.device_id, cmd.label); break;
+    case "hangup": endCall(); break;
+    case "request_state":
+      syncMacVideoControlState(true);
+      if (!S.devs) listDevices().then((d) => { S.devs = d; renderCallCard(); syncMacVideoControlState(true); }).catch(() => {});
+      break;
+    case "refresh_devices":
+      listDevices(true).then((d) => { S.devs = d; renderCallCard(); syncMacVideoControlState(true); }).catch(() => {});
+      break;
+  }
+}
+if (typeof window !== "undefined") {
+  window.__raloMacVideoWindowClosed = (reason) => {
+    const a = S.calls && S.calls.active;
+    if (a && (reason === "user" || reason === "dock" || !reason)) S.macVideoWin.dockedCallId = String(a.call_id);
+    S.macVideoWin.open = false;
+    S.macVideoWin.callId = "";
+    S.macVideoWin.title = "";
+    S.macVideoWin.ready = false;
+    S.macVideoWin.lastStateSig = "";
+    if (a) renderCallCard();
+  };
+  window.__raloMacVideoControl = handleMacVideoControl;
+}
 // Cửa sổ riêng của hình đối tác (#vidwin): giữ NGUYÊN phần tử khung giữa các lần vẽ lại thẻ để luồng hình không bị khởi động lại.
 function showVideoWin(box) {
   const win = $("vidwin");
@@ -7523,9 +7866,11 @@ function toggleCallUi() { setCallUi($("callcard").dataset.ui !== "1"); }
 $("callcard").addEventListener("click", () => { if ($("callcard").dataset.ui === "1") setCallUi(true); });
 function renderCallCard() {
   const card = $("callcard"), a = S.calls.active;
-  if (!a) { cleanupVideoView(S.vv); S.vv = null; card.hidden = true; card.replaceChildren(); showVideoWin(null); delete card.dataset.state; delete card.dataset.video; delete card.dataset.ui; clearTimeout(ccHideT); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); return; }
+  if (!a) { clearTimeout(macVolDebounceT); macVolDebounceT = 0; S.cm.devMenu = ""; card.classList.remove("mac-callcard"); syncMacVideoWindow(null, false, null); cleanupVideoView(S.vv); S.vv = null; card.hidden = true; card.replaceChildren(); showVideoWin(null); delete card.dataset.state; delete card.dataset.video; delete card.dataset.ui; clearTimeout(ccHideT); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); return; }
   const row = rowOf(a.type === "group" ? "group" : "user", a.thread_id) || { id: String(a.thread_id), name: peerName(a), type: a.type === "group" ? "group" : "user" };
   if (a.direction === "in" && a.status === "incoming" && !a.answered_at) {       // cuộc gọi ĐẾN, chưa ai nghe: popup hai nút như Ralo PC
+    S.cm.devMenu = ""; card.classList.remove("mac-callcard");
+    syncMacVideoWindow(null, false, null);
     card.hidden = false; card._since = a.started_at; showVideoWin(null); card.dataset.state = "incoming"; card.dataset.video = "0";
     if (a.type === "group") {                // cuộc gọi NHÓM đến: app chỉ BÁO (chưa nghe được); nút «Đã biết» chỉ ẩn thẻ ở trình duyệt này, không gửi gì cho Ralo
       if ((S.groupSeen || (S.groupSeen = {}))[String(a.call_id)]) { card.hidden = true; card.replaceChildren(); delete card.dataset.state; return; }
@@ -7549,24 +7894,34 @@ function renderCallCard() {
     // (ảnh 12/11: cuộc gọi đến chạy bình thường vẫn bị báo sai ngay giây đầu).
     const since = (answered && a.answered_at) || a.started_at, mc = a.media && a.media.counters, flowing = !!(mc && (mc.rtp_tx > 0 || mc.rtp_rx > 0));
     const noMedia = answered && Date.now() / 1000 - since > 8 && !flowing;
+  syncMacVideoWindow(a, answered, mc);
+  const detached = callWinOpen() || macVideoWinOpen();
+  const macBarReady = isMacDesktop() && answered && opsReady(a);
+  if (!macBarReady) S.cm.devMenu = "";
+  card.classList.toggle("mac-callcard", macBarReady);
   card.hidden = false; card.dataset.state = answered ? "live" : "ring";
   put(card,
     h("div", { class: "top" }, avatar(row), h("div", { style: "flex:1;min-width:0" }, h("div", { class: "nm" }, (a.type === "video" ? "Video · " : "") + peerName(a)), h("div", { class: "st" }, answered ? "Đang trong cuộc gọi" : ringing ? "Đang đổ chuông…" : "Đang kết nối…"), h("div", { class: "tm", id: "call-t" }, fmtDur(Date.now() / 1000 - since)))),
     answered && !isMacDesktop() ? h("div", { class: "popout-row" }, callWinOpen()
       ? [h("span", { class: "popout-note" }, "Đang mở ở cửa sổ riêng"), h("button", { class: "link", type: "button", onclick: closeCallWindow }, "Đưa về đây")]
       : h("button", { class: "link", type: "button", title: "Mở cuộc gọi ở một cửa sổ riêng, kéo to nhỏ tùy ý", onclick: openCallWindow }, svg("popout"), " Tách cửa sổ")) : null,
+    answered && macVideoWinSupported() && isVideoCallActive(a, mc) ? h("div", { class: "popout-row mac-vwin-bar" }, macVideoWinOpen()
+      ? [h("span", { class: "popout-note" }, "Video đang ở cửa sổ riêng"), h("button", { class: "link", type: "button", onclick: focusMacVideoWindow }, "Hiện cửa sổ"), h("button", { class: "link", type: "button", onclick: dockMacVideoWindow }, "Thu về đây")]
+      : h("button", { class: "link", type: "button", onclick: openMacVideoWindow }, svg("popout"), " Mở cửa sổ video")) : null,
     answered && noMedia ? h("div", { class: "warn" }, "Đã nối hơn 8 giây nhưng chưa thấy gói tiếng/hình nào chạy qua; bên kia có thể báo “kết nối không ổn định”.") : null,
     a.request_sent === false ? h("div", { class: "warn" }, "Bước 2 chưa gửi được, bên kia có thể chưa đổ chuông.") : null,
     answered ? (opsReady(a) ? mediaToggles() : h("div", { class: "ops-wait", role: "status" }, "Đang nối với Ralo, mic, loa, camera…")) : null,
-    h("div", { class: "acts" }, h("button", { class: "end", type: "button", onclick: endCall }, svg("hang"), "Kết thúc")));
+    macBarReady ? null : h("div", { class: "acts" }, h("button", { class: "end", type: "button", onclick: endCall }, svg("hang"), "Kết thúc")));
   if (answered && opsReady(a)) { markOpsReady(a); applyCallDevices(a); }
   else if (answered && !S.cm.pollT) S.cm.pollT = setTimeout(() => { S.cm.pollT = 0; loadCalls(); }, 400);     // chưa sẵn sàng: hỏi lại sát (0,4 s) thay vì chờ nhịp 3–5 giây
-  const vvEl = answered && !callWinOpen() ? videoView(a, mc) : null;
+  if (detached && S.vv) { cleanupVideoView(S.vv); S.vv = null; }
+  const vvEl = answered && !detached ? videoView(a, mc) : null;
   if (vvEl && card.dataset.video !== "1") setCallUi(false);                   // vừa có hình: bắt đầu ở trạng thái ẩn thao tác
   card.dataset.video = vvEl ? "1" : "0";                                      // điện thoại: có hình thì hình phủ cả màn hình, thẻ chỉ còn lớp nút phía trên
   showVideoWin(vvEl);        // khung hình đối tác là CỬA SỔ RIÊNG; đã tách ra cửa sổ trình duyệt thì không vẽ thêm ở đây (tránh hai luồng)
-  if (answered && S.cm.id !== String(a.call_id)) { S.cm.id = String(a.call_id); S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.loaded = false; S.cm.t0 = performance.now(); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); refreshCallMedia(); }
+  if (answered && S.cm.id !== String(a.call_id)) { clearTimeout(macVolDebounceT); macVolDebounceT = 0; S.cm.id = String(a.call_id); S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.loaded = false; S.cm.t0 = performance.now(); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); refreshCallMedia(); }
   card._since = since;
+  syncMacVideoControlState();
 }
 const INCOMING_CALL_TIMEOUT_S = 60;
 let staleCallCheckAt = 0;
@@ -10214,6 +10569,12 @@ $("msg-in").addEventListener("paste", (e) => {
 document.addEventListener("click", (e) => { const st = $("stickers"); if (!st.hidden && !st.contains(e.target) && !e.target.closest("#btn-sticker")) st.hidden = true; });
 document.addEventListener("click", (e) => { const em = $("emoji"); if (!em.hidden && !em.contains(e.target) && !e.target.closest("#btn-emoji")) em.hidden = true; });
 document.addEventListener("click", (e) => { const qm = $("quick-msgs"); if (qm && !qm.hidden && !qm.contains(e.target) && e.target !== $("msg-in") && !(e.target && e.target.closest && e.target.closest("#msg-in"))) qm.hidden = true; });
+document.addEventListener("click", (e) => {
+  if (S.cm.devMenu && !(e.target && typeof e.target.closest === "function" && e.target.closest(".zcall-grp"))) {
+    S.cm.devMenu = "";
+    renderCallCard();
+  }
+});
 const mp = $("mainpane"); let dragN = 0; const dz = h("div", { class: "dropzone", hidden: true }, "Thả tệp để gửi"); mp.append(dz);
 mp.addEventListener("dragenter", (e) => { if (S.cur && S.tab === "chats" && e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { dragN++; dz.hidden = false; } });
 mp.addEventListener("dragleave", () => { dragN = Math.max(0, dragN - 1); if (!dragN) dz.hidden = true; });
@@ -10234,6 +10595,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "Escape") {
+    if (S.cm.devMenu) { e.preventDefault(); S.cm.devMenu = ""; renderCallCard(); return; }
     if (S.vv && (isVideoFullscreen(S.vv) || S.vv.expanded)) { e.preventDefault(); exitVideoZoom(S.vv); return; }
     if (S.chatSvcOpen) { closeChatSvcPanel(); return; }
     if (S.composerSvcAction) { closeComposerSvcForm(); return; }
@@ -10245,6 +10607,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

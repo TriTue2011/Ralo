@@ -2189,6 +2189,18 @@ impl CallService {
         let token=media.snapshot(id).and_then(|state|state.video_token).ok_or(VideoViewError::NoVideo)?;
         media.subscribe_video(&token).ok_or(VideoViewError::TooManyViewers)
     }
+    pub fn self_video_snapshot(&self, requested: Option<u32>) -> Option<Option<Vec<u8>>> {
+        let id: u32 = self.active_call(requested)?.call_id.parse().ok()?;
+        let jpeg = self.media.as_ref().and_then(|media| media.self_video_snapshot(id)).flatten();
+        self.active_call(Some(id))?;
+        Some(jpeg)
+    }
+    pub fn subscribe_self_video_for_call(&self, requested: Option<u32>) -> Result<tokio::sync::watch::Receiver<Option<super::media::VideoPicture>>, VideoViewError> {
+        let call = self.active_call(requested).ok_or(VideoViewError::NoLiveCall)?;
+        let id: u32 = call.call_id.parse().map_err(|_| VideoViewError::NoLiveCall)?;
+        let media = self.media.as_ref().ok_or(VideoViewError::NoVideo)?;
+        media.subscribe_self_video(id).ok_or(VideoViewError::NoVideo)
+    }
     fn build_relay_diag(&self, call_id: u32, relay: &RelayInfo, role: CallRole, start_error: Option<&str>) -> Value {
         let raw = self.media.as_ref().and_then(|m| {
             m.diagnostics(call_id).or_else(|| m.snapshot(call_id).map(|s| s.counters))

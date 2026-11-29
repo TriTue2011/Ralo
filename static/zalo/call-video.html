@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="vi" data-theme="auto" class="cv-root">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Cuộc gọi video — Ralo</title>
+<link rel="icon" type="image/png" sizes="64x64" href="/ui/img/ralo-64.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/ui/img/ralo-192.png">
+<link rel="apple-touch-icon" href="/ui/img/ralo-192.png">
+<link rel="stylesheet" href="/ui/app.css">
+<link rel="stylesheet" href="/ui/call-video.css">
+</head>
+<body class="cv-page">
+<main class="cv-stage" id="cv-stage" data-state="wait">
+  <div class="vvbox cv-box" id="cv-box" data-corner="br" data-swap="0">
+    <img class="vview" id="cv-remote" alt="Hình bên kia">
+    <div class="vv-wait" id="cv-wait">Đang chờ hình…</div>
+    <div class="vv-self cam-off" id="cv-self" data-corner="br" data-cam="off">
+      <img class="vv-self-vid" id="cv-self-img" alt="Camera của bạn" hidden>
+      <div class="vv-self-off" id="cv-self-off"><span class="av sm" id="cv-self-av"></span><span class="vv-self-off-lbl" id="cv-self-lbl">Camera tắt</span></div>
+      <span class="vv-self-tag">Bạn</span>
+    </div>
+    <header class="cv-bar" id="cv-bar">
+      <div class="cv-who"><span class="cv-nm" id="cv-nm">Cuộc gọi video</span><span class="cv-tm" id="cv-tm" aria-live="off"></span></div>
+      <div class="cv-acts" role="toolbar" aria-label="Điều khiển cửa sổ video">
+        <button type="button" class="cv-btn" id="cv-fit" aria-pressed="false" title="Phủ đầy khung" aria-label="Phủ đầy khung">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M8 9.5h8v5H8z"/></svg>
+        </button>
+        <button type="button" class="cv-btn cv-dock" id="cv-dock" title="Thu video về cửa sổ chính">Thu về cửa sổ chính</button>
+      </div>
+    </header>
+    <div class="cv-dock-bar zcall-bar" id="cv-dock-bar" role="toolbar" aria-label="Điều khiển cuộc gọi">
+      <div class="zcall-grp" data-kind="mic">
+        <button type="button" class="zcall-btn off" id="cv-mic" data-ctrl="mic" data-state="off" aria-pressed="false" title="Bật micro" aria-label="Bật micro">
+          <svg class="i ic-on" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>
+          <svg class="i ic-off" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9v2.5a3 3 0 0 0 5.12 2.12M15 9.34V6.5a3 3 0 0 0-5.94-.6"/><path d="M17.6 15.1A6.5 6.5 0 0 1 5.5 11.5M12 18v3M3 3l18 18"/></svg>
+        </button>
+        <button type="button" class="zcall-caret" id="cv-mic-pick" data-pick="mic" aria-haspopup="menu" aria-expanded="false" title="Chọn micro" aria-label="Chọn micro">
+          <svg class="i" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>
+        </button>
+        <div class="zcall-menu" id="cv-mic-menu" role="menu" hidden></div>
+      </div>
+      <div class="zcall-grp" data-kind="cam">
+        <button type="button" class="zcall-btn off" id="cv-cam" data-ctrl="cam" data-state="off" aria-pressed="false" title="Bật camera" aria-label="Bật camera">
+          <svg class="i ic-on" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="6.5" width="12" height="11" rx="2.2"/><path d="m15.5 11 5-3v8l-5-3z"/></svg>
+          <svg class="i ic-off" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 10.5V8.7a2.2 2.2 0 0 0-2.2-2.2H8.5M15.5 15.5a2.2 2.2 0 0 1-2.2 2.2H5.7a2.2 2.2 0 0 1-2.2-2.2V8.7a2.2 2.2 0 0 1 1.2-1.96M15.5 11l5-3v8l-5-3zM3 3l18 18"/></svg>
+        </button>
+        <button type="button" class="zcall-caret" id="cv-cam-pick" data-pick="cam" aria-haspopup="menu" aria-expanded="false" title="Chọn camera" aria-label="Chọn camera">
+          <svg class="i" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>
+        </button>
+        <div class="zcall-menu" id="cv-cam-menu" role="menu" hidden></div>
+      </div>
+      <div class="zcall-grp zcall-spk" data-kind="spk">
+        <button type="button" class="zcall-btn off" id="cv-spk" data-ctrl="spk" data-state="off" aria-pressed="false" title="Bật loa" aria-label="Bật loa">
+          <svg class="i ic-on" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></svg>
+          <svg class="i ic-off" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6.5v3.2M12 14.3v4.2L7.5 14.5H4v-5h3.5l1.3-1.15M3 3l18 18"/></svg>
+        </button>
+        <input type="range" class="zcall-vol" id="cv-vol" min="0" max="300" step="10" value="100" title="Âm lượng loa: 100%" aria-label="Âm lượng loa">
+        <button type="button" class="zcall-caret" id="cv-spk-pick" data-pick="spk" aria-haspopup="menu" aria-expanded="false" title="Chọn loa" aria-label="Chọn loa" hidden>
+          <svg class="i" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>
+        </button>
+        <div class="zcall-menu" id="cv-spk-menu" role="menu" hidden></div>
+      </div>
+      <button type="button" class="zcall-btn" id="cv-swap" data-ctrl="swap" aria-pressed="false" title="Đổi chỗ hình" aria-label="Đổi chỗ hình">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h11l-3-3M17 17H6l3 3"/></svg>
+      </button>
+      <button type="button" class="zcall-btn" id="cv-fs" data-ctrl="fs" aria-pressed="false" title="Toàn màn hình" aria-label="Toàn màn hình">
+        <svg class="i ic-on" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+        <svg class="i ic-off" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+      </button>
+      <button type="button" class="zcall-btn zcall-hang end" id="cv-hang" data-ctrl="hang" title="Kết thúc cuộc gọi" aria-label="Kết thúc cuộc gọi">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14c4.5-4 13.5-4 18 0l-1.5 3-4-1.2v-2.3a10 10 0 0 0-7 0v2.3L4.5 17z"/></svg>
+      </button>
+    </div>
+  </div>
+</main>
+<script src="/ui/look.js"></script>
+<script src="/ui/call-video.js"></script>
+</body>
+</html>

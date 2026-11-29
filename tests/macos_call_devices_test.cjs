@@ -663,14 +663,18 @@ describe("macOS desktop call devices", () => {
     assert.ok(collectText(findNode(ui, (n) => n.id === "dev-spk")).includes("Beta (USB)"));
     assert.ok(collectText(findNode(ui, (n) => n.id === "dev-cam")).includes("Gamma (tích hợp)"));
 
-    env.hook.S.cm = { id: "1", loaded: true, mic: false, speaker: false, video: false, bmic: false, listen: false, gain: { mic: 100, speaker: 100 }, devOpen: true };
+    env.hook.S.calls.active = { call_id: "1", type: "video", status: "answered", media: { counters: { video_rx: 1 } } };
+    env.hook.S.cm = { id: "1", loaded: true, mic: false, speaker: false, video: false, bmic: false, bcam: false, listen: false, gain: { mic: 100, speaker: 100 }, devMenu: "mic" };
     env.hook.S.devs = await env.hook.listDevices();
     const mt = env.hook.mediaToggles();
     const mtText = collectText(mt);
     assert.equal(mtText.includes("Mic nhà"), false);
     assert.equal(mtText.includes("Loa nhà"), false);
     assert.equal(mtText.includes("Camera nhà"), false);
-    assert.ok(mtText.includes("Thiết bị gọi (mic, loa, camera)"));
+    assert.ok(findNode(mt, (n) => String(n.className || "").includes("zcall-bar")), "expected .zcall-bar in macOS mediaToggles");
+    assert.ok(findNode(mt, (n) => n["data-pick"] === "mic"), "expected [data-pick='mic'] option in devMenu");
+    assert.ok(mtText.includes("Alpha (tích hợp)"));
+    assert.ok(mtText.includes("Tự động (ưu tiên máy Mac, không có thì USB)"));
   });
 
   it("8. Non-macOS keeps HA/WebUI/URL dialog, URL settings fields, and 'Mic nhà' toggles", async () => {
