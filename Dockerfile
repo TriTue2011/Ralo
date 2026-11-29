@@ -21,6 +21,12 @@ COPY static ./static
 RUN cargo build --release --locked --bin zalo-rs \
     && strip /src/target/release/zalo-rs
 
+# Gói nhị phân cho add-on loader (kho riêng): image.yml xuất stage này ra tệp (--output type=local) rồi gắn vào GitHub Release
+# dưới tên zalo-rs-linux-<amd64|arm64>.tar.gz. Không ảnh hưởng image chạy (stage cuối vẫn là runtime).
+FROM scratch AS binary
+COPY --from=builder /src/target/release/zalo-rs /zalo-rs
+COPY docker/entrypoint.sh /entrypoint.sh
+
 FROM debian:bookworm-slim AS runtime
 
 ARG APP_VERSION=""

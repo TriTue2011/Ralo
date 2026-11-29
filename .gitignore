@@ -21,3 +21,4 @@ tham-khao-py/
 DOI-CHIEU.md
 tham-khao-zalo-pc/
 __pycache__/
+*.pyc

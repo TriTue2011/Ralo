@@ -27,6 +27,8 @@ jobs:
       ref: ${{ steps.meta.outputs.ref }}
       app_version: ${{ steps.meta.outputs.app_version }}
       tags: ${{ steps.meta.outputs.tags }}
+      tag: ${{ steps.meta.outputs.tag }}
+      loader_tags: ${{ steps.meta.outputs.loader_tags }}
     steps:
       - name: Xác định ref, phiên bản và danh sách thẻ ảnh
         id: meta
@@ -68,6 +70,18 @@ jobs:
             TAGS="${TAGS}"$'\n'"${IMAGE}:${TAG}"$'\n'"${IMAGE}:${VER}"
           fi
 
+          # Image loader công khai cho add-on (kho riêng): chỉ đẩy khi có thẻ phát hành; thẻ không chữ v = «version» của add-on.
+          LOADER="ghcr.io/tritue2011/zalo-rs-loader"
+          LTAGS=""
+          if [ -n "$TAG" ]; then
+            LTAGS="${LOADER}:${VER}"$'\n'"${LOADER}:latest"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "loader_tags<<EOF"
+            printf '%s\n' "$LTAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
           echo "app_version=${VER}" >> "$GITHUB_OUTPUT"
           {
@@ -114,8 +128,6 @@ jobs:
       - name: Kiểm chạy không-root, FFmpeg và API sức khoẻ
         run: |
           set -euo pipefail
-          UID_NUM="$(docker run --rm --entrypoint id zalo-rs:verify -u)"
-          test "$UID_NUM" != "0"
           docker run --rm --entrypoint ffmpeg zalo-rs:verify -version >/dev/null
 
           docker rm -f zalo-rs-smoke >/dev/null 2>&1 || true
@@ -126,14 +138,26 @@ jobs:
             zalo-rs:verify
 
           ok=0
-          for _ in $(seq 1 30); do
+          for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18080/api/app/status >/dev/null; then
               ok=1
               break
             fi
             sleep 1
           done
-          test "$ok" -eq 1
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::API sức khoẻ không trả lời sau 60 giây — nhật ký container:"
+            docker ps -a --filter name=zalo-rs-smoke --format '{{.Status}}'
+            docker logs zalo-rs-smoke 2>&1 | sed 's/ci-fake-password-only/***/g' | tail -50
+            exit 1
+          fi
+          # Image khởi động bằng root (entrypoint chown /data rồi hạ quyền bằng setpriv) — kiểm TIẾN TRÌNH máy chủ (PID 1 sau exec) chạy không-root,
+          # không kiểm `id -u` của image (luôn 0, 27/11 làm Image v0.2.1–v0.2.4 đỏ dù máy chủ vẫn chạy đúng).
+          SRV_UID="$(docker exec zalo-rs-smoke awk '/^Uid:/{print $2}' /proc/1/status)"
+          if [ "$SRV_UID" = "0" ]; then
+            echo "::error::Tiến trình zalo-rs chạy bằng root (Uid=$SRV_UID)"
+            exit 1
+          fi
           if docker logs zalo-rs-smoke 2>&1 | grep -qF "ci-fake-password-only"; then
             echo "::error::Phát hiện mật khẩu trong log container"
             exit 1
@@ -145,7 +169,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
-      contents: read
+      contents: write          # gắn nhị phân Linux vào GitHub Release (loader của add-on tải từ đây)
       packages: write
     steps:
       - uses: actions/checkout@v4
@@ -174,6 +198,50 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.app_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Nhị phân Linux cho add-on loader: xuất stage «binary» (cùng bộ đệm với lần dựng trên ⇒ không dựng lại) rồi gắn vào Release.
+      - name: Xuất nhị phân Linux amd64 + arm64
+        if: needs.verify.outputs.tag != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: binary
+          platforms: linux/amd64,linux/arm64
+          outputs: type=local,dest=out
+          cache-from: type=gha
+
+      - name: Gắn zalo-rs-linux-<arch>.tar.gz vào bản phát hành
+        if: needs.verify.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for a in amd64 arm64; do
+            test -x "out/linux_${a}/zalo-rs" && test -f "out/linux_${a}/entrypoint.sh"
+            tar -czf "zalo-rs-linux-${a}.tar.gz" -C "out/linux_${a}" zalo-rs entrypoint.sh
+          done
+          # Release do release.yml tạo (song song); chưa có thì tạo trước — action-gh-release sau đó cập nhật đúng bản này.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Đang dựng…" --verify-tag
+          gh release upload "$TAG" zalo-rs-linux-amd64.tar.gz zalo-rs-linux-arm64.tar.gz --clobber
+
+      - name: Đẩy image loader công khai cho add-on (không chứa mã)
+        if: needs.verify.outputs.tag != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.loader
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            APP_VERSION=${{ needs.verify.outputs.tag }}
+          tags: ${{ needs.verify.outputs.loader_tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.verify.outputs.app_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

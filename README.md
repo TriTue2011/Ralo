@@ -1,8 +1,8 @@
-# zalo-rs
+# Ralo
 
-Gateway Ralo viết bằng Rust chạy nền, cung cấp API HTTP/SSE tương thích tích hợp Home Assistant và giao diện web nhúng.
+**Ralo** — gateway Zalo viết bằng Rust chạy nền, cung cấp API HTTP/SSE tương thích tích hợp Home Assistant và giao diện web nhúng.
 
-> **Lưu ý kho riêng tư (private):** Khác với `tele-rust` (kho công khai, kéo ảnh chạy thẳng không cần token), kho **`zalo-rs` là kho RIÊNG TƯ**. Khi cài đặt qua **Add-on Home Assistant**, add-on dùng ảnh khởi động công khai (`ghcr.io/tritue2011/zalo-rs-loader`, không chứa mã) và bắt buộc có **`github_token`** (chỉ đọc kho riêng `TriTue2011/zalo-rs`) ở lần chạy đầu để tải bản chạy về `/data`; sau lần đầu, token hết hạn vẫn chạy bình thường bằng bản đã lưu. Xem chi tiết tại [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md).
+> **Lưu ý kho riêng tư (private):** Khác với `tele-rust` (kho công khai, kéo ảnh chạy thẳng không cần token), kho **`Ralo` là kho RIÊNG TƯ**. Khi cài đặt qua **Add-on Home Assistant**, add-on dùng ảnh khởi động công khai (`ghcr.io/tritue2011/zalo-rs-loader`, không chứa mã) và bắt buộc có **`github_token`** (chỉ đọc kho riêng `TriTue2011/zalo-rs`) ở lần chạy đầu để tải bản chạy về `/data`; sau lần đầu, token hết hạn vẫn chạy bình thường bằng bản đã lưu. Xem chi tiết tại [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md).
 
 > **Cảnh báo:** Đây là **dự án không chính thức, không liên kết, không được tài trợ hay xác nhận bởi Zalo / VNG**. Người dùng tự chịu trách nhiệm khi triển khai, cấu hình và vận hành với tài khoản của mình.
 
