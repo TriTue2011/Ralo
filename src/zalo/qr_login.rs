@@ -10,7 +10,10 @@ const QR_RENEWALS: usize = 3;
 const CONFIRM_RECHECKS: usize = 3;
 const CONFIRM_GAP: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+pub const WEB_COMPUTER_NAME: &str = "Web";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum ClientKind {
     #[default]
     Web,
@@ -20,6 +23,10 @@ pub enum ClientKind {
 impl ClientKind {
     pub fn parse(name: &str) -> Option<Self> {
         match name { "web" => Some(Self::Web), "pc" => Some(Self::Pc), _ => None }
+    }
+
+    pub fn from_identity((kind, _): (i64, i64)) -> Self {
+        if kind == 24 { Self::Pc } else { Self::Web }
     }
 
     pub fn name(self) -> &'static str {
@@ -32,20 +39,67 @@ impl ClientKind {
 
     pub fn user_agent(self, (kind, version): (i64, i64)) -> String {
         match self {
-            Self::Web => "zalo-pc-qr/1.0".into(),
+            Self::Web => WEB_USER_AGENT.into(),
             Self::Pc => format!("ZaloPC-win32-{kind}v{version}"),
+        }
+    }
+
+    pub fn default_computer_name(self) -> &'static str {
+        match self {
+            Self::Web => WEB_COMPUTER_NAME,
+            Self::Pc => "ZaloPC",
+        }
+    }
+
+    pub fn resolve_computer_name<'a>(self, saved: &'a str, fallback: &'a str) -> &'a str {
+        match self {
+            Self::Web => WEB_COMPUTER_NAME,
+            Self::Pc if !saved.is_empty() => saved,
+            Self::Pc if !fallback.is_empty() => fallback,
+            Self::Pc => self.default_computer_name(),
         }
     }
 }
 
 pub fn new_device_id() -> Result<String, crypto::Error> {
-    let mut bytes = [0; 16];
+    new_device_id_for(ClientKind::Web, ClientKind::Web.identity())
+}
+
+pub fn new_device_id_for(client: ClientKind, identity: (i64, i64)) -> Result<String, crypto::Error> {
+    let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| crypto::Error::Random)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("{}-{}-{}-{}-{}-{}", &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..],
-        crypto::md5_hex(&ClientKind::Web.user_agent(ClientKind::Web.identity()))))
+    Ok(format!(
+        "{}-{}-{}-{}-{}-{}",
+        &id[..8],
+        &id[8..12],
+        &id[12..16],
+        &id[16..20],
+        &id[20..],
+        crypto::md5_hex(&client.user_agent(identity)),
+    ))
+}
+
+pub fn device_id_matches_client(device_id: &str, client: ClientKind, identity: (i64, i64)) -> bool {
+    let expected_suffix = crypto::md5_hex(&client.user_agent(identity));
+    let Some(prefix) = device_id.strip_suffix(&expected_suffix) else {
+        return false;
+    };
+    let Some(uuid) = prefix.strip_suffix('-') else {
+        return false;
+    };
+    let bytes = uuid.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
 }
 
 pub struct LoginOptions {

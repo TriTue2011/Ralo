@@ -497,3 +497,34 @@ async fn ws_routes_page_msgs_on_unlisted_cmd_550_as_routed_sync() {
     let st = state.lock().unwrap();
     assert_eq!((st.routed_sync, st.routed_ctrl, st.decode_errors), (1, 0, 0));
 }
+
+#[tokio::test]
+async fn ws_routes_voip_controls_by_content_for_unlisted_cmd_and_preserves_controls_array() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let empty_controls = json!({"data": {"controls": []}});
+        let voip_controls = json!({"data": {"controls": [{"content": {"act_type": "voip", "data": "{\"act\":\"request\",\"callId\":777}"}}]}});
+        ws.send(Message::Binary(encode(619, 0, &packed(&empty_controls, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(601, 1, &packed(&voip_controls, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(619, 2, &packed(&voip_controls, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr), options(addr), tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+    let p601 = rx.recv().await.expect("cmd 601 voip controls must be routed");
+    let p619 = rx.recv().await.expect("unlisted cmd 619 voip controls must be routed");
+    assert!(rx.try_recv().is_err(), "empty controls on unlisted cmd 619 must not be routed");
+    let expected_controls = json!([{"content": {"act_type": "voip", "data": "{\"act\":\"request\",\"callId\":777}"}}]);
+    assert_eq!((p601["_ws_cmd"].as_u64(), p601["_ws_sub"].as_u64()), (Some(601), Some(1)));
+    assert_eq!(p601["controls"], expected_controls);
+    assert_eq!((p619["_ws_cmd"].as_u64(), p619["_ws_sub"].as_u64()), (Some(619), Some(2)));
+    assert_eq!(p619["controls"], expected_controls);
+    let st = state.lock().unwrap();
+    assert_eq!((st.routed_ctrl, st.routed_sync, st.decode_errors), (2, 0, 0));
+}

@@ -140,6 +140,7 @@ pub struct Status {
     pub last_close: Option<CloseInfo>,
     pub ping_seconds: f64,
     pub kicked: bool,
+    pub heartbeats: u64,
 }
 
 impl Default for Status {
@@ -161,6 +162,7 @@ impl Default for Status {
             last_close: None,
             ping_seconds: 30.0,
             kicked: false,
+            heartbeats: 0,
         }
     }
 }
@@ -379,7 +381,14 @@ fn carries_messages(payload: &Value) -> bool {
         .any(|k| payload.get(*k).and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
 }
 
-fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Value> {
+fn carries_controls(payload: &Value) -> bool {
+    payload
+        .get("controls")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+}
+
+pub(crate) fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Value> {
     let raw_data = &decoded["data"];
     let parsed_str = raw_data.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
     let effective = parsed_str.as_ref().unwrap_or(raw_data);
@@ -392,7 +401,7 @@ fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Value> {
     };
     // 524 (đo thật 27/11 19:35, đọc nhóm trên điện thoại): {clearUnreads:[{idTo,isGroup,lastMsgId,ts,type}], seens, groupSeens, …}
     // 504 (đo thật 28/11 07:00:30, cùng dạng 524): {clearUnreads:[{idTo,isGroup,lastMsgId,ts,type}], delivereds, seens…} — trước đây bị bỏ qua.
-    if matches!(cmd, 502 | 504 | 510 | 511 | 522 | 524 | 601 | 602 | 603 | 610 | 611 | 612) {
+    if matches!(cmd, 502 | 504 | 510 | 511 | 522 | 524 | 601 | 602 | 603 | 610 | 611 | 612) || carries_controls(&payload) {
         payload["_ws_cmd"] = json!(cmd);
         payload["_ws_sub"] = json!(sub);
     }
@@ -552,6 +561,10 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                     if last_pong.elapsed() > options.ping * 3 { return Err(Error::PongTimeout); }
                     socket.send(Message::Ping(Vec::new())).await.map_err(|_| Error::Network)?;
                     socket.send(Message::Binary(encode(2, 1, &json!({"eventId": (crate::auth::now() * 1000.0) as u64})))).await.map_err(|_| Error::Network)?;
+                    {
+                        let mut state = status.lock().unwrap();
+                        state.heartbeats = state.heartbeats.saturating_add(1);
+                    }
                 }
             }
             frame = socket.next() => {
@@ -646,7 +659,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                             && let Some(payload) = decode(&body, key.as_deref())
                                 .ok()
                                 .and_then(|decoded| ws_event_payload(cmd, sub, &decoded))
-                                .filter(|p| carries_read_state(p) || carries_messages(p))
+                                .filter(|p| carries_read_state(p) || carries_messages(p) || carries_controls(p))
                         {
                             // Định tuyến THEO NỘI DUNG, không theo số cmd: Zalo báo «đã đọc ở thiết bị khác» qua nhiều số gói
                             // (đo thật 28/11: 524, 504, rồi 613 — mỗi lần thiếu một số là web kẹt «chưa đọc»). Ingress đọc clearUnreads theo nội dung.

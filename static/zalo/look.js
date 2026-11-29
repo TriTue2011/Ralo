@@ -72,6 +72,94 @@
   var LH = { compact: "1.25", normal: "1.45", relaxed: "1.7" };
   var SIZE_MIN = 12, SIZE_MAX = 22;
   var FSIZE_PX = { sm: 14, md: 16, lg: 18, xl: 20 };
+
+  function normalizeHex(hex) {
+    if (typeof hex !== "string") return null;
+    var s = hex.trim();
+    var m6 = /^#?([0-9a-fA-F]{6})$/.exec(s);
+    if (m6) return "#" + m6[1];
+    var m3 = /^#?([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/.exec(s);
+    if (m3) return "#" + m3[1] + m3[1] + m3[2] + m3[2] + m3[3] + m3[3];
+    return null;
+  }
+  function parseHex(hex) {
+    var norm = normalizeHex(hex);
+    if (!norm) return [206, 66, 43];
+    var n = parseInt(norm.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function toHex(r, g, b) {
+    var hex2 = function (x) {
+      var n = Math.round(Number(x));
+      if (isNaN(n)) n = 0;
+      if (n < 0) n = 0;
+      else if (n > 255) n = 255;
+      var s = n.toString(16);
+      return s.length < 2 ? "0" + s : s;
+    };
+    return "#" + hex2(r) + hex2(g) + hex2(b);
+  }
+  function hexToRgbStr(hex) {
+    var c = parseHex(hex);
+    return c[0] + ", " + c[1] + ", " + c[2];
+  }
+  function mixHex(hexA, pctA, hexB) {
+    var a = parseHex(hexA);
+    var b = parseHex(hexB);
+    var p = Number(pctA);
+    var t = isNaN(p) ? 0 : Math.max(0, Math.min(1, p / 100));
+    return toHex(
+      a[0] * t + b[0] * (1 - t),
+      a[1] * t + b[1] * (1 - t),
+      a[2] * t + b[2] * (1 - t)
+    );
+  }
+  var THEME_MIX = {
+    light: { surface: "#ffffff", text: "#141824", soft: 12, rail: 86, ha: 82, hb: 96, bub: 15, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
+    dark: { surface: "#131a23", text: "#e8edf5", soft: 22, rail: 58, ha: 56, hb: 72, bub: 32, mout: 36, fgMode: "white", fgPct: 68, pillBg: "mix16", pillInk: "mix82" },
+    midnight: { surface: "#0b0f16", text: "#dfe6f1", soft: 20, rail: 44, ha: 46, hb: 62, bub: 28, mout: 36, fgMode: "white", fgPct: 64, pillBg: "mix16", pillInk: "mix82" },
+    contrast: { surface: "#ffffff", text: "#000000", soft: 14, rail: 0, ha: 0, hb: 0, bub: 16, mout: 58, fgMode: "black", fgPct: 85, pillBg: "#ffffff", pillInk: "#000000" },
+    sepia: { surface: "#fbf6e9", text: "#3b2f1e", soft: 14, rail: 72, ha: 74, hb: 86, bub: 18, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
+    forest: { surface: "#111c16", text: "#dcebe1", soft: 22, rail: 48, ha: 50, hb: 66, bub: 30, mout: 36, fgMode: "white", fgPct: 68, pillBg: "#dcfce7", pillInk: "#064e24" },
+    amoled: { surface: "#000000", text: "#e8e8e8", soft: 20, rail: 22, ha: 18, hb: 30, bub: 26, mout: 36, fgMode: "white", fgPct: 66, pillBg: "mix16", pillInk: "mix82" },
+    rose: { surface: "#ffffff", text: "#3a1f27", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
+    ocean: { surface: "#ffffff", text: "#12313a", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" }
+  };
+  function effectiveTheme(theme) {
+    if (theme === "auto") {
+      var mql = typeof global.matchMedia === "function" ? global.matchMedia("(prefers-color-scheme: dark)") : null;
+      return (mql && mql.matches) ? "dark" : "light";
+    }
+    return Object.prototype.hasOwnProperty.call(THEME_MIX, theme) ? theme : "light";
+  }
+  function computeAccentPalette(hex, theme) {
+    var t = THEME_MIX[effectiveTheme(theme)];
+    var accent = normalizeHex(hex) || "#CE422B";
+    var accentFg = accent;
+    if (t.fgMode === "white") accentFg = mixHex(accent, t.fgPct, "#ffffff");
+    else if (t.fgMode === "black") accentFg = mixHex(accent, t.fgPct, "#000000");
+    var railPillBg = t.pillBg === "mix16" ? mixHex(accent, 16, "#ffffff") : t.pillBg;
+    var railPillInk = t.pillInk;
+    if (t.pillInk === "mix88") railPillInk = mixHex(accent, 88, "#000000");
+    else if (t.pillInk === "mix82") railPillInk = mixHex(accent, 82, "#000000");
+    return {
+      accent: accent,
+      accentRgb: hexToRgbStr(accent),
+      accentFg: accentFg,
+      accentSoft: mixHex(accent, t.soft, t.surface),
+      railBg: mixHex(accent, t.rail, "#000000"),
+      railPillBg: railPillBg,
+      railPillInk: railPillInk,
+      hdrA: mixHex(accent, t.ha, "#000000"),
+      hdrB: mixHex(accent, t.hb, "#000000"),
+      bubbleOut: mixHex(accent, t.bub, t.surface),
+      meRingA: mixHex(accent, 75, "#ffffff"),
+      meRingB: mixHex(accent, 55, "#ffffff"),
+      callcardTgOn: mixHex(accent, 75, "#000000"),
+      mentionOutFg: mixHex(accentFg, t.mout, t.text),
+      mentionTagFg: mixHex(accentFg, 76, t.text)
+    };
+  }
   function autoFontPx(width, touch) {
     var w = Number(width);
     if (!(w > 0)) return 16;
@@ -119,14 +207,24 @@
     if (!v.size) st.removeProperty("--chat-fs"); else st.setProperty("--chat-fs", v.size + "px");
     st.setProperty("--chat-lh", LH[v.lh]);
     var hex = ACCENTS[v.accent] || ACCENTS[DEFAULT.accent];
-    st.setProperty("--accent", hex);
+    var pal = computeAccentPalette(hex, v.theme);
+    st.setProperty("--accent", pal.accent);
+    st.setProperty("--accent-rgb", pal.accentRgb);
     st.setProperty("--accent-ink", "#ffffff");
-    st.setProperty("--accent-soft", "color-mix(in srgb, " + hex + " var(--accent-soft-mix, 12%), var(--surface))");
-    st.setProperty("--rail-bg", "color-mix(in srgb, " + hex + " var(--rail-mix, 86%), #000)");
-    st.setProperty("--hdr-a", "color-mix(in srgb, " + hex + " var(--hdr-a-mix, 82%), #000)");
-    st.setProperty("--hdr-b", "color-mix(in srgb, " + hex + " var(--hdr-b-mix, 96%), #000)");
-    st.setProperty("--bubble-out", "color-mix(in srgb, " + hex + " var(--bubble-mix, 15%), var(--surface))");
+    st.setProperty("--accent-fg", pal.accentFg);
+    st.setProperty("--accent-soft", pal.accentSoft);
+    st.setProperty("--rail-bg", pal.railBg);
+    st.setProperty("--rail-pill-bg", pal.railPillBg);
+    st.setProperty("--rail-pill-ink", pal.railPillInk);
+    st.setProperty("--hdr-a", pal.hdrA);
+    st.setProperty("--hdr-b", pal.hdrB);
+    st.setProperty("--bubble-out", pal.bubbleOut);
     st.setProperty("--bubble-out-ink", "var(--text)");
+    st.setProperty("--me-ring-a", pal.meRingA);
+    st.setProperty("--me-ring-b", pal.meRingB);
+    st.setProperty("--mention-out-fg", pal.mentionOutFg);
+    st.setProperty("--mention-tag-fg", pal.mentionTagFg);
+    st.setProperty("--callcard-tg-on", pal.callcardTgOn);
     root.dataset.theme = v.theme; root.dataset.bubble = v.bubble; root.dataset.chatbg = v.bg; root.dataset.fsize = v.fsize;
     var isCallPage = typeof document !== "undefined" && document.body && document.body.classList && document.body.classList.contains("callpage");
     if (!isCallPage) {
@@ -232,8 +330,16 @@
   }
 
   apply(current);
+  if (typeof global.matchMedia === "function") {
+    var darkMql = global.matchMedia("(prefers-color-scheme: dark)");
+    if (darkMql) {
+      var onSchemeChange = function () { if (current.theme === "auto") apply(current); };
+      if (typeof darkMql.addEventListener === "function") darkMql.addEventListener("change", onSchemeChange);
+      else if (typeof darkMql.addListener === "function") darkMql.addListener(onSchemeChange);
+    }
+  }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("pagehide", flush);
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") flush(); });
   if (typeof document !== "undefined") { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", installResizers); else installResizers(); }
-  global.Look = { fontAvailable: fontAvailable, FONTS: FONTS, attach: attach, flush: flush, OPTS: OPTS, DEFAULT: DEFAULT, SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, FSIZE_PX: FSIZE_PX, autoFontPx: autoFontPx, resolveFontPx: resolveFontPx, get: get, set: set, reset: reset, apply: apply, normalize: normalize, clamp: clamp, installResizers: installResizers };
+  global.Look = { fontAvailable: fontAvailable, FONTS: FONTS, attach: attach, flush: flush, OPTS: OPTS, DEFAULT: DEFAULT, SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, FSIZE_PX: FSIZE_PX, autoFontPx: autoFontPx, resolveFontPx: resolveFontPx, get: get, set: set, reset: reset, apply: apply, normalize: normalize, clamp: clamp, installResizers: installResizers, mixHex: mixHex, computeAccentPalette: computeAccentPalette };
 })(typeof window !== "undefined" ? window : globalThis);

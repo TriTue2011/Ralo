@@ -536,6 +536,39 @@ function extractCssBlock(src, selectorRegex) {
   return src.slice(m.index + m[0].length, idx - 1);
 }
 
+function tryExtractCssBlock(src, selectorRegex) {
+  const m = selectorRegex.exec(src);
+  if (!m) return null;
+  let idx = m.index + m[0].length;
+  let depth = 1;
+  while (idx < src.length && depth > 0) {
+    if (src[idx] === "{") depth++;
+    else if (src[idx] === "}") depth--;
+    idx++;
+  }
+  assert.equal(depth, 0, `unclosed CSS block for ${selectorRegex}`);
+  return src.slice(m.index + m[0].length, idx - 1);
+}
+
+function extractAllCssBlocks(src, selectorRegex) {
+  const out = [];
+  const flags = selectorRegex.flags.includes("g") ? selectorRegex.flags : selectorRegex.flags + "g";
+  const re = new RegExp(selectorRegex.source, flags);
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    let idx = m.index + m[0].length;
+    let depth = 1;
+    while (idx < src.length && depth > 0) {
+      if (src[idx] === "{") depth++;
+      else if (src[idx] === "}") depth--;
+      idx++;
+    }
+    assert.equal(depth, 0, `unclosed CSS block for ${selectorRegex}`);
+    out.push(src.slice(m.index + m[0].length, idx - 1));
+  }
+  return out;
+}
+
 function parseHexRgb(hex) {
   const h = hex.trim().toLowerCase();
   if (/^#[0-9a-f]{6}$/.test(h)) {
@@ -634,7 +667,8 @@ function contrastRatio(rgbA, rgbB) {
   return (l1 + 0.05) / (l2 + 0.05);
 }
 
-function loadLookModule() {
+function loadLookModule({ isDark = false } = {}) {
+  let darkMode = Boolean(isDark);
   const props = new Map();
   const rootEl = {
     dataset: {},
@@ -648,6 +682,7 @@ function loadLookModule() {
     window: null,
     document: { readyState: "loading", documentElement: rootEl, addEventListener() {} },
     localStorage: { getItem: () => null, setItem() {} },
+    matchMedia: (q) => ({ matches: String(q).includes("prefers-color-scheme: dark") ? darkMode : false }),
     setTimeout,
     clearTimeout,
     Promise,
@@ -660,31 +695,55 @@ function loadLookModule() {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(lookSrc, ctx, { filename: lookJsPath });
-  return { Look: ctx.Look, rootEl, props };
+  return {
+    Look: ctx.Look,
+    rootEl,
+    props,
+    setDark(v) { darkMode = Boolean(v); },
+  };
 }
 
-test("Bug 3.1: .mention keeps var(--accent-fg) and .msg.out .bub .mention uses color-mix with --mention-out-mix (not inherit)", () => {
+test("Bug 3.1: .mention keeps var(--accent-fg), .msg.out .bub .mention has Safari 15 fallback (not inherit) and @supports color-mix with --mention-out-mix", () => {
   const mentionBody = extractCssBlock(cssSrc, /(?:^|\n)\.mention\s*\{/);
   const mentionDecls = declMap(mentionBody);
   assert.equal(mentionDecls.get("color"), "var(--accent-fg)", "incoming .mention must keep color: var(--accent-fg)");
 
-  const outMentionBody = extractCssBlock(cssSrc, /(?:^|\n)\.msg\.out\s+\.bub\s+\.mention\s*\{/);
-  const outMentionDecls = parseCssDecls(outMentionBody);
-  const colorDecls = outMentionDecls.filter(([k]) => k === "color").map(([, v]) => v);
-  assert.ok(colorDecls.length >= 1, ".msg.out .bub .mention must declare color");
+  const outMentionBaseBody = extractCssBlock(cssSrc, /(?:^|\n)\.msg\.out\s+\.bub\s+\.mention\s*\{/);
+  const baseColorDecls = parseCssDecls(outMentionBaseBody).filter(([k]) => k === "color").map(([, v]) => v);
+  assert.ok(baseColorDecls.length >= 1, ".msg.out .bub .mention base rule must declare color");
   assert.ok(
-    !colorDecls.some((v) => v === "inherit"),
-    `.msg.out .bub .mention must NOT use bare color: inherit (found: ${colorDecls.join(", ")})`
+    !baseColorDecls.some((v) => v === "inherit"),
+    `.msg.out .bub .mention base rule must NOT use bare color: inherit (found: ${baseColorDecls.join(", ")})`
   );
-  const activeColor = colorDecls[colorDecls.length - 1];
+  const baseColor = baseColorDecls[baseColorDecls.length - 1];
+  assert.equal(
+    baseColor,
+    "var(--mention-out-fg, var(--bubble-out-ink))",
+    `unexpected Safari 15 base .msg.out .bub .mention color: ${baseColor}`
+  );
+
+  const supportsBody = extractAllCssBlocks(
+    cssSrc,
+    /@supports\s*\(\s*color:\s*color-mix\(in srgb,\s*red 50%,\s*blue\)\s*\)\s*\{/
+  ).join("\n");
+  assert.ok(supportsBody.length > 0, "app.css must contain @supports (color: color-mix(in srgb, red 50%, blue))");
+
+  const outMentionSupBody = extractCssBlock(supportsBody, /\.msg\.out\s+\.bub\s+\.mention\s*\{/);
+  const supColorDecls = parseCssDecls(outMentionSupBody).filter(([k]) => k === "color").map(([, v]) => v);
+  assert.ok(supColorDecls.length >= 1, "@supports .msg.out .bub .mention must declare color");
+  assert.ok(
+    !supColorDecls.some((v) => v === "inherit"),
+    `@supports .msg.out .bub .mention must NOT use bare color: inherit (found: ${supColorDecls.join(", ")})`
+  );
+  const modernColor = supColorDecls[supColorDecls.length - 1];
   assert.match(
-    activeColor,
+    modernColor,
     /^color-mix\(\s*in srgb\s*,\s*var\(--accent-fg\)\s+var\(--mention-out-mix,\s*\d+%\)\s*,\s*var\(--bubble-out-ink\)\s*\)$/,
-    `unexpected .msg.out .bub .mention color: ${activeColor}`
+    `unexpected @supports .msg.out .bub .mention color: ${modernColor}`
   );
 });
 
-test("Bug 3.2: --mention-out-mix is defined in :root and all 5 dark themes, and WCAG AA >= 4.5:1 holds across all 10 themes x 7 accents (dynamic & fixed)", () => {
+test("Bug 3.2: --mention-out-mix & --mention-out-fg are defined, and WCAG AA >= 4.5:1 holds in both Safari 15 & @supports color-mix across all 10 themes x 7 accents (dynamic & fixed)", () => {
   const rootBlock = extractCssBlock(cssSrc, /(?:^|\n):root\s*\{/);
   const darkBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="dark"\]\s*\{/);
   const autoDarkOuter = extractCssBlock(cssSrc, /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{/);
@@ -697,8 +756,17 @@ test("Bug 3.2: --mention-out-mix is defined in :root and all 5 dark themes, and 
   const roseBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="rose"\]\s*\{/);
   const oceanBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="ocean"\]\s*\{/);
 
+  const supportsBody = extractAllCssBlocks(
+    cssSrc,
+    /@supports\s*\(\s*color:\s*color-mix\(in srgb,\s*red 50%,\s*blue\)\s*\)\s*\{/
+  ).join("\n");
+  const rootSupportsBlock = extractCssBlock(supportsBody, /:root\s*\{/);
+  const autoDarkSupportsOuter = tryExtractCssBlock(supportsBody, /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{/);
+
   const rootVars = declMap(rootBlock);
+  const rootSupportsVars = declMap(rootSupportsBlock);
   assert.ok(rootVars.get("--mention-out-mix"), ":root must define --mention-out-mix");
+  assert.ok(rootVars.get("--mention-out-fg"), ":root must define --mention-out-fg");
 
   const darkThemes = [
     ["dark", darkBlock],
@@ -710,11 +778,16 @@ test("Bug 3.2: --mention-out-mix is defined in :root and all 5 dark themes, and 
   for (const [name, blk] of darkThemes) {
     const vars = declMap(blk);
     assert.ok(vars.get("--mention-out-mix"), `${name} dark theme block must define --mention-out-mix`);
+    assert.ok(vars.get("--mention-out-fg"), `${name} dark theme block must define --mention-out-fg`);
   }
 
-  const outMentionBody = extractCssBlock(cssSrc, /(?:^|\n)\.msg\.out\s+\.bub\s+\.mention\s*\{/);
-  const outMentionColorDecls = parseCssDecls(outMentionBody).filter(([k]) => k === "color").map(([, v]) => v);
-  const mentionColorExpr = outMentionColorDecls[outMentionColorDecls.length - 1];
+  const outMentionBaseBody = extractCssBlock(cssSrc, /(?:^|\n)\.msg\.out\s+\.bub\s+\.mention\s*\{/);
+  const baseColorDecls = parseCssDecls(outMentionBaseBody).filter(([k]) => k === "color").map(([, v]) => v);
+  const baseMentionColorExpr = baseColorDecls[baseColorDecls.length - 1];
+
+  const outMentionSupBody = extractCssBlock(supportsBody, /\.msg\.out\s+\.bub\s+\.mention\s*\{/);
+  const supColorDecls = parseCssDecls(outMentionSupBody).filter(([k]) => k === "color").map(([, v]) => v);
+  const modernMentionColorExpr = supColorDecls[supColorDecls.length - 1];
 
   // Parse ACCENTS from static/zalo/look.js and verify Look.apply()
   const accentsMatch = lookSrc.match(/var\s+ACCENTS\s*=\s*\{([^}]*)\}/);
@@ -726,48 +799,72 @@ test("Bug 3.2: --mention-out-mix is defined in :root and all 5 dark themes, and 
   assert.equal(accents.length, 7, `expected 7 accents in look.js, got ${accents.length}`);
 
   const themes = [
-    ["light", rootBlock],
-    ["dark", darkBlock],
-    ["auto-dark", autoDarkBlock],
-    ["midnight", midnightBlock],
-    ["contrast", contrastBlock],
-    ["sepia", sepiaBlock],
-    ["forest", forestBlock],
-    ["amoled", amoledBlock],
-    ["rose", roseBlock],
-    ["ocean", oceanBlock],
+    ["light", rootBlock, rootSupportsBlock],
+    ["dark", darkBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="dark"\]\s*\{/)],
+    ["auto-dark", autoDarkBlock, autoDarkSupportsOuter ? tryExtractCssBlock(autoDarkSupportsOuter, /:root\[data-theme="auto"\]\s*\{/) : null],
+    ["midnight", midnightBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="midnight"\]\s*\{/)],
+    ["contrast", contrastBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="contrast"\]\s*\{/)],
+    ["sepia", sepiaBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="sepia"\]\s*\{/)],
+    ["forest", forestBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="forest"\]\s*\{/)],
+    ["amoled", amoledBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="amoled"\]\s*\{/)],
+    ["rose", roseBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="rose"\]\s*\{/)],
+    ["ocean", oceanBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="ocean"\]\s*\{/)],
   ];
 
-  const { Look, props } = loadLookModule();
+  const { Look, props, setDark } = loadLookModule();
 
-  for (const [themeName, themeBlock] of themes) {
+  for (const [themeName, themeBlock, themeSupportsBlock] of themes) {
     const themeVars = declMap(themeBlock);
-    for (const acc of accents) {
-      // 1) Dynamic look.js bubble-out (Look.apply sets --accent, --bubble-out, --bubble-out-ink inline)
-      Look.set({ theme: themeName === "auto-dark" ? "auto" : themeName, accent: acc.key });
-      const dynVars = new Map(rootVars);
-      for (const [k, v] of themeVars) dynVars.set(k, v);
-      for (const [k, v] of props) dynVars.set(k, v);
+    const themeSupportsVars = themeSupportsBlock ? declMap(themeSupportsBlock) : new Map();
 
-      const dynMentionRgb = evalCssColor(mentionColorExpr, dynVars);
-      const dynBgRgb = evalCssColor(dynVars.get("--bubble-out"), dynVars);
-      const dynRatio = contrastRatio(dynMentionRgb, dynBgRgb);
+    for (const acc of accents) {
+      setDark(themeName === "auto-dark");
+      Look.set({ theme: themeName === "auto-dark" ? "auto" : themeName, accent: acc.key });
+
+      // 1) Safari 15 fallback — Dynamic look.js
+      const safariDynVars = new Map([...rootVars, ...themeVars, ...props]);
+      const safariDynRatio = contrastRatio(
+        evalCssColor(baseMentionColorExpr, safariDynVars),
+        evalCssColor(safariDynVars.get("--bubble-out"), safariDynVars)
+      );
       assert.ok(
-        dynRatio >= 4.5,
-        `Dynamic look.js contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${dynRatio.toFixed(2)}:1`
+        safariDynRatio >= 4.5,
+        `Safari 15 Dynamic look.js contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${safariDynRatio.toFixed(2)}:1`
       );
 
-      // 2) Fixed theme bubble-out (theme block's own --bubble-out and --bubble-out-ink with each accent's --accent-fg)
-      const fixedVars = new Map(rootVars);
-      for (const [k, v] of themeVars) fixedVars.set(k, v);
-      fixedVars.set("--accent", acc.hex);
-
-      const fixedMentionRgb = evalCssColor(mentionColorExpr, fixedVars);
-      const fixedBgRgb = evalCssColor(fixedVars.get("--bubble-out"), fixedVars);
-      const fixedRatio = contrastRatio(fixedMentionRgb, fixedBgRgb);
+      // 2) Safari 15 fallback — Fixed theme CSS
+      const safariFixedVars = new Map([...rootVars, ...themeVars]);
+      safariFixedVars.set("--accent", acc.hex);
+      const safariFixedRatio = contrastRatio(
+        evalCssColor(baseMentionColorExpr, safariFixedVars),
+        evalCssColor(safariFixedVars.get("--bubble-out"), safariFixedVars)
+      );
       assert.ok(
-        fixedRatio >= 4.5,
-        `Fixed theme contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${fixedRatio.toFixed(2)}:1`
+        safariFixedRatio >= 4.5,
+        `Safari 15 Fixed theme contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${safariFixedRatio.toFixed(2)}:1`
+      );
+
+      // 3) Modern @supports (color: color-mix(...)) — Dynamic look.js
+      const modernDynVars = new Map([...rootVars, ...rootSupportsVars, ...themeVars, ...themeSupportsVars, ...props]);
+      const modernDynRatio = contrastRatio(
+        evalCssColor(modernMentionColorExpr, modernDynVars),
+        evalCssColor(modernDynVars.get("--bubble-out"), modernDynVars)
+      );
+      assert.ok(
+        modernDynRatio >= 4.5,
+        `Modern @supports Dynamic look.js contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${modernDynRatio.toFixed(2)}:1`
+      );
+
+      // 4) Modern @supports (color: color-mix(...)) — Fixed theme CSS
+      const modernFixedVars = new Map([...rootVars, ...rootSupportsVars, ...themeVars, ...themeSupportsVars]);
+      modernFixedVars.set("--accent", acc.hex);
+      const modernFixedRatio = contrastRatio(
+        evalCssColor(modernMentionColorExpr, modernFixedVars),
+        evalCssColor(modernFixedVars.get("--bubble-out"), modernFixedVars)
+      );
+      assert.ok(
+        modernFixedRatio >= 4.5,
+        `Modern @supports Fixed theme contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${modernFixedRatio.toFixed(2)}:1`
       );
     }
   }

@@ -347,11 +347,11 @@ fn extract_self_seen_item(
         return None;
     }
 
-    let ts = first(item, &["ts", "seenTime", "lastSeenTs", "timestamp", "time"])
+    let ts = first(item, &["ts", "seenTime", "lastSeenTs", "readTs", "lastReadTs", "timestamp", "time"])
         .parse::<f64>()
         .ok()
         .filter(|n| n.is_finite() && *n > 0.0);
-    let msg_id = first(item, &["realMsgId", "globalMsgId", "msgId", "msg_id", "lastMsgId"]);
+    let msg_id = first(item, &["realMsgId", "globalMsgId", "msgId", "msg_id", "lastMsgId", "lastReadMsgId", "lastSeenMsgId"]);
     let msg_id = if msg_id.is_empty() || msg_id == "0" { None } else { Some(msg_id) };
     Some((kind.to_owned(), thread_id, ts, msg_id))
 }
@@ -395,7 +395,7 @@ pub fn self_seen_events(data: &Value, own: &str) -> Vec<(String, String, Option<
     // Đo thật 27/11 19:35: đọc nhóm Smarthome trên điện thoại ⇒ cmd=524 {clearUnreads:[{idTo,isGroup,lastMsgId,ts,type}]}. Trước đây
     // máy chủ bỏ qua 524 (chỉ đoán 502/522 sub=2 — chưa từng thấy) ⇒ số chưa đọc trên web không giảm.
     let status_map = parsed(&data["statusMap"]);
-    for source in [&data["clearUnreads"], &data["clearUnreadInfo"], &status_map["clearUnreads"]] {
+    for source in [&data["clearUnreads"], &data["clearUnreadInfo"], &status_map["clearUnreads"], &status_map["clearUnreadInfo"]] {
         for item in seen_array_or_obj(source) {
             // như ctdozlite unread.rs::merge_read_points: bỏ con trỏ subchat (type=2 có sct) VÀ mốc lastMsgId="0" (không phải điểm đọc thật)
             if should_skip_clear_unread(&item) {
@@ -414,9 +414,11 @@ pub fn self_seen_events(data: &Value, own: &str) -> Vec<(String, String, Option<
         (&["groupSeenMsgs", "seenGroups", "groupSeen"][..], "group"),
     ] {
         for key in keys {
-            for item in seen_array_or_obj(&data[key]) {
-                if let Some(entry) = extract_self_seen_item(&item, default_kind, own, false) {
-                    push_unique(entry);
+            for source in [&data[key], &status_map[key]] {
+                for item in seen_array_or_obj(source) {
+                    if let Some(entry) = extract_self_seen_item(&item, default_kind, own, false) {
+                        push_unique(entry);
+                    }
                 }
             }
         }
@@ -1116,27 +1118,42 @@ impl Ingress {
         self.contact_status(kind, thread) == "stranger"
     }
 
-    async fn apply_self_seen_locked(&self, data: &Value) -> Result<(usize, usize), store::Error> {
-        let events = self_seen_events(data, &self.own);
+    async fn apply_read_markers_locked(
+        &self,
+        events: Vec<(String, String, Option<f64>, Option<String>)>,
+    ) -> Result<(usize, usize), store::Error> {
         let found = events.len();
         let mut decreased = 0usize;
         for (kind, thread, ts, msg_id) in events {
             let skey = format!("self_seen:{kind}:{thread}:{ts:?}:{msg_id:?}");
-            if self.known(&skey) { continue; }
+            if self.known(&skey) {
+                continue;
+            }
             let store = self.store.clone();
             let k = kind.clone();
             let t = thread.clone();
             let mid = msg_id.clone();
-            let (changed, remaining) = tokio::task::spawn_blocking(move || store.mark_read_up_to(&k, &t, ts, mid.as_deref()))
-                .await
-                .map_err(|_| store::Error::Database)??;
-            self.remember(skey);
+            let (changed, remaining) = tokio::task::spawn_blocking(move || {
+                store.mark_read_up_to(&k, &t, ts, mid.as_deref())
+            })
+            .await
+            .map_err(|_| store::Error::Database)??;
+            if changed || ts.is_some() || msg_id.is_none() {
+                self.remember(skey);
+            }
             if changed {
                 decreased += 1;
-                self.events.publish_for(&self.own, json!({"type":"mark_seen","thread_type":kind,"thread_id":thread,"unread":remaining,"at":auth::now()}));
+                self.events.publish_for(
+                    &self.own,
+                    json!({"type":"mark_seen","thread_type":kind,"thread_id":thread,"unread":remaining,"at":auth::now()}),
+                );
             }
         }
         Ok((found, decreased))
+    }
+
+    async fn apply_self_seen_locked(&self, data: &Value) -> Result<(usize, usize), store::Error> {
+        self.apply_read_markers_locked(self_seen_events(data, &self.own)).await
     }
 
     /// Chỉ áp mốc «đã đọc» từ một lô dữ liệu (lượt bù đã đọc khi khởi động / WS kết nối lại);
@@ -1144,6 +1161,34 @@ impl Ingress {
     pub async fn apply_self_seen_only(&self, data: &Value) -> Result<(usize, usize), store::Error> {
         let _gate = self.gate.lock().await;
         self.apply_self_seen_locked(data).await
+    }
+
+    /// Áp trạng thái «đã đọc» từ payload `lastMsgs`/statusMap khi khởi động hoặc kết nối lại:
+    /// kết hợp các mốc tự đọc trong `self_seen_events` với tin nhắn cuối cùng do chính mình gửi (`is_self == true`),
+    /// KHÔNG nạp tin nhắn vào SQLite và KHÔNG phát webhook.
+    pub async fn apply_last_msgs_read_state(&self, data: &Value) -> Result<(usize, usize), store::Error> {
+        let mut events = self_seen_events(data, &self.own);
+        for msg in messages_inner(data, &self.own, false) {
+            if msg["is_self"] != true {
+                continue;
+            }
+            let kind = text(&msg["thread_type"]);
+            let thread = text(&msg["thread_id"]);
+            let ts = first(&msg["raw"], &["timestamp", "createdAt", "time", "sentAt", "ts"])
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .or_else(|| msg["time"].as_f64().filter(|t| t.is_finite() && *t > 0.0));
+            if !kind.is_empty()
+                && !thread.is_empty()
+                && ts.is_some()
+                && !events.iter().any(|e| e.0 == kind && e.1 == thread && e.2 == ts && e.3.is_none())
+            {
+                events.push((kind, thread, ts, None));
+            }
+        }
+        let _gate = self.gate.lock().await;
+        self.apply_read_markers_locked(events).await
     }
 
     fn enrich_sender_name(&self, msg: &mut Value, book: Option<&ContactBook>) {
@@ -2121,6 +2166,87 @@ mod tests {
 
         assert_eq!(store.history("user", "peer-1", 10, 0, None).unwrap().0.len(), 2);
         assert_eq!(store.history("group", "7953696368991176113", 10, 0, None).unwrap().0.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn apply_self_seen_only_retries_unknown_msg_id_after_message_arrives() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "fake-own".into());
+
+        let payload = json!({
+            "clearUnreads": [{"idTo": "peer-late", "isGroup": 0, "lastMsgId": "m-late", "type": 0}]
+        });
+        assert_eq!(ingress.apply_self_seen_only(&payload).await.unwrap(), (1, 0));
+
+        ingress.handle(json!({
+            "msgs": [{"msgId": "m-late", "uidFrom": "peer-late", "idTo": "fake-own", "content": "late", "ts": 1700000001000_i64}]
+        })).await.unwrap();
+        let unread_of = |tid: &str| {
+            store.threads().unwrap().into_iter().find(|t| t["thread_id"] == tid).unwrap()["unread"].as_u64().unwrap()
+        };
+        assert_eq!(unread_of("peer-late"), 1);
+
+        assert_eq!(ingress.apply_self_seen_only(&payload).await.unwrap(), (1, 1));
+        assert_eq!(unread_of("peer-late"), 0);
+    }
+
+    #[tokio::test]
+    async fn apply_last_msgs_read_state_clears_from_status_map_and_self_last_msg_without_rewinding_or_storing() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub.clone(), hooks, "fake-own".into());
+
+        ingress.handle(json!({
+            "msgs": [
+                {"msgId": "p1-1", "uidFrom": "peer-1", "idTo": "fake-own", "content": "a", "ts": 1700000001000_i64},
+                {"msgId": "p1-2", "uidFrom": "peer-1", "idTo": "fake-own", "content": "b", "ts": 1700000002000_i64},
+                {"msgId": "ps-1", "uidFrom": "peer-self", "idTo": "fake-own", "content": "s", "ts": 1700000005000_i64},
+                {"msgId": "k1", "uidFrom": "peer-keep", "idTo": "fake-own", "content": "k1", "ts": 1700000010000_i64},
+                {"msgId": "k2", "uidFrom": "peer-keep", "idTo": "fake-own", "content": "k2", "ts": 1700000050000_i64}
+            ]
+        })).await.unwrap();
+        assert_eq!(store.mark_read_up_to("user", "peer-keep", Some(1700000030.0), None).unwrap(), (true, 1));
+
+        let unread_of = |tid: &str| {
+            store.threads().unwrap().into_iter().find(|t| t["thread_id"] == tid).unwrap()["unread"].as_u64().unwrap()
+        };
+        assert_eq!((unread_of("peer-1"), unread_of("peer-self"), unread_of("peer-keep")), (2, 1, 1));
+
+        let sub = hub.subscribe(None).unwrap();
+        let res = ingress.apply_last_msgs_read_state(&json!({
+            "statusMap": {
+                "clearUnreads": [
+                    {"idTo": "peer-1", "isGroup": 0, "ts": 1700000002000_i64, "type": 0},
+                    {"idTo": "peer-keep", "isGroup": 0, "ts": 1700000010000_i64, "lastMsgId": "k1", "type": 0},
+                    {"idTo": "peer-peer-only", "isGroup": 0, "lastMsgId": "0", "type": 0}
+                ]
+            },
+            "msgs": [
+                {"msgId": "ps-self", "uidFrom": "fake-own", "idTo": "peer-self", "content": "reply", "ts": 1700000009000_i64},
+                {"msgId": "k-new", "uidFrom": "peer-keep", "idTo": "fake-own", "content": "new", "ts": 1700000090000_i64}
+            ]
+        })).await.unwrap();
+        assert_eq!(res, (3, 2));
+        assert_eq!((unread_of("peer-1"), unread_of("peer-self"), unread_of("peer-keep")), (0, 0, 1));
+        assert_eq!(store.history("user", "peer-self", 10, 0, None).unwrap().0.len(), 1);
+        assert_eq!(store.history("user", "peer-keep", 10, 0, None).unwrap().0.len(), 2);
+
+        let ev1 = sub.next().await;
+        let ev2 = sub.next().await;
+        assert_eq!(ev1["type"], "mark_seen");
+        assert_eq!(ev2["type"], "mark_seen");
+        let pairs = [
+            (ev1["thread_type"].as_str(), ev1["thread_id"].as_str(), ev1["unread"].as_u64()),
+            (ev2["thread_type"].as_str(), ev2["thread_id"].as_str(), ev2["unread"].as_u64()),
+        ];
+        assert!(pairs.contains(&(Some("user"), Some("peer-1"), Some(0))), "{pairs:?}");
+        assert!(pairs.contains(&(Some("user"), Some("peer-self"), Some(0))), "{pairs:?}");
+        assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
     }
 
     #[tokio::test]

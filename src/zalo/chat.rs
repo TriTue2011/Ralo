@@ -160,10 +160,10 @@ pub(crate) fn resolve_voicecall_identity(
     login_identity: (i64, i64),
 ) -> (i64, i64, &'static str) {
     let (ty, default_ver, ua) = match kind.trim().to_ascii_lowercase().as_str() {
-        "web" => (30, 695, "zalo-pc-qr/1.0"),
+        "web" => (30, 695, super::qr_login::WEB_USER_AGENT),
         "mobile" => (25, 693, "ZaloPC-win32-24v697"),
         "auto" => {
-            let ua = if login_identity.0 == 30 { "zalo-pc-qr/1.0" } else { "ZaloPC-win32-24v697" };
+            let ua = if login_identity.0 == 30 { super::qr_login::WEB_USER_AGENT } else { "ZaloPC-win32-24v697" };
             (login_identity.0, login_identity.1, ua)
         }
         _ => (24, 697, "ZaloPC-win32-24v697"),
@@ -268,8 +268,8 @@ mod tests {
     fn voicecall_identity_resolves_pc_mobile_web_and_auto() {
         assert_eq!(resolve_voicecall_identity("pc", None, (30, 695)), (24, 697, "ZaloPC-win32-24v697"));
         assert_eq!(resolve_voicecall_identity("mobile", None, (30, 695)), (25, 693, "ZaloPC-win32-24v697"));
-        assert_eq!(resolve_voicecall_identity("web", None, (24, 697)), (30, 695, "zalo-pc-qr/1.0"));
-        assert_eq!(resolve_voicecall_identity("auto", None, (30, 695)), (30, 695, "zalo-pc-qr/1.0"));
+        assert_eq!(resolve_voicecall_identity("web", None, (24, 697)), (30, 695, crate::zalo::qr_login::WEB_USER_AGENT));
+        assert_eq!(resolve_voicecall_identity("auto", None, (30, 695)), (30, 695, crate::zalo::qr_login::WEB_USER_AGENT));
         assert_eq!(resolve_voicecall_identity("auto", Some("701"), (24, 697)), (24, 701, "ZaloPC-win32-24v697"));
     }
 

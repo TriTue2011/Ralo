@@ -480,3 +480,415 @@ async fn add_secondary_account_qr_receives_ws_601_transfer_after_login_and_syncs
     );
     let _ = done_tx.send(true);
 }
+
+#[derive(Clone, Debug)]
+struct CapturedReq {
+    ua: String,
+    origin: String,
+    cookie: String,
+    query: std::collections::HashMap<String, String>,
+}
+
+fn capture_req(headers: &HeaderMap, uri: &axum::http::Uri) -> CapturedReq {
+    use axum::http::header;
+    let header_str = |name: header::HeaderName| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let url = reqwest::Url::parse(&format!("http://fake.invalid{uri}")).unwrap();
+    CapturedReq {
+        ua: header_str(header::USER_AGENT),
+        origin: header_str(header::ORIGIN),
+        cookie: header_str(header::COOKIE),
+        query: url.query_pairs().into_owned().collect(),
+    }
+}
+
+#[tokio::test]
+async fn web_relogin_after_pc_session_generates_fresh_web_imei_computer_name_and_postlogin_identity() {
+    use axum::{
+        extract::ws::{Message, WebSocketUpgrade},
+        http::{Uri, header},
+    };
+    use tokio::sync::watch;
+    use crate::zalo::qr_login::{ClientKind, WEB_USER_AGENT, device_id_matches_client};
+
+    const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+
+    let server_info_reqs: Arc<Mutex<Vec<CapturedReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let reqqr_reqs: Arc<Mutex<Vec<CapturedReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let login_info_reqs: Arc<Mutex<Vec<CapturedReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let ws_reqs: Arc<Mutex<Vec<CapturedReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let poll_reqs: Arc<Mutex<Vec<CapturedReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = watch::channel(false);
+
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .route(
+                "/api/login/getServerInfo",
+                get({
+                    let server_info_reqs = server_info_reqs.clone();
+                    move |headers: HeaderMap, uri: Uri| {
+                        let server_info_reqs = server_info_reqs.clone();
+                        async move {
+                            server_info_reqs.lock().unwrap().push(capture_req(&headers, &uri));
+                            Json(json!({"error_code": 0, "data": {}}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/login/reqqr",
+                get({
+                    let reqqr_reqs = reqqr_reqs.clone();
+                    move |headers: HeaderMap, uri: Uri| {
+                        let reqqr_reqs = reqqr_reqs.clone();
+                        async move {
+                            reqqr_reqs.lock().unwrap().push(capture_req(&headers, &uri));
+                            let host = headers[header::HOST].to_str().unwrap();
+                            Json(json!({
+                                "error_code": 0,
+                                "data": {
+                                    "base64_qr": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCMsAAAAASUVORK5CYII=",
+                                    "chk_wait_scan": format!("http://{host}/scan"),
+                                    "chk_wait_cfirm": format!("http://{host}/confirm"),
+                                    "qr_timeout": 90,
+                                    "qr_retry": 1
+                                }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route("/scan", get(|| async { Json(json!({"error_code": 0, "data": {}})) }))
+            .route("/confirm", get(|| async {
+                Json(json!({
+                    "error_code": 0,
+                    "data": {
+                        "uid": "900000000000001393",
+                        "dkey": "fake-device-key",
+                        "zpw_sek": "fake-web-cookie",
+                        "profile": {"phonenum": "+84900000000"}
+                    }
+                }))
+            }))
+            .route(
+                "/api/login/getLoginInfo",
+                get({
+                    let login_info_reqs = login_info_reqs.clone();
+                    move |headers: HeaderMap, uri: Uri| {
+                        let login_info_reqs = login_info_reqs.clone();
+                        async move {
+                            login_info_reqs.lock().unwrap().push(capture_req(&headers, &uri));
+                            let host = headers[header::HOST].to_str().unwrap();
+                            Json(json!({
+                                "error_code": 0,
+                                "data": {
+                                    "zpw_enk": KEY,
+                                    "zpw_ws": [format!("ws://{host}/ws")],
+                                    "zpw_chts_new": [format!("http://{host}/99100")],
+                                }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/ws",
+                get({
+                    let ws_reqs = ws_reqs.clone();
+                    let done_rx = done_rx.clone();
+                    move |headers: HeaderMap, uri: Uri, upgrade: WebSocketUpgrade| {
+                        ws_reqs.lock().unwrap().push(capture_req(&headers, &uri));
+                        let mut done_rx = done_rx.clone();
+                        async move {
+                            upgrade.on_upgrade(move |mut socket| async move {
+                                let hello = crate::zalo::ws::encode(1, 1, &json!({"key": KEY}));
+                                if socket.send(Message::Binary(hello.into())).await.is_err() {
+                                    return;
+                                }
+                                loop {
+                                    tokio::select! {
+                                        res = done_rx.changed() => {
+                                            if res.is_err() || *done_rx.borrow() {
+                                                break;
+                                            }
+                                        }
+                                        frame = socket.recv() => {
+                                            match frame {
+                                                Some(Ok(Message::Ping(b))) => {
+                                                    let _ = socket.send(Message::Pong(b)).await;
+                                                }
+                                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                                Some(Ok(_)) => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/99100/",
+                get({
+                    let poll_reqs = poll_reqs.clone();
+                    move |headers: HeaderMap, uri: Uri| {
+                        let poll_reqs = poll_reqs.clone();
+                        async move {
+                            poll_reqs.lock().unwrap().push(capture_req(&headers, &uri));
+                            Json(json!({"error_code": 0, "data": {}}))
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let root = Fixture::new();
+    let old_pc_device_id = format!(
+        "11111111-2222-4333-8444-555555555555-{}",
+        crate::zalo::crypto::md5_hex("ZaloPC-win32-24v697")
+    );
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "uid": "900000000000001393",
+            "client": "pc",
+            "computer": "DESKTOP-OLDPCPC",
+            "device_id": &old_pc_device_id,
+            "zpw_sek": "fake-old-pc-cookie",
+            "zpw_enk": KEY,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "1"), ("ZALO_PC_COMPUTER_NAME", "MY-WINDOWS-PC")])
+            .unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    assert_eq!(
+        send(&app, "POST", "/api/qr/new", &cookie, r#"{"client":"web"}"#)
+            .await
+            .2,
+        json!({"ok": true})
+    );
+    let done = state(&app, &cookie, "done").await;
+    assert_eq!(done["uid"], "900000000000001393");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !ws_reqs.lock().unwrap().is_empty() && !poll_reqs.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let si = server_info_reqs.lock().unwrap().first().unwrap().clone();
+    let rq = reqqr_reqs.lock().unwrap().first().unwrap().clone();
+    let li = login_info_reqs.lock().unwrap().first().unwrap().clone();
+    let new_imei = rq.query.get("imei").cloned().unwrap();
+    assert_ne!(new_imei, old_pc_device_id);
+    assert!(device_id_matches_client(&new_imei, ClientKind::Web, (30, 695)));
+    for req in [&si, &rq, &li] {
+        assert_eq!(req.ua, WEB_USER_AGENT);
+        assert_eq!(req.origin, "https://chat.zalo.me");
+        assert_eq!(req.query.get("type").map(String::as_str), Some("30"));
+        assert_eq!(req.query.get("client_version").map(String::as_str), Some("695"));
+        assert_eq!(req.query.get("computer_name").map(String::as_str), Some("Web"));
+        assert_eq!(req.query.get("imei").map(String::as_str), Some(new_imei.as_str()));
+    }
+    assert_eq!(rq.query.get("logged_uids").map(String::as_str), Some("[]"));
+
+    let saved = SessionStore::new(&root.0).load().unwrap();
+    assert_eq!(saved.client(), Some(ClientKind::Web));
+    assert_eq!(saved.computer_name(), "Web");
+    assert_eq!(saved.device_id, new_imei);
+
+    let ws_req = ws_reqs.lock().unwrap().first().unwrap().clone();
+    let poll_req = poll_reqs.lock().unwrap().first().unwrap().clone();
+    for req in [&ws_req, &poll_req] {
+        assert_eq!(req.query.get("zpw_type").map(String::as_str), Some("30"));
+        assert_eq!(req.query.get("zpw_ver").map(String::as_str), Some("695"));
+        assert_eq!(req.ua, WEB_USER_AGENT);
+        assert_eq!(req.origin, "https://chat.zalo.me");
+        assert_eq!(req.cookie, "zpw_sek=fake-web-cookie");
+    }
+
+    let status = send(&app, "GET", "/api/status", &cookie, "").await.2;
+    assert_eq!(status["client"], "web");
+
+    assert_eq!(
+        send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await.0,
+        200
+    );
+    let _ = done_tx.send(true);
+}
+
+async fn run_qr_and_capture_reqqr(seeded_session: Option<Value>, qr_body: &str) -> CapturedReq {
+    use axum::http::{Uri, header};
+
+    let reqqr_req: Arc<Mutex<Option<CapturedReq>>> = Arc::new(Mutex::new(None));
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .route(
+                "/api/login/getServerInfo",
+                get(|| async { Json(json!({"error_code": 0, "data": {}})) }),
+            )
+            .route(
+                "/api/login/reqqr",
+                get({
+                    let reqqr_req = reqqr_req.clone();
+                    move |headers: HeaderMap, uri: Uri| {
+                        let reqqr_req = reqqr_req.clone();
+                        async move {
+                            *reqqr_req.lock().unwrap() = Some(capture_req(&headers, &uri));
+                            let host = headers[header::HOST].to_str().unwrap();
+                            Json(json!({
+                                "error_code": 0,
+                                "data": {
+                                    "base64_qr": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCMsAAAAASUVORK5CYII=",
+                                    "chk_wait_scan": format!("http://{host}/scan"),
+                                    "chk_wait_cfirm": format!("http://{host}/confirm"),
+                                    "qr_timeout": 90,
+                                    "qr_retry": 1
+                                }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route("/scan", get(|| async { Json(json!({"error_code": 0, "data": {}})) }))
+            .route("/confirm", get(|| async {
+                Json(json!({
+                    "error_code": 0,
+                    "data": {
+                        "uid": "900000000000001393",
+                        "dkey": "fake-device-key",
+                        "zpw_sek": "fake-cookie",
+                        "profile": {"phonenum": "+84900000000"}
+                    }
+                }))
+            }))
+            .route(
+                "/api/login/getLoginInfo",
+                get(|| async {
+                    Json(json!({"error_code": 0, "data": {"zpw_enk": "MDEyMzQ1Njc4OWFiY2RlZg=="}}))
+                }),
+            ),
+    )
+    .await;
+
+    let root = Fixture::new();
+    if let Some(session) = seeded_session {
+        write_private_atomic(
+            &root.0.join("session.json"),
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+    }
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = login_ok(&app).await;
+    assert_eq!(
+        send(&app, "POST", "/api/qr/new", &cookie, qr_body.to_owned()).await.2,
+        json!({"ok": true})
+    );
+    state(&app, &cookie, "done").await;
+    assert_eq!(
+        send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await.0,
+        200
+    );
+    reqqr_req.lock().unwrap().take().unwrap()
+}
+
+#[tokio::test]
+async fn web_relogin_reuses_valid_web_imei_and_rotates_legacy_or_pc_imei() {
+    use crate::zalo::qr_login::{ClientKind, device_id_matches_client, new_device_id_for};
+
+    // Part A: valid Web session reuses the same device_id and computer_name == "Web".
+    let valid_web_device_id = new_device_id_for(ClientKind::Web, (30, 695)).unwrap();
+    let req_a = run_qr_and_capture_reqqr(
+        Some(json!({
+            "uid": "900000000000001393",
+            "client": "web",
+            "computer": "Web",
+            "device_id": valid_web_device_id,
+            "zpw_sek": "fake-web-cookie",
+            "zpw_enk": "MDEyMzQ1Njc4OWFiY2RlZg==",
+        })),
+        r#"{"client":"web"}"#,
+    )
+    .await;
+    assert_eq!(
+        req_a.query.get("imei").map(String::as_str),
+        Some(valid_web_device_id.as_str())
+    );
+    assert_eq!(
+        req_a.query.get("computer_name").map(String::as_str),
+        Some("Web")
+    );
+
+    // Part B: legacy Web session rotates to a new Web device_id and clears logged_uids.
+    let legacy_web_device_id = format!(
+        "11111111-2222-4333-8444-555555555555-{}",
+        crate::zalo::crypto::md5_hex("zalo-pc-qr/1.0")
+    );
+    let req_b = run_qr_and_capture_reqqr(
+        Some(json!({
+            "uid": "900000000000001393",
+            "client": "web",
+            "computer": "Web",
+            "device_id": legacy_web_device_id,
+            "zpw_sek": "fake-legacy-web-cookie",
+            "zpw_enk": "MDEyMzQ1Njc4OWFiY2RlZg==",
+        })),
+        r#"{"client":"web"}"#,
+    )
+    .await;
+    let new_web_imei = req_b.query.get("imei").unwrap();
+    assert_ne!(new_web_imei, &legacy_web_device_id);
+    assert!(device_id_matches_client(
+        new_web_imei,
+        ClientKind::Web,
+        (30, 695)
+    ));
+    assert_eq!(
+        req_b.query.get("logged_uids").map(String::as_str),
+        Some("[]")
+    );
+
+    // Part C: PC login on fresh fixture uses PC UA, identity (24, 697), DESKTOP-* name, and PC imei.
+    let req_c = run_qr_and_capture_reqqr(None, r#"{"client":"pc"}"#).await;
+    let pc_imei = req_c.query.get("imei").unwrap();
+    assert_eq!(req_c.ua, "ZaloPC-win32-24v697");
+    assert_eq!(req_c.query.get("type").map(String::as_str), Some("24"));
+    assert_eq!(
+        req_c.query.get("client_version").map(String::as_str),
+        Some("697")
+    );
+    assert!(
+        req_c
+            .query
+            .get("computer_name")
+            .is_some_and(|c| c.starts_with("DESKTOP-"))
+    );
+    assert!(device_id_matches_client(
+        pc_imei,
+        ClientKind::Pc,
+        (24, 697)
+    ));
+}

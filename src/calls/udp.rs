@@ -50,8 +50,8 @@ struct RelayStats {
 
 #[derive(Default)]
 struct Stats {
-    tx:u32,rx:u32,dropped:u32,rtcp:u32,rtcp_tx:u32,octets:u32,selected:usize,switched:bool,
-    video_tx:u32,video_frames:u32,video_rx:u32,video_rtcp:u32,video_pli:u32,p2p_rx:u32,p2p_tx:u32,join_tx:u32,
+    tx:u32,rx:u32,dropped:u32,ssrc_mismatch:u32,srtp_fail:u32,rtcp:u32,rtcp_tx:u32,octets:u32,selected:usize,switched:bool,
+    video_tx:u32,video_frames:u32,video_rx:u32,video_bad:u32,video_rtcp:u32,video_pli:u32,p2p_rx:u32,p2p_tx:u32,join_tx:u32,
     jitter_dropped_late:u32,jitter_reordered:u32,
     probe_tx:u32,setup_init_tx:u32,send_errors:u32,last_send_error:Option<String>,
     type02_rx:u32,unknown_rx:u32,ping_reply_rx:u32,recv_errors:u32,last_recv_error:Option<String>,
@@ -99,6 +99,8 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
         "rtp_tx": stats.tx,
         "rtp_rx": stats.rx,
         "rtp_rx_dropped": stats.dropped,
+        "rtp_rx_ssrc_mismatch": stats.ssrc_mismatch,
+        "rtp_rx_srtp_fail": stats.srtp_fail,
         "mic_skipped": stats.mic_skipped,
         "mic_level_db": (stats.mic_level_db * 10.0).round() / 10.0,
         "echo_blocked": stats.echo_blocked,
@@ -109,6 +111,7 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
         "video_tx": stats.video_tx,
         "video_frames_tx": stats.video_frames,
         "video_rx": stats.video_rx,
+        "video_bad": stats.video_bad,
         "video_rtcp_rx": stats.video_rtcp,
         "video_pli_tx": stats.video_pli,
         "p2p_media_rx": stats.p2p_rx,
@@ -679,12 +682,23 @@ impl Worker {
     fn receive_audio(&mut self,rtp:&[u8],relay:Option<usize>,direct:Option<SocketAddr>) {
         // Reject our reflected SSRC before touching replay/ROC state.
         if rtp.len()<12 {return;}
-        let raw_ssrc=u32::from_be_bytes(rtp[8..12].try_into().unwrap());
-        if !self.peer(raw_ssrc) || self.audio_peer_ssrc.is_some_and(|s|s!=raw_ssrc)
-            || relay.is_some_and(|i|!self.relay_media_allowed(i))
+        if relay.is_some_and(|i|!self.relay_media_allowed(i))
             || direct.is_some_and(|addr|self.crypto_rx.is_none()||self.p2p.selected.is_some_and(|(selected,_)|selected!=addr)){return;}
+        let raw_ssrc=u32::from_be_bytes(rtp[8..12].try_into().unwrap());
+        if !self.peer(raw_ssrc) || self.audio_peer_ssrc.is_some_and(|s|s!=raw_ssrc) {
+            if raw_ssrc!=self.own {
+                let mut stats=self.shared.stats.lock().unwrap();
+                stats.ssrc_mismatch=stats.ssrc_mismatch.saturating_add(1);
+            }
+            return;
+        }
         let plain=if let Some(crypto)=&mut self.crypto_rx {crypto.unprotect(rtp)}else{Some(rtp.to_vec())};
-        let Some(plain)=plain else {self.shared.stats.lock().unwrap().dropped+=1;return;};
+        let Some(plain)=plain else {
+            let mut stats=self.shared.stats.lock().unwrap();
+            stats.dropped=stats.dropped.saturating_add(1);
+            stats.srtp_fail=stats.srtp_fail.saturating_add(1);
+            return;
+        };
         let Some(payload)=wire::rtp_payload(&plain)else{self.shared.stats.lock().unwrap().dropped+=1;return;};
         let pt=plain[1]&127;let peer=u32::from_be_bytes(plain[8..12].try_into().unwrap());
         if !self.peer(peer) || self.audio_peer_ssrc.is_some_and(|s|s!=peer) || !(pt==112 || pt==113 && self.role==CallRole::Callee) {self.shared.stats.lock().unwrap().dropped+=1;return;}
@@ -730,16 +744,26 @@ impl Worker {
     fn video_relay_allowed(&self,i:usize)->bool {
         self.relay_media_allowed(i)
     }
+    fn note_video_bad(&mut self) {
+        self.video.bad+=1;
+        let mut stats=self.shared.stats.lock().unwrap();
+        stats.video_bad=stats.video_bad.saturating_add(1);
+    }
     fn receive_video(&mut self,p:&[u8],i:usize) {
         if p.len()<14{return;}
         let raw_ssrc=u32::from_be_bytes(p[9..13].try_into().unwrap());
         if raw_ssrc==0||raw_ssrc==self.own||!self.video_relay_allowed(i){return;}
         let plain=if let Some(crypto)=&mut self.video_crypto{crypto.unprotect(&p[1..])}else{Some(p[1..].to_vec())};
-        let Some(plain)=plain else{self.video.bad+=1;return;};
-        if !matches!(plain[1]&127,97|98|121){self.video.bad+=1;return;}
-        let Some(payload)=wire::rtp_payload(&plain)else{self.video.invalidate();return;};
+        let Some(plain)=plain else{self.note_video_bad();return;};
+        if !matches!(plain[1]&127,97|98|121){self.note_video_bad();return;}
+        let Some(payload)=wire::rtp_payload(&plain)else{
+            self.video.invalidate();
+            let mut stats=self.shared.stats.lock().unwrap();
+            stats.video_bad=stats.video_bad.saturating_add(1);
+            return;
+        };
         let peer=u32::from_be_bytes(plain[8..12].try_into().unwrap());
-        if peer==0||peer==self.own{self.video.bad+=1;return;}
+        if peer==0||peer==self.own{self.note_video_bad();return;}
         if self.video_relay!=Some(i)||self.video_peer!=Some(peer){self.video.restart();self.video_relay=Some(i);}
         self.video_peer=Some(peer);
         if let Some(seq)=twcc::sequence(&plain){self.twcc.add(seq,(self.rtp_clock.elapsed().as_micros()/250) as i64);}

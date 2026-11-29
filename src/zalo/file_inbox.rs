@@ -121,37 +121,77 @@ impl FileInbox {
         if let Some(range) = range { headers.insert(header::RANGE, range); }
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(timeout, async {
-            let _slot = self.slots.acquire().await.map_err(|_| Error::Network)?;
-            if !self.valid.load(std::sync::atomic::Ordering::Acquire) { return Err(Error::Network); }
-            // Test endpoints require their exact synthetic loopback origin before this call.
-            let mut response = crate::calls::source::http_request_zalo_file_with_policy(url, cfg!(test), headers, policy)
-                .await
-                .map_err(|err| match err {
-                    crate::calls::source::HttpError::Blocked => Error::Blocked,
-                    crate::calls::source::HttpError::Timeout => Error::Timeout,
-                    crate::calls::source::HttpError::Network => Error::Network,
-                })?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            if status == StatusCode::RANGE_NOT_SATISFIABLE { return Ok(Fetched { data: Vec::new(), status, headers }); }
-            if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) { return Err(Error::Upstream(status.as_u16())); }
-            if response.content_length().is_some_and(|size| size > MAX_BYTES as u64) { return Err(Error::TooLarge); }
-            let mut data = Vec::new();
-            loop {
-                let read_limit = if data.is_empty() { policy.first_byte_timeout } else { policy.chunk_read_timeout };
-                let chunk = match tokio::time::timeout(read_limit, response.chunk()).await {
-                    Ok(Ok(Some(chunk))) => chunk,
-                    Ok(Ok(None)) => break,
-                    Ok(Err(e)) => return Err(if e.is_timeout() { Error::Timeout } else { Error::Network }),
-                    Err(_) => {
-                        eprintln!("[tai_tep] doc_chunk_het_gio da_nhan={}B gioi_han={}ms", data.len(), read_limit.as_millis());
-                        return Err(Error::Timeout);
+            let max_accepted_retries: usize = if policy.max_retries > 0 { policy.max_retries.max(3) } else { 0 };
+            for accepted_attempt in 0..=max_accepted_retries {
+                let outcome: Option<Result<Fetched, Error>> = {
+                    let _slot = self.slots.acquire().await.map_err(|_| Error::Network)?;
+                    if !self.valid.load(std::sync::atomic::Ordering::Acquire) {
+                        Some(Err(Error::Network))
+                    } else {
+                        // Test endpoints require their exact synthetic loopback origin before this call.
+                        match crate::calls::source::http_request_zalo_file_with_policy(url.clone(), cfg!(test), headers.clone(), policy)
+                            .await
+                            .map_err(|err| match err {
+                                crate::calls::source::HttpError::Blocked => Error::Blocked,
+                                crate::calls::source::HttpError::Timeout => Error::Timeout,
+                                crate::calls::source::HttpError::Network => Error::Network,
+                            }) {
+                            Err(err) => Some(Err(err)),
+                            Ok(mut response) => {
+                                let status = response.status();
+                                let headers = response.headers().clone();
+                                if status == StatusCode::ACCEPTED {
+                                    None
+                                } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                                    Some(Ok(Fetched { data: Vec::new(), status, headers }))
+                                } else if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+                                    Some(Err(Error::Upstream(status.as_u16())))
+                                } else if response.content_length().is_some_and(|size| size > MAX_BYTES as u64) {
+                                    Some(Err(Error::TooLarge))
+                                } else {
+                                    let mut data = Vec::new();
+                                    let mut read_err: Option<Error> = None;
+                                    loop {
+                                        let read_limit = if data.is_empty() { policy.first_byte_timeout } else { policy.chunk_read_timeout };
+                                        let chunk = match tokio::time::timeout(read_limit, response.chunk()).await {
+                                            Ok(Ok(Some(chunk))) => chunk,
+                                            Ok(Ok(None)) => break,
+                                            Ok(Err(e)) => {
+                                                read_err = Some(if e.is_timeout() { Error::Timeout } else { Error::Network });
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                eprintln!("[tai_tep] doc_chunk_het_gio da_nhan={}B gioi_han={}ms", data.len(), read_limit.as_millis());
+                                                read_err = Some(Error::Timeout);
+                                                break;
+                                            }
+                                        };
+                                        if data.len() + chunk.len() > MAX_BYTES {
+                                            read_err = Some(Error::TooLarge);
+                                            break;
+                                        }
+                                        data.extend_from_slice(&chunk);
+                                    }
+                                    match read_err {
+                                        Some(err) => Some(Err(err)),
+                                        None => Some(Ok(Fetched { data, status, headers })),
+                                    }
+                                }
+                            }
+                        }
                     }
                 };
-                if data.len() + chunk.len() > MAX_BYTES { return Err(Error::TooLarge); }
-                data.extend_from_slice(&chunk);
+                if let Some(done) = outcome {
+                    return done;
+                }
+                if accepted_attempt < max_accepted_retries {
+                    let shift: u32 = accepted_attempt.min(4) as u32;
+                    let delay = policy.backoff_base.saturating_mul(1u32 << shift).min(Duration::from_millis(1500));
+                    eprintln!("[tai_tep] zalo_202_thu_lai lan={}/{} sau={}ms", accepted_attempt + 1, max_accepted_retries, delay.as_millis());
+                    tokio::time::sleep(delay).await;
+                }
             }
-            Ok(Fetched { data, status, headers })
+            Err(Error::Upstream(StatusCode::ACCEPTED.as_u16()))
         }).await;
         match result {
             Ok(inner) => inner,
@@ -552,5 +592,69 @@ mod tests {
             .await;
         assert!(matches!(res, Err(Error::Timeout)));
         assert_eq!(hits.load(Ordering::SeqCst), 1, "mid-stream stall must not retry");
+    }
+
+    #[tokio::test]
+    async fn fetch_retries_http_202_until_200_and_returns_upstream_202_after_ceiling() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let forever_hits = Arc::new(AtomicUsize::new(0));
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/accept-then-ok", get({
+                let ok_hits = ok_hits.clone();
+                move || {
+                    let ok_hits = ok_hits.clone();
+                    async move {
+                        let n = ok_hits.fetch_add(1, Ordering::SeqCst);
+                        if n < 2 {
+                            StatusCode::ACCEPTED.into_response()
+                        } else {
+                            (StatusCode::OK, "ready-img").into_response()
+                        }
+                    }
+                }
+            }))
+            .route("/accept-forever", get({
+                let forever_hits = forever_hits.clone();
+                move || {
+                    let forever_hits = forever_hits.clone();
+                    async move {
+                        forever_hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::ACCEPTED
+                    }
+                }
+            }))).await;
+
+        let root = Fixture::new();
+        let inbox = FileInbox::new(
+            &root.0,
+            "fake-own",
+            ZaloEndpoints::loopback(fake.addr),
+            "zpw_sek=fake-cookie",
+            "fake-agent",
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let policy = crate::calls::source::ZaloFileHttpPolicy {
+            connect_timeout: Duration::from_secs(2),
+            first_byte_timeout: Duration::from_secs(2),
+            chunk_read_timeout: Duration::from_secs(2),
+            max_retries: 2,
+            backoff_base: Duration::from_millis(15),
+        };
+
+        let fetched = inbox
+            .fetch_with_policy(&format!("http://{}/accept-then-ok", fake.addr), None, Duration::from_secs(5), policy)
+            .await
+            .unwrap();
+        assert_eq!(fetched.status, StatusCode::OK);
+        assert_eq!(fetched.data, b"ready-img");
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 3);
+
+        let err = inbox
+            .fetch_with_policy(&format!("http://{}/accept-forever", fake.addr), None, Duration::from_secs(5), policy)
+            .await;
+        assert!(matches!(err, Err(Error::Upstream(202))));
+        assert_eq!(forever_hits.load(Ordering::SeqCst), 4);
     }
 }

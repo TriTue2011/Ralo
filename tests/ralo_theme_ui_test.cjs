@@ -268,43 +268,60 @@ function createAppVm(customSrc) {
   return { hooks, byId, chatHead };
 }
 
-test("LOOK: mặc định accent 'ralo' = #CE422B, đổi accent đổi toàn bộ biến phái sinh, giá trị lạ về mặc định", () => {
+test("LOOK: mặc định accent 'ralo' = #CE422B, Look.apply() đặt hex thực + --accent-rgb, đổi accent đổi biến phái sinh, giá trị lạ về mặc định", () => {
   const { Look, props, store } = loadLookVm();
+  const DERIVED = ["--rail-bg", "--bubble-out", "--accent-soft", "--hdr-a", "--hdr-b", "--accent-fg", "--rail-pill-ink"];
+  const assertRealHexPalette = (label) => {
+    const out = {};
+    for (const k of DERIVED) {
+      const val = props.get(k);
+      assert.ok(val && !val.includes("color-mix("), `${label}: ${k} không được chứa color-mix(): ${val}`);
+      assert.match(val, /^#[0-9a-f]{6}$/i, `${label}: ${k} phải là hex #rrggbb thực, nhận được: ${val}`);
+      out[k] = val;
+    }
+    return out;
+  };
 
   assert.deepEqual(Array.from(Look.OPTS.accent[0]), ["ralo", "Ralo (cam gỉ)"]);
   assert.equal(Look.DEFAULT.accent, "ralo");
   assert.equal(Look.get().accent, "ralo");
 
   assert.equal(props.get("--accent"), "#CE422B");
+  assert.equal(props.get("--accent-rgb"), "206, 66, 43");
   assert.equal(props.get("--accent-ink"), "#ffffff");
-  assert.ok(props.get("--rail-bg").includes("color-mix(") && props.get("--rail-bg").includes("#CE422B"));
-  assert.ok(props.get("--bubble-out").includes("color-mix(") && props.get("--bubble-out").includes("#CE422B"));
-  assert.ok(props.get("--accent-soft").includes("color-mix(") && props.get("--accent-soft").includes("#CE422B"));
-  assert.ok(props.get("--hdr-a").includes("color-mix(") && props.get("--hdr-a").includes("#CE422B"));
-  assert.ok(props.get("--hdr-b").includes("color-mix(") && props.get("--hdr-b").includes("#CE422B"));
+  const raloPalette = assertRealHexPalette("ralo");
 
   const green = Look.set({ accent: "green" });
   assert.equal(green.accent, "green");
   assert.equal(props.get("--accent"), "#0f7b3f");
-  assert.ok(props.get("--rail-bg").includes("#0f7b3f"));
-  assert.ok(props.get("--bubble-out").includes("#0f7b3f"));
-  assert.ok(props.get("--accent-soft").includes("#0f7b3f"));
-  assert.ok(props.get("--hdr-a").includes("#0f7b3f"));
+  assert.equal(props.get("--accent-rgb"), "15, 123, 63");
+  const greenPalette = assertRealHexPalette("green");
+  for (const k of DERIVED) {
+    assert.notEqual(greenPalette[k], raloPalette[k], `đổi sang green phải làm đổi ${k}`);
+  }
   assert.equal(JSON.parse(store["zalo-look"]).accent, "green", "giữ nguyên khóa localStorage zalo-look");
 
   const blue = Look.set({ accent: "blue" });
   assert.equal(blue.accent, "blue");
   assert.equal(props.get("--accent"), "#0068ff");
-  assert.ok(props.get("--rail-bg").includes("#0068ff"));
-  assert.ok(props.get("--bubble-out").includes("#0068ff"));
+  assert.equal(props.get("--accent-rgb"), "0, 104, 255");
+  const bluePalette = assertRealHexPalette("blue");
+  for (const k of DERIVED) {
+    assert.notEqual(bluePalette[k], raloPalette[k], `đổi sang blue phải làm đổi ${k} so với ralo`);
+    assert.notEqual(bluePalette[k], greenPalette[k], `đổi sang blue phải làm đổi ${k} so với green`);
+  }
 
   Look.reset();
   assert.equal(Look.get().accent, "ralo");
   assert.equal(props.get("--accent"), "#CE422B");
+  assert.equal(props.get("--accent-rgb"), "206, 66, 43");
+  assert.deepEqual(assertRealHexPalette("reset"), raloPalette);
 
   const bad = Look.set({ accent: "mau-la-khong-ton-tai" });
   assert.equal(bad.accent, "ralo");
   assert.equal(props.get("--accent"), "#CE422B");
+  assert.equal(props.get("--accent-rgb"), "206, 66, 43");
+  assert.deepEqual(assertRealHexPalette("invalid"), raloPalette);
   assert.equal(Look.normalize({ accent: "khong-hop-le" }).accent, "ralo");
 });
 
@@ -319,26 +336,67 @@ test("LOOK: mọi màu nhấn trong OPTS.accent đạt tương phản WCAG AA >=
   }
 });
 
-test("CSS: không còn #0068ff / #005ae0 / 0,104,255 cứng; có biến Ralo, bóng phân tầng, thanh trái, chip & reduced-motion", () => {
+function extractBlocks(src, selectorRegex) {
+  const out = [];
+  const flags = selectorRegex.flags.includes("g") ? selectorRegex.flags : selectorRegex.flags + "g";
+  const re = new RegExp(selectorRegex.source, flags);
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    let idx = m.index + m[0].length;
+    let depth = 1;
+    while (idx < src.length && depth > 0) {
+      if (src[idx] === "{") depth++;
+      else if (src[idx] === "}") depth--;
+      idx++;
+    }
+    assert.equal(depth, 0, `khối CSS chưa đóng cho ${selectorRegex}`);
+    out.push(src.slice(m.index + m[0].length, idx - 1));
+  }
+  return out;
+}
+
+test("CSS: không còn #0068ff / #005ae0 / 0,104,255 cứng; có hex Safari 15 + @supports color-mix(), bóng phân tầng, thanh trái, chip & reduced-motion", () => {
   assert.equal(/#0068ff|#005ae0|#0054d1|#004bb5|0,\s*104,\s*255|0,\s*90,\s*224/i.test(cssSrc), false, "app.css không được còn màu xanh Zalo cứng");
 
-  const rootBlock = cssSrc.match(/:root\s*\{([^}]*)\}/)[1];
+  const rootBlock = extractBlocks(cssSrc, /(?:^|\n):root\s*\{/)[0];
+  assert.ok(rootBlock, "tìm thấy khối :root nền");
   assert.match(rootBlock, /--accent:\s*#CE422B/i);
-  assert.match(rootBlock, /--accent-soft:\s*color-mix\(/);
-  assert.match(rootBlock, /--rail-bg:\s*color-mix\(/);
-  assert.match(rootBlock, /--hdr-a:\s*color-mix\(/);
-  assert.match(rootBlock, /--hdr-b:\s*color-mix\(/);
-  assert.match(rootBlock, /--bubble-out:\s*color-mix\(/);
+  assert.match(rootBlock, /--accent-rgb:\s*206,\s*66,\s*43/);
+  for (const prop of ["--accent-soft", "--rail-bg", "--hdr-a", "--hdr-b", "--bubble-out"]) {
+    assert.match(rootBlock, new RegExp(`${prop}:\\s*#[0-9a-fA-F]{6}\\b`), `:root nền phải có hex dự phòng cho ${prop}`);
+  }
   assert.match(rootBlock, /--elev-1:/);
   assert.match(rootBlock, /--elev-2:/);
   assert.match(rootBlock, /--elev-3:/);
   assert.match(rootBlock, /--r:/);
   assert.match(rootBlock, /--accent-fg:/);
 
+  const supportsBody = extractBlocks(
+    cssSrc,
+    /@supports\s*\(\s*color:\s*color-mix\(in srgb,\s*red 50%,\s*blue\)\s*\)\s*\{/
+  ).join("\n");
+  assert.ok(supportsBody.length > 0, "app.css phải có khối @supports (color: color-mix(in srgb, red 50%, blue))");
+
+  const rootSupports = extractBlocks(supportsBody, /:root\s*\{/)[0];
+  assert.ok(rootSupports, "@supports phải có khối :root");
+  for (const prop of ["--accent-soft", "--rail-bg", "--hdr-a", "--hdr-b", "--bubble-out"]) {
+    assert.match(rootSupports, new RegExp(`${prop}:\\s*color-mix\\(`), `@supports :root phải nâng cấp ${prop} bằng color-mix()`);
+  }
+
   for (const theme of ["dark", "midnight", "amoled", "forest"]) {
-    const m = cssSrc.match(new RegExp(`:root\\[data-theme="${theme}"\\]\\s*\\{([^}]*)\\}`));
-    assert.ok(m, `có khối chủ đề tối ${theme}`);
-    assert.match(m[1], /--accent-fg:\s*color-mix\(/, `${theme} có --accent-fg sáng hơn cho nền tối`);
+    const baseMatch = extractBlocks(cssSrc, new RegExp(`(?:^|\\n):root\\[data-theme="${theme}"\\]\\s*\\{`))[0];
+    assert.ok(baseMatch, `có khối chủ đề tối nền ${theme}`);
+    const baseAccentFg = baseMatch.match(/--accent-fg:\s*(#[0-9a-fA-F]{6})\b/);
+    assert.ok(baseAccentFg, `${theme} ở rule nền phải có --accent-fg hex cho Safari 15`);
+    const baseAccent = baseMatch.match(/--accent:\s*(#[0-9a-fA-F]{6})\b/);
+    assert.ok(
+      lum(baseAccentFg[1]) > lum(baseAccent ? baseAccent[1] : "#CE422B"),
+      `${theme} --accent-fg (${baseAccentFg[1]}) ở rule nền phải sáng hơn --accent cho Safari 15`
+    );
+
+    const supMatch = extractBlocks(supportsBody, new RegExp(`:root\\[data-theme="${theme}"\\]\\s*\\{`))[0];
+    assert.ok(supMatch, `@supports có khối chủ đề tối ${theme}`);
+    assert.match(supMatch, /--accent-fg:\s*color-mix\(/, `@supports ${theme} có --accent-fg sáng hơn bằng color-mix()`);
   }
 
   assert.match(cssSrc, /\.rail-btn::before\s*\{/);

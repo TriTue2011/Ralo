@@ -943,3 +943,56 @@ async fn speaker_url_enforces_loopback_and_blocks_cloud_metadata() {
     assert!(media_on.control(305,&MediaCommand {action:"start".into(),target:"speaker".into(),settings:json!({"speaker_url":"http://127.0.0.1:9999/spk"})}).is_ok());
     media_on.stop(305).unwrap();
 }
+
+#[test]
+fn wrong_ssrc_and_wrong_srtp_key_increment_distinct_rx_failure_counters() {
+    let relay = fake();
+    let mut info = info(&relay, None);
+    let key_a = info.srtp_key.clone().unwrap();
+    info.local_session = Some(0x11111111);
+    info.peer_session = Some(0x22222222);
+    info.srtp_key = Some(key_a.clone());
+    let mut key_b = key_a.clone();
+    key_b[0] ^= 0xff;
+    let media = UdpMedia::new(config());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    media.start(306, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(306).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    phone(&relay, client, &info, true);
+    wait_until(|| media.snapshot(306).unwrap().counters["rx_total"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(media.snapshot(306).unwrap().counters["rtp_rx_ssrc_mismatch"], 0);
+    assert_eq!(media.snapshot(306).unwrap().counters["rtp_rx"], 0);
+
+    let mut crypto_a = Srtp::new(&key_a).unwrap();
+    let wrong_ssrc = wire::rtp(1, 320, 0x33333333, &[0xf8, 0xff, 0xfe], true, 0);
+    let mut wrong_ssrc_pkt = vec![4];
+    wrong_ssrc_pkt.extend(crypto_a.protect(&wrong_ssrc).unwrap());
+    relay.send_to(&wrong_ssrc_pkt, client).unwrap();
+    wait_until(|| media.snapshot(306).unwrap().counters["rtp_rx_ssrc_mismatch"] == 1);
+    assert_eq!(media.snapshot(306).unwrap().counters["rtp_rx"], 0);
+
+    let mut crypto_b = Srtp::new(&key_b).unwrap();
+    let bad_key_audio = wire::rtp(2, 640, 0x22222222, &[0xf8, 0xff, 0xfe], true, 0);
+    let mut bad_key_audio_pkt = vec![4];
+    bad_key_audio_pkt.extend(crypto_b.protect(&bad_key_audio).unwrap());
+    relay.send_to(&bad_key_audio_pkt, client).unwrap();
+    wait_until(|| media.snapshot(306).unwrap().counters["rtp_rx_srtp_fail"] == 1);
+    let counters = media.snapshot(306).unwrap().counters;
+    assert_eq!(counters["rtp_rx_dropped"], 1);
+    assert_eq!(counters["rtp_rx"], 0);
+
+    let bad_key_video = wire::video_rtp(1, 9000, 0x22222222, &[0x41, 1], true, true, 0);
+    let mut bad_key_video_pkt = vec![14];
+    bad_key_video_pkt.extend(crypto_b.protect(&bad_key_video).unwrap());
+    relay.send_to(&bad_key_video_pkt, client).unwrap();
+    wait_until(|| media.snapshot(306).unwrap().counters["video_bad"] == 1);
+    let counters = media.snapshot(306).unwrap().counters;
+    assert_eq!(counters["video_rx"], 0);
+    assert_eq!(counters["rtp_rx"], 0);
+
+    media.stop(306).unwrap();
+}

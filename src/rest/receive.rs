@@ -206,6 +206,7 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
         Ok(n) if (1..=1000).contains(&n)=>n,_=>return error(StatusCode::BAD_REQUEST,"count phai la so nguyen tu 1 den 1000"),
     };
     let offset=match params.get("offset").map_or(Ok(0),|v|v.parse::<usize>()) {Ok(n) if n<=1000000=>n,_=>return error(StatusCode::BAD_REQUEST,"offset_khong_hop_le")};
+    let mark_read = params.get("mark_read").map_or(offset == 0, |s| s.as_str() != "0" && s.as_str() != "false");
     let sync = params.get("sync").is_some_and(|s| s == "1" || s == "true");
     let before = params
         .get("before_global_msg_id")
@@ -263,7 +264,7 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
     let is_cloud_thread = kind == "user" && book.is_send2me(&id);
     database(receive.ingress.store.clone(),move |store|{
         let (mut messages,more)=store.history(&kind,&id,count,offset,None)?;
-        if !is_cloud_thread {
+        if !is_cloud_thread && mark_read {
             mark_read_and_publish(store,&events,&own,&kind,&id)?;
         }
         enrich_messages(&book,&own,&kind,&mut messages);
@@ -282,11 +283,12 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
 pub(super) async fn updates(State(app):State<Arc<App>>,headers:HeaderMap,Path(id):Path<String>,uri:Uri)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};let params=query(&uri);let kind=match thread_type(&params){Ok(k)=>k,Err(e)=>return e};
     let after=params.get("after").and_then(|v|v.parse::<f64>().ok()).filter(|n|n.is_finite()).unwrap_or(0.0);
+    let mark_read = params.get("mark_read").map_or(true, |s| s.as_str() != "0" && s.as_str() != "false");
     let book=receive.contacts.book();
     let own=receive.chat.own();
     let events=receive.ingress.events.clone();
     database(receive.ingress.store.clone(),move |store|{
-        let (mut messages,_)=store.history(&kind,&id,1000,0,Some(after))?;if !messages.is_empty(){mark_read_and_publish(store,&events,&own,&kind,&id)?;}
+        let (mut messages,_)=store.history(&kind,&id,1000,0,Some(after))?;if !messages.is_empty() && mark_read {mark_read_and_publish(store,&events,&own,&kind,&id)?;}
         enrich_messages(&book,&own,&kind,&mut messages);
         Ok(json!({"has_new":!messages.is_empty(),"messages":messages,"thread_id":id,"type":kind,"server_time":crate::auth::now()}))
     }).await
@@ -420,7 +422,8 @@ pub(super) async fn events(State(app):State<Arc<App>>,headers:HeaderMap,uri:Uri)
     let account=super::account_registry::query_account(&uri);
     let Some(subscription)=app.zalo.events.subscribe(account)else{return error(StatusCode::TOO_MANY_REQUESTS,"qua_nhieu_ket_noi");};
     let period=Duration::from_secs(15);
-    let heartbeat=tokio::time::interval_at(tokio::time::Instant::now()+period,period);
+    let mut heartbeat=tokio::time::interval_at(tokio::time::Instant::now()+period,period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let stream=futures_util::stream::unfold((subscription,true,heartbeat),|(subscription,initial,mut heartbeat)|async move{
         let event = if initial {
             Event::default().retry(Duration::from_secs(2))

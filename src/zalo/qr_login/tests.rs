@@ -252,3 +252,104 @@ async fn exhausted_minus_20_renewals_return_expired_without_emitting_scanned() {
     assert_eq!(scanned, 0);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn web_and_pc_device_ids_and_user_agents_are_distinct() {
+    let web_ua = ClientKind::Web.user_agent((30, 695));
+    assert_eq!(web_ua, WEB_USER_AGENT);
+    assert!(web_ua.contains("Mozilla/5.0"));
+    assert!(web_ua.contains("Chrome/"));
+    assert!(!web_ua.contains("zalo-pc"));
+    assert!(!web_ua.contains("ZaloPC"));
+
+    assert_eq!(ClientKind::Pc.user_agent((24, 697)), "ZaloPC-win32-24v697");
+    assert_eq!(ClientKind::Web.resolve_computer_name("DESKTOP-OLD", "WIN-PC"), "Web");
+    assert_eq!(ClientKind::Pc.resolve_computer_name("DESKTOP-OLD", "WIN-PC"), "DESKTOP-OLD");
+    assert_eq!(ClientKind::Pc.resolve_computer_name("", "WIN-PC"), "WIN-PC");
+    assert_eq!(ClientKind::Pc.resolve_computer_name("", ""), "ZaloPC");
+
+    let web_id = new_device_id_for(ClientKind::Web, (30, 695)).unwrap();
+    let pc_id = new_device_id_for(ClientKind::Pc, (24, 697)).unwrap();
+    assert_eq!(web_id.len(), 69);
+    assert_eq!(pc_id.len(), 69);
+    assert!(device_id_matches_client(&web_id, ClientKind::Web, (30, 695)));
+    assert!(!device_id_matches_client(&web_id, ClientKind::Pc, (24, 697)));
+    assert!(device_id_matches_client(&pc_id, ClientKind::Pc, (24, 697)));
+    assert!(!device_id_matches_client(&pc_id, ClientKind::Web, (30, 695)));
+
+    let legacy_id = format!(
+        "11111111-2222-4333-8444-555555555555-{}",
+        crypto::md5_hex("zalo-pc-qr/1.0")
+    );
+    assert!(!device_id_matches_client(&legacy_id, ClientKind::Web, (30, 695)));
+}
+
+#[tokio::test]
+async fn web_login_sends_web_ua_computer_name_imei_type_and_origin_on_every_step() {
+    fn assert_web_headers(headers: &HeaderMap) {
+        assert_eq!(headers[header::USER_AGENT], WEB_USER_AGENT);
+        assert_eq!(headers[header::ORIGIN], "https://chat.zalo.me");
+    }
+
+    fn assert_web_query(uri: &Uri, expected_imei: &str) -> std::collections::HashMap<String, String> {
+        let query = Url::parse(&format!("http://fixture.invalid{uri}"))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(query.get("type").map(String::as_str), Some("30"));
+        assert_eq!(query.get("client_version").map(String::as_str), Some("695"));
+        assert_eq!(query.get("computer_name").map(String::as_str), Some("Web"));
+        assert_eq!(query.get("imei").map(String::as_str), Some(expected_imei));
+        query
+    }
+
+    let web_id = new_device_id_for(ClientKind::Web, ClientKind::Web.identity()).unwrap();
+    let web_id_server = web_id.clone();
+    let web_id_reqqr = web_id.clone();
+    let web_id_info = web_id.clone();
+
+    let fake = FakeZalo::spawn(Router::new()
+        .route("/api/login/getServerInfo", get(move |headers: HeaderMap, uri: Uri| {
+            let expected_imei = web_id_server.clone();
+            async move {
+                assert_web_headers(&headers);
+                assert_web_query(&uri, &expected_imei);
+                response(json!({"setttings": {"authen": {"trusted_device": "{\"logo_qr\":1}"}}}))
+            }
+        }))
+        .route("/api/login/reqqr", get(move |headers: HeaderMap, uri: Uri| {
+            let expected_imei = web_id_reqqr.clone();
+            async move {
+                assert_web_headers(&headers);
+                let query = assert_web_query(&uri, &expected_imei);
+                assert_eq!(query.get("logged_uids").map(String::as_str), Some("[]"));
+                let base = format!("http://{}", headers[header::HOST].to_str().unwrap());
+                response(qr(&base, "/scan", "/confirm", 1, PNG))
+            }
+        }))
+        .route("/scan", get(|headers: HeaderMap| async move {
+            assert_web_headers(&headers);
+            response(json!({"display_name": "Fake account"}))
+        }))
+        .route("/confirm", get(|headers: HeaderMap| async move {
+            assert_web_headers(&headers);
+            response(grant())
+        }))
+        .route("/api/login/getLoginInfo", get(move |headers: HeaderMap, uri: Uri| {
+            let expected_imei = web_id_info.clone();
+            async move {
+                assert_web_headers(&headers);
+                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-cookie");
+                assert_web_query(&uri, &expected_imei);
+                response(json!({"zpw_enk": "fake-aes"}))
+            }
+        }))).await;
+
+    let mut login_options = options(ClientKind::Web);
+    login_options.device_id = web_id;
+    login_options.computer = WEB_COMPUTER_NAME.into();
+    let result = login(&ZaloEndpoints::loopback(fake.addr), login_options, |_| {}).await.unwrap();
+    assert_eq!(result.grant, grant());
+    assert_eq!(result.config["zpw_enk"], "fake-aes");
+}

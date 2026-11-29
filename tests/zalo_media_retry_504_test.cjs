@@ -300,7 +300,7 @@ function createSandbox(opts = {}) {
   const sandbox = {
     console, Math, Date, JSON, Object, Array, Map, Set, WeakMap, RegExp, Number, String, Boolean,
     Promise, Error, TypeError, parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
-    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    setTimeout: opts.setTimeout || (() => 1), clearTimeout: opts.clearTimeout || (() => {}), setInterval: () => 1, clearInterval: () => {},
     innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1,
     addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
@@ -761,4 +761,218 @@ test("9. api() and apiForm() HTTP 504 handling with JSON { error: 'het gio tai t
   const r4 = await hook.apiForm("/api/upload", {});
   assert.equal(r4.status, 504);
   assert.equal(r4.error, "Máy chủ Zalo chậm, thử lại");
+});
+
+const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+
+test("10. Photo /api/file/view returning 503 on HEAD probe hides img, shows 'Ảnh đang xử lý…', then recovers to 200 with _r=2", async () => {
+  let probeCount = 0;
+  const timers = [];
+  let nextTimerId = 1;
+  const clearedIds = new Set();
+
+  const { hook, document } = createSandbox({
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.push({ id, fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => { clearedIds.add(id); },
+    fetch: async (url, init) => {
+      if (String(url).includes("/api/file/view") && init && init.method === "HEAD") {
+        probeCount += 1;
+        if (probeCount === 1) {
+          return {
+            ok: false,
+            status: 503,
+            headers: { get: (k) => (k.toLowerCase() === "retry-after" ? "2" : "") },
+            json: async () => ({ code: "media_processing" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "image/jpeg" : "") },
+          json: async () => ({}),
+        };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+    },
+  });
+
+  hook.S.uid = ACCOUNT;
+  hook.S.cur = GROUP_A;
+
+  const m = hook.normMsg({
+    id: "photo-503-recover",
+    kind: "photo",
+    file_url: "https://photo.zdn.vn/proc.jpg",
+  }, GROUP_A);
+
+  const a = hook.bubbleBody(m);
+  const box = document.createElement("div");
+  box.append(a);
+  const img = a.querySelector("img");
+  const initialSrc = img.getAttribute("src");
+
+  // Error #1 -> _r=1
+  img.dispatchEvent({ type: "error", bubbles: false });
+  assert.equal(img.getAttribute("src"), `${initialSrc}&_r=1`);
+
+  // Error #2 -> .media-retry + HEAD probe
+  img.dispatchEvent({ type: "error", bubbles: false });
+  await flushMicrotasks();
+
+  assert.equal(probeCount, 1);
+  assert.equal(img.hidden, true);
+  const notice = box.querySelector("div.media-retry");
+  assert.ok(notice);
+  assert.equal(notice.classList.contains("media-processing"), true);
+  assert.equal(notice.querySelector(".media-retry-text").textContent, "Ảnh đang xử lý…");
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 2000);
+  assert.equal(clearedIds.has(timers[0].id), false);
+
+  // Scheduled timer fires -> HEAD probe gets 200 image/jpeg -> restores img and reloads _r=2
+  timers[0].fn();
+  await flushMicrotasks();
+
+  assert.equal(probeCount, 2);
+  assert.equal(img.hidden, false);
+  assert.equal(img.getAttribute("src"), `${initialSrc}&_r=2`);
+  img.dispatchEvent({ type: "load", bubbles: false });
+  assert.equal(box.querySelector("div.media-retry"), null);
+});
+
+test("11. Photo /api/file/view returning 503 forever bounds retries to 4, shows 'Ảnh đang xử lý', 'Thử lại' resets, and thread switch cancels pending timer", async () => {
+  let probeCount = 0;
+  const timers = [];
+  let nextTimerId = 1;
+  const clearedIds = new Set();
+
+  const { hook, document } = createSandbox({
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.push({ id, fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => { clearedIds.add(id); },
+    fetch: async (url, init) => {
+      if (String(url).includes("/api/file/view") && init && init.method === "HEAD") {
+        probeCount += 1;
+        return {
+          ok: false,
+          status: 503,
+          headers: { get: (k) => (k.toLowerCase() === "retry-after" ? "1" : "") },
+          json: async () => ({ code: "media_processing" }),
+        };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+    },
+  });
+
+  hook.S.uid = ACCOUNT;
+  hook.S.cur = GROUP_A;
+
+  const m = hook.normMsg({
+    id: "photo-503-forever",
+    kind: "photo",
+    file_url: "https://photo.zdn.vn/forever.jpg",
+  }, GROUP_A);
+
+  const a = hook.bubbleBody(m);
+  const box = document.createElement("div");
+  box.append(a);
+  const img = a.querySelector("img");
+  const initialSrc = img.getAttribute("src");
+
+  img.dispatchEvent({ type: "error", bubbles: false });
+  img.dispatchEvent({ type: "error", bubbles: false });
+  await flushMicrotasks();
+
+  assert.equal(probeCount, 1);
+  assert.equal(timers.length, 1);
+
+  for (let i = 0; i < 4; i++) {
+    const t = timers[i];
+    assert.ok(t, `expected scheduled retry #${i + 1}`);
+    t.fn();
+    await flushMicrotasks();
+  }
+
+  // Bounded at 4 scheduled retries (1 initial probe + 4 timer probes = 5 HEAD requests)
+  assert.equal(probeCount, 5);
+  assert.equal(timers.length, 4);
+  assert.equal(img.hidden, true);
+  const notice = box.querySelector("div.media-retry");
+  assert.ok(notice);
+  assert.equal(notice.querySelector(".media-retry-text").textContent, "Ảnh đang xử lý");
+
+  // Manual click on "Thử lại" restores img and increments _r
+  const btn = notice.querySelector("button.media-retry-btn");
+  btn.click();
+  assert.equal(img.hidden, false);
+  assert.equal(box.querySelector("div.media-retry"), null);
+  assert.equal(img.getAttribute("src"), `${initialSrc}&_r=2`);
+
+  // Error again schedules a timer; switching thread cancels/aborts pending retry
+  img.dispatchEvent({ type: "error", bubbles: false });
+  await flushMicrotasks();
+  assert.equal(timers.length, 5);
+  const pendingTimer = timers[4];
+  const probesBeforeSwitch = probeCount;
+  hook.S.cur = GROUP_B;
+  pendingTimer.fn();
+  await flushMicrotasks();
+  assert.equal(probeCount, probesBeforeSwitch);
+  assert.equal(timers.length, 5);
+});
+
+test("12. redownload() and saveToDevice() on 503 media_processing show 'Ảnh đang xử lý' toast; generic 503 preserves original error", async () => {
+  let mode = "media_processing";
+  const { hook, getEl } = createSandbox({
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.includes("/api/file/redownload") || s.includes("/api/file/view")) {
+        return {
+          ok: false,
+          status: 503,
+          json: async () => (mode === "media_processing" ? { code: "media_processing", error: "anh dang xu ly" } : { error: "kho_nhan_tin_chua_san_sang" }),
+        };
+      }
+      if (s.includes("/api/generic503")) {
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({ error: "kho_nhan_tin_chua_san_sang" }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  hook.S.uid = ACCOUNT;
+  hook.S.cur = GROUP_A;
+  hook.S.desktop = "macos";
+
+  const m = hook.normMsg({
+    id: "photo-503-dl",
+    kind: "photo",
+    file_name: "pic.jpg",
+    file_url: "https://photo.zdn.vn/pic.jpg",
+  }, GROUP_A);
+
+  await hook.redownload(m);
+  const toastEl = getEl("toast");
+  assert.equal(toastEl.hidden, false);
+  assert.match(toastEl.textContent, /Ảnh đang xử lý/);
+
+  toastEl.textContent = "";
+  toastEl.hidden = true;
+  await hook.saveToDevice(m);
+  assert.equal(toastEl.hidden, false);
+  assert.equal(toastEl.textContent, "Ảnh đang xử lý");
+
+  const generic = await hook.api("/api/generic503", "GET");
+  assert.equal(generic.error, "kho_nhan_tin_chua_san_sang");
 });

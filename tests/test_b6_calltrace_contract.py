@@ -93,6 +93,7 @@ SAFE_REASONS = {
     "no_incoming_call",
     "no_live_call",
     "group_call_unsupported",
+    "upgrade_video_unsupported",
     "thieu_relay_info",
     "thieu_phien_media",
     "khong_chon_duoc_relay",

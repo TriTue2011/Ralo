@@ -62,6 +62,7 @@ const ICONS = {
   cloud_folder: '<path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h3.8l1.6 1.8h7.6a2 2 0 0 1 2 2v8.2a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path class="fill" d="M9.6 15.2h5a2.1 2.1 0 0 0 .3-4.2 2.9 2.9 0 0 0-5.4-.6 2.2 2.2 0 0 0 .1 4.8z"/>',
   bot: '<path d="M12 3v2.5"/><circle cx="12" cy="2.5" r="1"/><rect x="5" y="6" width="14" height="11" rx="3.5"/><path d="M3.5 10.5v2.5M20.5 10.5v2.5"/><circle class="fill" cx="9.2" cy="11" r="1.2"/><circle class="fill" cx="14.8" cy="11" r="1.2"/><path d="M9 14.3h6"/>',
   verified: '<path d="M6.5 12.5 10.2 16.2 17.8 8.4" stroke-width="2.6"/>',
+  arrow_down: '<path d="M12 5v13M6 12l6 6 6-6"/>',
 };
 function svg(name) {
   const s = document.createElementNS(NS, "svg");
@@ -96,6 +97,7 @@ async function parseApiJson(r) {
   try {
     const data = await r.json();
     if (r.status === 504) return Object.assign({}, data && typeof data === "object" ? data : null, { error: MEDIA_SLOW_MSG, status: 504 });
+    if (r.status === 503 && data && data.code === "media_processing") return Object.assign({}, data, { error: MEDIA_PROCESSING_MSG, status: 503 });
     return data;
   } catch (e) {
     return { error: r.status === 504 ? MEDIA_SLOW_MSG : ("HTTP " + r.status), status: r.status };
@@ -172,6 +174,7 @@ const S = {
   conv: {}, convReady: false, sse: false, sseSeen: 0,
   filter: { chats: "all", contacts: "friends", calls: "all" }, kind: "all", cmenu: "friends", csort: "az", cfilter: "all",
   cur: null, msgs: [], files: {}, lastTime: 0, pollT: null, stick: true, info: false,
+  unreadNewIds: [], unreadNewSet: new Set(), seenInflight: false,
   infoMediaTab: "media", infoMediaAll: false,
   hasMore: false, nextOffset: 0, loadingMore: false, chatSearch: { open: false, q: "", matches: [], idx: -1 },
   groupPins: null, pinExpanded: false,
@@ -487,6 +490,7 @@ function setTab(tab) {
   if (tab === "settings") renderSettings();
   if (tab === "watch") renderWatch();
   syncInfo();
+  if (tab === "chats" && S.cur) onVisibilityOrFocus();
 }
 function showPane(id) { document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === id)); }
 function revokeMsgUrls(list) {
@@ -495,7 +499,7 @@ function revokeMsgUrls(list) {
 }
 function toList() {
   $("app").dataset.pane = "list";
-  if (S.tab === "chats") { revokeMsgUrls(S.msgs); S.cur = null; S.msgs = []; cancelRecord(); stopPoll(); history.replaceState(null, "", location.pathname); showPane("pane-empty"); renderList(); syncInfo(); }
+  if (S.tab === "chats") { revokeMsgUrls(S.msgs); S.cur = null; S.msgs = []; if (typeof resetScrollDownState === "function") resetScrollDownState(); cancelRecord(); stopPoll(); history.replaceState(null, "", location.pathname); showPane("pane-empty"); renderList(); syncInfo(); }
 }
 
 // ---- danh sách bên trái ----------------------------------------------------------------
@@ -698,6 +702,137 @@ function syncChatHeadShadow() {
   const box = $("msgs"), head = document.querySelector("#pane-chat .head");
   if (box && head && head.classList) head.classList.toggle("scrolled", (box.scrollTop || 0) > 4);
 }
+const NEAR_BOTTOM_PX = 90;
+let scrollDownSettleT = null;
+function isTabActive() {
+  if (typeof document === "undefined") return true;
+  if (document.hidden) return false;
+  if (typeof document.visibilityState === "string" && document.visibilityState !== "visible") return false;
+  if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
+  return true;
+}
+function isChatPaneVisible() {
+  if (!S.cur) return false;
+  if (S.tab && S.tab !== "chats") return false;
+  const app = $("app");
+  if (root && root.dataset && root.dataset.bp === "phone" && app && app.dataset && app.dataset.pane === "list") return false;
+  return true;
+}
+function distanceFromBottom(box) {
+  if (!box) return 0;
+  return Math.max(0, (Number(box.scrollHeight) || 0) - (Number(box.scrollTop) || 0) - (Number(box.clientHeight) || 0));
+}
+function isNearBottom(box) {
+  if (!box) return true;
+  return distanceFromBottom(box) < NEAR_BOTTOM_PX;
+}
+function isLatestInViewport(box) {
+  if (!box || !isNearBottom(box)) return false;
+  if (typeof box.getBoundingClientRect === "function" && typeof box.querySelectorAll === "function") {
+    const br = box.getBoundingClientRect();
+    if (br && br.height > 0) {
+      const msgs = box.querySelectorAll(".msg[data-msg-id]");
+      const allMsgs = (msgs && msgs.length) ? msgs : box.querySelectorAll(".msg");
+      const last = allMsgs && allMsgs.length ? allMsgs[allMsgs.length - 1] : null;
+      if (last && typeof last.getBoundingClientRect === "function") {
+        const mr = last.getBoundingClientRect();
+        if (mr && mr.height > 0) {
+          if (!(mr.top < br.bottom + 8 && mr.bottom > br.top && mr.bottom <= br.bottom + NEAR_BOTTOM_PX)) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+function isActivelyViewingBottom(box) {
+  return isChatPaneVisible() && isTabActive() && isLatestInViewport(box || $("msgs"));
+}
+function queueUnreadNewMsg(msg) {
+  if (!msg) return false;
+  const id = String(msg._id || msg.id || msg.client_id || "");
+  const senderId = String(msg.sender_id || "");
+  if (!id || id === "me" || msg._out || (S.uid && senderId === String(S.uid)) || senderId === "me") return false;
+  if (!Array.isArray(S.unreadNewIds)) S.unreadNewIds = [];
+  if (!(S.unreadNewSet instanceof Set)) S.unreadNewSet = new Set(S.unreadNewIds);
+  if (S.unreadNewSet.has(id)) return false;
+  S.unreadNewSet.add(id);
+  S.unreadNewIds.push(id);
+  return true;
+}
+function syncScrollDownBtn() {
+  const btn = $("btn-scroll-bottom"), badge = $("scroll-down-badge"), box = $("msgs");
+  if (!btn) return;
+  const count = Array.isArray(S.unreadNewIds) ? S.unreadNewIds.length : 0;
+  const dist = distanceFromBottom(box);
+  const ch = box ? (Number(box.clientHeight) || 0) : 0;
+  const oneScreen = ch > 0 ? ch : 360;
+  const show = Boolean(S.cur) && !isNearBottom(box) && (dist > oneScreen || count > 0);
+  btn.hidden = !show;
+  if (btn.classList && btn.classList.toggle) btn.classList.toggle("has-new", count > 0);
+  const labelCount = count > 99 ? "99+" : String(count);
+  if (badge) { badge.hidden = count <= 0; badge.textContent = count > 0 ? labelCount : ""; }
+  const title = count > 0 ? ("Xuống tin mới nhất (" + labelCount + " tin mới)") : "Xuống tin mới nhất";
+  if (btn.setAttribute) btn.setAttribute("aria-label", title);
+  btn.title = title;
+}
+function clearUnreadNewBadge() {
+  S.unreadNewIds = [];
+  if (S.unreadNewSet) S.unreadNewSet.clear();
+  else S.unreadNewSet = new Set();
+  syncScrollDownBtn();
+}
+function resetScrollDownState() {
+  if (scrollDownSettleT) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
+  S.seenInflight = false;
+  clearUnreadNewBadge();
+}
+function flushPendingSeen() {
+  if (!S.cur || S.seenInflight || !isActivelyViewingBottom($("msgs"))) return;
+  const cur = S.cur, key = rowKey(cur), c = S.conv[key];
+  let sendIds = Array.isArray(S.unreadNewIds) ? S.unreadNewIds.filter((x) => x && x !== "me") : [];
+  if (!sendIds.length && c && c.unread > 0) {
+    const n = Math.min(50, Math.max(1, c.unread));
+    sendIds = (S.msgs || []).filter((m) => m && !m._out && m.id && m.id !== "me").slice(-n).map((m) => String(m.id));
+  }
+  if (!sendIds.length && !(c && c.unread > 0)) return;
+  S.unreadNewIds = [];
+  if (S.unreadNewSet) S.unreadNewSet.clear();
+  if (c && c.unread) c.unread = 0;
+  renderBadges(); if (S.tab === "chats") renderList(); if (S.tab === "watch") renderWatch(); syncScrollDownBtn();
+  if (!sendIds.length) return;
+  S.seenInflight = true;
+  const tt = cur.type === "group" ? "group" : "user";
+  api("/api/thread/" + encodeURIComponent(cur.id) + "/seen", "POST", { type: tt, msg_ids: sendIds }).catch(() => {}).finally(() => {
+    S.seenInflight = false;
+    if (S.cur === cur && Array.isArray(S.unreadNewIds) && S.unreadNewIds.length && isActivelyViewingBottom($("msgs"))) flushPendingSeen();
+  });
+}
+function scrollToBottom(opts) {
+  const box = $("msgs"); if (!box) return;
+  if (scrollDownSettleT) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
+  const reduceMotion = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const useSmooth = !(opts && opts.instant) && !reduceMotion && typeof box.scrollTo === "function";
+  if (useSmooth) box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+  else box.scrollTop = box.scrollHeight;
+  if (isNearBottom(box)) { syncChatHeadShadow(); syncScrollDownBtn(); flushPendingSeen(); return; }
+  const targetCur = S.cur;
+  scrollDownSettleT = setTimeout(() => {
+    scrollDownSettleT = null;
+    if (S.cur !== targetCur) return;
+    syncChatHeadShadow(); syncScrollDownBtn();
+    if (isActivelyViewingBottom(box)) flushPendingSeen();
+  }, 450);
+}
+function onMsgsScroll() {
+  if (scrollDownSettleT && isNearBottom($("msgs"))) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
+  syncChatHeadShadow(); syncScrollDownBtn();
+  if (isActivelyViewingBottom($("msgs"))) flushPendingSeen();
+}
+function onVisibilityOrFocus() {
+  if (!S.cur) return;
+  syncScrollDownBtn();
+  if (isActivelyViewingBottom($("msgs"))) flushPendingSeen();
+}
 function threadKindLabel(row) {
   if (row.type === "group") {
     const count = row.member_count || memberRows(row).length;
@@ -714,6 +849,7 @@ function openThread(row) {
   if (S.tab !== "chats") setTab("chats");
   revokeMsgUrls(S.msgs);
   S.cur = row; S.msgs = []; S.files = {}; S.lastTime = 0; S.stick = true; S.infoPage = false; S.infoSub = null; S.info = false;     // bảng Thông tin LUÔN ẩn: chỉ mở khi bấm nút «Thông tin» hoặc bấm vào ảnh/tên ở đầu khung chat
+  resetScrollDownState();
   S.infoMediaTab = "media"; S.infoMediaAll = false; closeLightbox();
   S.hasMore = false; S.nextOffset = 0; S.loadingMore = false; closeChatSearch(true);
   S.groupPins = null; S.pinExpanded = false;
@@ -728,7 +864,7 @@ function openThread(row) {
   setNotice(""); clearComposer(); autosize(); setReply(null); S.mentions = []; S.pending = []; renderTray(); updateSendButtons();
   const qm = $("quick-msgs"); if (qm) qm.hidden = true;
   history.replaceState(null, "", "#/" + row.type + "/" + encodeURIComponent(row.id));
-  const c = S.conv[rowKey(row)]; if (c) c.unread = 0;
+  const c = S.conv[rowKey(row)]; if (c && isTabActive()) c.unread = 0;
   renderBadges(); renderList(); renderMsgs(); syncChatHeadShadow(); syncInfo(); syncCallButtons();
   if (row.type === "group") loadGroupPins(row);
   else hidePinBar();
@@ -1198,19 +1334,33 @@ function mergeMsgs(list, thread) {
 async function loadHistory() {
   const cur = S.cur; if (!cur) return;
   const tt = cur.type === "group" ? "group" : "user";
-  const d = await api("/api/thread/" + encodeURIComponent(cur.id) + "/history?type=" + tt + "&count=50");
+  const canReadAtStart = isTabActive() && (S.stick || isNearBottom($("msgs")));
+  const d = await api("/api/thread/" + encodeURIComponent(cur.id) + "/history?type=" + tt + "&count=50" + (canReadAtStart ? "" : "&mark_read=0"));
   if (S.cur !== cur) return;
   if (d.error) return setNotice("Lỗi tải lịch sử: " + d.error, true);
   setNotice("");      // KHÔNG hiện dòng «Lịch sử 1-1 chỉ có từ khi app bắt đầu lưu…» (chủ máy bỏ 14/11); giới hạn này nêu trong README. API vẫn trả `notice`.
   await loadFiles(); await loadReactions();
   if (S.cur !== cur) return;
+  const hadExisting = S.msgs.length > 0;
+  const prevIds = hadExisting ? new Set(S.msgs.map((m) => m._id).filter(Boolean)) : null;
   mergeMsgs(d.messages || [], cur);
   S.hasMore = Boolean(d.has_more);
   S.nextOffset = Number(d.next_offset != null ? d.next_offset : (d.messages || []).length);
   renderMsgs();
   syncChatSearchUi();
-  const ids = (d.messages || []).map((m) => m.id).filter((x) => x && x !== "me");
-  if (ids.length) api("/api/thread/" + encodeURIComponent(cur.id) + "/seen", "POST", { type: tt, msg_ids: ids }).catch(() => {});
+  if (isActivelyViewingBottom($("msgs"))) {
+    const ids = (d.messages || []).map((m) => m.id).filter((x) => x && x !== "me");
+    if (ids.length) api("/api/thread/" + encodeURIComponent(cur.id) + "/seen", "POST", { type: tt, msg_ids: ids }).catch(() => {});
+    clearUnreadNewBadge();
+  } else {
+    if (hadExisting) {
+      for (const raw of d.messages || []) {
+        const nm = normMsg(raw, cur);
+        if (!nm._out && (!prevIds || !prevIds.has(nm._id))) queueUnreadNewMsg(nm);
+      }
+    }
+    syncScrollDownBtn();
+  }
 }
 async function loadMoreHistory() {
   if (!S.cur || S.loadingMore || !S.hasMore) return;
@@ -1228,6 +1378,7 @@ async function loadMoreHistory() {
     S.stick = false;
     renderMsgs();
     if (box) box.scrollTop = Math.max(0, box.scrollHeight - prevH + prevTop);
+    syncChatHeadShadow(); syncScrollDownBtn();
     if (S.chatSearch.open && S.chatSearch.q.trim()) runChatSearch(true);
     else syncChatSearchUi();
   } finally {
@@ -1242,7 +1393,7 @@ async function syncCloudHistory(row, older) {
   const cur = row || S.cur;
   if (!cur || rowTypeOf(cur) === "group" || S.syncingCloud) return;
   const tt = rowTypeOf(cur) === "group" ? "group" : "user";
-  let url = "/api/thread/" + encodeURIComponent(rowIdOf(cur)) + "/history?type=" + tt + "&count=50&sync=1";
+  let url = "/api/thread/" + encodeURIComponent(rowIdOf(cur)) + "/history?type=" + tt + "&count=50&sync=1" + (older ? "&mark_read=0" : "");
   if (older && S.msgs.length) {
     let oldest = "";
     for (const m of S.msgs) {
@@ -1282,6 +1433,7 @@ async function syncCloudHistory(row, older) {
     renderMsgs();
     needsRender = false;
     if (older && box) box.scrollTop = Math.max(0, box.scrollHeight - prevH + prevTop);
+    syncChatHeadShadow(); syncScrollDownBtn();
     if (incoming.length > 0) {
       loadFiles();
       loadReactions();
@@ -1411,11 +1563,30 @@ function startPoll() {   // lưới an toàn: SSE lo việc tức thì, vòng n�
   S.pollT = setInterval(async () => {
     if (!S.cur || document.hidden || (S.sse && Date.now() - S.sseSeen <= 20000)) return;
     const cur = S.cur, tt = cur.type === "group" ? "group" : "user";
+    const box = typeof $ === "function" ? $("msgs") : null;
+    const canReadNow = typeof isActivelyViewingBottom === "function" ? isActivelyViewingBottom(box) : !document.hidden;
     try {
-      const d = await api("/api/thread/" + encodeURIComponent(cur.id) + "/updates?type=" + tt + "&after=" + Math.max(0, S.lastTime - 1));
+      const d = await api("/api/thread/" + encodeURIComponent(cur.id) + "/updates?type=" + tt + "&after=" + Math.max(0, S.lastTime - 1) + (canReadNow ? "" : "&mark_read=0"));
       if (S.cur !== cur || d.error || !(d.messages || []).length) return;
-      const before = S.msgs.length; mergeMsgs(d.messages, cur);
-      if (S.msgs.length !== before) { await loadFiles(); if (S.cur === cur) renderMsgs(); }
+      const before = S.msgs.length;
+      const prevIds = new Set(S.msgs.map((m) => m._id).filter(Boolean));
+      mergeMsgs(d.messages, cur);
+      if (S.msgs.length !== before) {
+        if (!canReadNow) {
+          for (const m of d.messages) {
+            const nm = typeof normMsg === "function" ? normMsg(m, cur) : m;
+            if (nm && !nm._out && !prevIds.has(nm._id)) {
+              if (typeof queueUnreadNewMsg === "function") queueUnreadNewMsg(nm);
+              if (typeof touchConv === "function") touchConv(tt, cur.id, m, { open: false });
+            }
+          }
+          if (typeof renderBadges === "function") renderBadges();
+          if (S.tab === "chats" && typeof renderList === "function") renderList();
+          if (S.tab === "watch" && typeof renderWatch === "function") renderWatch();
+        }
+        await loadFiles();
+        if (S.cur === cur) renderMsgs();
+      }
     } catch (e) { /* tick sau */ }
   }, 3000);
 }
@@ -1429,6 +1600,31 @@ const localSrc = (m) => { const rec = fileRecOf(m); return (m && m.localUrl) || 
 const mediaSrc = (m) => { const rec = fileRecOf(m); return rec && rec.status === "downloaded" ? downloadUrl(m) : ((m && m.localUrl) || (m && safeUrl(m.file_url) && msgHasThread(m) && m._id ? viewUrl(m) : "")); };
 function photoSrc(m) { const rec = fileRecOf(m); return (m && m.localUrl) || (rec && rec.status === "downloaded" ? downloadUrl(m) : (m && safeUrl(m.file_url) && msgHasThread(m) && m._id ? viewUrl(m) : "")); }
 const MEDIA_SLOW_MSG = "Máy chủ Zalo chậm, thử lại";
+const MEDIA_PROCESSING_MSG = "Ảnh đang xử lý";
+const MEDIA_TEMP_MAX_RETRIES = 4;
+function isTempMediaStatus(status) { return status === 503 || status === 429; }
+function parseRetryAfterMs(res, attemptIdx) {
+  let base = 2000;
+  const raw = res && res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : "";
+  const secs = Number(String(raw || "").trim());
+  if (Number.isFinite(secs) && secs > 0) base = Math.round(secs * 1000);
+  const scaled = base * Math.max(1, (attemptIdx || 0) + 1);
+  return Math.max(1000, Math.min(10000, scaled));
+}
+function probeTempMediaView(probeUrl, opts) {
+  return fetch(probeUrl, { method: "HEAD" }).then((res) => {
+    if (!opts.isActive()) return;
+    const ct = res && res.headers && typeof res.headers.get === "function" ? String(res.headers.get("content-type") || "") : "";
+    const isReady = Boolean(res && res.ok && (opts.retries > 0 || /^image\//i.test(ct)));
+    if (isReady) {
+      opts.onReady();
+      return;
+    }
+    if (res && isTempMediaStatus(res.status)) {
+      opts.onProcessing(res);
+    }
+  }).catch(() => {});
+}
 function retryViewUrl(url, attempt) {
   const s = String(url || "");
   if (s.indexOf("/api/file/view") < 0) return url;
@@ -1446,9 +1642,58 @@ function attachMediaViewRetry(el, m, opts) {
   const fallbackUrl = (opts && opts.fallbackUrl) || "";
   const hostEl = (opts && opts.hostEl) || null;
   let autoRetried = false, attempt = 0, fallbackUsed = false, notice = null;
+  let tempRetries = 0, tempTimer = null, probing = false;
+  const clearTempTimer = () => {
+    if (tempTimer !== null) {
+      clearTimeout(tempTimer);
+      tempTimer = null;
+    }
+  };
+  const restoreEl = () => { el.hidden = false; };
+  const setNoticeText = (text, isProcessing) => {
+    if (!notice) return;
+    const textEl = notice.querySelector && notice.querySelector(".media-retry-text");
+    if (textEl) textEl.textContent = text;
+    if (notice.classList && typeof notice.classList.toggle === "function") {
+      notice.classList.toggle("media-processing", Boolean(isProcessing));
+    }
+  };
   const clearNotice = () => {
     if (notice && notice.remove) notice.remove();
     notice = null;
+  };
+  const probeTempStatus = () => {
+    if (isVideo || typeof fetch !== "function" || probing || !msgThreadIsCur(m) || !notice) return;
+    probing = true;
+    probeTempMediaView(retryViewUrl(baseSrc, attempt + 1), {
+      retries: tempRetries,
+      isActive: () => msgThreadIsCur(m) && Boolean(notice),
+      onReady: () => {
+        clearTempTimer();
+        restoreEl();
+        clearNotice();
+        attempt += 1;
+        el.src = retryViewUrl(baseSrc, attempt);
+      },
+      onProcessing: (res) => {
+        el.hidden = true;
+        if (tempRetries < MEDIA_TEMP_MAX_RETRIES) {
+          setNoticeText(MEDIA_PROCESSING_MSG + "…", true);
+          const delay = parseRetryAfterMs(res, tempRetries);
+          tempRetries += 1;
+          clearTempTimer();
+          tempTimer = setTimeout(() => {
+            tempTimer = null;
+            if (!msgThreadIsCur(m) || !notice) return;
+            probeTempStatus();
+          }, delay);
+        } else {
+          setNoticeText(MEDIA_PROCESSING_MSG, true);
+        }
+      },
+    }).finally(() => {
+      probing = false;
+    });
   };
   const showSlowNotice = () => {
     if (notice) return;
@@ -1475,6 +1720,10 @@ function attachMediaViewRetry(el, m, opts) {
           if (e && e.preventDefault) e.preventDefault();
           if (e && e.stopPropagation) e.stopPropagation();
           if (!msgThreadIsCur(m)) return;
+          clearTempTimer();
+          probing = false;
+          tempRetries = 0;
+          restoreEl();
           clearNotice();
           attempt += 1;
           el.src = retryViewUrl(baseSrc, attempt);
@@ -1484,12 +1733,19 @@ function attachMediaViewRetry(el, m, opts) {
     if (hostEl) hostEl.append(notice);
     else if (el.parentNode && el.parentNode.tagName === "A") el.parentNode.parentNode.insertBefore(notice, el.parentNode.nextSibling);
     else el.parentNode.append(notice);
+    if (!isVideo) probeTempStatus();
+  };
+  const onMediaReady = () => {
+    clearTempTimer();
+    probing = false;
+    restoreEl();
+    clearNotice();
   };
   if (isVideo) {
-    el.addEventListener("loadedmetadata", clearNotice);
-    el.addEventListener("canplay", clearNotice);
+    el.addEventListener("loadedmetadata", onMediaReady);
+    el.addEventListener("canplay", onMediaReady);
   } else {
-    el.addEventListener("load", clearNotice);
+    el.addEventListener("load", onMediaReady);
   }
   el.addEventListener("error", () => {
     if (!msgThreadIsCur(m)) return;
@@ -1943,6 +2199,7 @@ function linkify(text, mentions) {
 // ---- Lightbox xem ảnh trong app ---------------------------------------------------------------
 let _lbKeyHandler = null;
 let _lbEl = null;
+let _lbCleanup = null;
 function safeMediaHref(u) {
   const s = String(u || "").trim();
   if (!s) return "";
@@ -1971,6 +2228,11 @@ function collectThreadPhotos(msgs) {
   return out;
 }
 function closeLightbox() {
+  if (_lbCleanup) {
+    const fn = _lbCleanup;
+    _lbCleanup = null;
+    fn();
+  }
   if (_lbKeyHandler) {
     document.removeEventListener("keydown", _lbKeyHandler);
     _lbKeyHandler = null;
@@ -1987,6 +2249,18 @@ function openLightbox(items, startIndex) {
   let zoom = 1;
   let triedThumb = false;
   let retriedView = false;
+  let lbTempTimer = null, lbTempRetries = 0, lbProbing = false, lbActive = true;
+  const clearLbTemp = () => {
+    if (lbTempTimer !== null) {
+      clearTimeout(lbTempTimer);
+      lbTempTimer = null;
+    }
+    lbProbing = false;
+  };
+  _lbCleanup = () => {
+    lbActive = false;
+    clearLbTemp();
+  };
 
   const metaEl = h("span", { class: "lb-who" });
   const countEl = h("span", { class: "lb-count" });
@@ -2002,9 +2276,49 @@ function openLightbox(items, startIndex) {
     h("div", { class: "lb-acts" }, zOutBtn, zResetBtn, zInBtn, dlLink, openLink, closeBtn));
 
   const img = h("img", { class: "lb-img", referrerpolicy: "no-referrer" });
+  const probeLbTemp = (cur, targetIdx) => {
+    if (!lbActive || _lbEl !== dlg || idx !== targetIdx || lbProbing) return;
+    if (!cur || !cur.src || cur.src.indexOf("/api/file/view") < 0 || typeof fetch !== "function") return;
+    lbProbing = true;
+    probeTempMediaView(retryViewUrl(cur.src, lbTempRetries + 2), {
+      retries: lbTempRetries,
+      isActive: () => lbActive && _lbEl === dlg && idx === targetIdx,
+      onReady: () => {
+        clearLbTemp();
+        img.hidden = false;
+        capEl.hidden = !cur.caption;
+        capEl.textContent = cur.caption || "";
+        img.src = retryViewUrl(cur.src, lbTempRetries + 2);
+      },
+      onProcessing: (res) => {
+        img.hidden = true;
+        capEl.hidden = false;
+        if (lbTempRetries < MEDIA_TEMP_MAX_RETRIES) {
+          capEl.textContent = MEDIA_PROCESSING_MSG + "…";
+          const delay = parseRetryAfterMs(res, lbTempRetries);
+          lbTempRetries += 1;
+          clearLbTemp();
+          lbTempTimer = setTimeout(() => {
+            lbTempTimer = null;
+            if (!lbActive || _lbEl !== dlg || idx !== targetIdx) return;
+            probeLbTemp(cur, targetIdx);
+          }, delay);
+        } else {
+          capEl.textContent = MEDIA_PROCESSING_MSG;
+        }
+      },
+    }).finally(() => {
+      lbProbing = false;
+    });
+  };
+  img.addEventListener("load", () => {
+    if (!lbActive || _lbEl !== dlg) return;
+    clearLbTemp();
+    img.hidden = false;
+  });
   img.addEventListener("error", () => {
     const cur = items[idx];
-    if (!cur) return;
+    if (!cur || !lbActive) return;
     const curSrc = (img.getAttribute && img.getAttribute("src")) || img.src || "";
     if (curSrc.indexOf("/api/file/view") >= 0 && !retriedView) {
       retriedView = true;
@@ -2020,6 +2334,9 @@ function openLightbox(items, startIndex) {
     if (curSrc.indexOf("/api/file/view") >= 0 || (cur.src && cur.src.indexOf("/api/file/view") >= 0)) {
       capEl.hidden = false;
       capEl.textContent = MEDIA_SLOW_MSG;
+      if (cur.src && cur.src.indexOf("/api/file/view") >= 0 && typeof fetch === "function") {
+        probeLbTemp(cur, idx);
+      }
     }
   });
   img.addEventListener("dblclick", () => setZoom(zoom === 1 ? 2 : 1));
@@ -2045,6 +2362,9 @@ function openLightbox(items, startIndex) {
   }
   function render() {
     const item = items[idx];
+    clearLbTemp();
+    lbTempRetries = 0;
+    img.hidden = false;
     triedThumb = false;
     retriedView = false;
     const primary = safeMediaHref(item.src || item.thumb || "");
@@ -2346,8 +2666,8 @@ function attachLongPress(el, onTrigger) {
   }, true);
 }
 function renderMsgs() {
-  const box = $("msgs"); if (!S.cur) { box.replaceChildren(); return; }
-  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 90, frag = document.createDocumentFragment();
+  const box = $("msgs"); if (!S.cur) { box.replaceChildren(); syncScrollDownBtn(); return; }
+  const near = isNearBottom(box) && isTabActive(), frag = document.createDocumentFragment();
   let day = "", prev = null;
   const albumDone = new Set();
   if (S.hasMore) frag.append(h("div", { class: "load-more-wrap" }, h("button", { class: "btn sm load-more-btn", type: "button", disabled: S.loadingMore, onclick: () => loadMoreHistory() }, S.loadingMore ? "Đang tải tin cũ…" : "Tải thêm tin nhắn cũ hơn")));
@@ -2406,6 +2726,7 @@ function renderMsgs() {
   }
   box.replaceChildren(frag);
   if (near || S.stick) { box.scrollTop = box.scrollHeight; S.stick = false; }
+  syncScrollDownBtn();
   if (S.info) syncInfo();
 }
 function setNotice(text, bad) { const n = $("chat-notice"); n.hidden = !text; n.textContent = text || ""; n.className = "notice" + (bad ? " bad" : ""); }
@@ -3379,7 +3700,7 @@ async function sendRaw(text, extra) {
   setNotice("");
   if (r.message) {
     touchConv(tt, cur.id, r.message, { open: S.cur === cur });
-    if (S.cur === cur) { mergeMsgs([r.message], cur); S.stick = true; renderMsgs(); }
+    if (S.cur === cur) { mergeMsgs([r.message], cur); S.stick = true; renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
     renderList();
   }
   return true;
@@ -4029,7 +4350,7 @@ async function saveToDevice(m) {
   if (isMacDesktop() && !downloaded && !src.startsWith("blob:")) {
     try {
       const r = await fetch(src);
-      if (!r.ok) return toast(r.status === 504 ? MEDIA_SLOW_MSG : ("Không tải được tệp (HTTP " + r.status + ")."), 4000);
+      if (!r.ok) return toast(r.status === 503 ? MEDIA_PROCESSING_MSG : (r.status === 504 ? MEDIA_SLOW_MSG : ("Không tải được tệp (HTTP " + r.status + ").")), 4000);
       const bUrl = URL.createObjectURL(await r.blob());
       trigger(bUrl, false);
       setTimeout(() => URL.revokeObjectURL(bUrl), 10000);
@@ -4613,7 +4934,7 @@ async function sendFiles(files, caption) {
     if (r.message) {
       if ((photo || video) && S.cur === cur) r.message.localUrl = URL.createObjectURL(f);
       touchConv(tt, cur.id, r.message, { open: S.cur === cur });
-      if (S.cur === cur) { mergeMsgs([r.message], cur); S.stick = true; renderMsgs(); }
+      if (S.cur === cur) { mergeMsgs([r.message], cur); S.stick = true; renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
       renderList();
     }
   }
@@ -4671,7 +4992,7 @@ async function toggleRecord() {
       if (S.cur && rowKey(S.cur) === rowKey(recCur)) setNotice("");
       if (r.message) {
         touchConv(tt, recCur.id, r.message, { open: Boolean(S.cur && rowKey(S.cur) === rowKey(recCur)) });
-        if (S.cur && rowKey(S.cur) === rowKey(recCur)) { mergeMsgs([r.message], recCur); S.stick = true; renderMsgs(); }
+        if (S.cur && rowKey(S.cur) === rowKey(recCur)) { mergeMsgs([r.message], recCur); S.stick = true; renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
         renderList();
       }
     };
@@ -5317,7 +5638,7 @@ async function changeGain(target, step) {
   } catch (e) { toast("Lỗi mạng khi chỉnh âm lượng", 4000); }
 }
 // Lỗi thiếu thiết bị của cuộc gọi: nói bằng lời thường (thiết bị do quy tắc/automation chọn, không còn mặc định).
-const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra" };
+const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video" };
 const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
 // ---- mic và loa CỦA MÁY ĐANG MỞ WEBUI (điện thoại / máy tính) — khác «Mic nhà / Loa nhà» (thiết bị trong nhà do quy tắc chọn) ----
 // Mic: getUserMedia → PCM16 16 kHz → POST mỗi 100 ms vào /api/call/audio/in/<call_id>. Nghe: <audio> phát luồng WAV /api/call/audio/out/<token> (token nằm ở media.audio_token).
@@ -6277,12 +6598,16 @@ async function setAccounts() {
   await draw();
   const add = h("div", { class: "field-row", style: "gap:.4rem;margin-top:.5rem;flex-wrap:wrap" }, h("span", {}, "Thêm tài khoản bằng QR:"),
     h("button", { class: "btn sm primary", type: "button", id: "acc-add-web", onclick: () => showAdd("web") }, "Kiểu Web"), h("button", { class: "btn sm", type: "button", id: "acc-add-pc", onclick: () => showAdd("pc") }, "Kiểu PC"));
+  const addNote = h("p", { class: "inote" }, "Kiểu Web: nhắn tin, gửi tin thoại/tệp, dịch vụ và chạy song song với Zalo PC (không gọi thoại/video). Kiểu PC: đủ gọi thoại/video, nhưng mở Zalo PC cùng tài khoản nơi khác sẽ đá phiên này.");
   return section("set-accounts", "Tài khoản Ralo (nhiều tài khoản)",
-    h("p", { class: "inote" }, "App chạy được nhiều tài khoản Ralo cùng lúc. «Đang dùng» là tài khoản app hiển thị; Home Assistant chọn tài khoản riêng theo từng mục."), list, add, addBox, note);
+    h("p", { class: "inote" }, "App chạy được nhiều tài khoản Ralo cùng lúc. «Đang dùng» là tài khoản app hiển thị; Home Assistant chọn tài khoản riêng theo từng mục."), list, add, addNote, addBox, note);
 }
 async function setAccount() {
   let st = S.status; try { st = await api("/api/status"); S.status = st; } catch (e) { /* giữ */ }
   const lag = st.sync_lag_ms, note = h("p", { class: "inote", role: "status" }), endNote = sessionEndText(st);
+  let clientLabel = "";
+  if (st.client === "pc") clientLabel = " · PC";
+  else if (st.client) clientLabel = " · Web";
   const needRetry = st.login && st.sync !== "running" && st.sync !== "kicked_out" && st.sync !== "auth_failed";
   const fOld = h("input", { type: "password", id: "acc-old", autocomplete: "current-password" }), fNew = h("input", { type: "password", id: "acc-new", autocomplete: "new-password", minlength: "8" }), fNew2 = h("input", { type: "password", id: "acc-new2", autocomplete: "new-password", minlength: "8" });
   const change = async () => {
@@ -6296,7 +6621,7 @@ async function setAccount() {
     section("set-account", "Tài khoản và kết nối",
       endNote ? h("p", { class: st.sync === "kicked_out" || st.sync === "auth_failed" ? "notice bad" : "inote", role: "status" }, endNote) : null,
       h("dl", { class: "kv" },
-        h("dt", {}, "Ralo"), h("dd", {}, st.login ? (st.phonenum || "") + " · " + st.uid : "Chưa đăng nhập"),
+        h("dt", {}, "Ralo"), h("dd", {}, st.login ? (st.phonenum || "") + " · " + st.uid + clientLabel : "Chưa đăng nhập"),
         h("dt", {}, "Kênh nhận tin"), h("dd", {}, runPill(st.sync), st.sync_error ? " " + st.sync_error : ""),
         h("dt", {}, "Kênh điều khiển"), h("dd", {}, runPill(st.ctrl), st.ctrl_error ? " " + st.ctrl_error : ""),
         h("dt", {}, "WebSocket"), h("dd", {}, wsPill(st.ws), st.ws && st.ws.last_error ? " " + st.ws.last_error : ""),
@@ -6818,17 +7143,27 @@ function beep() {
 }
 function onMessageEvent(ev) {
   const type = ev.thread_type, id = String(ev.thread_id), msg = ev.msg || {}, key = type + "|" + id, th = { type, id };
-  const m = normMsg(msg, th), isOpen = !!S.cur && rowKey(S.cur) === key && !document.hidden;
+  const m = normMsg(msg, th);
   if (m._out && S.conv[key] && S.msgs.some((x) => x._id === m._id && (!m._album || x._album))) return;   // tin vừa tự gửi đã có
-  const c = touchConv(type, id, msg, { open: isOpen, stranger: ev.stranger });
+  const isCurThread = Boolean(S.cur && rowKey(S.cur) === key);
+  const alreadyInCur = isCurThread && Boolean(m._id) && S.msgs.some((x) => x._id === m._id);
+  const canReadNow = isCurThread && isActivelyViewingBottom($("msgs"));
+  const c = touchConv(type, id, msg, { open: canReadNow || (alreadyInCur && !m._out), stranger: ev.stranger });
   const isSpecial = isSpecialRow(c) || isSpecialRow(convRow(c)) || isSpecialRow(msg);
   if (isSpecial) c.stranger = false;
   if (!m._out) notifyIncoming(c, msg, type, id);
   if (!m._out && document.hidden) beep();
-  if (S.cur && rowKey(S.cur) === key) {
+  if (isCurThread) {
     const cur = S.cur;
-    mergeMsgs([msg], th); S.stick = true; loadFiles().then(() => { if (S.cur === cur) renderMsgs(); }); renderMsgs();
-    if (isOpen && !m._out) api("/api/thread/" + encodeURIComponent(id) + "/seen", "POST", { type, msg_ids: [msg.id] }).catch(() => {});
+    const box = $("msgs");
+    const shouldStick = canReadNow || (m._out && isNearBottom(box) && isTabActive());
+    const added = mergeMsgs([msg], th);
+    if (shouldStick) S.stick = true;
+    if (!m._out && !canReadNow && (added || !alreadyInCur)) queueUnreadNewMsg(m);
+    const prevFilesJson = JSON.stringify(S.files || {});
+    loadFiles().then(() => { if (S.cur === cur && JSON.stringify(S.files || {}) !== prevFilesJson) renderMsgs(); });
+    renderMsgs();
+    if (!m._out && canReadNow) api("/api/thread/" + encodeURIComponent(id) + "/seen", "POST", { type, msg_ids: [msg.id] }).catch(() => {});
     if (type === "group") {
       const raw = msg.raw || {};
       if (raw.msgType === "chat.topic" || raw.msgType === "chat.pin" || (msg.kind === "system" && msg.text && msg.text.toLowerCase().includes("ghim"))) {
@@ -6853,6 +7188,7 @@ function removeThreadLocal(type, id, reason) {
   }
   if (S.cur && S.cur.type === type && String(S.cur.id) === tid) {
     S.cur = null; S.msgs = []; S.info = false;
+    if (typeof resetScrollDownState === "function") resetScrollDownState();
     if (typeof closeLightbox === "function") closeLightbox();
     if (typeof closeChatSearch === "function") closeChatSearch(true);
     if (typeof hidePinBar === "function") hidePinBar();
@@ -6954,7 +7290,7 @@ function connectSse() {
     url: "/api/events" + (S.uid ? "?account=" + encodeURIComponent(S.uid) : ""),
     isVisible: () => !document.hidden,
     onSeen: (at) => { S.sseSeen = at; },
-    onOpen: () => { S.sse = true; if (S.tab === "chats") renderList(); loadConversations(); },
+    onOpen: (reconnected) => { S.sse = true; if (S.tab === "chats") renderList(); if (!reconnected) loadConversations(); },
     onClose: () => { S.sse = false; if (S.tab === "chats") renderList(); },
     onRecover: () => {
       loadConversations();
@@ -6966,6 +7302,25 @@ function connectSse() {
           mergeMsgs,
           loadFiles,
           renderMsgs,
+          shouldMarkRead: () => {
+            if (typeof isActivelyViewingBottom !== "function") return !document.hidden;
+            const box = typeof $ === "function" ? $("msgs") : null;
+            return isActivelyViewingBottom(box);
+          },
+          onNewMessages: (messages, thread, markRead) => {
+            if (markRead || typeof queueUnreadNewMsg !== "function") return;
+            const tt = thread.type === "group" ? "group" : "user";
+            for (const raw of messages || []) {
+              const nm = typeof normMsg === "function" ? normMsg(raw, thread) : raw;
+              if (nm && !nm._out) {
+                queueUnreadNewMsg(nm);
+                if (typeof touchConv === "function") touchConv(tt, thread.id, raw, { open: false });
+              }
+            }
+            if (typeof renderBadges === "function") renderBadges();
+            if (S.tab === "chats" && typeof renderList === "function") renderList();
+            if (S.tab === "watch" && typeof renderWatch === "function") renderWatch();
+          },
         }).catch(() => {});
         if (S.cur.type === "group") loadGroupPins(S.cur);
         if (typeof loadReactions === "function") loadReactions();
@@ -7017,12 +7372,16 @@ function connectSse() {
         try {
           const d = e && e.data ? JSON.parse(e.data) : {};
           const key = d && d.thread_type && d.thread_id != null ? d.thread_type + "|" + d.thread_id : "";
+          const unreadVal = typeof d.unread === "number" ? Math.max(0, d.unread) : 0;
           if (key && S.conv[key]) {
-            S.conv[key].unread = typeof d.unread === "number" ? Math.max(0, d.unread) : 0;
+            S.conv[key].unread = unreadVal;
             renderBadges(); if (S.tab === "chats") renderList(); if (S.tab === "watch") renderWatch();
           } else if (!key && (d.unread === 0 || d.all)) {
             for (const c of Object.values(S.conv)) c.unread = 0;
             renderBadges(); if (S.tab === "chats") renderList(); if (S.tab === "watch") renderWatch();
+          }
+          if (((key && S.cur && typeof rowKey === "function" && rowKey(S.cur) === key && unreadVal === 0) || (!key && (d.unread === 0 || d.all))) && typeof clearUnreadNewBadge === "function") {
+            clearUnreadNewBadge();
           }
           loadConversations();
         } catch (x) { /* bỏ sự kiện hỏng */ }
@@ -7051,7 +7410,9 @@ async function loadConversations() {
     }
   }
   for (const [k, c] of Object.entries(S.conv)) if (!next[k] && c.count && !removed.has(k) && c._localAt && Date.now() - c._localAt < 10000) next[k] = c;   // chỉ giữ dòng vừa tạo cục bộ trong 10s, không giữ nhóm đã rời
-  if (S.cur && !document.hidden && next[rowKey(S.cur)]) next[rowKey(S.cur)].unread = 0;
+  const canAutoReadCur = typeof isActivelyViewingBottom === "function" ? isActivelyViewingBottom() : !document.hidden;
+  const hasPendingUnread = Array.isArray(S.unreadNewIds) && S.unreadNewIds.length > 0;
+  if (S.cur && canAutoReadCur && !hasPendingUnread && next[rowKey(S.cur)]) next[rowKey(S.cur)].unread = 0;
   S.conv = next; S.convReady = true; renderBadges(); refreshPeople(); if (S.tab === "watch") renderWatch();
 }
 
@@ -7061,7 +7422,7 @@ async function pollQr() {
   if (s.qr_image) { $("qr-slot").replaceChildren(h("img", { src: s.qr_image, alt: "Mã QR đăng nhập Ralo" })); st.textContent = "Mã có hiệu lực khoảng " + (s.countdown || 90) + " giây." + (s.warning ? " ⚠ " + s.warning : ""); }
   const stop = (msg) => { clearInterval(S.qrT); S.qrT = null; st.textContent = msg; $("qr-again").hidden = false; };
   if (s.state === "scanned") st.textContent = "Đã quét. Bấm xác nhận trên điện thoại…";
-  else if (s.state === "done") { clearInterval(S.qrT); S.qrT = null; $("qr").hidden = true; boot(); }
+  else if (s.state === "done") { clearInterval(S.qrT); S.qrT = null; S.qrClient = null; $("qr").hidden = true; boot(); }
   else if (s.state === "expired") stop("Mã đã hết hạn."); else if (s.state === "rejected") stop("Bạn đã từ chối trên điện thoại.");
   else if (s.state === "rate_limited") stop("Tạo mã quá nhanh, chờ " + (s.wait_seconds || 90) + " giây rồi thử lại."); else if (s.state === "error") stop("Lỗi: " + (s.error || "không rõ"));
 }
@@ -7270,7 +7631,10 @@ $("btn-more").addEventListener("click", () => popup($("btn-more"), [
   { label: "Tin nhắn nhanh", icon: "bolt", run: () => openQuickMsgModal() },
   { label: "Dịch vụ cho hội thoại này", icon: "grid", run: () => $("btn-thread-svc").click() }], { up: true, right: false }));
 document.querySelector("#pane-chat .head").addEventListener("click", (e) => { if (S.cur && e.target.closest("#chat-av, .head-main")) $("btn-info").click(); });
-$("msgs").addEventListener("scroll", syncChatHeadShadow, { passive: true });
+$("msgs").addEventListener("scroll", onMsgsScroll, { passive: true });
+if ($("btn-scroll-bottom")) $("btn-scroll-bottom").addEventListener("click", () => scrollToBottom());
+document.addEventListener("visibilitychange", onVisibilityOrFocus);
+window.addEventListener("focus", onVisibilityOrFocus);
 $("btn-info").addEventListener("click", () => { if (root.dataset.bp === "phone") { S.infoPage = !S.infoPage; syncInfo(); return; } S.info = !S.info; syncInfo(); });
 $("btn-thread-svc").addEventListener("click", () => setTab("services"));
 $("btn-send").addEventListener("click", sendText); $("btn-like").addEventListener("click", () => sendRaw("👍"));
@@ -7369,6 +7733,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

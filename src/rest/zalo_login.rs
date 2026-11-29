@@ -85,7 +85,7 @@ impl AccountRuntime {
         .filter(|session| crate::accounts::valid_uid(&session.uid_text()));
         let saved_client = session.as_ref().and_then(Session::client);
         let identity = saved_client.map_or(config.zalo_identity, ClientKind::identity);
-        let client = if identity.0 == 24 { ClientKind::Pc } else { ClientKind::Web };
+        let client = saved_client.unwrap_or_else(|| ClientKind::from_identity(identity));
         let mut settings = Settings::from_config(config);
         settings.dir = dir.into();
         let health = AccountHealth::open(dir);
@@ -338,16 +338,20 @@ impl AccountRuntime {
         let client = chosen.unwrap_or(state.client);
         let identity = chosen.map_or(state.identity, ClientKind::identity);
         let current = state.session.as_ref().filter(|_| !add);
-        let device_id = match current.map(|s| &s.device_id).filter(|id| !id.is_empty()) {
-            Some(id) => id.clone(),
-            None => qr_login::new_device_id()?,
+        let reusable_session = current.filter(|s| {
+            s.client() == Some(client)
+                && qr_login::device_id_matches_client(&s.device_id, client, identity)
+        });
+        let device_id = match reusable_session {
+            Some(s) => s.device_id.clone(),
+            None => qr_login::new_device_id_for(client, identity)?,
         };
-        let computer = if self.computer.is_empty() {
-            computer_name(&device_id)
-        } else {
-            self.computer.clone()
+        let computer = match client {
+            ClientKind::Web => qr_login::WEB_COMPUTER_NAME.to_owned(),
+            ClientKind::Pc if !self.computer.is_empty() => self.computer.clone(),
+            ClientKind::Pc => computer_name(&device_id),
         };
-        let logged_uid = current.map(|s| s.uid.clone());
+        let logged_uid = reusable_session.map(|s| s.uid.clone());
         Ok(LoginOptions {
             client,
             identity,

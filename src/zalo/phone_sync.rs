@@ -4876,11 +4876,10 @@ pub async fn request_phone_sync_from(
     min_seq_id: i64,
 ) -> Result<Value, String> {
     let host = service_host(session, &["file", "files"], "https://files-wpa.zalo.me");
-    let pc_name = if session.computer_name().is_empty() {
-        "ZaloPC"
-    } else {
-        session.computer_name()
-    };
+    let pc_name = session
+        .client()
+        .unwrap_or_else(|| super::qr_login::ClientKind::from_identity(identity))
+        .resolve_computer_name(session.computer_name(), "");
     let safe_from = from_seq_id.max(0);
     let safe_min = if min_seq_id > 0 && min_seq_id <= safe_from {
         min_seq_id
@@ -4938,11 +4937,10 @@ pub async fn cancel_phone_sync(
     public_key: &str,
 ) -> Result<Value, String> {
     let host = service_host(session, &["file", "files"], "https://files-wpa.zalo.me");
-    let pc_name = if session.computer_name().is_empty() {
-        "ZaloPC"
-    } else {
-        session.computer_name()
-    };
+    let pc_name = session
+        .client()
+        .unwrap_or_else(|| super::qr_login::ClientKind::from_identity(identity))
+        .resolve_computer_name(session.computer_name(), "");
     let body = json!({
         "pc_name": pc_name,
         "public_key": public_key,
@@ -5431,6 +5429,7 @@ fn normalize_last_msgs_payload(data: Value) -> Option<Value> {
     let mut msgs = Vec::new();
     let mut page_msgs = Vec::new();
     let mut group_msgs = Vec::new();
+    let mut conv_clear_unreads: Vec<Value> = Vec::new();
 
     for src in &sources {
         for key in [
@@ -5492,6 +5491,36 @@ fn normalize_last_msgs_payload(data: Value) -> Option<Value> {
                         .or_else(|| conv.get("autoDeleteTime")),
                 )
                 .filter(|&t| t > 0);
+                if !dest_id.is_empty() {
+                    let read_ts = json_i64(
+                        conv.get("lastReadTs")
+                            .or_else(|| conv.get("readTs"))
+                            .or_else(|| conv.get("lastSeenTs")),
+                    )
+                    .filter(|&t| t > 0);
+                    let read_msg_id = ["lastReadMsgId", "lastSeenMsgId"]
+                        .iter()
+                        .map(|k| text(&conv[k]))
+                        .find(|v| !v.is_empty() && v != "0");
+                    if read_ts.is_some() || read_msg_id.is_some() {
+                        let cu_id = if is_group {
+                            strip_group_prefix(&dest_id).to_owned()
+                        } else {
+                            dest_id.clone()
+                        };
+                        let mut cu = serde_json::Map::new();
+                        cu.insert("idTo".to_owned(), json!(cu_id));
+                        cu.insert("isGroup".to_owned(), json!(if is_group { 1 } else { 0 }));
+                        cu.insert("type".to_owned(), json!(0));
+                        if let Some(t) = read_ts {
+                            cu.insert("ts".to_owned(), json!(t));
+                        }
+                        if let Some(mid) = read_msg_id {
+                            cu.insert("lastMsgId".to_owned(), json!(mid));
+                        }
+                        conv_clear_unreads.push(Value::Object(cu));
+                    }
+                }
                 if let Some(raw_msg) = conv.get("lastMsg").or_else(|| conv.get("msg")) {
                     let parsed_msg = parse_json_str(raw_msg);
                     if let Value::Object(mut m) = parsed_msg {
@@ -5543,6 +5572,34 @@ fn normalize_last_msgs_payload(data: Value) -> Option<Value> {
             })
         {
             out.insert(key.to_owned(), v.clone());
+        }
+    }
+    if !conv_clear_unreads.is_empty() {
+        match out.get_mut("clearUnreads") {
+            Some(Value::Array(arr)) => {
+                arr.extend(conv_clear_unreads);
+            }
+            Some(existing) => {
+                let parsed = parse_json_str(existing);
+                match parsed {
+                    Value::Array(mut arr) => {
+                        arr.extend(conv_clear_unreads);
+                        *existing = Value::Array(arr);
+                    }
+                    Value::Object(_) => {
+                        let mut arr = Vec::with_capacity(1 + conv_clear_unreads.len());
+                        arr.push(parsed);
+                        arr.extend(conv_clear_unreads);
+                        *existing = Value::Array(arr);
+                    }
+                    _ => {
+                        *existing = Value::Array(conv_clear_unreads);
+                    }
+                }
+            }
+            None => {
+                out.insert("clearUnreads".to_owned(), Value::Array(conv_clear_unreads));
+            }
         }
     }
     Some(Value::Object(out))
@@ -6030,6 +6087,233 @@ async fn sync_last_msgs(
         ),
     );
     (added, enriched, threads, read_points)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReadStateSyncSummary {
+    pub threads: usize,
+    pub requests: usize,
+    pub markers: usize,
+    pub decreased: usize,
+}
+
+fn format_last_msgs_target_ids(unread: &[(String, String)]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (thread_type, tid) in unread {
+        if tid.is_empty() {
+            continue;
+        }
+        let formatted = if thread_type == "group" {
+            let clean = strip_group_prefix(tid);
+            if clean.is_empty() {
+                continue;
+            }
+            format!("group_{clean}")
+        } else {
+            tid.clone()
+        };
+        if seen.insert(formatted.clone()) {
+            out.push(formatted);
+        }
+    }
+    out
+}
+
+fn is_fatal_read_sync_error(err: &str) -> bool {
+    err.starts_with("http:")
+        || err.starts_with("http_status:401")
+        || err.starts_with("http_status:403")
+        || err.starts_with("khoa_ma_hoa_loi")
+        || err.starts_with("url_khong_hop_le")
+}
+
+fn collect_sample_keys(data: &Value) -> Vec<String> {
+    let Some(obj) = data
+        .get("data")
+        .and_then(Value::as_object)
+        .or_else(|| data.as_object())
+    else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = obj.keys().cloned().collect();
+    keys.sort();
+    keys.truncate(12);
+    keys
+}
+
+/// Gọi `get-last-msgs` cho một nhóm hội thoại và chỉ cập nhật mốc đã đọc qua `Ingress`.
+#[allow(clippy::too_many_arguments)]
+async fn apply_read_state_chunk(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    session: &Session,
+    identity: (i64, i64),
+    host: &str,
+    chunk: &[String],
+    ingress: &Ingress,
+    summary: &mut ReadStateSyncSummary,
+    sample_keys: &mut Vec<String>,
+    last_error: &mut Option<String>,
+) -> Result<bool, ()> {
+    summary.requests += 1;
+    match fetch_last_msgs_chunk(endpoints, http, session, identity, host, chunk).await {
+        Ok(data) => {
+            if sample_keys.is_empty() {
+                *sample_keys = collect_sample_keys(&data);
+            }
+            if let Some(normalized) = normalize_last_msgs_payload(data) {
+                match ingress.apply_last_msgs_read_state(&normalized).await {
+                    Ok((m, d)) => {
+                        summary.markers += m;
+                        summary.decreased += d;
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam={} loi=luu_tru",
+                            summary.threads, summary.decreased
+                        );
+                        return Err(());
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            let fatal = is_fatal_read_sync_error(&err);
+            *last_error = Some(err);
+            Ok(!fatal)
+        }
+    }
+}
+
+/// Truy vấn `GET /api/preloadconvers/get-last-msgs` CHỈ cho các hội thoại có `unread > 0`
+/// trong SQLite, áp dụng mốc đã đọc một cách đơn điệu qua `Ingress::apply_last_msgs_read_state`
+/// mà không chèn tin nhắn hay bắn webhook.
+pub async fn sync_read_state_via_last_msgs(
+    endpoints: &ZaloEndpoints,
+    http: &ZaloHttp,
+    session: &Session,
+    identity: (i64, i64),
+    ingress: &Arc<Ingress>,
+    valid: &Arc<AtomicBool>,
+) -> ReadStateSyncSummary {
+    if !valid.load(Ordering::Acquire) || session.encryption_key().is_empty() {
+        return ReadStateSyncSummary::default();
+    }
+
+    let mut summary = ReadStateSyncSummary::default();
+    let store_q = ingress.store.clone();
+    let initial_unread = match tokio::task::spawn_blocking(move || store_q.unread_threads()).await {
+        Ok(Ok(rows)) => rows,
+        _ => {
+            eprintln!("[bu_da_doc] nguon=get-last-msgs hoi_thoai=0 giam=0 loi=luu_tru");
+            return summary;
+        }
+    };
+    summary.threads = initial_unread.len();
+    if initial_unread.is_empty() {
+        eprintln!("[bu_da_doc] nguon=get-last-msgs hoi_thoai=0 giam=0");
+        return summary;
+    }
+
+    let host = service_host(
+        session,
+        &["convers", "convers_api", "conversation"],
+        "https://tt-convers-wpa.chat.zalo.me",
+    );
+    let mut last_error: Option<String> = None;
+    let mut sample_keys: Vec<String> = Vec::new();
+
+    match apply_read_state_chunk(
+        endpoints,
+        http,
+        session,
+        identity,
+        &host,
+        &[],
+        ingress,
+        &mut summary,
+        &mut sample_keys,
+        &mut last_error,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!(
+                "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam={} loi={}",
+                summary.threads,
+                summary.decreased,
+                last_error.as_deref().unwrap_or("")
+            );
+            return summary;
+        }
+        Err(()) => return summary,
+    }
+
+    if valid.load(Ordering::Acquire) {
+        let store_q = ingress.store.clone();
+        let remaining = match tokio::task::spawn_blocking(move || store_q.unread_threads()).await {
+            Ok(Ok(rows)) => rows,
+            _ => {
+                eprintln!(
+                    "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam={} loi=luu_tru",
+                    summary.threads, summary.decreased
+                );
+                return summary;
+            }
+        };
+        let target_ids = format_last_msgs_target_ids(&remaining);
+        for chunk in target_ids.chunks(25) {
+            if !valid.load(Ordering::Acquire) {
+                break;
+            }
+            match apply_read_state_chunk(
+                endpoints,
+                http,
+                session,
+                identity,
+                &host,
+                chunk,
+                ingress,
+                &mut summary,
+                &mut sample_keys,
+                &mut last_error,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(()) => return summary,
+            }
+        }
+    }
+
+    if summary.markers == 0 && summary.decreased == 0 {
+        if let Some(err) = last_error {
+            eprintln!(
+                "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam=0 loi={err}",
+                summary.threads
+            );
+        } else if !sample_keys.is_empty() {
+            eprintln!(
+                "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam=0 moc=0 khoa={sample_keys:?}",
+                summary.threads
+            );
+        } else {
+            eprintln!(
+                "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam=0 moc=0",
+                summary.threads
+            );
+        }
+    } else {
+        eprintln!(
+            "[bu_da_doc] nguon=get-last-msgs hoi_thoai={} giam={} moc={}",
+            summary.threads, summary.decreased, summary.markers
+        );
+    }
+    summary
 }
 
 async fn fetch_cloud_page(
@@ -12872,5 +13156,177 @@ mod tests {
 
         let (msgs, _) = store.history("user", "2000999", 10, 0, None).unwrap();
         assert_eq!(msgs.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn sync_read_state_via_last_msgs_clears_unread_without_rewinding_or_adding_messages() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/api/preloadconvers/get-last-msgs",
+            get(move |uri: Uri| {
+                let calls_srv = calls_srv.clone();
+                async move {
+                    let idx = calls_srv.fetch_add(1, Ordering::Relaxed);
+                    let url = reqwest::Url::parse(&format!("http://fake.invalid{uri}")).unwrap();
+                    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                    let req_body =
+                        crypto::postlogin(&json!({"data": query["params"]}), KEY).unwrap();
+                    let raw_map = req_body["threadIdLocalMsgId"].as_str().unwrap();
+                    let req_map: Value = serde_json::from_str(raw_map).unwrap();
+                    let data = if idx == 0 {
+                        assert_eq!(raw_map, "{}");
+                        json!({
+                            "error_code": 0,
+                            "data": {
+                                "statusMap": {
+                                    "clearUnreads": [
+                                        {"idTo": "peer-1", "isGroup": 0, "lastMsgId": "u2", "ts": 1700000020000_i64, "type": 0},
+                                        {"idTo": "peer-keep", "isGroup": 0, "lastMsgId": "k1", "ts": 1700000010000_i64, "type": 0},
+                                        {"idTo": "peer-keep", "isGroup": 0, "lastMsgId": "sub-1", "ts": 1700000099000_i64, "type": 2, "sct": 1},
+                                        {"idTo": "7953696368991176113", "isGroup": 1, "lastMsgId": "0", "ts": 1700000090000_i64, "type": 0}
+                                    ]
+                                },
+                                "msgs": [
+                                    {"msgId": "sr-1", "uidFrom": "1000", "idTo": "peer-self-reply", "content": "ok", "ts": 1700000025000_i64},
+                                    {"msgId": "m-ignored", "uidFrom": "peer-1", "idTo": "1000", "content": "khong luu", "ts": 1700000090000_i64}
+                                ]
+                            }
+                        })
+                    } else if idx == 1 {
+                        let obj = req_map.as_object().unwrap();
+                        assert!(obj.contains_key("7953696368991176113_1"), "keys={obj:?}");
+                        assert!(obj.contains_key("peer-keep_0"), "keys={obj:?}");
+                        assert!(!obj.contains_key("peer-1_0"), "keys={obj:?}");
+                        assert!(!obj.contains_key("peer-self-reply_0"), "keys={obj:?}");
+                        json!({
+                            "error_code": 0,
+                            "data": {
+                                "statusMap": {
+                                    "clearUnreads": [
+                                        {"idTo": "7953696368991176113", "isGroup": 1, "lastMsgId": "g2", "ts": 1700000040000_i64, "type": 0}
+                                    ]
+                                }
+                            }
+                        })
+                    } else {
+                        panic!("khong duoc goi them get-last-msgs (idx={idx})");
+                    };
+                    Json(json!({
+                        "error_code": 0,
+                        "data": crypto::session_encrypt(KEY, &data).unwrap()
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let root = Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "1000").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Arc::new(Ingress::new(store.clone(), hub.clone(), hooks, "1000".into()));
+
+        ingress
+            .handle(json!({
+                "msgs": [
+                    {"msgId": "u1", "uidFrom": "peer-1", "idTo": "1000", "content": "tin u1", "ts": 1700000010000_i64},
+                    {"msgId": "u2", "uidFrom": "peer-1", "idTo": "1000", "content": "tin u2", "ts": 1700000020000_i64},
+                    {"msgId": "sr-in", "uidFrom": "peer-self-reply", "idTo": "1000", "content": "hoi", "ts": 1700000015000_i64},
+                    {"msgId": "k1", "uidFrom": "peer-keep", "idTo": "1000", "content": "k1", "ts": 1700000010000_i64},
+                    {"msgId": "k2", "uidFrom": "peer-keep", "idTo": "1000", "content": "k2", "ts": 1700000050000_i64}
+                ],
+                "groupMsgs": [
+                    {"msgId": "g1", "uidFrom": "9991", "idTo": "7953696368991176113", "content": "g1", "ts": 1700000030000_i64},
+                    {"msgId": "g2", "uidFrom": "9992", "idTo": "7953696368991176113", "content": "g2", "ts": 1700000040000_i64}
+                ]
+            }))
+            .await
+            .unwrap();
+        store
+            .mark_read_up_to("user", "peer-keep", Some(1700000030.0), None)
+            .unwrap();
+
+        let sub = hub.subscribe(None).unwrap();
+
+        let mut cursor = Cursor::default();
+        cursor.update(&json!({"lastActionId": "999000"}));
+        CursorStore::open(&root.0)
+            .save(Channel::Msg, "1000", &cursor)
+            .unwrap();
+        let cursor_path = root.0.join("sync_cursor.json");
+        let cursor_before = std::fs::read(&cursor_path).unwrap();
+
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "uid": "1000",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "dev-1"
+        }))
+        .unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+
+        let summary =
+            sync_read_state_via_last_msgs(&endpoints, &http, &session, (24, 697), &ingress, &valid)
+                .await;
+        assert_eq!(summary.threads, 4);
+        assert_eq!(summary.requests, 2);
+        assert_eq!(summary.decreased, 3);
+
+        let unread_of = |tid: &str| {
+            store
+                .threads()
+                .unwrap()
+                .into_iter()
+                .find(|t| t["thread_id"] == tid)
+                .unwrap()["unread"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(unread_of("peer-1"), 0);
+        assert_eq!(unread_of("peer-self-reply"), 0);
+        assert_eq!(unread_of("7953696368991176113"), 0);
+        assert_eq!(unread_of("peer-keep"), 1);
+
+        store
+            .record(
+                "user",
+                "peer-keep",
+                &json!({"id":"k-mid","sender_id":"peer-keep","text":"mid","time":1700000020.0,"raw":{"msgId":"k-mid"}}),
+            )
+            .unwrap();
+        assert_eq!(unread_of("peer-keep"), 1);
+
+        let (p1_msgs, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert_eq!(p1_msgs.len(), 2);
+        let (psr_msgs, _) = store
+            .history("user", "peer-self-reply", 10, 0, None)
+            .unwrap();
+        assert_eq!(psr_msgs.len(), 1);
+
+        for _ in 0..3 {
+            let ev = tokio::time::timeout(Duration::from_secs(1), sub.next())
+                .await
+                .unwrap();
+            assert_eq!(ev["type"], "mark_seen", "{ev}");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sub.next())
+                .await
+                .is_err()
+        );
+
+        assert_eq!(std::fs::read(&cursor_path).unwrap(), cursor_before);
+
+        store
+            .mark_read_up_to("user", "peer-keep", Some(1700000060.0), None)
+            .unwrap();
+        let summary2 =
+            sync_read_state_via_last_msgs(&endpoints, &http, &session, (24, 697), &ingress, &valid)
+                .await;
+        assert_eq!(summary2, ReadStateSyncSummary::default());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

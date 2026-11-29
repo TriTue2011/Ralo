@@ -43,13 +43,14 @@ pub fn object(value:&Value)->Option<Value> {
 }
 pub fn layers(root:&Value)->Vec<Value> {
     let mut out=vec![root.clone()];
-    for holder in ["params","data","zrtc_config","extendData"] {
+    for holder in ["params","data","zrtc_config","extendData","callSetting"] {
         if let Some(value)=object(&root[holder]){out.push(value);}
     }
-    for holder in ["params","zrtc_config","extendData"] {
+    for holder in ["params","zrtc_config","extendData","callSetting"] {
         if let Some(value)=object(&root["data"]).and_then(|v|object(&v[holder])){out.push(value);}
     }
     if let Some(value)=object(&root["params"]).and_then(|v|object(&v["extendData"])) {out.push(value);}
+    if let Some(value)=object(&root["data"]).and_then(|v|object(&v["params"])).and_then(|v|object(&v["extendData"])) {out.push(value);}
     out
 }
 pub fn text(value:&Value)->String {crate::zalo::cursor::text(value)}
@@ -106,6 +107,11 @@ fn explicit_key(ls:&[Value])->Option<Vec<u8>> {
     let raw=get(ls,&["srtpKey","srtp_key"]);let raw=raw.as_str()?;
     decode(raw).filter(|v|v.len()==30)
 }
+pub fn has_explicit_key(ls:&[Value])->bool {explicit_key(ls).is_some()}
+pub fn srtp_mode(ls:&[Value])->Option<i64> {
+    let val=get(ls,&["srtpMode"]);
+    val.as_i64().or_else(||val.as_str().and_then(|s|s.trim().parse::<i64>().ok()))
+}
 pub fn allocation(value:&Value)->Option<RelayInfo> {
     let ls=layers(value);let mut relays=relay_list(&get(&ls,&["servers"]));
     let rtp_val=get(&ls,&["rtpAddress","rtpIP"]);
@@ -160,7 +166,7 @@ pub fn incoming(value:&Value,allocated:&RelayInfo)->RelayInfo {
         }
     }
     relay.srtp_key=allocated.srtp_key.clone().or_else(||explicit_key(&ls)).or_else(||key_from_session(&relay.session_id));
-    if get(&ls,&["srtpMode"])==0 {relay.srtp_key=None;}
+    if srtp_mode(&ls) == Some(0) { relay.srtp_key = None; }
     sanitize_backups(&mut relay.backup_relays,&relay.rtp_address);
     relay
 }
@@ -278,5 +284,41 @@ mod tests {
         assert_eq!(resolve_11301_addresses(&json!({}),&sel),sel);
         assert_eq!(resolve_11301_addresses(&json!({"rtpIP":"1.1.1.1","rtcpIP":"1.1.1.1"}),&sel),
             RelayEndpoint {rtp_address:"1.1.1.1:4200".into(),rtcp_address:"1.1.1.1:4201".into()});
+    }
+
+    #[test]
+    fn incoming_accepts_string_srtp_mode_zero_call_setting_session_and_nested_data_params_extend() {
+        let tok_alloc=URL_SAFE_NO_PAD.encode([21u8;115]);
+        let tok_offer=URL_SAFE_NO_PAD.encode([33u8;115]);
+        let tok_call_setting=URL_SAFE_NO_PAD.encode([55u8;115]);
+        let alloc=allocation(&json!({"rtpAddress":"8.8.8.8:4200","sessId":tok_alloc})).unwrap();
+
+        let str_mode_offer=json!({
+            "session":tok_offer,
+            "rtpAddress":"9.9.9.9:4200",
+            "params":{"extendData":{"srtpMode":"0"}}
+        });
+        assert!(incoming(&str_mode_offer,&alloc).srtp_key.is_none());
+
+        let nested_offer=json!({
+            "rtpAddress":"9.9.9.9:4200",
+            "callSetting":{"session":tok_call_setting},
+            "data":{
+                "params":{
+                    "extendData":{
+                        "srtpMode":"0",
+                        "negoVidQual":1,
+                        "serverResult":[{"rtp":"8.8.4.4:4200","rtt":12}]
+                    }
+                }
+            }
+        });
+        let event=incoming(&nested_offer,&alloc);
+        assert_eq!(event.session_id,tok_call_setting);
+        assert_eq!(event.token,tok_call_setting);
+        assert!(event.backup_relays.contains(&RelayEndpoint {rtp_address:"8.8.4.4:4200".into(),rtcp_address:"8.8.4.4:4200".into()}));
+        assert!(event.srtp_key.is_none());
+        let ext:Value=serde_json::from_str(&native_extend(&event,false,true,&nested_offer)).unwrap();
+        assert_eq!(ext["negoVidQual"],1);
     }
 }

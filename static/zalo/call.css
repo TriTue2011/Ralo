@@ -1,6 +1,8 @@
 /* Cửa sổ cuộc gọi tách rời (/call): KHÔNG phóng to cả trang khi đổi cỡ cửa sổ — video co giãn vừa vùng của nó, các nút giữ cỡ chuẩn và đổi CHỖ:
    cửa sổ ngang  → video bên trái, nút xếp một cột bên phải;  cửa sổ đứng/hẹp → video ở trên, nút xếp hàng bên dưới;  cửa sổ rất thấp → nút gọn (ẩn chữ). */
 html, body.callpage { height: 100%; margin: 0; overscroll-behavior: none; }
+html.callroot { font-size: 16px; }
+html.callroot[data-fsize] { font-size: 16px; }
 html:has(body.callpage) { font-size: 16px; }
 body.callpage { background: var(--bg); color: var(--text); font-family: var(--font); overflow: hidden; }
 .cw { height: 100vh; height: 100dvh; box-sizing: border-box; padding: 0.75rem; display: grid; gap: 0.75rem;

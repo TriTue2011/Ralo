@@ -5,7 +5,8 @@
 })(typeof window === "undefined" ? globalThis : window, () => {
   const STALE_MS = 45000;
   const WATCHDOG_MS = 10000;
-  const RETRY_DELAYS = [1000, 2000, 5000];
+  const CONNECT_TIMEOUT_MS = 20000;
+  const RETRY_DELAYS = [1000, 2000, 5000, 10000, 15000, 30000];
 
   function createSseRecovery(options) {
     const EventSourceImpl = options.EventSource;
@@ -26,9 +27,17 @@
     let retry = null;
     let retryIndex = 0;
     let stopped = false;
+    let needsRecover = false;
+    let connectTimer = null;
+    let connectStartedAt = 0;
+    let lastErrorAt = 0;
 
     function clearWatchdog() {
       if (watchdog !== null) { clearTimer(watchdog); watchdog = null; }
+    }
+
+    function clearConnectTimer() {
+      if (connectTimer !== null) { clearTimer(connectTimer); connectTimer = null; }
     }
 
     function markSeen(es) {
@@ -46,6 +55,10 @@
       watchdog = setTimer(() => {
         watchdog = null;
         if (!opened || stopped) return;
+        if (source && source.readyState === 2) {
+          resume();
+          return;
+        }
         if (isVisible() && now() - seenAt > STALE_MS) {
           resume();
           return;
@@ -56,6 +69,8 @@
 
     function closeCurrent() {
       clearWatchdog();
+      clearConnectTimer();
+      connectStartedAt = 0;
       const old = source;
       source = null;
       seenAt = 0;
@@ -63,25 +78,52 @@
       if (opened) { opened = false; onClose(); }
     }
 
+    function scheduleRetry(markRecover) {
+      if (markRecover) needsRecover = true;
+      lastErrorAt = now();
+      closeCurrent();
+      if (retry !== null) { clearTimer(retry); retry = null; }
+      const delay = RETRY_DELAYS[Math.min(retryIndex, RETRY_DELAYS.length - 1)];
+      retryIndex++;
+      retry = setTimer(() => { retry = null; connect(); }, delay);
+    }
+
     function connect() {
       if (stopped || !EventSourceImpl) return;
       if (retry !== null) { clearTimer(retry); retry = null; }
       closeCurrent();
-      const es = new EventSourceImpl(url);
+      let es;
+      try {
+        es = new EventSourceImpl(url);
+      } catch (e) {
+        scheduleRetry(true);
+        return;
+      }
       source = es;
+      connectStartedAt = now();
+      connectTimer = setTimer(() => {
+        connectTimer = null;
+        if (source !== es || opened || stopped) return;
+        if (now() - connectStartedAt < CONNECT_TIMEOUT_MS / 2) return;
+        scheduleRetry(true);
+      }, CONNECT_TIMEOUT_MS);
       es.onopen = () => {
         if (source !== es || stopped) return;
+        clearConnectTimer();
+        connectStartedAt = 0;
         opened = true;
         retryIndex = 0;
+        const reconnected = needsRecover;
+        needsRecover = false;
         markSeen(es);
-        onOpen();
+        onOpen(reconnected);
+        if (reconnected) {
+          Promise.resolve().then(onRecover).catch(() => {});
+        }
       };
       es.onerror = () => {
         if (source !== es || stopped) return;
-        closeCurrent();
-        const delay = RETRY_DELAYS[Math.min(retryIndex, RETRY_DELAYS.length - 1)];
-        retryIndex++;
-        retry = setTimer(() => { retry = null; connect(); }, delay);
+        scheduleRetry(true);
       };
       for (const [name, listener] of Object.entries(listeners)) {
         es.addEventListener(name, (event) => {
@@ -96,13 +138,17 @@
     function start() { stopped = false; connect(); }
     function resume() {
       if (stopped || !EventSourceImpl) return false;
+      needsRecover = false;
       connect();
       Promise.resolve().then(onRecover).catch(() => {});
       return true;
     }
     function stop() {
       stopped = true;
+      needsRecover = false;
+      lastErrorAt = 0;
       if (retry !== null) { clearTimer(retry); retry = null; }
+      clearConnectTimer();
       closeCurrent();
     }
 
@@ -112,7 +158,11 @@
       stop,
       get source() { return source; },
       get connected() { return opened; },
-      isStale: () => opened && (now() - seenAt > STALE_MS),
+      isStale: () => !stopped && (
+        opened
+          ? (now() - seenAt > STALE_MS || Boolean(source && source.readyState === 2))
+          : ((retry !== null && now() - lastErrorAt >= 2000) || (connectStartedAt > 0 && now() - connectStartedAt > CONNECT_TIMEOUT_MS))
+      ),
     };
   }
 
@@ -137,17 +187,19 @@
     }
   }
 
-  async function catchUpThread({ current, lastTime, api, mergeMsgs, loadFiles, renderMsgs }) {
+  async function catchUpThread({ current, lastTime, api, mergeMsgs, loadFiles, renderMsgs, shouldMarkRead, onNewMessages }) {
     const thread = current();
     if (!thread) return false;
     const kind = thread.type === "group" ? "group" : "user";
-    const path = "/api/thread/" + encodeURIComponent(thread.id) + "/updates?type=" + kind + "&after=" + Math.max(0, lastTime() - 1);
+    const markRead = typeof shouldMarkRead === "function" ? Boolean(shouldMarkRead(thread)) : true;
+    const path = "/api/thread/" + encodeURIComponent(thread.id) + "/updates?type=" + kind + "&after=" + Math.max(0, lastTime() - 1) + (markRead ? "" : "&mark_read=0");
     const data = await api(path);
     if (current() !== thread || data.error) return false;
     const messages = data.messages || [];
     if (!messages.length) return false;
     const changed = mergeMsgs(messages);
     if (changed) {
+      if (typeof onNewMessages === "function") onNewMessages(messages, thread, markRead);
       renderMsgs();
       await loadFiles();
       if (current() === thread) renderMsgs();

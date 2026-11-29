@@ -217,9 +217,12 @@ async fn camera_toggle_and_upgrade_requests_keep_live_state_and_notify_ha_once()
     assert_eq!(wire.hooks.lock().unwrap().iter().filter(|v|v["status"]=="video_request").count(),1);
     {let hooks=wire.hooks.lock().unwrap();let request=hooks.iter().find(|v|v["status"]=="video_request").unwrap();assert_eq!(request["type"],"call.answered");assert_eq!(request["answer_source"],"api");}
     service.handle_batch(&camera("onoff_camera",0));assert_eq!(service.store.find(95).unwrap().diag["peer_video"],false);
-    for target in ["accept_video","upgrade"] {assert_eq!(service.control_media(95,"start",target,json!({"camera_url":""})).await.unwrap()["ok"],true);}
+    assert_eq!(service.control_media(95,"start","accept_video",json!({"camera_url":""})).await.unwrap()["ok"],true);
+    let upgrade_err=service.control_media(95,"start","upgrade",json!({"camera_url":""})).await.unwrap_err();
+    assert!(matches!(upgrade_err,CallServiceError::Conflict("upgrade_video_unsupported")));
     let requests=wire.requests.lock().unwrap();let upgrades:Vec<_>=requests.iter().filter(|(path,_)|path.ends_with("requestaudio2video")).collect();
-    assert_eq!(upgrades.len(),2);assert_eq!(upgrades[0].1,json!({"uidTo":"fake-peer","callId":95,"status":2}));assert_eq!(upgrades[1].1["status"],1);drop(requests);
+    assert_eq!(upgrades.len(),1);assert_eq!(upgrades[0].1,json!({"uidTo":"fake-peer","callId":95,"status":2}));drop(requests);
+    assert!(!media.actions.lock().unwrap().iter().any(|action|action=="start:upgrade"));
     media.emit(95,MediaEvent::PeerVideo {enabled:true});flush().await;assert_eq!(service.store.find(95).unwrap().diag["peer_video"],true);
     let log=std::fs::read_to_string(root.0.join("calltrace/95.log")).unwrap();for secret in [wire.token.as_str(),"fake-cookie","127.0.0.1:4400"]{assert!(!log.contains(secret));}
     service.end(Some(95)).await.unwrap();service.handle_batch(&camera("onoff_camera",1));assert_eq!(service.store.find(95).unwrap().status,"ended");
@@ -1284,5 +1287,487 @@ async fn explicit_call_id_never_falls_back_to_unrelated_active_call_and_outgoing
     assert_eq!((ended.status.as_str(), ended.detail.as_str()), ("ended", "busy"));
     assert!(service.store.active().is_none());
     assert!(service.media_sessions.lock().unwrap().is_empty());
+    service.shutdown();
+}
+
+#[test]
+fn ws_601_and_ctrl_poll_produce_identical_call_event_and_relay_info() {
+    let session_tok = URL_SAFE_NO_PAD.encode([15u8; 115]);
+    let alloc_tok = URL_SAFE_NO_PAD.encode([29u8; 115]);
+    let alloc = super::super::relay::allocation(&json!({
+        "sessId": alloc_tok,
+        "fromId": 31,
+        "toId": 32,
+        "servers": [{"rtpaddr": "8.8.4.4:4200", "rtcpaddr": "8.8.4.4:4201"}]
+    }))
+    .unwrap();
+
+    let primary_batch = json!({
+        "controls": [{
+            "content": {
+                "act_type": "voip",
+                "data": json!({
+                    "act": "request",
+                    "callId": 815,
+                    "callerId": "fake-peer-815",
+                    "callerName": "Fake Caller 815",
+                    "uidTo": 101,
+                    "uidFrom": 202,
+                    "session": session_tok,
+                    "codec": CODEC,
+                    "rtpAddress": "8.8.8.8:4200",
+                    "rtcpAddress": "8.8.8.8:4201",
+                    "params": json!({
+                        "ts": 1700000000000.0f64,
+                        "extendData": json!({
+                            "callType": 1,
+                            "srtpMode": 1,
+                            "negoVidQual": 1,
+                            "serverResult": [{"rtp": "1.1.1.1:4200", "rtt": 18}]
+                        }).to_string()
+                    }).to_string()
+                }).to_string()
+            }
+        }]
+    });
+
+    let ws_decoded = json!({"error_code": 0, "data": primary_batch});
+    let ws_batch = crate::zalo::ws::ws_event_payload(601, 0, &ws_decoded).unwrap();
+    let poll_env = json!({
+        "error_code": 0,
+        "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": primary_batch})).unwrap()
+    });
+    let poll_batch = crypto::postlogin(&poll_env, KEY).unwrap();
+
+    let ws_events = CallService::parse_events(&ws_batch);
+    let poll_events = CallService::parse_events(&poll_batch);
+    assert_eq!(ws_events.len(), 1);
+    assert_eq!(ws_events, poll_events);
+    assert_eq!(
+        super::super::relay::incoming(&ws_events[0].raw, &alloc),
+        super::super::relay::incoming(&poll_events[0].raw, &alloc),
+    );
+
+    let call_setting_tok = URL_SAFE_NO_PAD.encode([19u8; 115]);
+    let string_srtp_batch = json!({
+        "controls": [{
+            "content": {
+                "act_type": "voip",
+                "data": json!({
+                    "act": "request",
+                    "callId": 816,
+                    "callerId": "fake-peer-816",
+                    "uidTo": "303",
+                    "uidFrom": "404",
+                    "callSetting": {"session": call_setting_tok},
+                    "rtpAddress": "8.8.8.8:4200",
+                    "params": {
+                        "ts": "1700000001000",
+                        "extendData": {"callType": "1", "srtpMode": "0"}
+                    }
+                }).to_string()
+            }
+        }]
+    });
+    let ws_str = crate::zalo::ws::ws_event_payload(601, 1, &json!({"data": string_srtp_batch.to_string()})).unwrap();
+    let poll_str = crypto::postlogin(
+        &json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": string_srtp_batch})).unwrap()}),
+        KEY,
+    )
+    .unwrap();
+    let ws_str_events = CallService::parse_events(&ws_str);
+    let poll_str_events = CallService::parse_events(&poll_str);
+    assert_eq!(ws_str_events, poll_str_events);
+    let relay = super::super::relay::incoming(&ws_str_events[0].raw, &alloc);
+    assert_eq!(relay.session_id, call_setting_tok);
+    assert!(relay.srtp_key.is_none());
+    assert_eq!((relay.local_session, relay.peer_session), (Some(303), Some(404)));
+}
+
+#[tokio::test]
+async fn cross_via_duplicate_and_dead_media_trace_record_diagnostics_without_secrets() {
+    let (service, media, _wire, root, _server) = setup(0, 0, false, false).await;
+    let sess_a = URL_SAFE_NO_PAD.encode([41u8; 115]);
+    let sess_b = URL_SAFE_NO_PAD.encode([42u8; 115]);
+    let batch_a = json!({
+        "_ws_cmd": 601,
+        "_ws_sub": 0,
+        "controls": [{
+            "content": {
+                "act_type": "voip",
+                "data": json!({
+                    "act": "request",
+                    "callId": 920,
+                    "callerId": "fake-peer-920",
+                    "callerName": "synthetic-phone-920",
+                    "uidTo": 11,
+                    "uidFrom": 12,
+                    "session": sess_a,
+                    "codec": CODEC,
+                    "rtpAddress": "127.0.0.1:4400",
+                    "rtcpAddress": "127.0.0.1:4401",
+                    "params": json!({
+                        "ts": crate::auth::now() * 1000.0,
+                        "extendData": json!({
+                            "callType": 1,
+                            "srtpMode": 1,
+                            "serverResult": [{"rtp": "127.0.0.1:4500", "rtt": 15}]
+                        }).to_string()
+                    }).to_string()
+                }).to_string()
+            }
+        }]
+    });
+    let mut poll_same = batch_a.clone();
+    poll_same.as_object_mut().unwrap().remove("_ws_cmd");
+    poll_same.as_object_mut().unwrap().remove("_ws_sub");
+
+    service.handle_batch_from(&batch_a, "ws");
+    service.handle_batch_from(&poll_same, "ctrl_poll");
+
+    let batch_diff = json!({
+        "controls": [{
+            "content": {
+                "act_type": "voip",
+                "data": json!({
+                    "act": "request",
+                    "callId": 920,
+                    "callerId": "fake-peer-920",
+                    "uidTo": 11,
+                    "uidFrom": 12,
+                    "session": sess_b,
+                    "rtpAddress": "127.0.0.1:4600",
+                    "rtcpAddress": "127.0.0.1:4601",
+                    "params": json!({
+                        "ts": crate::auth::now() * 1000.0,
+                        "extendData": json!({"callType": 1, "srtpMode": 0}).to_string()
+                    }).to_string()
+                }).to_string()
+            }
+        }]
+    });
+    service.handle_batch_from(&batch_diff, "ctrl_poll");
+
+    let ans = service.answer(Some(920)).await.unwrap();
+    assert_eq!(ans["ok"], true);
+    *media.state.lock().unwrap() = Some(super::super::media::MediaState {
+        srtp_wired: true,
+        counters: json!({
+            "rx_total": 10,
+            "rtp_rx": 0,
+            "rtp_tx": 388,
+            "rtp_rx_dropped": 4,
+            "rtp_rx_ssrc_mismatch": 3,
+            "rtp_rx_srtp_fail": 4,
+            "rtcp_rx": 2,
+            "rtcp_tx": 5,
+            "video_rx": 0,
+            "video_bad": 5,
+            "type02_rx": 1,
+            "ping_reply_rx": 9,
+            "unknown_rx": 0,
+            "setup_init_tx": 2,
+            "alt_join_tx": 1,
+            "relay_selected": 0,
+            "relay_switched": 0,
+            "send_errors": 0,
+            "recv_errors": 0
+        }),
+        ..Default::default()
+    });
+    media.emit(920, MediaEvent::MediaLost);
+    flush().await;
+
+    let log = std::fs::read_to_string(root.0.join("calltrace/920.log")).unwrap();
+    for expected in [
+        "stage=incoming_request via=ws call_type=video",
+        "ws_cmd=601",
+        "has_uid_to=true",
+        "has_uid_from=true",
+        "srtp_mode=1",
+        "has_explicit_key=false",
+        "server_result_cnt=1",
+        "raw_keys=",
+        "ext_keys=",
+        "via=ctrl_poll ignored=true reason=duplicate same_raw=true first_via=ws",
+        "via=ctrl_poll ignored=true reason=duplicate same_raw=false same_rtp=false same_sess=false same_srtp=false same_uid=true",
+        "stage=relay_info",
+        "local_src=event peer_src=event local_match=false peer_match=false key_src=session srtp_mode=1",
+        "stage=dead_media direction=in reason=dead_media rx_total=10 rtp_rx=0 rtp_tx=388 rtp_rx_dropped=4 rtp_rx_ssrc_mismatch=3 rtp_rx_srtp_fail=4 rtcp_rx=2 rtcp_tx=5 video_rx=0 video_bad=5 type02_rx=1 ping_reply_rx=9",
+    ] {
+        assert!(log.contains(expected), "missing `{expected}` in:\n{log}");
+    }
+    for secret in [
+        sess_a.as_str(),
+        sess_b.as_str(),
+        "synthetic-phone-920",
+        "127.0.0.1:4400",
+        "127.0.0.1:4500",
+        "127.0.0.1:4600",
+        "fake-cookie",
+    ] {
+        assert!(!log.contains(secret), "secret `{secret}` leaked in:\n{log}");
+    }
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn incoming_voice_upgrade_video_returns_conflict_without_signal_or_media() {
+    let (service, media, wire, root, _server) = setup(0, 0, false, true).await;
+    let id: u32 = 970;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+    let entry = service.store.find(id).unwrap();
+    assert_eq!(entry.direction, "in");
+    assert_eq!(entry.call_type, "user");
+    assert_eq!(entry.status, "answered");
+
+    let err1 = service.upgrade_video(id).await.unwrap_err();
+    assert!(matches!(err1, CallServiceError::Conflict("upgrade_video_unsupported")));
+    let err2 = service.control_media(id, "start", "upgrade", json!({"camera_url": "test"})).await.unwrap_err();
+    assert!(matches!(err2, CallServiceError::Conflict("upgrade_video_unsupported")));
+
+    assert!(!wire.requests.lock().unwrap().iter().any(|(path, _)| path.ends_with("requestaudio2video")));
+    assert!(!media.actions.lock().unwrap().iter().any(|action| action == "start:upgrade"));
+    assert_eq!(trace::safe_reason("upgrade_video_unsupported"), "upgrade_video_unsupported");
+
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(
+        log.contains("stage=video_signal op=skip target=upgrade ok=false reason=upgrade_video_unsupported direction=in"),
+        "missing expected log line in:\n{log}"
+    );
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn outgoing_upgrade_video_minus100_maps_to_conflict_caches_and_skips_media() {
+    let root = Fixture::new();
+    let wire = Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        hooks: Arc::new(Mutex::new(Vec::new())),
+        answer_code: 0,
+        request_status: 0,
+        redirect: false,
+        token: URL_SAFE_NO_PAD.encode([31u8; 115]),
+        allocation_key: Arc::new(Mutex::new(None)),
+        timeline: Default::default(),
+    };
+    async fn signal_a2v_minus100(State(wire): State<Wire>, request: Request) -> axum::response::Response {
+        let path = request.uri().path().to_owned();
+        let url = reqwest::Url::parse(&format!("http://fixture.invalid{}", request.uri())).unwrap();
+        let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        let body = crypto::postlogin(&json!({"data": query["params"]}), KEY).unwrap();
+        wire.requests.lock().unwrap().push((path.clone(), body));
+        let code: i64 = if path.ends_with("/requestaudio2video") { -100 } else { 0 };
+        let response = if path.ends_with("/requestcall") {
+            json!({"status": 0, "sessId": wire.token, "fromId": 21, "toId": 22, "servers": [{"rtpaddr": "127.0.0.1:4200", "rtcpaddr": "127.0.0.1:4201"}, {"rtpaddr": "127.0.0.1:4300", "rtcpaddr": "127.0.0.1:4301"}]})
+        } else if path.ends_with("/request") {
+            json!({"status": 0})
+        } else {
+            json!({"ok": true})
+        };
+        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({"error_code": code, "data": response})).unwrap()})).into_response()
+    }
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/api/voicecall/{*path}", get(signal_a2v_minus100))
+            .route("/hook", post(hook))
+            .with_state(wire.clone()),
+    ).await;
+    let endpoints = ZaloEndpoints::loopback(server.addr);
+    let mut http = ZaloHttp::new(endpoints.clone(), "synthetic-agent").unwrap();
+    http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+    let session: Session = serde_json::from_value(json!({"zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "synthetic-device", "uid": "fake-own", "client": "pc"})).unwrap();
+    let chat = Arc::new(Chat::new(Arc::new(http), endpoints, session, (24, 697), Arc::new(std::sync::atomic::AtomicBool::new(true)), Arc::new(crate::zalo::file_async::FileAsync::default())));
+    let hooks = Webhooks::open(&root.0, &json!({"call_webhook_url": format!("http://{}/hook", server.addr)}));
+    let media = Arc::new(FakeMedia { first: false, actions: wire.timeline.clone(), ..Default::default() });
+    let mut service = CallService::new(chat, hooks, Arc::new(EventHub::default()), Some(media.clone()), &root.0);
+    let inner = Arc::get_mut(&mut service).unwrap();
+    inner.min_ring = Duration::ZERO;
+    inner.connect_wait = Duration::from_millis(100);
+
+    let requested = service.request(&json!({"callee_id": "fake-peer"})).await.unwrap();
+    let id = requested["call_id"].as_u64().unwrap() as u32;
+    media.emit(id, MediaEvent::FirstPhonePacket);
+    flush().await;
+    assert_eq!(service.store.find(id).unwrap().status, "answered");
+
+    let err1 = service.control_media(id, "start", "upgrade", json!({"camera_url": "test"})).await.unwrap_err();
+    assert!(matches!(err1, CallServiceError::Conflict("upgrade_video_unsupported")));
+    {
+        let requests = wire.requests.lock().unwrap();
+        let upgrades: Vec<_> = requests.iter().filter(|(path, _)| path.ends_with("requestaudio2video")).collect();
+        assert_eq!(upgrades.len(), 1);
+        assert_eq!(upgrades[0].1["status"], 1);
+    }
+    assert!(!media.actions.lock().unwrap().iter().any(|action| action == "start:upgrade"));
+    assert_eq!(service.store.find(id).unwrap().diag["upgrade_video_unsupported"], true);
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(log.contains("code=-100 reason=upgrade_video_unsupported"), "missing expected text in:\n{log}");
+
+    let err2 = service.control_media(id, "start", "upgrade", json!({"camera_url": "test"})).await.unwrap_err();
+    assert!(matches!(err2, CallServiceError::Conflict("upgrade_video_unsupported")));
+    assert_eq!(
+        wire.requests.lock().unwrap().iter().filter(|(path, _)| path.ends_with("requestaudio2video")).count(),
+        1
+    );
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn video_call_upgrade_skips_redundant_a2v_signal() {
+    let (service, media, wire, _root, _server) = setup(0, 0, false, true).await;
+    let id: u32 = 971;
+    let mut batch = event("request", id);
+    let mut raw: Value = serde_json::from_str(batch["controls"][0]["content"]["data"].as_str().unwrap()).unwrap();
+    raw["callType"] = json!(1);
+    batch["controls"][0]["content"]["data"] = json!(raw.to_string());
+    service.handle_batch(&batch);
+    service.answer(Some(id)).await.unwrap();
+    assert_eq!(service.store.find(id).unwrap().call_type, "video");
+
+    let res = service.control_media(id, "start", "upgrade", json!({"camera_url": "test"})).await.unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(
+        wire.requests.lock().unwrap().iter().filter(|(path, _)| path.ends_with("requestaudio2video")).count(),
+        0
+    );
+    assert!(media.actions.lock().unwrap().iter().any(|action| action == "start:upgrade"));
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn fresh_service_immediate_incoming_answers_without_unready_bg_tasks_and_traces_uptime_and_readiness() {
+    let (service, media, _wire, root, _server) = setup(0, 0, false, false).await;
+    service.set_contacts(Arc::new(crate::zalo::contacts::ContactBook::default()));
+    let startup = Arc::new(Mutex::new(StartupStatus {
+        ws_state: "connected",
+        ws_up_s: Some(0),
+        ws_hb: 0,
+        ctrl_polls: 0,
+        msg_polls: 0,
+        keepalive_ok: 0,
+        login_refresh: 0,
+        backfill_done: false,
+    }));
+    let startup_probe = startup.clone();
+    service.set_startup_probe(Arc::new(move || startup_probe.lock().unwrap().clone()));
+
+    let sess = URL_SAFE_NO_PAD.encode([51u8; 115]);
+    let batch = json!({
+        "_ws_cmd": 601,
+        "_ws_sub": 0,
+        "controls": [{
+            "content": {
+                "act_type": "voip",
+                "data": json!({
+                    "act": "request",
+                    "callId": 930,
+                    "callerId": "fake-peer-930",
+                    "callerName": "synthetic-phone-930",
+                    "uidTo": 11,
+                    "uidFrom": 12,
+                    "session": sess,
+                    "codec": CODEC,
+                    "rtpAddress": "127.0.0.1:4400",
+                    "rtcpAddress": "127.0.0.1:4401",
+                    "params": json!({
+                        "ts": crate::auth::now() * 1000.0,
+                        "extendData": json!({"callType": 0, "srtpMode": 1}).to_string()
+                    }).to_string()
+                }).to_string()
+            }
+        }]
+    });
+    service.handle_batch_from(&batch, "ws");
+
+    let ans = service.answer(Some(930)).await.unwrap();
+    assert_eq!(ans["ok"], true);
+    {
+        let starts = media.starts.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        let (_, relay, _, _) = &starts[0];
+        assert!(relay.srtp_key.is_some());
+        assert_eq!(relay.local_session, Some(11));
+        assert_eq!(relay.peer_session, Some(12));
+    }
+
+    *startup.lock().unwrap() = StartupStatus {
+        ws_state: "connected",
+        ws_up_s: Some(25),
+        ws_hb: 1,
+        ctrl_polls: 2,
+        msg_polls: 2,
+        keepalive_ok: 1,
+        login_refresh: 0,
+        backfill_done: true,
+    };
+    media.emit(930, MediaEvent::MediaLost);
+    flush().await;
+
+    let log = std::fs::read_to_string(root.0.join("calltrace/930.log")).unwrap();
+    let incoming_line = log
+        .lines()
+        .find(|line| line.contains("stage=incoming_request"))
+        .unwrap_or_else(|| panic!("missing stage=incoming_request line in:\n{log}"));
+    for expected in [
+        "uptime_s=",
+        "calls_seen=1",
+        "media_ready=true",
+        "contacts_ready=false",
+        "ws_state=connected",
+        "ws_up_s=0",
+        "ws_hb=0",
+        "ctrl_polls=0",
+        "msg_polls=0",
+        "keepalive_ok=0",
+        "login_refresh=0",
+        "backfill_done=false",
+    ] {
+        assert!(
+            incoming_line.contains(expected),
+            "missing `{expected}` in incoming_request line:\n{incoming_line}"
+        );
+    }
+    let uptime_s: u64 = incoming_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("uptime_s="))
+        .expect("uptime_s= token")
+        .parse()
+        .expect("numeric uptime_s");
+    assert!(uptime_s <= 10, "expected uptime_s <= 10, got {uptime_s}");
+
+    let dead_media_line = log
+        .lines()
+        .find(|line| line.contains("stage=dead_media"))
+        .unwrap_or_else(|| panic!("missing stage=dead_media line in:\n{log}"));
+    for expected in [
+        "uptime_s=",
+        "calls_seen=1",
+        "media_ready=true",
+        "contacts_ready=false",
+        "ws_state=connected",
+        "ws_up_s=25",
+        "ws_hb=1",
+        "ctrl_polls=2",
+        "msg_polls=2",
+        "keepalive_ok=1",
+        "login_refresh=0",
+        "backfill_done=true",
+    ] {
+        assert!(
+            dead_media_line.contains(expected),
+            "missing `{expected}` in dead_media line:\n{dead_media_line}"
+        );
+    }
+
+    for secret in [
+        sess.as_str(),
+        "fake-cookie",
+        "synthetic-phone-930",
+        "127.0.0.1:4400",
+    ] {
+        assert!(!log.contains(secret), "secret `{secret}` leaked in:\n{log}");
+    }
     service.shutdown();
 }

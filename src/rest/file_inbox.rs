@@ -100,6 +100,47 @@ fn bytes_headers(mime: &str, disposition: &str) -> HeaderMap {
     headers
 }
 
+fn media_processing_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "2"), (header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "error": "anh dang duoc Zalo xu ly, vui long thu lai sau",
+            "code": "media_processing",
+            "retry_after_seconds": 2
+        })),
+    )
+        .into_response()
+}
+
+fn view_upstream_error(err: Error) -> Response {
+    match err {
+        Error::Blocked => error(StatusCode::FORBIDDEN, &err.message()),
+        Error::Timeout | Error::Upstream(408) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error": err.message()})),
+        )
+            .into_response(),
+        Error::Upstream(202) => media_processing_response(),
+        Error::Upstream(429) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "2"), (header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error": err.message(), "retry_after_seconds": 2})),
+        )
+            .into_response(),
+        Error::Upstream(410) => error(StatusCode::GONE, &err.message()),
+        Error::Upstream(500..=599) | Error::Network | Error::Integrity | Error::Local => (
+            StatusCode::BAD_GATEWAY,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error": err.message()})),
+        )
+            .into_response(),
+        Error::Upstream(_) => error(StatusCode::NOT_FOUND, &err.message()),
+        Error::TooLarge => error(StatusCode::PAYLOAD_TOO_LARGE, &err.message()),
+    }
+}
+
 pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Response {
     let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
     let query = query(&request);
@@ -141,16 +182,7 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
         Ok(value) => value,
         Err(err) => {
             eprintln!("[file_view] thread={}:{} msg_id={} loi={}", file.kind, file.thread, id, err.message());
-            let status = match err {
-                Error::Blocked => StatusCode::FORBIDDEN,
-                Error::Timeout => StatusCode::GATEWAY_TIMEOUT,
-                Error::Upstream(410) => StatusCode::GONE,
-                // 5xx từ CDN Zalo (server lỗi/quá tải): trả BAD_GATEWAY để phân biệt với "tin không tồn tại" (404)
-                Error::Upstream(500..=599) | Error::Network | Error::Integrity | Error::Local => StatusCode::BAD_GATEWAY,
-                Error::Upstream(_) => StatusCode::NOT_FOUND,
-                Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            };
-            return error(status, &err.message());
+            return view_upstream_error(err);
         }
     };
     if fetched.status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -229,6 +261,7 @@ pub(super) async fn redownload(State(app): State<Arc<App>>, request: Request) ->
     let name = file.name.clone();
     match receive.file_inbox.download(file).await {
         Ok(size) => Json(json!({"ok":true,"file_name":name,"size_bytes":size,"status":"downloaded"})).into_response(),
+        Err(Error::Upstream(202)) => media_processing_response(),
         Err(err @ Error::Timeout) => error(StatusCode::GATEWAY_TIMEOUT, &err.message()),
         Err(err) => error(StatusCode::BAD_GATEWAY, &err.message()),
     }
@@ -248,6 +281,7 @@ pub(super) async fn forward(State(app): State<Arc<App>>, request: Request) -> Re
         None if file.view_url(false).is_empty() => return absent(),
         None => match receive.file_inbox.fetch_full(&file).await {
             Ok(data) => data,
+            Err(Error::Upstream(202)) => return media_processing_response(),
             Err(err @ Error::Timeout) => return error(StatusCode::GATEWAY_TIMEOUT, &err.message()),
             Err(err) => return error(StatusCode::NOT_FOUND, &err.message()),
         },
@@ -705,5 +739,114 @@ mod tests {
         assert_eq!(data.as_ref(), b"retry-good");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn file_view_retries_http_202_until_200_and_returns_503_when_always_202() {
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let forever_hits = Arc::new(AtomicUsize::new(0));
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/thumb-202-then-200", get({
+                let ok_hits = ok_hits.clone();
+                move || {
+                    let ok_hits = ok_hits.clone();
+                    async move {
+                        let n = ok_hits.fetch_add(1, Ordering::SeqCst);
+                        if n < 2 {
+                            StatusCode::ACCEPTED.into_response()
+                        } else {
+                            ([(header::CONTENT_TYPE, "image/png")], PNG).into_response()
+                        }
+                    }
+                }
+            }))
+            .route("/thumb-always-202", get({
+                let forever_hits = forever_hits.clone();
+                move || {
+                    let forever_hits = forever_hits.clone();
+                    async move {
+                        forever_hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::ACCEPTED
+                    }
+                }
+            }))
+            .route("/photo-429", get(|| async { StatusCode::TOO_MANY_REQUESTS }))).await;
+
+        let root = Fixture::new();
+        let second = Accounts::open(&root.0, None).prepare_additional("two").unwrap();
+        for (dir, uid) in [(&root.0, "one"), (&second, "two")] {
+            let data = json!({"uid":uid,"zpw_sek":format!("fake-{uid}"),"client":"pc","device_id":"fake-device",
+                "zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg=="});
+            write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
+        }
+        let base = format!("http://{}", fake.addr);
+        let thread = "7953696368991176113";
+        let store = crate::store::Store::open(&second, "two").unwrap();
+        for (id, name, file_url, thumb_url) in [
+            ("photo-202-ok", "ok.png", format!("{base}/thumb-202-then-200"), format!("{base}/thumb-202-then-200")),
+            ("photo-202-forever", "forever.png", format!("{base}/thumb-always-202"), format!("{base}/thumb-always-202")),
+            ("photo-429", "rate.png", format!("{base}/photo-429"), format!("{base}/photo-429")),
+        ] {
+            assert!(store.record("group", thread, &json!({
+                "id": id,
+                "kind": "photo",
+                "file_name": name,
+                "file_url": file_url,
+                "thumb_url": thumb_url,
+            })).unwrap());
+        }
+        drop(store);
+
+        let app = router_with_endpoints(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(fake.addr));
+        let cookie = login_ok(&app).await;
+        let policy = crate::calls::source::ZaloFileHttpPolicy {
+            connect_timeout: Duration::from_secs(2),
+            first_byte_timeout: Duration::from_secs(2),
+            chunk_read_timeout: Duration::from_secs(2),
+            max_retries: 2,
+            backoff_base: Duration::from_millis(15),
+        };
+
+        let (code, headers, data) = TEST_VIEW_OVERRIDE.scope((Duration::from_secs(5), policy), async {
+            bytes(
+                &app,
+                &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=photo-202-ok&thumb=1&account=two"),
+                &cookie,
+                "",
+            ).await
+        }).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(data.as_ref(), PNG);
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 3);
+
+        let (code, headers, body) = TEST_VIEW_OVERRIDE.scope((Duration::from_secs(5), policy), async {
+            send(
+                &app,
+                "GET",
+                &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=photo-202-forever&thumb=1&account=two"),
+                &cookie,
+                "",
+            ).await
+        }).await;
+        assert_eq!(code, 503);
+        assert_eq!(headers[header::RETRY_AFTER], "2");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body["code"], "media_processing");
+        assert_eq!(body["retry_after_seconds"], 2);
+        assert_eq!(forever_hits.load(Ordering::SeqCst), 4);
+
+        let (code, headers, _body) = TEST_VIEW_OVERRIDE.scope((Duration::from_secs(5), policy), async {
+            send(
+                &app,
+                "GET",
+                &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=photo-429&account=two"),
+                &cookie,
+                "",
+            ).await
+        }).await;
+        assert_eq!(code, 429);
+        assert_eq!(headers[header::RETRY_AFTER], "2");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     }
 }

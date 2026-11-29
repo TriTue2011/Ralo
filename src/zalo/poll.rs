@@ -93,7 +93,7 @@ impl Poller {
                         }
                         Err(_) => {
                             eprintln!(
-                                "[bu_da_doc] lo={} moc={} giam={} loi=luu_tru",
+                                "[bu_da_doc] nguon=lp_chat lo={} moc={} giam={} loi=luu_tru",
                                 summary.batches, summary.markers, summary.decreased
                             );
                             return summary;
@@ -107,7 +107,7 @@ impl Poller {
                 Ok(Outcome::Empty) | Ok(Outcome::Rotated) => break,
                 Err(err) => {
                     eprintln!(
-                        "[bu_da_doc] lo={} moc={} giam={} loi={err}",
+                        "[bu_da_doc] nguon=lp_chat lo={} moc={} giam={} loi={err}",
                         summary.batches, summary.markers, summary.decreased
                     );
                     return summary;
@@ -115,7 +115,7 @@ impl Poller {
             }
         }
         eprintln!(
-            "[bu_da_doc] lo={} moc={} giam={}",
+            "[bu_da_doc] nguon=lp_chat lo={} moc={} giam={}",
             summary.batches, summary.markers, summary.decreased
         );
         summary

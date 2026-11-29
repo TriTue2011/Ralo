@@ -166,6 +166,7 @@ fn service_error_status_and_code(err: &crate::calls::service::CallServiceError) 
             }
         }
         CallServiceError::Bad(code) => (StatusCode::BAD_REQUEST, *code),
+        CallServiceError::Conflict(code) => (StatusCode::CONFLICT, *code),
         CallServiceError::Upstream(crate::zalo::chat::Error::LoggedOut) => (StatusCode::UNAUTHORIZED, err.error()),
         CallServiceError::BadGateway(_) | CallServiceError::BadGatewayDiag(_, _) | CallServiceError::Upstream(_) => (StatusCode::BAD_GATEWAY, err.error()),
     }
@@ -185,6 +186,14 @@ fn result(result: Result<Value, crate::calls::service::CallServiceError>) -> Res
         Ok(value) => Json(value).into_response(),
         Err(CallServiceError::Business(code)) => Json(json!({"ok":false,"error":code})).into_response(),
         Err(CallServiceError::Unsupported("group_call_unsupported")) => Json(json!({"ok":false,"error":"group_call_unsupported","hint":"app chua ho tro cuoc goi nhom"})).into_response(),
+        Err(CallServiceError::Conflict("upgrade_video_unsupported")) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "error": "upgrade_video_unsupported", "hint": "Zalo khong ho tro chuyen cuoc goi thoai sang video"})),
+        ).into_response(),
+        Err(CallServiceError::Conflict(code)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "error": code})),
+        ).into_response(),
         Err(CallServiceError::Bad(code)) => error(StatusCode::BAD_REQUEST, code),
         Err(CallServiceError::Unsupported(code)) => error(StatusCode::BAD_REQUEST, code),
         Err(CallServiceError::BadGateway(code)) => error(StatusCode::BAD_GATEWAY, code),

@@ -1,6 +1,6 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 use serde_json::{Value, json};
@@ -38,6 +38,7 @@ pub struct Settings {
     pub ws_backoff: Duration,
     pub ws_max_backoff: Duration,
     pub recall_poll: Duration,
+    pub read_sync_interval: Duration,
     pub computer: String,
     pub cipher_key: Option<Vec<u8>>,
 }
@@ -58,6 +59,7 @@ impl Settings {
             ws_backoff: Duration::from_millis(config.ws_backoff_ms),
             ws_max_backoff: Duration::from_millis(config.ws_max_backoff_ms),
             recall_poll: Duration::from_millis(config.recall_poll_ms),
+            read_sync_interval: Duration::from_millis(config.read_sync_interval_ms),
             computer: config.zalo_computer.clone(),
             cipher_key: config.zalo_cipher_key.clone(),
         }
@@ -116,6 +118,8 @@ struct SyncCoordinator {
     refresh_auth_fails: Mutex<usize>,
     sync_retry_last: Mutex<Option<Instant>>,
     sync_retry_interval: Duration,
+    login_refreshes: Arc<AtomicU64>,
+    backfill_done: Arc<AtomicBool>,
 }
 
 impl SyncCoordinator {
@@ -307,7 +311,7 @@ impl SyncCoordinator {
                     if state == "connected" {
                         c.health.record("channel_open", "ws");
                         if c.ws_disconnected.swap(false, Ordering::AcqRel) {
-                            c.spawn_read_backfill();
+                            c.spawn_read_backfill(true);
                         }
                     } else if matches!(state, "backoff" | "standdown") {
                         c.ws_disconnected.store(true, Ordering::Release);
@@ -342,12 +346,15 @@ impl SyncCoordinator {
         }));
     }
 
-    fn spawn_read_backfill(self: &Arc<Self>) {
+    fn spawn_read_backfill(self: &Arc<Self>, include_lp_poll: bool) {
         if !self.valid.load(Ordering::Acquire) {
             return;
         }
         let config = self.msg_config.lock().unwrap().clone();
-        if config.urls.is_empty() {
+        let session = self.session.lock().unwrap().clone();
+        let run_lp = include_lp_poll && !config.urls.is_empty();
+        let run_last_msgs = !session.encryption_key().is_empty();
+        if !run_lp && !run_last_msgs {
             return;
         }
         let mut worker = self.read_backfill_worker.lock().unwrap();
@@ -357,20 +364,41 @@ impl SyncCoordinator {
         if worker.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let poller = Poller::new(
-            config.urls,
-            config.seconds,
-            config.endpoints,
-            config.http,
-            config.key,
-            config.identity,
-            Cursor::default(),
-        )
-        .with_timeout(Duration::from_secs(config.seconds.clamp(1, 12)));
+        let endpoints = self.endpoints.clone();
+        let http = self.http.clone();
+        let identity = self.identity;
         let ingress = self.ingress.clone();
         let valid = self.valid.clone();
+        let backfill_done = self.backfill_done.clone();
+        backfill_done.store(false, Ordering::Release);
         *worker = Some(tokio::spawn(async move {
-            let _ = poller.backfill_read_state(ingress, valid, 5).await;
+            if run_lp {
+                let poller = Poller::new(
+                    config.urls,
+                    config.seconds,
+                    config.endpoints,
+                    config.http,
+                    config.key,
+                    config.identity,
+                    Cursor::default(),
+                )
+                .with_timeout(Duration::from_secs(config.seconds.clamp(1, 12)));
+                let _ = poller
+                    .backfill_read_state(ingress.clone(), valid.clone(), 5)
+                    .await;
+            }
+            if run_last_msgs && valid.load(Ordering::Acquire) {
+                let _ = crate::zalo::phone_sync::sync_read_state_via_last_msgs(
+                    &endpoints,
+                    &http,
+                    &session,
+                    identity,
+                    &ingress,
+                    &valid,
+                )
+                .await;
+            }
+            backfill_done.store(true, Ordering::Release);
         }));
     }
 
@@ -431,14 +459,13 @@ impl SyncCoordinator {
         }
         let (device_id, computer) = {
             let s = self.session.lock().unwrap();
-            let comp = if s.computer_name().is_empty() {
-                self.computer.clone()
-            } else {
-                s.computer_name().to_owned()
-            };
+            let comp = s
+                .client()
+                .unwrap_or_else(|| qr_login::ClientKind::from_identity(self.identity))
+                .resolve_computer_name(s.computer_name(), &self.computer)
+                .to_owned();
             (s.device_id.clone(), comp)
         };
-        let computer = if computer.is_empty() { "ZaloPC".to_owned() } else { computer };
         let result = qr_login::fetch_login_info(
             &self.endpoints,
             &self.http,
@@ -538,6 +565,7 @@ impl SyncCoordinator {
                     *self.ws_urls.lock().unwrap() = ws_urls;
                 }
                 self.refresh_error.lock().unwrap().clear();
+                self.login_refreshes.fetch_add(1, Ordering::AcqRel);
                 Ok(true)
             }
         }
@@ -597,6 +625,7 @@ impl SyncCoordinator {
         };
         if refreshed && self.valid.load(Ordering::Acquire) {
             self.spawn_ws();
+            self.spawn_read_backfill(true);
         }
         let status = self.msg.lock().unwrap();
         json!({"ok": sync && status.state == "running", "sync": status.state, "sync_error": status.last_error})
@@ -697,12 +726,10 @@ impl Receive {
             )
             .map_err(|_| "khong_mo_duoc_kho_tin")?,
         );
-        let fallback_client = if identity.0 == 24 {
-            qr_login::ClientKind::Pc
-        } else {
-            qr_login::ClientKind::Web
-        };
-        let user_agent = session.client().unwrap_or(fallback_client).user_agent(identity);
+        let client = session
+            .client()
+            .unwrap_or_else(|| qr_login::ClientKind::from_identity(identity));
+        let user_agent = client.user_agent(identity);
         let mut http = ZaloHttp::new(endpoints.clone(), &user_agent).map_err(|_| "khong_tao_duoc_http_nhan")?;
         http.session_cookie(&settings.cookie_name, session.cookie()).map_err(|_| "cookie_zalo_khong_hop_le")?;
         let http = Arc::new(http);
@@ -836,6 +863,9 @@ impl Receive {
             ingress.set_phone_sync_hook(Arc::new(move |data| ps.handle_control_batch(data)));
         }
         phone_sync.spawn_resume_if_pending();
+        let keepalive_ok = Arc::new(AtomicU64::new(0));
+        let login_refreshes = Arc::new(AtomicU64::new(0));
+        let backfill_done = Arc::new(AtomicBool::new(true));
         let coordinator = Arc::new(SyncCoordinator {
             dir: settings.dir.clone(),
             session: Mutex::new(session.clone()),
@@ -876,6 +906,8 @@ impl Receive {
             refresh_auth_fails: Mutex::new(0),
             sync_retry_last: Mutex::new(None),
             sync_retry_interval: settings.sync_retry_interval,
+            login_refreshes: login_refreshes.clone(),
+            backfill_done: backfill_done.clone(),
         });
 
         {
@@ -883,7 +915,38 @@ impl Receive {
             let weak = Arc::downgrade(&coordinator);
             phone_sync.set_on_done(Arc::new(move || {
                 if let Some(c) = weak.upgrade() {
-                    c.spawn_read_backfill();
+                    c.spawn_read_backfill(true);
+                }
+            }));
+        }
+        {
+            let ws_st = ws.clone();
+            let ctrl_st = ctrl.clone();
+            let msg_st = msg.clone();
+            let ka_ok = keepalive_ok.clone();
+            let lr = login_refreshes.clone();
+            let bf = backfill_done.clone();
+            calls.set_startup_probe(Arc::new(move || {
+                let (ws_state, ws_up_s, ws_hb) = {
+                    let w = ws_st.lock().unwrap();
+                    let up = if w.state == "connected" {
+                        w.connected_at.map(|t| (crate::auth::now() - t).max(0.0) as u64)
+                    } else {
+                        None
+                    };
+                    (w.state, up, w.heartbeats)
+                };
+                let ctrl_polls = ctrl_st.lock().unwrap().polls;
+                let msg_polls = msg_st.lock().unwrap().polls;
+                crate::calls::service::StartupStatus {
+                    ws_state,
+                    ws_up_s,
+                    ws_hb,
+                    ctrl_polls,
+                    msg_polls,
+                    keepalive_ok: ka_ok.load(Ordering::Acquire),
+                    login_refresh: lr.load(Ordering::Acquire),
+                    backfill_done: bf.load(Ordering::Acquire),
                 }
             }));
         }
@@ -893,9 +956,8 @@ impl Receive {
         // Khi đã có con trỏ lưu trong sync_cursor.json, bộ kéo chính chỉ nhận hành động MỚI nên cần
         // một lượt bù «đã đọc» bằng con trỏ tạm mặc định; phiên mới tinh (con trỏ đã là mặc định)
         // thì bộ kéo chính vốn đang kéo từ đầu và không gửi trùng hai yêu cầu lp_chat.
-        if cursors.load(Channel::Msg, &session.uid_text()) != Cursor::default() {
-            coordinator.spawn_read_backfill();
-        }
+        let has_saved_cursor = cursors.load(Channel::Msg, &session.uid_text()) != Cursor::default();
+        coordinator.spawn_read_backfill(has_saved_cursor);
 
         if !session.cookie().is_empty() && !session.encryption_key().is_empty() {
             let warm_contacts = contacts.clone();
@@ -974,14 +1036,17 @@ impl Receive {
         {
             // keepAlive như Python (server.py check_keepalive): hỏi Zalo sau 20 giây rồi mỗi 300 giây; lỗi xác thực HAI lần liên tiếp ⇒ phiên đã chết
             // (kết thúc để UI hiện lại QR); lỗi mạng chỉ bỏ qua. Trước đây Rust không gọi keepAlive nên phiên có thể chết âm thầm.
-            let (coord, chat) = (coordinator.clone(), chat.clone());
+            let (coord, chat, ka_ok) = (coordinator.clone(), chat.clone(), keepalive_ok.clone());
             workers.push(tokio::spawn(async move {
                 let mut auth_fails = 0u32;
                 tokio::time::sleep(Duration::from_secs(20)).await;      // lần đầu sau 20 s (không chen vào lúc khởi động/đồng bộ ban đầu), rồi mỗi 300 s
                 loop {
                     if !coord.valid.load(Ordering::Acquire) { break; }
                     match chat.keep_alive().await {
-                        Ok(_) => auth_fails = 0,
+                        Ok(_) => {
+                            auth_fails = 0;
+                            ka_ok.fetch_add(1, Ordering::AcqRel);
+                        }
                         Err(error) if crate::zalo::chat::keep_alive_auth_error(&error) => {
                             auth_fails += 1;
                             if auth_fails >= 2 { coord.revoke("auth_failed", health::REASON_SESSION_REJECTED, "keepalive_auth"); break; }
@@ -989,6 +1054,20 @@ impl Receive {
                         Err(_) => {}
                     }
                     tokio::time::sleep(Duration::from_secs(300)).await;
+                }
+            }));
+        }
+
+        if !session.cookie().is_empty() && !session.encryption_key().is_empty() {
+            let coord = coordinator.clone();
+            let interval = settings.read_sync_interval;
+            workers.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if !coord.valid.load(Ordering::Acquire) {
+                        break;
+                    }
+                    coord.spawn_read_backfill(false);
                 }
             }));
         }
@@ -1787,5 +1866,254 @@ mod tests {
                 .as_ref()
                 .is_none_or(JoinHandle::is_finished)
         );
+    }
+
+    #[tokio::test]
+    async fn startup_and_periodic_read_sync_uses_get_last_msgs_when_lp_chat_has_no_markers() {
+        use axum::{http::Uri, routing::any};
+
+        let root = Fixture::new();
+        CursorStore::open(&root.0)
+            .save(
+                Channel::Msg,
+                "fake-own",
+                &Cursor::from_value(&json!({"lastActionId": "500000"})),
+            )
+            .unwrap();
+        {
+            let store = Store::open(&root.0, "fake-own").unwrap();
+            for (msg_id, ts_sec, ts_ms) in [
+                ("m1", 1700000010.0, 1700000010000_i64),
+                ("m2", 1700000020.0, 1700000020000_i64),
+            ] {
+                store
+                    .record(
+                        "user",
+                        "peer-1",
+                        &json!({
+                            "id": msg_id,
+                            "sender_id": "peer-1",
+                            "sender_name": "Peer 1",
+                            "text": msg_id,
+                            "time": ts_sec,
+                            "kind": "text",
+                            "is_self": false,
+                            "raw": {"msgId": msg_id, "uidFrom": "peer-1", "ts": ts_ms}
+                        }),
+                    )
+                    .unwrap();
+            }
+            store
+                .record(
+                    "group",
+                    "7953696368991176113",
+                    &json!({
+                        "id": "g1",
+                        "sender_id": "peer-2",
+                        "sender_name": "Peer 2",
+                        "text": "g1",
+                        "time": 1700000030.0,
+                        "kind": "text",
+                        "is_self": false,
+                        "raw": {"msgId": "g1", "uidFrom": "peer-2", "ts": 1700000030000_i64}
+                    }),
+                )
+                .unwrap();
+        }
+
+        let last_msgs_hits = Arc::new(AtomicUsize::new(0));
+        let lmh = last_msgs_hits.clone();
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/lp/",
+                    get(move |uri: Uri| async move {
+                        let params = uri
+                            .query()
+                            .unwrap_or("")
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("params="))
+                            .unwrap_or("");
+                        if !params.starts_with("1,1,") {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        Json(json!({
+                            "error_code": 0,
+                            "data": crypto::session_encrypt(
+                                KEY,
+                                &json!({"error_code": 0, "data": {"lastActionId": "500000", "more": 0}}),
+                            ).unwrap()
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/preloadconvers/get-last-msgs",
+                    any(move || {
+                        let lmh = lmh.clone();
+                        async move {
+                            let hit = lmh.fetch_add(1, Ordering::Relaxed);
+                            let data = if hit == 0 {
+                                json!({
+                                    "statusMap": {
+                                        "clearUnreads": [{
+                                            "idTo": "peer-1",
+                                            "ts": 1700000020000_i64,
+                                            "lastMsgId": "m2"
+                                        }]
+                                    }
+                                })
+                            } else if hit == 1 {
+                                json!({})
+                            } else {
+                                json!({
+                                    "statusMap": {
+                                        "clearUnreads": [{
+                                            "idTo": "7953696368991176113",
+                                            "isGroup": 1,
+                                            "ts": 1700000030000_i64,
+                                            "lastMsgId": "g1"
+                                        }]
+                                    }
+                                })
+                            };
+                            Json(json!({
+                                "error_code": 0,
+                                "data": crypto::session_encrypt(
+                                    KEY,
+                                    &json!({"error_code": 0, "data": data}),
+                                ).unwrap()
+                            }))
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "0"),
+                ("ZALO_PC_READ_SYNC_INTERVAL_MS", "60"),
+            ])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "poll_msg_urls": [format!("http://{}/lp", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        let unread_for = |thread_type: &str, peer: &str| -> Option<u64> {
+            receive
+                .ingress
+                .store
+                .threads()
+                .unwrap()
+                .into_iter()
+                .find(|t| t["thread_type"] == thread_type && t["thread_id"] == peer)
+                .and_then(|t| t["unread"].as_u64())
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(unread_for("user", "peer-1") == Some(0)
+                && unread_for("group", "7953696368991176113") == Some(0))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let hits_settled = last_msgs_hits.load(Ordering::Relaxed);
+        assert!(hits_settled >= 3);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(last_msgs_hits.load(Ordering::Relaxed), hits_settled);
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn web_refresh_poll_endpoints_sends_web_computer_name_and_web_user_agent() {
+        use std::collections::HashMap;
+        use axum::http::{HeaderMap, Uri, header};
+
+        let captured: Arc<Mutex<Option<(String, String, HashMap<String, String>)>>> =
+            Arc::new(Mutex::new(None));
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/api/login/getLoginInfo",
+            get({
+                let captured = captured.clone();
+                move |headers: HeaderMap, uri: Uri| {
+                    let captured = captured.clone();
+                    async move {
+                        let host = headers[header::HOST].to_str().unwrap().to_owned();
+                        let ua = headers[header::USER_AGENT].to_str().unwrap().to_owned();
+                        let origin = headers[header::ORIGIN].to_str().unwrap().to_owned();
+                        let url = reqwest::Url::parse(&format!("http://fake.invalid{uri}")).unwrap();
+                        let query: HashMap<String, String> =
+                            url.query_pairs().into_owned().collect();
+                        *captured.lock().unwrap() = Some((ua, origin, query));
+                        Json(json!({
+                            "error_code": 0,
+                            "data": {
+                                "zpw_enk": KEY,
+                                "zpw_chts_new": [format!("http://{host}/msg")],
+                                "zpw_ctrs_new": [format!("http://{host}/ctl")],
+                            }
+                        }))
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let root = Fixture::new();
+        let config = root
+            .config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_COMPUTER_NAME", "MY-WINDOWS-PC")])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "client": "web",
+            "computer": "DESKTOP-OLD",
+            "device_id": "fake-web-id",
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (30, 695),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        let ok = receive.coordinator.refresh_poll_endpoints().await.unwrap();
+        assert!(ok);
+
+        let (ua, origin, query) = captured.lock().unwrap().take().unwrap();
+        assert_eq!(query.get("computer_name").map(String::as_str), Some("Web"));
+        assert_eq!(query.get("type").map(String::as_str), Some("30"));
+        assert_eq!(query.get("client_version").map(String::as_str), Some("695"));
+        assert_eq!(query.get("imei").map(String::as_str), Some("fake-web-id"));
+        assert_eq!(ua, qr_login::WEB_USER_AGENT);
+        assert_eq!(origin, "https://chat.zalo.me");
+
+        receive.stop();
     }
 }

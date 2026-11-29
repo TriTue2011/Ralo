@@ -444,7 +444,7 @@ fn proxy_client(proxy:&str,agent:&str,jar:Arc<Jar>)->Result<Client,Error> {
 
 pub(crate) async fn test_proxy(proxy:&str)->Value {
     let started=std::time::Instant::now();
-    let client=match proxy_client(proxy,"zalo-pc-qr/1.0",Arc::new(Jar::default())) {
+    let client=match proxy_client(proxy,super::qr_login::WEB_USER_AGENT,Arc::new(Jar::default())) {
         Ok(client)=>client,Err(_)=>return serde_json::json!({"ok":false,"error":"khong_tao_duoc_khach_proxy"}),
     };
     let result=tokio::time::timeout(Duration::from_secs(8),client.get(AUTH).send()).await;

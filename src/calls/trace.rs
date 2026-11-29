@@ -19,7 +19,7 @@ pub const GENERAL_ID: &str = "_chung";
 const MAX_BYTES: usize = 6 * 1024 * 1024;
 const KEEP_GOOD: usize = 3;
 const KEEP_BAD: usize = 30;
-const MAX_DETAIL_CHARS: usize = 420;
+const MAX_DETAIL_CHARS: usize = 768;
 
 struct TraceState {
     started: HashMap<u32, (Instant, bool)>,
@@ -497,6 +497,7 @@ pub fn safe_reason(reason: &str) -> String {
         | "chua_co_mic_url"
         | "chua_co_speaker_url"
         | "chua_co_camera"
+        | "upgrade_video_unsupported"
         | "account_phai_la_chuoi"
         | "thiet_bi_ha_khong_co_trong_danh_sach"
         | "media_error"
@@ -666,10 +667,44 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "recv_errors"
                     | "rx_total"
                     | "ping_reply_rx"
+                    | "ws_cmd"
+                    | "server_result_cnt"
+                    | "rtp_rx"
+                    | "rtp_tx"
+                    | "rtp_rx_dropped"
+                    | "rtp_rx_ssrc_mismatch"
+                    | "rtp_rx_srtp_fail"
+                    | "rtcp_rx"
+                    | "rtcp_tx"
+                    | "video_rx"
+                    | "video_bad"
+                    | "alt_join_tx"
+                    | "relay_selected_idx"
+                    | "relay_switched"
+                    | "uptime_s"
+                    | "calls_seen"
+                    | "ws_up_s"
+                    | "ws_hb"
+                    | "ctrl_polls"
+                    | "msg_polls"
+                    | "keepalive_ok"
+                    | "login_refresh"
             ) {
                 let valid = v.len() <= 20
                     && v.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'>'));
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if matches!(low.as_str(), "raw_keys" | "ext_keys") {
+                let valid = v == "-"
+                    || (!v.is_empty()
+                        && v.len() <= 120
+                        && v.split(',').all(|part| {
+                            !part.is_empty()
+                                && part.len() <= 24
+                                && part
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                        }));
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if low == "caller" {
                 // NHÃN loại người gọi API (không phải bí mật): chỉ nhận đúng các nhãn đã biết, còn lại che.
@@ -766,10 +801,28 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "prev_status"
                     | "call_status"
                     | "current_status"
+                    | "has_uid_to"
+                    | "has_uid_from"
+                    | "has_explicit_key"
+                    | "has_p2p"
+                    | "local_src"
+                    | "peer_src"
+                    | "local_match"
+                    | "peer_match"
+                    | "first_via"
+                    | "same_raw"
+                    | "same_rtp"
+                    | "same_sess"
+                    | "same_srtp"
+                    | "same_uid"
                     | "unsupported"
                     | "ignored"
                     | "parsed"
                     | "step_changed"
+                    | "media_ready"
+                    | "contacts_ready"
+                    | "ws_state"
+                    | "backfill_done"
             ) {
                 out.push(format!("{k}={}", sanitize_bare_value(v)));
             } else if matches!(
@@ -996,6 +1049,141 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&chung_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_non_secret_call_shape_and_media_counters_while_masking_secrets() {
+        let shape = sanitize_detail(
+            "ws_cmd=601 has_uid_to=true has_uid_from=true srtp_mode=1 has_explicit_key=false \
+             server_result_cnt=4 has_p2p=false raw_keys=act,callId,params ext_keys=callType,srtpMode \
+             local_src=event peer_src=alloc local_match=false peer_match=true key_src=session \
+             first_via=ws same_raw=false same_rtp=true same_sess=false same_srtp=true same_uid=false",
+        );
+        for expected in [
+            "ws_cmd=601",
+            "has_uid_to=true",
+            "has_explicit_key=false",
+            "raw_keys=act,callId,params",
+            "ext_keys=callType,srtpMode",
+            "local_src=event",
+            "peer_src=alloc",
+            "local_match=false",
+            "key_src=session",
+            "first_via=ws",
+            "same_sess=false",
+        ] {
+            assert!(shape.contains(expected), "missing `{expected}` in `{shape}`");
+        }
+
+        let counters_and_secrets = sanitize_detail(
+            "rx_total=12 rtp_rx=0 rtp_tx=388 rtp_rx_dropped=3 rtp_rx_ssrc_mismatch=2 rtp_rx_srtp_fail=3 \
+             rtcp_rx=1 rtcp_tx=5 video_rx=0 video_bad=4 alt_join_tx=1 relay_selected_idx=0 relay_switched=0 \
+             srtpKey=FAKE_SECRET session=super-secret-token-value-12345 token=tok-secret-12345 uid=900000000000001393",
+        );
+        for expected in [
+            "rtp_rx_ssrc_mismatch=2",
+            "rtp_rx_srtp_fail=3",
+            "video_bad=4",
+            "relay_selected_idx=0",
+            "srtpKey=<an>",
+            "session=<an>",
+            "token=<an>",
+            "uid=90***93",
+        ] {
+            assert!(
+                counters_and_secrets.contains(expected),
+                "missing `{expected}` in `{counters_and_secrets}`"
+            );
+        }
+        for secret in ["FAKE_SECRET", "super-secret-token-value", "tok-secret-12345", "900000000000001393"] {
+            assert!(!counters_and_secrets.contains(secret), "leaked `{secret}` in `{counters_and_secrets}`");
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_startup_readiness_fields_without_truncating_incoming_or_dead_media() {
+        let incoming_raw = "via=ws call_type=video peer=Ng***et has_rtp=true rtp=8.8.8.8:4200 has_session=true session_len=154 ws_cmd=601 has_uid_to=true has_uid_from=true srtp_mode=1 has_explicit_key=false server_result_cnt=4 has_p2p=true raw_keys=callId,codec,params,rtcpAddress,rtpAddress,session,status,ts,uidFrom,uidN ext_keys=callType,gccAudio,gccMode,gccSVLR,maxFT,negoVidQual,newZrtc,p2p,packetMode uptime_s=12 calls_seen=1 media_ready=true contacts_ready=false ws_state=connected ws_up_s=- ws_hb=0 ctrl_polls=0 msg_polls=0 keepalive_ok=0 login_refresh=0 backfill_done=false";
+        let incoming = sanitize_detail(incoming_raw);
+        assert!(incoming.len() > 420, "expected >420 chars, got {}", incoming.len());
+        for expected in [
+            "via=ws",
+            "call_type=video",
+            "peer=Ng***et",
+            "rtp=8.8.8.8:4200",
+            "raw_keys=callId,codec,params,rtcpAddress,rtpAddress,session,status,ts,uidFrom,uidN",
+            "ext_keys=callType,gccAudio,gccMode,gccSVLR,maxFT,negoVidQual,newZrtc,p2p,packetMode",
+            "uptime_s=12",
+            "calls_seen=1",
+            "media_ready=true",
+            "contacts_ready=false",
+            "ws_state=connected",
+            "ws_up_s=-",
+            "ws_hb=0",
+            "ctrl_polls=0",
+            "msg_polls=0",
+            "keepalive_ok=0",
+            "login_refresh=0",
+            "backfill_done=false",
+        ] {
+            assert!(incoming.contains(expected), "missing `{expected}` in `{incoming}`");
+        }
+        assert!(incoming.ends_with("backfill_done=false"), "truncated incoming: `{incoming}`");
+
+        let dead_media_raw = "direction=in reason=dead_media rx_total=0 rtp_rx=0 rtp_tx=388 rtp_rx_dropped=0 rtp_rx_ssrc_mismatch=0 rtp_rx_srtp_fail=0 rtcp_rx=0 rtcp_tx=16 video_rx=0 video_bad=0 type02_rx=1 ping_reply_rx=20 unknown_rx=0 setup_init_tx=1 alt_join_tx=0 relay_selected_idx=0 relay_switched=0 send_errors=0 recv_errors=0 uptime_s=20 calls_seen=1 media_ready=true contacts_ready=true ws_state=connected ws_up_s=19 ws_hb=0 ctrl_polls=1 msg_polls=1 keepalive_ok=1 login_refresh=0 backfill_done=true";
+        let dead_media = sanitize_detail(dead_media_raw);
+        assert!(dead_media.len() > 420, "expected >420 chars, got {}", dead_media.len());
+        for expected in [
+            "direction=in",
+            "reason=dead_media",
+            "rtp_tx=388",
+            "ping_reply_rx=20",
+            "setup_init_tx=1",
+            "relay_selected_idx=0",
+            "uptime_s=20",
+            "calls_seen=1",
+            "media_ready=true",
+            "contacts_ready=true",
+            "ws_state=connected",
+            "ws_up_s=19",
+            "ws_hb=0",
+            "ctrl_polls=1",
+            "msg_polls=1",
+            "keepalive_ok=1",
+            "login_refresh=0",
+            "backfill_done=true",
+        ] {
+            assert!(dead_media.contains(expected), "missing `{expected}` in `{dead_media}`");
+        }
+        assert!(dead_media.ends_with("backfill_done=true"), "truncated dead_media: `{dead_media}`");
+
+        let with_secrets = sanitize_detail(
+            "uptime_s=12 calls_seen=1 media_ready=true contacts_ready=false ws_state=connected \
+             ws_up_s=- ws_hb=0 ctrl_polls=0 msg_polls=0 keepalive_ok=0 login_refresh=0 backfill_done=false \
+             srtpKey=FAKE_SECRET session=secret-session-val cookie=zpw_sek=secret token=secret-tok",
+        );
+        for expected in [
+            "uptime_s=12",
+            "calls_seen=1",
+            "media_ready=true",
+            "contacts_ready=false",
+            "ws_state=connected",
+            "ws_up_s=-",
+            "ws_hb=0",
+            "ctrl_polls=0",
+            "msg_polls=0",
+            "keepalive_ok=0",
+            "login_refresh=0",
+            "backfill_done=false",
+            "srtpKey=<an>",
+            "session=<an>",
+            "cookie=<an>",
+            "token=<an>",
+        ] {
+            assert!(with_secrets.contains(expected), "missing `{expected}` in `{with_secrets}`");
+        }
+        for secret in ["FAKE_SECRET", "secret-session-val", "zpw_sek", "secret-tok"] {
+            assert!(!with_secrets.contains(secret), "leaked `{secret}` in `{with_secrets}`");
         }
     }
 }

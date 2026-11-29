@@ -1212,6 +1212,37 @@ impl Store {
         Ok(out)
     }
 
+    /// Liệt kê các hội thoại `(thread_type, thread_id)` còn tin chưa đọc (sắp xếp mới nhất trước, bỏ nhóm đã rời và Cloud).
+    pub fn unread_threads(&self) -> Result<Vec<(String, String)>, Error> {
+        let book = self.contacts.lock().unwrap().clone();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.thread_type, m.thread_id
+             FROM messages m
+             LEFT JOIN reads r
+               ON r.thread_type = m.thread_type AND r.thread_id = m.thread_id
+             WHERE m.thread_id NOT IN ('', '0')
+               AND NOT (m.thread_type = 'group' AND m.thread_id IN (SELECT thread_id FROM left_groups))
+               AND m.ts > COALESCE(r.ts, 0)
+               AND ((m.thread_type = 'group' AND m.sender_id NOT IN (?1, 'me', ''))
+                    OR (m.thread_type = 'user' AND m.sender_id = m.thread_id))
+             GROUP BY m.thread_type, m.thread_id
+             ORDER BY MAX(m.ts) DESC
+             LIMIT 200",
+        )?;
+        let mut rows = stmt.query(params![self.uid])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let thread: String = row.get(1)?;
+            if kind == "user" && book.as_ref().is_some_and(|b| b.is_send2me(&thread)) {
+                continue;
+            }
+            out.push((kind, thread));
+        }
+        Ok(out)
+    }
+
     /// Tải tự động theo loại tệp: {file|photo|video|voice: {on:bool, max_mb:1..=2048}}; loại thiếu giữ giá trị hiện có, loại lạ bị từ chối.
     fn auto_checked(current: &Value, patch: &Value) -> Result<Value, &'static str> {
         let object = patch.as_object().ok_or("tai_tu_dong_khong_hop_le")?;
@@ -2936,6 +2967,65 @@ mod tests {
         store.reset_sync_checkpoint().unwrap();
         assert_eq!(store.get_sync_checkpoint().unwrap(), SyncCheckpoint::default());
         assert_eq!(store.history("user", "peer-1", 10, 0, None).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn unread_threads_lists_only_threads_with_unread_and_excludes_left_groups_and_cloud() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        store
+            .record(
+                "user",
+                "peer-unread",
+                &json!({"id": "m-u1", "sender_id": "peer-unread", "text": "hello", "time": 200.0, "raw": {"msgId": "m-u1"}}),
+            )
+            .unwrap();
+        store
+            .record(
+                "group",
+                "grp-unread",
+                &json!({"id": "m-g1", "sender_id": "member-1", "text": "hi", "time": 300.0, "raw": {"msgId": "m-g1"}}),
+            )
+            .unwrap();
+        store
+            .record(
+                "user",
+                "peer-read",
+                &json!({"id": "m-u2", "sender_id": "peer-read", "text": "seen", "time": 150.0, "raw": {"msgId": "m-u2"}}),
+            )
+            .unwrap();
+        store.mark_read_up_to("user", "peer-read", Some(150.0), None).unwrap();
+        store
+            .record(
+                "group",
+                "grp-left",
+                &json!({"id": "m-g2", "sender_id": "member-1", "text": "bye", "time": 400.0, "raw": {"msgId": "m-g2"}}),
+            )
+            .unwrap();
+        store.mark_group_left("grp-left").unwrap();
+        store
+            .record(
+                "user",
+                "s2m-cloud",
+                &json!({"id": "m-c1", "sender_id": "s2m-cloud", "text": "note", "time": 500.0, "raw": {"msgId": "m-c1"}}),
+            )
+            .unwrap();
+        let book = Arc::new(crate::zalo::contacts::ContactBook::default());
+        book.set_send2me_id("s2m-cloud");
+        store.set_contacts(book);
+
+        assert_eq!(
+            store.unread_threads().unwrap(),
+            vec![
+                ("group".into(), "grp-unread".into()),
+                ("user".into(), "peer-unread".into()),
+            ]
+        );
+        store.mark_read_up_to("group", "grp-unread", Some(300.0), None).unwrap();
+        assert_eq!(
+            store.unread_threads().unwrap(),
+            vec![("user".into(), "peer-unread".into())]
+        );
     }
 }
 

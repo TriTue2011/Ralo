@@ -1479,6 +1479,39 @@ function extractCssBlock(src, selectorRegex) {
   return src.slice(m.index + m[0].length, idx - 1);
 }
 
+function tryExtractCssBlock(src, selectorRegex) {
+  const m = selectorRegex.exec(src);
+  if (!m) return null;
+  let idx = m.index + m[0].length;
+  let depth = 1;
+  while (idx < src.length && depth > 0) {
+    if (src[idx] === "{") depth++;
+    else if (src[idx] === "}") depth--;
+    idx++;
+  }
+  assert.equal(depth, 0, `unclosed CSS block for ${selectorRegex}`);
+  return src.slice(m.index + m[0].length, idx - 1);
+}
+
+function extractAllCssBlocks(src, selectorRegex) {
+  const out = [];
+  const flags = selectorRegex.flags.includes("g") ? selectorRegex.flags : selectorRegex.flags + "g";
+  const re = new RegExp(selectorRegex.source, flags);
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    let idx = m.index + m[0].length;
+    let depth = 1;
+    while (idx < src.length && depth > 0) {
+      if (src[idx] === "{") depth++;
+      else if (src[idx] === "}") depth--;
+      idx++;
+    }
+    assert.equal(depth, 0, `unclosed CSS block for ${selectorRegex}`);
+    out.push(src.slice(m.index + m[0].length, idx - 1));
+  }
+  return out;
+}
+
 function parseHexRgb(hex) {
   const h = hex.trim().toLowerCase();
   if (/^#[0-9a-f]{6}$/.test(h)) {
@@ -1564,7 +1597,8 @@ function contrastRatio(rgbA, rgbB) {
   return (l1 + 0.05) / (l2 + 0.05);
 }
 
-function loadLookModule() {
+function loadLookModule({ isDark = false } = {}) {
+  let darkMode = Boolean(isDark);
   const props = new Map();
   const rootEl = {
     dataset: {},
@@ -1578,6 +1612,7 @@ function loadLookModule() {
     window: null,
     document: { readyState: "loading", documentElement: rootEl, addEventListener() {} },
     localStorage: { getItem: () => null, setItem() {} },
+    matchMedia: (q) => ({ matches: String(q).includes("prefers-color-scheme: dark") ? darkMode : false }),
     setTimeout,
     clearTimeout,
     Promise,
@@ -1590,28 +1625,48 @@ function loadLookModule() {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(lookSrc, ctx, { filename: lookJsPath });
-  return { Look: ctx.Look, props };
+  return {
+    Look: ctx.Look,
+    props,
+    setDark(v) { darkMode = Boolean(v); },
+  };
 }
 
-test("7. CSS contrast: .cinput .msg-in .mention-tag uses color-mix with --accent-fg & --text, var(--accent-soft), font-weight >= 500, and WCAG AA >= 4.5:1 across all 10 themes x 7 accents", () => {
-  const tagBody = extractCssBlock(cssSrc, /(?:^|\n)\.cinput\s+\.msg-in\s+\.mention-tag\s*\{/);
-  const tagDecls = parseCssDecls(tagBody);
-  const tagMap = declMap(tagBody);
+test("7. CSS contrast: .cinput .msg-in .mention-tag checks both Safari 15 fallback and @supports color-mix() with WCAG AA >= 4.5:1 across all 10 themes x 7 accents", () => {
+  const tagBaseBody = extractCssBlock(cssSrc, /(?:^|\n)\.cinput\s+\.msg-in\s+\.mention-tag\s*\{/);
+  const tagBaseDecls = parseCssDecls(tagBaseBody);
+  const tagBaseMap = declMap(tagBaseBody);
 
-  const colorDecls = tagDecls.filter(([k]) => k === "color").map(([, v]) => v);
-  assert.ok(colorDecls.length >= 1, ".cinput .msg-in .mention-tag must declare color");
-  const activeColor = colorDecls[colorDecls.length - 1];
-  assert.match(
-    activeColor,
-    /^color-mix\(\s*in srgb\s*,\s*var\(--accent-fg\)\s+[^,]+,\s*var\(--text\)\s*\)$/,
-    `unexpected .cinput .msg-in .mention-tag color: ${activeColor}`
+  const baseColorDecls = tagBaseDecls.filter(([k]) => k === "color").map(([, v]) => v);
+  assert.ok(baseColorDecls.length >= 1, ".cinput .msg-in .mention-tag base rule must declare color");
+  const baseColor = baseColorDecls[baseColorDecls.length - 1];
+  assert.equal(
+    baseColor,
+    "var(--mention-tag-fg, var(--accent-fg))",
+    `unexpected Safari 15 base .cinput .msg-in .mention-tag color: ${baseColor}`
   );
 
-  const bgExpr = tagMap.get("background") || tagMap.get("background-color");
+  const bgExpr = tagBaseMap.get("background") || tagBaseMap.get("background-color");
   assert.equal(bgExpr, "var(--accent-soft)", ".cinput .msg-in .mention-tag background must use var(--accent-soft)");
 
-  const fw = Number(tagMap.get("font-weight"));
-  assert.ok(fw >= 500, `expected font-weight >= 500, got ${tagMap.get("font-weight")}`);
+  const fw = Number(tagBaseMap.get("font-weight"));
+  assert.ok(fw >= 500, `expected font-weight >= 500, got ${tagBaseMap.get("font-weight")}`);
+
+  const supportsBody = extractAllCssBlocks(
+    cssSrc,
+    /@supports\s*\(\s*color:\s*color-mix\(in srgb,\s*red 50%,\s*blue\)\s*\)\s*\{/
+  ).join("\n");
+  assert.ok(supportsBody.length > 0, "app.css must contain @supports (color: color-mix(in srgb, red 50%, blue))");
+
+  const tagSupportsBody = extractCssBlock(supportsBody, /\.cinput\s+\.msg-in\s+\.mention-tag\s*\{/);
+  const supportsColorDecls = parseCssDecls(tagSupportsBody).filter(([k]) => k === "color").map(([, v]) => v);
+  assert.ok(supportsColorDecls.length >= 1, "@supports .cinput .msg-in .mention-tag must declare color");
+  const modernColor = supportsColorDecls[supportsColorDecls.length - 1];
+  assert.match(
+    modernColor,
+    /^color-mix\(\s*in srgb\s*,\s*var\(--accent-fg\)\s+76%\s*,\s*var\(--text\)\s*\)$/,
+    `unexpected @supports .cinput .msg-in .mention-tag color: ${modernColor}`
+  );
 
   const rootBlock = extractCssBlock(cssSrc, /(?:^|\n):root\s*\{/);
   const darkBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="dark"\]\s*\{/);
@@ -1625,7 +1680,11 @@ test("7. CSS contrast: .cinput .msg-in .mention-tag uses color-mix with --accent
   const roseBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="rose"\]\s*\{/);
   const oceanBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="ocean"\]\s*\{/);
 
+  const rootSupportsBlock = extractCssBlock(supportsBody, /:root\s*\{/);
+  const autoDarkSupportsOuter = tryExtractCssBlock(supportsBody, /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{/);
+
   const rootVars = declMap(rootBlock);
+  const rootSupportsVars = declMap(rootSupportsBlock);
   const accentsMatch = lookSrc.match(/var\s+ACCENTS\s*=\s*\{([^}]*)\}/);
   assert.ok(accentsMatch, "could not find ACCENTS in look.js");
   const accents = [...accentsMatch[1].matchAll(/([a-z]+)\s*:\s*"(#[0-9a-fA-F]{6})"/g)].map((m) => ({
@@ -1635,48 +1694,72 @@ test("7. CSS contrast: .cinput .msg-in .mention-tag uses color-mix with --accent
   assert.equal(accents.length, 7);
 
   const themes = [
-    ["light", rootBlock],
-    ["dark", darkBlock],
-    ["auto-dark", autoDarkBlock],
-    ["midnight", midnightBlock],
-    ["contrast", contrastBlock],
-    ["sepia", sepiaBlock],
-    ["forest", forestBlock],
-    ["amoled", amoledBlock],
-    ["rose", roseBlock],
-    ["ocean", oceanBlock],
+    ["light", rootBlock, rootSupportsBlock],
+    ["dark", darkBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="dark"\]\s*\{/)],
+    ["auto-dark", autoDarkBlock, autoDarkSupportsOuter ? tryExtractCssBlock(autoDarkSupportsOuter, /:root\[data-theme="auto"\]\s*\{/) : null],
+    ["midnight", midnightBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="midnight"\]\s*\{/)],
+    ["contrast", contrastBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="contrast"\]\s*\{/)],
+    ["sepia", sepiaBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="sepia"\]\s*\{/)],
+    ["forest", forestBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="forest"\]\s*\{/)],
+    ["amoled", amoledBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="amoled"\]\s*\{/)],
+    ["rose", roseBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="rose"\]\s*\{/)],
+    ["ocean", oceanBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="ocean"\]\s*\{/)],
   ];
 
-  const { Look, props } = loadLookModule();
+  const { Look, props, setDark } = loadLookModule();
 
-  for (const [themeName, themeBlock] of themes) {
+  for (const [themeName, themeBlock, themeSupportsBlock] of themes) {
     const themeVars = declMap(themeBlock);
-    for (const acc of accents) {
-      // 1) Dynamic look.js
-      Look.set({ theme: themeName === "auto-dark" ? "auto" : themeName, accent: acc.key });
-      const dynVars = new Map(rootVars);
-      for (const [k, v] of themeVars) dynVars.set(k, v);
-      for (const [k, v] of props) dynVars.set(k, v);
+    const themeSupportsVars = themeSupportsBlock ? declMap(themeSupportsBlock) : new Map();
 
-      const dynFg = evalCssColor(activeColor, dynVars);
-      const dynBg = evalCssColor(bgExpr, dynVars);
-      const dynRatio = contrastRatio(dynFg, dynBg);
+    for (const acc of accents) {
+      setDark(themeName === "auto-dark");
+      Look.set({ theme: themeName === "auto-dark" ? "auto" : themeName, accent: acc.key });
+
+      // 1) Safari 15 fallback — Dynamic look.js
+      const safariDynVars = new Map([...rootVars, ...themeVars, ...props]);
+      const safariDynRatio = contrastRatio(
+        evalCssColor(baseColor, safariDynVars),
+        evalCssColor(bgExpr, safariDynVars)
+      );
       assert.ok(
-        dynRatio >= 4.5,
-        `Dynamic look.js contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${dynRatio.toFixed(2)}:1`
+        safariDynRatio >= 4.5,
+        `Safari 15 Dynamic look.js contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${safariDynRatio.toFixed(2)}:1`
       );
 
-      // 2) Fixed theme CSS
-      const fixedVars = new Map(rootVars);
-      for (const [k, v] of themeVars) fixedVars.set(k, v);
-      fixedVars.set("--accent", acc.hex);
-
-      const fixedFg = evalCssColor(activeColor, fixedVars);
-      const fixedBg = evalCssColor(bgExpr, fixedVars);
-      const fixedRatio = contrastRatio(fixedFg, fixedBg);
+      // 2) Safari 15 fallback — Fixed theme CSS
+      const safariFixedVars = new Map([...rootVars, ...themeVars]);
+      safariFixedVars.set("--accent", acc.hex);
+      const safariFixedRatio = contrastRatio(
+        evalCssColor(baseColor, safariFixedVars),
+        evalCssColor(bgExpr, safariFixedVars)
+      );
       assert.ok(
-        fixedRatio >= 4.5,
-        `Fixed theme contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${fixedRatio.toFixed(2)}:1`
+        safariFixedRatio >= 4.5,
+        `Safari 15 Fixed theme contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${safariFixedRatio.toFixed(2)}:1`
+      );
+
+      // 3) Modern @supports (color: color-mix(...)) — Dynamic look.js
+      const modernDynVars = new Map([...rootVars, ...rootSupportsVars, ...themeVars, ...themeSupportsVars, ...props]);
+      const modernDynRatio = contrastRatio(
+        evalCssColor(modernColor, modernDynVars),
+        evalCssColor(bgExpr, modernDynVars)
+      );
+      assert.ok(
+        modernDynRatio >= 4.5,
+        `Modern @supports Dynamic look.js contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${modernDynRatio.toFixed(2)}:1`
+      );
+
+      // 4) Modern @supports (color: color-mix(...)) — Fixed theme CSS
+      const modernFixedVars = new Map([...rootVars, ...rootSupportsVars, ...themeVars, ...themeSupportsVars]);
+      modernFixedVars.set("--accent", acc.hex);
+      const modernFixedRatio = contrastRatio(
+        evalCssColor(modernColor, modernFixedVars),
+        evalCssColor(bgExpr, modernFixedVars)
+      );
+      assert.ok(
+        modernFixedRatio >= 4.5,
+        `Modern @supports Fixed theme contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${modernFixedRatio.toFixed(2)}:1`
       );
     }
   }

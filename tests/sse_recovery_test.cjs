@@ -663,3 +663,238 @@ test("TC-MARK-SEEN-ZERO: mark_seen tu thiet bi khac ⇒ so chua doc + tieu de ta
   assert.equal(appBadgeValue, 0, "app badge hệ thống được xoá về 0");
   assert.ok(listRenders >= 1, "danh sách chat được render lại");
 });
+
+test("stream cut (onerror) auto-reconnects with backoff and calls onRecover only on reconnect onopen", async () => {
+  const clock = new FakeClock();
+  const { FakeEventSource, sources, active } = eventSources();
+  const openFlags = [];
+  let recovered = 0;
+  const recovery = controller(clock, FakeEventSource, {
+    onOpen: (reconnected) => openFlags.push(reconnected),
+    onRecover: async () => { recovered++; },
+  });
+
+  recovery.start();
+  sources[0].open();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(openFlags, [false]);
+  assert.equal(recovered, 0, "initial onopen must not trigger onRecover");
+
+  sources[0].error();
+  assert.equal(sources[0].closed, true);
+  assert.equal(recovery.connected, false);
+  assert.equal(recovery.isStale(), false);
+
+  clock.tick(1000);
+  assert.equal(sources.length, 2);
+  assert.equal(recovered, 0, "onRecover waits until reconnected stream opens");
+
+  sources[1].open();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(openFlags, [false, true]);
+  assert.equal(recovered, 1, "reconnected onopen must trigger onRecover");
+  assert.equal(active().length, 1);
+  recovery.stop();
+});
+
+test("full exponential backoff progression (1s -> 2s -> 5s -> 10s -> 15s -> 30s -> 30s) resets after onopen", () => {
+  const clock = new FakeClock();
+  const { FakeEventSource, sources } = eventSources();
+  const recovery = controller(clock, FakeEventSource);
+  recovery.start();
+
+  const delays = [1000, 2000, 5000, 10000, 15000, 30000, 30000];
+  for (let i = 0; i < delays.length; i++) {
+    const before = sources.length;
+    sources[before - 1].error();
+    clock.tick(delays[i] - 1);
+    assert.equal(sources.length, before, `step ${i} must wait full ${delays[i]}ms`);
+    clock.tick(1);
+    assert.equal(sources.length, before + 1, `step ${i} must reconnect at ${delays[i]}ms`);
+  }
+
+  sources.at(-1).open();
+  const afterOpenCount = sources.length;
+  sources.at(-1).error();
+  clock.tick(999);
+  assert.equal(sources.length, afterOpenCount);
+  clock.tick(1);
+  assert.equal(sources.length, afterOpenCount + 1, "backoff must reset to 1s after successful onopen");
+  recovery.stop();
+});
+
+test("hung CONNECTING stream times out after 20s, retries with backoff, and recovers on onopen", async () => {
+  const clock = new FakeClock();
+  const { FakeEventSource, sources, active } = eventSources();
+  const openFlags = [];
+  let recovered = 0;
+  const recovery = controller(clock, FakeEventSource, {
+    onOpen: (reconnected) => openFlags.push(reconnected),
+    onRecover: async () => { recovered++; },
+  });
+
+  recovery.start();
+  assert.equal(sources.length, 1);
+  assert.equal(recovery.isStale(), false);
+
+  clock.tick(19999);
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].closed, false);
+
+  clock.tick(1);
+  assert.equal(sources[0].closed, true, "hung CONNECTING stream must close at 20s");
+  assert.equal(sources.length, 1, "retry waits for 1s backoff after connect timeout");
+
+  clock.tick(1000);
+  assert.equal(sources.length, 2);
+  sources[1].open();
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(openFlags, [true]);
+  assert.equal(recovered, 1);
+  assert.equal(active().length, 1);
+  recovery.stop();
+});
+
+test("silently closed EventSource (readyState === 2 while opened) is detected by watchdog and isStale()", async () => {
+  const clock = new FakeClock();
+  const { FakeEventSource, sources, active } = eventSources();
+  let recovered = 0;
+  const recovery = controller(clock, FakeEventSource, {
+    onRecover: async () => { recovered++; },
+  });
+
+  recovery.start();
+  sources[0].open();
+  assert.equal(recovery.connected, true);
+  assert.equal(recovery.isStale(), false);
+
+  sources[0].readyState = 2;
+  assert.equal(recovery.isStale(), true, "isStale() must detect readyState === 2");
+
+  clock.tick(10000);
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sources.length, 2, "watchdog must reconnect silently closed EventSource");
+  assert.equal(sources[0].closed, true);
+  assert.equal(active().length, 1);
+  assert.equal(recovered, 1);
+  recovery.stop();
+});
+
+test("new EventSource throwing synchronously schedules retry and recovers when next attempt opens", async () => {
+  const clock = new FakeClock();
+  const { FakeEventSource, sources } = eventSources();
+  let attempts = 0;
+  class FlakyEventSource extends FakeEventSource {
+    constructor(url) {
+      attempts++;
+      if (attempts === 1) throw new Error("network down");
+      super(url);
+    }
+  }
+  const openFlags = [];
+  let recovered = 0;
+  const recovery = controller(clock, FlakyEventSource, {
+    onOpen: (reconnected) => openFlags.push(reconnected),
+    onRecover: async () => { recovered++; },
+  });
+
+  recovery.start();
+  assert.equal(attempts, 1);
+  assert.equal(sources.length, 0);
+
+  clock.tick(2000);
+  assert.equal(recovery.isStale(), false, "retry already fired at 1000ms and created sources[0]");
+  assert.equal(attempts, 2);
+  assert.equal(sources.length, 1);
+
+  sources[0].open();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(openFlags, [true]);
+  assert.equal(recovered, 1);
+  recovery.stop();
+});
+
+test("production app.js wiring: onerror reconnect catches up missed messages, conversations, and calls", async () => {
+  const source = fs.readFileSync("static/zalo/app.js", "utf8");
+  const clock = new FakeClock();
+  const { FakeEventSource, sources, active } = eventSources();
+  const doc = eventTarget();
+  doc.title = "Ralo";
+  doc.hidden = false;
+  const win = eventTarget();
+  win.EventSource = FakeEventSource;
+  win.ZaloSse = {
+    ...sseApi,
+    createSseRecovery: (options) => controller(clock, FakeEventSource, options),
+  };
+  const dots = {
+    "dot-chats": { hidden: true, textContent: "" },
+    "dot-watch": { hidden: true, textContent: "" },
+  };
+  const { S, mergeMsgs } = messageMerger();
+  S.cur = { type: "user", id: "peer1" };
+  S.lastTime = 1000;
+  S.people = new Map();
+  S.msgs = [{ _id: "m1", id: "m1", _t: 1000, time: 1000, text: "Tin cu", sender_id: "peer1" }];
+  S.conv = {
+    "user|peer1": { thread_type: "user", thread_id: "peer1", count: 1, unread: 0, name: "Ban" },
+  };
+  const calls = [];
+  const context = {
+    S, window: win, document: doc, Date: { now: () => clock.now },
+    $: (id) => dots[id],
+    rowKey: (r) => (r.type || r.thread_type) + "|" + (r.id || r.thread_id),
+    unreadTotal: () => Object.values(S.conv).reduce((n, c) => n + (c.unread || 0), 0),
+    strangerList: () => [],
+    isRealName: () => true,
+    loadPins: async () => {},
+    loadCalls: () => calls.push("calls"),
+    loadFiles: async () => calls.push("files"),
+    mergeMsgs,
+    renderMsgs: () => calls.push("render"),
+    renderList: () => calls.push("list"),
+    renderWatch: () => {},
+    refreshPeople: () => {},
+    onMessageEvent: () => {},
+    api: async (path) => {
+      calls.push(path);
+      if (path === "/api/conversations") {
+        return { threads: [{ thread_type: "user", thread_id: "peer1", count: 2, incoming_count: 2, unread: 0, name: "Ban" }] };
+      }
+      if (path.startsWith("/api/thread/peer1/updates")) {
+        return { messages: [{ id: "m2", time: 1050, text: "Tin lo mat khi dut SSE", sender_id: "peer1" }] };
+      }
+      return { messages: [] };
+    },
+  };
+  const badgeBegin = source.indexOf("function renderBadges() {");
+  const badgeEnd = source.indexOf("\n}\n", badgeBegin) + 3;
+  const sseBegin = source.indexOf("let sseRecovery = null;");
+  const convEnd = source.indexOf("// ---- đăng nhập QR", sseBegin);
+  vm.runInNewContext(source.slice(badgeBegin, badgeEnd) + "\n" + source.slice(sseBegin, convEnd), context);
+
+  context.connectSse();
+  sources[0].open();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(S.sse, true);
+
+  sources[0].error();
+  assert.equal(S.sse, false);
+  calls.length = 0;
+
+  clock.tick(1000);
+  assert.equal(sources.length, 2);
+  sources[1].open();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(S.sse, true);
+  assert.equal(active().length, 1);
+  assert.equal(calls.filter((c) => c === "/api/conversations").length, 1, "must reload conversations once after reconnect");
+  assert.ok(calls.includes("/api/thread/peer1/updates?type=user&after=999"), "must catch up missed messages");
+  assert.ok(calls.includes("calls"), "must reload calls after reconnect");
+  assert.equal(S.msgs.length, 2);
+  assert.equal(S.msgs[1]._id, "m2");
+});
