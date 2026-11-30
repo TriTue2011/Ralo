@@ -522,7 +522,7 @@ test("9. Gộp 4 lần gọi đồng thời vào cùng 1 request; nhớ lỗi 50
   // Đột biến bỏ pinInflight + bỏ cache khi lỗi ⇒ gọi lặp 5 lần thay vì 1
   const mutated = pinBlock
     .replace("if (!force && S.pinInflight.has(key))", "if (false)")
-    .replace("S.pinCache.set(key, { at: Date.now(), res: val });\n          return val;", "if (!val.error) S.pinCache.set(key, { at: Date.now(), res: val });\n          return val;");
+    .replace("putPinCache(key, { at: Date.now(), res: val });\n          return val;", "if (!val.error) putPinCache(key, { at: Date.now(), res: val });\n          return val;");
   assert.notEqual(mutated, pinBlock);
   let mutCalls = 0;
   const { S: S2, loadGroupPins: loadMut } = createTestEnvironment(async () => { mutCalls += 1; return { error: "HTTP 502" }; }, mutated);

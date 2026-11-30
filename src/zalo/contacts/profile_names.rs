@@ -25,6 +25,9 @@ pub const FILENAME: &str = "profile_names.json";
 pub const RETRY_SECONDS: f64 = 6.0 * 3600.0;
 pub const BATCH: usize = 10;
 const MAX_ENTRIES: usize = 10_000;
+/// Trần số uid đang chờ tra cứu (= số tra cứu nền chạy cùng lúc × BATCH). Vượt trần thì bỏ qua
+/// lần này; uid sẽ được hỏi lại ở lần `ensure` sau (mỗi lần hiển thị tên thiếu).
+const MAX_PENDING: usize = 100;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub type LookupFn =
@@ -254,6 +257,9 @@ impl ProfileNames {
                     Some(entry) => now - entry.at >= self.retry_seconds,
                 };
                 if needs {
+                    if st.pending.len() + batch.len() >= MAX_PENDING {
+                        break;
+                    }
                     batch.push(u.to_owned());
                     if batch.len() >= BATCH {
                         break;
@@ -408,6 +414,24 @@ mod tests {
             ),
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn pending_lookups_are_capped_when_lookups_hang() {
+        let root = Fixture::new();
+        let book = Arc::new(ContactBook::default());
+        let events = Arc::new(EventHub::default());
+        let valid = Arc::new(AtomicBool::new(true));
+        let lookup: LookupFn = Arc::new(|_uid: String| {
+            Box::pin(async move { std::future::pending::<Result<String, String>>().await })
+        });
+        let pn = ProfileNames::open(&root.0, "fake-own".into(), book, events, valid, lookup, Duration::ZERO);
+        for round in 0_usize..40_usize {
+            let ids: Vec<String> = (0_usize..BATCH).map(|n| format!("stranger-{round}-{n}")).collect();
+            pn.ensure(&ids);
+        }
+        let pending = pn.state.lock().unwrap().pending.len();
+        assert_eq!(pending, MAX_PENDING, "pending phải dừng ở trần, không tăng theo số uid lạ");
     }
 
     #[tokio::test]

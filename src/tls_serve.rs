@@ -10,6 +10,8 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 const TLS_HELLO: u8 = 0x16;
+/// Trần số kết nối đồng thời (mỗi kết nối = 1 task + 1 fd); vượt trần thì đóng kết nối mới ngay thay vì tạo task vô hạn.
+const MAX_CONNECTIONS: usize = 2048;
 
 pub(crate) fn tls_dir() -> PathBuf {
     let data = std::env::var("ZALO_PC_DATA_DIR").unwrap_or_else(|_| "./data".into());
@@ -70,15 +72,23 @@ pub(crate) fn enabled() -> bool {
 /// Vòng nhận kết nối: HTTP thường hoặc TLS tuỳ byte đầu. Dừng khi `shutdown` xong.
 pub(crate) async fn serve_dual<F>(listener: TcpListener, app: Router, acceptor: TlsAcceptor, shutdown: F) -> Result<(), String>
 where F: Future<Output = ()> + Send + 'static {
+    serve_dual_limited(listener, app, acceptor, shutdown, MAX_CONNECTIONS).await
+}
+
+async fn serve_dual_limited<F>(listener: TcpListener, app: Router, acceptor: TlsAcceptor, shutdown: F, max_connections: usize) -> Result<(), String>
+where F: Future<Output = ()> + Send + 'static {
+    let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
     tokio::pin!(shutdown);
     loop {
         let (stream, peer) = tokio::select! {
             _ = &mut shutdown => return Ok(()),
             accepted = listener.accept() => match accepted { Ok(v) => v, Err(e) => { eprintln!("zalo-rs: accept lỗi: {e}"); continue; } },
         };
+        let Ok(permit) = slots.clone().try_acquire_owned() else { drop(stream); continue; };
         let service = TowerToHyperService::new(app.clone().layer(Extension(ConnectInfo(peer))));
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let mut first = [0u8; 1];
             match tokio::time::timeout(std::time::Duration::from_secs(10), stream.peek(&mut first)).await {
                 Ok(Ok(1)) => {}
@@ -86,7 +96,7 @@ where F: Future<Output = ()> + Send + 'static {
             }
             let builder = Builder::new(TokioExecutor::new());
             if first[0] == TLS_HELLO {
-                if let Ok(tls) = acceptor.accept(stream).await { let _ = builder.serve_connection_with_upgrades(TokioIo::new(tls), service).await; }
+                if let Ok(Ok(tls)) = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await { let _ = builder.serve_connection_with_upgrades(TokioIo::new(tls), service).await; }
             } else {
                 let _ = builder.serve_connection_with_upgrades(TokioIo::new(stream), service).await;
             }
@@ -117,6 +127,39 @@ mod tests {
         assert!(acceptor_ok(&dir, addr) && std::fs::read(dir.join("cert.der")).unwrap() == first, "chứng chỉ phải được dùng lại");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.join("key.der")).unwrap().permissions().mode() & 0o777, 0o600, "khoá riêng quyền 0600");
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    /// Quá trần kết nối thì kết nối mới bị đóng ngay (không tạo task); khi kết nối cũ đóng, slot được trả và phục vụ lại bình thường.
+    #[tokio::test]
+    async fn connection_cap_sheds_excess_and_recovers_after_close() {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("tggw-tls-cap-{}", std::process::id()));
+        let app = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = acceptor(&dir, addr).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_dual_limited(listener, app, acceptor, async move { let _ = stopped.await; }, 2));
+        let first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(3), third.read(&mut byte)).await.expect("kết nối vượt trần phải bị đóng ngay");
+        assert!(matches!(read, Ok(0) | Err(_)), "kết nối vượt trần không được phục vụ");
+        drop(first);
+        drop(second);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut body = String::new();
+        for _ in 0..40 {
+            if let Ok(response) = client.get(format!("http://{addr}/ping")).send().await {
+                if let Ok(text) = response.text().await { body = text; break; }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(body, "pong", "slot phải được trả lại sau khi kết nối cũ đóng");
         let _ = stop.send(());
         server.await.unwrap().unwrap();
     }

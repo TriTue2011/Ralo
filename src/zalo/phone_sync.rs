@@ -50,6 +50,11 @@ const RSA_KEY_FILE: &str = "sync_rsa_identity.json";
 const SYNC_DISPOSE_USER_CANCEL: u8 = 0;
 const SYNC_DISPOSE_SUCCESS: u8 = 1;
 const SYNC_DISPOSE_ERROR: u8 = 2;
+/// Trần số lượt «bù tin thiếu» chạy/đợi cùng lúc (mỗi lượt là một task giữ Arc<PhoneSync>); vượt trần thì bỏ lượt mới.
+const MAX_CATCHUP_TASKS: usize = 64;
+/// Trần gói chờ nhập và số khoá chống trùng do điện thoại báo (SyncState); vượt trần thì bỏ gói mới thay vì phình RAM.
+const MAX_PENDING_BATCHES: usize = 1024;
+const MAX_SEEN_URLS: usize = 8192;
 
 const RSA_ALG_ID: &[u8] = &[
     0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
@@ -5075,7 +5080,7 @@ pub async fn request_phone_sync_v2_http(
 }
 
 pub fn send_ws_sync_ack_delete(
-    ws_outbound: &Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    ws_outbound: &Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     sync_id: &str,
     reason: u8,
 ) -> bool {
@@ -5090,7 +5095,7 @@ pub fn send_ws_sync_ack_delete(
     });
     let frame = ws::encode(591, 0, &body);
     let guard = ws_outbound.lock().unwrap();
-    guard.as_ref().is_some_and(|tx| tx.send(frame).is_ok())
+    guard.as_ref().is_some_and(|tx| tx.try_send(frame).is_ok())
 }
 
 async fn resolve_znoise_map(
@@ -7161,6 +7166,14 @@ impl SyncState {
         }
     }
 
+    /// Ghi nhận khoá gói mới; false nếu đã thấy HOẶC hàng chờ/tập khoá đã chạm trần (gói bị bỏ).
+    fn admit_batch(&mut self, key: String) -> bool {
+        if self.pending_batches.len() >= MAX_PENDING_BATCHES || self.seen_urls.len() >= MAX_SEEN_URLS {
+            return false;
+        }
+        self.seen_urls.insert(key)
+    }
+
     fn push_event(&mut self, name: impl Into<String>) {
         if self.events.len() >= 100 {
             self.events.remove(0);
@@ -7216,13 +7229,17 @@ pub struct PhoneSync {
     ingress: Arc<Ingress>,
     contacts: Arc<Contacts>,
     valid: Arc<AtomicBool>,
-    ws_outbound: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    ws_outbound: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     state: Mutex<SyncState>,
     notify: Notify,
     cancel_flag: AtomicBool,
     user_cancelled: AtomicBool,
     resume_lock: tokio::sync::Mutex<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Task «bù tin thiếu» (request_thread_catchup) còn sống; shutdown() huỷ hết, trần MAX_CATCHUP_TASKS.
+    catchup_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Task nhập lại gói dở dang lúc khởi động (spawn_resume_if_pending); shutdown() huỷ.
+    resume_worker: Mutex<Option<JoinHandle<()>>>,
     timeouts: Mutex<SyncTimeouts>,
     qr_wait_timeout: Mutex<Duration>,
     catchup_recent: Arc<Mutex<HashMap<(String, String), (std::time::Instant, Option<String>)>>>,
@@ -7246,7 +7263,7 @@ impl PhoneSync {
         ingress: Arc<Ingress>,
         contacts: Arc<Contacts>,
         valid: Arc<AtomicBool>,
-        ws_outbound: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+        ws_outbound: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     ) -> Self {
         Self {
             dir,
@@ -7264,6 +7281,8 @@ impl PhoneSync {
             user_cancelled: AtomicBool::new(false),
             resume_lock: tokio::sync::Mutex::new(()),
             worker: Mutex::new(None),
+            catchup_tasks: Mutex::new(Vec::new()),
+            resume_worker: Mutex::new(None),
             timeouts: Mutex::new(SyncTimeouts {
                 confirm: Duration::from_secs(90),
                 confirm_max: Duration::from_secs(270),
@@ -7335,6 +7354,13 @@ impl PhoneSync {
             return;
         }
         {
+            let mut tasks = self.catchup_tasks.lock().unwrap();
+            tasks.retain(|task| !task.is_finished());
+            if tasks.len() >= MAX_CATCHUP_TASKS {
+                return;
+            }
+        }
+        {
             let now = std::time::Instant::now();
             let mut recent = self.catchup_recent.lock().unwrap();
             recent.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
@@ -7361,7 +7387,7 @@ impl PhoneSync {
         }
 
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let Ok(_permit) = Arc::clone(&this.catchup_sem).acquire_owned().await else {
                 return;
             };
@@ -7548,6 +7574,7 @@ impl PhoneSync {
                 }
             }
         });
+        self.catchup_tasks.lock().unwrap().push(task);
     }
 
     pub async fn sync_cloud_thread(
@@ -7931,6 +7958,12 @@ impl PhoneSync {
         if let Some(handle) = self.worker.lock().unwrap().take() {
             handle.abort();
         }
+        if let Some(handle) = self.resume_worker.lock().unwrap().take() {
+            handle.abort();
+        }
+        for task in self.catchup_tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
         let mut st = self.state.lock().unwrap();
         st.busy = false;
         st.auto_qr_pending = false;
@@ -8131,7 +8164,7 @@ impl PhoneSync {
                         st.confirmed = true;
                         st.last_backup = Some((url.clone(), file_name.clone(), encrypted_key.clone()));
                         names.push("syncmsg_info");
-                        if st.seen_urls.insert(url.clone()) {
+                        if st.admit_batch(url.clone()) {
                             st.pending_batches.push_back(PendingBatch::Backup {
                                 url,
                                 file_name,
@@ -8153,7 +8186,7 @@ impl PhoneSync {
                         st.confirmed = true;
                         names.push("upload_batch");
                         let dedup_key = format!("v2:{sync_id}:{batch_type}:{url}");
-                        if st.seen_urls.insert(dedup_key) {
+                        if st.admit_batch(dedup_key) {
                             st.pending_batches.push_back(PendingBatch::V2 {
                                 url,
                                 sync_id,
@@ -10083,7 +10116,7 @@ impl PhoneSync {
     pub fn spawn_resume_if_pending(self: &Arc<Self>) {
         let this = self.clone();
         let own = self.session.uid_text();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if !this.valid.load(Ordering::Acquire) || this.cancel_flag.load(Ordering::Acquire) {
                 return;
             }
@@ -10114,6 +10147,10 @@ impl PhoneSync {
                 }
             }
         });
+        let mut slot = self.resume_worker.lock().unwrap();
+        if let Some(old) = slot.replace(handle) {
+            old.abort();
+        }
     }
 
     async fn process_v2_batch(
@@ -14882,5 +14919,75 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, "http:timeout");
+    }
+
+    #[test]
+    fn ws_outbound_queue_is_bounded_and_drops_when_full() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
+        let slot = Arc::new(Mutex::new(Some(tx)));
+        assert!(send_ws_sync_ack_delete(&slot, "a", SYNC_DISPOSE_USER_CANCEL));
+        assert!(send_ws_sync_ack_delete(&slot, "b", SYNC_DISPOSE_USER_CANCEL));
+        assert!(!send_ws_sync_ack_delete(&slot, "c", SYNC_DISPOSE_USER_CANCEL), "hàng đợi đầy phải bỏ khung, không phình RAM");
+        assert!(rx.try_recv().is_ok());
+        assert!(send_ws_sync_ack_delete(&slot, "d", SYNC_DISPOSE_USER_CANCEL), "có chỗ trống lại thì gửi được");
+    }
+
+    #[test]
+    fn pending_batches_and_seen_urls_have_a_ceiling() {
+        let mut st = SyncState::new();
+        for i in 0..(MAX_PENDING_BATCHES + 50) {
+            let url = format!("https://f.zalo.me/b{i}");
+            if st.admit_batch(url.clone()) {
+                st.pending_batches.push_back(PendingBatch::V2 { url, sync_id: "s".to_owned(), is_last: false });
+            }
+        }
+        assert_eq!(st.pending_batches.len(), MAX_PENDING_BATCHES);
+        assert!(st.seen_urls.len() <= MAX_SEEN_URLS);
+        assert!(!st.admit_batch("https://f.zalo.me/b0".to_owned()), "khoá đã thấy vẫn bị từ chối");
+        st.pending_batches.pop_front();
+        assert!(st.admit_batch("https://f.zalo.me/moi".to_owned()), "xả bớt hàng chờ thì nhận lại được");
+    }
+
+    /// Nhiều yêu cầu «bù tin thiếu» khác hội thoại: số task đợi bị chặn ở MAX_CATCHUP_TASKS; shutdown() huỷ hết và Arc<PhoneSync> trở về 1.
+    #[tokio::test]
+    async fn catchup_tasks_are_capped_and_aborted_on_shutdown() {
+        let root = Fixture::new();
+        let fake = FakeZalo::spawn(Router::new()).await;
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "uid": "1000", "zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "dev-1", "client": "pc"
+        }))
+        .unwrap();
+        let store = Arc::new(Store::open(&root.0, "1000").unwrap());
+        let ingress = Arc::new(Ingress::new(store, Arc::new(EventHub::default()), Webhooks::open(&root.0, &json!({})), "1000".into()));
+        let contacts = Arc::new(Contacts::new(http.clone(), endpoints.clone(), session.clone(), (24, 697)));
+        let ps = Arc::new(PhoneSync::new(
+            root.0.clone(),
+            session,
+            endpoints,
+            http,
+            (24, 697),
+            ingress,
+            contacts,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(None)),
+        ));
+        let held = ps.catchup_sem.clone().acquire_many_owned(4).await.unwrap();
+        for i in 0..200 {
+            ps.request_thread_catchup("user".to_owned(), format!("peer-{i}"), None);
+        }
+        assert_eq!(ps.catchup_tasks.lock().unwrap().len(), MAX_CATCHUP_TASKS);
+        assert!(Arc::strong_count(&ps) > 1);
+        ps.shutdown();
+        assert!(ps.catchup_tasks.lock().unwrap().is_empty());
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Arc::strong_count(&ps) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("task bù tin thiếu bị huỷ phải nhả Arc<PhoneSync>");
     }
 }

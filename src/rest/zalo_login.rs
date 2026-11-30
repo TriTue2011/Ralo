@@ -455,6 +455,10 @@ impl AccountRuntime {
     }
 
     pub(super) fn logout(&self) -> std::io::Result<()> {
+        // Ralo-RoRi: bỏ khoá xem media (viewer cache) của phiên sắp đăng xuất; gọi ngoài khoá state vì uid() tự khoá.
+        if let Some(uid) = self.uid() {
+            super::svc::clear_viewer_caches_for_uid(&uid);
+        }
         let had_session = {
             let mut state = self.state.lock().unwrap();
             let had = state.session.is_some();

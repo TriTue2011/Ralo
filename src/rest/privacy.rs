@@ -1,6 +1,9 @@
 use super::*;
 use std::{collections::HashMap, net::IpAddr};
 
+/// Trần số phiên đang mở khoá riêng tư; mục hết hạn bị dọn khi mở khoá mới, vượt trần thì bỏ mục sắp hết hạn nhất.
+const MAX_UNLOCKED: usize = 64;
+
 #[derive(Default)]
 pub(super) struct Gate {
     unlocked: HashMap<String, f64>,
@@ -34,7 +37,14 @@ impl Gate {
             self.limiter.fail(ip, at); return Err("sai_pin");
         }
         self.limiter.reset(ip);
-        self.unlocked.insert(auth::digest(token), at + config.pin_seconds);
+        let key = auth::digest(token);
+        self.unlocked.retain(|_, expiry| at <= *expiry);
+        if self.unlocked.len() >= MAX_UNLOCKED && !self.unlocked.contains_key(&key) {
+            if let Some(oldest) = self.unlocked.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(k, _)| k.clone()) {
+                self.unlocked.remove(&oldest);
+            }
+        }
+        self.unlocked.insert(key, at + config.pin_seconds);
         Ok(())
     }
 
@@ -112,6 +122,20 @@ mod tests {
         assert_eq!(gate.status(&config, "fake-token", 2061.0)["seconds_left"], 49);
         gate.lock("fake-token"); assert_eq!(gate.status(&config, "fake-token", 2061.0)["unlocked"], false);
         assert!(!Gate::allowed("/ui/../api/contacts"));
+    }
+
+    #[test]
+    fn unlocked_tokens_are_pruned_when_expired_and_capped() {
+        let root = crate::test_support::Fixture::new();
+        let config = root.config(&[("ZALO_PC_APP_PIN", "fake-pin"), ("ZALO_PC_APP_PIN_MINUTES", "1")]).unwrap();
+        let mut gate = Gate::default();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        for i in 0..(MAX_UNLOCKED + 40) {
+            gate.unlock(&config, &format!("tok-{i}"), Some("fake-pin"), ip, 1000.0).unwrap();
+        }
+        assert_eq!(gate.unlocked.len(), MAX_UNLOCKED);
+        gate.unlock(&config, "late", Some("fake-pin"), ip, 100_000.0).unwrap();
+        assert_eq!(gate.unlocked.len(), 1, "mục hết hạn phải được dọn");
     }
 
     #[test]

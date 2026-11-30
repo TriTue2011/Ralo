@@ -1,10 +1,12 @@
 //! Biên HTTP và đăng nhập QR Zalo của gateway.
+#![recursion_limit = "256"]   // json!{…} bộ đếm media nhiều trường (udp.rs snapshot) vượt mặc định 128 sau khi gộp hai nhánh
 pub mod auth;
 pub mod config;
 pub mod proxy;
 pub mod rest;
 mod tls_serve;
 mod storage;
+mod bounded_cache;
 mod accounts;
 pub mod zalo;
 #[cfg(test)]

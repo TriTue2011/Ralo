@@ -661,6 +661,15 @@ fn save_video_window_bounds(data_dir: &Path, bounds: VideoWindowBounds) {
     let _ = std::fs::write(path, json);
 }
 
+/// Mở URL ngoài bằng `/usr/bin/open` và THU HỒI tiến trình con (wait ở luồng riêng, `open` thoát sau vài ms) —
+/// trước đây `.spawn()` rồi bỏ `Child` ⇒ mỗi lần bấm liên kết để lại một tiến trình zombie tới khi ứng dụng thoát.
+#[cfg(target_os = "macos")]
+fn open_external(url: &str) {
+    if let Ok(mut child) = std::process::Command::new("/usr/bin/open").arg("--").arg(url).spawn() {
+        let _ = std::thread::Builder::new().name("zrs-open-reap".into()).spawn(move || { let _ = child.wait(); });
+    }
+}
+
 #[cfg(target_os = "macos")]
 use tao::{
     dpi::{LogicalPosition, LogicalSize, Position, Size},
@@ -768,20 +777,14 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
                 true
             } else {
                 if is_external_openable_url(&url, actual_port) {
-                    let _ = std::process::Command::new("/usr/bin/open")
-                        .arg("--")
-                        .arg(&url)
-                        .spawn();
+                    open_external(&url);
                 }
                 false
             }
         })
         .with_new_window_req_handler(move |url| {
             if is_external_openable_url(&url, actual_port) {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg("--")
-                    .arg(&url)
-                    .spawn();
+                open_external(&url);
             }
             false
         })

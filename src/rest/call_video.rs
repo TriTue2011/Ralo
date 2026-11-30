@@ -21,13 +21,13 @@ fn parse_optional_call_id(app: &App, caller: &str, path: &str, request: &Request
     }
 }
 
-fn subscribe_for_runtime(
+fn subscribe_for_runtime<R>(
     runtime: &super::AccountRuntime,
     id: Option<u32>,
     caller: &str,
     path: &str,
-    subscribe: impl FnOnce(&crate::calls::service::CallService, Option<u32>) -> Result<tokio::sync::watch::Receiver<Option<crate::calls::media::VideoPicture>>, crate::calls::service::VideoViewError>,
-) -> Result<tokio::sync::watch::Receiver<Option<crate::calls::media::VideoPicture>>, Response> {
+    subscribe: impl FnOnce(&crate::calls::service::CallService, Option<u32>) -> Result<R, crate::calls::service::VideoViewError>,
+) -> Result<R, Response> {
     let Some(receive) = runtime.receive() else {
         super::call_api::trace_rest_call(&runtime.trace, None, caller, path, StatusCode::NOT_FOUND, Some("no_live_call"), "");
         return Err(error(StatusCode::NOT_FOUND, "no_live_call"));
@@ -53,11 +53,15 @@ fn subscribe_for_runtime(
     }
 }
 
-fn mjpeg_response(rx: tokio::sync::watch::Receiver<Option<crate::calls::media::VideoPicture>>, period: Duration) -> Response {
+fn mjpeg_response(rx: crate::calls::media::VideoViewer, period: Duration) -> Response {
     let mut tick = tokio::time::interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let stream = futures_util::stream::unfold((rx, true, tick), |(mut rx, first, mut tick)| async move {
         tick.tick().await;
+        // Cuộc gọi đã kết thúc (Pictures đóng): kết thúc luồng ngay, không chờ khung mới.
+        if rx.is_closed() {
+            return None;
+        }
         let current = if first {
             rx.borrow_and_update().clone().filter(|p| p.at.elapsed() <= crate::calls::video::FRESH)
         } else {
@@ -204,7 +208,7 @@ pub(super) async fn self_view(State(app): State<Arc<App>>, request: Request) -> 
         Ok(rx) => rx,
         Err(resp) => return resp,
     };
-    mjpeg_response(rx, Duration::from_millis(100))
+    mjpeg_response(crate::calls::media::VideoViewer::standalone(rx), Duration::from_millis(100))
 }
 
 #[cfg(test)]
@@ -330,5 +334,21 @@ mod tests {
         assert_eq!(send(&app, "POST", "/api/call/end", &cookie, json!({"call_id": id}).to_string()).await.0, 200);
         assert_eq!(send(&app, "GET", &snap_uri, &cookie, "").await.0, 404);
         assert_eq!(send(&app, "GET", &view_uri, &cookie, "").await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn mjpeg_stream_ends_within_one_second_when_pictures_close_while_arc_alive() {
+        let pictures = crate::calls::video::Pictures::new();
+        let viewer = pictures.subscribe().unwrap();
+        assert_eq!(pictures.viewer_count(), 1);
+        let response = super::mjpeg_response(viewer, Duration::from_millis(20));
+        let mut stream = response.into_body().into_data_stream();
+        // Chưa có khung: luồng đang chờ khung mới. Đóng Pictures (như khi cuộc gọi end) phải kết thúc luồng ngay.
+        let pending = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
+        assert!(pending.is_err());
+        pictures.close();
+        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
+        drop(stream);
+        assert_eq!(pictures.viewer_count(), 0);
     }
 }

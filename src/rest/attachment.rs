@@ -6,6 +6,10 @@ use super::send::bad;
 pub const MAX_FILE:usize=100*1024*1024;
 pub const MAX_PHOTO:usize=25*1024*1024;
 const MAX_BODY:usize=MAX_FILE+1024*1024;
+/// Thân multipart ≤ ngưỡng này không cần xếp hàng; lớn hơn/không rõ phải qua `BIG_UPLOADS` (đỉnh RAM mỗi lần ≈ 2 × thân: đệm + `payload.to_vec()`).
+const SMALL_UPLOAD:u64=4*1024*1024;
+/// Tối đa 1 thân upload lớn đang đọc+phân tích mỗi lúc (container 512 MiB).
+static BIG_UPLOADS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(1);
 pub struct Part {pub filename:String,pub mime:String,pub data:Vec<u8>}
 pub struct Attachment {pub fields:HashMap<String,String>,pub files:HashMap<String,Part>}
 
@@ -26,10 +30,18 @@ fn parameter(parts:&[String],name:&str)->Option<String>{parts.iter().skip(1).fil
 
 pub async fn read(request:Request)->Result<Attachment,Response>{
     if request.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>MAX_BODY as u64){return Err(bad("file qua lon (>100MB)"));}
+    let declared=request.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok());
     let ctype=request.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
+    // Giữ permit suốt lúc đọc thân + phân tích, thả khi `raw` đã giải phóng. Chờ lượt cũng nằm trong hạn 60 s.
+    let _slot=if declared.is_some_and(|n|n<=SMALL_UPLOAD){None}else{
+        Some(tokio::time::timeout(std::time::Duration::from_secs(60),BIG_UPLOADS.acquire()).await
+            .map_err(|_|bad("het_thoi_gian_doc_file"))?.map_err(|_|bad("het_thoi_gian_doc_file"))?)
+    };
     let raw=tokio::time::timeout(std::time::Duration::from_secs(60),to_bytes(request.into_body(),MAX_BODY)).await
         .map_err(|_|bad("het_thoi_gian_doc_file"))?.map_err(|_|bad("file qua lon (>100MB)"))?;
-    parse(&raw,&ctype).map_err(bad)
+    let parsed=parse(&raw,&ctype).map_err(bad);
+    drop(raw);
+    parsed
 }
 pub fn parse(raw:&[u8],ctype:&str)->Result<Attachment,&'static str>{
     let p=parameters(ctype)?;

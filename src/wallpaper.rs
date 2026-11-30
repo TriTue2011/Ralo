@@ -7,7 +7,7 @@
 //! {"v":1,"default":null,"chats":{"user|123":{"kind":"color","color":"#e8f0fe"},
 //!   "group|456":{"kind":"image","file":"<32 hex>.jpg","dim":25,"blur":0}}}
 //! ```
-use std::{fs, path::{Path, PathBuf}};
+use std::{fs, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -29,6 +29,10 @@ const PACK: &str = "wallpaper-pack";
 /// BỘ SƯU TẬP HÌNH NỀN TELEGRAM: đồng bộ từ TDLib qua tools/xuat_hinh_nen_tele.py vào `data/wallpaper-tele/` (hoặc `<dir>/wallpaper-tele`).
 const TELE: &str = "wallpaper-tele";
 pub const MAX_TELE_BYTES: u64 = 5 * 1024 * 1024;
+/// Ảnh nền đã tải lên nhưng CHƯA/KHÔNG còn mục nào dùng («mồ côi»: người dùng tải rồi huỷ): chỉ giữ tối đa chừng này ảnh MỚI NHẤT…
+const ORPHAN_KEEP: usize = 8;
+/// …và chỉ trong chừng này thời gian (ảnh vừa tải lên chờ được gán không bị xóa nhầm).
+const ORPHAN_MAX_AGE: Duration = Duration::from_secs(86400);
 
 /// Thư mục hình nền Telegram: ưu tiên `<dir>/wallpaper-tele`, rồi `<dir>/data/wallpaper-tele`, rồi `data/wallpaper-tele`.
 pub fn tele_dir(dir: &Path) -> PathBuf {
@@ -213,7 +217,31 @@ pub fn save_image(dir: &Path, data: &[u8]) -> Result<String, &'static str> {
     let folder = dir.join(IMAGES);
     { use std::os::unix::fs::DirBuilderExt; fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).map_err(|_| "khong_tao_duoc_thu_muc_hinh_nen")?; }
     crate::storage::write_private_atomic(&folder.join(&name), data).map_err(|_| "khong_luu_duoc_anh")?;
+    prune_orphans(dir);
     Ok(name)
+}
+
+/// Dọn ảnh nền không còn mục nào tham chiếu (xem `ORPHAN_KEEP`/`ORPHAN_MAX_AGE`) và tệp tạm sót trong thư mục ảnh. Gọi sau mỗi lần tải lên.
+fn prune_orphans(dir: &Path) -> usize { prune_orphans_at(dir, SystemTime::now()) }
+
+fn prune_orphans_at(dir: &Path, now: SystemTime) -> usize {
+    let folder = dir.join(IMAGES);
+    let used = referenced(&load(dir));
+    let mut orphans: Vec<(PathBuf, SystemTime)> = fs::read_dir(&folder).into_iter().flatten().flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !image_name_ok(&name) || used.contains(&name) { return None; }
+            let meta = e.metadata().ok()?;
+            meta.is_file().then(|| (e.path(), meta.modified().unwrap_or(now)))
+        }).collect();
+    orphans.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut removed = 0usize;
+    for (index, (path, modified)) in orphans.into_iter().enumerate() {
+        let too_old = now.duration_since(modified).unwrap_or_default() > ORPHAN_MAX_AGE;
+        if (index >= ORPHAN_KEEP || too_old) && fs::remove_file(&path).is_ok() { removed += 1; }
+    }
+    let _ = crate::storage::remove_stale_tmp(&folder, crate::storage::STALE_TMP);
+    removed
 }
 
 pub fn image_path(dir: &Path, name: &str) -> Option<PathBuf> { image_name_ok(name).then(|| dir.join(IMAGES).join(name)) }
@@ -333,6 +361,32 @@ mod tests {
         assert_eq!(entry_checked(&json!({"kind": "tile", "file": "../bg_01.png"})), Err("tep_goi_hinh_nen_khong_hop_le"));
         assert_eq!(entry_checked(&json!({"kind": "tile"})), Err("tep_goi_hinh_nen_khong_hop_le"));
         assert!(pack_path(&root.0, "../etc.png").is_none());
+    }
+
+    /// Ảnh mồ côi (đã tải lên nhưng không mục nào dùng): chỉ giữ ORPHAN_KEEP ảnh mới nhất và ≤ 1 ngày; ảnh ĐANG DÙNG và tệp lạ không bị đụng.
+    #[test]
+    fn orphan_images_are_capped_aged_out_and_referenced_ones_survive() {
+        let root = Fixture::new();
+        let dir = root.0.as_path();
+        let folder = dir.join(IMAGES);
+        fs::create_dir_all(&folder).unwrap();
+        let now = SystemTime::now();
+        for i in 0..12u64 {
+            let path = folder.join(format!("{i:032x}.jpg"));
+            fs::write(&path, b"x").unwrap();
+            fs::File::options().write(true).open(&path).unwrap().set_modified(now - Duration::from_secs(100 - i)).unwrap();
+        }
+        fs::write(folder.join("ghi-chu.txt"), b"x").unwrap();
+        let used = format!("{:032x}.jpg", 0u64);        // tệp CŨ NHẤT nhưng đang được dùng
+        set(dir, "user|1", Some(&json!({"kind":"image","file":used}))).unwrap();
+        assert_eq!(prune_orphans_at(dir, now), 3, "11 ảnh mồ côi, giữ 8 mới nhất ⇒ xóa 3");
+        let left: Vec<String> = fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.iter().filter(|n| image_name_ok(n)).count(), 1 + ORPHAN_KEEP);
+        assert!(left.contains(&used) && left.iter().any(|n| n == "ghi-chu.txt"));
+        assert!(left.contains(&format!("{:032x}.jpg", 11u64)), "ảnh mồ côi mới nhất còn lại");
+        assert!(!left.contains(&format!("{:032x}.jpg", 1u64)), "ảnh mồ côi cũ nhất bị xóa");
+        assert_eq!(prune_orphans_at(dir, now + Duration::from_secs(2 * 86400)), ORPHAN_KEEP, "quá 1 ngày ⇒ mồ côi đi hết");
+        assert!(folder.join(&used).is_file(), "ảnh đang dùng luôn còn");
     }
 
     #[test]

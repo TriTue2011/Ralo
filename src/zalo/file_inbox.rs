@@ -10,6 +10,13 @@ use super::{chat, http::ZaloEndpoints};
 
 const MAX_BYTES: usize = 150 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Thân phản hồi ≤ ngưỡng này (theo Content-Length) đệm RAM thoải mái; lớn hơn/không rõ phải xếp hàng qua `big` (mỗi lúc 1 thân lớn)
+/// để RAM đỉnh không thành 2 × MAX_BYTES khi `slots` = 2 (container chỉ 512 MiB).
+const SMALL_BODY: u64 = 8 * 1024 * 1024;
+/// Trần cứng thư mục tệp đã tải khi người dùng để `max_cache_mb` = 0 («không trần»): tránh đầy đĩa vô hạn.
+const HARD_CACHE_CAP: u64 = 16 * 1024 * 1024 * 1024;
+/// Tệp `probe-*` (nén tạm để ffprobe) chỉ hợp lệ trong thời gian ngắn; sót lại (tiến trình chết giữa chừng) quá hạn này thì dọn.
+const PROBE_STALE: Duration = Duration::from_secs(600);
 
 #[derive(Clone)]
 pub(crate) struct Attachment {
@@ -91,6 +98,7 @@ pub(crate) struct FileInbox {
     endpoints: ZaloEndpoints,
     headers: HeaderMap,
     slots: Semaphore,
+    big: Semaphore,
     valid: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -105,7 +113,7 @@ impl FileInbox {
                 .unwrap_or_else(|_| HeaderValue::from_static(super::qr_login::WEB_USER_AGENT)),
         );
         Self { dir: dir.into(), namespace: format!("m7-downloads-{}", crate::auth::digest(uid)),
-            endpoints, headers, slots: Semaphore::new(2), valid }
+            endpoints, headers, slots: Semaphore::new(2), big: Semaphore::new(1), valid }
     }
 
     pub(crate) async fn fetch(&self, url: &str, range: Option<HeaderValue>, timeout: Duration) -> Result<Fetched, Error> {
@@ -153,7 +161,12 @@ impl FileInbox {
                                 } else if response.content_length().is_some_and(|size| size > MAX_BYTES as u64) {
                                     Some(Err(Error::TooLarge))
                                 } else {
-                                    let mut data = Vec::new();
+                                    // Thân lớn/không rõ cỡ: mỗi lúc chỉ 1 thân đang đệm RAM; giữ permit tới hết vòng đọc.
+                                    let declared = response.content_length();
+                                    let _big = if declared.is_some_and(|n| n <= SMALL_BODY) { None }
+                                        else { Some(self.big.acquire().await.map_err(|_| Error::Network)?) };
+                                    // Đặt trước đúng dung lượng khai báo (≤ MAX_BYTES): tránh Vec nhân đôi khi lớn dần (đỉnh RAM ≤ ~1× thay vì ~2×).
+                                    let mut data: Vec<u8> = Vec::with_capacity(declared.unwrap_or(0).min(MAX_BYTES as u64) as usize);
                                     let mut read_err: Option<Error> = None;
                                     loop {
                                         let read_limit = if data.is_empty() { policy.first_byte_timeout } else { policy.chunk_read_timeout };
@@ -252,8 +265,25 @@ impl FileInbox {
     fn apply_policy_run(&self, settings: &Value, apply: bool) -> (usize, u64) {
         let age = if settings["mode"] == "stream" { settings["stream_ttl_s"].as_u64().map(Duration::from_secs) }
             else { settings["files_days"].as_u64().filter(|d| *d > 0).map(|d| Duration::from_secs(d * 86400)) };
-        let cap = settings["max_cache_mb"].as_u64().filter(|m| *m > 0).map(|m| m * 1024 * 1024);
-        self.sweep_run(age, cap, std::time::SystemTime::now(), apply)
+        // 0 = «không trần» theo người dùng, nhưng vẫn có trần cứng an toàn (HARD_CACHE_CAP) để đĩa không đầy vô hạn.
+        let cap = settings["max_cache_mb"].as_u64().filter(|m| *m > 0).map(|m| (m * 1024 * 1024).min(HARD_CACHE_CAP)).or(Some(HARD_CACHE_CAP));
+        let now = std::time::SystemTime::now();
+        if apply { self.remove_stale_probes(now); }
+        self.sweep_run(age, cap, now, apply)
+    }
+
+    /// Xóa tệp `probe-*` sót quá `PROBE_STALE` (sweep_run cố ý bỏ qua `probe-*` để không xóa nhầm tệp đang dùng). Trả số tệp đã xóa.
+    pub(crate) fn remove_stale_probes(&self, now: std::time::SystemTime) -> usize {
+        let Ok(dir) = self.directory(false) else { return 0 };
+        let mut removed = 0usize;
+        for entry in fs::read_dir(&dir.descriptor).into_iter().flatten().flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("probe-") { continue; }
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+            let age = now.duration_since(meta.modified().unwrap_or(now)).unwrap_or_default();
+            if meta.is_file() && age > PROBE_STALE && fs::remove_file(entry.path()).is_ok() { removed += 1; }
+        }
+        // Tệp tạm `.zrs-*.tmp` của lần ghi bị ngắt giữa chừng cũng không nằm lại.
+        removed + crate::storage::remove_stale_tmp(&dir.descriptor, crate::storage::STALE_TMP)
     }
 
     /// Dọn tệp đã tải: xóa tệp cũ hơn `max_age`, rồi xóa tệp cũ nhất tới khi tổng ≤ `max_bytes`. Trả (số tệp đã xóa, byte giải phóng).
@@ -294,6 +324,17 @@ impl FileInbox {
             }
         }
         Err(io::Error::new(io::ErrorKind::NotFound, "khong tim thay tep cuc bo"))
+    }
+
+    /// Mở tệp cục bộ đã tải KHÔNG đọc vào RAM (để đọc theo khoảng Range): trả (tệp, độ dài). Cùng kiểm an toàn đường dẫn như `read`; > MAX_BYTES bị từ chối.
+    pub(crate) fn open_local(&self, file: &Attachment) -> io::Result<(File, u64)> {
+        let dir = self.directory(false)?;
+        let key_no_url = crate::auth::digest(&json!([file.kind, file.thread, file.id, ""]).to_string());
+        let opened = dir.open_file(&file.key()).or_else(|_| dir.open_file(&key_no_url))
+            .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "khong tim thay tep cuc bo"))?;
+        let len = opened.metadata()?.len();
+        if len > MAX_BYTES as u64 { return Err(io::Error::other("tep qua lon")); }
+        Ok((opened, len))
     }
 
     pub(crate) fn probe_file(&self, data: &[u8]) -> io::Result<File> {
@@ -456,6 +497,79 @@ mod tests {
         assert_eq!(inbox.apply_policy(&json!({"mode":"stream","stream_ttl_s":10,"files_days":0})).0, 1, "tệp «c» 100 s tuổi > 10 s");
         dir.write("d", b"x").unwrap();
         assert_eq!(inbox.apply_policy(&json!({"mode":"local","files_days":0,"max_cache_mb":0})), (0, 0), "files_days=0 và không trần: giữ hết");
+    }
+
+    /// Quá trần dung lượng ⇒ sweep còn ≤ trần; tệp MỚI NHẤT còn lại, cũ nhất bị xóa trước.
+    #[test]
+    fn cache_cap_keeps_total_under_cap_and_newest_files() {
+        let root = Fixture::new();
+        let inbox = inbox_with(&root);
+        let dir = inbox.directory(true).unwrap();
+        for i in 0..6u64 {
+            let name = format!("f{i}");
+            dir.write(&name, &[1u8; 1000]).unwrap();
+            File::options().write(true).open(dir.descriptor.join(&name)).unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(600 - i * 10)).unwrap();
+        }
+        assert_eq!(inbox.cache_bytes(), 6000);
+        assert_eq!(inbox.sweep(None, Some(2500), std::time::SystemTime::now()), (4, 4000));
+        assert!(inbox.cache_bytes() <= 2500);
+        assert!(dir.open_file("f5").is_ok() && dir.open_file("f4").is_ok(), "hai tệp mới nhất còn");
+        assert!(dir.open_file("f0").is_err() && dir.open_file("f3").is_err(), "tệp cũ bị xóa");
+    }
+
+    /// `probe-*` và `.zrs-*.tmp` sót quá hạn bị dọn; bản mới và tệp thường (dù cũ) không bị đụng.
+    #[test]
+    fn stale_probe_and_tmp_files_are_removed_but_fresh_and_regular_ones_stay() {
+        let root = Fixture::new();
+        let inbox = inbox_with(&root);
+        let dir = inbox.directory(true).unwrap();
+        let now = std::time::SystemTime::now();
+        for (name, secs_old) in [("probe-old", 9000u64), ("probe-new", 5), (".zrs-old.tmp", 9000), (".zrs-new.tmp", 5), ("keep-me", 9000)] {
+            fs::write(dir.descriptor.join(name), b"x").unwrap();
+            File::options().write(true).open(dir.descriptor.join(name)).unwrap().set_modified(now - Duration::from_secs(secs_old)).unwrap();
+        }
+        assert_eq!(inbox.remove_stale_probes(now), 2);
+        for (name, kept) in [("probe-old", false), ("probe-new", true), (".zrs-old.tmp", false), (".zrs-new.tmp", true), ("keep-me", true)] {
+            assert_eq!(dir.descriptor.join(name).exists(), kept, "{name}");
+        }
+    }
+
+    /// `open_local` mở tệp đã lưu mà không nạp vào RAM (để đọc đúng khoảng Range); tệp vắng ⇒ lỗi.
+    #[test]
+    fn open_local_gives_a_handle_for_ranged_reads_and_fails_when_missing() {
+        let root = Fixture::new();
+        let inbox = inbox_with(&root);
+        let file = Attachment::from_message("user", "peer", "m1", json!({"kind":"file","file_url":"http://x/y","file_name":"a.bin"})).unwrap();
+        assert!(inbox.open_local(&file).is_err());
+        inbox.save("user", "peer", "m1", "", b"0123456789").unwrap();
+        let (mut handle, len) = inbox.open_local(&file).unwrap();
+        assert_eq!(len, 10);
+        let mut part = Vec::new();
+        {
+            use std::io::{Seek, SeekFrom};
+            handle.seek(SeekFrom::Start(4)).unwrap();
+            handle.take(3).read_to_end(&mut part).unwrap();
+        }
+        assert_eq!(part, b"456");
+    }
+
+    /// Thân phản hồi lớn (> SMALL_BODY) phải qua permit `big` (1 chỗ): giữ permit thì lần tải lớn thứ hai chờ (hết giờ), thả ra thì chạy; permit luôn được trả.
+    #[tokio::test]
+    async fn large_body_waits_for_the_single_big_permit_and_releases_it() {
+        let fake = FakeZalo::spawn(Router::new().route("/large", get(|| async { vec![7u8; SMALL_BODY as usize + 1] }))).await;
+        let root = Fixture::new();
+        let inbox = Arc::new(FileInbox::new(&root.0, "fake-own", ZaloEndpoints::loopback(fake.addr),
+            "zpw_sek=fake-cookie", "fake-agent", Arc::new(std::sync::atomic::AtomicBool::new(true))));
+        let url = format!("http://{}/large", fake.addr);
+        let fetched = inbox.fetch(&url, None, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(fetched.data.len() as u64, SMALL_BODY + 1);
+        assert_eq!(inbox.big.available_permits(), 1, "permit được trả sau khi đọc xong");
+        let held = inbox.big.acquire().await.unwrap();
+        assert!(matches!(inbox.fetch(&url, None, Duration::from_millis(300)).await, Err(Error::Timeout)));
+        drop(held);
+        assert!(inbox.fetch(&url, None, Duration::from_secs(10)).await.is_ok());
+        assert_eq!(inbox.big.available_permits(), 1);
     }
 
     #[tokio::test]

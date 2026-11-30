@@ -458,7 +458,7 @@ function createMockDom() {
   const qIn = makeEl("q", "input");
   searchWrap.append(qIn);
   searchBar.append(searchWrap, makeEl("btn-reload", "button"));
-  listHead.append(makeEl("acc-quick-row", "div"), searchBar, makeEl("chips", "div"));
+  listHead.append(searchBar, makeEl("chips", "div"));
   listHead.querySelector = () => null;
   listcol.append(listHead, makeEl("list", "ul"), makeEl("list-foot", "div"));
   app.append(listcol);
@@ -551,7 +551,7 @@ function createMockDom() {
   mainpane.append(paneEmpty, paneChat, paneContacts, paneCalls, paneWatch, paneSvc, paneSettings);
   app.append(mainpane, makeEl("info", "aside"), makeEl("vidwin", "aside"), makeEl("callcard", "aside"));
 
-  for (const id of ["acc-quick", "me-btn", "btn-cog", "qr", "qr-again", "qr-back", "toast", "dot-chats", "dot-calls", "dot-watch"]) {
+  for (const id of ["me-btn", "btn-cog", "qr", "qr-again", "qr-back", "toast", "dot-chats", "dot-calls", "dot-watch"]) {
     const el = makeEl(id, "div");
     body.append(el);
   }

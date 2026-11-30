@@ -30,20 +30,23 @@ pub fn decode_args()->Vec<&'static str> {
 }
 /// No file/URL protocols inside uploaded files. Child is killed on cancellation.
 pub async fn file_pcm(bytes:Vec<u8>)->Result<Vec<i16>,()> {
+    file_pcm_with(super::video::ffmpeg_bin(),bytes,Duration::from_secs(60)).await
+}
+/// Hết giờ cũng phải kill + wait tiến trình (không chỉ để `kill_on_drop` lo): trước đây `?` ở nhánh timeout thoát sớm, bỏ qua kill/wait.
+async fn file_pcm_with(binary:std::ffi::OsString,bytes:Vec<u8>,limit:Duration)->Result<Vec<i16>,()> {
     if bytes.is_empty()||bytes.len()>MAX_FILE{return Err(());}
-    let binary=super::video::ffmpeg_bin();
     let mut child=tokio::process::Command::new(binary).args(decode_args())
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|_|())?;
     let mut input=child.stdin.take().ok_or(())?;let mut output=child.stdout.take().ok_or(())?;
     let max=MAX_SECONDS*16000*2;
-    let result=tokio::time::timeout(Duration::from_secs(60),async {
+    let result=tokio::time::timeout(limit,async {
         let write=async move {input.write_all(&bytes).await.map_err(|_|())?;input.shutdown().await.map_err(|_|())?;drop(input);Ok::<_,()>(())};
         let read=async {let mut data=Vec::new();(&mut output).take((max+2) as u64).read_to_end(&mut data).await.map_err(|_|())?;Ok::<_,()>(data)};
         let (_,data)=tokio::try_join!(write,read)?;
         if data.is_empty()||data.len()>max||data.len()%2!=0{return Err(());}
         if !child.wait().await.map_err(|_|())?.success(){return Err(());}
-        Ok(data.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect())
-    }).await.map_err(|_|())?;
+        Ok(data.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect::<Vec<i16>>())
+    }).await.unwrap_or(Err(()));
     if result.is_err(){let _=child.kill().await;let _=child.wait().await;}result
 }
 
@@ -313,5 +316,26 @@ mod tests {
         let got=received.lock().unwrap().clone();assert!(got.len()>=FRAME_BYTES/4,"{}",got.len());
         assert!(got[..FRAME_BYTES/4].iter().all(|b|*b==got[0]),"khung A-law của một mẫu hằng phải đồng nhất");
         task.abort();let _=task.await;
+    }
+
+    // ---- Tài nguyên (B-cuocgoi): hết giờ phải kill + wait tiến trình ffmpeg (không để zombie/mồ côi) ----
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn file_pcm_timeout_kills_and_reaps_the_child_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir=std::env::temp_dir();
+        let script=dir.join(format!("ralo-test-pcm-hang-{}-{nonce}.sh",std::process::id()));
+        let pidfile=dir.join(format!("ralo-test-pcm-hang-{}-{nonce}.pid",std::process::id()));
+        std::fs::write(&script,format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",pidfile.display())).unwrap();
+        std::fs::set_permissions(&script,std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started=std::time::Instant::now();
+        let result=file_pcm_with(script.as_os_str().to_os_string(),vec![1;64],Duration::from_millis(1500)).await;
+        let pid=std::fs::read_to_string(&pidfile).unwrap_or_default().trim().to_owned();
+        let _=std::fs::remove_file(&script);let _=std::fs::remove_file(&pidfile);
+        assert_eq!(result,Err(()));
+        assert!(started.elapsed()<Duration::from_secs(10),"hết giờ phải trả lỗi ngay, không chờ sleep 30");
+        assert!(!pid.is_empty(),"script chưa kịp ghi pid");
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(),"tiến trình con phải bị kill và wait (không còn cả zombie)");
     }
 }

@@ -66,6 +66,7 @@ WHITELIST_STAGES = (
     "answer_ack",
     "logendcall",
     "video_signal",
+    "video_decode",
     "auto_rule_eval",
     "auto_answer_decision",
     "outgoing_request",
@@ -130,6 +131,9 @@ SAFE_REASONS = {
     "token_khong_hop_le",
     "chua_co_hinh",
     "qua_nhieu_nguoi_xem",
+    "nguoi_xem",
+    "chup_mot_lan",
+    "het_nguoi_xem",
     "khong_ro_tai_khoan",
     "account_khong_khop",
     "thieu_callee_id",
@@ -200,6 +204,7 @@ class SimCallTrace:
             "code", "status", "http_status", "step", "ms", "wait_ms", "timeout_ms", "min_ring_ms",
             "relays", "backups", "count", "session_len", "call_type", "type_request", "answer_mode",
             "retry", "order", "index", "duration", "rx", "tx", "delay_s", "age_s", "from_id", "to_id",
+            "nguoi_xem",
         }
         safe_meta_keys = {
             "has_key", "has_srtp", "srtp_mode", "srtp_wired", "key_src", "has_session", "has_token",

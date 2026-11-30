@@ -3,6 +3,8 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+// Tick sau BỎ QUA nếu tick trước (yêu cầu mạng) chưa xong: mạng chậm không chất hàng chục yêu cầu treo (QUY-TAC-TAI-NGUYEN).
+const noOverlap = (fn) => { let since = 0, gen = 0; return () => { if (since && Date.now() - since < 30000) return undefined; const my = ++gen; since = Date.now(); const done = () => { if (gen === my) since = 0; }; let r; try { r = fn(); } catch (e) { done(); throw e; } return Promise.resolve(r).finally(done); }; };   // fetch ở trang này không có hạn chót: tick treo quá 30 s thì cho tick mới chạy (khỏi đứng mãi)
 const BLANK_GIF = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 const CORNERS = ["tl", "tr", "bl", "br"];
 const DRAG_THRESHOLD = 6;
@@ -1163,7 +1165,7 @@ showControls();
 sendControl({ action: "request_state" });
 
 S.timerTickId = setInterval(updateTimerText, 1000);
-S.pollTimerId = setInterval(loadCalls, 1500);
+S.pollTimerId = setInterval(noOverlap(loadCalls), 1500);
 loadStatus();
 loadContacts();
 loadCalls();

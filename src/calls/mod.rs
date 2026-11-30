@@ -12,7 +12,7 @@ pub mod answer_mode;
 pub mod relay;
 pub mod devices;
 pub mod trace;
-pub use media::{CallRole, MediaError, MediaEvent, MediaOptions, MediaTransport, RelayEndpoint, RelayInfo};
+pub use media::{CallRole, MediaError, MediaEvent, MediaOptions, MediaTransport, RelayEndpoint, RelayInfo, VideoSourceInfo};
 
 
 pub const MAX_RECORDS: usize = 50;

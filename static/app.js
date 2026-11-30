@@ -25,6 +25,28 @@ let currentThread = null; // the thread open in the chat view
 let mediaRecorder = null;
 let recChunks = [];
 let recTimer = null;
+let recDiscard = false;
+// Trần tài nguyên (docs/QUY-TAC-TAI-NGUYEN.md): ghi âm tự dừng sau 10 phút (khối ghi nằm trong RAM); đổi/rời khung chat thì huỷ bản ghi + nhả micro.
+const MAX_VOICE_REC_MS = 10 * 60 * 1000;
+function cancelRecording() {
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    recDiscard = true;
+    try { mediaRecorder.stop(); } catch (e) { recDiscard = false; }
+  }
+}
+// Tick sau BỎ QUA nếu tick trước (yêu cầu mạng) chưa xong: mạng chậm không chất hàng chục yêu cầu treo.
+function noOverlap(fn) {
+  let since = 0, gen = 0;      // fetch ở trang này không có hạn chót: tick treo quá 30 s thì cho tick mới chạy (khỏi đứng mãi)
+  return function () {
+    if (since && Date.now() - since < 30000) return undefined;
+    const my = ++gen;
+    since = Date.now();
+    const done = () => { if (gen === my) since = 0; };
+    let r;
+    try { r = fn(); } catch (e) { done(); throw e; }
+    return Promise.resolve(r).finally(done);
+  };
+}
 let lastTypingAt = 0;
 let pollTimer = null;
 let qrClient = null;
@@ -149,6 +171,7 @@ const VIEWS = ["view-loading", "view-login", "view-main", "view-calls", "view-ca
 let currentView = "";
 function show(view) {
   currentView = view;
+  if (view !== "view-chat") cancelRecording();
   if (view !== "view-login" && typeof stopQrPoll === "function") stopQrPoll();
   if (view === "view-login") {
     clearStaleRefresh();
@@ -494,7 +517,7 @@ async function refreshInboxSummary() {
 }
 function startInboxTimer() {
   if (!inboxTimer) {
-    inboxTimer = setInterval(refreshInboxSummary, 6000);
+    inboxTimer = setInterval(noOverlap(refreshInboxSummary), 6000);
     refreshInboxSummary();
   }
 }
@@ -1469,7 +1492,7 @@ async function loadCalls() {
 }
 
 function startCallsTimers() {
-  if (!callsTimer) callsTimer = setInterval(loadCalls, 3000);
+  if (!callsTimer) callsTimer = setInterval(noOverlap(loadCalls), 3000);
   if (!clockTimer) {
     clockTimer = setInterval(() => {
       document.querySelectorAll("[data-timer]").forEach((el) => {
@@ -1507,6 +1530,7 @@ function revokeLocalPhotoUrls() {
   _localPhotoUrls.clear();
 }
 function openThread(row) {
+  cancelRecording();
   threadSeq++;
   currentThread = row;
   _rendered = [];
@@ -2617,8 +2641,10 @@ async function toggleRecord() {
       stream.getTracks().forEach((t) => t.stop());
       btn.textContent = "● Ghi âm";
       state.hidden = true;
+      if (recDiscard) { recDiscard = false; recChunks = []; return; }
       const recType = mediaRecorder.mimeType || (recChunks[0] && recChunks[0].type) || mime || "audio/webm";
       const blob = new Blob(recChunks, { type: recType });
+      recChunks = [];
       if (!blob.size) {
         state.hidden = false;
         state.textContent = "Ghi âm không thu được âm thanh nào — thử lại.";
@@ -2662,7 +2688,9 @@ async function toggleRecord() {
     state.hidden = false;
     const started = Date.now();
     state.textContent = "Đang ghi âm… 00:00";
+    let capHit = false;
     recTimer = setInterval(() => {
+      if (!capHit && Date.now() - started >= MAX_VOICE_REC_MS) { capHit = true; try { mediaRecorder.stop(); } catch (e) { /* onstop lo dọn */ } }
       const s = Math.floor((Date.now() - started) / 1000);
       state.textContent = "Đang ghi âm… " + String(Math.floor(s / 60)).padStart(2, "0")
         + ":" + String(s % 60).padStart(2, "0") + " — bấm “■ Dừng” để gửi.";

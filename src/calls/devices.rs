@@ -38,8 +38,43 @@ pub fn mask_url(raw:&str)->String {
         }).collect::<Vec<_>>().join("&");result.truncate(q+1);result.push_str(&suffix);
     }result
 }
+pub fn preferred_url<'a>(device: &'a Value, kind: &str) -> Option<&'a str> {
+    if kind == "camera" {
+        device["sub_url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| device["url"].as_str().filter(|s| !s.is_empty()))
+    } else {
+        device["url"].as_str().filter(|s| !s.is_empty())
+    }
+}
+pub fn select_camera_url(settings: &Value) -> Option<&str> {
+    let main = settings["camera_url"].as_str().map(str::trim).unwrap_or("");
+    if main.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    if main == "browser" {
+        return Some("browser");
+    }
+    if let Some(sub) = settings["camera_sub_url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+    {
+        return Some(sub);
+    }
+    if !main.is_empty() {
+        Some(main)
+    } else {
+        None
+    }
+}
 pub fn public(mut data:Value)->Value {
-    for key in ["mic_url","camera_url","speaker_url"]{data[key]=json!(mask_url(data[key].as_str().unwrap_or("")));}data
+    for key in ["mic_url","camera_url","speaker_url"]{data[key]=json!(mask_url(data[key].as_str().unwrap_or("")));}
+    if data.get("camera_sub_url").is_some() {
+        data["camera_sub_url"]=json!(mask_url(data["camera_sub_url"].as_str().unwrap_or("")));
+    }
+    data
 }
 pub fn merge(data:&mut Value,patch:&Value)->Result<(),String> {
     merge_mode(data, patch, false)
@@ -52,7 +87,20 @@ pub fn merge_mode(data:&mut Value,patch:&Value,personal:bool)->Result<(),String>
             if val.contains("***@")||val.contains("=***"){continue;}
             let valid = if personal { valid_source_personal(val, key=="speaker_url") } else { valid_source(val, key=="speaker_url") };
             if !valid {return Err(if key=="speaker_url"{"speaker_url phai la URL http(s)".into()}else{format!("{key} khong hop le")});}
+            if key=="camera_url" && patch.get("camera_sub_url").is_none() && (val.is_empty() || data["camera_url"].as_str().unwrap_or("") != val) {
+                if let Some(obj) = data.as_object_mut() { obj.remove("camera_sub_url"); }
+            }
             data[key]=json!(val);
+        }
+    }
+    if let Some(val)=patch.get("camera_sub_url") {
+        let val=if val.is_null(){""}else{val.as_str().ok_or("camera_sub_url phai la chuoi")?}.trim();
+        if val.is_empty() {
+            if let Some(obj) = data.as_object_mut() { obj.remove("camera_sub_url"); }
+        } else if !val.contains("***@") && !val.contains("=***") {
+            let valid = if personal { valid_source_personal(val, false) } else { valid_source(val, false) };
+            if !valid { return Err("camera_sub_url khong hop le".into()); }
+            data["camera_sub_url"]=json!(val);
         }
     }
     for key in ["echo_guard","auto_mic","auto_video_on_request"] {
@@ -103,9 +151,14 @@ impl Devices {
                 // A malformed individual field must not discard the other legacy settings.
                 if let Some(obj)=patch.as_object(){
                     for (key,val) in obj {
-                        if matches!(key.as_str(),"echo_delay_min_ms"|"echo_delay_max_ms"){continue;}
+                        if matches!(key.as_str(),"echo_delay_min_ms"|"echo_delay_max_ms"|"camera_sub_url"){continue;}
                         let mut one=json!({});
                         one[key]=val.clone();
+                        let _=merge_mode(&mut sets[client],&one,personal_mode);
+                    }
+                    if let Some(val)=obj.get("camera_sub_url") {
+                        let mut one=json!({});
+                        one["camera_sub_url"]=val.clone();
                         let _=merge_mode(&mut sets[client],&one,personal_mode);
                     }
                     let mut window=json!({});
@@ -163,7 +216,17 @@ fn filter_catalog(body:&Value)->Value {
             if !valid||url.is_empty()||url=="test"||!valid_source(url,kind=="speaker")||items.iter().any(|v|v["id"]==id){continue;}
             let name=it["name"].as_str().filter(|s|!s.is_empty()).unwrap_or(id).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>();
             let format=it["format"].as_str().filter(|s|matches!(*s,"auto"|"s16le16k")).unwrap_or("auto");
-            items.push(json!({"id":id,"name":name,"url":url,"format":format}));if items.len()==80{break;}
+            let sub_url = if kind == "camera" {
+                ["sub_url", "substream_url", "sub_stream_url"]
+                    .iter()
+                    .find_map(|k| it[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .filter(|s| *s != "test" && valid_source(s, false))
+            } else {
+                None
+            };
+            let mut entry = json!({"id":id,"name":name,"url":url,"format":format});
+            if let Some(sub) = sub_url { entry["sub_url"] = json!(sub); }
+            items.push(entry);if items.len()==80{break;}
         }out[kind]=json!(items);
     }out
 }
@@ -223,6 +286,194 @@ mod tests {
         assert_eq!(
             mask_url("http://192.168.1.5:8080#a@b"),
             "http://192.168.1.5:8080#a@b"
+        );
+    }
+
+    #[test]
+    fn ha_camera_substream_stored_privately_and_preferred() {
+        let root = crate::test_support::Fixture::new();
+        let devices = Devices::open(&root.0);
+        assert_eq!(
+            devices
+                .replace_ha(&json!({
+                    "camera": [
+                        {
+                            "id": "camera.front_sub",
+                            "name": "Front Cam",
+                            "url": "rtsp://127.0.0.1:8554/main",
+                            "sub_url": "rtsp://127.0.0.1:8554/sub"
+                        },
+                        {
+                            "id": "camera.alt_substream",
+                            "name": "Alt Cam",
+                            "url": "rtsp://127.0.0.1:8554/alt_main",
+                            "substream_url": "rtsp://127.0.0.1:8554/alt_sub"
+                        },
+                        {
+                            "id": "camera.bad_sub",
+                            "name": "Bad Sub",
+                            "url": "rtsp://127.0.0.1:8554/only_main",
+                            "sub_url": "ftp://127.0.0.1/sub"
+                        },
+                        {
+                            "id": "camera.no_sub",
+                            "name": "Plain Cam",
+                            "url": "rtsp://127.0.0.1:8554/plain"
+                        }
+                    ],
+                    "mic": [
+                        {
+                            "id": "sensor.mic_one",
+                            "name": "Mic One",
+                            "url": "http://127.0.0.1:8080/mic",
+                            "sub_url": "http://127.0.0.1:8080/ignored"
+                        }
+                    ]
+                }))
+                .unwrap(),
+            5
+        );
+
+        let catalog = devices.catalog();
+        assert_eq!(
+            catalog["camera"][0],
+            json!({"id": "camera.front_sub", "name": "Front Cam"})
+        );
+        assert!(!catalog.to_string().contains("rtsp://"));
+        assert!(!catalog.to_string().contains("sub_url"));
+
+        let dev_sub = devices.lookup("camera", "camera.front_sub").unwrap();
+        assert_eq!(dev_sub["sub_url"], "rtsp://127.0.0.1:8554/sub");
+        assert_eq!(
+            preferred_url(&dev_sub, "camera"),
+            Some("rtsp://127.0.0.1:8554/sub")
+        );
+
+        let dev_alt = devices.lookup("camera", "camera.alt_substream").unwrap();
+        assert_eq!(
+            preferred_url(&dev_alt, "camera"),
+            Some("rtsp://127.0.0.1:8554/alt_sub")
+        );
+
+        let dev_bad = devices.lookup("camera", "camera.bad_sub").unwrap();
+        assert!(dev_bad.get("sub_url").is_none());
+        assert_eq!(
+            preferred_url(&dev_bad, "camera"),
+            Some("rtsp://127.0.0.1:8554/only_main")
+        );
+
+        let dev_plain = devices.lookup("camera", "camera.no_sub").unwrap();
+        assert!(dev_plain.get("sub_url").is_none());
+        assert_eq!(
+            preferred_url(&dev_plain, "camera"),
+            Some("rtsp://127.0.0.1:8554/plain")
+        );
+
+        let mic = devices.lookup("mic", "sensor.mic_one").unwrap();
+        assert!(mic.get("sub_url").is_none());
+        assert_eq!(
+            preferred_url(&mic, "mic"),
+            Some("http://127.0.0.1:8080/mic")
+        );
+
+        let restarted = Devices::open(&root.0);
+        let reloaded = restarted.lookup("camera", "camera.front_sub").unwrap();
+        assert_eq!(
+            preferred_url(&reloaded, "camera"),
+            Some("rtsp://127.0.0.1:8554/sub")
+        );
+    }
+
+    #[test]
+    fn camera_sub_url_saved_masked_roundtrip_preferred_and_cleared() {
+        let root = crate::test_support::Fixture::new();
+        let devices = Devices::open(&root.0);
+
+        let updated = devices
+            .update(
+                "pc",
+                &json!({
+                    "camera_url": "rtsp://user:synthetic-main@127.0.0.1:8554/main?token=synthetic-m",
+                    "camera_sub_url": "rtsp://user:synthetic-sub@127.0.0.1:8554/sub?token=synthetic-s"
+                }),
+            )
+            .unwrap();
+        assert!(!updated.to_string().contains("synthetic-main"));
+        assert!(!updated.to_string().contains("synthetic-sub"));
+        assert!(!updated.to_string().contains("synthetic-m"));
+        assert!(!updated.to_string().contains("synthetic-s"));
+        assert_eq!(
+            updated["camera_sub_url"],
+            "rtsp://user:***@127.0.0.1:8554/sub?token=***"
+        );
+
+        let pc = devices.get("pc");
+        assert_eq!(
+            select_camera_url(&pc),
+            Some("rtsp://user:synthetic-sub@127.0.0.1:8554/sub?token=synthetic-s")
+        );
+
+        devices.update("pc", &updated).unwrap();
+        assert_eq!(
+            devices.get("pc")["camera_sub_url"],
+            "rtsp://user:synthetic-sub@127.0.0.1:8554/sub?token=synthetic-s"
+        );
+
+        let restarted = Devices::open(&root.0);
+        assert_eq!(
+            restarted.get("pc")["camera_sub_url"],
+            "rtsp://user:synthetic-sub@127.0.0.1:8554/sub?token=synthetic-s"
+        );
+
+        assert!(devices.update("pc", &json!({"camera_sub_url": 123})).is_err());
+        assert!(devices.update("pc", &json!({"camera_sub_url": "bad"})).is_err());
+        assert_eq!(
+            devices.get("pc")["camera_sub_url"],
+            "rtsp://user:synthetic-sub@127.0.0.1:8554/sub?token=synthetic-s"
+        );
+
+        // Changing camera_url to another camera clears stale camera_sub_url.
+        devices
+            .update("pc", &json!({"camera_url": "rtsp://127.0.0.1:8554/other"}))
+            .unwrap();
+        assert!(devices.get("pc").get("camera_sub_url").is_none());
+        assert_eq!(
+            select_camera_url(&devices.get("pc")),
+            Some("rtsp://127.0.0.1:8554/other")
+        );
+
+        // Re-set substream, then clear camera_url with "".
+        devices
+            .update(
+                "pc",
+                &json!({
+                    "camera_url": "rtsp://127.0.0.1:8554/cam1",
+                    "camera_sub_url": "rtsp://127.0.0.1:8554/cam1_sub"
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            select_camera_url(&devices.get("pc")),
+            Some("rtsp://127.0.0.1:8554/cam1_sub")
+        );
+        devices.update("pc", &json!({"camera_url": ""})).unwrap();
+        assert!(devices.get("pc").get("camera_sub_url").is_none());
+        assert_eq!(select_camera_url(&devices.get("pc")), None);
+
+        // Never overrides "browser" or "off".
+        assert_eq!(
+            select_camera_url(&json!({
+                "camera_url": "browser",
+                "camera_sub_url": "rtsp://127.0.0.1:8554/sub"
+            })),
+            Some("browser")
+        );
+        assert_eq!(
+            select_camera_url(&json!({
+                "camera_url": "off",
+                "camera_sub_url": "rtsp://127.0.0.1:8554/sub"
+            })),
+            None
         );
     }
 }

@@ -744,6 +744,8 @@ impl Store {
         let page_size: u64 = conn.query_row("PRAGMA page_size",[],|r|r.get(0))?;
         conn.pragma_update(None,"max_page_count",(1024 * 1024 * 1024u64) / page_size)?;
         conn.execute_batch(SCHEMA)?;
+        // Tệp tạm `.zrs-*.tmp` của lần ghi nguyên tử bị ngắt giữa chừng (mất điện/kill) không nằm lại vô hạn trong thư mục tài khoản.
+        let _ = crate::storage::remove_stale_tmp(dir, crate::storage::STALE_TMP);
         if !had_reads { conn.execute("INSERT OR REPLACE INTO reads SELECT thread_type,thread_id,MAX(ts) FROM messages GROUP BY thread_type,thread_id",[])?; }
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('account_uid',?)",[uid])?;
         Self::migrate_dedup_and_own_uin(&mut conn, &path, uid, own_uin)?;
@@ -2006,7 +2008,7 @@ mod tests {
         let root = Fixture::new();
         let store = Store::open(&root.0, "fake-own").unwrap();
         let d = store.retention();
-        assert_eq!((d["mode"].as_str(), d["stream_ttl_s"].as_u64(), d["max_cache_mb"].as_u64()), (Some("local"), Some(600), Some(0)));
+        assert_eq!((d["mode"].as_str(), d["stream_ttl_s"].as_u64(), d["max_cache_mb"].as_u64()), (Some("local"), Some(600), Some(0)), "mặc định giữ nguyên 0 (không trần do người dùng đặt); trần cứng 16 GiB nằm ở FileInbox");
         let saved = store.update_retention(&json!({"mode":"stream","stream_ttl_s":120,"auto_download":{"photo":{"on":true,"max_mb":5}},"max_cache_mb":500})).unwrap();
         assert_eq!((saved["mode"].as_str(), saved["auto_download"]["photo"]["on"].as_bool(), saved["auto_download"]["photo"]["max_mb"].as_u64(), saved["auto_download"]["file"]["on"].as_bool()), (Some("stream"), Some(true), Some(5), Some(true)));
         assert_eq!(Store::open(&root.0, "fake-own").unwrap().retention()["stream_ttl_s"], 120, "lưu bền qua khởi động lại");

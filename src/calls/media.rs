@@ -35,6 +35,15 @@ pub enum CallRole { Caller, Callee }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaOptions { pub enabled: bool, pub hold_media: bool, pub init_all_relays: bool }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoSourceInfo {
+    pub passthrough: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub kbps: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaEvent {
     FirstPhonePacket,
@@ -44,6 +53,18 @@ pub enum MediaEvent {
     PeerVideo { enabled:bool },
     LocalCamera { enabled:bool },
     VideoFfmpegMissing,
+    VideoSource {
+        info: VideoSourceInfo,
+        tx_packets: u32,
+        tx_frames: u32,
+        tx_keyframes: u32,
+        rtcp_blocks: u64,
+        rtcp_loss: u8,
+        rtcp_nack: u64,
+        rtcp_pli: u64,
+        rtcp_jitter: u32,
+    },
+    VideoDecode { on: bool, viewers: usize, reason: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,10 +82,66 @@ pub struct MediaState {
     pub peer_video:Option<serde_json::Value>,
     pub video_token:Option<String>,
     pub ffmpeg_missing:bool,
+    pub video_viewers: usize,
 }
 
 #[derive(Clone)]
 pub struct VideoPicture {pub jpeg:std::sync::Arc<Vec<u8>>,pub at:std::time::Instant}
+
+/// Luồng xem đã đóng (cuộc gọi kết thúc / Pictures đóng).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewerClosed;
+
+pub struct VideoViewer {
+    rx: tokio::sync::watch::Receiver<Option<VideoPicture>>,
+    closed: Option<tokio::sync::watch::Receiver<bool>>,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+impl VideoViewer {
+    pub fn new(
+        rx: tokio::sync::watch::Receiver<Option<VideoPicture>>,
+        on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+    ) -> Self {
+        Self { rx, closed: None, on_drop }
+    }
+    /// Gắn tín hiệu «nguồn đã đóng» (cuộc gọi kết thúc): người xem thấy ngay, không phụ thuộc việc Sender bị drop.
+    pub fn with_closed(mut self, closed: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.closed = Some(closed);
+        self
+    }
+    pub fn standalone(rx: tokio::sync::watch::Receiver<Option<VideoPicture>>) -> Self {
+        Self { rx, closed: None, on_drop: None }
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed.as_ref().is_some_and(|c| *c.borrow())
+    }
+    pub fn borrow(&self) -> tokio::sync::watch::Ref<'_, Option<VideoPicture>> {
+        self.rx.borrow()
+    }
+    pub fn borrow_and_update(&mut self) -> tokio::sync::watch::Ref<'_, Option<VideoPicture>> {
+        self.rx.borrow_and_update()
+    }
+    /// Chờ khung mới; Err khi nguồn đã đóng (kể cả khi Sender còn sống vì còn Arc giữ Pictures).
+    pub async fn changed(&mut self) -> Result<(), ViewerClosed> {
+        if self.is_closed() {
+            return Err(ViewerClosed);
+        }
+        match self.closed.as_mut() {
+            Some(closed) => tokio::select! {
+                r = self.rx.changed() => r.map_err(|_| ViewerClosed),
+                _ = closed.changed() => Err(ViewerClosed),
+            },
+            None => self.rx.changed().await.map_err(|_| ViewerClosed),
+        }
+    }
+}
+impl Drop for VideoViewer {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
 
 /// M4b contract. Default extension methods preserve the M4a test doubles.
 pub trait MediaTransport: Send + Sync {
@@ -87,7 +164,7 @@ pub trait MediaTransport: Send + Sync {
     /// Khung JPEG từ webcam của trình duyệt (cuộc gọi dùng camera_url="browser"); Err(Control) nếu chưa có nguồn.
     fn video_in(&self,_call_id:u32,_jpeg:&[u8])->Result<(),super::browser_cam::FeedError>{Err(super::browser_cam::FeedError::NoSource)}
     fn video_snapshot(&self,_call_id:u32)->Option<Option<Vec<u8>>>{None}
-    fn subscribe_video(&self,_token:&str)->Option<tokio::sync::watch::Receiver<Option<VideoPicture>>>{None}
+    fn subscribe_video(&self, _token: &str) -> Option<VideoViewer> { None }
     fn self_video_snapshot(&self, _call_id: u32) -> Option<Option<Vec<u8>>> { None }
     fn subscribe_self_video(&self, _call_id: u32) -> Option<tokio::sync::watch::Receiver<Option<VideoPicture>>> { None }
     fn peer_video_state(&self,_call_id:u32,_enabled:bool){}

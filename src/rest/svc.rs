@@ -335,3 +335,10 @@ pub(super) async fn seen_route(State(app): State<Arc<App>>, Path(id): Path<Strin
         Err(e) => e,
     }
 }
+
+/// Xoá viewer-key đệm (zcloud/zfamily, cả hai đường native + multistep) của một uid.
+/// Gọi khi đăng xuất / xoá / đổi tài khoản để không giữ khoá của phiên đã bỏ.
+pub(super) fn clear_viewer_caches_for_uid(uid: &str) {
+    native::clear_viewer_cache_for_uid(uid);
+    multistep::clear_viewer_cache_for_uid(uid);
+}

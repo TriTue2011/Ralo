@@ -175,20 +175,21 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
     let want_thumb = get(&query,"thumb") == "1";
     let use_local = !(want_thumb && file.message["kind"].as_str() == Some("video") && file.has_thumb());
     if use_local {
-        if let Some(data) = local(&receive, file.clone()).await {
+        // Đọc ĐÚNG khoảng Range từ đĩa (không nạp cả tệp ≤150 MiB vào RAM cho mỗi yêu cầu tua video).
+        if let Some(local) = local_window(&receive, file.clone(), request.headers().get(header::RANGE).cloned()).await {
             let mime = mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" });
-            let mime = canonical_media_mime(mime, &data);
+            let mime = canonical_media_mime(mime, &local.head);
             if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
                 return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong phai anh/video/am thanh");
             }
-            let size = data.len();
+            let size = local.size;
             let mut headers = bytes_headers(mime, "inline");
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
-            let data = Bytes::from(data);
-            return match range(request.headers().get(header::RANGE), size) {
+            let data = Bytes::from(local.data);
+            return match local.window {
                 Ok(Some((first,last))) => {
                     headers.insert(header::CONTENT_RANGE, format!("bytes {first}-{last}/{size}").parse().unwrap());
-                    (StatusCode::PARTIAL_CONTENT, headers, data.slice(first..=last)).into_response()
+                    (StatusCode::PARTIAL_CONTENT, headers, data).into_response()
                 }
                 Ok(None) => (headers, data).into_response(),
                 Err(()) => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response(),
@@ -239,6 +240,27 @@ async fn local(receive: &Receive, file: Attachment) -> Option<Vec<u8>> {
         .await.ok()?.ok()?.ok()
 }
 
+/// Kết quả đọc cục bộ theo khoảng: `data` chỉ chứa phần được yêu cầu (Range) hoặc cả tệp (không Range); `head` = ≤64 byte đầu để nhận dạng định dạng.
+struct LocalWindow { size: usize, head: Vec<u8>, window: Result<Option<(usize,usize)>,()>, data: Vec<u8> }
+
+async fn local_window(receive: &Receive, file: Attachment, range_header: Option<HeaderValue>) -> Option<LocalWindow> {
+    let inbox = receive.file_inbox.clone();
+    tokio::time::timeout(LOCAL_TIMEOUT, tokio::task::spawn_blocking(move || -> Option<LocalWindow> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (mut opened, len) = inbox.open_local(&file).ok()?;
+        let size = len as usize;
+        let window = range(range_header.as_ref(), size);
+        let (start, end) = match window { Ok(Some((first,last))) => (first, last + 1), Ok(None) => (0, size), Err(()) => (0, 0) };
+        let mut head = vec![0u8; size.min(64)];
+        opened.read_exact(&mut head).ok()?;
+        opened.seek(SeekFrom::Start(start as u64)).ok()?;
+        let mut data: Vec<u8> = Vec::with_capacity(end - start);
+        opened.take((end - start) as u64).read_to_end(&mut data).ok()?;
+        if data.len() != end - start { return None; }
+        Some(LocalWindow { size, head, window, data })
+    })).await.ok()?.ok()?
+}
+
 fn absent_download(status: &str, id: &str, reason: &str) -> Response {
     let message = match status {
         "missing" | "downloaded" => "file da tai khong con o dia".into(),
@@ -256,7 +278,7 @@ pub(super) async fn download(State(app): State<Arc<App>>, request: Request) -> R
     let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")).filter(|_| !id.is_empty()) else { return missing_keys(); };
     let file = match lookup(&receive, thread, id).await { Ok(file) => file, Err(error) => return error };
     let Some(file) = file else { return absent_download("pending", id, ""); };
-    let Some(data) = local(&receive, file.clone()).await else {
+    let Some(local) = local_window(&receive, file.clone(), request.headers().get(header::RANGE).cloned()).await else {
         let inbox = receive.file_inbox.clone();
         let info = tokio::task::spawn_blocking(move || inbox.describe(&file)).await.unwrap();
         return absent_download(info["status"].as_str().unwrap(), id, info["error"].as_str().unwrap());
@@ -265,12 +287,12 @@ pub(super) async fn download(State(app): State<Arc<App>>, request: Request) -> R
     let utf8 = percent_encoding::utf8_percent_encode(&file.name, percent_encoding::NON_ALPHANUMERIC);
     let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{utf8}");
     let mut headers = bytes_headers(mime_for_name(&file.name).unwrap_or("application/octet-stream"), &disposition);
-    let size = data.len();
-    let data = Bytes::from(data);
-    match range(request.headers().get(header::RANGE), size) {
+    let size = local.size;
+    let data = Bytes::from(local.data);
+    match local.window {
         Ok(Some((first,last))) => {
             headers.insert(header::CONTENT_RANGE, format!("bytes {first}-{last}/{size}").parse().unwrap());
-            (StatusCode::PARTIAL_CONTENT, headers, data.slice(first..=last)).into_response()
+            (StatusCode::PARTIAL_CONTENT, headers, data).into_response()
         }
         Ok(None) => (headers, data).into_response(),
         Err(()) => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response(),

@@ -12,7 +12,8 @@ require(active["status"] == "answered", "video fixture must be answered")
 media = active["media"]
 shape(media, {"srtp": str, "mic": (dict, type(None)), "speaker": (dict, type(None)),
               "video": (dict, type(None)), "gain": dict, "settling": bool,
-              "audio_token": str, "video_token": str, "counters": dict, "peer_video": dict}, "M5 media")
+              "audio_token": str, "video_token": str, "counters": dict, "peer_video": dict}, "M5 media",
+      optional={"video_viewers": int, "ffmpeg_missing": bool, "video_error": str})
 shape(media["peer_video"], {"on": bool, "frames": int, "key": int, "size": int,
                            "dropped": int, "bad": int}, "peer_video")
 require(media["peer_video"]["frames"] == 4 and media["peer_video"]["size"] > 0, "missing synthetic I/P frames")

@@ -795,6 +795,12 @@ pub fn poll_ref(msg_type: &str, content: &Value) -> (String, String) {
 
 const UNKNOWN_LOG_DEDUP_CAP: usize = 4096;
 
+/// Trần số tác vụ nền «áp chủ đề hội thoại» chạy cùng lúc (mỗi tác vụ tải ảnh + ghi đĩa). Hết chỗ
+/// thì bỏ qua lần đổi chủ đề đó (hiếm; không ảnh hưởng tin nhắn), thay vì `tokio::spawn` vô hạn.
+const THEME_TASKS_MAX: usize = 4;
+static THEME_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(THEME_TASKS_MAX)));
+
 #[derive(Default)]
 struct UnknownLogDedup {
     set: HashSet<(String, String)>,
@@ -805,25 +811,39 @@ fn should_log_unknown_msg_type(msg_type: &str, msg_id: &str) -> bool {
     static DEDUP: OnceLock<Mutex<UnknownLogDedup>> = OnceLock::new();
     let mutex = DEDUP.get_or_init(|| Mutex::new(UnknownLogDedup::default()));
     let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
-    let dedup = &mut *guard;
-    let key = (msg_type.to_owned(), msg_id.to_owned());
-    if dedup.set.contains(&key) {
-        return false;
-    }
-    while dedup.set.len() >= UNKNOWN_LOG_DEDUP_CAP {
-        if let Some(oldest) = dedup.order.pop_front() {
-            dedup.set.remove(&oldest);
-        } else {
-            break;
+    guard.first_time((msg_type.to_owned(), msg_id.to_owned()), UNKNOWN_LOG_DEDUP_CAP)
+}
+
+impl UnknownLogDedup {
+    /// true nếu khoá chưa thấy; tập luôn ≤ `cap` (đầy thì bỏ khoá cũ nhất theo thứ tự vào).
+    fn first_time(&mut self, key: (String, String), cap: usize) -> bool {
+        if self.set.contains(&key) {
+            return false;
         }
+        while self.set.len() >= cap.max(1) {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+        true
     }
-    dedup.set.insert(key.clone());
-    dedup.order.push_back(key);
-    true
 }
 
 fn is_static_webpc(url: &str) -> bool {
     url.to_ascii_lowercase().contains("/api/emoticon/sticker/webpc")
+}
+
+fn is_animated_webp_sprite_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let (path, query) = lower.split_once('?').unwrap_or((lower.as_str(), ""));
+    path.ends_with(".webp")
+        || query
+            .split('&')
+            .any(|pair| pair.split('#').next().unwrap_or("") == "ext=2")
 }
 
 pub fn sticker_info(msg_type: &str, content: &Value) -> Option<Value> {
@@ -857,11 +877,18 @@ pub fn sticker_info(msg_type: &str, content: &Value) -> Option<Value> {
     let source = parse_u64_field(&obj, "source");
     let checksum = first(&obj, &["checksum"]);
     let version = parse_u64_field(&obj, "version");
-    let url = if !sprite_url.is_empty() && (ext == Some(2_u64) || total_frames > 1_u64) {
+    let stype_num = ["type", "stickerType", "sticker_type"]
+        .iter()
+        .find_map(|key| parse_u64_field(&obj, key));
+    let url = if !sprite_url.is_empty()
+        && (ext == Some(2_u64)
+            || total_frames > 1_u64
+            || (total_frames <= 1_u64 && is_animated_webp_sprite_url(&sprite_url)))
+    {
         sprite_url.as_str()
     } else if !sprite_url.is_empty()
         && total_frames == 0_u64
-        && ext.is_none()
+        && stype_num != Some(1_u64)
         && (webp_url.is_empty() || is_static_webpc(&webp_url))
     {
         sprite_url.as_str()
@@ -1895,9 +1922,12 @@ impl Ingress {
             // Chủ đề mới của hội thoại: tải ảnh (chỉ từ máy chủ ảnh Zalo) và đặt làm hình nền, rồi báo trình duyệt tải lại hình nền ngay.
             if msg["theme"].is_object() {
                 let (dir,events,own,k,t,info)=(self.store.dir().to_path_buf(),self.events.clone(),self.own.clone(),kind.clone(),thread.clone(),msg["theme"].clone());
-                tokio::spawn(async move {
-                    if let Ok(true)=crate::theme_sync::apply(&dir,&k,&t,&info).await { events.publish_for(&own,json!({"type":"wallpaper","thread_type":k,"thread_id":t})); }
-                });
+                if let Ok(permit)=THEME_SLOTS.clone().try_acquire_owned() {
+                    tokio::spawn(async move {
+                        let _permit=permit;
+                        if let Ok(true)=crate::theme_sync::apply(&dir,&k,&t,&info).await { events.publish_for(&own,json!({"type":"wallpaper","thread_type":k,"thread_id":t})); }
+                    });
+                }
             }
             if let Some(sender) = &self.file_downloads
                 && let Some(file) = crate::zalo::file_inbox::Attachment::from_message(&kind, &thread, &text(&msg["id"]), msg.clone())
@@ -2065,6 +2095,25 @@ impl Ingress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unknown_log_dedup_is_capped_and_drops_oldest() {
+        let mut dedup = UnknownLogDedup::default();
+        for n in 0_usize..50_usize {
+            assert!(dedup.first_time(("chat.x".to_owned(), format!("id-{n}")), 8));
+            assert!(dedup.set.len() <= 8 && dedup.order.len() <= 8);
+        }
+        assert_eq!(dedup.set.len(), 8);
+        assert!(!dedup.first_time(("chat.x".to_owned(), "id-49".to_owned()), 8), "khoá mới nhất vẫn còn");
+        assert!(dedup.first_time(("chat.x".to_owned(), "id-0".to_owned()), 8), "khoá cũ nhất đã bị bỏ");
+    }
+
+    #[test]
+    fn theme_background_tasks_are_capped() {
+        // Không chiếm giấy phép (tránh làm test khác dùng chung static bị bỏ chủ đề): chỉ kiểm trần.
+        assert!(THEME_SLOTS.available_permits() <= THEME_TASKS_MAX);
+        assert_eq!(THEME_TASKS_MAX, 4);
+    }
+
     #[test]
     fn python_message_shapes_self_page_group_media_and_timestamp() {
         let data=json!({"msgs":[{"uidFrom":"0","idTo":"fake-peer","msgId":"fake-out","content":"fake-self","ts":"1700000000123"}],
@@ -3286,6 +3335,34 @@ mod tests {
         })).unwrap();
         assert_eq!(gif_fallback["url"], "https://zalo-api.zadn.vn/emoticon/104.gif");
         assert_eq!(gif_fallback["gif_url"], "https://zalo-api.zadn.vn/emoticon/104.gif");
+
+        let type7_sprite = sticker_info("chat.sticker", &json!({
+            "id": 1111,
+            "catId": 50,
+            "type": 7,
+            "ext": 0,
+            "totalFrames": 0,
+            "stickerWebpUrl": "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=1111&size=130",
+            "stickerSpriteUrl": "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=1111&size=130"
+        })).unwrap();
+        assert_eq!(
+            type7_sprite["url"],
+            "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=1111&size=130"
+        );
+
+        let type7_ext2_query = sticker_info("chat.sticker", &json!({
+            "id": 34838,
+            "catId": 11190,
+            "type": 7,
+            "ext": 0,
+            "totalFrames": 0,
+            "stickerWebpUrl": "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=34838&size=130",
+            "stickerSpriteUrl": "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=34838&size=130&ext=2"
+        })).unwrap();
+        assert_eq!(
+            type7_ext2_query["url"],
+            "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=34838&size=130&ext=2"
+        );
     }
 
     // Soát 29/11 (code-review các thay đổi lúc Claude hết hạn mức): ba lỗi người dùng thấy được của đường nhập lịch sử.

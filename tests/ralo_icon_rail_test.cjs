@@ -173,7 +173,7 @@ function createRailAppVm(customSrc) {
 
   for (const id of [
     "app", "rail", "me-btn", "dot-chats", "dot-calls", "dot-watch", "btn-cog",
-    "listcol", "acc-quick-row", "acc-quick", "q", "btn-reload", "chips", "list", "list-foot",
+    "listcol", "q", "btn-reload", "chips", "list", "list-foot",
     "mainpane", "pane-empty", "pane-chat", "chat-back", "chat-av", "chat-name", "chat-sub",
     "btn-call", "btn-video", "btn-info", "chat-notice", "msgs", "selbar", "composer",
     "file-in", "img-in", "btn-more", "btn-img", "btn-attach", "btn-sticker", "btn-rec",

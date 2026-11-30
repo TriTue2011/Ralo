@@ -739,15 +739,23 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
             trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
             return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":"thiet_bi_ha_khong_co_trong_danh_sach"}))).into_response();
         };
-        body[format!("{kind}_url")] = device["url"].clone();
+        if let Some(url) = crate::calls::devices::preferred_url(&device, kind) {
+            body[format!("{kind}_url")] = json!(url);
+        }
+        if kind == "camera" && body.get("camera_sub_url").is_none() {
+            body["camera_sub_url"] = json!("");
+        }
         if kind == "mic" { body["mic_format"] = device["format"].clone(); }
     }
     if let Some(source) = body.get("source").cloned() {
         let key = match target { "mic" => "mic_url", "speaker" => "speaker_url", _ => "camera_url" };
         body[key] = source;
+        if key == "camera_url" && body.get("camera_sub_url").is_none() {
+            body["camera_sub_url"] = json!("");
+        }
     }
     let explicit_camera_off = body["camera_url"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("off"));
-    for key in ["mic_url", "speaker_url", "camera_url"] {
+    for key in ["mic_url", "speaker_url", "camera_url", "camera_sub_url"] {
         if body[key].as_str().is_some_and(|s| s.eq_ignore_ascii_case("off")) { body[key] = json!(""); }
     }
     if let Some(flag) = body["echo_guard"].as_str() {
@@ -768,10 +776,18 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
             trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, Some("chua_nghe_may"), &format!("action={action} target={target}"));
             return business("chua_nghe_may");
         }
-        if target == "accept_video" && body.get("camera_url").is_none() { settings["camera_url"] = json!(""); }
+        if target == "accept_video" && body.get("camera_url").is_none() && body.get("camera_sub_url").is_none() {
+            settings["camera_url"] = json!("");
+            if let Some(obj) = settings.as_object_mut() { obj.remove("camera_sub_url"); }
+        }
         for (key, kind, standby_kind) in [("mic_url", "mic", "mic"), ("speaker_url", "speaker", "speaker"), ("camera_url", "video", "camera")] {
             if target == kind || (key == "camera_url" && target == "upgrade") {
-                if settings[key] == "" && (key != "camera_url" || body.get(key).is_none()) {
+                let missing = if key == "camera_url" {
+                    crate::calls::devices::select_camera_url(&settings).is_none()
+                } else {
+                    settings[key] == ""
+                };
+                if missing && (key != "camera_url" || (body.get(key).is_none() && body.get("camera_sub_url").is_none())) {
                     if let Some(val) = settings["standby"][key].as_str().filter(|s| !s.is_empty()) {
                         settings[key] = json!(val);
                     }
@@ -779,7 +795,12 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
                         if let Some(format) = settings["standby"]["mic_format"].as_str() { settings["mic_format"] = json!(format); }
                     }
                 }
-                if settings[key].as_str().unwrap_or("").is_empty() && !(target == "upgrade" && explicit_camera_off) {
+                let still_missing = if key == "camera_url" {
+                    crate::calls::devices::select_camera_url(&settings).is_none()
+                } else {
+                    settings[key].as_str().unwrap_or("").is_empty()
+                };
+                if still_missing && !(target == "upgrade" && explicit_camera_off) {
                     let fallback = match key { "mic_url" => "chua_co_mic_url", "speaker_url" => "chua_co_speaker_url", _ => "chua_co_camera" };
                     let reason = settings["standby_loi"][standby_kind].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback);
                     trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, Some(reason), &format!("action={action} target={target}"));
@@ -839,7 +860,7 @@ fn remember_standby(settings: &mut Value, body: &Value, personal: bool) -> Resul
 fn call_options(app: &App, body: &Value) -> Result<Value, Response> {
     let mut settings = app.devices.get(app.zalo.summary().3);
     let mut patch = body.clone();
-    for key in ["mic_url", "camera_url", "speaker_url"] {
+    for key in ["mic_url", "camera_url", "speaker_url", "camera_sub_url"] {
         if patch[key].as_str().is_some_and(|s| s.eq_ignore_ascii_case("off")) { patch[key] = json!(""); }
     }
     if let Some(flag) = patch["echo_guard"].as_str() {

@@ -2,6 +2,8 @@
 // tự hỏi /api/calls, dùng cùng các API điều khiển (/api/call/media, /api/call/end ...) nên hai nơi luôn thấy cùng một cuộc gọi.
 "use strict";
 (function () {
+  // Tick sau BỎ QUA nếu tick trước (yêu cầu mạng) chưa xong: mạng chậm không chất hàng chục yêu cầu treo (QUY-TAC-TAI-NGUYEN).
+  const noOverlap = (fn) => { let since = 0, gen = 0; return () => { if (since && Date.now() - since < 30000) return undefined; const my = ++gen; since = Date.now(); const done = () => { if (gen === my) since = 0; }; let r; try { r = fn(); } catch (e) { done(); throw e; } return Promise.resolve(r).finally(done); }; };   // fetch ở trang này không có hạn chót: tick treo quá 30 s thì cho tick mới chạy (khỏi đứng mãi)
   const NS = "http://www.w3.org/2000/svg";
   const ICONS = {
     mic: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>',
@@ -247,8 +249,8 @@
   }
   $("cw-vbox").addEventListener("click", () => $("cw-vbox").classList.toggle("fill"));
   setInterval(() => { const a = S.call; if (a) { const since = (a.answered_at || a.started_at); $("cw-tm").textContent = (a.status === "answered" || a.answered_at) ? fmtDur(Date.now() / 1000 - since) : ""; } }, 1000);
-  setInterval(loadCalls, 1500);
-  setInterval(() => { const a = S.call; if (a && (a.status === "answered" || a.answered_at)) refreshMedia(); }, 3000);
+  setInterval(noOverlap(loadCalls), 1500);
+  setInterval(noOverlap(() => { const a = S.call; if (a && (a.status === "answered" || a.answered_at)) return refreshMedia(); }), 3000);
   loadContacts(); loadCalls();
   if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
 })();

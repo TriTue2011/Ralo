@@ -8,6 +8,13 @@ const AUTH: &str = "https://wpa.zalo.me";
 const ZALO_DOMAINS: &[&str] = &["zalo.me", "zaloapp.com", "zdn.vn", "zadn.vn", "zalocdn.com", "dlfl.vn", "dlmd.me"];
 const MAX_REDIRECTS: usize = 5;
 const MAX_JSON: usize = 2 * 1024 * 1024;
+/// Trần số cookie Zalo giữ trong `captured_cookies` (phiên bình thường chỉ vài cookie; chống máy chủ
+/// gửi vô hạn tên cookie khác nhau làm phình RAM suốt đời phiên).
+const MAX_CAPTURED_COOKIES: usize = 128;
+/// Trần cứng CẤP CLIENT cho mọi yêu cầu (chống treo vĩnh viễn nếu một đường gọi quên bọc
+/// `tokio::time::timeout`). Cố ý > 3605 s (long-poll `Poller` tối đa `clamp(1,3600)+5` s) và > 120 s
+/// của tải tệp, nên KHÔNG đổi hành vi; hạn thật vẫn là timeout từng lời gọi.
+const CLIENT_BACKSTOP_TIMEOUT: Duration = Duration::from_secs(3_700);
 
 #[derive(Clone)]
 pub struct ZaloEndpoints {
@@ -409,7 +416,7 @@ impl ZaloHttp {
         let jar = Arc::new(Jar::default());
         let client = Client::builder().user_agent(user_agent).cookie_provider(jar.clone())
             .https_only(https_only).no_proxy().dns_resolver(Arc::new(PublicDns))
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(10)).timeout(CLIENT_BACKSTOP_TIMEOUT)
             .referer(false).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
             .build().map_err(|_| Error::Client)?;
         Ok(Self {
@@ -546,7 +553,9 @@ impl ZaloHttp {
             for (name, val) in updates {
                 match val {
                     Some(v) => {
-                        guard.insert(name, v);
+                        if guard.len() < MAX_CAPTURED_COOKIES || guard.contains_key(&name) {
+                            guard.insert(name, v);
+                        }
                     }
                     None => {
                         guard.remove(&name);
@@ -983,7 +992,7 @@ fn proxy_client(proxy:&str,agent:&str,jar:Arc<Jar>)->Result<Client,Error> {
     Client::builder().user_agent(agent).cookie_provider(jar).no_proxy()
         .proxy(reqwest::Proxy::all(proxy).map_err(|_|Error::Client)?)
         .dns_resolver(Arc::new(ProxyDns(host))).referer(false)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(10)).timeout(CLIENT_BACKSTOP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
         .build().map_err(|_|Error::Client)
 }
@@ -1009,6 +1018,27 @@ mod tests {
     use crate::test_support::FakeZalo;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn captured_cookies_are_capped_and_client_backstop_exceeds_long_poll() {
+        assert!(CLIENT_BACKSTOP_TIMEOUT > Duration::from_secs(3605));
+        let http = ZaloHttp::new(ZaloEndpoints::default(), "fake-agent").unwrap();
+        let url = Url::parse("https://wpa.zalo.me/").unwrap();
+        let mut headers = header::HeaderMap::new();
+        for n in 0_usize..(MAX_CAPTURED_COOKIES * 3) {
+            let raw = format!("fake-cookie-{n}=v{n}; Path=/");
+            headers.append(header::SET_COOKIE, header::HeaderValue::from_str(&raw).unwrap());
+        }
+        http.record_set_cookies(&url, &headers);
+        let captured = http.captured_cookies();
+        assert_eq!(captured.len(), MAX_CAPTURED_COOKIES);
+        // Cookie đã có vẫn cập nhật được khi đã đạt trần.
+        let mut update = header::HeaderMap::new();
+        update.append(header::SET_COOKIE, header::HeaderValue::from_static("fake-cookie-0=moi; Path=/"));
+        http.record_set_cookies(&url, &update);
+        assert_eq!(http.captured_cookies().get("fake-cookie-0").map(String::as_str), Some("moi"));
+        assert_eq!(http.captured_cookies().len(), MAX_CAPTURED_COOKIES);
+    }
 
     #[test]
     fn production_policy_checks_scheme_host_port_and_resolved_ip() {

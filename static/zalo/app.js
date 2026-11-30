@@ -197,6 +197,21 @@ async function apiForm(path, form, ms) {
   finally { clearTimeout(t); }
 }
 
+// ---- trần tài nguyên dùng chung (docs/QUY-TAC-TAI-NGUYEN.md) --------------------
+// noOverlap: bọc hàm async chạy theo setInterval — tick sau BỎ QUA nếu tick trước chưa xong, để mạng chậm không chất hàng chục yêu cầu treo (mỗi api() chờ tối đa 90 s).
+function noOverlap(fn) {
+  let busy = false;
+  return async function () {
+    if (busy) return undefined;
+    busy = true;
+    try { return await fn.apply(this, arguments); } finally { busy = false; }
+  };
+}
+// Map/Set có trần số mục: ghi lại thì đưa mục lên cuối (LRU), vượt trần thì bỏ mục cũ nhất.
+function setCapped(map, key, val, max) { map.delete(key); map.set(key, val); while (map.size > max) map.delete(map.keys().next().value); return val; }
+function addCapped(set, val, max) { set.delete(val); set.add(val); while (set.size > max) set.delete(set.values().next().value); }
+const CAP_STICKERS = 2000, CAP_SPRITE_META = 500, CAP_STICKER_KEYS = 2000, CAP_MSG_FLAGS = 5000, CAP_PEOPLE = 5000, CAP_WATCH_THREADS = 20, CAP_WATCH_MSGS = 50;
+const MAX_VOICE_REC_MS = 10 * 60 * 1000;      // ghi âm tin thoại tự dừng + gửi sau 10 phút (khối ghi nằm trong RAM)
 // ---- trạng thái ----------------------------------------------------------
 const S = {
   tab: "chats", status: null, uid: "", q: "",
@@ -564,7 +579,7 @@ function revokeMsgUrls(list) {
 function toList() {
   $("app").dataset.pane = "list";
   if (S.tab === "chats") {
-    revokeMsgUrls(S.msgs); S.cur = null; S.msgs = [];
+    releaseMsgMedia(); revokeMsgUrls(S.msgs); S.cur = null; S.msgs = [];
     if (typeof closeChatSvcPanel === "function") closeChatSvcPanel();
     if (typeof closeComposerSvcForm === "function") closeComposerSvcForm();
     if (typeof setStickBottom === "function") setStickBottom(false, { cancelSmooth: true });
@@ -1259,8 +1274,14 @@ function threadKindLabel(row) {
   if (row.stranger || (c && c.stranger)) return "Người lạ";
   return "Bạn bè";
 }
+function releaseMsgMedia() {      // đổi/đóng hội thoại: dừng + nhả <video>/<audio> trong khung tin (bộ giải mã và đệm HTTP không sống đến khi GC)
+  let box = null; try { box = typeof $ === "function" ? $("msgs") : null; } catch (e) { box = null; }
+  if (!box || typeof box.querySelectorAll !== "function") return;
+  for (const el of box.querySelectorAll("video,audio")) { try { el.pause(); el.removeAttribute("src"); el.load(); } catch (e) { /* đã nhả */ } }
+}
 function openThread(row) {
   if (S.tab !== "chats") setTab("chats");
+  releaseMsgMedia();
   revokeMsgUrls(S.msgs);
   S.cur = row; S.msgs = []; S.files = {}; S.lastTime = 0; S.infoPage = false; S.infoSub = null; S.info = false;     // bảng Thông tin LUÔN ẩn: chỉ mở khi bấm nút «Thông tin» hoặc bấm vào ảnh/tên ở đầu khung chat
   resetScrollDownState();
@@ -1310,7 +1331,11 @@ function hidePinBar() {
   }
 }
 // Nhớ kết quả tin ghim từng nhóm 5 phút (cả khi lỗi) + gộp yêu cầu đang bay cùng nhóm: mở nhóm + hồi phục kết nối không gọi lặp 4 lần (console 27/11).
-const PIN_CACHE_MS = 5 * 60 * 1000;
+const PIN_CACHE_MS = 5 * 60 * 1000, PIN_CACHE_MAX = 300;
+function putPinCache(key, val) {      // trần 300 nhóm (LRU): nhớ tin ghim không phình theo số nhóm đã mở
+  S.pinCache.delete(key); S.pinCache.set(key, val);
+  while (S.pinCache.size > PIN_CACHE_MAX) S.pinCache.delete(S.pinCache.keys().next().value);
+}
 S.pinCache = new Map();
 S.pinInflight = new Map();
 async function loadGroupPins(row, force) {
@@ -1335,12 +1360,12 @@ async function loadGroupPins(row, force) {
       const req = api("/api/svc/get_list_pin_topics", "POST", { confirm: true, groupId: cleanId })
         .then((r) => {
           const val = r || { error: "pin_empty" };
-          S.pinCache.set(key, { at: Date.now(), res: val });
+          putPinCache(key, { at: Date.now(), res: val });
           return val;
         })
         .catch((err) => {
           const val = { error: (err && err.message) || "pin_error" };
-          S.pinCache.set(key, { at: Date.now(), res: val });
+          putPinCache(key, { at: Date.now(), res: val });
           return val;
         })
         .finally(() => {
@@ -2010,13 +2035,15 @@ async function loadFiles() {
   try { const d = await api("/api/file/list?thread_type=" + tt + "&thread_id=" + encodeURIComponent(cur.id)); if (S.cur !== cur) return; S.files = {}; for (const f of d.files || []) S.files[String(f.msg_id)] = f; } catch (e) { /* giữ bản cũ */ }
 }
 function stopPoll() { if (S.pollT) { clearInterval(S.pollT); S.pollT = null; } }
+let pollBusy = false;      // tick sau BỎ QUA nếu tick trước (yêu cầu mạng) chưa xong
 function startPoll() {   // lưới an toàn: SSE lo việc tức thì, vòng này chỉ bù khi SSE đứt
   stopPoll();
   S.pollT = setInterval(async () => {
-    if (!S.cur || document.hidden || (S.sse && Date.now() - S.sseSeen <= 20000)) return;
+    if (pollBusy || !S.cur || document.hidden || (S.sse && Date.now() - S.sseSeen <= 20000)) return;
     const cur = S.cur, tt = cur.type === "group" ? "group" : "user";
     const box = typeof $ === "function" ? $("msgs") : null;
     const canReadNow = typeof isActivelyViewingBottom === "function" ? isActivelyViewingBottom(box) : !document.hidden;
+    pollBusy = true;
     try {
       const d = await api("/api/thread/" + encodeURIComponent(cur.id) + "/updates?type=" + tt + "&after=" + Math.max(0, S.lastTime - 1) + (canReadNow ? "" : "&mark_read=0"));
       if (S.cur !== cur || d.error || !(d.messages || []).length) return;
@@ -2043,7 +2070,7 @@ function startPoll() {   // lưới an toàn: SSE lo việc tức thì, vòng n�
           else renderMsgs();
         }
       }
-    } catch (e) { /* tick sau */ }
+    } catch (e) { /* tick sau */ } finally { pollBusy = false; }
   }, 3000);
 }
 const downloadUrl = (m) => withAcct("/api/file/download?thread_type=" + ((m && m._tt) || typeParam()) + "&thread_id=" + encodeURIComponent((m && m._tid) || (S.cur && S.cur.id) || "") + "&msg_id=" + encodeURIComponent((m && m._id) || ""));
@@ -2236,6 +2263,7 @@ const STICKER_EXT = { PNG: 0, JPG: 1, WEBP: 2 };
 const STICKER_DEFAULT_FRAME_MS = 250;
 const isStaticWebpcUrl = (u) => /\/api\/emoticon\/sticker\/webpc(?:\?|$)/i.test(String(u || ""));
 const looksLikeSpriteUrl = (u) => /\/api\/emoticon\/sprite(?:\?|$)|[/_-]sprite\.(?:png|webp|jpe?g)(?:\?|$)/i.test(String(u || ""));
+const looksLikeAnimatedWebpSpriteUrl = (u) => /[?&]ext=2(?:&|$)|\.webp(?:\?|$)/i.test(String(u || ""));
 function stickerPositiveInt(v) {
   const n = Number(v);
   return Number.isFinite(n) && Math.floor(n) > 0 ? Math.floor(n) : 0;
@@ -2321,25 +2349,27 @@ function stickerSpecFromObj(it, prev) {
   const checksum = String((o.checksum !== undefined && o.checksum !== null && String(o.checksum).trim() !== "") ? o.checksum : (p.checksum || "")).trim();
   const version = stickerPositiveInt(o.version) || stickerPositiveInt(p.version);
   const text = String((o.text !== undefined && o.text !== null && String(o.text) !== "") ? o.text : (p.text || ""));
+  const rawType = (o.type !== undefined && o.type !== null && String(o.type).trim() !== "") ? o.type : (o.stickerType ?? o.sticker_type ?? p.type ?? "");
+  const stype = String(rawType ?? "").trim();
   const thumbBase = webpUrl || staticUrl || (rawUrl && rawUrl !== spriteUrl ? rawUrl : "");
   const thumbUrl = thumbBase ? appendStickerQuery(thumbBase, "", version) : "";
   // Logic chọn URL phát động khớp Zalo PC (_getStickerUrl, compact-app-pc.js):
   // ext === 2 (WEBP) => stickerSpriteUrl là WebP động; ext !== 2 && totalFrames >= 2 => stickerSpriteUrl là sprite ngang;
   // stickerWebpUrl là ảnh tĩnh thu nhỏ (trừ nguồn ngoài không phải /webpc và không có sprite/ext tĩnh).
   let mode = "", url = "";
-  if (spriteUrl && ext === STICKER_EXT.WEBP) {
+  if (spriteUrl && (ext === STICKER_EXT.WEBP || (totalFrames <= 1 && looksLikeAnimatedWebpSpriteUrl(spriteUrl)))) {
     mode = "webp";
     url = appendStickerQuery(spriteUrl, checksum, version);
   } else if (spriteUrl && totalFrames >= 2) {
     mode = "sprite";
     url = appendStickerQuery(spriteUrl, checksum, version);
-  } else if (spriteUrl && totalFrames === 0 && ext === null && (!webpUrl || isStaticWebpcUrl(webpUrl))) {
+  } else if (spriteUrl && totalFrames === 0 && stype !== "1" && (!webpUrl || isStaticWebpcUrl(webpUrl))) {
     mode = "sprite";
     url = appendStickerQuery(spriteUrl, checksum, version);
   } else if (gifUrl) {
     mode = "gif";
     url = appendStickerQuery(gifUrl, checksum, version);
-  } else if (webpUrl && !isStaticWebpcUrl(webpUrl) && !(ext !== null && ext !== STICKER_EXT.WEBP && totalFrames <= 1)) {
+  } else if (webpUrl && !isStaticWebpcUrl(webpUrl) && !(ext !== null && ext !== STICKER_EXT.WEBP && totalFrames === 1)) {
     mode = "webp";
     url = appendStickerQuery(webpUrl, checksum, version);
   } else if (thumbUrl || staticUrl || rawUrl) {
@@ -2362,6 +2392,7 @@ function stickerSpecFromObj(it, prev) {
     version,
     source,
     text,
+    type: stype,
   };
 }
 function cacheStickerItem(it) {
@@ -2370,7 +2401,7 @@ function cacheStickerItem(it) {
   if (!id) return null;
   const spec = stickerSpecFromObj(it, S.stickerUrls.get(id));
   if (!spec.url) return null;
-  S.stickerUrls.set(id, spec);
+  setCapped(S.stickerUrls, id, spec, CAP_STICKERS);
   return spec;
 }
 function stickerMeta(m) {
@@ -2430,8 +2461,10 @@ const isStickerMsg = (m) => Boolean(m && (m.kind === "sticker" || (m.raw && m.ra
 function stickerNeedsDetailUpgrade(spec, meta) {
   if (!spec || !spec.url) return true;
   if (!meta || !/^\d+$/.test(meta.id || "")) return false;
-  if (spec.mode === "sprite" && spec.totalFrames === 0 && spec.ext === null) return true;
-  if (spec.mode === "static" && !spec.spriteUrl && !spec.gifUrl && spec.ext === null && spec.totalFrames === 0 && String(meta.type || "") !== "1") return true;
+  const detKey = (S.uid || "") + ":" + meta.id;
+  if (S.stickerDetailFetched && S.stickerDetailFetched.has(detKey)) return false;
+  if (spec.mode === "sprite" && spec.totalFrames === 0) return true;
+  if (spec.mode === "static" && !spec.spriteUrl && !spec.gifUrl && spec.totalFrames === 0 && String(meta.type || "") !== "1") return true;
   return false;
 }
 async function resolveStickerUrl(meta) {
@@ -2470,7 +2503,7 @@ async function resolveStickerUrl(meta) {
           .then((r) => {
             if (r && !r.error && Array.isArray(r.items)) {
               r.items.forEach(cacheStickerItem);
-              S.stickerCatLoaded.add(catKey);
+              addCapped(S.stickerCatLoaded, catKey, CAP_STICKER_KEYS);
             }
           })
           .catch(() => {})
@@ -2495,7 +2528,7 @@ async function resolveStickerUrl(meta) {
           .then((r) => {
             if (r && !r.error) {
               if (r.item) cacheStickerItem(r.item);
-              if (S.stickerDetailFetched) S.stickerDetailFetched.add(detKey);
+              if (S.stickerDetailFetched) addCapped(S.stickerDetailFetched, detKey, CAP_STICKER_KEYS);
             }
           })
           .catch(() => {})
@@ -2535,6 +2568,8 @@ function applySpriteFrames(el, spriteUrl, frames, duration, frameWidth, frameHei
       el.style.backgroundPosition = restPos;
       el.dataset.reducedMotion = "1";
     } else {
+      delete el.dataset.reducedMotion;
+      el.style.backgroundPosition = "0% 0";
       el.style.animation = "sticker-sprite-play " + durMs + "ms steps(" + n + ", end) infinite";
     }
   } else {
@@ -2584,12 +2619,15 @@ function createStickerVisual(spec, opts) {
   const safeSpriteCss = sp.mode === "sprite" && sp.spriteUrl ? cssSafeUrl(sp.spriteUrl) : "";
   if (sp.mode === "sprite" && sp.spriteUrl && safeSpriteCss) {
     tried.add(sp.spriteUrl);
+    const cachedMeta = S.stickerSpriteMeta.get(sp.spriteUrl);
+    if (!sp.totalFrames && cachedMeta && cachedMeta.singleImage) {
+      return makeImg(sp.spriteUrl, "webp");
+    }
     const el = h("div", {
       class: "sticker-sprite" + (o.picker ? " sticker-picker-sprite" : ""),
       role: "img",
       "aria-label": altText,
     });
-    const cachedMeta = S.stickerSpriteMeta.get(sp.spriteUrl);
     const knownFrames = sp.totalFrames || (cachedMeta && cachedMeta.totalFrames) || 0;
     if (knownFrames > 0) {
       applySpriteFrames(el, sp.spriteUrl, knownFrames, sp.duration, cachedMeta ? cachedMeta.frameWidth : 0, cachedMeta ? cachedMeta.frameHeight : 0, sp.fkey);
@@ -2609,8 +2647,13 @@ function createStickerVisual(spec, opts) {
               frames = Math.max(1, Math.round(nw / nh));
               fw = nh;
             }
-            S.stickerSpriteMeta.set(sp.spriteUrl, { totalFrames: frames, frameWidth: fw, frameHeight: fh });
-            applySpriteFrames(el, sp.spriteUrl, frames, sp.duration, fw, fh, sp.fkey);
+            const singleImage = frames <= 1;
+            setCapped(S.stickerSpriteMeta, sp.spriteUrl, { totalFrames: frames, frameWidth: fw, frameHeight: fh, singleImage }, CAP_SPRITE_META);
+            if (singleImage) {
+              replaceEl(el, makeImg(sp.spriteUrl, "webp"));
+            } else {
+              applySpriteFrames(el, sp.spriteUrl, frames, sp.duration, fw, fh, sp.fkey);
+            }
           }
         };
         probe.onerror = () => {
@@ -5012,7 +5055,7 @@ async function undoMsg(m) {
   if (!(await uiConfirm("Thu hồi tin này? Người nhận sẽ thấy tin đã bị thu hồi."))) return;
   const raw = msgRaw(m), r = await api("/api/svc/undo_message", "POST", Object.assign({}, tb, { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId) }));
   if (r.error) return toast("Lỗi thu hồi: " + r.error, 5000);
-  S.recalled.add(m._id); if (S.cur === cur) { if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); } toast("Đã thu hồi tin nhắn");
+  addCapped(S.recalled, m._id, CAP_MSG_FLAGS); if (S.cur === cur) { if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); } toast("Đã thu hồi tin nhắn");
 }
 // ---- cảm xúc hiện dưới tin, menu chuột phải / «⋯», chuyển tiếp, lưu về máy, chọn nhiều, xóa phía tôi (như Ralo PC) ----
 const REACT_EMOJI = new Proxy({}, {
@@ -5206,7 +5249,7 @@ async function loadReactions() {
     }
   } catch (e) { /* lần sau */ }
 }
-setInterval(() => { if (S.cur && !document.hidden) loadReactions(); }, 4000);
+setInterval(noOverlap(() => { if (S.cur && !document.hidden) return loadReactions(); }), 4000);
 async function saveToDevice(m) {
   const frec = fileRecOf(m), downloaded = !!(frec && frec.status === "downloaded");
   const src = safeUrl((downloaded ? downloadUrl(m) : "") || mediaSrc(m) || (!m._out && m.file_url) || "");
@@ -5238,7 +5281,7 @@ async function deleteMine(list) {
   let ok = 0, err = "";
   for (const m of items) {
     const raw = msgRaw(m), r = await api("/api/svc/delete_message", "POST", Object.assign({}, tb, { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId), owner_id: String(raw.uidFrom || m.sender_id || ""), only_me: true }));
-    if (r.error) err = r.error; else { ok++; S.deleted.add(m._id); }
+    if (r.error) err = r.error; else { ok++; addCapped(S.deleted, m._id, CAP_MSG_FLAGS); }
   }
   if (S.cur === cur) { if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); }
   toast(ok ? "Đã xóa " + ok + " tin ở phía bạn" + (err ? " (một số lỗi: " + err + ")" : "") : "Lỗi xóa: " + err, ok ? 2500 : 5000);
@@ -5425,11 +5468,15 @@ async function drainProfiles() {
     for (const [id, entry] of batch) {
       if (!found.has(id) && retry && entry.tries < 2) profilePending.set(id, { tries: entry.tries + 1, at: Date.now() + retry * 1000 });
     }
-    while (S.people.size > 5000) S.people.delete(S.people.keys().next().value);
-    for (const [id, until] of S.profileUntil) if (until < Date.now()) S.profileUntil.delete(id);
+    trimPeople();
     if (found.size) refreshPeople();
   }
   profileBusy = false; scheduleProfiles();
+}
+function trimPeople() {   // trần cho danh bạ nhớ tạm: people ≤ 5000 mục, profileUntil bỏ mục hết hạn rồi cũng ≤ 5000
+  while (S.people.size > CAP_PEOPLE) S.people.delete(S.people.keys().next().value);
+  for (const [id, until] of S.profileUntil) if (until < Date.now()) S.profileUntil.delete(id);
+  while (S.profileUntil.size > CAP_PEOPLE) S.profileUntil.delete(S.profileUntil.keys().next().value);
 }
 function refreshPeople() {
   renderList(); if (S.tab === "contacts") renderContactsPage();
@@ -5897,7 +5944,11 @@ async function toggleRecord() {
     const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((m) => MediaRecorder.isTypeSupported(m));
     const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined), chunks = []; let cancelled = false; const started = Date.now();
     bar = h("div", { class: "recbar" }, h("span", { class: "rdot" }), h("span", { id: "rec-t" }, "00:00"), h("span", { style: "flex:1" }), h("button", { class: "link", type: "button", style: "color:inherit", onclick: () => { cancelled = true; rec.stop(); } }, "Huỷ"));
-    timer = setInterval(() => { const t = $("rec-t"); if (t) t.textContent = fmtDur((Date.now() - started) / 1000); }, 500);
+    let capHit = false;
+    timer = setInterval(() => {
+      const t = $("rec-t"); if (t) t.textContent = fmtDur((Date.now() - started) / 1000);
+      if (!capHit && Date.now() - started >= MAX_VOICE_REC_MS) { capHit = true; try { rec.stop(); } catch (e) { /* onstop/cancel lo dọn */ } }     // trần thời lượng: dừng + gửi, không để khối ghi phình mãi trong RAM
+    }, 500);
     $("msg-in").hidden = true; $("msg-in").after(bar); btn.replaceChildren(svg("stop")); btn.setAttribute("aria-label", "Dừng và gửi");
     const cleanupUi = () => {
       if (timer) { clearInterval(timer); timer = null; }
@@ -6354,6 +6405,7 @@ async function loadGroupPage(row) {
   const info = infoOf(gi, row.id); if (!info) throw new Error("Không đọc được thông tin nhóm.");
   const rl = rolesOf(info), me = String(S.uid || ""), owner = rl.owner === me, admin = owner || rl.admins.includes(me);
   for (const m of info.currentMems || []) { const person = personOf(m, row); if (person.name || person.avatar) { S.people.set(person.id, person); S.profileUntil.set(person.id, Date.now() + 600000); } }
+  trimPeople();
   const ids = (info.memberIds || []).map(String); queueProfiles(ids.map((id) => personOf(id, row)));
   return { info, st: info.setting || {}, rl, me, owner, admin, off: !admin, ids, blocked: (bk && bk.blocked_members) || [],
     nameOf: (id) => displayName(personOf(id, row), { type: "user", id }) };
@@ -6737,12 +6789,15 @@ async function startBrowserMic() {
     };
     src.connect(proc); proc.connect(ctx.destination);
     bmic = { stream, ctx, proc, src }; S.cm.bmic = true; renderCallCard();
+  } catch (e) {      // lỗi bất ngờ giữa chừng (AudioContext/ScriptProcessor): nhả mic + AudioContext rồi báo lỗi như cũ
+    if (!bmic) { try { if (stream) stream.getTracks().forEach((t) => t.stop()); } catch (e2) { /* đã dừng */ } try { if (ctx && ctx.close) { const cp = ctx.close(); if (cp && cp.catch) cp.catch(() => {}); } } catch (e2) { /* đã đóng */ } }
+    throw e;
   } finally {
     bmicStarting = false;
   }
 }
-let listenStarting = false, listenGen = 0;
-function stopListen() { listenGen++; if (listenEl) { try { if (listenEl.lowLat) listenEl.stop(); else { listenEl.pause(); listenEl.removeAttribute("src"); listenEl.load(); } } catch (e) { /* đã dừng */ } listenEl = null; } if (S.cm.listen) { S.cm.listen = false; renderCallCard(); } }
+let listenStarting = false, listenGen = 0, listenResumeCleanup = null;
+function stopListen() { listenGen++; if (listenResumeCleanup) listenResumeCleanup(); if (listenEl) { try { if (listenEl.lowLat) listenEl.stop(); else { listenEl.pause(); listenEl.removeAttribute("src"); listenEl.load(); } } catch (e) { /* đã dừng */ } listenEl = null; } if (S.cm.listen) { S.cm.listen = false; renderCallCard(); } }
 function startListenWithSink(tok, sinkId) {
   if (listenEl) return;
   // Web Audio độ trễ thấp (không qua thẻ <audio> đệm 1–3 s); trình duyệt thiếu Web Audio thì quay về thẻ <audio>.
@@ -6752,10 +6807,15 @@ function startListenWithSink(tok, sinkId) {
       onError: (e) => { if (listenEl === ll) { stopListen(); toast("Không phát được tiếng: " + (e.message || e), 5000); } },
       onState: (st) => {
         if (st === "suspended" && listenEl === ll) {
+          if (listenResumeCleanup) listenResumeCleanup();      // MỘT cặp listener duy nhất: «suspended» lặp lại không xếp chồng thêm
           const resumeOnce = () => {
             if (listenEl === ll && ll.resume) ll.resume();
+            if (listenResumeCleanup) listenResumeCleanup();
+          };
+          listenResumeCleanup = () => {
             document.removeEventListener("pointerdown", resumeOnce, true);
             document.removeEventListener("keydown", resumeOnce, true);
+            listenResumeCleanup = null;
           };
           document.addEventListener("pointerdown", resumeOnce, true);
           document.addEventListener("keydown", resumeOnce, true);
@@ -7998,7 +8058,7 @@ function mediaToggles() {
   });
   return h("div", { class: "mt" }, h("div", { class: "tgs own" }, own), warn, camWarn, row, h("div", { class: "gns" }, gains), callDevices());
 }
-setInterval(() => { const a = S.calls.active; if (a && (a.status === "answered" || a.answered_at)) refreshCallMedia(); }, 3000);
+setInterval(noOverlap(() => { const a = S.calls.active; if (a && (a.status === "answered" || a.answered_at)) return refreshCallMedia(); }), 3000);
 async function endCall() { if (isWebSession()) { toast(WEB_CALL_TOOLTIP, 5000); return; } const a = S.calls.active; if (!a) return; const r = await api("/api/call/end", "POST", { call_id: a.call_id }); if (r.error) toast("Lỗi kết thúc cuộc gọi: " + callErrText(r.error), 5000); await loadCalls(); }
 // Cửa sổ cuộc gọi TÁCH RỜI (/call): một cửa sổ trình duyệt riêng, kéo đổi cỡ được; video và nút trong đó tự xếp lại theo cỡ cửa sổ (call.css).
 // Cuộc gọi VIDEO tự mở cửa sổ này khi bấm Gọi video / Nghe (trình duyệt chỉ cho mở cửa sổ ngay trong lúc bấm); «Đưa về đây» tắt thói quen đó.
@@ -8370,7 +8430,7 @@ async function renderWatch() {
       h("table", { class: "tbl" }, h("thead", {}, h("tr", {}, ...["Tên", "threadId", "Tin gần nhất", "Số tin", ""].map((t) => h("th", {}, t)))),
         h("tbody", {}, ...list.flatMap((c) => {
           const open = S.watchOpen === c.thread_id, row = convRow(c);
-          const tr = h("tr", { class: open ? "sel" : "", style: "cursor:pointer", onclick: async () => { S.watchOpen = open ? null : c.thread_id; if (S.watchOpen && !S.watchMsgs[c.thread_id]) { const d = await api("/api/thread/" + c.thread_id + "/history?type=user&count=10"); S.watchMsgs[c.thread_id] = d.messages || []; } renderWatch(); } },
+          const tr = h("tr", { class: open ? "sel" : "", style: "cursor:pointer", onclick: async () => { S.watchOpen = open ? null : c.thread_id; if (S.watchOpen && !S.watchMsgs[c.thread_id]) { const d = await api("/api/thread/" + c.thread_id + "/history?type=user&count=10"); S.watchMsgs[c.thread_id] = (d.messages || []).slice(-CAP_WATCH_MSGS); const wk = Object.keys(S.watchMsgs); while (wk.length > CAP_WATCH_THREADS) { const old = wk.shift(); if (old !== S.watchOpen) delete S.watchMsgs[old]; } } renderWatch(); } },
             h("td", {}, h("div", { style: "display:flex;gap:.625rem;align-items:center" }, avatar(row, "sm"), h("div", {}, h("div", { style: "font-weight:500" }, convName(c)), h("div", { style: "color:var(--muted);font-size:.75rem" }, "Từ " + fmtDT(c.first_ts))))),
             h("td", { class: "nw", "data-l": "threadId" }, h("span", { class: "mono" }, c.thread_id), " ", h("button", { class: "icon-btn", type: "button", "aria-label": "Sao chép threadId", onclick: (e) => { e.stopPropagation(); copyText(c.thread_id, "threadId"); } }, svg("copy"))),
             h("td", { "data-l": "Tin gần nhất" }, h("div", { class: "cell-ell", style: "max-width:22rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, c.last_text || ""), h("div", { style: "color:var(--muted);font-size:.75rem" }, fmtRel(c.last_ts))),
@@ -9295,6 +9355,8 @@ async function renderSettings(focusId) {
   const item = ([id, label, icon]) => h("button", { class: "setitem", type: "button", "data-sec": id, "aria-current": !phone && sec === id ? "page" : null,
     onclick: () => { S.setSec = id; S.setOpen = true; renderSettings(); } }, svg(icon), h("span", {}, setGroupItemLabel(id, label)), svg("chev"));
   const menu = h("nav", { class: "setmenu", "aria-label": "Mục cài đặt" },
+    // Điện thoại: #me-btn bị ẩn (thanh tab dưới không đủ chỗ) ⇒ dòng đầu danh sách Cài đặt mở CÙNG menu ảnh đại diện (avatarMenu).
+    phone ? h("div", { class: "setgrp" }, h("button", { class: "setitem set-me", id: "set-me", type: "button", "aria-haspopup": "menu", "data-pop": "1", onclick: (e) => avatarMenu(e.currentTarget) }, avatar(S.me), h("span", {}, (S.me && S.me.name || "Tôi") + " · Tài khoản đang dùng"), svg("chev"))) : null,
     SET_GROUPS.map(([title, items]) => h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, title), items.map(item))),
     h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, "Khác"),
       h("button", { class: "setitem", type: "button", onclick: () => toast("Hiện chỉ có Tiếng Việt.") }, svg("globe"), h("span", {}, "Ngôn ngữ: Tiếng Việt"), svg("chev")),
@@ -9478,7 +9540,7 @@ async function setAccounts() {
         }
         else if (q.countdown) st.textContent = "Mã có hiệu lực khoảng " + q.countdown + " giây.";
       };
-      pollT = setInterval(poll, 3000); poll();
+      pollT = setInterval(noOverlap(poll), 3000); poll();
     }).catch((e) => {
       if (myGen !== gen || !addBox.isConnected) return;
       st.textContent = "Không tạo được mã: " + ((e && e.message) || "lỗi mạng");
@@ -10293,6 +10355,9 @@ function onMessageEvent(ev) {
   renderBadges(); if (S.tab === "chats") renderList(); if (S.tab === "watch") renderWatch();
 }
 let sseRecovery = null;
+function flagMsgIds(set, ids) {      // tập id tin đã thu hồi/xoá có trần 5000 (bỏ id cũ nhất)
+  for (const id of ids || []) { const k = String(id); set.delete(k); set.add(k); while (set.size > CAP_MSG_FLAGS) set.delete(set.values().next().value); }
+}
 let sseUid = "";
 function removeThreadLocal(type, id, reason) {
   const tid = String(id || "");
@@ -10466,14 +10531,14 @@ function connectSse() {
       recall: (e) => {            // tin bị thu hồi ở nơi khác (điện thoại/Zalo khác): đổi ngay thành «Tin nhắn đã được thu hồi»
         try {
           const d = JSON.parse(e.data);
-          if (S.cur && S.cur.type === d.thread_type && String(S.cur.id) === String(d.thread_id)) { for (const id of d.msg_ids || []) S.recalled.add(String(id)); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); }
+          if (S.cur && S.cur.type === d.thread_type && String(S.cur.id) === String(d.thread_id)) { flagMsgIds(S.recalled, d.msg_ids); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); }
           loadConversations();
         } catch (x) { /* bỏ sự kiện hỏng */ }
       },
       delete: (e) => {           // tin bị xóa (tự xóa hẹn giờ / xóa ở nơi khác): bỏ bong bóng ngay
         try {
           const d = JSON.parse(e.data);
-          if (S.cur && S.cur.type === d.thread_type && String(S.cur.id) === String(d.thread_id)) { for (const id of d.msg_ids || []) S.deleted.add(String(id)); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); }
+          if (S.cur && S.cur.type === d.thread_type && String(S.cur.id) === String(d.thread_id)) { flagMsgIds(S.deleted, d.msg_ids); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); }
           loadConversations();
         } catch (x) { /* bỏ sự kiện hỏng */ }
       },
@@ -10621,7 +10686,7 @@ function startQr(client) {
   api("/api/qr/new", "POST", qrNewPayload(chosen)).then((x) => {
     if (myGen !== S.qrGen || S.qrClient !== chosen) return;
     if (x && x.error) { $("qr-status").textContent = "Không tạo được mã: " + x.error; $("qr-again").hidden = false; return; }
-    clearInterval(S.qrT); S.qrT = setInterval(() => pollQr(myGen, chosen), 3000); pollQr(myGen, chosen);
+    clearInterval(S.qrT); S.qrT = setInterval(noOverlap(() => pollQr(myGen, chosen)), 3000); pollQr(myGen, chosen);
   }).catch((e) => {
     if (myGen !== S.qrGen || S.qrClient !== chosen) return;
     $("qr-status").textContent = "Không tạo được mã: " + ((e && e.message) || "lỗi mạng");
@@ -10643,22 +10708,6 @@ function cogMenu() {
     // Bản macOS: app chỉ có MỘT người dùng và tự đăng nhập; «Đăng xuất» sẽ đưa về trang mật khẩu của máy chủ ngầm nên không hiện (đóng cửa sổ là thoát).
     ...((isMacDesktop() || (S.status && S.status.native_app)) ? [] : ["-", { label: "Đăng xuất", icon: "logout", red: true, run: async () => { await api("/api/app/logout", "POST"); location.href = (window.__zIng || "") + "/login"; } }])], { right: true, up: true });
 }
-async function loadAccQuick() {
-  // Ô chọn nhanh ở đầu danh sách (như Tele): một cú bấm đổi tài khoản, khỏi vào Cài đặt. Chỉ hiện khi có từ 2 tài khoản trở lên.
-  let r; try { r = await api("/api/accounts"); } catch (e) { return; }
-  const rows = (r && r.accounts) || [];
-  const row = $("acc-quick-row"), sel = $("acc-quick");
-  if (rows.length < 2) { row.hidden = true; return; }
-  row.hidden = false;
-  sel.replaceChildren(...rows.map((a) => h("option", { value: a.uid, selected: !!a.default }, accName(a) + (a.login ? "" : " · chưa đăng nhập"))));
-}
-$("acc-quick").addEventListener("change", async (e) => {
-  const uid = e.target.value;
-  if (!(await uiConfirm("Chuyển sang tài khoản đã chọn? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi)."))) { loadAccQuick(); return; }
-  const x = await api("/api/accounts/default", "POST", { uid });
-  if (x.error) { toast("Không đổi được: " + x.error); loadAccQuick(); return; }
-  toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400);
-});
 function syncSessionUi(st) {
   const meBtn = $("me-btn");
   if (meBtn) meBtn.title = "Tài khoản" + clientKindSuffix(st);
@@ -10675,7 +10724,6 @@ async function boot() {
   if (!st) return;
   S.status = st;
   syncSessionUi(st);
-  loadAccQuick();
   const uid = String(st.uid || "");
   if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
   S.uid = uid; if (st.send2me_id) S.send2meId = String(st.send2me_id); $("me-btn").replaceChildren(avatar(S.me));
@@ -10693,10 +10741,10 @@ async function boot() {
   }
   if (booted) return; booted = true;
   connectSse();
-  setInterval(() => { if (!document.hidden) loadConversations(); }, 20000);
-  setInterval(() => { if (!document.hidden) loadCalls(); }, 2000);
+  setInterval(noOverlap(() => { if (!document.hidden) return loadConversations(); }), 20000);
+  setInterval(noOverlap(() => { if (!document.hidden) return loadCalls(); }), 2000);
   setInterval(() => { if (!document.hidden && S.tab === "chats") patchListTimes(); }, 30000);   // "x phút" tự cũ đi
-  setInterval(async () => {
+  setInterval(noOverlap(async () => {
     try {
       const wasLogin = !!(S.status && S.status.login);
       const st = await api("/api/status");
@@ -10711,7 +10759,7 @@ async function boot() {
         startQr();
       }
     } catch (e) { /* bỏ qua */ }
-  }, 30000);
+  }), 30000);
 }
 async function loadMyProfile() {
   const uid = S.uid;
@@ -10759,7 +10807,7 @@ async function loadContacts(force) {
 }
 
 document.querySelectorAll(".rail-btn[data-tab]").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
-async function avatarMenu() {
+async function avatarMenu(anchor) {
   // Bấm avatar ⇒ chuyển tài khoản NGAY tại chỗ (một cú bấm), không phải đi vào Cài đặt.
   let r; try { r = await api("/api/accounts"); } catch (e) { r = null; }
   const rows = (r && r.accounts) || [];
@@ -10772,9 +10820,9 @@ async function avatarMenu() {
   const items = rows.length < 2
     ? [{ label: "Chưa có tài khoản khác để chuyển", icon: "user", run: () => {} }]
     : rows.map((a) => ({ label: (a.default ? "✓ " : "") + accName(a) + (a.login ? "" : " · chưa đăng nhập"), icon: "user", run: a.default ? () => {} : switchTo(a.uid) }));
-  popup($("me-btn"), [...items, "-", { label: "Quản lý tài khoản…", icon: "cog", run: () => openSettings("accounts") }]);
+  popup(anchor || $("me-btn"), [...items, "-", { label: "Quản lý tài khoản…", icon: "cog", run: () => openSettings("accounts") }]);
 }
-$("me-btn").addEventListener("click", avatarMenu); $("me-btn").dataset.pop = "1";
+$("me-btn").addEventListener("click", () => avatarMenu()); $("me-btn").dataset.pop = "1";
 $("btn-cog").addEventListener("click", cogMenu); $("btn-cog").dataset.pop = "1";
 document.querySelectorAll("[data-back]").forEach((b) => b.addEventListener("click", () => { if (S.tab === "settings" && root.dataset.bp === "phone" && S.setOpen) { S.setOpen = false; renderSettings(); return; } $("app").dataset.pane = "list"; if (WIDE.has(S.tab)) setTab("chats"); else toList(); }));
 $("chat-back").addEventListener("click", toList);
@@ -10925,6 +10973,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

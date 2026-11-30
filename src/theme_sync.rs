@@ -59,10 +59,18 @@ pub fn apply_bytes(dir: &Path, kind: &str, thread: &str, data: &[u8]) -> Result<
     Ok(name)
 }
 
-async fn fetch(url: &str) -> Result<Vec<u8>, &'static str> {
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(15))
+/// MỘT client dùng chung cho mọi lần tải ảnh chủ đề (tạo mới mỗi lần = thêm pool kết nối/luồng DNS/fd không được giải phóng sớm).
+fn client() -> Result<&'static reqwest::Client, &'static str> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() { return Ok(client); }
+    let built = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(|attempt| if attempt.previous().len() > 2 || !url_ok(attempt.url().as_str()) { attempt.stop() } else { attempt.follow() }))
         .build().map_err(|_| "khong_tao_duoc_may_khach")?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+async fn fetch(url: &str) -> Result<Vec<u8>, &'static str> {
+    let client = client()?;
     let mut response = client.get(url).send().await.map_err(|_| "khong_tai_duoc_anh_chu_de")?;
     if !response.status().is_success() { return Err("may_chu_anh_tu_choi"); }
     if response.content_length().is_some_and(|n| n as usize > crate::wallpaper::MAX_IMAGE) { return Err("anh_qua_lon_toi_da_3mb"); }
@@ -89,6 +97,14 @@ pub async fn apply(dir: &Path, kind: &str, thread: &str, info: &Value) -> Result
 mod tests {
     use super::*;
     use crate::test_support::Fixture;
+
+    /// Client HTTP tải ảnh chủ đề được dùng lại (cùng một thể hiện), không tạo mới mỗi lần gọi.
+    #[tokio::test]
+    async fn fetch_client_is_shared_between_calls() {
+        let first = client().unwrap();
+        let second = client().unwrap();
+        assert!(std::ptr::eq(first, second));
+    }
 
     fn png_1x1() -> Vec<u8> {
         base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")

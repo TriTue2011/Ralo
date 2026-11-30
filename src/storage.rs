@@ -1,5 +1,5 @@
 //! Tự viết cho gateway: tệp tạm độc quyền cùng thư mục, quyền riêng ngay khi tạo.
-use std::{fs::{self, File, OpenOptions}, io::{self, Write}, path::{Path, PathBuf}};
+use std::{fs::{self, File, OpenOptions}, io::{self, Write}, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 use crate::auth;
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
@@ -42,10 +42,43 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Tệp tạm `.zrs-*.tmp` của `write_private_atomic` sót lại (tiến trình chết giữa ghi/đổi tên) quá hạn này thì dọn.
+pub const STALE_TMP: Duration = Duration::from_secs(3600);
+
+/// Xóa tệp tạm `.zrs-*.tmp` trong `dir` cũ hơn `max_age` (chỉ tệp thường, không đệ quy). Trả số tệp đã xóa; lỗi bị bỏ qua (dọn nền).
+pub fn remove_stale_tmp(dir: &Path, max_age: Duration) -> usize {
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(".zrs-") && name.ends_with(".tmp")) { continue; }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+        let age = now.duration_since(meta.modified().unwrap_or(now)).unwrap_or_default();
+        if meta.is_file() && age > max_age && fs::remove_file(entry.path()).is_ok() { removed += 1; }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::Fixture;
+
+    /// Tệp tạm sót quá hạn bị dọn; tệp tạm mới và tệp thường không bị đụng.
+    #[test]
+    fn stale_tmp_files_are_removed_but_fresh_and_regular_files_stay() {
+        let root = Fixture::new();
+        let old = root.0.join(".zrs-old.tmp");
+        let fresh = root.0.join(".zrs-fresh.tmp");
+        let regular = root.0.join("session.json");
+        for p in [&old, &fresh, &regular] { fs::write(p, b"x").unwrap(); }
+        File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+        File::options().write(true).open(&regular).unwrap().set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+        assert_eq!(remove_stale_tmp(&root.0, STALE_TMP), 1);
+        assert!(!old.exists() && fresh.exists() && regular.exists());
+        assert_eq!(remove_stale_tmp(&root.0.join("khong-co"), STALE_TMP), 0, "thư mục không tồn tại: không lỗi");
+    }
 
     #[test]
     fn permissions_at_creation_and_failed_replace() {

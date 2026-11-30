@@ -18,6 +18,10 @@ use tokio_tungstenite::{client_async_tls_with_config, tungstenite::{Message, cli
 use super::http::{Error as HttpError, ZaloEndpoints};
 
 pub const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
+/// Trần hàng đợi khung gửi đi (ack đồng bộ…); đầy thì `try_send` bỏ khung thay vì tích tụ vô hạn trong RAM.
+pub const OUTBOUND_CAPACITY: usize = 64;
+/// Trần số loại cmd khác nhau được đếm trong Status.counts (cmd do máy chủ gửi, kiểu u16) — không để map phình theo dữ liệu bên ngoài.
+const MAX_COUNTED_CMDS: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error { Frame, Encoding, Key, Decrypt, Inflate, TooLarge, Network, HelloTimeout, PongTimeout, Duplicate, Kicked, Target }
@@ -268,7 +272,7 @@ pub async fn listen_with_outbound<F>(
     options: Options,
     events: mpsc::Sender<Value>,
     status: Arc<Mutex<Status>>,
-    outbound_slot: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>>,
+    outbound_slot: Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>,
     on_state: F,
 ) where
     F: Fn(&'static str, &str) + Send + Sync + 'static,
@@ -457,7 +461,7 @@ pub(crate) fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Val
     Some(payload)
 }
 
-struct OutboundGuard(Option<Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>>);
+struct OutboundGuard(Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>);
 
 impl Drop for OutboundGuard {
     fn drop(&mut self) {
@@ -546,7 +550,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
     events: &mpsc::Sender<Value>,
     status: &Mutex<Status>,
     hook: &StateHook<F>,
-    outbound_slot: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>>,
+    outbound_slot: Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>,
 ) -> Result<(), Error> {
     let mut url = endpoints.ws_url(base).map_err(|_| Error::Target)?;
     let has_type = url.query_pairs().any(|(k, _)| k == "zpw_type");
@@ -592,7 +596,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
         state.last_rx = Some(now);
         state.last_pong = Some(now);
     }
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CAPACITY);
     let _outbound_guard = OutboundGuard(outbound_slot.clone());
     let mut key: Option<Vec<u8>> = None;
     let hello_deadline = Instant::now() + options.hello;
@@ -645,7 +649,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                         };
                         {
                             let mut state = status.lock().unwrap();
-                            *state.counts.entry(cmd).or_insert(0) += 1;
+                            if state.counts.len() < MAX_COUNTED_CMDS || state.counts.contains_key(&cmd) { *state.counts.entry(cmd).or_insert(0) += 1; }
                         }
                         // Chẩn đoán đồng bộ «đã đọc ở thiết bị khác» (27/11: mark_seen theo cmd 502/522 chưa từng thấy trong thực tế):
                         // ghi LOẠI gói (cmd/sub/cỡ), không nội dung; bỏ gói tin nhắn thường (501/521/551) và giữ kết nối (1, 2).

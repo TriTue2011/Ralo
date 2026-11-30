@@ -211,7 +211,8 @@ def call_response_shape(action, body):
         return
     if action in {"media", "upgrade_video"}:
         shape(body, {"ok": bool, "call_id": int, "mic": (dict, type(None)), "speaker": (dict, type(None)),
-                     "video": (dict, type(None))}, action, {"gain": dict, "standby": list})
+                     "video": (dict, type(None))}, action,
+              {"gain": dict, "standby": list, "video_viewers": int, "ffmpeg_missing": bool, "video_error": str})
         return
     shape(body, fields[action], action, extra)
 

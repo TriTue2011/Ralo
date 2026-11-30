@@ -996,3 +996,302 @@ fn wrong_ssrc_and_wrong_srtp_key_increment_distinct_rx_failure_counters() {
 
     media.stop(306).unwrap();
 }
+
+// ---- Tài nguyên (B-cuocgoi): phiên media phải trả socket/task/luồng khi kết thúc; phiên mồ côi bị dọn ----
+
+#[test]
+fn orphaned_finished_worker_session_is_reaped_by_the_next_start_instead_of_blocking_calls() {
+    let a=fake();let info=info(&a,None);let mut cfg=config();cfg.dead_media=Duration::from_millis(80);let media=UdpMedia::new(cfg);
+    let (tx,mut rx)=mpsc::unbounded_channel();
+    media.start(31,&info,CallRole::Callee,options(true,false),tx).unwrap();media.send_init(31).unwrap();
+    let (init,client)=next(&a,|p|p.len()>31&&p[1]==0x7e);accept(&a,&init,client,[1;4]);
+    media.mark_answered(31);
+    wait_until(||rx.try_recv().is_ok_and(|e|e==MediaEvent::MediaLost));
+    // Không ai gọi stop(31): luồng worker tự thoát, phiên vẫn nằm trong khe.
+    wait_until(||media.session.lock().unwrap().as_ref().is_some_and(|s|s.worker.is_finished()));
+    let (tx2,_rx2)=mpsc::unbounded_channel();
+    media.start(32,&info,CallRole::Callee,options(true,false),tx2).expect("phiên mồ côi phải được dọn khi bắt đầu cuộc gọi kế tiếp");
+    assert!(media.snapshot(31).is_none());
+    assert!(media.snapshot(32).is_some());
+    media.stop(32).unwrap();
+    assert!(media.session.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn start_and_stop_many_calls_release_socket_tasks_and_shared_state() {
+    for id in 40..52u32 {
+        let relay=fake();let info=info(&relay,None);let media=UdpMedia::new(config());
+        let (tx,_rx)=mpsc::unbounded_channel();
+        media.start(id,&info,CallRole::Caller,options(false,false),tx).unwrap();
+        let (weak,port)={let slot=media.session.lock().unwrap();let shared=&slot.as_ref().unwrap().shared;(Arc::downgrade(shared),shared.local_socket.port())};
+        media.control(id,&MediaCommand {action:"start".into(),target:"mic".into(),settings:json!({"mic_url":"test"})}).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;   // task mic chạy và nạp khung
+        assert!(weak.upgrade().is_some(),"đang gọi thì trạng thái dùng chung còn sống");
+        media.stop(id).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;   // runtime dọn các task đã bị abort
+        assert!(weak.upgrade().is_none(),"sau stop không task/luồng nào còn giữ Shared (task mic bị abort, worker đã join)");
+        let rebound=UdpSocket::bind(("0.0.0.0",port));
+        assert!(rebound.is_ok(),"cổng UDP của cuộc gọi phải được trả lại sau stop: {rebound:?}");
+    }
+}
+
+#[test]
+fn video_pacing_budget_and_schedule_spread_large_frames_within_cap() {
+    assert_eq!(pacing_budget(1, 15.0), Duration::ZERO);
+    assert_eq!(pacing_budget(3, 15.0), Duration::from_millis(4));
+    assert_eq!(pacing_budget(192, 25.0), Duration::from_millis(36));
+    assert_eq!(pacing_budget(192, 5.0), Duration::from_millis(100));
+    assert_eq!(pacing_budget(192, f64::NAN), Duration::from_millis(60));
+    assert_eq!(pacing_budget(192, 0.0), Duration::from_millis(100));
+
+    let budget = Duration::from_millis(36);
+    assert_eq!(paced_target_sent(0, Duration::ZERO, budget), 0);
+    assert_eq!(paced_target_sent(192, Duration::ZERO, budget), 1);
+    let mid = paced_target_sent(192, Duration::from_millis(18), budget);
+    assert!((95..=97).contains(&mid), "unexpected midpoint count: {mid}");
+    assert_eq!(paced_target_sent(192, budget, budget), 192);
+    assert_eq!(paced_target_sent(192, budget + Duration::from_millis(10), budget), 192);
+
+    let mut prev = 0usize;
+    for ms in 0..=40u64 {
+        let target = paced_target_sent(192, Duration::from_millis(ms), budget);
+        assert!(target >= prev && target <= 192);
+        prev = target;
+    }
+    assert_eq!(prev, 192);
+}
+
+#[test]
+fn large_200kb_keyframe_is_paced_over_time_and_tracks_keyframes_and_rtcp_feedback() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let call_id = 307u32;
+    media.start(call_id, &info, CallRole::Caller, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let source_info = VideoSourceInfo {
+        passthrough: true,
+        width: 1920,
+        height: 1080,
+        fps: 25,
+        kbps: Some(3400),
+    };
+    let (video_tx, active_gen) = media
+        .with(call_id, |s| {
+            s.video_generation.store(1, Ordering::Release);
+            let active_gen = s.video_generation.load(Ordering::Acquire);
+            *s.video_source_info.lock().unwrap() = Some((active_gen, source_info));
+            s.video_active.store(true, Ordering::Release);
+            Ok((s.video_tx.clone(), active_gen))
+        })
+        .unwrap();
+
+    let mut annexb = Vec::with_capacity(204_800);
+    annexb.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x2a]);
+    annexb.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80]);
+    annexb.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65]);
+    annexb.resize(204_800, 0x55);
+
+    video_tx
+        .try_send(video::VideoFrame {
+            bytes: annexb,
+            key: true,
+            generation: active_gen,
+        })
+        .unwrap();
+
+    let mut crypto = Srtp::new(info.srtp_key.as_ref().unwrap()).unwrap();
+    let mut seq: Option<u16> = None;
+    let mut timestamp: Option<[u8; 4]> = None;
+    let mut times = Vec::with_capacity(192);
+
+    for idx in 0..192usize {
+        let (packet, _) = next(&relay, |p| !p.is_empty() && p[0] == 0x0d);
+        let received_at = Instant::now();
+        assert_eq!(&packet[1..5], &[7; 4]);
+        let rtp = crypto.unprotect(&packet[5..]).unwrap();
+        assert_eq!(rtp[1] & 127, 98);
+        assert_eq!(rtp[1] & 128 != 0, idx == 191);
+        assert_eq!(&rtp[8..12], &0x11111111u32.to_be_bytes());
+        let cur_seq = u16::from_be_bytes([rtp[2], rtp[3]]);
+        if let Some(prev_seq) = seq {
+            assert_eq!(cur_seq, prev_seq.wrapping_add(1));
+        }
+        seq = Some(cur_seq);
+        let ts_bytes: [u8; 4] = rtp[4..8].try_into().unwrap();
+        assert_eq!(ts_bytes, *timestamp.get_or_insert(ts_bytes));
+        let payload = wire::rtp_payload(&rtp).unwrap();
+        assert_eq!(payload[0], 0x1c);
+        let expected_fu_header = if idx == 0 {
+            0x80
+        } else if idx == 191 {
+            0x40
+        } else {
+            0x00
+        };
+        assert_eq!(payload[1], expected_fu_header);
+        times.push(received_at);
+    }
+
+    let spread = times[191].duration_since(times[0]);
+    assert!(spread >= Duration::from_millis(20), "spread too short: {spread:?}");
+    assert!(spread < Duration::from_secs(1), "spread too long: {spread:?}");
+
+    wait_until(|| {
+        let c = media.snapshot(call_id).unwrap().counters;
+        c["video_keyframes_tx"] == 1 && c["video_mode"] == "passthrough"
+    });
+    let counters = media.snapshot(call_id).unwrap().counters;
+    assert_eq!(counters["video_tx"], 192);
+    assert_eq!(counters["video_frames_tx"], 1);
+    assert_eq!(counters["video_keyframes_tx"], 1);
+    assert_eq!(counters["video_mode"], "passthrough");
+    assert_eq!(counters["video_w"], 1920);
+    assert_eq!(counters["video_h"], 1080);
+    assert_eq!(counters["video_fps"], 25);
+    assert_eq!(counters["video_kbps"], 3400);
+
+    let mut rtcp = wire::video_rr(0x22222222, 0x11111111, [7; 4], 42, 0);
+    rtcp[17] = 13;
+    rtcp[25..29].copy_from_slice(&3600u32.to_be_bytes());
+    let pli = wire::video_pli(0x22222222, 0x11111111, [7; 4]);
+    rtcp.extend_from_slice(&pli[13..]);
+    rtcp.extend_from_slice(&[0x81, 205, 0, 2]);
+    rtcp.extend_from_slice(&0x22222222u32.to_be_bytes());
+    rtcp.extend_from_slice(&0x11111111u32.to_be_bytes());
+    relay.send_to(&rtcp, client).unwrap();
+
+    wait_until(|| {
+        let c = media.snapshot(call_id).unwrap().counters;
+        c["video_rtcp_blocks"] == 1
+            && c["video_rtcp_loss"] == 13
+            && c["video_rtcp_jitter"] == 3600
+            && c["video_rtcp_pli"] == 1
+            && c["video_rtcp_nack"] == 1
+    });
+
+    let mut seen_video_source = false;
+    wait_until(|| {
+        while let Ok(ev) = events.try_recv() {
+            if let MediaEvent::VideoSource { info: ev_info, .. } = ev {
+                if ev_info == source_info {
+                    seen_video_source = true;
+                }
+            }
+        }
+        seen_video_source
+    });
+
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn peer_video_skips_ffmpeg_without_viewers_and_toggles_on_subscribe_drop() {
+    let call_id = 307u32;
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[1] == 0x7e);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    phone(&relay, client, &info, false);
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"] == 1);
+
+    let mut crypto = info.srtp_key.as_deref().and_then(Srtp::new);
+    let mut seq = 1u16;
+    for (idx, frame) in video::synthetic_frames().into_iter().enumerate() {
+        let ts = (idx as u32 + 1) * 9000;
+        if frame.len() <= 1200 {
+            relay
+                .send_to(&video_packet(seq, ts, &frame, true, 0x22222222, &mut crypto), client)
+                .unwrap();
+            seq = seq.wrapping_add(1);
+        } else {
+            let parts: Vec<_> = frame.chunks(500).collect();
+            for (i, part) in parts.iter().enumerate() {
+                let flag = if i == 0 {
+                    0x80
+                } else if i + 1 == parts.len() {
+                    0x40
+                } else {
+                    0
+                };
+                let mut payload = vec![0x1c, flag];
+                payload.extend_from_slice(part);
+                relay
+                    .send_to(
+                        &video_packet(seq, ts, &payload, i + 1 == parts.len(), 0x22222222, &mut crypto),
+                        client,
+                    )
+                    .unwrap();
+                seq = seq.wrapping_add(1);
+            }
+        }
+    }
+
+    wait_until(|| {
+        media
+            .snapshot(call_id)
+            .unwrap()
+            .peer_video
+            .as_ref()
+            .is_some_and(|pv| pv["frames"].as_u64().unwrap_or(0) >= 4)
+    });
+    thread::sleep(Duration::from_millis(150));
+    let state = media.snapshot(call_id).unwrap();
+    assert_eq!(state.video_viewers, 0);
+    assert_eq!(media.video_decoder_stats(call_id), Some((0, 0)));
+    while let Ok(ev) = events.try_recv() {
+        assert!(!matches!(ev, MediaEvent::VideoDecode { .. }), "unexpected {ev:?}");
+    }
+
+    let token = state.video_token.unwrap();
+    let viewer = media.subscribe_video(&token).unwrap();
+    assert_eq!(media.snapshot(call_id).unwrap().video_viewers, 1);
+
+    let decode_start = Instant::now();
+    while !(media
+        .video_decoder_stats(call_id)
+        .is_some_and(|(active, spawns)| active == 1 && spawns >= 1)
+        && viewer.borrow().is_some())
+    {
+        assert!(decode_start.elapsed() < Duration::from_secs(5), "decoder did not start for viewer");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut saw_on = false;
+    while let Ok(ev) = events.try_recv() {
+        if ev == (MediaEvent::VideoDecode { on: true, viewers: 1, reason: "nguoi_xem" }) {
+            saw_on = true;
+        }
+    }
+    assert!(saw_on);
+
+    drop(viewer);
+    assert_eq!(media.snapshot(call_id).unwrap().video_viewers, 0);
+    let stop_start = Instant::now();
+    while !media
+        .video_decoder_stats(call_id)
+        .is_some_and(|(active, _)| active == 0)
+    {
+        assert!(stop_start.elapsed() < Duration::from_secs(3), "decoder did not stop after viewer drop");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut saw_off = false;
+    wait_until(|| {
+        while let Ok(ev) = events.try_recv() {
+            if ev == (MediaEvent::VideoDecode { on: false, viewers: 0, reason: "het_nguoi_xem" }) {
+                saw_off = true;
+            }
+        }
+        saw_off
+    });
+    media.stop(call_id).unwrap();
+}

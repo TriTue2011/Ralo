@@ -85,7 +85,7 @@ mod tests {
 
     #[tokio::test]
     async fn feed_writes_the_latest_frame_at_the_set_pace_until_the_pipe_closes() {
-        let mut child = tokio::process::Command::new("sh").args(["-c", "head -c 40 > /dev/null"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let mut child = tokio::process::Command::new("sh").args(["-c", "head -c 40 > /dev/null"]).stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let feed = BrowserFeed::new();
         feed.push(&jpeg(9)).unwrap();
         let stdin = child.stdin.take().unwrap();

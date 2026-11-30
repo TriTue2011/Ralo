@@ -633,4 +633,53 @@ mod tests {
         note_video_feedback(&compound, peer, own, &mut feedback);
         assert_eq!((feedback.pli, feedback.nack), (1, 1));
     }
+
+    #[test]
+    fn packetize_200kb_keyframe_preserves_mtu_fua_flags_order_and_reassembly() {
+        let mut frame = vec![
+            0, 0, 0, 1, 0x67, 0x4d, 0x00, 0x28,
+            0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
+            0, 0, 0, 1, 0x65,
+        ];
+        let target_len = 200usize * 1024usize;
+        frame.extend((0..(target_len - frame.len())).map(|i| 0x10u8 + (i % 200) as u8));
+        assert_eq!(frame.len(), 204_800usize);
+
+        let packets = packetize_video_frame(&frame);
+        assert_eq!(packets.len(), 204_800usize.div_ceil(VIDEO_MAX_CHUNK));
+        assert_eq!(packets.len(), 192usize);
+
+        let now = std::time::Instant::now();
+        let mut rx = super::super::h264::Receiver::default();
+        let mut reassembled = Vec::with_capacity(frame.len());
+        let mut emitted = Vec::new();
+
+        for (i, pkt) in packets.iter().enumerate() {
+            assert!(pkt.len() > 2 && pkt.len() <= VIDEO_MAX_CHUNK + 2);
+            assert_eq!(pkt[0], 0x1c);
+            let expected_flag = if i == 0 {
+                0x80
+            } else if i + 1 == packets.len() {
+                0x40
+            } else {
+                0x00
+            };
+            assert_eq!(pkt[1], expected_flag);
+
+            let marker = i + 1 == packets.len();
+            let seq = 100u16.wrapping_add(i as u16);
+            let rtp = video_rtp(seq, 9000u32, 0x11111111u32, pkt, marker, true, i as u16);
+            assert!(rtp.len() + 5usize + 10usize <= 1200usize);
+
+            reassembled.extend_from_slice(&pkt[2..]);
+            let payload = rtp_payload(&rtp).expect("valid rtp payload");
+            emitted.extend(rx.push(seq, 9000u32, marker, payload, now));
+        }
+
+        assert_eq!(reassembled, frame);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].codec, super::super::h264::Codec::H264);
+        assert!(emitted[0].key);
+        assert_eq!(emitted[0].bytes, frame);
+    }
 }

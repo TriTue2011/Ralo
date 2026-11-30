@@ -50,6 +50,15 @@ fn is_static_webpc(url: &str) -> bool {
     url.to_ascii_lowercase().contains("/api/emoticon/sticker/webpc")
 }
 
+fn is_animated_webp_sprite_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let (path, query) = lower.split_once('?').unwrap_or((lower.as_str(), ""));
+    path.ends_with(".webp")
+        || query
+            .split('&')
+            .any(|pair| pair.split('#').next().unwrap_or("") == "ext=2")
+}
+
 fn normalize(item: &Value) -> Option<Value> {
     let id = cursor::text(item.get("id").or_else(|| item.get("sticker_id")).unwrap_or(&item["stickerId"]));
     if id.is_empty() {
@@ -67,11 +76,16 @@ fn normalize(item: &Value) -> Option<Value> {
     let source = pick_opt_u64(item, &["source"]);
     let checksum = pick_str(item, &["checksum"]);
     let version = pick_opt_u64(item, &["version"]);
-    let url = if !sprite_url.is_empty() && (ext == Some(2_u64) || total_frames > 1_u64) {
+    let stype_num = pick_opt_u64(item, &["type", "stickerType", "sticker_type"]);
+    let url = if !sprite_url.is_empty()
+        && (ext == Some(2_u64)
+            || total_frames > 1_u64
+            || (total_frames <= 1_u64 && is_animated_webp_sprite_url(sprite_url)))
+    {
         sprite_url
     } else if !sprite_url.is_empty()
         && total_frames == 0_u64
-        && ext.is_none()
+        && stype_num != Some(1_u64)
         && (webp_url.is_empty() || is_static_webpc(webp_url))
     {
         sprite_url
@@ -424,5 +438,27 @@ mod tests {
         })).unwrap();
         assert_eq!(static_sticker["url"], "https://zalo-api.zadn.vn/emoticon/static/103.webp");
         assert_eq!(static_sticker["ext"], 0);
+
+        let type_7_sprite = normalize(&json!({
+            "stickerId": 1111,
+            "cateId": 50,
+            "type": 7,
+            "ext": 0,
+            "totalFrames": 0,
+            "stickerWebpUrl": "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=1111&size=130",
+            "stickerSpriteUrl": "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=1111&size=130"
+        })).unwrap();
+        assert_eq!(type_7_sprite["url"], "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=1111&size=130");
+
+        let type_7_ext2_sprite = normalize(&json!({
+            "stickerId": 34838,
+            "cateId": 11190,
+            "type": 7,
+            "ext": 0,
+            "totalFrames": 0,
+            "stickerWebpUrl": "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=34838&size=130",
+            "stickerSpriteUrl": "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=34838&size=130&ext=2"
+        })).unwrap();
+        assert_eq!(type_7_ext2_sprite["url"], "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=34838&size=130&ext=2");
     }
 }

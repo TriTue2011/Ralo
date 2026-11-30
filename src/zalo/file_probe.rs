@@ -4,10 +4,15 @@ use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, process::Command};
 
 async fn run(binary: &str, file: File, args: &[&str], limit: usize) -> Option<Vec<u8>> {
+    run_within(binary, file, args, limit, Duration::from_secs(30)).await
+}
+
+/// Hết giờ phải kill + wait tiến trình (không chỉ để `kill_on_drop` lo): trước đây `.await.ok()?` bỏ child ra khỏi phạm vi mà không thu hồi.
+async fn run_within(binary: &str, file: File, args: &[&str], limit: usize, within: Duration) -> Option<Vec<u8>> {
     let mut child = Command::new(binary).args(args).stdin(Stdio::from(file)).stdout(Stdio::piped())
         .stderr(Stdio::null()).kill_on_drop(true).spawn().ok()?;
     let stdout = child.stdout.take()?.take(limit as u64 + 1);
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let outcome = tokio::time::timeout(within, async {
         let mut data = Vec::new();
         let read_fut = async {
             let mut stdout = stdout;
@@ -18,7 +23,15 @@ async fn run(binary: &str, file: File, args: &[&str], limit: usize) -> Option<Ve
         let (read, status) = tokio::join!(read_fut, child.wait());
         read.ok()?;
         (status.ok()?.success() && data.len() <= limit).then_some(data)
-    }).await.ok()?
+    }).await;
+    match outcome {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
+    }
 }
 
 // An unlinked regular file is inherited as stdin; the input path and allowed
@@ -83,5 +96,22 @@ mod tests {
         )
         .await;
         assert_eq!(res.unwrap(), None);
+    }
+
+    // Tài nguyên (B-cuocgoi): hết giờ ⇒ kill + wait, không để zombie.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_timeout_kills_and_reaps_the_child() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let pidfile = std::env::temp_dir().join(format!("ralo-test-probe-run-{}-{nonce}.pid", std::process::id()));
+        let script = format!("echo $$ > '{}'; exec sleep 30", pidfile.display());
+        let started = std::time::Instant::now();
+        let res = run_within("sh", File::open("/dev/null").unwrap(), &["-c", script.as_str()], 1024, Duration::from_millis(1500)).await;
+        let pid = std::fs::read_to_string(&pidfile).unwrap_or_default().trim().to_owned();
+        let _ = std::fs::remove_file(&pidfile);
+        assert_eq!(res, None);
+        assert!(started.elapsed() < Duration::from_secs(10), "không được chờ sleep 30");
+        assert!(!pid.is_empty(), "sh chưa kịp ghi pid");
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "tiến trình hết giờ phải bị kill và wait (không còn zombie)");
     }
 }

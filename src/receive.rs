@@ -143,7 +143,7 @@ struct SyncCoordinator {
     ws_3003_reconnect_delay: Duration,
     ws_3003_repeat_window: Duration,
     ws_3003_probe_retry_delay: Duration,
-    ws_outbound: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    ws_outbound: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     ws_urls: Mutex<Vec<String>>,
     ws_enabled: bool,
     ws_ping: Duration,
@@ -1035,8 +1035,13 @@ impl Receive {
             ws_outbound.clone(),
         ));
         {
-            let ps = phone_sync.clone();
-            ingress.set_phone_sync_hook(Arc::new(move |data| ps.handle_control_batch(data)));
+            // Weak: ingress giữ hook, phone_sync giữ ingress ⇒ Arc mạnh tạo vòng tham chiếu, mỗi phiên đăng nhập/đăng xuất rò Ingress+Store (sqlite)+Webhooks.
+            let ps = Arc::downgrade(&phone_sync);
+            ingress.set_phone_sync_hook(Arc::new(move |data| {
+                if let Some(ps) = ps.upgrade() {
+                    ps.handle_control_batch(data);
+                }
+            }));
         }
         {
             let ps = Arc::downgrade(&phone_sync);
@@ -1530,6 +1535,50 @@ mod tests {
         }).await.unwrap();
         assert!(Arc::ptr_eq(&calls, &receive.calls));
         receive.stop();
+    }
+
+    /// Tạo/huỷ phiên nhiều lần: mọi task theo phiên bị huỷ và các Arc lớn (coordinator, phone_sync, ingress) được giải phóng
+    /// (trước đây hook phone_sync giữ Arc mạnh ⇒ vòng ingress↔phone_sync, mỗi phiên rò một Ingress + kho tin).
+    #[tokio::test]
+    async fn start_drop_cycles_release_session_tasks_and_arcs() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fake = FakeZalo::spawn(Router::new().route("/msg/", get(poll)).with_state(hits.clone())).await;
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "0")]).unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": KEY,
+            "poll_msg_urls": [format!("http://{}/msg", fake.addr)]
+        })).unwrap();
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let events = Arc::new(EventHub::default());
+        let mut coordinators = Vec::new();
+        let mut phone_syncs = Vec::new();
+        let mut ingresses = Vec::new();
+        for _ in 0..4 {
+            let receive = Receive::start(
+                &Settings::from_config(&config),
+                &session,
+                ZaloEndpoints::loopback(fake.addr),
+                (24, 697),
+                hooks.clone(),
+                events.clone(),
+                None,
+            ).unwrap();
+            coordinators.push(Arc::downgrade(&receive.coordinator));
+            phone_syncs.push(Arc::downgrade(&receive.phone_sync));
+            ingresses.push(Arc::downgrade(&receive.ingress));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(receive);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coordinators.iter().any(|w| w.strong_count() > 0)
+                || phone_syncs.iter().any(|w| w.strong_count() > 0)
+                || ingresses.iter().any(|w| w.strong_count() > 0)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("sau khi huỷ phiên không còn Arc coordinator/phone_sync/ingress nào sống");
     }
 
     #[tokio::test]

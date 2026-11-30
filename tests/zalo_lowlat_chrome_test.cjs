@@ -1060,12 +1060,12 @@ test("ZALO-ACCOUNTS: mục «Tài khoản Zalo»: danh sách + Đang dùng, chuy
 });
 
 test("ZALO-ME-BTN: bấm avatar hiện NGAY popup chuyển tài khoản (không phải đi vào Cài đặt); chọn tài khoản khác thì hỏi xác nhận rồi đổi", async (t) => {
-  assert.match(app, /\$\("me-btn"\)\.addEventListener\("click", avatarMenu\)/, "me-btn phải gọi avatarMenu, không phải openSettings trực tiếp");
+  assert.match(app, /\$\("me-btn"\)\.addEventListener\("click", \(\) => avatarMenu\(\)\)/, "me-btn phải gọi avatarMenu, không phải openSettings trực tiếp");
   const { evaluate, sleep } = await chrome(t);
   const hs = app.indexOf("function h(tag, props, ...kids)"), he = app.indexOf("\n}\n", hs) + 3;
   const ps = app.indexOf("function popup(anchor, items, opts)"), pe = app.indexOf("\n}\n", ps) + 3;
   const ns = app.indexOf("const accName = "), ne = app.indexOf("\n", ns) + 1;
-  const ms = app.indexOf("async function avatarMenu()"), me = app.indexOf("\n}\n", ms) + 3;
+  const ms = app.indexOf("async function avatarMenu(anchor)"), me = app.indexOf("\n}\n", ms) + 3;
   assert.ok(hs > 0 && ps > 0 && ns > 0 && ms > 0, "không trích được h + popup + accName + avatarMenu");
   await evaluate(`
     document.body.innerHTML = '<button id="me-btn"></button>';
@@ -1110,37 +1110,42 @@ test("ZALO-LINKIFY: tin chữ thường có URL ⇒ tự thành thẻ <a> bấm 
   assert.deepEqual(await evaluate('[document.querySelector("body > a").target, document.querySelector("body > a").rel]'), ["_blank", "noopener"]);
 });
 
-test("ZALO-ACC-QUICK: ô chọn nhanh đầu danh sách ẩn khi 1 tài khoản, hiện + đánh dấu mặc định khi ≥2, đổi thì hỏi xác nhận rồi POST default và tải lại", async (t) => {
+test("ZALO-ME-BTN-ONLY: đã bỏ ô chọn nhanh #acc-quick; menu avatar là lối duy nhất — 1 tài khoản ⇒ «Chưa có tài khoản khác…», ≥2 ⇒ liệt kê + ✓ + POST default; điện thoại vào qua dòng đầu Cài đặt", async (t) => {
+  const fs = require("node:fs"), path = require("node:path");
+  const dir = path.join(__dirname, "..", "static", "zalo");
+  for (const f of ["index.html", "app.css", "app.js"]) assert.doesNotMatch(fs.readFileSync(path.join(dir, f), "utf8"), /acc-quick|loadAccQuick/, f + " không còn dấu vết ô chọn nhanh");
+  assert.match(fs.readFileSync(path.join(dir, "app.css"), "utf8"), /html\[data-bp="phone"\] \.rail \.me/, "bố cục điện thoại vẫn ẩn #me-btn ⇒ cần lối khác (dòng set-me)");
+  assert.match(app, /id: "set-me"[^\n]*avatarMenu\(e\.currentTarget\)/, "điện thoại: dòng «tài khoản đang dùng» đầu Cài đặt mở cùng avatarMenu");
   const { evaluate, sleep } = await chrome(t);
-  const ds = app.indexOf("const $ = "), de = app.indexOf("\n", ds) + 1;
   const hs = app.indexOf("function h(tag, props, ...kids)"), he = app.indexOf("\n}\n", hs) + 3;
+  const ps = app.indexOf("function popup(anchor, items, opts)"), pe = app.indexOf("\n}\n", ps) + 3;
   const ns = app.indexOf("const accName = "), ne = app.indexOf("\n", ns) + 1;
-  const qs = app.indexOf("async function loadAccQuick()"), qe = app.indexOf("\nasync function boot()");
-  assert.ok(qs > 0 && qe > qs, "không trích được loadAccQuick + listener");
+  const ms = app.indexOf("async function avatarMenu(anchor)"), me = app.indexOf("\n}\n", ms) + 3;
+  assert.ok(hs > 0 && ps > 0 && ns > 0 && ms > 0, "không trích được h + popup + accName + avatarMenu");
   await evaluate(`
-    document.body.innerHTML = '<div id="acc-quick-row" hidden><select id="acc-quick"></select></div><div id="toast" hidden></div>';
-    window.calls = []; window.reloaded = 0; window.answer = true;
-    var toast = (m) => { window.toastMsg = m; }; var reloadApp = () => { window.reloaded++; };
+    document.body.innerHTML = '<button id="me-btn"></button><button id="alt-anchor"></button>';
+    var $ = (id) => document.getElementById(id);
+    window.calls = []; window.answer = true; window.reloaded = 0;
+    var toast = () => {}; var closePop = () => { const p = document.querySelector(".pop"); if (p) p.remove(); }; var popEl = null;
+    var svg = () => null; var openSettings = (sec) => { window.calls.push(["openSettings", sec]); };
+    var reloadApp = () => { window.reloaded++; };
     var api = async (u, m, b) => { window.calls.push([u, m, b]); if (u === "/api/accounts") return { accounts: window.accts }; return { ok: true }; };
     window.confirm = () => window.answer;
-  ` + app.slice(ds, de) + app.slice(hs, he) + app.slice(ns, ne) + app.slice(qs, qe));
-  // 1 tài khoản ⇒ ẩn
-  await evaluate(`window.accts = [{ uid: "111", phonenum: "0900000001", login: true, default: true }]; window.go = loadAccQuick;`);
-  await evaluate("window.go()");
-  assert.equal(await evaluate("document.getElementById('acc-quick-row').hidden"), true, "chỉ 1 tài khoản ⇒ không hiện ô chọn");
-  // ≥2 tài khoản ⇒ hiện, đúng nhãn + mặc định được chọn
-  await evaluate(`window.accts = [{ uid: "111", phonenum: "0900000001", login: true, default: true }, { uid: "222", phonenum: "0900000002", login: false, default: false }];`);
-  await evaluate("window.go()");
-  assert.equal(await evaluate("document.getElementById('acc-quick-row').hidden"), false, "từ 2 tài khoản trở lên ⇒ hiện ô chọn");
-  assert.deepEqual(await evaluate("[...document.querySelectorAll('#acc-quick option')].map((o) => [o.value, o.selected, o.textContent])"),
-    [["111", true, "0900000001"], ["222", false, "0900000002 · chưa đăng nhập"]], "tài khoản mặc định được chọn sẵn; tài khoản chưa đăng nhập có ghi chú");
-  // từ chối xác nhận ⇒ không gửi, tự nạp lại ô chọn (vẫn giữ tài khoản cũ)
-  await evaluate("window.calls.length = 0; window.answer = false; document.getElementById('acc-quick').value = '222'; document.getElementById('acc-quick').dispatchEvent(new Event('change'))"); await sleep(50);
-  assert.deepEqual(await evaluate("window.calls"), [["/api/accounts", null, null]], "từ chối ⇒ không POST default, chỉ nạp lại danh sách");
-  // đồng ý ⇒ POST default rồi tải lại
-  await evaluate("window.calls.length = 0; window.answer = true; document.getElementById('acc-quick').value = '222'; document.getElementById('acc-quick').dispatchEvent(new Event('change'))"); await sleep(600);
+  ` + app.slice(hs, he) + app.slice(ps, pe) + app.slice(ns, ne) + app.slice(ms, me) + `;window.menu = avatarMenu;`);
+  // 1 tài khoản ⇒ mục «Chưa có tài khoản khác…» + Quản lý
+  await evaluate(`window.accts = [{ uid: "111", phonenum: "0900000001", login: true, default: true }]; window.menu();`);
+  await sleep(30);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.pop button')].map((b) => b.textContent)"), ["Chưa có tài khoản khác để chuyển", "Quản lý tài khoản…"]);
+  // ≥2 tài khoản ⇒ liệt kê, ✓ tài khoản đang dùng; bấm tài khoản khác ⇒ xác nhận + POST default + tải lại
+  await evaluate(`window.accts = [{ uid: "111", phonenum: "0900000001", login: true, default: true }, { uid: "222", phonenum: "0900000002", login: false, default: false }]; window.menu();`);
+  await sleep(30);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.pop button')].map((b) => b.textContent)"), ["✓ 0900000001", "0900000002 · chưa đăng nhập", "Quản lý tài khoản…"]);
+  await evaluate("window.calls.length = 0; [...document.querySelectorAll('.pop button')][1].click()"); await sleep(600);
   assert.deepEqual(await evaluate("window.calls.find((c) => c[0] === '/api/accounts/default')"), ["/api/accounts/default", "POST", { uid: "222" }]);
-  assert.equal(await evaluate("window.reloaded"), 1, "đổi xong tải lại app (setTimeout 400ms trong app.js)");
+  assert.equal(await evaluate("window.reloaded"), 1, "đổi xong tải lại app");
+  // neo khác (dòng Cài đặt trên điện thoại) vẫn mở cùng menu
+  await evaluate(`window.calls.length = 0; window.menu($("alt-anchor"));`); await sleep(30);
+  assert.equal(await evaluate("document.querySelectorAll('.pop button').length"), 3, "neo khác vẫn ra cùng menu");
 });
 
 test("ZALO-QR-SWITCH: màn hình QR (chặn hết, không có nút nào khác) cho chuyển sang tài khoản KHÁC còn đăng nhập, khỏi phải quét QR", async (t) => {

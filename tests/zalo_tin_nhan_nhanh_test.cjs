@@ -208,7 +208,7 @@ function createMockDom() {
   for (const id of [
     "msg-in", "btn-send", "btn-like", "btn-quickmsg", "btn-more", "btn-rec",
     "btn-sticker", "btn-emoji", "btn-attach", "btn-img", "btn-thread-svc",
-    "btn-font", "btn-cog", "me-btn", "acc-quick", "acc-quick-row",
+    "btn-font", "btn-cog", "me-btn",
     "composer", "msgs", "q", "btn-reload", "btn-call", "btn-video",
     "btn-info", "chat-back", "qr", "qr-again", "qr-back", "mainpane",
     "file-in", "img-in", "stickers", "emoji", "toast", "pane-chat",

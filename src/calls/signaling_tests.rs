@@ -1959,3 +1959,106 @@ async fn video_ffmpeg_missing_records_calltrace_and_exposes_snapshot() {
     );
     service.shutdown();
 }
+
+// ---- Tài nguyên (B-cuocgoi): bộ hẹn giờ theo cuộc gọi phải thoát khi cuộc gọi kết thúc; không để lại mục nào ----
+
+#[tokio::test]
+async fn sleep_or_cancelled_exits_at_once_when_the_call_ends_and_sleeps_normally_otherwise() {
+    let (tx,rx)=tokio::sync::watch::channel(());
+    let waiter=tokio::spawn(sleep_or_cancelled(Duration::from_secs(3600),rx));
+    tokio::task::yield_now().await;
+    drop(tx);
+    let slept=tokio::time::timeout(Duration::from_secs(2),waiter).await.expect("bộ hẹn phải thoát ngay khi bên gửi huỷ bị thả").unwrap();
+    assert!(!slept,"bị huỷ ⇒ false, không ngủ hết 1 giờ");
+    let (_keep,rx)=tokio::sync::watch::channel(());
+    assert!(sleep_or_cancelled(Duration::from_millis(5),rx).await,"không bị huỷ ⇒ ngủ đủ rồi trả true");
+}
+
+#[tokio::test]
+async fn create_and_end_many_incoming_calls_leaves_no_timer_cancel_or_per_call_entries() {
+    let (service,media,_wire,_root,_server)=setup(0,0,false,false).await;
+    for id in 900..1000u32 {
+        service.handle_batch(&event("request",id));
+        assert_eq!(service.call_cancel_len(),1,"mỗi cuộc gọi đến chỉ có một kênh huỷ bộ hẹn giờ");
+        assert!(service.finish(id,"user_end").is_some());
+        assert_eq!(service.call_cancel_len(),0,"kết thúc cuộc gọi phải thả kênh huỷ (đánh thức bộ hẹn đang ngủ)");
+        assert!(service.offers.lock().unwrap().is_empty()&&service.incoming_raw.lock().unwrap().is_empty());
+        assert!(service.device_options.lock().unwrap().is_empty()&&service.media_state.lock().unwrap().is_empty());
+        assert!(service.media_sessions.lock().unwrap().is_empty()&&service.connected.lock().unwrap().is_empty());
+    }
+    assert!(media.events.lock().unwrap().is_empty(),"không còn phiên media nào treo");
+    assert!(service.store.snapshot()["calls"].as_array().unwrap().len()<=super::super::MAX_RECORDS,"lịch sử cuộc gọi có trần");
+}
+
+#[tokio::test]
+async fn video_source_event_records_calltrace_with_mode_resolution_and_rtcp_stats() {
+    let (service, media, _wire, root, _server) = setup(0, 0, false, true).await;
+    let id: u32 = 973;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+
+    media.emit(
+        id,
+        MediaEvent::VideoSource {
+            info: super::super::VideoSourceInfo {
+                passthrough: true,
+                width: 1920,
+                height: 1080,
+                fps: 25,
+                kbps: Some(3400),
+            },
+            tx_packets: 192,
+            tx_frames: 1,
+            tx_keyframes: 1,
+            rtcp_blocks: 2,
+            rtcp_loss: 5,
+            rtcp_nack: 3,
+            rtcp_pli: 1,
+            rtcp_jitter: 420,
+        },
+    );
+    flush().await;
+
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(
+        log.contains(
+            "stage=video_source mode=passthrough w=1920 h=1080 fps=25 kbps=3400 video_tx=192 video_frames_tx=1 video_keyframes_tx=1 rtcp_blocks=2 rtcp_loss=5 rtcp_nack=3 rtcp_pli=1 rtcp_jitter=420"
+        ),
+        "missing expected calltrace line in:\n{log}"
+    );
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn video_decode_events_record_calltrace_and_media_status_exposes_video_viewers() {
+    let (service, media, _wire, _root, _server) = setup(0, 0, false, true).await;
+    let id: u32 = 973;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+
+    *media.state.lock().unwrap() = Some(super::super::media::MediaState {
+        srtp_wired: true,
+        video_viewers: 2,
+        ..Default::default()
+    });
+    assert_eq!(
+        service.control_media(id, "status", "both", json!({})).await.unwrap()["video_viewers"],
+        2
+    );
+    assert_eq!(service.snapshot()["active"]["media"]["video_viewers"], 2);
+
+    media.emit(id, MediaEvent::VideoDecode { on: true, viewers: 2, reason: "nguoi_xem" });
+    media.emit(id, MediaEvent::VideoDecode { on: true, viewers: 0, reason: "chup_mot_lan" });
+    media.emit(id, MediaEvent::VideoDecode { on: false, viewers: 0, reason: "het_nguoi_xem" });
+    flush().await;
+
+    let log = service.trace().read(&id.to_string()).unwrap();
+    for expected in [
+        "stage=video_decode mode=on on=true nguoi_xem=2 reason=nguoi_xem",
+        "stage=video_decode mode=on on=true nguoi_xem=0 reason=chup_mot_lan",
+        "stage=video_decode mode=off on=false nguoi_xem=0 reason=het_nguoi_xem",
+    ] {
+        assert!(log.contains(expected), "missing `{expected}` in:\n{log}");
+    }
+    service.shutdown();
+}

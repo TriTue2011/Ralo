@@ -1,13 +1,14 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::{LazyLock, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{Json, http::StatusCode, response::{IntoResponse, Response}};
 use serde_json::{Map, Value, json};
 
 use super::{bad, send, wire::Host};
+use crate::bounded_cache::BoundedCache;
 use crate::{
     receive::Receive,
     zalo::{
@@ -26,10 +27,20 @@ struct ViewerKeyPair {
     enk: Option<String>,
 }
 
-static ZCLOUD_VIEWER_CACHE: LazyLock<Mutex<HashMap<String, (Instant, ViewerKeyPair)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static ZFAMILY_VIEWER_CACHE: LazyLock<Mutex<HashMap<String, (Instant, ViewerKeyPair)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Trần số khoá viewer-key đệm mỗi loại (khoá = `uid|device|host`; vài tài khoản × vài host).
+const VIEWER_CACHE_MAX: usize = 128;
+static ZCLOUD_VIEWER_CACHE: LazyLock<Mutex<BoundedCache<ViewerKeyPair>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(VIEWER_CACHE_MAX, VIEWER_CACHE_TTL)));
+static ZFAMILY_VIEWER_CACHE: LazyLock<Mutex<BoundedCache<ViewerKeyPair>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(VIEWER_CACHE_MAX, VIEWER_CACHE_TTL)));
+
+/// Xoá viewer-key đệm của một uid (đăng xuất / xoá / đổi tài khoản) — khoá bắt đầu bằng `uid|`.
+pub(super) fn clear_viewer_cache_for_uid(uid: &str) {
+    let prefix = format!("{uid}|");
+    for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
+        cache.lock().unwrap().remove_prefix(&prefix);
+    }
+}
 
 pub(super) async fn run(receive: &Receive, action: &str, body: &Value) -> Result<Value, Response> {
     match action {
@@ -355,11 +366,7 @@ async fn resolve_viewer_key(
     let cache_key = format!("{}|{}|{key_host}", receive.chat.own(), receive.chat.device());
 
     if !force_refresh {
-        let cached = {
-            let mut guard = cache.lock().unwrap();
-            guard.retain(|_, (at, _)| at.elapsed() < VIEWER_CACHE_TTL);
-            guard.get(&cache_key).map(|(_, pair)| pair.clone())
-        };
+        let cached = cache.lock().unwrap().get_cloned(&cache_key);
         if let Some(pair) = cached {
             return Ok(pair);
         }
@@ -372,7 +379,7 @@ async fn resolve_viewer_key(
         .map_err(send::upstream)?;
     let pair = extract_viewer_pair(&resp)
         .ok_or_else(|| send::upstream(ChatError::Protocol("thieu_viewer_key")))?;
-    cache.lock().unwrap().insert(cache_key, (Instant::now(), pair.clone()));
+    cache.lock().unwrap().insert(cache_key, pair.clone());
     Ok(pair)
 }
 
@@ -581,4 +588,30 @@ async fn run_zcloud(receive: &Receive, action: &str, body: &Value) -> Result<Val
     )
     .await
     .map_err(send::upstream)
+}
+
+#[cfg(test)]
+mod viewer_cache_tests {
+    use super::*;
+
+    fn pair(key: &str) -> ViewerKeyPair {
+        ViewerKeyPair { viewer_key: key.to_owned(), enk: None }
+    }
+
+    #[test]
+    fn clear_viewer_cache_for_uid_only_drops_that_uid() {
+        // Dùng uid riêng để không đụng test khác chạy song song với cache tĩnh dùng chung.
+        for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
+            let mut guard = cache.lock().unwrap();
+            guard.insert("vm-u1|dev|host".to_owned(), pair("a"));
+            guard.insert("vm-u10|dev|host".to_owned(), pair("b"));
+        }
+        clear_viewer_cache_for_uid("vm-u1");
+        for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
+            let mut guard = cache.lock().unwrap();
+            assert!(guard.get_cloned("vm-u1|dev|host").is_none());
+            assert_eq!(guard.get_cloned("vm-u10|dev|host").map(|p| p.viewer_key), Some("b".to_owned()));
+            guard.remove("vm-u10|dev|host");
+        }
+    }
 }

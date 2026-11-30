@@ -626,3 +626,14 @@ fn ws_media_sync_trace_masks_ids_and_omits_secrets_and_suppresses_known_cau_truc
     assert!(!should_log_unknown_structure(&json!({"clearUnreads": [{"idTo": "grp-9"}]})));
     assert!(should_log_unknown_structure(&json!({"wallpaper": {"id": 3}})));
 }
+
+#[test]
+fn outbound_queue_is_bounded_and_guard_clears_the_slot() {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CAPACITY);
+    let slot = Arc::new(Mutex::new(Some(tx.clone())));
+    for _ in 0..OUTBOUND_CAPACITY { tx.try_send(vec![0]).unwrap(); }
+    assert!(tx.try_send(vec![0]).is_err(), "hàng đợi gửi đi phải có trần");
+    drop(OutboundGuard(Some(slot.clone())));
+    assert!(slot.lock().unwrap().is_none(), "OutboundGuard phải trả slot về None khi kết nối đóng");
+    assert!(rx.try_recv().is_ok());
+}

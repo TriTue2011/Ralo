@@ -1,16 +1,16 @@
 use std::{
-    collections::HashMap,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{http::StatusCode, response::Response};
 use serde_json::{Value, json};
 
 use super::{bad, error, execute, ids, seen, send};
+use crate::bounded_cache::BoundedCache;
 use crate::{
     calls::{CallEntry, service::CallServiceError},
     receive::Receive,
@@ -30,10 +30,20 @@ const DEFAULT_CODEC: &str =
 const VIEWER_KEY_TTL: Duration = Duration::from_secs(900);
 
 static NATIVE_CALL_ID: AtomicU32 = AtomicU32::new(0);
-static ZCLOUD_VIEWER_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Value)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static ZFAMILY_VIEWER_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Value)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Trần số khoá viewer-key đệm mỗi loại (khoá = `uid|device|host`; vài tài khoản × vài host).
+const VIEWER_CACHE_MAX: usize = 128;
+static ZCLOUD_VIEWER_CACHE: LazyLock<Mutex<BoundedCache<Value>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(VIEWER_CACHE_MAX, VIEWER_KEY_TTL)));
+static ZFAMILY_VIEWER_CACHE: LazyLock<Mutex<BoundedCache<Value>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(VIEWER_CACHE_MAX, VIEWER_KEY_TTL)));
+
+/// Xoá viewer-key đệm của một uid (đăng xuất / xoá / đổi tài khoản) — khoá bắt đầu bằng `uid|`.
+pub(super) fn clear_viewer_cache_for_uid(uid: &str) {
+    let prefix = format!("{uid}|");
+    for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
+        cache.lock().unwrap().remove_prefix(&prefix);
+    }
+}
 
 pub(super) async fn dispatch(
     receive: &Arc<Receive>,
@@ -1432,7 +1442,7 @@ fn resolve_service_host(
 async fn get_viewer_key(
     receive: &Receive,
     body: &Value,
-    cache: &Mutex<HashMap<String, (Instant, Value)>>,
+    cache: &Mutex<BoundedCache<Value>>,
     primary: &str,
     secondary: &str,
     fallback: &str,
@@ -1445,11 +1455,9 @@ async fn get_viewer_key(
     let host = resolve_service_host(&receive.chat, primary, secondary, fallback)?;
     let cache_key = format!("{}|{}|{host}", receive.chat.own(), receive.chat.device());
     if !force_refresh {
-        let guard = cache.lock().unwrap();
-        if let Some((at, cached)) = guard.get(&cache_key)
-            && at.elapsed() < VIEWER_KEY_TTL
-        {
-            return Ok(cached.clone());
+        let cached = cache.lock().unwrap().get_cloned(&cache_key);
+        if let Some(cached) = cached {
+            return Ok(cached);
         }
     }
     let data = receive
@@ -1457,11 +1465,7 @@ async fn get_viewer_key(
         .request(false, &host, path, json!({"imei": receive.chat.device()}))
         .await
         .map_err(send::upstream)?;
-    {
-        let mut guard = cache.lock().unwrap();
-        guard.retain(|_, (at, _)| at.elapsed() < VIEWER_KEY_TTL);
-        guard.insert(cache_key, (Instant::now(), data.clone()));
-    }
+    cache.lock().unwrap().insert(cache_key, data.clone());
     Ok(data)
 }
 
@@ -1822,4 +1826,28 @@ async fn broadcast_group_call_state(receive: &Receive, body: &Value) -> Result<V
         )
         .await
         .map_err(send::upstream)
+}
+
+#[cfg(test)]
+mod viewer_cache_tests {
+    use super::*;
+
+    #[test]
+    fn clear_viewer_cache_for_uid_only_drops_that_uid() {
+        // Dùng uid riêng để không đụng test khác chạy song song với cache tĩnh dùng chung.
+        for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
+            let mut guard = cache.lock().unwrap();
+            guard.insert("vc-u1|dev|host".to_owned(), json!({"k": 1}));
+            guard.insert("vc-u1|dev2|host".to_owned(), json!({"k": 2}));
+            guard.insert("vc-u10|dev|host".to_owned(), json!({"k": 3}));
+        }
+        clear_viewer_cache_for_uid("vc-u1");
+        for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
+            let mut guard = cache.lock().unwrap();
+            assert!(guard.get_cloned("vc-u1|dev|host").is_none());
+            assert!(guard.get_cloned("vc-u1|dev2|host").is_none());
+            assert_eq!(guard.get_cloned("vc-u10|dev|host"), Some(json!({"k": 3})));
+            guard.remove("vc-u10|dev|host");
+        }
+    }
 }

@@ -90,6 +90,7 @@ pub(super) fn install(app: &App, source: &Arc<AccountRuntime>, add: bool,
                 accounts.metadata.remember_root(&uid).map_err(|_|"khong_luu_duoc_tai_khoan")?;
             }
             if replacing_default {accounts.metadata.set_default(&uid).map_err(|_|"khong_luu_duoc_tai_khoan")?;}
+            if let Some(old_uid) = source.uid() { super::svc::clear_viewer_caches_for_uid(&old_uid); }
             source.logout().map_err(|_|"khong_xoa_duoc_phien_zalo")?;
         }
         target

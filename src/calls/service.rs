@@ -58,6 +58,14 @@ pub struct StartupStatus {
 #[derive(Default)]
 struct EventDedup { seen: HashMap<String, (Instant, String)> }
 
+/// Ngủ `delay`; trả false nếu cuộc gọi kết thúc trước (bên gửi huỷ bị thả hoặc phát tín hiệu) ⇒ bộ hẹn phải thoát ngay.
+async fn sleep_or_cancelled(delay: Duration, mut cancel: tokio::sync::watch::Receiver<()>) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => true,
+        _ = cancel.changed() => false,
+    }
+}
+
 pub struct CallService {
     pub store: Arc<CallStore>,
     chat: Arc<Chat>,
@@ -89,6 +97,8 @@ pub struct CallService {
     contacts:Mutex<Option<Arc<ContactBook>>>,
     call_gains:Mutex<HashMap<u32,(Option<u64>,Option<u64>)>>,
     pcm_rem:Mutex<HashMap<u32,Vec<u8>>>,
+    /// Bên gửi huỷ theo cuộc gọi cho các bộ hẹn giờ đang ngủ (xem `call_cancel_rx`); thả khi cuộc gọi kết thúc.
+    call_cancel:Mutex<HashMap<u32,tokio::sync::watch::Sender<()>>>,
     started_at: Instant,
     calls_seen: AtomicU64,
     startup_probe: Mutex<Option<Arc<dyn Fn() -> StartupStatus + Send + Sync>>>,
@@ -157,7 +167,7 @@ impl CallService {
             answer_retry:std::env::var("ZALO_PC_INCOMING_ANSWER_RETRY").as_deref()==Ok("1"),
             early_p2p:std::env::var("ZALO_PC_INCOMING_EARLY_P2P").as_deref()==Ok("1"),
             modes:Arc::new(AnswerModes::new(dir)),trace,media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()),
-            contacts:Mutex::new(None),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()),
+            contacts:Mutex::new(None),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()),call_cancel:Mutex::new(HashMap::new()),
             started_at: Instant::now(),
             calls_seen: AtomicU64::new(0),
             startup_probe: Mutex::new(None),
@@ -168,6 +178,25 @@ impl CallService {
 
     fn is_answering(&self, call_id: u32) -> bool {
         self.answering.lock().unwrap().contains(&call_id)
+    }
+
+    /// Bộ hẹn giờ theo cuộc gọi (đổ chuông, tự nhận video…) chờ trên kênh này; `finish`/`cleanup_superseded` thả bên gửi ⇒ mọi bộ hẹn còn ngủ
+    /// thức dậy và thoát ngay, thay vì ngủ hết hạn (`auto_video_delay` không có trần) dù cuộc gọi đã kết thúc.
+    fn call_cancel_rx(&self, call_id: u32) -> tokio::sync::watch::Receiver<()> {
+        let mut map = self.call_cancel.lock().unwrap();
+        if map.len() >= 64 {
+            map.retain(|id, _| self.store.find(*id).is_some_and(|call| call.live()));
+        }
+        map.entry(call_id).or_insert_with(|| tokio::sync::watch::channel(()).0).subscribe()
+    }
+
+    fn cancel_call_timers(&self, call_id: u32) {
+        self.call_cancel.lock().unwrap().remove(&call_id);
+    }
+
+    #[cfg(test)]
+    fn call_cancel_len(&self) -> usize {
+        self.call_cancel.lock().unwrap().len()
     }
 
     pub fn ensure_pc_session(&self) -> Result<(), CallServiceError> {
@@ -194,7 +223,7 @@ impl CallService {
             incoming_ring_timeout:self.incoming_ring_timeout,
             answer_order:self.answer_order,answer_retry:self.answer_retry,early_p2p:self.early_p2p,
             modes:self.modes.clone(),trace:self.trace.clone(),media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()),
-            contacts:Mutex::new(self.contacts.lock().unwrap().clone()),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()),
+            contacts:Mutex::new(self.contacts.lock().unwrap().clone()),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()),call_cancel:Mutex::new(HashMap::new()),
             started_at: self.started_at,
             calls_seen: AtomicU64::new(self.calls_seen.load(Ordering::Acquire)),
             startup_probe: Mutex::new(self.startup_probe.lock().unwrap().clone()),
@@ -721,8 +750,9 @@ impl CallService {
         let weak = Arc::downgrade(self);
         let delay = self.incoming_ring_timeout;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let cancel = self.call_cancel_rx(call_id);
             runtime.spawn(async move {
-                tokio::time::sleep(delay).await;
+                if !sleep_or_cancelled(delay, cancel).await { return; }
                 let Some(service) = weak.upgrade() else { return; };
                 while service.is_answering(call_id) {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -747,6 +777,7 @@ impl CallService {
 
     fn cleanup_superseded(&self, entry: &super::CallEntry) {
         let Ok(call_id) = entry.call_id.parse::<u32>() else { return; };
+        self.cancel_call_timers(call_id);
         self.offers.lock().unwrap().remove(&call_id);
         self.incoming_raw.lock().unwrap().remove(&call_id);
         self.media_sessions.lock().unwrap().remove(&call_id);
@@ -764,6 +795,7 @@ impl CallService {
 
     fn finish(&self,call_id:u32,reason:&str)->Option<super::CallEntry> {
         let entry=self.store.end(call_id,reason,crate::auth::now())?;
+        self.cancel_call_timers(call_id);
         let final_media=self.media.as_ref().and_then(|m|m.snapshot(call_id));
         self.offers.lock().unwrap().remove(&call_id);self.incoming_raw.lock().unwrap().remove(&call_id);
         self.media_sessions.lock().unwrap().remove(&call_id);self.connected.lock().unwrap().remove(&call_id);
@@ -771,6 +803,42 @@ impl CallService {
         self.call_gains.lock().unwrap().remove(&call_id);self.pcm_rem.lock().unwrap().remove(&call_id);
         self.answered_results.lock().unwrap().remove(&call_id);
         if let Some(media)=&self.media {let _=media.stop(call_id);}
+        let final_counters = self
+            .media
+            .as_ref()
+            .and_then(|m| m.diagnostics(call_id))
+            .or_else(|| final_media.as_ref().map(|s| s.counters.clone()));
+        if let Some(c) = final_counters {
+            let has_video = c["video_mode"].is_string()
+                || c["video_tx"].as_u64().unwrap_or(0) > 0
+                || c["video_frames_tx"].as_u64().unwrap_or(0) > 0
+                || c["video_keyframes_tx"].as_u64().unwrap_or(0) > 0
+                || c["video_rtcp_blocks"].as_u64().unwrap_or(0) > 0
+                || c["video_rtcp_nack"].as_u64().unwrap_or(0) > 0
+                || c["video_rtcp_pli"].as_u64().unwrap_or(0) > 0;
+            if has_video {
+                let mode = c["video_mode"].as_str().unwrap_or("-");
+                let w = c["video_w"].as_u64().unwrap_or(0);
+                let h = c["video_h"].as_u64().unwrap_or(0);
+                let fps = c["video_fps"].as_u64().unwrap_or(0);
+                let kbps = c["video_kbps"].as_u64().map_or_else(|| "-".to_owned(), |k| k.to_string());
+                self.trace.note(
+                    call_id,
+                    "video_source",
+                    &format!(
+                        "mode={mode} w={w} h={h} fps={fps} kbps={kbps} video_tx={} video_frames_tx={} video_keyframes_tx={} rtcp_blocks={} rtcp_loss={} rtcp_nack={} rtcp_pli={} rtcp_jitter={}",
+                        c["video_tx"].as_u64().unwrap_or(0),
+                        c["video_frames_tx"].as_u64().unwrap_or(0),
+                        c["video_keyframes_tx"].as_u64().unwrap_or(0),
+                        c["video_rtcp_blocks"].as_u64().unwrap_or(0),
+                        c["video_rtcp_loss"].as_u64().unwrap_or(0),
+                        c["video_rtcp_nack"].as_u64().unwrap_or(0),
+                        c["video_rtcp_pli"].as_u64().unwrap_or(0),
+                        c["video_rtcp_jitter"].as_u64().unwrap_or(0),
+                    ),
+                );
+            }
+        }
         self.changed(&entry,"ended");
         if !self.chat.is_web_session() {
             if let Some(status)=logend_status(&entry) {
@@ -821,6 +889,7 @@ impl CallService {
                     let settings=self.call_devices(id,super::devices::defaults());
                     let (mic_gain,speaker_gain)=self.effective_gain(id,&settings);
                     call["media"]=json!({"srtp":if state.srtp_wired{"wired"}else{"not-wired"},"mic":state.mic,"speaker":state.speaker,"video":state.video,
+                        "video_viewers":state.video_viewers,
                         "gain":{"mic":mic_gain,"speaker":speaker_gain},"settling":false});
                     if let Some(token)=state.audio_token {call["media"]["audio_token"]=json!(token);}
                     if let Some(token)=state.video_token {call["media"]["video_token"]=json!(token);}
@@ -887,8 +956,9 @@ impl CallService {
         if enabled {
             let at=call.answered_at;
             let weak=Arc::downgrade(self);
+            let cancel=self.call_cancel_rx(id);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(delay_s)).await;
+                if !sleep_or_cancelled(Duration::from_secs(delay_s), cancel).await { return; }
                 let Some(service)=weak.upgrade() else{return;};
                 if service.store.find(id).is_some_and(|entry|entry.status=="answered"&&entry.answered_at==at) {
                     let settings=service.call_devices(id,Value::Null);
@@ -1168,8 +1238,9 @@ impl CallService {
     fn arm_ring_timeout(self: &Arc<Self>, call_id: u32) {
         let weak = Arc::downgrade(self);
         let delay=self.ring_timeout;
+        let cancel=self.call_cancel_rx(call_id);
         tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
+            if !sleep_or_cancelled(delay, cancel).await { return; }
             let Some(service) = weak.upgrade() else { return; };
             if service.store.find(call_id).is_none_or(|entry| entry.status != "sent") { return; }
             if let Some(entry) = service.finish(call_id, "ring_timeout") {
@@ -1925,7 +1996,7 @@ impl CallService {
     pub fn auto_media_devices(self:&Arc<Self>,call_id:u32) {
         let Some(call)=self.store.find(call_id).filter(|call|call.status=="answered") else{return;};
         let Some(mut settings)=self.device_options.lock().unwrap().get(&call_id).cloned()else{return;};
-        let has_camera = settings["camera_url"].as_str().is_some_and(|url|!matches!(url,""|"off"|"browser"));
+        let has_camera = super::devices::select_camera_url(&settings).is_some_and(|url| url != "browser");
         let auto_mic = settings["auto_mic"] != false;
         let has_audio = ["mic_url","speaker_url"].iter().any(|key| {
             let skip_mic = *key == "mic_url" && !auto_mic;
@@ -1941,11 +2012,12 @@ impl CallService {
             let camera=settings.clone();
             let at=call.answered_at;
             let weak=Arc::downgrade(self);
+            let cancel=self.call_cancel_rx(call_id);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if !sleep_or_cancelled(Duration::from_secs(2), cancel).await { return; }
                 let Some(service)=weak.upgrade() else{return;};
                 if service.store.find(call_id).is_some_and(|entry|entry.status=="answered"&&entry.answered_at==at)
-                    &&service.call_devices(call_id,Value::Null)["camera_url"]==camera["camera_url"] {
+                    &&super::devices::select_camera_url(&service.call_devices(call_id,Value::Null))==super::devices::select_camera_url(&camera) {
                     let res=service.control_media(call_id,"start","video",camera).await;
                     service.trace.note(call_id, "auto_answer_decision", &format!("rule=auto_video action=start_video ok={}", res.is_ok()));
                 }
@@ -1953,6 +2025,7 @@ impl CallService {
         }
         if !auto_mic {settings["mic_url"]=json!("");}
         settings["camera_url"]=json!(""); // Automatic device activation here is audio-only.
+        if let Some(obj)=settings.as_object_mut(){obj.remove("camera_sub_url");}
         if !["mic_url","speaker_url"].iter().any(|key|settings[*key].as_str().is_some_and(|s|!s.is_empty()&&s!="off")){
             self.trace.note(call_id, "auto_answer_decision", "rule=auto_media_devices action=skip");
             return;
@@ -2012,12 +2085,14 @@ impl CallService {
         if action=="stop"&&matches!(target,"video"|"both") {
             // A manual stop during the two-second automatic start delay cancels it.
             remembered["camera_url"]=json!("");
+            if let Some(obj)=remembered.as_object_mut(){obj.remove("camera_sub_url");}
         }
         self.remember_devices(call_id,remembered);
         let (mic_gain,speaker_gain)=self.effective_gain(call_id,&settings);
         let state=self.media.as_ref().and_then(|m|m.snapshot(call_id)).unwrap_or_else(||self.media_state.lock().unwrap().get(&call_id).cloned().unwrap_or_default());
         self.trace.note(call_id, "media_control", &format!("action={action} target={target} ok=true"));
         let mut resp=json!({"ok":true,"call_id":call_id,"mic":state.mic,"speaker":state.speaker,"video":state.video,
+            "video_viewers":state.video_viewers,
             "gain":{"mic":mic_gain,"speaker":speaker_gain}});
         if state.ffmpeg_missing {
             resp["ffmpeg_missing"]=json!(true);
@@ -2148,6 +2223,36 @@ impl CallService {
                         service.store.diagnostic(call_id, json!({"video_ffmpeg_missing": true}));
                         service.events.publish_for(&service.own, json!({"type":"call","at":crate::auth::now()}));
                     }
+                    MediaEvent::VideoSource {
+                        info,
+                        tx_packets,
+                        tx_frames,
+                        tx_keyframes,
+                        rtcp_blocks,
+                        rtcp_loss,
+                        rtcp_nack,
+                        rtcp_pli,
+                        rtcp_jitter,
+                    } => {
+                        let mode = if info.passthrough { "passthrough" } else { "transcode" };
+                        let kbps = info.kbps.map_or_else(|| "-".to_owned(), |k| k.to_string());
+                        service.trace.note(
+                            call_id,
+                            "video_source",
+                            &format!(
+                                "mode={mode} w={} h={} fps={} kbps={kbps} video_tx={tx_packets} video_frames_tx={tx_frames} video_keyframes_tx={tx_keyframes} rtcp_blocks={rtcp_blocks} rtcp_loss={rtcp_loss} rtcp_nack={rtcp_nack} rtcp_pli={rtcp_pli} rtcp_jitter={rtcp_jitter}",
+                                info.width, info.height, info.fps,
+                            ),
+                        );
+                    }
+                    MediaEvent::VideoDecode { on, viewers, reason } => {
+                        let mode = if on { "on" } else { "off" };
+                        service.trace.note(
+                            call_id,
+                            "video_decode",
+                            &format!("mode={mode} on={on} nguoi_xem={viewers} reason={reason}"),
+                        );
+                    }
                 }
             }
         });
@@ -2195,8 +2300,8 @@ impl CallService {
         self.active_call(Some(id))?;
         Some(jpeg)
     }
-    pub fn subscribe_video(&self,token:&str)->Option<tokio::sync::watch::Receiver<Option<super::media::VideoPicture>>>{self.media.as_ref()?.subscribe_video(token)}
-    pub fn subscribe_video_for_call(&self,requested:Option<u32>)->Result<tokio::sync::watch::Receiver<Option<super::media::VideoPicture>>,VideoViewError> {
+    pub fn subscribe_video(&self,token:&str)->Option<super::media::VideoViewer>{self.media.as_ref()?.subscribe_video(token)}
+    pub fn subscribe_video_for_call(&self,requested:Option<u32>)->Result<super::media::VideoViewer,VideoViewError> {
         let call=self.active_call(requested).ok_or(VideoViewError::NoLiveCall)?;
         let id:u32=call.call_id.parse().map_err(|_|VideoViewError::NoLiveCall)?;
         let media=self.media.as_ref().ok_or(VideoViewError::NoVideo)?;

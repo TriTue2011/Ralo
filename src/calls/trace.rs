@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -20,6 +20,12 @@ const MAX_BYTES: usize = 6 * 1024 * 1024;
 const KEEP_GOOD: usize = 3;
 const KEEP_BAD: usize = 30;
 const MAX_DETAIL_CHARS: usize = 768;
+/// Tổng dung lượng tối đa của các nhật ký cuộc gọi (không tính cuộc đang diễn ra): ngoài trần số tệp (KEEP_*) còn có trần byte.
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Nhật ký cuộc gọi quá tuổi này bị xóa (trừ cuộc đang diễn ra).
+const MAX_AGE: Duration = Duration::from_secs(30 * 86400);
+/// Tập call_id «đã ghi dòng audio/video đầu tiên» chỉ được phép phình tới ngưỡng này trước khi tỉa theo `started`.
+const MAX_LOGGED_IDS: usize = 64;
 
 struct TraceState {
     started: HashMap<u32, (Instant, bool)>,
@@ -34,6 +40,14 @@ pub struct CallTrace {
     keep: usize,
     keep_bad: usize,
     max: usize,
+    max_total: u64,
+}
+
+/// Tỉa các tập audio/video «đã ghi» (cuộc không bao giờ gửi sự kiện kết thúc sẽ để lại id mãi mãi): chỉ giữ id còn trong `started`.
+fn trim_logged(state: &mut TraceState) {
+    let started = &state.started;
+    if state.audio_in_logged.len() > MAX_LOGGED_IDS { state.audio_in_logged.retain(|id| started.contains_key(id)); }
+    if state.video_in_logged.len() > MAX_LOGGED_IDS { state.video_in_logged.retain(|id| started.contains_key(id)); }
 }
 
 impl CallTrace {
@@ -44,7 +58,7 @@ impl CallTrace {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(default)
         };
-        Self {
+        let this = Self {
             root: data_dir.join("calltrace"),
             state: Mutex::new(TraceState {
                 started: HashMap::new(),
@@ -55,7 +69,11 @@ impl CallTrace {
             keep: value("ZALO_PC_CALLTRACE_KEEP", KEEP_GOOD),
             keep_bad: value("ZALO_PC_CALLTRACE_KEEP_BAD", KEEP_BAD),
             max: value("ZALO_PC_CALLTRACE_MAX_KB", MAX_BYTES / 1024).min(MAX_BYTES / 1024) * 1024,
-        }
+            max_total: (value("ZALO_PC_CALLTRACE_TOTAL_MB", (MAX_TOTAL_BYTES / (1024 * 1024)) as usize) as u64).clamp(1, 1024) * 1024 * 1024,
+        };
+        // Dọn một lần lúc khởi động (trước đây chỉ dọn khi có cuộc gọi mới): tệp quá tuổi/quá trần/mồ côi/tạm sót không nằm lại vô hạn.
+        if this.keep > 0 { this.prune(&[]); }
+        this
     }
 
     #[cfg(test)]
@@ -71,6 +89,7 @@ impl CallTrace {
             keep,
             keep_bad,
             max,
+            max_total: MAX_TOTAL_BYTES,
         }
     }
 
@@ -157,6 +176,7 @@ impl CallTrace {
             guard
                 .started
                 .retain(|id, (_, done)| !*done || self.root.join(format!("{id}.log")).exists());
+            trim_logged(&mut guard);
         }
     }
 
@@ -224,6 +244,7 @@ impl CallTrace {
             guard
                 .started
                 .retain(|id, (_, done)| !*done || self.root.join(format!("{id}.log")).exists());
+            trim_logged(&mut guard);
         }
     }
 
@@ -325,28 +346,42 @@ impl CallTrace {
     }
 
     fn prune(&self, active: &[u32]) {
+        self.prune_at(active, SystemTime::now());
+    }
+
+    /// Dọn nhật ký cuộc gọi (trừ cuộc đang diễn ra `active`): theo số tệp (KEEP_GOOD/KEEP_BAD), theo tuổi (MAX_AGE), theo tổng byte (`max_total`,
+    /// giữ tệp mới nhất trước), xóa `.loi` mồ côi và tệp tạm `.zrs-*.tmp` sót. Chạy khi khởi động, khi mở nhật ký mới và khi cuộc gọi kết thúc.
+    fn prune_at(&self, active: &[u32], now: SystemTime) {
         let Ok(entries) = fs::read_dir(&self.root) else { return; };
-        let mut logs: Vec<_> = entries
-            .flatten()
-            .filter_map(|item| {
-                let path = item.path();
-                (path.extension().and_then(|e| e.to_str()) == Some("log")
-                    && path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(is_numeric_call_stem))
-                .then(|| {
-                    (
-                        path,
-                        item.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH),
-                    )
-                })
-            })
-            .collect();
+        let mut logs: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+        let mut loi_files: Vec<PathBuf> = Vec::new();
+        let mut stems: HashSet<String> = HashSet::new();
+        for item in entries.flatten() {
+            let path = item.path();
+            let Ok(meta) = item.metadata() else { continue; };
+            if !meta.is_file() { continue; }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else { continue; };
+            if !is_numeric_call_stem(&stem) { continue; }
+            let ext = path.extension().and_then(|e| e.to_str()).map(str::to_owned);
+            match ext.as_deref() {
+                Some("log") => {
+                    stems.insert(stem);
+                    logs.push((path, meta.modified().unwrap_or(UNIX_EPOCH), meta.len()));
+                }
+                Some("loi") => loi_files.push(path),
+                _ => {}
+            }
+        }
+        for loi in loi_files {
+            let orphan = loi.file_stem().and_then(|s| s.to_str()).is_some_and(|s| !stems.contains(s));
+            if orphan { let _ = fs::remove_file(&loi); }
+        }
+        let _ = storage::remove_stale_tmp(&self.root, storage::STALE_TMP);
         logs.sort_by(|a, b| b.1.cmp(&a.1));
-        let mut good = 0;
-        let mut bad = 0;
-        for (path, _) in logs {
+        let mut good: usize = 0;
+        let mut bad: usize = 0;
+        let mut kept_bytes: u64 = 0;
+        for (path, modified, len) in logs {
             if path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -355,16 +390,17 @@ impl CallTrace {
             {
                 continue;
             }
-            let is_bad = self
-                .root
-                .join(path.file_stem().unwrap())
-                .with_extension("loi")
-                .exists();
+            let is_bad = path.with_extension("loi").exists();
+            let limit = if is_bad { self.keep_bad } else { self.keep };
             let count = if is_bad { &mut bad } else { &mut good };
             *count += 1;
-            if *count > if is_bad { self.keep_bad } else { self.keep } {
+            let too_old = now.duration_since(modified).unwrap_or_default() > MAX_AGE;
+            let over_budget = kept_bytes > 0 && kept_bytes.saturating_add(len) > self.max_total;
+            if *count > limit || too_old || over_budget {
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(path.with_extension("loi"));
+            } else {
+                kept_bytes = kept_bytes.saturating_add(len);
             }
         }
     }
@@ -430,6 +466,8 @@ fn safe_stage(stage: &str) -> &'static str {
         "logendcall" => "logendcall",
         "video_signal" => "video_signal",
         "video_ffmpeg_missing" => "video_ffmpeg_missing",
+        "video_source" => "video_source",
+        "video_decode" => "video_decode",
         "auto_rule_eval" => "auto_rule_eval",
         "auto_answer_decision" => "auto_answer_decision",
         "outgoing_request" => "outgoing_request",
@@ -517,6 +555,9 @@ pub fn safe_reason(reason: &str) -> String {
         | "upgrade_video_unsupported"
         | "video_ffmpeg_missing"
         | "khong_tim_thay_ffmpeg"
+        | "nguoi_xem"
+        | "chup_mot_lan"
+        | "het_nguoi_xem"
         | "goi_dien_can_dang_nhap_pc"
         | "web_incoming_only"
         | "account_phai_la_chuoi"
@@ -714,6 +755,19 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "video_h"
                     | "ready_state"
                     | "frames_sent"
+                    | "w"
+                    | "h"
+                    | "fps"
+                    | "kbps"
+                    | "video_tx"
+                    | "video_frames_tx"
+                    | "video_keyframes_tx"
+                    | "rtcp_blocks"
+                    | "rtcp_loss"
+                    | "rtcp_nack"
+                    | "rtcp_pli"
+                    | "rtcp_jitter"
+                    | "nguoi_xem"
             ) {
                 let valid = v.len() <= 20
                     && v.bytes()
@@ -1031,6 +1085,71 @@ mod tests {
         assert!(trace.state.lock().unwrap().started.len() <= 2);
     }
 
+    fn set_age(path: &Path, secs: u64) {
+        fs::File::options().write(true).open(path).unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(secs)).unwrap();
+    }
+
+    /// Quá trần TỔNG byte ⇒ prune còn ≤ trần, tệp MỚI NHẤT còn lại, tệp cũ nhất bị xóa (kể cả `.loi` đi kèm).
+    #[test]
+    fn prune_keeps_total_bytes_under_cap_and_newest_files() {
+        let root = Fixture::new();
+        let mut trace = CallTrace::with_limits(&root.0, 100, 100, 65536);
+        trace.max_total = 3500;
+        let dir = root.0.join("calltrace");
+        storage::private_dir(&dir).unwrap();
+        for id in 1..=10u32 {
+            let path = dir.join(format!("{id}.log"));
+            fs::write(&path, vec![b'x'; 1000]).unwrap();
+            set_age(&path, 1000 - u64::from(id) * 10);
+        }
+        fs::write(dir.join("1.loi"), b"loi_cu\n").unwrap();
+        trace.prune(&[]);
+        let mut left: Vec<u32> = fs::read_dir(&dir).unwrap().flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("log"))
+            .filter_map(|e| e.path().file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok()))
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, vec![8, 9, 10], "trần 3500 B ⇒ giữ 3 tệp mới nhất");
+        let total: u64 = left.iter().map(|id| fs::metadata(dir.join(format!("{id}.log"))).unwrap().len()).sum();
+        assert!(total <= 3500);
+        assert!(!dir.join("1.loi").exists(), "1.log bị xóa ⇒ .loi mồ côi cũng đi");
+    }
+
+    /// Quá tuổi bị xóa (trừ cuộc đang diễn ra); `.loi` mồ côi và tệp tạm `.zrs-*.tmp` quá hạn bị dọn, tệp tạm mới thì giữ.
+    #[test]
+    fn prune_removes_old_orphan_loi_and_stale_tmp_but_spares_active() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 100, 100, 65536);
+        let dir = root.0.join("calltrace");
+        storage::private_dir(&dir).unwrap();
+        for name in ["3.log", "4.log", "5.log", "5.loi", "77.loi", ".zrs-old.tmp", ".zrs-new.tmp", "_chung.log"] {
+            fs::write(dir.join(name), b"x\n").unwrap();
+        }
+        set_age(&dir.join(".zrs-old.tmp"), 7200);
+        trace.prune(&[]);
+        assert!(!dir.join("77.loi").exists(), ".loi không có .log ⇒ mồ côi");
+        assert!(dir.join("5.log").exists() && dir.join("5.loi").exists());
+        assert!(!dir.join(".zrs-old.tmp").exists() && dir.join(".zrs-new.tmp").exists());
+        assert!(dir.join("_chung.log").exists(), "_chung do note_general tự xoay vòng, prune không đụng");
+        trace.prune_at(&[4], SystemTime::now() + Duration::from_secs(40 * 86400));
+        assert!(dir.join("4.log").exists(), "cuộc đang diễn ra không bị xóa dù quá tuổi");
+        assert!(!dir.join("3.log").exists() && !dir.join("5.log").exists() && !dir.join("5.loi").exists());
+    }
+
+    /// Tập audio/video «đã ghi» không phình vô hạn: vượt ngưỡng thì chỉ giữ id còn trong `started`.
+    #[test]
+    fn logged_id_sets_are_trimmed_to_started_calls() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 65536);
+        let mut st = trace.state.lock().unwrap();
+        for id in 1..=100u32 { st.audio_in_logged.insert(id); st.video_in_logged.insert(id); }
+        st.started.insert(5, (Instant::now(), false));
+        trim_logged(&mut st);
+        assert_eq!((st.audio_in_logged.len(), st.video_in_logged.len()), (1, 1));
+        assert!(st.audio_in_logged.contains(&5) && st.video_in_logged.contains(&5));
+    }
+
     #[test]
     fn append_respects_max_bytes_and_preserves_0600_mode() {
         let root = Fixture::new();
@@ -1329,5 +1448,67 @@ mod tests {
             body.contains("stage=video_ffmpeg_missing reason=khong_tim_thay_ffmpeg"),
             "missing expected calltrace line in:\n{body}"
         );
+    }
+
+    #[test]
+    fn video_source_stage_and_metrics_are_whitelisted_while_masking_secrets() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+        trace.note(
+            803,
+            "video_source",
+            "mode=passthrough w=1920 h=1080 fps=25 kbps=3400 video_tx=192 video_frames_tx=1 \
+             video_keyframes_tx=1 rtcp_blocks=2 rtcp_loss=5 rtcp_nack=3 rtcp_pli=1 rtcp_jitter=420 \
+             rtsp://user:pass@10.0.0.1/cam",
+        );
+        let body = trace.read("803").unwrap();
+        for expected in [
+            "stage=video_source",
+            "mode=passthrough",
+            "w=1920",
+            "h=1080",
+            "fps=25",
+            "kbps=3400",
+            "video_tx=192",
+            "video_frames_tx=1",
+            "video_keyframes_tx=1",
+            "rtcp_blocks=2",
+            "rtcp_loss=5",
+            "rtcp_nack=3",
+            "rtcp_pli=1",
+            "rtcp_jitter=420",
+            "<url>",
+        ] {
+            assert!(body.contains(expected), "missing `{expected}` in:\n{body}");
+        }
+        for secret in ["rtsp://", "user:pass", "10.0.0.1", "/cam"] {
+            assert!(!body.contains(secret), "leaked `{secret}` in:\n{body}");
+        }
+    }
+
+    #[test]
+    fn video_decode_stage_fields_and_reasons_are_whitelisted() {
+        assert_eq!(safe_stage("video_decode"), "video_decode");
+        assert_eq!(safe_reason("nguoi_xem"), "nguoi_xem");
+        assert_eq!(safe_reason("chup_mot_lan"), "chup_mot_lan");
+        assert_eq!(safe_reason("het_nguoi_xem"), "het_nguoi_xem");
+
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+        trace.note(803, "video_decode", "mode=on on=true nguoi_xem=2 reason=nguoi_xem");
+        trace.note(803, "video_decode", "mode=on on=true nguoi_xem=0 reason=chup_mot_lan");
+        trace.note(803, "video_decode", "mode=off on=false nguoi_xem=0 reason=het_nguoi_xem");
+
+        let body = trace.read("803").unwrap();
+        for expected in [
+            "stage=video_decode mode=on on=true nguoi_xem=2 reason=nguoi_xem",
+            "stage=video_decode mode=on on=true nguoi_xem=0 reason=chup_mot_lan",
+            "stage=video_decode mode=off on=false nguoi_xem=0 reason=het_nguoi_xem",
+        ] {
+            assert!(
+                body.contains(expected),
+                "missing expected calltrace line `{expected}` in:\n{body}"
+            );
+        }
     }
 }

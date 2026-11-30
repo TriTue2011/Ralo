@@ -261,7 +261,7 @@ function extractSlices() {
   const typeParamLine = appSrc.slice(typeParamStart, appSrc.indexOf("\n", typeParamStart) + 1);
 
   const reactStart = appSrc.indexOf("const msgRaw = (m) =>");
-  const reactEnd = appSrc.indexOf("setInterval(() => { if (S.cur && !document.hidden) loadReactions(); }, 4000);", reactStart);
+  const reactEnd = appSrc.indexOf("setInterval(noOverlap(() => { if (S.cur && !document.hidden) return loadReactions(); }), 4000);", reactStart);
 
   const badgeStart = appSrc.indexOf("function renderBadges()");
   const badgeEnd = appSrc.indexOf("\n}\n", badgeStart) + 3;

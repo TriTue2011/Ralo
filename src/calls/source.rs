@@ -110,15 +110,22 @@ fn prefer_reachable(ips: Vec<IpAddr>, have_v6: bool) -> Vec<IpAddr> {
     ips.into_iter().filter(|ip| ip.is_ipv4()).collect()
 }
 
+/// Dọn bảng DNS trước khi thêm `host`: bỏ mục hết hạn/mục chờ bị bỏ rơi; nếu vẫn đủ trần thì bỏ mục ĐÃ XONG cũ nhất (không xoá cả bảng).
+/// Mục đang chờ (còn bên giữ) không bị đụng nên số mục chỉ vượt trần đúng bằng số truy vấn đang bay.
+fn dns_make_room(map: &mut std::collections::HashMap<String, (std::time::Instant, DnsCell)>, host: &str, now: std::time::Instant) {
+    map.retain(|_, (at, cell)| (cell.get().is_none() && std::sync::Arc::strong_count(cell) > 1)
+        || (cell.get().is_some() && now.duration_since(*at) < DNS_TTL));
+    if map.len() >= DNS_MAX && !map.contains_key(host) {
+        let oldest = map.iter().filter(|(_, (_, cell))| cell.get().is_some()).min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest { map.remove(&oldest); }
+    }
+}
+
 async fn lookup_cached(host: &str) -> Option<Vec<IpAddr>> {
     let cell = {
         let mut map = DNS_CACHE.get_or_init(Default::default).lock().unwrap();
         let now = std::time::Instant::now();
-        map.retain(|_, (at, cell)| (cell.get().is_none() && std::sync::Arc::strong_count(cell) > 1)
-            || (cell.get().is_some() && now.duration_since(*at) < DNS_TTL));
-        if map.len() >= DNS_MAX && !map.contains_key(host) {
-            map.retain(|_, (_, cell)| cell.get().is_none() && std::sync::Arc::strong_count(cell) > 1);
-        }
+        dns_make_room(&mut map, host, now);
         map.entry(host.to_owned()).or_insert_with(|| (now, DnsCell::default())).1.clone()
     };
     let result = cell.get_or_init(|| async {
@@ -613,13 +620,16 @@ impl Input {
         self.spawn_io(args).map_err(|_| ())
     }
 
-    pub fn spawn_io(&mut self, args: Vec<String>) -> Result<Child, std::io::Error> {
-        let binary = super::video::ffmpeg_bin();
+    pub fn spawn_command(&mut self, binary: std::ffi::OsString, args: Vec<String>) -> Result<Child, std::io::Error> {
         let stdin = if let Some(file) = self.file.take() { Stdio::from(file) }
             else if self.http.is_some() || self.browser.is_some() { Stdio::piped() } else { Stdio::null() };
         Command::new(binary).args(args).env_remove("http_proxy").env_remove("https_proxy")
             .env_remove("HTTP_PROXY").env_remove("HTTPS_PROXY").stdin(stdin)
             .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()
+    }
+
+    pub fn spawn_io(&mut self, args: Vec<String>) -> Result<Child, std::io::Error> {
+        self.spawn_command(super::video::ffmpeg_bin(), args)
     }
 
     pub async fn feed(self, stdin: Option<ChildStdin>) -> Result<(), ()> {
@@ -1085,4 +1095,51 @@ mod tests {
         assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
+    // ---- Tài nguyên (B-cuocgoi): cache có trần + TTL; đạt trần thì bỏ mục cũ nhất ----
+    fn done_cell() -> DnsCell {
+        let cell = DnsCell::default();
+        let _ = cell.set(Some(vec![IpAddr::from([127, 0, 0, 1])]));
+        cell
+    }
+
+    #[test]
+    fn dns_make_room_drops_only_the_oldest_done_entry_at_the_cap_and_everything_after_ttl() {
+        let base = std::time::Instant::now();
+        let mut map = std::collections::HashMap::new();
+        for i in 0..DNS_MAX + 50 {
+            let at = base + Duration::from_millis(i as u64);
+            dns_make_room(&mut map, &format!("h{i}"), at);
+            map.insert(format!("h{i}"), (at, done_cell()));
+            assert!(map.len() <= DNS_MAX, "bảng DNS vượt trần {DNS_MAX}: {}", map.len());
+        }
+        assert_eq!(map.len(), DNS_MAX);
+        assert!(!map.contains_key("h0"), "mục cũ nhất bị bỏ");
+        assert!(map.contains_key(&format!("h{}", DNS_MAX + 49)), "mục mới nhất còn");
+        assert!(map.contains_key("h60"), "chỉ bỏ từng mục cũ, không xoá cả bảng");
+        dns_make_room(&mut map, "moi", base + DNS_TTL + Duration::from_secs(10));
+        assert!(map.is_empty(), "quá TTL ⇒ mọi mục đã xong bị dọn");
+    }
+
+    #[test]
+    fn dns_make_room_keeps_in_flight_lookups_and_drops_abandoned_ones() {
+        let base = std::time::Instant::now();
+        let mut map = std::collections::HashMap::new();
+        let holders: Vec<DnsCell> = (0..DNS_MAX).map(|_| DnsCell::default()).collect();
+        for (i, cell) in holders.iter().enumerate() { map.insert(format!("p{i}"), (base, cell.clone())); }
+        dns_make_room(&mut map, "moi", base);
+        assert_eq!(map.len(), DNS_MAX, "truy vấn đang bay (còn bên giữ) không bị xoá");
+        drop(holders);
+        dns_make_room(&mut map, "moi", base);
+        assert!(map.is_empty(), "truy vấn bị bỏ rơi (không còn bên giữ) bị dọn");
+    }
+
+    #[tokio::test]
+    async fn pinned_client_pool_never_exceeds_the_cap() {
+        let addrs = [SocketAddr::from(([127, 0, 0, 1], 9))];
+        for i in 0..CLIENT_POOL_MAX + 20 {
+            pinned_client(&format!("pool-{i}.invalid"), &addrs, Duration::from_secs(1)).unwrap();
+            let len = CLIENT_POOL.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()).len();
+            assert!(len <= CLIENT_POOL_MAX, "CLIENT_POOL vượt trần {CLIENT_POOL_MAX}: {len}");
+        }
+    }
 }

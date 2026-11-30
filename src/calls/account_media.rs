@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 
-use super::media::{CallRole, MediaCommand, MediaError, MediaEvent, MediaOptions, MediaState, MediaTransport, RelayEndpoint, RelayInfo, VideoPicture};
+use super::media::{CallRole, MediaCommand, MediaError, MediaEvent, MediaOptions, MediaState, MediaTransport, RelayEndpoint, RelayInfo, VideoPicture, VideoViewer};
 
 /// Each receive generation gets its own view of the process-wide UDP transport.
 /// An upstream call ID is scoped to its account and may collide with another one.
@@ -105,7 +105,7 @@ impl MediaTransport for AccountMedia {
         self.with(call, |media| media.video_snapshot(call)).flatten()
     }
 
-    fn subscribe_video(&self, token: &str) -> Option<watch::Receiver<Option<VideoPicture>>> {
+    fn subscribe_video(&self, token: &str) -> Option<VideoViewer> {
         let owned = self.owned.lock().unwrap();
         owned.as_ref()?;
         self.transport.subscribe_video(token)

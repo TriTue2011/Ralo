@@ -879,8 +879,8 @@ async fn mjpeg_view_waits_for_fresh_frame_when_cached_picture_is_stale() {
             self.events.lock().unwrap().take();
             Ok(())
         }
-        fn subscribe_video(&self, token: &str) -> Option<tokio::sync::watch::Receiver<Option<VideoPicture>>> {
-            (token == self.token).then(|| self.tx.subscribe())
+        fn subscribe_video(&self, token: &str) -> Option<crate::calls::media::VideoViewer> {
+            (token == self.token).then(|| crate::calls::media::VideoViewer::standalone(self.tx.subscribe()))
         }
     }
 
@@ -1343,5 +1343,269 @@ async fn web_session_rejects_call_routes_with_409_and_incoming_sends_zero_voicec
 
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(any_voice_signals.load(Ordering::Relaxed), 0);
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_status_reports_live_video_viewers_and_drop_guard_decrements_on_disconnect() {
+    use crate::calls::{MediaTransport, udp::{UdpConfig, UdpMedia}};
+    use axum::extract::ConnectInfo;
+    use futures_util::StreamExt;
+    use std::net::SocketAddr;
+
+    let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let address = relay.local_addr().unwrap().to_string();
+    let vectors: Value = serde_json::from_str(include_str!("../../tests/contract/m4b-vectors.json")).unwrap();
+    let allocation = json!({
+        "sessId": vectors["token"],
+        "fromId": 0x11111111u32,
+        "toId": 0x22222222u32,
+        "servers": [{"rtpaddr": address, "rtcpaddr": address}],
+    });
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route(
+                "/api/voicecall/requestcall",
+                get(move || {
+                    let allocation = allocation.clone();
+                    async move { Json(call_envelope(allocation)) }
+                }),
+            )
+            .route("/api/voicecall/{*path}", get(|| async { Json(call_envelope(json!({"ok": true}))) })),
+    )
+    .await;
+    let root = Fixture::new();
+    session(&root);
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true,
+        probe_delay: Duration::from_millis(5),
+        ..Default::default()
+    }));
+    let app = super::router_with_call_transport(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(server.addr),
+        Some(media.clone()),
+    );
+    let cookie = login_ok(&app).await;
+
+    let (req_code, _, requested) = send(
+        &app,
+        "POST",
+        "/api/call/request",
+        &cookie,
+        r#"{"callee_id":"synthetic-peer","srtp":"off"}"#,
+    )
+    .await;
+    assert_eq!(req_code, 200, "{requested}");
+    let id = requested["call_id"].as_u64().unwrap() as u32;
+
+    let mut buf = [0; 4096];
+    let (init, client) = loop {
+        let (n, addr) = relay.recv_from(&mut buf).unwrap();
+        if n > 31 && buf[..2] == [1, 0x7e] {
+            break (buf[..n].to_vec(), addr);
+        }
+    };
+    let tail = b"127.0.0.1|9999";
+    let mut reply = vec![0; 35];
+    reply[..2].copy_from_slice(&[2, 0x7e]);
+    reply[10..14].copy_from_slice(&init[10..14]);
+    reply[18..20].copy_from_slice(&init[18..20]);
+    reply[20] = 2;
+    reply[25..29].copy_from_slice(&init[21..25]);
+    reply[29..33].copy_from_slice(&[7; 4]);
+    reply[33..35].copy_from_slice(&(tail.len() as u16).to_le_bytes());
+    reply.extend(tail);
+    relay.send_to(&reply, client).unwrap();
+
+    let frames = crate::calls::video::synthetic_frames();
+    let mut seq = 1u16;
+    for (i, frame) in frames.iter().enumerate() {
+        let chunks: Vec<_> = frame.chunks(700).collect();
+        for (j, chunk) in chunks.iter().enumerate() {
+            let mut payload = if chunks.len() == 1 {
+                Vec::new()
+            } else {
+                vec![0x1c, if j == 0 { 0x80 } else if j + 1 == chunks.len() { 0x40 } else { 0 }]
+            };
+            payload.extend_from_slice(chunk);
+            let mut packet = vec![14, 0x80, (if i == 0 { 98 } else { 97 }) | if j + 1 == chunks.len() { 128 } else { 0 }];
+            packet.extend(seq.to_be_bytes());
+            packet.extend(((i as u32 + 1) * 18000).to_be_bytes());
+            packet.extend(0x22222222u32.to_be_bytes());
+            packet.extend(payload);
+            relay.send_to(&packet, client).unwrap();
+            seq = seq.wrapping_add(1);
+        }
+        tokio::time::sleep(Duration::from_millis(240)).await;
+    }
+
+    until_call(|| {
+        media.snapshot(id).is_some_and(|s| {
+            s.peer_video
+                .as_ref()
+                .is_some_and(|pv| pv["frames"].as_u64().unwrap_or(0) >= 4)
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(media.video_decoder_stats(id), Some((0, 0)));
+
+    let (status_code, _, status_body) = send(
+        &app,
+        "POST",
+        "/api/call/media",
+        &cookie,
+        json!({"call_id": id, "action": "status"}).to_string(),
+    )
+    .await;
+    assert_eq!(status_code, 200, "{status_body}");
+    assert_eq!(status_body["video_viewers"], 0, "{status_body}");
+
+    let (calls_code, _, calls_body) = send(&app, "GET", "/api/calls", &cookie, "").await;
+    assert_eq!(calls_code, 200, "{calls_body}");
+    assert_eq!(calls_body["active"]["media"]["video_viewers"], 0, "{calls_body}");
+    let token = calls_body["active"]["media"]["video_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let raw_send = |method: &'static str, path: String, cookie_hdr: String| {
+        let app = app.clone();
+        async move {
+            let mut req = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(header::COOKIE, cookie_hdr)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+            app.oneshot(req).await.unwrap()
+        }
+    };
+
+    let resp1 = raw_send("GET", format!("/api/call/video/view?call_id={id}"), cookie.clone()).await;
+    assert_eq!(resp1.status(), 200);
+    assert_eq!(
+        resp1.headers()[header::CONTENT_TYPE],
+        "multipart/x-mixed-replace;boundary=frame"
+    );
+    let mut stream1 = resp1.into_body().into_data_stream();
+    let first1 = tokio::time::timeout(Duration::from_secs(5), stream1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(first1.starts_with(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length:"));
+    assert!(first1.windows(2).any(|p| p == [0xff, 0xd8]));
+
+    let (code, _, st1) = send(
+        &app,
+        "POST",
+        "/api/call/media",
+        &cookie,
+        json!({"call_id": id, "action": "status"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{st1}");
+    assert_eq!(st1["video_viewers"], 1, "{st1}");
+    let (code, _, calls1) = send(&app, "GET", "/api/calls", &cookie, "").await;
+    assert_eq!(code, 200, "{calls1}");
+    assert_eq!(calls1["active"]["media"]["video_viewers"], 1, "{calls1}");
+
+    let view_token_path = format!("/api/call/video/view?token={token}");
+    let resp2 = raw_send("GET", view_token_path.clone(), String::new()).await;
+    assert_eq!(resp2.status(), 200);
+    let mut stream2 = resp2.into_body().into_data_stream();
+    let first2 = tokio::time::timeout(Duration::from_secs(2), stream2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(first2.windows(2).any(|p| p == [0xff, 0xd8]));
+
+    let (code, _, st2) = send(
+        &app,
+        "POST",
+        "/api/call/media",
+        &cookie,
+        json!({"call_id": id, "action": "status"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{st2}");
+    assert_eq!(st2["video_viewers"], 2, "{st2}");
+
+    assert_eq!(
+        send(&app, "GET", &format!("/api/call/video/view?call_id={id}"), &cookie, "")
+            .await
+            .0,
+        429
+    );
+    assert_eq!(send(&app, "GET", &view_token_path, "", "").await.0, 404);
+
+    drop(stream1);
+    let (code, _, st_after_1) = send(
+        &app,
+        "POST",
+        "/api/call/media",
+        &cookie,
+        json!({"call_id": id, "action": "status"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{st_after_1}");
+    assert_eq!(st_after_1["video_viewers"], 1, "{st_after_1}");
+
+    drop(stream2);
+    let (code, _, st_after_2) = send(
+        &app,
+        "POST",
+        "/api/call/media",
+        &cookie,
+        json!({"call_id": id, "action": "status"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{st_after_2}");
+    assert_eq!(st_after_2["video_viewers"], 0, "{st_after_2}");
+
+    until_call(|| media.video_decoder_stats(id).is_some_and(|(active, _)| active == 0)).await;
+
+    let trace = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let resp = raw_send("GET", format!("/api/calltrace/{id}"), cookie.clone()).await;
+            if resp.status() == 200 {
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                if text.contains("stage=video_decode mode=on on=true nguoi_xem=1 reason=nguoi_xem")
+                    && text.contains("stage=video_decode mode=off on=false nguoi_xem=0 reason=het_nguoi_xem")
+                {
+                    break text;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("missing expected video_decode lines in calltrace");
+    assert!(
+        trace.contains("stage=video_decode mode=on on=true nguoi_xem=1 reason=nguoi_xem"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("stage=video_decode mode=off on=false nguoi_xem=0 reason=het_nguoi_xem"),
+        "{trace}"
+    );
+
+    let (end_code, _, end_body) = send(
+        &app,
+        "POST",
+        "/api/call/end",
+        &cookie,
+        json!({"call_id": id}).to_string(),
+    )
+    .await;
+    assert_eq!(end_code, 200, "{end_body}");
+    assert_eq!(end_body["ended_call_id"], id);
     send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
 }
