@@ -43,6 +43,9 @@ permissions:
 
 env:
   MACOSX_DEPLOYMENT_TARGET: "12.0"
+  FFMPEG_VERSION: "7.1.1"
+  FFMPEG_SHA256: "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
+  FFMPEG_CONFIG_REV: "lgpl-vt-v1"
   # CMake 4 (macos-latest) bỏ tương thích cmake_minimum_required < 3.5 — Opus trong audiopus_sys 0.2.2 (27/11).
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
@@ -101,6 +104,138 @@ jobs:
         with:
           cache-on-failure: true
 
+      - name: Cache ffmpeg LGPL universal
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: dist/universal/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ env.FFMPEG_VERSION }}-${{ env.FFMPEG_SHA256 }}-${{ env.FFMPEG_CONFIG_REV }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}
+
+      - name: Dựng ffmpeg LGPL tối thiểu universal (arm64 + x86_64)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v nasm >/dev/null 2>&1; then
+            brew install nasm
+          fi
+          nasm --version
+
+          WORK="$RUNNER_TEMP/ffmpeg-build"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          TARBALL="$WORK/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          curl -fsSL --retry 3 "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o "$TARBALL"
+          echo "${FFMPEG_SHA256}  ${TARBALL}" | shasum -a 256 -c -
+          tar -xf "$TARBALL" -C "$WORK"
+
+          SRC="$WORK/ffmpeg-${FFMPEG_VERSION}"
+          COMMON_FLAGS=(
+            --prefix=/
+            --disable-everything
+            --disable-autodetect
+            --disable-shared
+            --enable-static
+            --disable-programs
+            --enable-ffmpeg
+            --disable-doc
+            --disable-network
+            --disable-debug
+            --enable-stripping
+            --enable-pthreads
+            --enable-videotoolbox
+            --enable-encoder=h264_videotoolbox
+            --enable-encoder=mjpeg
+            --enable-encoder=pcm_s16le
+            --enable-encoder=aac
+            --enable-decoder=h264
+            --enable-decoder=hevc
+            --enable-decoder=mjpeg
+            --enable-decoder=rawvideo
+            --enable-decoder=pcm_s16le
+            --enable-decoder=pcm_u8
+            --enable-decoder=pcm_mulaw
+            --enable-decoder=pcm_alaw
+            --enable-decoder=aac
+            --enable-decoder=mp3
+            --enable-decoder=opus
+            --enable-decoder=vorbis
+            --enable-decoder=flac
+            --enable-parser=h264
+            --enable-parser=hevc
+            --enable-parser=mjpeg
+            --enable-parser=aac
+            --enable-parser=mpegaudio
+            --enable-parser=opus
+            --enable-bsf=h264_metadata
+            --enable-bsf=extract_extradata
+            --enable-bsf=dump_extra
+            --enable-demuxer=image2pipe
+            --enable-demuxer=mjpeg
+            --enable-demuxer=h264
+            --enable-demuxer=hevc
+            --enable-demuxer=rawvideo
+            --enable-demuxer=wav
+            --enable-demuxer=aac
+            --enable-demuxer=mp3
+            --enable-demuxer=ogg
+            --enable-demuxer=flac
+            --enable-demuxer=mov
+            --enable-demuxer=matroska
+            --enable-muxer=image2pipe
+            --enable-muxer=mjpeg
+            --enable-muxer=h264
+            --enable-muxer=rawvideo
+            --enable-muxer=s16le
+            --enable-muxer=adts
+            --enable-muxer=null
+            --enable-protocol=pipe
+            --enable-protocol=file
+            --enable-indev=lavfi
+            --enable-filter=buffer
+            --enable-filter=abuffer
+            --enable-filter=buffersink
+            --enable-filter=abuffersink
+            --enable-filter=format
+            --enable-filter=aformat
+            --enable-filter=null
+            --enable-filter=anull
+            --enable-filter=scale
+            --enable-filter=pad
+            --enable-filter=fps
+            --enable-filter=select
+            --enable-filter=aresample
+            --enable-filter=testsrc
+            --enable-filter=testsrc2
+          )
+
+          NCPU="$(sysctl -n hw.ncpu)"
+          for ARCH in arm64 x86_64; do
+            BUILD_DIR="$WORK/build-${ARCH}"
+            mkdir -p "$BUILD_DIR"
+            (
+              cd "$BUILD_DIR"
+              "../ffmpeg-${FFMPEG_VERSION}/configure" \
+                "${COMMON_FLAGS[@]}" \
+                --enable-cross-compile \
+                --arch="$ARCH" \
+                --target-os=darwin \
+                --cc="clang -arch ${ARCH}" \
+                --cxx="clang++ -arch ${ARCH}" \
+                --extra-cflags="-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET} -ffile-prefix-map=${SRC}=." \
+                --extra-ldflags="-arch ${ARCH} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+              make -j"$NCPU" ffmpeg
+              strip -x ffmpeg
+            )
+          done
+
+          mkdir -p dist/universal
+          lipo -create \
+            "$WORK/build-arm64/ffmpeg" \
+            "$WORK/build-x86_64/ffmpeg" \
+            -output dist/universal/ffmpeg
+          chmod 0755 dist/universal/ffmpeg
+          rm -rf "$WORK"
+
       - name: Dựng aarch64-apple-darwin
         env:
           CMAKE_OSX_ARCHITECTURES: arm64
@@ -141,7 +276,7 @@ jobs:
       - name: Kiểm kiến trúc, liên kết động, dấu vết đường dẫn và chạy thử
         run: |
           set -euo pipefail
-          for BIN in dist/universal/zalo-rs dist/universal/zalo-rs-macos; do
+          for BIN in dist/universal/zalo-rs dist/universal/zalo-rs-macos dist/universal/ffmpeg; do
             ARCHS="$(lipo -archs "$BIN")"
             echo "$BIN lipo -archs: $ARCHS"
             echo "$ARCHS" | grep -q "x86_64"
@@ -158,6 +293,44 @@ jobs:
             echo "$BIN strings /opt/ hits: $OPT_HITS"
             test "$OPT_HITS" -eq 0
           done
+
+          FFMPEG_VER_OUT="$(./dist/universal/ffmpeg -version)"
+          echo "$FFMPEG_VER_OUT"
+          if echo "$FFMPEG_VER_OUT" | grep -qE -- '--enable-gpl|--enable-nonfree|--enable-version3'; then
+            echo "::error::ffmpeg chứa cờ cấu hình không tương thích LGPL"
+            exit 1
+          fi
+          if ./dist/universal/ffmpeg -hide_banner -encoders | grep -q "libx264"; then
+            echo "::error::ffmpeg không được phép chứa libx264"
+            exit 1
+          fi
+          ./dist/universal/ffmpeg -hide_banner -encoders | grep -q "h264_videotoolbox"
+
+          VT_OUT="$RUNNER_TEMP/vt-smoke.h264"
+          JPG_OUT="$RUNNER_TEMP/vt-smoke.jpg"
+          rm -f "$VT_OUT" "$JPG_OUT"
+          set +e
+          VT_ERR="$(./dist/universal/ffmpeg -hide_banner -loglevel error \
+            -f lavfi -i testsrc=size=160x120:rate=5 -frames:v 4 \
+            -vf format=yuv420p -c:v h264_videotoolbox \
+            -allow_sw 1 -realtime 1 -profile:v baseline -level 3.1 \
+            -b:v 300k -g 5 -bf 0 -bsf:v h264_metadata=aud=insert \
+            -f h264 "$VT_OUT" 2>&1)"
+          VT_RC=$?
+          set -e
+          if [ "$VT_RC" -eq 0 ] && [ -s "$VT_OUT" ]; then
+            VT_BYTES="$(wc -c < "$VT_OUT" | tr -d ' ')"
+            echo "h264_videotoolbox encode OK: ${VT_BYTES} bytes"
+            ./dist/universal/ffmpeg -hide_banner -loglevel error \
+              -f h264 -i pipe:0 -frames:v 1 -f image2pipe -c:v mjpeg pipe:1 \
+              < "$VT_OUT" > "$JPG_OUT"
+            test -s "$JPG_OUT"
+            JPG_BYTES="$(wc -c < "$JPG_OUT" | tr -d ' ')"
+            echo "h264 -> mjpeg pipe round-trip OK: ${JPG_BYTES} bytes"
+          else
+            echo "::notice::Runner CI không chạy được h264_videotoolbox (rc=${VT_RC}${VT_ERR:+, err=${VT_ERR}}); chấp nhận kiểm tra sự có mặt của h264_videotoolbox trong -encoders."
+          fi
+          rm -f "$VT_OUT" "$JPG_OUT"
 
           set +e
           ./dist/universal/zalo-rs >/dev/null 2>&1
@@ -209,6 +382,9 @@ jobs:
           cp dist/universal/zalo-rs-macos "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
           chmod 0755 "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
 
+          cp dist/universal/ffmpeg "$APP_BUNDLE/Contents/MacOS/ffmpeg"
+          chmod 0755 "$APP_BUNDLE/Contents/MacOS/ffmpeg"
+
           # Cập nhật Info.plist và chèn phiên bản thực
           sed "s/0.1.0/${VER}/g" deploy/macos/Info.plist > "$APP_BUNDLE/Contents/Info.plist"
 
@@ -241,6 +417,10 @@ jobs:
 
             codesign --force --options runtime --timestamp \
               --entitlements deploy/macos/entitlements.plist \
+              --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE/Contents/MacOS/ffmpeg"
+
+            codesign --force --options runtime --timestamp \
+              --entitlements deploy/macos/entitlements.plist \
               --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
 
             codesign --force --options runtime --timestamp \
@@ -251,10 +431,12 @@ jobs:
               --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/zalo-rs"
           else
             # Ký ad-hoc để Gatekeeper không báo file hỏng
+            codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/ffmpeg"
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE"
             codesign --force --sign - "$STAGE/zalo-rs"
           fi
+          codesign --verify --deep --strict "$APP_BUNDLE"
 
           # 5. Đóng gói tar.gz
           tar -C dist/stage -czf "dist/${NAME}.tar.gz" "$NAME"

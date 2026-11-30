@@ -73,6 +73,30 @@ fn mime_for_name(name: &str) -> Option<&'static str> {
     })
 }
 
+fn canonical_media_mime<'a>(mime: &'a str, data: &[u8]) -> &'a str {
+    if mime == "image/svg+xml" {
+        return mime;
+    }
+    if mime.starts_with("image/") {
+        if let Some(fmt) = image_size::format(data) {
+            return match fmt {
+                "jpg" => "image/jpeg",
+                "png" => "image/png",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                "bmp" => "image/bmp",
+                _ => mime,
+            };
+        }
+        return match mime {
+            "image/jpg" | "image/pjpeg" => "image/jpeg",
+            "image/x-png" => "image/png",
+            _ => mime,
+        };
+    }
+    mime
+}
+
 fn range(header: Option<&HeaderValue>, size: usize) -> Result<Option<(usize,usize)>, ()> {
     let Some(spec) = header.and_then(|v| v.to_str().ok()).map(str::trim)
         .and_then(|s| s.split_once('=')).filter(|(unit, values)| unit.eq_ignore_ascii_case("bytes") && !values.contains(','))
@@ -153,6 +177,7 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
     if use_local {
         if let Some(data) = local(&receive, file.clone()).await {
             let mime = mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" });
+            let mime = canonical_media_mime(mime, &data);
             if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
                 return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong phai anh/video/am thanh");
             }
@@ -190,14 +215,15 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
             .into_iter().flatten().collect::<HeaderMap>()).into_response();
     }
     let upstream = fetched.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let mime = upstream.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let mime = if matches!(mime.as_str(), "" | "application/octet-stream" | "binary/octet-stream") {
+    let raw_mime = upstream.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = if matches!(raw_mime.as_str(), "" | "application/octet-stream" | "binary/octet-stream") {
         if want_thumb && file.has_thumb() {
             "image/jpeg"
         } else {
             mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" })
         }
-    } else { &mime };
+    } else { raw_mime.as_str() };
+    let mime = canonical_media_mime(mime, &fetched.data);
     if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong phai anh/video/am thanh");
     }
@@ -848,5 +874,16 @@ mod tests {
         assert_eq!(code, 429);
         assert_eq!(headers[header::RETRY_AFTER], "2");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
+    fn canonical_media_mime_normalizes_nonstandard_image_jpg_for_webkit() {
+        assert_eq!(canonical_media_mime("image/jpg", b"\xff\xd8\xff\xe0JFIF"), "image/jpeg");
+        assert_eq!(canonical_media_mime("image/jpg", b""), "image/jpeg");
+        assert_eq!(canonical_media_mime("image/pjpeg", b""), "image/jpeg");
+        assert_eq!(canonical_media_mime("image/x-png", b""), "image/png");
+        assert_eq!(canonical_media_mime("image/jpg", b"RIFF\0\0\0\0WEBP"), "image/webp");
+        assert_eq!(canonical_media_mime("image/svg+xml", b"<svg/>"), "image/svg+xml");
+        assert_eq!(canonical_media_mime("video/mp4", b"ftyp"), "video/mp4");
     }
 }

@@ -825,6 +825,10 @@ impl CallService {
                     if let Some(token)=state.audio_token {call["media"]["audio_token"]=json!(token);}
                     if let Some(token)=state.video_token {call["media"]["video_token"]=json!(token);}
                     if let Some(video)=state.peer_video {call["media"]["peer_video"]=video;}
+                    if state.ffmpeg_missing {
+                        call["media"]["ffmpeg_missing"]=json!(true);
+                        call["media"]["video_error"]=json!("video_ffmpeg_missing");
+                    }
                     if state.counters.is_object(){call["media"]["counters"]=state.counters;}
                 }
             }
@@ -2013,8 +2017,13 @@ impl CallService {
         let (mic_gain,speaker_gain)=self.effective_gain(call_id,&settings);
         let state=self.media.as_ref().and_then(|m|m.snapshot(call_id)).unwrap_or_else(||self.media_state.lock().unwrap().get(&call_id).cloned().unwrap_or_default());
         self.trace.note(call_id, "media_control", &format!("action={action} target={target} ok=true"));
-        Ok(json!({"ok":true,"call_id":call_id,"mic":state.mic,"speaker":state.speaker,"video":state.video,
-            "gain":{"mic":mic_gain,"speaker":speaker_gain}}))
+        let mut resp=json!({"ok":true,"call_id":call_id,"mic":state.mic,"speaker":state.speaker,"video":state.video,
+            "gain":{"mic":mic_gain,"speaker":speaker_gain}});
+        if state.ffmpeg_missing {
+            resp["ffmpeg_missing"]=json!(true);
+            resp["video_error"]=json!("video_ffmpeg_missing");
+        }
+        Ok(resp)
     }
 
     pub fn media_start(self: &Arc<Self>, call_id: u32) -> Result<(), CallServiceError> {
@@ -2133,6 +2142,11 @@ impl CallService {
                                     "isOnCam":u8::from(enabled),"isOnMic":-1,"data":""})).await;
                             });
                         }
+                    }
+                    MediaEvent::VideoFfmpegMissing => {
+                        service.trace.note(call_id, "video_ffmpeg_missing", "reason=khong_tim_thay_ffmpeg");
+                        service.store.diagnostic(call_id, json!({"video_ffmpeg_missing": true}));
+                        service.events.publish_for(&service.own, json!({"type":"call","at":crate::auth::now()}));
                     }
                 }
             }

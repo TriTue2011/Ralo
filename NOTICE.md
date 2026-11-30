@@ -15,6 +15,35 @@ Phần giao thức đăng nhập QR Zalo Web (`id.zalo.me`) trong `src/zalo/qr_l
 bản quyền (c) 2024 - 2025 RFS-ADRENO, truong9c2208, JustKemForFun, giấy phép **MIT**.
 Mã được viết lại độc lập bằng Rust và không sao chép nguyên văn tệp JS vào kho.
 
+## FFmpeg (LGPL-2.1, đóng gói trong bản phát hành macOS)
+Bản phát hành macOS (`Ralo.app`) đi kèm nhị phân universal (`arm64` + `x86_64`) của **FFmpeg 7.1.1** tại `Ralo.app/Contents/MacOS/ffmpeg`.
+
+- **Tên & phiên bản**: `FFmpeg 7.1.1`
+- **Giấy phép**: **LGPL-2.1-or-later** (tuyệt đối không bật `--enable-gpl`, `--enable-nonfree`, `--enable-version3`, hay `libx264`).
+- **Mã nguồn chính thức**:
+  - URL: `https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz`
+  - SHA-256: `733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1`
+- **Cấu hình dựng** (khớp với `.github/workflows/macos.yml`, dựng out-of-tree bằng `../ffmpeg-7.1.1/configure` cho `arm64` và `x86_64` với `--enable-cross-compile --target-os=darwin`, `MACOSX_DEPLOYMENT_TARGET=12.0`, `-ffile-prefix-map` rồi ghép `lipo`):
+  ```text
+  --prefix=/
+  --disable-everything
+  --disable-autodetect
+  --disable-shared --enable-static
+  --disable-programs --enable-ffmpeg
+  --disable-doc --disable-network --disable-debug --enable-stripping
+  --enable-pthreads --enable-videotoolbox
+  --enable-encoder=h264_videotoolbox --enable-encoder=mjpeg --enable-encoder=pcm_s16le --enable-encoder=aac
+  --enable-decoder=h264 --enable-decoder=hevc --enable-decoder=mjpeg --enable-decoder=rawvideo --enable-decoder=pcm_s16le --enable-decoder=pcm_u8 --enable-decoder=pcm_mulaw --enable-decoder=pcm_alaw --enable-decoder=aac --enable-decoder=mp3 --enable-decoder=opus --enable-decoder=vorbis --enable-decoder=flac
+  --enable-parser=h264 --enable-parser=hevc --enable-parser=mjpeg --enable-parser=aac --enable-parser=mpegaudio --enable-parser=opus
+  --enable-bsf=h264_metadata --enable-bsf=extract_extradata --enable-bsf=dump_extra
+  --enable-demuxer=image2pipe --enable-demuxer=mjpeg --enable-demuxer=h264 --enable-demuxer=hevc --enable-demuxer=rawvideo --enable-demuxer=wav --enable-demuxer=aac --enable-demuxer=mp3 --enable-demuxer=ogg --enable-demuxer=flac --enable-demuxer=mov --enable-demuxer=matroska
+  --enable-muxer=image2pipe --enable-muxer=mjpeg --enable-muxer=h264 --enable-muxer=rawvideo --enable-muxer=s16le --enable-muxer=adts --enable-muxer=null
+  --enable-protocol=pipe --enable-protocol=file
+  --enable-indev=lavfi
+  --enable-filter=buffer --enable-filter=abuffer --enable-filter=buffersink --enable-filter=abuffersink --enable-filter=format --enable-filter=aformat --enable-filter=null --enable-filter=anull --enable-filter=scale --enable-filter=pad --enable-filter=fps --enable-filter=select --enable-filter=aresample --enable-filter=testsrc --enable-filter=testsrc2
+  ```
+- **Quyền thay thế của người dùng**: Theo các điều khoản của LGPL-2.1, người dùng có quyền tự do thay thế nhị phân FFmpeg đi kèm bằng bản dựng FFmpeg tương thích của riêng mình bằng cách thay tệp `Ralo.app/Contents/MacOS/ffmpeg` (và ký lại ad-hoc nếu cần trên macOS) hoặc chỉ định đường dẫn qua biến môi trường `FFMPEG_BIN`.
+
 ## Không phát tán lại
 - Mã JavaScript tải từ máy chủ Zalo và blob WebAssembly của ứng dụng Zalo PC (`libzproto_wasm_bg.*.wasm`) **không** nằm trong kho này
   và không được phép đóng gói lại; giấy phép của ctdozlite chỉ áp dụng cho mã Rust của dự án đó.

@@ -150,7 +150,7 @@ struct Shared {
     mic_gain:Mutex<f64>, speaker_gain:Mutex<f64>,
     mic_gain_set:Mutex<bool>, speaker_gain_set:Mutex<bool>,
     camera:Mutex<Option<bool>>,peer_camera:Mutex<Option<bool>>,
-    pictures:Arc<video::Pictures>,video_token:String,keyframe:AtomicBool,
+    pictures:Arc<video::Pictures>,video_token:String,keyframe:AtomicBool,ffmpeg_missing:AtomicBool,
 }
 struct Session {id:u32,shared:Arc<Shared>, worker:thread::JoinHandle<()>}
 pub struct UdpMedia {config:UdpConfig, session:Mutex<Option<Session>>, last_diag:Mutex<Option<(u32, serde_json::Value)>>}
@@ -178,7 +178,9 @@ impl UdpMedia {
             speaker["mic_suppressed_delayed"]=json!(gate.delayed);
             speaker["mic_passed_double"]=json!(gate.passed_double);
         }}
-        state.audio_token=Some(s.token.clone());state.counters=stats_to_counters(&stats);state.video_token=Some(s.video_token.clone());state
+        state.audio_token=Some(s.token.clone());state.counters=stats_to_counters(&stats);state.video_token=Some(s.video_token.clone());
+        state.ffmpeg_missing=s.ffmpeg_missing.load(Ordering::Acquire)||s.pictures.ffmpeg_missing.load(Ordering::Acquire);
+        state
     }
 }
 impl Drop for UdpMedia {fn drop(&mut self){if let Some(s)=self.session.get_mut().unwrap().take(){s.shared.stop.store(true,Ordering::Release);if let Some(job)=s.shared.source.lock().unwrap().take(){job.abort();}if let Some(job)=s.shared.sink.lock().unwrap().take(){job.abort();}if let Some(job)=s.shared.video_source.lock().unwrap().take(){job.abort();}let _=s.worker.join();}}}
@@ -249,13 +251,13 @@ impl MediaTransport for UdpMedia {
             initial_init:tokio::sync::watch::channel(false).0,
             relay_selected:tokio::sync::watch::channel(None).0,
             video_feedback:Default::default(),
-            mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(None),pictures,video_token,keyframe:AtomicBool::new(false)});
+            mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(None),pictures,video_token,keyframe:AtomicBool::new(false),ffmpeg_missing:AtomicBool::new(false)});
         let worker=Worker {socket,relays,call:id,own:relay.local_session.unwrap(),peer:relay.peer_session,audio_peer_ssrc:None,role,options,config:self.config.clone(),
             token:relay.token.clone(),crypto_tx:relay.srtp_key.as_deref().and_then(Srtp::new),crypto_rx:relay.srtp_key.as_deref().and_then(Srtp::new),
             shared:shared.clone(),events,pcm:pcm_rx,encoder,decoder,seq:u16::from_be_bytes([random[24],random[25]]),timestamp:u32::from_be_bytes(random[26..30].try_into().unwrap()),
             selected:0,first:false,media_seen:false,valid_audio:false,plain:false,tw:0,alt_probed:false,first_packet:false,agc:audio::MicAgc::new(self.config.mic_agc_max_db),p2p:p2p::Bind::default(),twcc:twcc::Recorder::default(),rtp_clock:Instant::now(),
             rx_audio:wire::RxStats::new(16000),jitter:wire::JitterBuffer::new(8),last_sr_mid:0,last_sr_at:None,highest_rx_seq:0,
-            video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false};
+            video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false};
         let handle=thread::Builder::new().name("zrs-media".into()).spawn(move||worker.run()).map_err(|err|{
             self.record_failed_start(id,&families,Some(local_socket.to_string()),Some(clean_io_error(&err)));
             MediaError::Start
@@ -420,10 +422,18 @@ impl MediaTransport for UdpMedia {
                 s.state.lock().unwrap().video=Some(json!({"alive":false}));
                 let shared=s.clone();let allow_loopback=self.config.allow_source_loopback();
                 *job=Some(handle.spawn(async move {
-                    let _=video::source(source,profile,generation,allow_loopback,shared.video_tx.clone(),shared.video_feedback.clone()).await;
+                    let res=video::source(source,profile,generation,allow_loopback,shared.video_tx.clone(),shared.video_feedback.clone()).await;
+                    let missing=matches!(res,Err(video::VideoError::FfmpegMissing));
+                    if missing {
+                        shared.ffmpeg_missing.store(true,Ordering::Release);
+                    }
                     let _source=shared.video_source.lock().unwrap();
                     if shared.video_generation.load(Ordering::Acquire)==generation&&shared.video_active.swap(false,Ordering::AcqRel) {
-                        shared.state.lock().unwrap().video=Some(json!({"alive":false}));
+                        shared.state.lock().unwrap().video=Some(if missing {
+                            json!({"alive":false,"error":"video_ffmpeg_missing"})
+                        } else {
+                            json!({"alive":false})
+                        });
                         *shared.camera.lock().unwrap()=Some(false);
                     }
                 }));
@@ -498,7 +508,7 @@ struct Worker {
     crypto_tx:Option<Srtp>,crypto_rx:Option<Srtp>,shared:Arc<Shared>,events:mpsc::UnboundedSender<MediaEvent>,pcm:mpsc::Receiver<audio::PcmFrame>,
     encoder:opus::Encoder,decoder:opus::Decoder,seq:u16,timestamp:u32,selected:usize,first:bool,media_seen:bool,valid_audio:bool,plain:bool,tw:u16,alt_probed:bool,first_packet:bool,agc:audio::MicAgc,
     video_tx_crypto:Option<Srtp>,video_crypto:Option<Srtp>,video:h264::Receiver,video_decoder:video::Decoder,video_peer:Option<u32>,video_relay:Option<usize>,video_on:bool,last_pli:Option<Instant>,last_video_report:Instant,
-    video_frames:mpsc::Receiver<video::VideoFrame>,video_seq:u16,video_timestamp:u32,video_tx_started:Option<Instant>,video_generation:u64,video_key_sent:bool,
+    video_frames:mpsc::Receiver<video::VideoFrame>,video_seq:u16,video_timestamp:u32,video_tx_started:Option<Instant>,video_generation:u64,video_key_sent:bool,ffmpeg_missing_sent:bool,
     p2p:p2p::Bind,twcc:twcc::Recorder,rtp_clock:Instant,
     rx_audio:wire::RxStats,jitter:wire::JitterBuffer<Vec<i16>>,last_sr_mid:u32,last_sr_at:Option<Instant>,highest_rx_seq:u16,
 }
@@ -802,6 +812,13 @@ impl Worker {
     }
     fn video_tick(&mut self,now:Instant) {
         let frames=self.video.drain(now);self.video_frames(frames);
+        if !self.ffmpeg_missing_sent
+            && (self.shared.ffmpeg_missing.load(Ordering::Acquire)
+                || self.shared.pictures.ffmpeg_missing.load(Ordering::Acquire))
+        {
+            self.ffmpeg_missing_sent=true;
+            let _=self.events.send(MediaEvent::VideoFfmpegMissing);
+        }
         if self.shared.pictures.need_key.swap(false,Ordering::AcqRel){self.video.need_key=true;}
         if let (Some(peer),Some(i))=(self.video_peer,self.video_relay) {
             let relay=&self.relays[i];

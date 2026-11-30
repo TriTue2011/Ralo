@@ -43,6 +43,7 @@ pub enum MediaEvent {
     MediaLost,
     PeerVideo { enabled:bool },
     LocalCamera { enabled:bool },
+    VideoFfmpegMissing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,7 @@ pub struct MediaState {
     pub counters:serde_json::Value,
     pub peer_video:Option<serde_json::Value>,
     pub video_token:Option<String>,
+    pub ffmpeg_missing:bool,
 }
 
 #[derive(Clone)]

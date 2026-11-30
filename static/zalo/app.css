@@ -415,7 +415,7 @@ input[type="search"] { -webkit-appearance: none; appearance: none; }
 .back { display: none; }
 .notice { margin: 0.5rem 1rem 0; padding: 0.5rem 0.75rem; border-radius: 0.625rem; background: var(--accent-soft); font-size: 0.8125rem; }
 .notice.bad { background: linear-gradient(rgba(var(--bad-rgb), .14), rgba(var(--bad-rgb), .14)), var(--surface); }
-.msgs { flex: 1; min-height: 0; overflow-y: auto; padding: 0.875rem 1.125rem; display: flex; flex-direction: column; gap: 0.1875rem; }
+.msgs { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; overscroll-behavior-y: contain; padding: 0.875rem 1.125rem; display: flex; flex-direction: column; gap: 0.1875rem; }
 .attach-tray { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); background: var(--surface-2); }
 .attach-tray[hidden] { display: none; }
 .tray-item { position: relative; width: 4rem; height: 4rem; border-radius: 0.5rem; overflow: hidden; border: 1px solid var(--line); background: var(--surface); display: grid; place-items: center; }
@@ -486,8 +486,9 @@ input.tog:checked { background: var(--accent); } input.tog:checked::after { left
 .msg.out .bub { background: var(--bubble-out); color: var(--bubble-out-ink); border-color: rgba(var(--accent-rgb), .18); }
 .bub .bt { display: block; font-size: 0.7188rem; color: var(--muted); margin-top: 0.1875rem; }
 .msg.out .bub .bt { color: rgba(var(--bubble-out-ink-rgb), .6); }
-.bub img.photo { display: block; max-width: min(21.25rem, 70vw); max-height: 21.25rem; border-radius: 0.5rem; }   /* không dùng % ở đây: % khiến bong bóng tính theo cỡ GỐC của ảnh và kéo dài hết chiều ngang */
+.bub img.photo { display: block; max-width: min(21.25rem, 70vw); max-height: 21.25rem; height: auto; border-radius: 0.5rem; }   /* không dùng % ở đây: % khiến bong bóng tính theo cỡ GỐC của ảnh và kéo dài hết chiều ngang */
 .sticker-msg { display: inline-flex; align-items: center; justify-content: center; }
+.sticker-msg.sticker-loading { min-width: 8rem; min-height: 8rem; }
 .bub img.sticker-img, .sticker-bare img.sticker-img { display: block; width: 8rem; height: 8rem; max-width: 100%; object-fit: contain; }
 .sticker-sprite { display: block; width: 8rem; height: 8rem; max-width: 100%; background-repeat: no-repeat; background-position: 0 0; background-size: auto 100%; }
 @keyframes sticker-sprite-play { from { background-position: 0 0; } to { background-position: var(--sprite-end, 100%) 0; } }

@@ -429,6 +429,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "answer_ack" => "answer_ack",
         "logendcall" => "logendcall",
         "video_signal" => "video_signal",
+        "video_ffmpeg_missing" => "video_ffmpeg_missing",
         "auto_rule_eval" => "auto_rule_eval",
         "auto_answer_decision" => "auto_answer_decision",
         "outgoing_request" => "outgoing_request",
@@ -514,6 +515,8 @@ pub fn safe_reason(reason: &str) -> String {
         | "chua_co_speaker_url"
         | "chua_co_camera"
         | "upgrade_video_unsupported"
+        | "video_ffmpeg_missing"
+        | "khong_tim_thay_ffmpeg"
         | "goi_dien_can_dang_nhap_pc"
         | "web_incoming_only"
         | "account_phai_la_chuoi"
@@ -1311,5 +1314,20 @@ mod tests {
         };
         trace.record(&ended, "ended");
         assert!(trace.should_log_video_in(801));
+    }
+
+    #[test]
+    fn video_ffmpeg_missing_stage_and_reason_are_whitelisted() {
+        assert_eq!(safe_stage("video_ffmpeg_missing"), "video_ffmpeg_missing");
+        assert_eq!(safe_reason("video_ffmpeg_missing"), "video_ffmpeg_missing");
+        assert_eq!(safe_reason("khong_tim_thay_ffmpeg"), "khong_tim_thay_ffmpeg");
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+        trace.note(802, "video_ffmpeg_missing", "reason=khong_tim_thay_ffmpeg");
+        let body = trace.read("802").unwrap();
+        assert!(
+            body.contains("stage=video_ffmpeg_missing reason=khong_tim_thay_ffmpeg"),
+            "missing expected calltrace line in:\n{body}"
+        );
     }
 }

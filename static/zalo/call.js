@@ -20,9 +20,19 @@
   };
   if (!window.Look) { try { const t = JSON.parse(localStorage.getItem("zalo-look") || "null")?.theme || localStorage.getItem("zalo-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* riêng tư */ } }
 
-  const S = { call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false, closeT: null };
-  const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video" };
+  const FFMPEG_MISSING_MSG = "Thiếu ffmpeg — không gửi/nhận được hình";
+  const S = { call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, ffmpegMissing: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false, closeT: null };
+  const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
   const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
+  function isVideoFfmpegMissing(a) {
+    return !!(
+      ((!a || !S.cm.id || S.cm.id === String(a.call_id)) && S.cm && S.cm.ffmpegMissing)
+      || (a && (
+        (a.media && (a.media.ffmpeg_missing || a.media.video_error === "video_ffmpeg_missing" || (a.media.video && a.media.video.error === "video_ffmpeg_missing")))
+        || (a.diag && a.diag.video_ffmpeg_missing)
+      ))
+    );
+  }
   let toastT = null;
   function toast(msg, ms) { const t = $("cw-toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, ms || 4000); }
   async function api(path, method, body) {
@@ -123,11 +133,28 @@
   const CONNECT_FALLBACK_MS = 6000;       // không thấy gói media đầu tiên trong chừng này thì vẫn hiện nút (cuộc gọi không treo ở dòng chờ)
   function mediaConnected(a) { const mc = a.media && a.media.counters; return !!mc && (((mc.rtp_rx || 0) - (mc.rtp_rx_dropped || 0)) > 0 || (mc.p2p_media_rx || 0) > 0); }
   function opsReady(a) { return S.cm.id === String(a.call_id) && S.cm.loaded && !!a.media && !a.media.settling && (mediaConnected(a) || performance.now() - (S.cm.t0 || 0) > CONNECT_FALLBACK_MS); }
+  function syncWaitUi(a, answered, incoming) {
+    const waitEl = $("cw-wait");
+    if (!waitEl) return;
+    const ffmpegMissing = !!(answered && isVideoFfmpegMissing(a));
+    if (answered) {
+      waitEl.textContent = ffmpegMissing ? FFMPEG_MISSING_MSG : "Đang chờ hình…";
+    } else if (incoming) {
+      waitEl.textContent = "Có cuộc gọi đến";
+    } else {
+      waitEl.textContent = "Đang đổ chuông…";
+    }
+    if (waitEl.classList) waitEl.classList.toggle("warn", ffmpegMissing);
+  }
   function applyCm(r) {
     const on = (x) => !!x && x.alive !== false && !x.idle;      // bộ gửi im lặng chỉ giữ luồng, không phải mic đang bật
     const normGain = (v) => v == null ? 100 : (Number.isFinite(Number(v)) ? Number(v) : 100);
     S.cm = Object.assign(S.cm, { mic: on(r.mic), speaker: on(r.speaker), video: on(r.video) });
+    if (r && typeof r === "object" && ("ffmpeg_missing" in r || "video_error" in r || "video" in r)) {
+      S.cm.ffmpegMissing = !!(r.ffmpeg_missing || r.video_error === "video_ffmpeg_missing" || (r.video && r.video.error === "video_ffmpeg_missing"));
+    }
     if (r.gain && typeof r.gain === "object") S.cm.gain = { mic: normGain(r.gain.mic), speaker: normGain(r.gain.speaker) };
+    if (S.call && (S.call.status === "answered" || !!S.call.answered_at)) syncWaitUi(S.call, true, false);
     renderPanel();
   }
   async function toggleMedia(target) {
@@ -187,8 +214,10 @@
     const a = S.call, cw = $("cw");
     if (!a) {
       clearTimeout(S.cm.pollT); S.cm.pollT = 0; clearTimeout(S.cm.waitT); S.cm.waitT = 0;
-      S.cm.id = ""; S.cm.busy = ""; S.cm.loaded = false; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.gain = { mic: 100, speaker: 100 };
-      cw.dataset.state = "end"; $("cw-st").textContent = "Cuộc gọi đã kết thúc"; $("cw-tm").textContent = ""; stopVideo(); renderPanel();
+      S.cm.id = ""; S.cm.busy = ""; S.cm.loaded = false; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.ffmpegMissing = false; S.cm.gain = { mic: 100, speaker: 100 };
+      cw.dataset.state = "end"; $("cw-st").textContent = "Cuộc gọi đã kết thúc"; $("cw-tm").textContent = "";
+      if ($("cw-wait") && $("cw-wait").classList) $("cw-wait").classList.remove("warn");
+      stopVideo(); renderPanel();
       if (!S.closing) { S.closing = true; S.closeT = setTimeout(() => { S.closeT = null; if (!S.call) try { window.close(); } catch (e) { /* không đóng được: để người dùng đóng */ } }, 2500); }
       return;
     }
@@ -199,11 +228,11 @@
     $("cw-st").textContent = incoming ? (a.type === "video" ? "Cuộc gọi video đến…" : "Cuộc gọi đến…") : answered ? "Đang trong cuộc gọi" : "Đang đổ chuông…";
     const mc = a.media && a.media.counters;
     if (answered && (a.type === "video" || (mc && mc.video_rx > 0))) startVideo(a); else if (!answered) stopVideo();
-    $("cw-wait").textContent = answered ? "Đang chờ hình…" : incoming ? "Có cuộc gọi đến" : "Đang đổ chuông…";
     if (!S.cm.id || S.cm.id !== String(a.call_id)) {
       clearTimeout(S.cm.pollT); S.cm.pollT = 0; clearTimeout(S.cm.waitT); S.cm.waitT = 0;
-      S.cm.id = String(a.call_id); S.cm.busy = ""; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.gain = { mic: 100, speaker: 100 }; S.cm.loaded = false; S.cm.t0 = performance.now();
+      S.cm.id = String(a.call_id); S.cm.busy = ""; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.ffmpegMissing = false; S.cm.gain = { mic: 100, speaker: 100 }; S.cm.loaded = false; S.cm.t0 = performance.now();
     }
+    syncWaitUi(a, answered, incoming);
     if (answered && !S.cm.loaded) refreshMedia();
     renderPanel();
   }
@@ -221,5 +250,5 @@
   setInterval(loadCalls, 1500);
   setInterval(() => { const a = S.call; if (a && (a.status === "answered" || a.answered_at)) refreshMedia(); }, 3000);
   loadContacts(); loadCalls();
-  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm });   // chỉ để kiểm thử giao diện (jsdom)
+  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
 })();

@@ -567,6 +567,7 @@ function toList() {
     revokeMsgUrls(S.msgs); S.cur = null; S.msgs = [];
     if (typeof closeChatSvcPanel === "function") closeChatSvcPanel();
     if (typeof closeComposerSvcForm === "function") closeComposerSvcForm();
+    if (typeof setStickBottom === "function") setStickBottom(false, { cancelSmooth: true });
     if (typeof resetScrollDownState === "function") resetScrollDownState();
     cancelRecord(); stopPoll(); history.replaceState(null, "", location.pathname); showPane("pane-empty"); renderList(); syncInfo();
   }
@@ -920,6 +921,135 @@ function syncChatHeadShadow() {
 }
 const NEAR_BOTTOM_PX = 90;
 let scrollDownSettleT = null;
+// Bộ điều khiển «bám cuối» duy nhất cho #msgs: WebKit (Safari < 18 / WKWebView) không hỗ trợ
+// CSS overflow-anchor và thiếu scrollend, nên giữ bám cuối tập trung tại đây bằng gán scrollTop tức thì.
+const msgsStick = {
+  active: true,
+  forcePin: false,
+  smoothTarget: false,
+  smoothStartHeight: 0,
+  smoothGoalMaxTop: 0,
+  lastTop: 0,
+  lastHeight: 0,
+  lastClientHeight: 0,
+  programmaticDepth: 0,
+};
+let msgsResizeObs = null;
+let msgsObservedNodes = typeof WeakSet === "function" ? new WeakSet() : null;
+function isStickBottom() {
+  return Boolean(msgsStick.active);
+}
+function recordMsgsScrollMetrics(box) {
+  if (!box) return;
+  const sh = Number(box.scrollHeight) || 0;
+  const ch = Number(box.clientHeight) || 0;
+  const maxTop = Math.max(0, sh - ch);
+  msgsStick.lastHeight = sh;
+  msgsStick.lastClientHeight = ch;
+  msgsStick.lastTop = Math.min(Math.max(0, Number(box.scrollTop) || 0), maxTop);
+}
+function setStickBottom(on, opts) {
+  msgsStick.active = Boolean(on);
+  if (on) {
+    if (opts && opts.force) {
+      msgsStick.forcePin = true;
+      S.stick = true;
+    }
+    if (opts && opts.reset) {
+      msgsStick.smoothTarget = false;
+      msgsStick.smoothStartHeight = 0;
+      msgsStick.smoothGoalMaxTop = 0;
+      msgsStick.lastTop = 0;
+      msgsStick.lastHeight = 0;
+      msgsStick.lastClientHeight = 0;
+    }
+  } else {
+    msgsStick.forcePin = false;
+    S.stick = false;
+    if (opts && opts.cancelSmooth) msgsStick.smoothTarget = false;
+  }
+}
+function didUserScrollUpSinceLast(box) {
+  if (!box) return false;
+  const sh = Number(box.scrollHeight) || 0;
+  const ch = Number(box.clientHeight) || 0;
+  const top = Number(box.scrollTop) || 0;
+  const dist = distanceFromBottom(box);
+  if (dist <= 2) return false;
+  if (top < msgsStick.lastTop - 2) return true;
+  if (dist < NEAR_BOTTOM_PX) return false;
+  const grew = sh > msgsStick.lastHeight + 1 || ch < msgsStick.lastClientHeight - 1;
+  return !grew;
+}
+function pinMsgsToBottom(box) {
+  if (!box) return;
+  msgsStick.programmaticDepth += 1;
+  try {
+    box.scrollTop = box.scrollHeight;
+  } finally {
+    msgsStick.programmaticDepth = Math.max(0, msgsStick.programmaticDepth - 1);
+  }
+  recordMsgsScrollMetrics(box);
+  syncChatHeadShadow();
+  syncScrollDownBtn();
+}
+function evaluateStickBeforeRender(box, opts) {
+  if ((opts && opts.preserveScroll) || !S.cur) return false;
+  if (msgsStick.forcePin || S.stick) return true;
+  if (!isTabActive()) return false;
+  if (didUserScrollUpSinceLast(box)) {
+    setStickBottom(false);
+    return false;
+  }
+  if (msgsStick.active) return true;
+  if (isNearBottom(box)) {
+    setStickBottom(true);
+    return true;
+  }
+  return false;
+}
+function keepMsgsBottomIfSticking(box) {
+  const target = box || $("msgs");
+  if (!target || !S.cur) return false;
+  if (msgsStick.smoothTarget) return false;
+  if (!msgsStick.active) return false;
+  if (!isTabActive() && !msgsStick.forcePin) return false;
+  if (didUserScrollUpSinceLast(target)) {
+    setStickBottom(false);
+    recordMsgsScrollMetrics(target);
+    return false;
+  }
+  if (distanceFromBottom(target) > 0) {
+    pinMsgsToBottom(target);
+    return true;
+  }
+  recordMsgsScrollMetrics(target);
+  return false;
+}
+function observeMsgsLayout(box) {
+  if (!box || typeof ResizeObserver !== "function") return;
+  if (!msgsResizeObs) {
+    msgsResizeObs = new ResizeObserver(() => {
+      keepMsgsBottomIfSticking($("msgs"));
+    });
+  }
+  if (typeof msgsResizeObs.observe !== "function") return;
+  const observeNode = (node) => {
+    if (!node) return;
+    if (msgsObservedNodes) {
+      if (msgsObservedNodes.has(node)) return;
+      msgsObservedNodes.add(node);
+    }
+    try { msgsResizeObs.observe(node); } catch (e) { /* bỏ qua mock tối giản */ }
+  };
+  observeNode(box);
+  if (box.children) {
+    for (const child of box.children) observeNode(child);
+  }
+}
+function onMsgsLayoutChange() {
+  keepMsgsBottomIfSticking($("msgs"));
+}
 function isTabActive() {
   if (typeof document === "undefined") return true;
   if (document.hidden) return false;
@@ -999,6 +1129,7 @@ function clearUnreadNewBadge() {
 }
 function resetScrollDownState() {
   if (scrollDownSettleT) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
+  msgsStick.smoothTarget = false;
   S.seenInflight = false;
   clearUnreadNewBadge();
 }
@@ -1028,21 +1159,88 @@ function scrollToBottom(opts) {
   if (scrollDownSettleT) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
   const reduceMotion = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const useSmooth = !(opts && opts.instant) && !reduceMotion && typeof box.scrollTo === "function";
-  if (useSmooth) box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
-  else box.scrollTop = box.scrollHeight;
-  if (isNearBottom(box)) { syncChatHeadShadow(); syncScrollDownBtn(); flushPendingSeen(); return; }
+  if (!useSmooth) {
+    msgsStick.smoothTarget = false;
+    setStickBottom(true);
+    pinMsgsToBottom(box);
+    if (isNearBottom(box)) flushPendingSeen();
+    return;
+  }
+  const smoothStartHeight = Number(box.scrollHeight) || 0;
+  const smoothGoalMaxTop = Math.max(0, smoothStartHeight - (Number(box.clientHeight) || 0));
+  msgsStick.smoothTarget = true;
+  msgsStick.smoothStartHeight = smoothStartHeight;
+  msgsStick.smoothGoalMaxTop = smoothGoalMaxTop;
+  recordMsgsScrollMetrics(box);
+  box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+  if (isNearBottom(box)) {
+    msgsStick.smoothTarget = false;
+    setStickBottom(true);
+    recordMsgsScrollMetrics(box);
+    syncChatHeadShadow(); syncScrollDownBtn(); flushPendingSeen();
+    return;
+  }
   const targetCur = S.cur;
   scrollDownSettleT = setTimeout(() => {
     scrollDownSettleT = null;
-    if (S.cur !== targetCur) return;
+    if (S.cur !== targetCur || !msgsStick.smoothTarget) return;
+    msgsStick.smoothTarget = false;
+    const curHeight = Number(box.scrollHeight) || 0;
+    const curTop = Number(box.scrollTop) || 0;
+    if (!isNearBottom(box) && curHeight > msgsStick.smoothStartHeight + 1 && curTop >= Math.max(0, msgsStick.smoothGoalMaxTop - NEAR_BOTTOM_PX)) {
+      setStickBottom(true);
+      pinMsgsToBottom(box);
+    } else if (isNearBottom(box)) {
+      setStickBottom(true);
+      recordMsgsScrollMetrics(box);
+    }
     syncChatHeadShadow(); syncScrollDownBtn();
     if (isActivelyViewingBottom(box)) flushPendingSeen();
   }, 450);
 }
 function onMsgsScroll() {
-  if (scrollDownSettleT && isNearBottom($("msgs"))) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
+  const box = $("msgs");
+  if (!box) return;
+  if (msgsStick.programmaticDepth > 0) {
+    recordMsgsScrollMetrics(box);
+    syncChatHeadShadow(); syncScrollDownBtn();
+    return;
+  }
+  if (msgsStick.smoothTarget) {
+    if (isNearBottom(box)) {
+      if (scrollDownSettleT) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
+      msgsStick.smoothTarget = false;
+      setStickBottom(true);
+      recordMsgsScrollMetrics(box);
+      syncChatHeadShadow(); syncScrollDownBtn();
+      if (isActivelyViewingBottom(box)) flushPendingSeen();
+      return;
+    }
+    if ((Number(box.scrollTop) || 0) < msgsStick.lastTop - 2) {
+      if (scrollDownSettleT) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
+      msgsStick.smoothTarget = false;
+      setStickBottom(false);
+    }
+    recordMsgsScrollMetrics(box);
+    syncChatHeadShadow(); syncScrollDownBtn();
+    return;
+  }
+  if (didUserScrollUpSinceLast(box)) {
+    setStickBottom(false);
+    recordMsgsScrollMetrics(box);
+  } else if (msgsStick.active && isTabActive() && distanceFromBottom(box) > 0) {
+    pinMsgsToBottom(box);
+    if (isActivelyViewingBottom(box)) flushPendingSeen();
+    return;
+  } else if (isNearBottom(box)) {
+    setStickBottom(true);
+    recordMsgsScrollMetrics(box);
+  } else {
+    recordMsgsScrollMetrics(box);
+  }
+  if (scrollDownSettleT && isNearBottom(box)) { clearTimeout(scrollDownSettleT); scrollDownSettleT = null; }
   syncChatHeadShadow(); syncScrollDownBtn();
-  if (isActivelyViewingBottom($("msgs"))) flushPendingSeen();
+  if (isActivelyViewingBottom(box)) flushPendingSeen();
 }
 function onVisibilityOrFocus() {
   if (!S.cur) return;
@@ -1064,8 +1262,9 @@ function threadKindLabel(row) {
 function openThread(row) {
   if (S.tab !== "chats") setTab("chats");
   revokeMsgUrls(S.msgs);
-  S.cur = row; S.msgs = []; S.files = {}; S.lastTime = 0; S.stick = true; S.infoPage = false; S.infoSub = null; S.info = false;     // bảng Thông tin LUÔN ẩn: chỉ mở khi bấm nút «Thông tin» hoặc bấm vào ảnh/tên ở đầu khung chat
+  S.cur = row; S.msgs = []; S.files = {}; S.lastTime = 0; S.infoPage = false; S.infoSub = null; S.info = false;     // bảng Thông tin LUÔN ẩn: chỉ mở khi bấm nút «Thông tin» hoặc bấm vào ảnh/tên ở đầu khung chat
   resetScrollDownState();
+  setStickBottom(true, { force: true, reset: true });
   S.infoMediaTab = "media"; S.infoMediaAll = false; closeLightbox();
   S.hasMore = false; S.nextOffset = 0; S.loadingMore = false; closeChatSearch(true);
   S.groupPins = null; S.pinExpanded = false;
@@ -1284,6 +1483,7 @@ function scrollAndFlashPin(target) {
     el = list.find((c) => (c.getAttribute && c.getAttribute("data-msg-id") === tid) || (c.dataset && c.dataset.msgId === tid));
   }
   if (!el) return;
+  if (typeof setStickBottom === "function") setStickBottom(false, { cancelSmooth: true });
   if (typeof el.scrollIntoView === "function") {
     el.scrollIntoView({ block: "center", behavior: "smooth" });
   }
@@ -1355,6 +1555,7 @@ function renderPinBar() {
     if (bar.dataset) bar.dataset.pinSig = "";
     bar.hidden = true;
     put(bar);
+    if (typeof keepMsgsBottomIfSticking === "function") keepMsgsBottomIfSticking($("msgs"));
     return;
   }
   const pinSig = String(S.cur.type || "user") + "|" + String(S.cur.id || "") + "|" + (S.pinExpanded ? "1" : "0") + "|" + items.map((it) => it.id + ":" + it.createTime + ":" + (it.emoji || "") + ":" + pinItemTitle(it.parsed || {})).join(",");
@@ -1434,6 +1635,7 @@ function renderPinBar() {
 
     put(bar, h("div", { class: "pin-panel" }, head, h("div", { class: "pin-items-list" }, rows)));
   }
+  if (typeof keepMsgsBottomIfSticking === "function") keepMsgsBottomIfSticking($("msgs"));
 }
 // Ảnh nhiều tấm gửi một lúc (album): Ralo ghi vị trí trong raw.content.params (group_layout_id, id_in_group, total_item_in_group).
 // Tin tự gửi đến qua WS/đồng bộ (HA automation, thiết bị khác) có thể không có params.group_layout_id nhưng có
@@ -1569,7 +1771,7 @@ function mergeMsgs(list, thread) {
 async function loadHistory() {
   const cur = S.cur; if (!cur) return;
   const tt = cur.type === "group" ? "group" : "user";
-  const canReadAtStart = isTabActive() && (S.stick || isNearBottom($("msgs")));
+  const canReadAtStart = isTabActive() && (isStickBottom() || S.stick || isNearBottom($("msgs")));
   const d = await api("/api/thread/" + encodeURIComponent(cur.id) + "/history?type=" + tt + "&count=50" + (canReadAtStart ? "" : "&mark_read=0"));
   if (S.cur !== cur) return;
   if (d.error) return setNotice("Lỗi tải lịch sử: " + d.error, true);
@@ -1614,9 +1816,14 @@ async function loadMoreHistory() {
     S.hasMore = Boolean(d.has_more);
     S.nextOffset = Number(d.next_offset != null ? d.next_offset : (S.nextOffset + (d.messages || []).length));
     S.loadingMore = false;
-    S.stick = false;
-    renderMsgs();
-    if (box) box.scrollTop = Math.max(0, box.scrollHeight - prevH + prevTop);
+    setStickBottom(false, { cancelSmooth: true });
+    renderMsgs({ preserveScroll: true });
+    if (box) {
+      msgsStick.programmaticDepth += 1;
+      try { box.scrollTop = Math.max(0, box.scrollHeight - prevH + prevTop); }
+      finally { msgsStick.programmaticDepth = Math.max(0, msgsStick.programmaticDepth - 1); }
+      recordMsgsScrollMetrics(box);
+    }
     syncChatHeadShadow(); syncScrollDownBtn();
     if (S.chatSearch.open && S.chatSearch.q.trim()) runChatSearch(true);
     else syncChatSearchUi();
@@ -1661,7 +1868,7 @@ async function syncCloudHistory(row, older) {
     const box = $("msgs");
     const prevH = (older && box) ? box.scrollHeight : 0;
     const prevTop = (older && box) ? box.scrollTop : 0;
-    if (older) S.stick = false;
+    if (older) setStickBottom(false, { cancelSmooth: true });
     const changed = mergeMsgs(incoming, S.cur);
     if (older) {
       if (d && d.has_more !== undefined && d.has_more !== null) S.hasMore = Boolean(d.has_more);
@@ -1669,9 +1876,14 @@ async function syncCloudHistory(row, older) {
       else if (incoming.length) S.nextOffset = Math.max(S.nextOffset || 0, S.msgs.length);
     }
     S.syncingCloud = false;
-    renderMsgs();
+    renderMsgs(older ? { preserveScroll: true } : undefined);
     needsRender = false;
-    if (older && box) box.scrollTop = Math.max(0, box.scrollHeight - prevH + prevTop);
+    if (older && box) {
+      msgsStick.programmaticDepth += 1;
+      try { box.scrollTop = Math.max(0, box.scrollHeight - prevH + prevTop); }
+      finally { msgsStick.programmaticDepth = Math.max(0, msgsStick.programmaticDepth - 1); }
+      recordMsgsScrollMetrics(box);
+    }
     syncChatHeadShadow(); syncScrollDownBtn();
     if (incoming.length > 0) {
       loadFiles();
@@ -1717,6 +1929,7 @@ function focusChatSearchHit(id) {
     el = Array.from(box.children).find((c) => (c.getAttribute && c.getAttribute("data-msg-id") === id) || (c.dataset && c.dataset.msgId === id));
   }
   if (!el) return;
+  if (typeof setStickBottom === "function") setStickBottom(false, { cancelSmooth: true });
   if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center", behavior: "smooth" });
   if (el.classList && el.classList.add) {
     el.classList.add("pin-flash");
@@ -1812,6 +2025,7 @@ function startPoll() {   // lưới an toàn: SSE lo việc tức thì, vòng n�
       mergeMsgs(d.messages, cur);
       if (S.msgs.length !== before) {
         if (!canReadNow) {
+          setStickBottom(false);
           for (const m of d.messages) {
             const nm = typeof normMsg === "function" ? normMsg(m, cur) : m;
             if (nm && !nm._out && !prevIds.has(nm._id)) {
@@ -1844,6 +2058,7 @@ function photoSrc(m) { const rec = fileRecOf(m); return (m && m.localUrl) || (re
 const MEDIA_SLOW_MSG = "Máy chủ Zalo chậm, thử lại";
 const MEDIA_PROCESSING_MSG = "Ảnh đang xử lý";
 const MEDIA_TEMP_MAX_RETRIES = 4;
+const MEDIA_PROBE_READY_MAX = 1;
 function isTempMediaStatus(status) { return status === 503 || status === 429; }
 function parseRetryAfterMs(res, attemptIdx) {
   let base = 2000;
@@ -1884,7 +2099,7 @@ function attachMediaViewRetry(el, m, opts) {
   const fallbackUrl = (opts && opts.fallbackUrl) || "";
   const hostEl = (opts && opts.hostEl) || null;
   let autoRetried = false, attempt = 0, fallbackUsed = false, notice = null;
-  let tempRetries = 0, tempTimer = null, probing = false;
+  let tempRetries = 0, probeReadyRetries = 0, tempTimer = null, probing = false;
   const clearTempTimer = () => {
     if (tempTimer !== null) {
       clearTimeout(tempTimer);
@@ -1912,6 +2127,7 @@ function attachMediaViewRetry(el, m, opts) {
       isActive: () => msgThreadIsCur(m) && Boolean(notice),
       onReady: () => {
         clearTempTimer();
+        probeReadyRetries += 1;
         restoreEl();
         clearNotice();
         attempt += 1;
@@ -1965,6 +2181,7 @@ function attachMediaViewRetry(el, m, opts) {
           clearTempTimer();
           probing = false;
           tempRetries = 0;
+          probeReadyRetries = 0;
           restoreEl();
           clearNotice();
           attempt += 1;
@@ -1975,13 +2192,17 @@ function attachMediaViewRetry(el, m, opts) {
     if (hostEl) hostEl.append(notice);
     else if (el.parentNode && el.parentNode.tagName === "A") el.parentNode.parentNode.insertBefore(notice, el.parentNode.nextSibling);
     else el.parentNode.append(notice);
-    if (!isVideo) probeTempStatus();
+    if (typeof keepMsgsBottomIfSticking === "function") keepMsgsBottomIfSticking($("msgs"));
+    if (!isVideo && probeReadyRetries < MEDIA_PROBE_READY_MAX) probeTempStatus();
   };
   const onMediaReady = () => {
     clearTempTimer();
     probing = false;
+    tempRetries = 0;
+    probeReadyRetries = 0;
     restoreEl();
     clearNotice();
+    if (typeof keepMsgsBottomIfSticking === "function") keepMsgsBottomIfSticking($("msgs"));
   };
   if (isVideo) {
     el.addEventListener("loadedmetadata", onMediaReady);
@@ -2491,7 +2712,7 @@ function openLightbox(items, startIndex) {
   let zoom = 1;
   let triedThumb = false;
   let retriedView = false;
-  let lbTempTimer = null, lbTempRetries = 0, lbProbing = false, lbActive = true;
+  let lbTempTimer = null, lbTempRetries = 0, lbProbeReadyRetries = 0, lbProbing = false, lbActive = true;
   const clearLbTemp = () => {
     if (lbTempTimer !== null) {
       clearTimeout(lbTempTimer);
@@ -2527,6 +2748,7 @@ function openLightbox(items, startIndex) {
       isActive: () => lbActive && _lbEl === dlg && idx === targetIdx,
       onReady: () => {
         clearLbTemp();
+        lbProbeReadyRetries += 1;
         img.hidden = false;
         capEl.hidden = !cur.caption;
         capEl.textContent = cur.caption || "";
@@ -2556,6 +2778,7 @@ function openLightbox(items, startIndex) {
   img.addEventListener("load", () => {
     if (!lbActive || _lbEl !== dlg) return;
     clearLbTemp();
+    lbProbeReadyRetries = 0;
     img.hidden = false;
   });
   img.addEventListener("error", () => {
@@ -2576,7 +2799,7 @@ function openLightbox(items, startIndex) {
     if (curSrc.indexOf("/api/file/view") >= 0 || (cur.src && cur.src.indexOf("/api/file/view") >= 0)) {
       capEl.hidden = false;
       capEl.textContent = MEDIA_SLOW_MSG;
-      if (cur.src && cur.src.indexOf("/api/file/view") >= 0 && typeof fetch === "function") {
+      if (cur.src && cur.src.indexOf("/api/file/view") >= 0 && typeof fetch === "function" && lbProbeReadyRetries < MEDIA_PROBE_READY_MAX) {
         probeLbTemp(cur, idx);
       }
     }
@@ -2606,6 +2829,7 @@ function openLightbox(items, startIndex) {
     const item = items[idx];
     clearLbTemp();
     lbTempRetries = 0;
+    lbProbeReadyRetries = 0;
     img.hidden = false;
     triedThumb = false;
     retriedView = false;
@@ -2695,6 +2919,45 @@ function shiftMentions(mentions, shift) {
 function photoCapEl(cap, mentions) {
   return cap ? h("div", { class: "photo-cap" }, typeof linkify === "function" ? linkify(cap, mentions) : cap) : null;
 }
+function mediaBoxSize(m, maxW, maxH) {
+  if (!m || typeof m !== "object") return null;
+  const content = (m.raw && m.raw.content && typeof m.raw.content === "object") ? m.raw.content : null;
+  let params = content && content.params;
+  if (typeof params === "string") {
+    try { params = JSON.parse(params); } catch (e) { params = null; }
+  }
+  const cand = [
+    [m.width, m.height],
+    params && typeof params === "object" ? [params.width, params.height] : null,
+    params && typeof params === "object" ? [params.thumbWidth, params.thumbHeight] : null,
+    content ? [content.width, content.height] : null,
+  ];
+  for (const pair of cand) {
+    if (!pair) continue;
+    const w = Number(pair[0]), hVal = Number(pair[1]);
+    if (Number.isFinite(w) && Number.isFinite(hVal) && w > 0 && hVal > 0) {
+      const limW = Number(maxW) > 0 ? Number(maxW) : w;
+      const limH = Number(maxH) > 0 ? Number(maxH) : hVal;
+      const scale = Math.min(1, limW / w, limH / hVal);
+      return {
+        width: Math.max(48, Math.round(w * scale)),
+        height: Math.max(48, Math.round(hVal * scale)),
+        naturalWidth: Math.round(w),
+        naturalHeight: Math.round(hVal),
+      };
+    }
+  }
+  return null;
+}
+function applyPhotoBoxAttrs(attrs, m) {
+  const sz = mediaBoxSize(m, 340, 340);
+  if (!sz) return attrs;
+  return Object.assign({}, attrs, {
+    width: String(sz.width),
+    height: String(sz.height),
+    style: "width:" + sz.width + "px;aspect-ratio:" + sz.width + "/" + sz.height + ";",
+  });
+}
 
 // Một bong bóng lưới cho cả album (như Ralo PC): 2 ảnh = 2 cột; 3 ảnh = 2 ảnh trên + 1 ảnh to dưới; 4 = lưới 2x2; 5–9 = 3 cột; từ 10 = 4 cột.
 // Gom theo gid KHÔNG phụ thuộc sender_id: album từ HA automation/thiết bị khác cùng tài khoản có sender_id khác nhau nhưng cùng group_layout_id.
@@ -2771,6 +3034,7 @@ function bubbleBody(m) {
       if (typeof msgThreadIsCur === "function" && !msgThreadIsCur(m)) return;
       if (known && known.url && hit.mode === known.mode && hit.url === known.url && hit.totalFrames === known.totalFrames && hit.duration === known.duration && hit.ext === known.ext) return;
       slot.replaceChildren(createStickerVisual(hit, visOpts(hit)));
+      if (typeof keepMsgsBottomIfSticking === "function") keepMsgsBottomIfSticking($("msgs"));
     }).catch(() => {
       if (slot.classList && slot.classList.remove) slot.classList.remove("sticker-loading");
     });
@@ -2779,7 +3043,8 @@ function bubbleBody(m) {
   const rec = fileRecOf(m), dl = rec && rec.status === "downloaded";
   const safeFile = safeUrl(m.file_url), safeThumb = safeUrl(m.thumb_url);
   if (isImageMsg(m) && !localSrc(m) && safeThumb) {     // chưa tải về: hình nhỏ + bấm ra hình đủ, đều xem thẳng qua máy chủ (như Ralo Web)
-    const ok = !!(msgHasThread(m) && m._id), img = h("img", { class: "photo", src: ok ? viewUrl(m, true) : safeThumb, alt: m.file_name || "Ảnh", loading: "lazy" });
+    const imgAttrs = { class: "photo", src: (msgHasThread(m) && m._id) ? viewUrl(m, true) : safeThumb, alt: m.file_name || "Ảnh", loading: "lazy" };
+    const ok = !!(msgHasThread(m) && m._id), img = h("img", typeof applyPhotoBoxAttrs === "function" ? applyPhotoBoxAttrs(imgAttrs, m) : imgAttrs);
     const href = safeUrl(ok && safeFile ? viewUrl(m) : (safeFile || safeThumb));
     const a = href ? h("a", { href, target: "_blank", rel: "noopener", onclick: (e) => openPhotoFromClick(e, m) }, img) : img;
     const capEl = photoCapEl((m.text && m.text !== m.file_name && !isPhoneLocalPath(m.text)) ? m.text : "", m.mentions);
@@ -2787,7 +3052,8 @@ function bubbleBody(m) {
     if (ok) attachMediaViewRetry(img, m, { hostEl: wrap, fallbackUrl: safeThumb, isVideo: false });
     return wrap || a; }
   if (isImageMsg(m) && !photoSrc(m) && safeFile && m.kind === "photo") {   // ảnh đến chưa có bản tải về: hiện thẳng từ địa chỉ Ralo (lỗi tải ảnh thì quay về thẻ thông báo ảnh)
-    const img = h("img", { class: "photo", src: safeFile, alt: m.file_name || "Ảnh", loading: "lazy" });
+    const imgAttrs = { class: "photo", src: safeFile, alt: m.file_name || "Ảnh", loading: "lazy" };
+    const img = h("img", typeof applyPhotoBoxAttrs === "function" ? applyPhotoBoxAttrs(imgAttrs, m) : imgAttrs);
     const a = h("a", { href: safeFile, target: "_blank", rel: "noopener", onclick: (e) => openPhotoFromClick(e, m) }, img);
     const capEl = photoCapEl((m.text && m.text !== m.file_name && !isPhoneLocalPath(m.text)) ? m.text : "", m.mentions);
     const wrap = h("div", {}, a, capEl);
@@ -2797,7 +3063,8 @@ function bubbleBody(m) {
   if (isImageMsg(m)) {
     const src = safeUrl(photoSrc(m));
     if (src) {
-      const img = h("img", { class: "photo", src, alt: m.file_name || "Ảnh" });
+      const imgAttrs = { class: "photo", src, alt: m.file_name || "Ảnh" };
+      const img = h("img", typeof applyPhotoBoxAttrs === "function" ? applyPhotoBoxAttrs(imgAttrs, m) : imgAttrs);
       const el = h("a", { href: src, target: "_blank", rel: "noopener", onclick: (e) => openPhotoFromClick(e, m) }, img);
       const capEl = photoCapEl((m.text && m.text !== m.file_name && !isPhoneLocalPath(m.text)) ? m.text : "", m.mentions);
       const wrap = capEl ? h("div", {}, el, capEl) : null;
@@ -2829,7 +3096,8 @@ function bubbleBody(m) {
     const rawThumb = m.thumb_url || (m.raw && m.raw.content && m.raw.content.thumb) || "";
     const poster = rawThumb ? ((m._id && msgHasThread(m)) ? viewUrl(m, true) : safeUrl(rawThumb)) : "";
     if (src) {
-      const vid = h("video", { class: "vid", controls: true, preload: "metadata", playsinline: true, src, ...(poster ? { poster } : {}) });
+      const vsz = typeof mediaBoxSize === "function" ? mediaBoxSize(m, 416, 352) : null;
+      const vid = h("video", { class: "vid", controls: true, preload: "metadata", playsinline: true, src, ...(poster ? { poster } : {}), ...(vsz ? { style: "aspect-ratio:" + vsz.width + "/" + vsz.height + ";" } : {}) });
       const wrap = h("div", { class: "vidwrap" }, vid, vcap);
       attachMediaViewRetry(vid, m, { hostEl: wrap, isVideo: true });
       return wrap;
@@ -2890,7 +3158,7 @@ function drawPollCard(card, gid, poll) {
   card.replaceChildren(title, h("div", { class: "poll-sub" }, [mdl.summary].concat(mdl.flags).join(" · ")),
     ...mdl.rows.map((row) => h("div", { class: "poll-opt" + (row.leader ? " leader" : "") },
       h("div", { class: "poll-bar", style: "width:" + row.pct + "%" }), h("span", { class: "poll-label" }, row.content), h("span", { class: "poll-count" }, String(row.votes)))));
-  if (!mdl.canVote) return;
+  if (!mdl.canVote) { if (typeof keepMsgsBottomIfSticking === "function") keepMsgsBottomIfSticking($("msgs")); return; }
   card.append(h("button", { type: "button", class: "poll-change", onclick: () => {
     const form = h("div", { class: "poll-form" }, ...mdl.rows.map((row) => h("label", {}, h("input", { type: mdl.multi ? "checkbox" : "radio", name: "poll-" + poll.poll_id, value: row.id }), " " + row.content)));
     const msg = h("div", { class: "poll-sub" }), ok = h("button", { type: "button" }, "Gửi phiếu");
@@ -2906,6 +3174,7 @@ function drawPollCard(card, gid, poll) {
     };
     card.replaceChildren(title, form, ok, msg);
   } }, "Đổi bình chọn"));
+  if (typeof keepMsgsBottomIfSticking === "function") keepMsgsBottomIfSticking($("msgs"));
 }
 function attachLongPress(el, onTrigger) {
   if (!el || typeof el.addEventListener !== "function") return;
@@ -2989,6 +3258,7 @@ function patchMsgReactions(changedKeys) {
     }
     patchOneMsgReactions(child, m);
   }
+  if (typeof keepMsgsBottomIfSticking === "function") keepMsgsBottomIfSticking(box);
 }
 function msgContentSig(m, first) {
   const rec = fileRecOf(m);
@@ -3187,19 +3457,20 @@ function threadInfoRenderSig() {
     Object.keys(S.files || {}).length,
   ].join("|");
 }
-function syncMsgsIncremental() {
+function syncMsgsIncremental(opts) {
   const box = $("msgs");
   if (!S.cur) {
     if (box && box.dataset) box.dataset.threadKey = "";
     box.replaceChildren();
+    recordMsgsScrollMetrics(box);
     syncScrollDownBtn();
     return;
   }
   const tKey = rowKey(S.cur);
   if (!canPatchDom(box) || !box.dataset || box.dataset.threadKey !== tKey) {
-    return renderMsgs();
+    return renderMsgs(opts);
   }
-  const near = isNearBottom(box) && isTabActive();
+  const shouldPin = evaluateStickBeforeRender(box, opts);
   const items = collectMsgRenderItems();
   const desired = new Set(items.map((it) => it.key));
   const byKey = new Map();
@@ -3252,17 +3523,23 @@ function syncMsgsIncremental() {
       box.insertBefore(created, box.children[i] || null);
     }
   }
-  if (near || S.stick) { box.scrollTop = box.scrollHeight; S.stick = false; }
-  syncScrollDownBtn();
+  observeMsgsLayout(box);
+  if (shouldPin) {
+    if (S.msgs.length > 0) { msgsStick.forcePin = false; S.stick = false; }
+    pinMsgsToBottom(box);
+  } else if (!(opts && opts.preserveScroll)) {
+    recordMsgsScrollMetrics(box);
+    syncScrollDownBtn();
+  }
   if (S.info) {
     const infoEl = $("info"), nextInfoSig = threadInfoRenderSig();
     if (!infoEl || !infoEl.dataset || infoEl.dataset.infoRenderSig !== nextInfoSig) syncInfo();
   }
 }
-function renderMsgs() {
+function renderMsgs(opts) {
   const box = $("msgs");
-  if (!S.cur) { if (box && box.dataset) box.dataset.threadKey = ""; box.replaceChildren(); syncScrollDownBtn(); return; }
-  const near = isNearBottom(box) && isTabActive(), frag = document.createDocumentFragment();
+  if (!S.cur) { if (box && box.dataset) box.dataset.threadKey = ""; box.replaceChildren(); recordMsgsScrollMetrics(box); syncScrollDownBtn(); return; }
+  const shouldPin = evaluateStickBeforeRender(box, opts), frag = document.createDocumentFragment();
   let day = "", prev = null;
   const albumDone = new Set();
   const pollLast = S.cur.type === "group" ? lastPollEvent(S.msgs) : null;
@@ -3301,8 +3578,14 @@ function renderMsgs() {
   }
   if (box.dataset) box.dataset.threadKey = rowKey(S.cur);
   box.replaceChildren(frag);
-  if (near || S.stick) { box.scrollTop = box.scrollHeight; S.stick = false; }
-  syncScrollDownBtn();
+  observeMsgsLayout(box);
+  if (shouldPin) {
+    if (S.msgs.length > 0) { msgsStick.forcePin = false; S.stick = false; }
+    pinMsgsToBottom(box);
+  } else if (!(opts && opts.preserveScroll)) {
+    recordMsgsScrollMetrics(box);
+    syncScrollDownBtn();
+  }
   if (S.info) syncInfo();
 }
 function setNotice(text, bad) { const n = $("chat-notice"); n.hidden = !text; n.textContent = text || ""; n.className = "notice" + (bad ? " bad" : ""); }
@@ -4276,7 +4559,7 @@ async function sendRaw(text, extra) {
   setNotice("");
   if (r.message) {
     touchConv(tt, cur.id, r.message, { open: S.cur === cur });
-    if (S.cur === cur) { mergeMsgs([r.message], cur); S.stick = true; if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
+    if (S.cur === cur) { mergeMsgs([r.message], cur); setStickBottom(true, { force: true }); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
     renderList();
   }
   return true;
@@ -5075,6 +5358,7 @@ function scrollToMessage(q) {
   const target = findQuotedMsg(q);
   if (!target) return toast("Tin gốc không còn trong lịch sử đã tải.", 3000);
   const el = document.querySelector('[data-msg-id="' + CSS.escape(target._id) + '"]'); if (!el) return;
+  if (typeof setStickBottom === "function") setStickBottom(false, { cancelSmooth: true });
   el.scrollIntoView({ block: "center", behavior: "smooth" });
   el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1200);
 }
@@ -5583,7 +5867,7 @@ async function sendFiles(files, caption) {
     if (r.message) {
       if ((photo || video) && S.cur === cur) r.message.localUrl = URL.createObjectURL(f);
       touchConv(tt, cur.id, r.message, { open: S.cur === cur });
-      if (S.cur === cur) { mergeMsgs([r.message], cur); S.stick = true; if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
+      if (S.cur === cur) { mergeMsgs([r.message], cur); setStickBottom(true, { force: true }); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
       renderList();
     }
   }
@@ -5641,7 +5925,7 @@ async function toggleRecord() {
       if (S.cur && rowKey(S.cur) === rowKey(recCur)) setNotice("");
       if (r.message) {
         touchConv(tt, recCur.id, r.message, { open: Boolean(S.cur && rowKey(S.cur) === rowKey(recCur)) });
-        if (S.cur && rowKey(S.cur) === rowKey(recCur)) { mergeMsgs([r.message], recCur); S.stick = true; if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
+        if (S.cur && rowKey(S.cur) === rowKey(recCur)) { mergeMsgs([r.message], recCur); setStickBottom(true, { force: true }); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
         renderList();
       }
     };
@@ -6314,7 +6598,17 @@ async function rejectCall(a) {
   await loadCalls();
 }
 // Nút bật/tắt mic, loa, camera của cuộc gọi: điều khiển THIẾT BỊ TRONG NHÀ (mic/loa R1, camera) qua /api/call/media và /api/call/video.
-S.cm = { id: "", mic: false, speaker: false, video: false, busy: "", gain: { mic: 100, speaker: 100 }, bmic: false, bcam: false, listen: false, loaded: false, t0: 0, pollT: 0, camDiag: null, devMenu: "" };
+const FFMPEG_MISSING_MSG = "Thiếu ffmpeg — không gửi/nhận được hình";
+S.cm = { id: "", mic: false, speaker: false, video: false, ffmpegMissing: false, busy: "", gain: { mic: 100, speaker: 100 }, bmic: false, bcam: false, listen: false, loaded: false, t0: 0, pollT: 0, camDiag: null, devMenu: "" };
+function isVideoFfmpegMissing(a) {
+  return !!(
+    ((!a || !S.cm.id || S.cm.id === String(a.call_id)) && S.cm && S.cm.ffmpegMissing)
+    || (a && (
+      (a.media && (a.media.ffmpeg_missing || a.media.video_error === "video_ffmpeg_missing" || (a.media.video && a.media.video.error === "video_ffmpeg_missing")))
+      || (a.diag && a.diag.video_ffmpeg_missing)
+    ))
+  );
+}
 // CỔNG THAO TÁC của cuộc gọi: cụm nút Mic / Loa / Camera / âm lượng CHỈ hiện khi (1) đã có trạng thái thật của cuộc này từ máy chủ và (2) máy chủ báo xong việc tự nối thiết bị
 // theo quy tắc (media.settling = false). Trước đây nút hiện ngay lúc bên kia nghe máy với trạng thái «tắt» đoán mò, trong khi HA còn đang nối mic/loa/camera: bấm nhanh thì bật chồng
 // lên bản tự nối → «không bật được» / luồng bật hai lần. Không thêm độ trễ cố định: chờ ĐÚNG sự kiện «xong» (đo 17/11: 0,1 s khi không có camera, ~2,1 s khi có camera). «Kết thúc» luôn hiện.
@@ -6335,7 +6629,13 @@ function markOpsReady(a) {
 function applyCm(id, r) {
   const on = (x) => !!x && x.alive !== false && !x.idle;      // bộ gửi im lặng chỉ giữ luồng, không phải mic đang bật
   const normGain = (v) => v == null ? 100 : (Number.isFinite(Number(v)) ? Number(v) : 100);
+  const prevId = S.cm.id;
   S.cm = Object.assign(S.cm, { id: String(id), mic: on(r.mic), speaker: on(r.speaker), video: on(r.video) });
+  if (r && typeof r === "object" && ("ffmpeg_missing" in r || "video_error" in r || "video" in r)) {
+    S.cm.ffmpegMissing = !!(r.ffmpeg_missing || r.video_error === "video_ffmpeg_missing" || (r.video && r.video.error === "video_ffmpeg_missing"));
+  } else if (prevId && prevId !== String(id)) {
+    S.cm.ffmpegMissing = false;
+  }
   if (r.gain && typeof r.gain === "object") S.cm.gain = { mic: normGain(r.gain.mic), speaker: normGain(r.gain.speaker) };
   renderCallCard();
 }
@@ -6354,7 +6654,7 @@ async function changeGain(target, step) {
   } catch (e) { toast("Lỗi mạng khi chỉnh âm lượng", 4000); }
 }
 // Lỗi thiếu thiết bị của cuộc gọi: nói bằng lời thường (thiết bị do quy tắc/automation chọn, không còn mặc định).
-const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video" };
+const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
 const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
 // ---- mic và loa CỦA MÁY ĐANG MỞ WEBUI (điện thoại / máy tính) — khác «Mic nhà / Loa nhà» (thiết bị trong nhà do quy tắc chọn) ----
 // Mic: getUserMedia → PCM16 16 kHz → POST mỗi 100 ms vào /api/call/audio/in/<call_id>. Nghe: <audio> phát luồng WAV /api/call/audio/out/<token> (token nằm ở media.audio_token).
@@ -7467,6 +7767,11 @@ function videoView(a, mc) {
     syncSelfVideo(S.vv);
     syncVideoZoomUi(S.vv);
   }
+  const ffmpegMissing = isVideoFfmpegMissing(a);
+  if (S.vv.wait) {
+    S.vv.wait.textContent = ffmpegMissing ? FFMPEG_MISSING_MSG : "Đang chờ hình từ điện thoại…";
+    if (S.vv.wait.classList) S.vv.wait.classList.toggle("warn", ffmpegMissing);
+  }
   return S.vv.el;
 }
 function supportsSpeakerSinkSelect() {
@@ -7866,7 +8171,7 @@ function toggleCallUi() { setCallUi($("callcard").dataset.ui !== "1"); }
 $("callcard").addEventListener("click", () => { if ($("callcard").dataset.ui === "1") setCallUi(true); });
 function renderCallCard() {
   const card = $("callcard"), a = S.calls.active;
-  if (!a) { clearTimeout(macVolDebounceT); macVolDebounceT = 0; S.cm.devMenu = ""; card.classList.remove("mac-callcard"); syncMacVideoWindow(null, false, null); cleanupVideoView(S.vv); S.vv = null; card.hidden = true; card.replaceChildren(); showVideoWin(null); delete card.dataset.state; delete card.dataset.video; delete card.dataset.ui; clearTimeout(ccHideT); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); return; }
+  if (!a) { clearTimeout(macVolDebounceT); macVolDebounceT = 0; S.cm.devMenu = ""; S.cm.ffmpegMissing = false; card.classList.remove("mac-callcard"); syncMacVideoWindow(null, false, null); cleanupVideoView(S.vv); S.vv = null; card.hidden = true; card.replaceChildren(); showVideoWin(null); delete card.dataset.state; delete card.dataset.video; delete card.dataset.ui; clearTimeout(ccHideT); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); return; }
   const row = rowOf(a.type === "group" ? "group" : "user", a.thread_id) || { id: String(a.thread_id), name: peerName(a), type: a.type === "group" ? "group" : "user" };
   if (a.direction === "in" && a.status === "incoming" && !a.answered_at) {       // cuộc gọi ĐẾN, chưa ai nghe: popup hai nút như Ralo PC
     S.cm.devMenu = ""; card.classList.remove("mac-callcard");
@@ -7908,6 +8213,7 @@ function renderCallCard() {
     answered && macVideoWinSupported() && isVideoCallActive(a, mc) ? h("div", { class: "popout-row mac-vwin-bar" }, macVideoWinOpen()
       ? [h("span", { class: "popout-note" }, "Video đang ở cửa sổ riêng"), h("button", { class: "link", type: "button", onclick: focusMacVideoWindow }, "Hiện cửa sổ"), h("button", { class: "link", type: "button", onclick: dockMacVideoWindow }, "Thu về đây")]
       : h("button", { class: "link", type: "button", onclick: openMacVideoWindow }, svg("popout"), " Mở cửa sổ video")) : null,
+    answered && isVideoFfmpegMissing(a) ? h("div", { class: "warn", role: "alert" }, FFMPEG_MISSING_MSG) : null,
     answered && noMedia ? h("div", { class: "warn" }, "Đã nối hơn 8 giây nhưng chưa thấy gói tiếng/hình nào chạy qua; bên kia có thể báo “kết nối không ổn định”.") : null,
     a.request_sent === false ? h("div", { class: "warn" }, "Bước 2 chưa gửi được, bên kia có thể chưa đổ chuông.") : null,
     answered ? (opsReady(a) ? mediaToggles() : h("div", { class: "ops-wait", role: "status" }, "Đang nối với Ralo, mic, loa, camera…")) : null,
@@ -7919,7 +8225,7 @@ function renderCallCard() {
   if (vvEl && card.dataset.video !== "1") setCallUi(false);                   // vừa có hình: bắt đầu ở trạng thái ẩn thao tác
   card.dataset.video = vvEl ? "1" : "0";                                      // điện thoại: có hình thì hình phủ cả màn hình, thẻ chỉ còn lớp nút phía trên
   showVideoWin(vvEl);        // khung hình đối tác là CỬA SỔ RIÊNG; đã tách ra cửa sổ trình duyệt thì không vẽ thêm ở đây (tránh hai luồng)
-  if (answered && S.cm.id !== String(a.call_id)) { clearTimeout(macVolDebounceT); macVolDebounceT = 0; S.cm.id = String(a.call_id); S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.loaded = false; S.cm.t0 = performance.now(); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); refreshCallMedia(); }
+  if (answered && S.cm.id !== String(a.call_id)) { clearTimeout(macVolDebounceT); macVolDebounceT = 0; S.cm.id = String(a.call_id); S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.ffmpegMissing = false; S.cm.loaded = false; S.cm.t0 = performance.now(); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); refreshCallMedia(); }
   card._since = since;
   syncMacVideoControlState();
 }
@@ -9967,7 +10273,8 @@ function onMessageEvent(ev) {
     const box = $("msgs");
     const shouldStick = canReadNow || (m._out && isNearBottom(box) && isTabActive());
     const added = mergeMsgs([msg], th);
-    if (shouldStick) S.stick = true;
+    if (shouldStick) setStickBottom(true, { force: true });
+    else setStickBottom(false);
     if (!m._out && !canReadNow && (added || !alreadyInCur)) queueUnreadNewMsg(m);
     const prevFilesJson = JSON.stringify(S.files || {});
     loadFiles().then(() => { if (S.cur === cur && JSON.stringify(S.files || {}) !== prevFilesJson) { if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); } });
@@ -9998,6 +10305,7 @@ function removeThreadLocal(type, id, reason) {
   }
   if (S.cur && S.cur.type === type && String(S.cur.id) === tid) {
     S.cur = null; S.msgs = []; S.info = false;
+    if (typeof setStickBottom === "function") setStickBottom(false, { cancelSmooth: true });
     if (typeof resetScrollDownState === "function") resetScrollDownState();
     if (typeof closeLightbox === "function") closeLightbox();
     if (typeof closeChatSearch === "function") closeChatSearch(true);
@@ -10495,7 +10803,17 @@ $("btn-more").addEventListener("click", () => popup($("btn-more"), [
   { label: "Dịch vụ cho hội thoại này", icon: "grid", run: () => toggleChatSvcPanel() },
   { label: "Dịch vụ khác…", icon: "grid", run: () => openServicesForContext(S.cur) }], { up: true, right: false }));
 document.querySelector("#pane-chat .head").addEventListener("click", (e) => { if (S.cur && e.target.closest("#chat-av, .head-main")) $("btn-info").click(); });
-$("msgs").addEventListener("scroll", onMsgsScroll, { passive: true });
+const msgsBoxEl = $("msgs");
+if (msgsBoxEl) {
+  msgsBoxEl.addEventListener("scroll", onMsgsScroll, { passive: true });
+  msgsBoxEl.addEventListener("load", onMsgsLayoutChange, true);
+  msgsBoxEl.addEventListener("error", onMsgsLayoutChange, true);
+  msgsBoxEl.addEventListener("loadedmetadata", onMsgsLayoutChange, true);
+  observeMsgsLayout(msgsBoxEl);
+}
+if (typeof document !== "undefined" && document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+  document.fonts.ready.then(() => keepMsgsBottomIfSticking($("msgs")));
+}
 if ($("btn-scroll-bottom")) $("btn-scroll-bottom").addEventListener("click", () => scrollToBottom());
 document.addEventListener("visibilitychange", onVisibilityOrFocus);
 window.addEventListener("focus", onVisibilityOrFocus);
@@ -10607,6 +10925,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

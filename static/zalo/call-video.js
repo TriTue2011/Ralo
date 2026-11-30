@@ -147,9 +147,20 @@ function peerName(a) {
   return a && a.type === "group" ? "Nhóm Ralo" : "Cuộc gọi video";
 }
 
+const FFMPEG_MISSING_MSG = "Thiếu ffmpeg — không gửi/nhận được hình";
+
 function isVideoCallActive(a) {
   const mc = a && a.media && a.media.counters;
   return !!a && (a.type === "video" || !!(mc && mc.video_rx > 0));
+}
+
+function isVideoFfmpegMissing(a) {
+  return !!(
+    a && (
+      (a.media && (a.media.ffmpeg_missing || a.media.video_error === "video_ffmpeg_missing" || (a.media.video && a.media.video.error === "video_ffmpeg_missing")))
+      || (a.diag && a.diag.video_ffmpeg_missing)
+    )
+  );
 }
 
 function renderSelfAvatar() {
@@ -935,7 +946,10 @@ function endAndClose() {
   S.lastMediaVideo = false;
   const stage = $("cv-stage"), waitEl = $("cv-wait"), tm = $("cv-tm");
   if (stage) stage.dataset.state = "end";
-  if (waitEl) waitEl.textContent = "Cuộc gọi đã kết thúc";
+  if (waitEl) {
+    waitEl.textContent = "Cuộc gọi đã kết thúc";
+    if (waitEl.classList) waitEl.classList.remove("warn");
+  }
   if (tm) tm.textContent = "";
   if (!S.ended) {
     S.ended = true;
@@ -974,8 +988,12 @@ function render() {
 
   const stage = $("cv-stage"), waitEl = $("cv-wait");
   if (answered) {
+    const ffmpegMissing = isVideoFfmpegMissing(a);
     if (stage && !$("cv-box")?.classList.contains("on")) stage.dataset.state = "wait";
-    if (waitEl) waitEl.textContent = "Đang chờ hình…";
+    if (waitEl) {
+      waitEl.textContent = ffmpegMissing ? FFMPEG_MISSING_MSG : "Đang chờ hình…";
+      if (waitEl.classList) waitEl.classList.toggle("warn", ffmpegMissing);
+    }
     startRemoteVideo(a);
     startSelfVideo(a);
     const mediaVideo = !!(a.media && a.media.video && a.media.video.alive !== false);
@@ -985,7 +1003,10 @@ function render() {
     S.lastMediaVideo = mediaVideo;
   } else {
     if (stage) stage.dataset.state = "wait";
-    if (waitEl) waitEl.textContent = "Đang chờ kết nối…";
+    if (waitEl) {
+      waitEl.textContent = "Đang chờ kết nối…";
+      if (waitEl.classList) waitEl.classList.remove("warn");
+    }
   }
   updateTimerText();
   if (!S.ctrl.synced && a && a.media && a.media.gain && typeof a.media.gain.speaker === "number") {
@@ -1182,6 +1203,8 @@ if (typeof window !== "undefined" && typeof window.__CALL_VIDEO_TEST_HOOK__ === 
     exitZoom,
     dockWindow,
     isVideoCallActive,
+    isVideoFfmpegMissing,
+    FFMPEG_MISSING_MSG,
     peerName,
   });
 }

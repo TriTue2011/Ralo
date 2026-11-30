@@ -1920,3 +1920,42 @@ async fn web_session_incoming_call_sends_zero_voicecall_and_emits_sse_and_webhoo
     assert!(wire.requests.lock().unwrap().is_empty());
     service.shutdown();
 }
+
+#[tokio::test]
+async fn video_ffmpeg_missing_records_calltrace_and_exposes_snapshot() {
+    let (service, media, _wire, root, _server) = setup(0, 0, false, true).await;
+    let id: u32 = 972;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+    let sub = service.events.subscribe(None).unwrap();
+
+    *media.state.lock().unwrap() = Some(super::super::media::MediaState {
+        srtp_wired: true,
+        video: Some(json!({"alive": false, "error": "video_ffmpeg_missing"})),
+        ffmpeg_missing: true,
+        ..Default::default()
+    });
+    media.emit(id, MediaEvent::VideoFfmpegMissing);
+    flush().await;
+
+    assert_eq!(service.store.find(id).unwrap().diag["video_ffmpeg_missing"], true);
+    let sse_ev = tokio::time::timeout(Duration::from_secs(2), sub.next()).await.unwrap();
+    assert_eq!(sse_ev["type"], "call");
+
+    let snap = service.snapshot();
+    assert_eq!(snap["active"]["media"]["ffmpeg_missing"], true);
+    assert_eq!(snap["active"]["media"]["video_error"], "video_ffmpeg_missing");
+    assert_eq!(snap["active"]["media"]["video"]["error"], "video_ffmpeg_missing");
+
+    let ctrl = service.control_media(id, "start", "video", json!({})).await.unwrap();
+    assert_eq!(ctrl["ok"], true);
+    assert_eq!(ctrl["ffmpeg_missing"], true);
+    assert_eq!(ctrl["video_error"], "video_ffmpeg_missing");
+
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(
+        log.contains("stage=video_ffmpeg_missing reason=khong_tim_thay_ffmpeg"),
+        "missing expected calltrace line in:\n{log}"
+    );
+    service.shutdown();
+}
