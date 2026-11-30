@@ -403,7 +403,8 @@ test("1. collectThreadMedia: tách đúng Ảnh, Video, Tệp (badge PDF/DOCX, h
   assert.equal(arch.files.length, 2);
   assert.equal(arch.files[0].ext, "DOCX");
   assert.equal(arch.files[0].download, false);
-  assert.match(arch.files[0].href, /\/api\/file\/view\?.*msg_id=f-docx/);
+  // /api/file/view chỉ phục vụ ảnh/video/âm thanh (máy chủ trả 415 cho .docx) ⇒ tệp chưa tải về dùng địa chỉ gốc như nút «Mở» (30/11).
+  assert.equal(arch.files[0].href, "https://cdn.zdn.vn/tl.docx");
 
   assert.equal(arch.files[1].ext, "PDF");
   assert.equal(arch.files[1].download, true);

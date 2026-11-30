@@ -689,6 +689,14 @@ pub fn sanitize_detail(detail: &str) -> String {
             let low = k.to_ascii_lowercase();
             if low == "path" {
                 out.push(format!("{k}={}", sanitize_path(v)));
+            } else if low.len() >= 2 && low.len() <= 3 && low.starts_with('r') && low[1..].bytes().all(|b| b.is_ascii_digit()) {
+                // Ghi vết từng relay trong dead_media: «rN=<4|6><j|-><init>/<type02>/<nhận>» — chỉ số đếm, không địa chỉ.
+                let valid = v.len() <= 24 && {
+                    let b = v.as_bytes();
+                    b.len() >= 7 && matches!(b[0], b'4' | b'6') && matches!(b[1], b'j' | b'-')
+                        && v[2..].split('/').count() == 3 && v[2..].split('/').all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                };
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if matches!(
                 low.as_str(),
                 "call_id"
@@ -986,6 +994,11 @@ fn is_bad(entry: &CallEntry) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::Fixture;
+
+    #[test]
+    fn relay_detail_tokens_survive_sanitize() {
+        assert_eq!(sanitize_detail("r0=4j34/21/591 r9=6-2/0/0 r1=4j1.2.3.4/1/1"), "r0=4j34/21/591 r9=6-2/0/0 r1=<an>");
+    }
 
     #[test]
     fn note_formats_whitelists_stages_masks_secrets_and_rotates_chung() {

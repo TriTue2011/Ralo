@@ -12,7 +12,7 @@ const top = Array.from({ length: 5 }, (_, i) => ({ id: `fake-${i}`, name: ["An M
 const group = { id: "fake-group", name: "Nhóm kiểm thử", avatar: "", member_count: 322, members: top.map((m) => m.id), top_members: top, member_ids: Array.from({ length: 322 }, (_, i) => `fake-${i}`) };
 
 async function browserFixture() {
-  const state = { calls: [], failures: 0, delay: 0, fail: false, ownAvatar: top[0].avatar, ownError: false };
+  const state = { calls: [], sends: [], failures: 0, delay: 0, fail: false, ownAvatar: top[0].avatar, ownError: false };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const json = (data, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(data)); };
@@ -40,6 +40,12 @@ async function browserFixture() {
     if (url.pathname.includes("/updates")) return json({ messages: [] });
     if (url.pathname === "/api/file/list") return json({ files: [] });
     if (url.pathname.includes("/reactions")) return json({ reactions: {} });
+    if (url.pathname.endsWith("/sendfile")) {
+      const chunks = []; for await (const chunk of req) chunks.push(chunk);
+      const form = await new Response(Buffer.concat(chunks), { headers: { "Content-Type": req.headers["content-type"] } }).formData();
+      state.sends.push({ path: url.pathname, desc: form.get("desc"), mentions: JSON.parse(form.get("mentions") || "[]") });
+      return json({ ok: true });
+    }
     return json({ ok: true, data: {} });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -159,13 +165,33 @@ test("@All gắn thẻ mọi người trong nhóm: hiện đầu danh sách gõ 
     await b.until("!!document.getElementById('msg-in')");
     await b.evaluate("const input = document.getElementById('msg-in'); input.focus(); document.execCommand('insertText', false, '@');");
     assert.ok(await b.evaluate("!document.getElementById('mentions').hidden"), "bảng gợi ý phải mở khi gõ @");
-    assert.ok(await b.evaluate("document.getElementById('mentions').querySelectorAll('button')[0].textContent.includes('Tất cả')"), "Tất cả phải là lựa chọn đầu tiên");
+    assert.ok(await b.evaluate("document.getElementById('mentions').querySelectorAll('button')[0].textContent.includes('All')"), "All phải là lựa chọn đầu tiên");
     await b.evaluate("document.getElementById('mentions').querySelector('button').click()");
-    assert.equal(await b.evaluate("document.getElementById('msg-in').textContent.trim()"), "@Tất cả");
-    assert.deepEqual(await b.evaluate("testApp.S.mentions"), [{ uid: "-1", name: "Tất cả" }]);
-    // Gõ "@all" (không dấu) cũng phải khớp được "Tất cả" (so sánh không phân biệt dấu/hoa thường qua plain()).
+    assert.equal(await b.evaluate("document.getElementById('msg-in').textContent.trim()"), "@All");
+    assert.deepEqual(await b.evaluate("testApp.S.mentions"), [{ uid: "-1", name: "All" }]);
+    // Gõ "@all" (không phân biệt hoa thường) vẫn khớp «All»; gõ «@tat» (tiếng Việt không dấu) cũng ra mục này.
     await b.evaluate("testApp.clearComposer(); testApp.S.mentions = []; document.execCommand('insertText', false, '@all');");
-    assert.ok(await b.evaluate("!document.getElementById('mentions').hidden && document.getElementById('mentions').textContent.includes('Tất cả')"), "gõ 'all' vẫn khớp Tất cả");
+    assert.ok(await b.evaluate("!document.getElementById('mentions').hidden && document.getElementById('mentions').textContent.includes('All')"), "gõ 'all' vẫn khớp All");
+    await b.evaluate("testApp.clearComposer(); document.execCommand('insertText', false, '@tất');");
+    assert.ok(await b.evaluate("!document.getElementById('mentions').hidden && document.getElementById('mentions').textContent.includes('All')"), "gõ tiếng Việt vẫn tìm được All");
+    await b.evaluate(`testApp.clearComposer();
+      document.execCommand('insertText', false, '  😀 Chào ');
+      testApp.pickMention({ id: '-1', name: 'All' }, 0);
+      document.execCommand('insertText', false, 'cập nhật  ');
+      const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+      testApp.S.pending = [new File([png], 'a.png', { type: 'image/png' })];
+      testApp.sendText();`);
+    await b.until("testApp.S.pending.length === 0 && !document.getElementById('msg-in').textContent");
+    for (let i = 0; i < 100 && !b.state.sends.length; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(b.state.sends, [{ path: "/api/thread/fake-group/sendfile", desc: "😀 Chào @All cập nhật", mentions: [{ uid: "-1", pos: 8, len: 4 }] }]);
+    // Tin nhận từ điện thoại: tô thẻ trong cả tin chữ và chú thích ảnh, bấm @All giữ nguyên nhóm.
+    await b.evaluate(`testApp.mergeMsgs([
+      { id: 'all-text', sender_id: 'fake-1', text: '😀 @All cập nhật', time: Date.now()/1000, kind: 'text', direction: 'in', mentions: [{ uid: '-1', pos: 3, len: 4, type: 1 }] },
+      { id: 'all-photo', sender_id: 'fake-1', text: '😀 @All cập nhật', time: Date.now()/1000+1, kind: 'photo', direction: 'in', file_url: '${face('#3468ad')}', mentions: [{ uid: '-1', pos: 3, len: 4, type: 1 }] }
+    ]); testApp.renderMsgs();`);
+    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('#msgs button.mention')].map(el => el.textContent)"), ["@All", "@All"]);
+    await b.evaluate("document.querySelector('#msgs button.mention').click()");
+    assert.equal(await b.evaluate("testApp.S.cur.id"), "fake-group");
     assert.deepEqual(b.errors, []);
   } finally { await b.close(); }
 });

@@ -735,6 +735,7 @@ describe("zalo audit fixes", () => {
       appStatus: { logged_in: true, desktop: "macos" },
       fetchHandler: async (u) => {
         if (u.startsWith("/api/file/view")) return { ok: true, status: 200, blob: async () => new mac.sandbox.Blob(["data"], { type: "image/jpeg" }) };
+        if (u.startsWith("/api/file/redownload")) return { ok: true, status: 200, json: async () => ({ ok: true, file_name: "f.pdf", status: "downloaded" }) };
         return undefined;
       },
     });
@@ -768,7 +769,8 @@ describe("zalo audit fixes", () => {
       for (const a of args) if (a && a.tagName === "A") clickedLinks.push({ href: a.getAttribute("href"), target: a.getAttribute("target"), download: a.getAttribute("download") });
       return origAppend(...args);
     };
-    await mac.hook.saveToDevice({ _id: "m9", kind: "file", file_url: "https://ex/f.pdf", file_name: "f.pdf" });
+    // Ảnh/video/âm thanh chưa tải về: lấy qua /api/file/view thành blob (tệp thường thì /api/file/view trả 415 — xem dưới).
+    await mac.hook.saveToDevice({ _id: "m9", kind: "file", file_url: "https://ex/f.mp4", file_name: "f.mp4" });
     assert.equal(clickedLinks.length, 1);
     assert.match(clickedLinks[0].href, /^blob:mock-/);
     assert.equal(clickedLinks[0].target, null, "macOS download must not use target=_blank");
@@ -776,6 +778,13 @@ describe("zalo audit fixes", () => {
     assert.ok(revokeTimer, "must schedule 10s revokeObjectURL");
     revokeTimer.fn();
     assert.ok(mac.revokedUrls.includes(clickedLinks[0].href));
+    // Tệp thường (.pdf) chưa tải về: Ralo tải về trước (redownload) rồi lưu từ /api/file/download, không blob, không tab mới.
+    clickedLinks.length = 0;
+    await mac.hook.saveToDevice({ _id: "m10", kind: "file", file_url: "https://ex/f.pdf", file_name: "f.pdf" });
+    assert.equal(clickedLinks.length, 1);
+    assert.match(clickedLinks[0].href, /^\/api\/file\/download\?.*msg_id=m10/);
+    assert.equal(clickedLinks[0].download, "f.pdf");
+    assert.equal(clickedLinks[0].target, null);
   });
 
   it("(f) toggleRecord handles missing MediaRecorder, concurrent clicks, thread switch cancel, and MediaRecorder error", async () => {

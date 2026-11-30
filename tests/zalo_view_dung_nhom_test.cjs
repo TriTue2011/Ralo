@@ -442,3 +442,32 @@ test("4. Đột biến trả viewUrl/downloadUrl về chỉ dùng S.cur -> tin n
   assert.match(hook.viewUrl(mA), new RegExp(`thread_id=${GROUP_B.id}`), "bản đột biến sinh URL sai sang nhóm B");
   assert.match(hook.downloadUrl(mA), new RegExp(`thread_id=${GROUP_B.id}`), "bản đột biến sinh downloadUrl sai sang nhóm B");
 });
+
+test("2. Tệp thường (.xlsx) chưa tải về: KHÔNG dựng /api/file/view (máy chủ trả 415) — Lưu về máy nhờ Ralo tải về rồi lưu từ /api/file/download", async () => {
+  const calls = [];
+  const { hook, sandbox } = createSandbox({ fetch: async (url, opt) => { calls.push([url, opt && opt.method]);
+    return { ok: true, status: 200, json: async () => ({ ok: true, file_name: "Bien_ban.xlsx", status: "downloaded" }), text: async () => "{}" }; } });
+  hook.S.uid = ACCOUNT;
+  hook.S.cur = { id: "8254684272981370001", type: "user", name: "Bạn" };
+  hook.S.files = {};
+  const xlsx = { id: "8545118076001", kind: "file", direction: "in", sender_id: "u1", time: 200,
+    file_name: "Bien_ban.xlsx", file_url: "https://f21-zpc.zdn.vn/Bien_ban.xlsx" };
+  const audio = { id: "8545118076002", kind: "file", direction: "in", sender_id: "u1", time: 201,
+    file_name: "ghi-am.m4a", file_url: "https://f21-zpc.zdn.vn/ghi-am.m4a" };
+  const photo = { id: "8545118076003", kind: "photo", direction: "in", sender_id: "u1", time: 202, file_url: "https://photo.zdn.vn/a.jpg" };
+  hook.mergeMsgs([xlsx, audio, photo], hook.S.cur);
+  const [mX, mA, mP] = hook.S.msgs;
+  assert.equal(hook.mediaSrc(mX), "", "tệp xlsx không được trỏ vào /api/file/view");
+  assert.match(hook.mediaSrc(mA), /\/api\/file\/view\?/, "âm thanh vẫn xem qua Ralo");
+  assert.match(hook.mediaSrc(mP), /\/api\/file\/view\?/, "ảnh vẫn xem qua Ralo");
+  const clicked = [];
+  const origH = sandbox.document.createElement;
+  sandbox.document.createElement = (tag) => { const el = origH.call(sandbox.document, tag); if (tag === "a") el.click = () => clicked.push({ href: el.getAttribute("href"), target: el.getAttribute("target"), download: el.getAttribute("download") }); return el; };
+  calls.length = 0;
+  await hook.saveToDevice(mX);
+  assert.ok(calls.some(([u, m]) => u.startsWith("/api/file/redownload") && m === "POST"), "phải nhờ Ralo tải tệp về trước");
+  assert.equal(clicked.length, 1, "Lưu về máy phải kích hoạt đúng một liên kết");
+  assert.match(clicked[0].href, new RegExp("^/api/file/download\\?thread_type=user&thread_id=8254684272981370001&msg_id=" + xlsx.id));
+  assert.equal(clicked[0].download, "Bien_ban.xlsx");
+  assert.equal(clicked[0].target, null);
+});

@@ -3,7 +3,7 @@
 //! `<data>/tls/` (DER, quyền 0600); trình duyệt hỏi tin cậy MỘT lần rồi `getUserMedia` dùng được. Tắt bằng `ZALO_PC_HTTPS=0`.
 use std::{future::Future, net::SocketAddr, path::{Path, PathBuf}, sync::Arc};
 
-use axum::{extract::ConnectInfo, Extension, Router};
+use axum::{extract::{ConnectInfo, Request}, http::{header, uri::Authority, Method}, middleware::{self, Next}, response::{IntoResponse, Redirect}, Extension, Router};
 use hyper_util::{rt::{TokioExecutor, TokioIo}, server::conn::auto::Builder, service::TowerToHyperService};
 use rustls::{pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer}, ServerConfig};
 use tokio::net::TcpListener;
@@ -66,7 +66,66 @@ pub(crate) fn acceptor(dir: &Path, addr: SocketAddr) -> Result<TlsAcceptor, Stri
 }
 
 pub(crate) fn enabled() -> bool {
-    !matches!(std::env::var("ZALO_PC_HTTPS").unwrap_or_default().trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+    opt_out_enabled(&std::env::var("ZALO_PC_HTTPS").unwrap_or_default())
+}
+
+fn opt_out_enabled(value: &str) -> bool {
+    !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+}
+
+fn redirect_enabled(https: bool, value: &str) -> bool {
+    https && opt_out_enabled(value)
+}
+
+/// Chỉ nâng cấp điều hướng HTML trực tiếp; API/ingress/desktop và các luồng dữ liệu giữ nguyên HTTP.
+fn navigation_target(request: &Request, peer: SocketAddr) -> Option<String> {
+    let headers = request.headers();
+    let path = request.uri().path();
+    if request.method() != Method::GET || peer.ip().to_canonical().is_loopback()
+        || headers.contains_key("x-ingress-path")
+        || path == "/api" || path.starts_with("/api/")
+        || ["/webhook", "/webhooks"].iter().any(|p| path.strip_prefix(p).is_some_and(|tail| tail.is_empty() || tail.starts_with('/')))
+        || headers.contains_key("x-requested-with")
+        // Sau reverse proxy (Cloudflare Tunnel, nginx…) proxy đã lo HTTPS phía trình duyệt; chuyển hướng ở đây sinh vòng lặp (Kiểm Định M1, 30/11).
+        // Chỉ dùng header này để BỎ chuyển hướng — client tự gửi cũng chỉ làm mất nâng cấp, không mở được gì thêm.
+        || ["x-forwarded-proto", "x-forwarded-for", "x-forwarded-host", "forwarded", "cf-visitor"].iter().any(|h| headers.contains_key(*h))
+        || headers.contains_key(header::UPGRADE) || headers.contains_key("sec-websocket-key") {
+        return None;
+    }
+    let accepts = |mime: &str| headers.get_all(header::ACCEPT).iter().filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|part| part.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(mime)));
+    if !accepts("text/html") || accepts("text/event-stream") { return None; }
+    // Khi có Fetch Metadata, fetch/XHR/tài nguyên nhúng không được nhầm thành điều hướng.
+    if headers.get("sec-fetch-mode").is_some_and(|v| v != "navigate") { return None; }
+    if headers.get("sec-fetch-dest").is_some_and(|v| !["document", "iframe", "frame"].iter().any(|dest| v == *dest)) { return None; }
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let authority: Authority = host.parse().ok()?;
+    if authority.host().is_empty() || host.contains('@')
+        || (host.contains(':') && !host.ends_with(']') && authority.port_u16().is_none()) { return None; }
+    Some(format!("https://{authority}{}", request.uri().path_and_query()?.as_str()))
+}
+
+/// Gắn chính sách theo kết nối thật, không tin X-Forwarded-Proto/Host do client tự gửi.
+fn connection_app(app: Router, peer: SocketAddr, tls: bool, redirect: bool) -> Router {
+    app.layer(middleware::from_fn(move |request: Request, next: Next| async move {
+        if !tls && redirect {
+            if let Some(target) = navigation_target(&request, peer) {
+                // 308 nhưng không lưu cache quyết định phụ thuộc header ingress/Fetch Metadata.
+                return ([(header::CACHE_CONTROL, "no-store")], Redirect::permanent(&target)).into_response();
+            }
+        }
+        let mut response = next.run(request).await;
+        if tls {
+            for (name, value) in response.headers_mut().iter_mut() {
+                if name != header::SET_COOKIE { continue; }
+                let Ok(raw) = value.to_str() else { continue; };
+                if raw.starts_with("zalo_pc_app=") && !raw.split(';').skip(1).any(|v| v.trim().eq_ignore_ascii_case("secure")) {
+                    if let Ok(secure) = format!("{raw}; Secure").parse() { *value = secure; }
+                }
+            }
+        }
+        response
+    })).layer(Extension(ConnectInfo(peer)))
 }
 
 /// Vòng nhận kết nối: HTTP thường hoặc TLS tuỳ byte đầu. Dừng khi `shutdown` xong.
@@ -78,6 +137,7 @@ where F: Future<Output = ()> + Send + 'static {
 async fn serve_dual_limited<F>(listener: TcpListener, app: Router, acceptor: TlsAcceptor, shutdown: F, max_connections: usize) -> Result<(), String>
 where F: Future<Output = ()> + Send + 'static {
     let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let redirect = redirect_enabled(true, &std::env::var("ZALO_PC_HTTPS_REDIRECT").unwrap_or_default());
     tokio::pin!(shutdown);
     loop {
         let (stream, peer) = tokio::select! {
@@ -85,7 +145,7 @@ where F: Future<Output = ()> + Send + 'static {
             accepted = listener.accept() => match accepted { Ok(v) => v, Err(e) => { eprintln!("zalo-rs: accept lỗi: {e}"); continue; } },
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else { drop(stream); continue; };
-        let service = TowerToHyperService::new(app.clone().layer(Extension(ConnectInfo(peer))));
+        let app = app.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -95,6 +155,7 @@ where F: Future<Output = ()> + Send + 'static {
                 _ => return,
             }
             let builder = Builder::new(TokioExecutor::new());
+            let service = TowerToHyperService::new(connection_app(app, peer, first[0] == TLS_HELLO, redirect));
             if first[0] == TLS_HELLO {
                 if let Ok(Ok(tls)) = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await { let _ = builder.serve_connection_with_upgrades(TokioIo::new(tls), service).await; }
             } else {
@@ -107,18 +168,180 @@ where F: Future<Output = ()> + Send + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::{HeaderValue, StatusCode}, response::Response};
+    use tower::ServiceExt;
+
+    fn browser_request(method: &str, path: &str, headers: &[(&str, &str)]) -> Request {
+        let mut request = Request::builder().method(method).uri(path)
+            .header(header::HOST, "ralo.lan:8095")
+            .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+            .body(Body::empty()).unwrap();
+        for (name, value) in headers {
+            request.headers_mut().insert(axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(), value.parse().unwrap());
+        }
+        request
+    }
+
+    async fn reply(peer: &str, tls: bool, redirect: bool, request: Request) -> Response {
+        let app = Router::new().fallback(|| async { "unchanged" });
+        connection_app(app, peer.parse().unwrap(), tls, redirect).oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_browser_navigation_redirects_to_https_with_same_authority_path_and_query() {
+        for host in ["ralo.lan:8095", "192.168.1.20:8095", "[fd00::20]:8095"] {
+            for path in ["/", "/login?next=%2Fclassic&name=a%20b", "/classic?x=1&x=2"] {
+                for dest in ["document", "iframe", "frame"] {
+                    let request = browser_request("GET", path, &[("host", host), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", dest)]);
+                    let response = reply("192.168.1.10:40000", false, true, request).await;
+                    assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+                    assert_eq!(response.headers()[header::LOCATION], format!("https://{host}{path}"));
+                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn api_webhooks_streams_and_non_navigation_stay_on_http() {
+        let mut requests = Vec::new();
+        for path in ["/api", "/api/status", "/api/file/view?id=123", "/api/file/download?id=123", "/api/events", "/api/webhooks", "/webhook", "/webhook/in", "/webhooks", "/webhooks/in"] {
+            requests.push(browser_request("GET", path, &[]));
+        }
+        for method in ["POST", "HEAD", "OPTIONS", "PUT", "DELETE"] {
+            requests.push(browser_request(method, "/", &[]));
+        }
+        for headers in [
+            vec![("accept", "application/json")], vec![("accept", "*/*")],
+            vec![("accept", "text/event-stream")], vec![("accept", "text/html,text/event-stream")],
+            vec![("upgrade", "websocket"), ("connection", "Upgrade")],
+            vec![("sec-websocket-key", "fake-key")],
+            vec![("sec-fetch-mode", "cors")], vec![("sec-fetch-mode", "same-origin")],
+            vec![("sec-fetch-dest", "empty")], vec![("sec-fetch-dest", "script")],
+            vec![("x-requested-with", "XMLHttpRequest")],
+            vec![("x-ingress-path", "/api/hassio_ingress/fake-token")], vec![("X-Ingress-Path", "")],
+            vec![("x-forwarded-proto", "https")], vec![("x-forwarded-for", "203.0.113.5")], vec![("x-forwarded-host", "ralo.example.com")],
+            vec![("forwarded", "for=203.0.113.5;proto=https")], vec![("cf-visitor", "{\"scheme\":\"https\"}")],
+        ] {
+            requests.push(browser_request("GET", "/", &headers));
+        }
+        let mut no_accept = browser_request("GET", "/", &[]);
+        no_accept.headers_mut().remove(header::ACCEPT);
+        requests.push(no_accept);
+        for request in requests {
+            let case = format!("{} {} {:?}", request.method(), request.uri(), request.headers());
+            let response = reply("192.168.1.10:40000", false, true, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            assert!(!response.headers().contains_key(header::LOCATION), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_including_macos_and_ipv4_mapped_loopback_is_not_redirected() {
+        for peer in ["127.0.0.1:40000", "127.0.0.2:40000", "[::1]:40000", "[::ffff:127.0.0.1]:40000"] {
+            let response = reply(peer, false, true, browser_request("GET", "/login", &[])).await;
+            assert_eq!(response.status(), StatusCode::OK, "{peer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_opt_out_https_disabled_and_https_requests_are_not_redirected() {
+        for value in ["", "1", "true", "0", "false", " no ", "OFF"] {
+            for https in [false, true] {
+                let redirect = redirect_enabled(https, value);
+                assert_eq!(redirect, https && matches!(value, "" | "1" | "true"));
+                let response = reply("192.168.1.10:40000", false, redirect, browser_request("GET", "/", &[])).await;
+                assert_eq!(response.status(), if redirect { StatusCode::PERMANENT_REDIRECT } else { StatusCode::OK });
+            }
+        }
+        let response = reply("192.168.1.10:40000", true, true, browser_request("GET", "/", &[])).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Nhánh HTTPS tắt (hoặc tạo chứng chỉ thất bại) dùng router gốc, không gắn chính sách TLS.
+        let app = Router::new().fallback(|| async { "http only" });
+        assert_eq!(app.oneshot(browser_request("GET", "/", &[])).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn forwarded_headers_never_steer_redirect_and_invalid_authority_is_rejected() {
+        // Qua reverse proxy (có X-Forwarded-*): KHÔNG chuyển hướng (M1, tránh vòng lặp) — và tuyệt đối không dùng X-Forwarded-Host làm đích.
+        let response = reply("192.168.1.10:40000", false, true, browser_request("GET", "/", &[
+            ("x-forwarded-host", "other.invalid"), ("x-forwarded-proto", "https"), ("x-forwarded-for", "127.0.0.1"),
+        ])).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::LOCATION));
+        for host in ["", "user@ralo.lan:8095", "ralo.lan/path", "ralo.lan:99999", "ralo.lan:abc", "ralo.lan:", "[fd00::20]:99999"] {
+            let response = reply("192.168.1.10:40000", false, true, browser_request("GET", "/", &[("host", host)])).await;
+            assert_eq!(response.status(), StatusCode::OK, "{host}");
+        }
+        let mut request = browser_request("GET", "/", &[]);
+        request.headers_mut().remove(header::HOST);
+        assert_eq!(reply("192.168.1.10:40000", false, true, request).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn only_tls_session_cookies_gain_secure_without_losing_other_cookie_headers() {
+        for tls in [false, true] {
+            let app = Router::new().fallback(|| async {
+                let mut response = ().into_response();
+                for cookie in ["zalo_pc_app=session; HttpOnly; Path=/; SameSite=Lax", "other=keep; Path=/", "zalo_pc_app=; Max-Age=0; Secure"] {
+                    response.headers_mut().append(header::SET_COOKIE, cookie.parse().unwrap());
+                }
+                response
+            });
+            let response = connection_app(app, "192.168.1.10:40000".parse().unwrap(), tls, false)
+                .oneshot(browser_request("POST", "/api/app/login", &[])).await.unwrap();
+            let cookies: Vec<_> = response.headers().get_all(header::SET_COOKIE).iter().collect();
+            assert_eq!(cookies.len(), 3);
+            assert_eq!(cookies[0].to_str().unwrap().ends_with("; Secure"), tls);
+            assert_eq!(cookies[1], &HeaderValue::from_static("other=keep; Path=/"));
+            assert_eq!(cookies[2], &HeaderValue::from_static("zalo_pc_app=; Max-Age=0; Secure"));
+        }
+    }
+
+    #[tokio::test]
+    async fn https_login_sets_secure_cookie_and_keeps_session_working() {
+        let root = crate::test_support::Fixture::new();
+        let app = crate::rest::router(root.config(&[]).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = acceptor(&root.0.join("tls"), addr).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_dual(listener, app, acceptor, async move { let _ = stopped.await; }));
+        let client = reqwest::Client::builder().no_proxy().danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        for scheme in ["http", "https"] {
+            let base = format!("{scheme}://{addr}");
+            assert_eq!(client.get(format!("{base}/login")).header(header::ACCEPT, "text/html").send().await.unwrap().status(), StatusCode::OK);
+            let login = client.post(format!("{base}/api/app/login")).header(header::CONTENT_TYPE, "application/json")
+                .body(r#"{"username":"nguoi-thu","password":"mat-khau-gia-de-thu"}"#).send().await.unwrap();
+            assert_eq!(login.status(), StatusCode::OK);
+            let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap();
+            assert_eq!(cookie.contains("; Secure"), scheme == "https");
+            let cookie = cookie.split(';').next().unwrap();
+            let status = client.get(format!("{base}/api/app/status")).header(header::COOKIE, cookie)
+                .send().await.unwrap().text().await.unwrap();
+            let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+            assert_eq!(status["logged_in"], true);
+            let logout = client.post(format!("{base}/api/app/logout")).header(header::COOKIE, cookie).send().await.unwrap();
+            assert_eq!(logout.status(), StatusCode::OK);
+            assert_eq!(logout.headers()[header::SET_COOKIE].to_str().unwrap().contains("; Secure"), scheme == "https");
+        }
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
 
     /// HTTP thường và HTTPS (chứng chỉ tự ký) trả lời trên CÙNG một cổng; chứng chỉ được lưu và dùng lại ở lần sau.
     #[tokio::test]
     async fn http_and_https_share_one_port_and_the_certificate_is_reused() {
-        let dir = std::env::temp_dir().join(format!("tggw-tls-test-{}", std::process::id()));
+        let root = crate::test_support::Fixture::new();
+        let dir = root.0.join("tls");
         let app = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = acceptor(&dir, addr).unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve_dual(listener, app, acceptor, async move { let _ = stopped.await; }));
-        let client = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+        let client = reqwest::Client::builder().no_proxy().danger_accept_invalid_certs(true).build().unwrap();
         for scheme in ["http", "https"] {
             let body = client.get(format!("{scheme}://{addr}/ping")).send().await.unwrap().text().await.unwrap();
             assert_eq!(body, "pong", "{scheme}");
@@ -135,7 +358,8 @@ mod tests {
     #[tokio::test]
     async fn connection_cap_sheds_excess_and_recovers_after_close() {
         use tokio::io::AsyncReadExt;
-        let dir = std::env::temp_dir().join(format!("tggw-tls-cap-{}", std::process::id()));
+        let root = crate::test_support::Fixture::new();
+        let dir = root.0.join("tls");
         let app = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
