@@ -2562,16 +2562,10 @@ function applySpriteFrames(el, spriteUrl, frames, duration, frameWidth, frameHei
     el.style.backgroundSize = (n * 100) + "% 100%";
     setStyleVar(el, "--sprite-frames", String(n));
     setStyleVar(el, "--sprite-end", endPct);
-    const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-    if (reduced) {
-      el.style.animation = "none";
-      el.style.backgroundPosition = restPos;
-      el.dataset.reducedMotion = "1";
-    } else {
-      delete el.dataset.reducedMotion;
-      el.style.backgroundPosition = "0% 0";
-      el.style.animation = "sticker-sprite-play " + durMs + "ms steps(" + n + ", end) infinite";
-    }
+    // Sticker động luôn phát như Zalo PC, KHÔNG theo prefers-reduced-motion của hệ điều hành (chủ máy 30/11).
+    delete el.dataset.reducedMotion;
+    el.style.backgroundPosition = "0% 0";
+    el.style.animation = "sticker-sprite-play " + durMs + "ms steps(" + n + ", end) infinite";
   } else {
     el.style.backgroundSize = "contain";
     el.style.backgroundPosition = "center";

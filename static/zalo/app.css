@@ -793,9 +793,9 @@ html[data-bp="phone"] .callcard .zcall-bar .zcall-hang { width: 2.25rem; height:
 .qrbox .qrph { width: 15rem; height: 15rem; margin: 0 auto; border-radius: 0.75rem; background: var(--surface-2); display: grid; place-items: center; color: var(--muted); }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
+  /* Sticker/emoji động LUÔN chạy như Zalo PC (chủ máy 30/11: Windows tắt «Animation effects» làm sticker đứng) — chỉ hiệu ứng giao diện tắt. */
+  *:not(.sticker-sprite), *::before, *::after { animation: none !important; transition: none !important; }
   .rail-btn:hover .rail-ico, .me:hover { transform: none !important; }
-  .sticker-sprite { animation: none !important; background-position: 0 0 !important; }
 }
 
 /* ---- diem gay bo cuc: JS dat html[data-bp] theo do rong da chia cho he so thu phong ---- */

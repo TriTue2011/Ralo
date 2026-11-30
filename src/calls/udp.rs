@@ -46,6 +46,7 @@ struct RelayStats {
     type02_rx: u32,
     unknown_rx: u32,
     rx_total: u32,
+    joined: bool,
 }
 
 #[derive(Default)]
@@ -95,6 +96,7 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
             "type02_rx": r.type02_rx,
             "unknown_rx": r.unknown_rx,
             "rx_total": r.rx_total,
+            "joined": r.joined,
         })
     }).collect();
     let mut counters = json!({
@@ -719,6 +721,7 @@ impl Worker {
                             ||self.relays[self.selected].dropped
                             ||(self.role==CallRole::Caller&&i==0));
                     self.relays[i].session=Some(session);
+                    if let Some(rs)=self.shared.stats.lock().unwrap().per_relay.get_mut(i) {rs.joined=true;}
                     if select {
                         self.selected=i;self.shared.stats.lock().unwrap().selected=i;
                         let chosen=RelayEndpoint {rtp_address:self.relays[i].rtp.to_string(),rtcp_address:self.relays[i].rtcp.to_string()};

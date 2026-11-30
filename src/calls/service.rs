@@ -2165,11 +2165,18 @@ impl CallService {
                                 let cnt = |k: &str| counters[k].as_u64().unwrap_or(0);
                                 let calls_seen = service.calls_seen.load(Ordering::Acquire);
                                 let startup_detail = service.startup_detail(calls_seen);
+                                // Từng relay: chỉ số:họ:đã-join(j/-):init gửi/type02 nhận/tổng nhận — để biết điện thoại có gửi tới relay nào không (30/11: 3 cuộc rx=0).
+                                let relay_detail = counters["relays"].as_array().map(|rs| rs.iter().map(|r| format!(
+                                    "{}:{}:{}:{}/{}/{}",
+                                    r["index"].as_u64().unwrap_or(0), r["family"].as_str().unwrap_or("?"),
+                                    if r["joined"].as_bool().unwrap_or(false) {"j"} else {"-"},
+                                    r["probe_tx"].as_u64().unwrap_or(0), r["type02_rx"].as_u64().unwrap_or(0), r["rx_total"].as_u64().unwrap_or(0),
+                                )).collect::<Vec<_>>().join(",")).unwrap_or_default();
                                 service.trace.note(
                                     call_id,
                                     "dead_media",
                                     &format!(
-                                        "direction=in reason=dead_media rx_total={} rtp_rx={} rtp_tx={} rtp_rx_dropped={} rtp_rx_ssrc_mismatch={} rtp_rx_srtp_fail={} rtcp_rx={} rtcp_tx={} video_rx={} video_bad={} type02_rx={} ping_reply_rx={} unknown_rx={} setup_init_tx={} alt_join_tx={} relay_selected_idx={} relay_switched={} send_errors={} recv_errors={} {startup_detail}",
+                                        "direction=in reason=dead_media rx_total={} rtp_rx={} rtp_tx={} rtp_rx_dropped={} rtp_rx_ssrc_mismatch={} rtp_rx_srtp_fail={} rtcp_rx={} rtcp_tx={} video_rx={} video_bad={} type02_rx={} ping_reply_rx={} unknown_rx={} setup_init_tx={} alt_join_tx={} relay_selected_idx={} relay_switched={} send_errors={} recv_errors={} relays=[{relay_detail}] {startup_detail}",
                                         cnt("rx_total"),
                                         cnt("rtp_rx"),
                                         cnt("rtp_tx"),

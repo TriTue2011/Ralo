@@ -1342,7 +1342,7 @@ test("4a. .msg.sticker-row has no .bub, wraps .sticker-msg and .sticker-time in 
   assert.equal(document.body.querySelectorAll(".msgmenu").length, 1, "synthetic click right after long-press must not auto-close .msgmenu");
 });
 
-test("4b. static/zalo/app.css defines transparent .sticker-bare, @keyframes sticker-sprite-play, and prefers-reduced-motion stop", () => {
+test("4b. static/zalo/app.css defines transparent .sticker-bare, @keyframes sticker-sprite-play, and reduced-motion does NOT stop stickers", () => {
   const bareBody = extractCssBlock(cssSrc, /(?:^|\n|\})\s*\.sticker-bare\s*\{/);
   const bareDecls = declMap(bareBody);
   assert.equal(bareDecls.get("background"), "transparent", ".sticker-bare must set background: transparent");
@@ -1351,20 +1351,16 @@ test("4b. static/zalo/app.css defines transparent .sticker-bare, @keyframes stic
   assert.match(cssSrc, /@keyframes\s+sticker-sprite-play\s*\{/, "app.css must define @keyframes sticker-sprite-play");
 
   const rmOuter = extractCssBlock(cssSrc, /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)\s*\{/);
-  const rmSpriteBody = extractCssBlock(rmOuter, /\.sticker-sprite[^{]*\{/);
-  const rmDecls = declMap(rmSpriteBody);
-  assert.match(
-    rmDecls.get("background-position") || "",
-    /^0\s+0(\s*!important)?$/i,
-    `prefers-reduced-motion must pin .sticker-sprite to background-position: 0 0, got: ${rmDecls.get("background-position")}`
-  );
+  // Sticker luôn chạy như Zalo PC: khối reduced-motion KHÔNG được dừng .sticker-sprite, và quy tắc chung phải loại trừ nó.
+  assert.doesNotMatch(rmOuter, /(^|[\s,}])\.sticker-sprite\s*\{/, "prefers-reduced-motion không được dừng .sticker-sprite");
+  assert.match(rmOuter, /\*:not\(\.sticker-sprite\)/, "quy tắc animation:none chung phải loại trừ .sticker-sprite");
 });
 
 // =============================================================================
 // 5. prefers-reduced-motion: reduce
 // =============================================================================
 
-test("5. prefers-reduced-motion: reduce freezes .sticker-sprite at frame 0 with dataset.reducedMotion='1'", async () => {
+test("5. prefers-reduced-motion: reduce — .sticker-sprite VẪN chạy như Zalo PC", async () => {
   const spriteUrl = "https://zalo-api.zadn.vn/stickers/sprite-rm.png";
   const { hook, getEl } = createSandbox({ reducedMotion: true });
 
@@ -1395,9 +1391,9 @@ test("5. prefers-reduced-motion: reduce freezes .sticker-sprite at frame 0 with 
   const sprites = getEl("msgs").querySelectorAll("div.sticker-sprite");
   assert.equal(sprites.length, 1);
   const sp = sprites[0];
-  assert.equal(sp.style.animation, "none");
-  assert.equal(sp.style.backgroundPosition, "0 0");
-  assert.equal(sp.dataset.reducedMotion, "1");
+  assert.match(sp.style.animation, /^sticker-sprite-play \d+ms steps\(12, end\) infinite$/);
+  assert.equal(sp.style.backgroundPosition, "0% 0");
+  assert.equal(sp.dataset.reducedMotion, undefined);
   assert.equal(sp.style.backgroundSize, "1200% 100%");
 });
 
