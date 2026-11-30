@@ -328,7 +328,8 @@ jobs:
             JPG_BYTES="$(wc -c < "$JPG_OUT" | tr -d ' ')"
             echo "h264 -> mjpeg pipe round-trip OK: ${JPG_BYTES} bytes"
           else
-            echo "::notice::Runner CI không chạy được h264_videotoolbox (rc=${VT_RC}${VT_ERR:+, err=${VT_ERR}}); chấp nhận kiểm tra sự có mặt của h264_videotoolbox trong -encoders."
+            echo "::notice::Runner CI không chạy được h264_videotoolbox (rc=${VT_RC}${VT_ERR:+, err=${VT_ERR}});" \
+              "chấp nhận kiểm tra sự có mặt của h264_videotoolbox trong -encoders."
           fi
           rm -f "$VT_OUT" "$JPG_OUT"
 
