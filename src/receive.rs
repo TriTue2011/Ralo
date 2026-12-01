@@ -165,6 +165,13 @@ struct SyncCoordinator {
     backfill_done: Arc<AtomicBool>,
 }
 
+/// B4: kênh cursor của một batch WS — frame hàng đợi control (601/602/603, PC CTRL_PUSH/PULL_CTRL)
+/// dùng kênh Ctrl, còn lại (tin nhắn/đã đọc/cảm xúc/đồng bộ) dùng kênh Msg; giống cách poll tách
+/// Poller theo Channel::Msg/Channel::Ctrl.
+fn ws_cursor_channel(data: &Value) -> Channel {
+    if matches!(data["_ws_cmd"].as_u64(), Some(601 | 602 | 603)) { Channel::Ctrl } else { Channel::Msg }
+}
+
 impl SyncCoordinator {
     fn revoke(&self, poll_state: &'static str, reason: &'static str, err_text: &str) {
         {
@@ -390,10 +397,33 @@ impl SyncCoordinator {
         }
         let ingress = self.ingress.clone();
         let ws_err = self.ws.clone();
+        // B4: consumer WS giữ con trỏ riêng từng kênh, nạp từ cùng CursorStore/cùng tài khoản như poll.
+        let (cursors, uid) = {
+            let cfg = self.msg_config.lock().unwrap();
+            (cfg.cursors.clone(), cfg.uid.clone())
+        };
+        let mut msg_cursor = cursors.load(Channel::Msg, &uid);
+        let mut ctrl_cursor = cursors.load(Channel::Ctrl, &uid);
         *consumer = Some(tokio::spawn(async move {
             while let Some(data) = receiver.recv().await {
-                if ingress.handle_from(data, "ws").await.is_err() {
+                if ingress.handle_from(data.clone(), "ws").await.is_err() {
                     ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
+                    continue;
+                }
+                // B4: lưu cursor SAU ingress thành công (giống Poller::run); chỉ tăng khi batch mang
+                // trường cursor mới, lỗi lưu thì giữ con trỏ cũ — không tăng vượt event chưa xử lý.
+                let channel = ws_cursor_channel(&data);
+                let cursor = match channel { Channel::Msg => &mut msg_cursor, Channel::Ctrl => &mut ctrl_cursor };
+                let mut next = cursor.clone();
+                next.update(&data);
+                if next != *cursor {
+                    let store = cursors.clone();
+                    let saved = next.clone();
+                    let own = uid.clone();
+                    match tokio::task::spawn_blocking(move || store.save(channel, &own, &saved)).await {
+                        Ok(Ok(())) => *cursor = next,
+                        _ => ws_err.lock().unwrap().last_error = "khong_luu_duoc_cursor_ws".into(),
+                    }
                 }
             }
         }));
@@ -3118,6 +3148,190 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["id"], "m-race-receive");
         assert_eq!(msgs[0]["text"], "tin-backfill-khong-mat");
+
+        receive.stop();
+    }
+
+    /// B4: WS consumer lưu cursor sau ingress thành công, cùng CursorStore/cùng tài khoản như poll.
+    /// Khung giả WS gửi frame plaintext (encrypt=0); poll không chạy (không có poll_msg_urls).
+    fn ws_plain_frame(cmd: u16, inner: Value) -> Vec<u8> {
+        let body = json!({"encrypt": 0, "data": serde_json::to_string(&json!({"data": inner})).unwrap()});
+        ws::encode(cmd, 1, &body)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b4_ws_consumer_saves_cursor_after_successful_ingress_per_channel() {
+        use axum::{
+            extract::ws::{Message as AxumWsMessage, WebSocketUpgrade},
+        };
+
+        let root = Fixture::new();
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/ws",
+            get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let _ = socket
+                        .send(AxumWsMessage::Binary(ws::encode(1, 1, &json!({"key": KEY})).into()))
+                        .await;
+                    // Frame tin nhắn (kênh Msg) mang lastActionId mới.
+                    let _ = socket
+                        .send(AxumWsMessage::Binary(
+                            ws_plain_frame(
+                                501,
+                                json!({
+                                    "msgs": [{"msgId": "m-ws-b4", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin qua ws", "ts": 1700000100000i64}],
+                                    "lastActionId": "700001",
+                                    "more": 0
+                                }),
+                            )
+                            .into(),
+                        ))
+                        .await;
+                    // Frame control queue (kênh Ctrl) mang queueStatus + lastActionId riêng.
+                    let _ = socket
+                        .send(AxumWsMessage::Binary(
+                            ws_plain_frame(
+                                601,
+                                json!({
+                                    "queueStatus": {"ctrlq": {"lastId": "77", "ids": ["70"]}},
+                                    "lastActionId": "700002"
+                                }),
+                            )
+                            .into(),
+                        ))
+                        .await;
+                    while let Some(Ok(frame)) = socket.recv().await {
+                        if let AxumWsMessage::Ping(p) = frame {
+                            let _ = socket.send(AxumWsMessage::Pong(p)).await;
+                        }
+                    }
+                })
+            }),
+        ))
+        .await;
+
+        let config = root
+            .config(&[("ZALO_PC_WS", "1"), ("ZALO_PC_WS_BACKOFF_MS", "20"), ("ZALO_PC_WS_MAX_BACKOFF_MS", "40")])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = CursorStore::open(&root.0);
+                let msg_ok = stored.load(Channel::Msg, "fake-own").param().starts_with("700001,");
+                let ctrl_ok = stored.load(Channel::Ctrl, "fake-own").param().starts_with("700002,");
+                let (hist, _) = receive.ingress.store.history("user", "peer-1", 10, 0, None).unwrap();
+                if msg_ok && ctrl_ok && hist.iter().any(|m| m["id"] == "m-ws-b4") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Bền qua "restart": mở lại store mới, cursor vẫn là giá trị WS đã lưu; kênh không lẫn nhau.
+        let restarted = CursorStore::open(&root.0);
+        assert!(restarted.load(Channel::Msg, "fake-own").param().starts_with("700001,"));
+        assert!(restarted.load(Channel::Ctrl, "fake-own").param().starts_with("700002,"));
+        assert!(restarted.load(Channel::Msg, "fake-other").param().starts_with("1,"));
+
+        receive.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b4_ws_consumer_does_not_advance_cursor_when_cursor_store_is_corrupt() {
+        use axum::{
+            extract::ws::{Message as AxumWsMessage, WebSocketUpgrade},
+        };
+
+        let root = Fixture::new();
+        std::fs::write(root.0.join("sync_cursor.json"), b"fake-broken-json").unwrap();
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/ws",
+            get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let _ = socket
+                        .send(AxumWsMessage::Binary(ws::encode(1, 1, &json!({"key": KEY})).into()))
+                        .await;
+                    let _ = socket
+                        .send(AxumWsMessage::Binary(
+                            ws_plain_frame(
+                                501,
+                                json!({
+                                    "msgs": [{"msgId": "m-ws-b4-broken", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin qua ws", "ts": 1700000100000i64}],
+                                    "lastActionId": "700001",
+                                    "more": 0
+                                }),
+                            )
+                            .into(),
+                        ))
+                        .await;
+                    while let Some(Ok(frame)) = socket.recv().await {
+                        if let AxumWsMessage::Ping(p) = frame {
+                            let _ = socket.send(AxumWsMessage::Pong(p)).await;
+                        }
+                    }
+                })
+            }),
+        ))
+        .await;
+
+        let config = root
+            .config(&[("ZALO_PC_WS", "1"), ("ZALO_PC_WS_BACKOFF_MS", "20"), ("ZALO_PC_WS_MAX_BACKOFF_MS", "40")])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        // Ingress vẫn chạy (tin được lưu) nhưng tệp cursor hỏng phải giữ nguyên bytes — không tăng vượt event chưa lưu được.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (hist, _) = receive.ingress.store.history("user", "peer-1", 10, 0, None).unwrap();
+                if hist.iter().any(|m| m["id"] == "m-ws-b4-broken") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(std::fs::read(root.0.join("sync_cursor.json")).unwrap(), b"fake-broken-json");
 
         receive.stop();
     }
