@@ -55,7 +55,7 @@ wry = { version = "0.57.4", optional = true }
 # Tắt default features (kéo theo objc2-core-video... không có trong cache) và
 # chỉ bật đúng class cần dùng.
 objc2-user-notifications = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
-objc2-app-kit = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSApplication", "NSDockTile"] }
+objc2-app-kit = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSScreen"] }
 objc2-foundation = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSString"] }
 objc2 = { version = "=0.6.5", optional = true }
 block2 = { version = "=0.6.2", optional = true }

@@ -415,6 +415,92 @@ def check_notification_system() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Kiểm P3-7 (RALO-TRIEN-KHAI-1-14): clamp bounds theo màn hình thật + drop
+# cửa sổ video + paste ảnh + ghi rõ hành vi sleep/lock
+# ---------------------------------------------------------------------------
+
+APP_CSS = ROOT / "static" / "zalo" / "app.css"
+
+
+def check_video_window_clamp_and_drop_src(src: str, js: str, css: str) -> None:
+    # Hàm thuần clamp đã có (P3-7 trước đó) và runtime phải nối vào
+    # build_video_window: lấy vùng làm việc thật rồi kẹp bounds.
+    assert "fn clamp_bounds_to_work_areas" in src, (
+        "macos_app.rs: thiếu hàm thuần clamp_bounds_to_work_areas"
+    )
+    assert "fn current_work_areas" in src, (
+        "macos_app.rs: thiếu current_work_areas (NSScreen::visibleFrame)"
+    )
+    assert "NSScreen::screens" in src and "visibleFrame()" in src, (
+        "macos_app.rs: current_work_areas phải dùng NSScreen::screens + visibleFrame"
+    )
+    assert "clamp_bounds_to_work_areas(bounds, &current_work_areas())" in src, (
+        "macos_app.rs: build_video_window phải kẹp bounds bằng current_work_areas"
+    )
+
+    # Drop: chỉ cửa sổ video gắn handler (nuốt drop để khỏi điều hướng);
+    # cửa sổ chính KHÔNG gắn (DOM đã stage File thật qua mainpane).
+    count = src.count("with_drag_drop_handler")
+    assert count == 1, (
+        f"macos_app.rs: with_drag_drop_handler phải xuất hiện đúng 1 lần "
+        f"(cửa sổ video), có {count} lần"
+    )
+    assert "fn sanitize_dropped_paths" in src, (
+        "macos_app.rs: thiếu hàm thuần sanitize_dropped_paths"
+    )
+    assert "kept.len() >= 64" in src, (
+        "macos_app.rs: sanitize_dropped_paths phải kẹp tối đa 64 file"
+    )
+
+    # Paste ảnh screenshot: handler paste phải nhận clipboardData.items.
+    assert "cd.items" in js, (
+        "app.js: handler paste phải nhận clipboardData.items (ảnh screenshot)"
+    )
+    # Sleep/lock: ghi rõ SSE tự nối lại, không đổi logic reconnect.
+    assert "ngủ/khóa máy" in js, (
+        "app.js: thiếu ghi chú hành vi ngủ/khóa máy (SSE tự nối lại)"
+    )
+    # #vidwin web đã kẹp bằng CSS (fixed + 100vw/100vh), không cần clamp JS.
+    assert ".vidwin { position: fixed" in css, (
+        "app.css: #vidwin phải position: fixed (kẹp trong viewport bằng CSS)"
+    )
+
+
+def check_video_window_clamp_and_drop() -> None:
+    src = MACOS_APP.read_text(encoding="utf-8")
+    js = APP_JS.read_text(encoding="utf-8")
+    css = APP_CSS.read_text(encoding="utf-8")
+    check_video_window_clamp_and_drop_src(src, js, css)
+
+    # Đột biến: bỏ clamp runtime (dùng lại bounds.sanitized) thì kiểm phải đỏ.
+    mutated = src.replace(
+        "clamp_bounds_to_work_areas(bounds, &current_work_areas())",
+        "bounds.sanitized()",
+    )
+    try:
+        check_video_window_clamp_and_drop_src(mutated, js, css)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(
+            "Guard: kiểm không phát hiện build_video_window bỏ clamp"
+        )
+
+    # Đột biến: gỡ handler drop cửa sổ video thì kiểm phải đỏ.
+    mutated2 = src.replace("with_drag_drop_handler", "with_drag_drop_handled", 1)
+    try:
+        check_video_window_clamp_and_drop_src(mutated2, js, css)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(
+            "Guard: kiểm không phát hiện mất with_drag_drop_handler"
+        )
+
+    print("  [OK] P3-7 clamp video bounds + drop cửa sổ video + paste items + ghi chú sleep/lock")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -431,6 +517,7 @@ def main() -> int:
         ("P3-2 permission handler", check_permission_handler),
         ("P3-4 single-instance/menu/tray", check_single_instance_menu_tray),
         ("P3-5 notification/badge/autostart", check_notification_system),
+        ("P3-7 clamp video/drop/paste/sleep", check_video_window_clamp_and_drop),
     ]:
         try:
             fn()

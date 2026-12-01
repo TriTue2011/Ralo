@@ -10541,6 +10541,9 @@ function applyReactionEvent(raw) {
   if (typeof refreshReactionSheet === "function") refreshReactionSheet();
   return true;
 }
+// P3-7: ngủ/khóa máy — SSE tự nối lại qua ZaloSse.createSseRecovery (onRecover
+// catch-up tin nhắn/cuộc gọi); không đổi logic reconnect. Cuộc gọi video đang
+// diễn ra có thể mất hình tạm thời khi máy ngủ, webui tự nối lại khi mở máy.
 function connectSse() {
   if (!window.ZaloSse || !window.EventSource || sseRecovery) return;
   sseUid = String(S.uid || "");

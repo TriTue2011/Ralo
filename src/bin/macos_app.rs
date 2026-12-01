@@ -674,6 +674,61 @@ struct WorkArea {
     height: f64,
 }
 
+/// P3-7: lọc đường dẫn thả từ Finder — chỉ giữ file thật đang tồn tại,
+/// tối đa 64 file, giữ thứ tự, bỏ trùng. Thư mục và đường dẫn không tồn tại
+/// bị loại (tránh stage nhầm / đọc nhầm).
+#[cfg(any(target_os = "macos", test))]
+fn sanitize_dropped_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if kept.len() >= 64 {
+            break;
+        }
+        if !p.is_file() || kept.contains(p) {
+            continue;
+        }
+        kept.push(p.clone());
+    }
+    kept
+}
+
+/// P3-7: vùng làm việc của mọi màn hình đang tồn tại (tọa độ logic, gốc
+/// trên-trái như tao). Lấy từ `NSScreen::visibleFrame` (đã trừ thanh menu +
+/// Dock); đổi gốc Cocoa (dưới-trái) sang gốc trên-trái qua mép trên cao nhất
+/// của mọi màn hình. Không lấy được marker luồng chính hoặc không có màn hình
+/// nào -> rỗng (clamp giữ nguyên bounds).
+#[cfg(target_os = "macos")]
+fn current_work_areas() -> Vec<WorkArea> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    let screens = NSScreen::screens(mtm);
+    if screens.is_empty() {
+        return Vec::new();
+    }
+    let max_top = screens
+        .iter()
+        .map(|s| {
+            let f = s.frame();
+            f.origin.y + f.size.height
+        })
+        .fold(0.0_f64, f64::max);
+    screens
+        .iter()
+        .map(|s| {
+            let v = s.visibleFrame();
+            WorkArea {
+                x: v.origin.x,
+                y: max_top - (v.origin.y + v.size.height),
+                width: v.size.width,
+                height: v.size.height,
+            }
+        })
+        .collect()
+}
+
 /// P3-7: kẹp vị trí cửa sổ video vào vùng làm việc của màn hình đang tồn tại.
 ///
 /// - Chưa có vị trí lưu, hoặc không có màn hình nào → giữ nguyên.
@@ -1822,7 +1877,10 @@ fn build_video_window(
     child_port: u16,
     child_proxy: EventLoopProxy<AppEvent>,
 ) -> Result<VideoWindow, Box<dyn std::error::Error>> {
-    let sanitized = bounds.sanitized();
+    // P3-7: kẹp bounds vào vùng làm việc của màn hình đang tồn tại (rút màn
+    // phụ rồi mở lại thì cửa sổ không kẹt ngoài màn hình). Bounds lưu từ lần
+    // trước cũng được kẹp ở đây vì chỉ dùng qua hàm này (clamp đã sanitize).
+    let sanitized = clamp_bounds_to_work_areas(bounds, &current_work_areas());
     let mut builder = WindowBuilder::new()
         .with_title(title)
         .with_resizable(true)
@@ -1845,6 +1903,28 @@ fn build_video_window(
         .with_clipboard(true)
         // P3-2: camera/mic luôn hỏi người dùng (Prompt), không tự cấp.
         .with_permission_handler(permission_response_for)
+        // P3-7: chặn thả tệp vào cửa sổ video — call-video.html không có chỗ
+        // thả tệp, để mặc định thì WebKit sẽ điều hướng cửa sổ khỏi cuộc gọi.
+        // Cửa sổ chính KHÔNG gắn handler: DOM đã stage File thật qua mainpane;
+        // gắn thêm sẽ hoặc nuốt mất DOM drop (Drop -> true) hoặc ép Copy ở vị
+        // trí bất kỳ (Drop -> false, xem wry drag_drop.rs) — cả hai đều tệ
+        // hơn hành vi hiện tại.
+        .with_drag_drop_handler(|event| {
+            use wry::DragDropEvent;
+            match event {
+                DragDropEvent::Enter { .. }
+                | DragDropEvent::Over { .. }
+                | DragDropEvent::Leave => false,
+                DragDropEvent::Drop { paths, .. } => {
+                    let kept = sanitize_dropped_paths(&paths);
+                    eprintln!(
+                        "Ralo macOS: thả {} tệp vào cửa sổ video — đã chặn (gửi tệp từ cửa sổ chính)",
+                        kept.len()
+                    );
+                    true
+                }
+            }
+        })
         .with_navigation_handler(move |url| {
             let trimmed = url.trim();
             trimmed.eq_ignore_ascii_case("about:blank")
@@ -2939,5 +3019,37 @@ mod tests {
     fn escape_xml_text_escapes_special_chars() {
         assert_eq!(escape_xml_text("a&b<c>d\"e"), "a&amp;b&lt;c&gt;d\"e");
         assert_eq!(escape_xml_text("bình thường"), "bình thường");
+    }
+
+    // P3-7: chỉ giữ file thật đang tồn tại, tối đa 64 file, giữ thứ tự, bỏ trùng.
+    #[test]
+    fn sanitize_dropped_paths_keeps_existing_files_up_to_64() {
+        let guard = TempDirGuard::new("dropped-paths");
+        let dir = &guard.0;
+        let mut files = Vec::new();
+        for i in 0..70 {
+            let p = dir.join(format!("f{i:02}.png"));
+            std::fs::write(&p, b"x").expect("write test file");
+            files.push(p);
+        }
+        let missing = dir.join("khong-co.png");
+        let subdir = dir.join("thu-muc");
+        std::fs::create_dir(&subdir).expect("create subdir");
+
+        // 70 file thật + 1 thiếu + 1 thư mục + 1 trùng -> 64 file, giữ thứ tự.
+        let mut input = files.clone();
+        input.push(missing);
+        input.push(subdir.clone());
+        input.push(files[3].clone());
+        let kept = sanitize_dropped_paths(&input);
+        assert_eq!(kept.len(), 64, "chỉ giữ tối đa 64 file");
+        assert_eq!(kept, files[..64].to_vec(), "giữ thứ tự, bỏ phần thừa cuối");
+        assert!(kept.iter().all(|p| p.is_file()));
+
+        // Rỗng -> rỗng; toàn thiếu -> rỗng.
+        assert!(sanitize_dropped_paths(&[]).is_empty());
+        assert!(sanitize_dropped_paths(&[dir.join("a"), dir.join("b")]).is_empty());
+        // Thư mục không được giữ (chỉ file).
+        assert!(sanitize_dropped_paths(std::slice::from_ref(&subdir)).is_empty());
     }
 }
