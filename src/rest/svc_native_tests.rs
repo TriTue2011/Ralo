@@ -121,7 +121,7 @@ async fn setup_voicecall() -> (Router, Fixture, FakeZalo, VoiceCallFake, String)
 }
 
 #[tokio::test]
-async fn all_47_native_services_are_not_manual_and_require_auth() {
+async fn all_48_native_services_are_not_manual_and_require_auth() {
     let (app, _root, _fake, _state, cookie) = setup().await;
     let table: Value = serde_json::from_str(include_str!("svc_catalog.json")).unwrap();
     let mut native_actions: Vec<String> = Vec::new();
@@ -134,7 +134,7 @@ async fn all_47_native_services_are_not_manual_and_require_auth() {
             native_actions.push(action.clone());
         }
     }
-    assert_eq!(native_actions.len(), 47, "expected 47 native services in svc_catalog.json");
+    assert_eq!(native_actions.len(), 48, "expected 48 native services in svc_catalog.json");
 
     for action in &native_actions {
         let unauth = send(&app, "POST", &format!("/api/svc/{action}"), "", "{}").await;
@@ -1482,6 +1482,79 @@ async fn moi_lam_get_o_a_profile() {
         assert_eq!(path, "/api/social/friend/getprofiles/v2");
         assert_eq!(body["friend_pversion_map"], json!(["oa-123_0"]));
         assert_eq!(body["imei"], "fake-device");
+    }
+}
+
+#[tokio::test]
+async fn sync_profiles_syncs_explicit_ids_throttles_then_records_change_on_force() {
+    let (app, root, _fake, state, cookie) = setup().await;
+
+    // Danh bạ chưa sẵn trong app test: đồng bộ {} trả 0, không gọi Zalo thêm, không chặn lần sau.
+    // (setup/login có thể đã gọi Zalo nền nên chỉ so số lượt gọi tăng thêm, không đòi rỗng.)
+    let calls_before = state.calls.lock().unwrap().len();
+    let res = send(&app, "POST", "/api/svc/sync_profiles", &cookie, "{}").await;
+    assert_eq!(res.0, 200);
+    assert_eq!(res.2["data"]["synced"], 0);
+    assert_eq!(res.2["data"]["contacts_ready"], false);
+    assert_eq!(res.2["data"]["throttled"], false);
+    assert_eq!(state.calls.lock().unwrap().len(), calls_before);
+
+    // Lần 1 (uid lạ): lưu ảnh chụp, chưa ghi dòng thay đổi.
+    let first = json!({"phonebook_version": 9, "changed_profiles": {"12345_0": {"userId": "12345", "displayName": "An", "avatar": "a.png", "isActive": 1}}});
+    *state.reply.lock().unwrap() = Some((200, native_envelope(first)));
+    let calls_before = state.calls.lock().unwrap().len();
+    let res = send(&app, "POST", "/api/svc/sync_profiles", &cookie, r#"{"user_ids":"12345"}"#).await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    assert_eq!(state.calls.lock().unwrap().len(), calls_before + 1);
+    assert_eq!(res.2["data"]["synced"], 1);
+    assert_eq!(res.2["data"]["changed"], 1);
+    assert_eq!(res.2["data"]["unchanged"], 0);
+    assert_eq!(res.2["data"]["changes"], json!([]));
+    assert_eq!(res.2["data"]["phonebook_version"], 9);
+    assert_eq!(res.2["data"]["changed_profiles"]["12345_0"]["displayName"], "An");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/social/friend/getprofiles/v2");
+        assert_eq!(body["friend_pversion_map"], json!(["12345_0"]));
+        assert_eq!(body["phonebook_version"], 0);
+        assert_eq!(body["imei"], "fake-device");
+    }
+
+    // Lần 2 không force trong 5 phút: bị chặn, KHÔNG gọi Zalo thêm.
+    let calls_before = state.calls.lock().unwrap().len();
+    let res = send(&app, "POST", "/api/svc/sync_profiles", &cookie, r#"{"user_ids":"12345"}"#).await;
+    assert_eq!(res.0, 200);
+    assert_eq!(res.2["data"]["throttled"], true);
+    assert!(res.2["data"]["retry_after_seconds"].as_u64().unwrap() > 0);
+    assert_eq!(res.2["data"]["synced"], 0);
+    assert_eq!(state.calls.lock().unwrap().len(), calls_before);
+
+    // Lần 3 force: server báo đổi tên → một dòng thay đổi, đúng trước/sau.
+    let second = json!({"phonebook_version": 10, "changed_profiles": {"12345_1": {"userId": "12345", "displayName": "An Moi", "avatar": "a.png", "isActive": 1}}});
+    *state.reply.lock().unwrap() = Some((200, native_envelope(second)));
+    let res = send(&app, "POST", "/api/svc/sync_profiles", &cookie, r#"{"user_ids":"12345","force":true}"#).await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    assert_eq!(res.2["data"]["synced"], 1);
+    assert_eq!(res.2["data"]["changed"], 1);
+    assert_eq!(res.2["data"]["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(res.2["data"]["changes"][0]["changed_fields"], json!(["displayName"]));
+    assert_eq!(res.2["data"]["changes"][0]["before"]["displayName"], "An");
+    assert_eq!(res.2["data"]["changes"][0]["after"]["displayName"], "An Moi");
+    {
+        let calls = state.calls.lock().unwrap();
+        let body = &calls.last().unwrap().2;
+        assert_eq!(body["friend_pversion_map"], json!(["12345_0"]));
+    }
+
+    // Trạng thái bền 0600 trong thư mục dữ liệu của app test.
+    let file_path = root.0.join("profile_sync.json");
+    assert!(file_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
 

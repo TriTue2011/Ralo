@@ -181,6 +181,46 @@ async fn fetch_profile_v2_uses_getprofiles_post_contract() {
     }));
 }
 
+#[tokio::test]
+async fn fetch_profiles_v2_batch_posts_version_map_returns_raw_and_maps_429() {
+    let seen = Arc::new(tokio::sync::Mutex::new(None::<Value>));
+    let cap = seen.clone();
+    let fake = FakeZalo::spawn(Router::new().route("/api/social/friend/getprofiles/v2", post(move |request: Request| {
+        let cap = cap.clone();
+        async move {
+            let raw = to_bytes(request.into_body(), 4096).await.unwrap();
+            let form = std::str::from_utf8(&raw).unwrap();
+            let fields: std::collections::HashMap<_, _> = Url::parse(&format!("http://fake.invalid/?{form}")).unwrap().query_pairs().into_owned().collect();
+            let body = crypto::postlogin(&json!({"data": fields["params"]}), &key()).unwrap();
+            *cap.lock().await = Some(body);
+            Json(response(json!({"phonebook_version": 7, "changed_profiles": {"111": {"displayName": "An", "userId": "111"}}, "unchanged_profiles": {"222": {"avatar": "b.png"}}})))
+        }
+    }))).await;
+    let endpoints = ZaloEndpoints::loopback(fake.addr);
+    let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+    let contacts = Contacts::new(http, endpoints, session(), (24, 697));
+    let raw = contacts.fetch_profiles_v2_batch(&["111_3".to_owned(), "222_0".to_owned()], 7).await.unwrap();
+    assert_eq!(raw["phonebook_version"], 7);
+    assert_eq!(raw["changed_profiles"]["111"]["displayName"], "An");
+    assert_eq!(raw["unchanged_profiles"]["222"]["avatar"], "b.png");
+    assert_eq!(seen.lock().await.clone().unwrap(), json!({
+        "phonebook_version": 7,
+        "friend_pversion_map": ["111_3", "222_0"],
+        "avatar_size": 160,
+        "language": "vi",
+        "show_online_status": 1,
+        "imei": "fake-device"
+    }));
+    // 429 → "rate_limited" (không lẫn với "upstream"), để handler giữ phần đã đồng bộ.
+    let fake = FakeZalo::spawn(Router::new().route("/api/social/friend/getprofiles/v2", post(|| async {
+        StatusCode::TOO_MANY_REQUESTS.into_response()
+    }))).await;
+    let endpoints = ZaloEndpoints::loopback(fake.addr);
+    let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+    let contacts = Contacts::new(http, endpoints, session(), (24, 697));
+    assert_eq!(contacts.fetch_profiles_v2_batch(&["111_3".to_owned()], 7).await, Err("rate_limited".to_owned()));
+}
+
 #[test]
 fn contact_book_empty_friend_name_falls_back_to_profile() {
     let book = ContactBook::default();

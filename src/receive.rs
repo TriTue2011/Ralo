@@ -12,7 +12,7 @@ use crate::{
     store::Store,
     webhooks::Webhooks,
     zalo::{
-        contacts::{Contacts, ProfileNames},
+        contacts::{Contacts, ProfileNames, ProfileSync},
         cursor::{Channel, Cursor, CursorStore},
         health::{self, AccountHealth},
         http::{ZaloEndpoints, ZaloHttp},
@@ -824,6 +824,7 @@ pub struct Receive {
     pub ingress: Arc<Ingress>,
     pub contacts: Arc<Contacts>,
     pub profile_names: Arc<ProfileNames>,
+    pub profile_sync: Arc<ProfileSync>,
     pub valid: Arc<AtomicBool>,
     pub chat: Arc<crate::zalo::chat::Chat>,
     pub calls: Arc<crate::calls::service::CallService>,
@@ -991,6 +992,9 @@ impl Receive {
             settings.profile_lookup_pause,
         );
         book.set_ensurer(profile_names.ensurer());
+        // Đồng bộ hồ sơ P1-12: trạng thái bền riêng (profile_sync.json, 0600),
+        // cùng thư mục dữ liệu với profile_names.json.
+        let profile_sync = ProfileSync::open(&settings.dir);
         ingress.store.set_contacts(book.clone());
         ingress.set_contacts(book.clone());
         book.set_send2me_id(session.send2me_id());
@@ -1343,6 +1347,7 @@ impl Receive {
             ingress,
             contacts,
             profile_names,
+            profile_sync,
             chat,
             calls,
             file_inbox,

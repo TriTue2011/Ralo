@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::{http::StatusCode, response::Response};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{bad, error, execute, ids, seen, send};
 use crate::bounded_cache::BoundedCache;
@@ -16,7 +16,10 @@ use crate::{
     receive::Receive,
     zalo::{
         chat::{CHAT, GROUP, new_client_id},
-        contacts::classify_contact_meta,
+        contacts::{
+            classify_contact_meta,
+            profile_sync::{RATE_LIMIT_RETRY_SECONDS, SYNC_BATCH},
+        },
         cursor,
         svc_transport::Host,
     },
@@ -89,6 +92,7 @@ pub(super) async fn dispatch(
         "undo_multi_message" => undo_multi_message(receive, body).await,
         "send_report" => send_report(receive, body).await,
         "get_o_a_profile" => get_o_a_profile(receive, body).await,
+        "sync_profiles" => sync_profiles(receive, body).await,
         "get_cloud_viewer_key" => {
             get_viewer_key(
                 receive,
@@ -1413,6 +1417,130 @@ async fn get_o_a_profile(receive: &Receive, body: &Value) -> Result<Value, Respo
         "oa_info": oa_info,
         "raw": profile,
     }))
+}
+
+/// Đồng bộ hồ sơ bạn bè qua `getprofiles/v2` (phiếu RALO-TRIEN-KHAI-1-11, P1-12).
+/// Input: `{}` (đồng bộ toàn bộ bạn bè trong danh bạ) hoặc `{"user_ids": [...]}`.
+/// `force: true` bỏ qua giới hạn 5 phút (như `FORCE_GET` của PC).
+/// Trả tóm tắt đồng bộ + `changed_profiles`/`unchanged_profiles` gộp các chunk +
+/// các dòng thay đổi mới ghi. Khi bị giới hạn thì KHÔNG gọi Zalo mà trả trạng thái
+/// bền gần nhất kèm `throttled: true`. Chunk lỗi 429/upstream thì dừng, giữ phần
+/// đã đồng bộ được (`partial: true`) để lần sau thử lại không mất tiến độ.
+/// KHÔNG đọc feed/Nhật ký: chỉ thay đổi hồ sơ.
+async fn sync_profiles(receive: &Receive, body: &Value) -> Result<Value, Response> {
+    let force = match body.get("force") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+        }
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    };
+    let requested = ids(&body["user_ids"])?;
+    let own = receive.chat.own();
+    let book_ready = receive.contacts.book().friend_ids().is_some();
+    let mut uids: Vec<String> = if requested.is_empty() {
+        receive
+            .contacts
+            .book()
+            .friend_ids()
+            .map_or_else(Vec::new, |set| set.into_iter().collect())
+    } else {
+        requested
+    }
+    .into_iter()
+    .map(|u| u.trim().to_owned())
+    .filter(|u| {
+        !u.is_empty() && u != "0" && *u != own && u.len() <= 128 && !u.chars().any(char::is_control)
+    })
+    .collect();
+    uids.sort();
+    uids.dedup();
+
+    let sync = &receive.profile_sync;
+    let now = crate::auth::now();
+    let mut data = sync.state_json();
+    data["synced"] = json!(0);
+    data["changed_profiles"] = json!({});
+    data["unchanged_profiles"] = json!({});
+    data["changes"] = json!([]);
+    data["throttled"] = json!(false);
+    data["partial"] = json!(false);
+    if uids.is_empty() {
+        // Danh bạ chưa sẵn (chưa gọi getfriends) hoặc không có uid hợp lệ: không gọi
+        // Zalo, không cập nhật last_sync_at để lần đồng bộ thật sau đó không bị chặn.
+        data["changed"] = json!(0);
+        data["unchanged"] = json!(0);
+        data["contacts_ready"] = json!(book_ready);
+        return Ok(data);
+    }
+    data["contacts_ready"] = json!(true);
+    let wait = sync.retry_after(force, now);
+    if wait > 0.0 {
+        data["changed"] = data["last_changed"].clone();
+        data["unchanged"] = data["last_unchanged"].clone();
+        data["throttled"] = json!(true);
+        data["retry_after_seconds"] = json!(wait.ceil() as u64);
+        return Ok(data);
+    }
+
+    let phonebook_version = sync.phonebook_version();
+    let mut merged_changed: Map<String, Value> = Map::new();
+    let mut merged_unchanged: Map<String, Value> = Map::new();
+    let mut all_rows = Vec::new();
+    let mut total_changed = 0usize;
+    let mut total_unchanged = 0usize;
+    let mut synced = 0usize;
+    let mut partial_error: Option<&str> = None;
+    for chunk in uids.chunks(SYNC_BATCH) {
+        let versions = sync.versions_for(chunk);
+        match receive
+            .contacts
+            .fetch_profiles_v2_batch(&versions, phonebook_version)
+            .await
+        {
+            Ok(raw) => {
+                let outcome = sync.apply(&raw, now).await;
+                total_changed += outcome.changed;
+                total_unchanged += outcome.unchanged;
+                for (k, v) in outcome.changed_profiles {
+                    merged_changed.insert(k, v);
+                }
+                for (k, v) in outcome.unchanged_profiles {
+                    merged_unchanged.insert(k, v);
+                }
+                all_rows.extend(outcome.changes);
+                synced += chunk.len();
+            }
+            Err(err) => {
+                partial_error =
+                    Some(if err == "rate_limited" { "rate_limited" } else { "upstream" });
+                break;
+            }
+        }
+    }
+    let partial = partial_error.is_some();
+    if !partial {
+        sync.mark_synced(now, total_changed, total_unchanged).await;
+    }
+    let mut data = sync.state_json();
+    data["synced"] = json!(synced);
+    data["changed"] = json!(total_changed);
+    data["unchanged"] = json!(total_unchanged);
+    data["changed_profiles"] = Value::Object(merged_changed);
+    data["unchanged_profiles"] = Value::Object(merged_unchanged);
+    data["changes"] = json!(all_rows);
+    data["throttled"] = json!(false);
+    data["partial"] = json!(partial);
+    data["contacts_ready"] = json!(true);
+    if partial {
+        let err = partial_error.unwrap_or("upstream");
+        data["error"] = json!(err);
+        if err == "rate_limited" {
+            data["retry_after_seconds"] = json!(RATE_LIMIT_RETRY_SECONDS);
+        }
+    }
+    Ok(data)
 }
 
 fn resolve_service_host(
