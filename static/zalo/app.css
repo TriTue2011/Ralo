@@ -228,8 +228,8 @@ svg.i .fill { fill: currentColor; stroke: none; }
 /* ---- khung 3-4 cột ---- */
 .app { display: grid; grid-template-columns: var(--rail) var(--listw) minmax(0, 1fr); height: 100vh; height: 100dvh; }
 .app[data-info="on"] { grid-template-columns: var(--rail) var(--listw) minmax(0, 1fr) var(--infow); }
-.app[data-tab="services"], .app[data-tab="settings"], .app[data-tab="watch"] { grid-template-columns: var(--rail) minmax(0, 1fr); }
-.app[data-tab="services"] .listcol, .app[data-tab="settings"] .listcol, .app[data-tab="watch"] .listcol { display: none; }
+.app[data-tab="feed"], .app[data-tab="services"], .app[data-tab="settings"], .app[data-tab="watch"] { grid-template-columns: var(--rail) minmax(0, 1fr); }
+.app[data-tab="feed"] .listcol, .app[data-tab="services"] .listcol, .app[data-tab="settings"] .listcol, .app[data-tab="watch"] .listcol { display: none; }
 .rail {
   background-color: var(--rail-bg);
   background-image:
@@ -809,14 +809,14 @@ html[data-bp="phone"] .info { display: none !important; }
 html[data-bp="phone"] .app[data-info="page"] .info { display: block !important; }
 .phone-only, .ic-phone { display: none; }
 html[data-bp="mid"] { --listw: 21rem; }
-html[data-bp="phone"] .app, html[data-bp="phone"] .app[data-tab="services"], html[data-bp="phone"] .app[data-tab="settings"], html[data-bp="phone"] .app[data-tab="watch"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }   /* minmax(0,…): 1fr trần lấy bề rộng tối thiểu của thanh tab (330 px > màn 320 px) */
+html[data-bp="phone"] .app, html[data-bp="phone"] .app[data-tab="feed"], html[data-bp="phone"] .app[data-tab="services"], html[data-bp="phone"] .app[data-tab="settings"], html[data-bp="phone"] .app[data-tab="watch"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }   /* minmax(0,…): 1fr trần lấy bề rộng tối thiểu của thanh tab (330 px > màn 320 px) */
 html[data-bp="phone"] .rail { order: 2; flex-direction: row; justify-content: space-around; padding: .25rem .375rem calc(.25rem + env(safe-area-inset-bottom)); gap: 0; }
 html[data-bp="phone"] .rail .me, html[data-bp="phone"] .rail-sp { display: none; }
 html[data-bp="phone"] .rail-btn { width: 3.5rem; height: 2.875rem; }
 html[data-bp="phone"] .listcol, html[data-bp="phone"] .mainpane { grid-row: 1; grid-column: 1; }
 html[data-bp="phone"] .app[data-pane="list"] .mainpane { display: none; }
 html[data-bp="phone"] .app[data-pane="main"] .listcol, html[data-bp="phone"] .app[data-pane="main"] .rail { display: none; }
-html[data-bp="phone"] .app[data-tab="services"] .listcol, html[data-bp="phone"] .app[data-tab="settings"] .listcol, html[data-bp="phone"] .app[data-tab="watch"] .listcol { display: none; }
+html[data-bp="phone"] .app[data-tab="feed"] .listcol, html[data-bp="phone"] .app[data-tab="services"] .listcol, html[data-bp="phone"] .app[data-tab="settings"] .listcol, html[data-bp="phone"] .app[data-tab="watch"] .listcol { display: none; }
 html[data-bp="phone"] .back, html[data-bp="phone"] .phone-only { display: grid; }
 html[data-bp="phone"] .ic-phone { display: block; }
 html[data-bp="phone"] .ic-wide { display: none; }
@@ -2342,4 +2342,136 @@ html[data-bp="phone"] .composer-svc-form {
 .field input[type="file"] {
   height: auto;
   padding: 0.4375rem 0.625rem;
+}
+
+/* ---- Thay đổi hồ sơ (hồ sơ bạn bè & kho ảnh đại diện) ---- */
+.feed-wrap {
+  max-width: 48.75rem;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+.feed-note {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--r);
+  padding: 0.75rem 0.875rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+.feed-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  flex-wrap: wrap;
+}
+.feed-toolbar .chips {
+  padding-bottom: 0;
+}
+.feed-album-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr));
+  gap: 0.5rem;
+}
+.feed-album-thumb {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  display: block;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.feed-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  padding: 1rem;
+  box-shadow: var(--elev-1);
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+.feed-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-width: 0;
+}
+.feed-author {
+  flex: 1;
+  min-width: 0;
+}
+.feed-author-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.feed-author-time {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.feed-badge {
+  flex: none;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+}
+.feed-content {
+  color: var(--text);
+  font-size: 0.9062rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.feed-media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.5rem;
+}
+.feed-media-grid.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+.feed-media-img {
+  width: 100%;
+  max-height: 22rem;
+  object-fit: cover;
+  display: block;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.feed-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding-top: 0.375rem;
+  border-top: 1px solid var(--line);
+}
+html[data-bp="phone"] .feed-wrap {
+  gap: 0.625rem;
+}
+html[data-bp="phone"] .feed-toolbar {
+  flex-direction: column;
+  align-items: stretch;
+}
+html[data-bp="phone"] .feed-album-grid {
+  grid-template-columns: repeat(auto-fill, minmax(4.25rem, 1fr));
+}
+html[data-bp="phone"] .feed-media-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+html[data-bp="phone"] .feed-card {
+  padding: 0.875rem;
 }

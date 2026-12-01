@@ -28,6 +28,7 @@ mod reaction;
 mod voice2text;
 mod file_inbox;
 mod desktop_api;
+mod feed;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -162,6 +163,8 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/file/list", get(file_inbox::list))
         .route("/api/file/forward", post(file_inbox::forward))
         .route("/api/file/redownload", post(file_inbox::redownload))
+        .route("/api/feed", get(feed::get_feed))
+        .route("/api/feed/image", get(feed::image))
         .route("/api/group/{id}/polls", get(group_polls::polls))
         .route("/api/group/{id}/poll_non_voters",
             get(group_polls::non_voters).post(group_polls::non_voters))

@@ -1,0 +1,1499 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{App, authenticated, error};
+use crate::{
+    receive::Receive,
+    storage::write_private_atomic,
+    zalo::{
+        chat::Error as ChatError,
+        cursor::text as json_text,
+        file_inbox::Error as FileInboxError,
+        image_size,
+    },
+};
+
+const FEED_CACHE_TTL: Duration = Duration::from_secs(300);
+const PROFILE_HOST: &str = "https://profile-wpa.zalo.me";
+const MAX_FEED_FRIENDS: usize = 120;
+const PROFILE_BATCH_SIZE: usize = 40;
+const MAX_FEED_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+/// Tên tệp lịch sử trong thư mục của từng tài khoản (tài khoản tách biệt).
+const FEED_HISTORY_FILE: &str = "feed_history.json";
+/// Giữ tối đa 500 sự kiện biến động gần nhất.
+const FEED_HISTORY_MAX_EVENTS: usize = 500;
+/// Sự kiện biến động giữ 90 ngày; snapshot không thấy lại sau 180 ngày thì dọn.
+const FEED_HISTORY_RETENTION_MS: i64 = 90 * 24 * 3600 * 1000;
+const FEED_SNAPSHOT_RETENTION_MS: i64 = 180 * 24 * 3600 * 1000;
+
+struct CachedFeed {
+    at: Instant,
+    #[allow(dead_code)]
+    fetched_at: u64,
+    payload: Value,
+}
+
+pub(super) struct FeedCache {
+    fetch_lock: tokio::sync::Mutex<()>,
+    entry: Mutex<Option<CachedFeed>>,
+}
+
+impl FeedCache {
+    pub(super) fn new() -> Self {
+        Self {
+            fetch_lock: tokio::sync::Mutex::new(()),
+            entry: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        *self.entry.lock().unwrap() = None;
+    }
+}
+
+/// Một lần nhìn thấy hồ sơ của một người: chỉ giữ giá trị khác rỗng để lần sau so sánh.
+/// Giá trị rỗng nghĩa là «máy chủ không trả field đó lần này», không phải «người đó xoá field».
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProfileSnapshot {
+    avatar_url: String,
+    cover_url: String,
+    status: String,
+    display_name: String,
+    seen_ms: i64,
+}
+
+/// Một biến động hồ sơ đã ghi nhận: chỉ tạo khi giá trị cũ và mới đều khác rỗng và khác nhau.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProfileChange {
+    uid: String,
+    display_name: String,
+    kind: String,
+    old_value: String,
+    new_value: String,
+    at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FeedHistoryData {
+    #[serde(default)]
+    snapshots: HashMap<String, ProfileSnapshot>,
+    #[serde(default)]
+    changes: Vec<ProfileChange>,
+}
+
+/// Lịch sử biến động hồ sơ bền theo tài khoản: một tệp JSON trong thư mục tài khoản.
+/// Không xoá khi đăng xuất/đăng nhập lại (lịch sử là dữ liệu của tài khoản đó);
+/// tài khoản khác dùng thư mục khác nên không lẫn nhau.
+pub(super) struct FeedHistory {
+    dir: PathBuf,
+    state: Mutex<FeedHistoryData>,
+}
+
+fn change_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "avatar" => "Đổi ảnh đại diện",
+        "cover" => "Đổi ảnh bìa",
+        "status" => "Đổi trạng thái",
+        "display_name" => "Đổi tên hiển thị",
+        _ => "Thay đổi hồ sơ",
+    }
+}
+
+impl FeedHistory {
+    pub(super) fn new(dir: &Path) -> Self {
+        let _ = std::fs::create_dir_all(dir);
+        let data = std::fs::read_to_string(dir.join(FEED_HISTORY_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<FeedHistoryData>(&text).ok())
+            .unwrap_or_default();
+        Self {
+            dir: dir.into(),
+            state: Mutex::new(data),
+        }
+    }
+
+    fn save_locked(&self, data: &FeedHistoryData) {
+        if let Ok(bytes) = serde_json::to_vec(data) {
+            let _ = write_private_atomic(&self.dir.join(FEED_HISTORY_FILE), &bytes);
+        }
+    }
+
+    fn changes(&self) -> Vec<ProfileChange> {
+        self.state.lock().unwrap().changes.clone()
+    }
+
+    /// So từng hồ sơ vừa tải với snapshot đã lưu, ghi sự kiện cho field thật sự đổi,
+    /// rồi lưu snapshot mới. Trả về các sự kiện mới ghi trong lần này.
+    /// Lần thấy đầu tiên chỉ lưu snapshot, không tạo sự kiện (chưa có «trước đó» để so).
+    fn record(&self, profiles: &[SocialUserProfile], now_ms: i64) -> Vec<ProfileChange> {
+        let mut data = self.state.lock().unwrap();
+        let changes_before = data.changes.len();
+        let snapshots_before = data.snapshots.len();
+        let mut fresh = Vec::new();
+        for prof in profiles {
+            if prof.uid.is_empty() {
+                continue;
+            }
+            let at_ms = prof
+                .last_action_time
+                .map(normalize_ts_ms_u64)
+                .filter(|ts| *ts > 0 && *ts <= now_ms)
+                .unwrap_or(now_ms);
+            let seen = data.snapshots.get(&prof.uid).cloned();
+            let fields: [(&str, &str, &str); 4] = [
+                ("avatar", seen.as_ref().map(|s| s.avatar_url.as_str()).unwrap_or(""), &prof.avatar_url),
+                ("cover", seen.as_ref().map(|s| s.cover_url.as_str()).unwrap_or(""), &prof.cover_url),
+                ("status", seen.as_ref().map(|s| s.status.as_str()).unwrap_or(""), &prof.status),
+                ("display_name", seen.as_ref().map(|s| s.display_name.as_str()).unwrap_or(""), &prof.display_name),
+            ];
+            if seen.is_some() {
+                for (kind, old_value, new_value) in fields {
+                    let old_value = old_value.trim();
+                    let new_value = new_value.trim();
+                    if !old_value.is_empty() && !new_value.is_empty() && old_value != new_value {
+                        fresh.push(ProfileChange {
+                            uid: prof.uid.clone(),
+                            display_name: prof.display_name.clone(),
+                            kind: kind.to_owned(),
+                            old_value: old_value.to_owned(),
+                            new_value: new_value.to_owned(),
+                            at_ms,
+                        });
+                    }
+                }
+            }
+            let snap = data.snapshots.entry(prof.uid.clone()).or_insert(ProfileSnapshot {
+                avatar_url: String::new(),
+                cover_url: String::new(),
+                status: String::new(),
+                display_name: String::new(),
+                seen_ms: now_ms,
+            });
+            // Chỉ ghi đè bằng giá trị khác rỗng: field vắng lần này không xoá ký ức lần trước.
+            if !prof.avatar_url.trim().is_empty() {
+                snap.avatar_url = prof.avatar_url.clone();
+            }
+            if !prof.cover_url.trim().is_empty() {
+                snap.cover_url = prof.cover_url.clone();
+            }
+            if !prof.status.trim().is_empty() {
+                snap.status = prof.status.clone();
+            }
+            if !prof.display_name.trim().is_empty() {
+                snap.display_name = prof.display_name.clone();
+            }
+            snap.seen_ms = now_ms;
+        }
+        if !fresh.is_empty() {
+            data.changes.extend(fresh.iter().cloned());
+        }
+        // Dọn theo retention: sự kiện quá 90 ngày bỏ; chỉ giữ 500 sự kiện mới nhất.
+        data.changes.retain(|c| now_ms - c.at_ms <= FEED_HISTORY_RETENTION_MS);
+        data.changes.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.uid.cmp(&b.uid)));
+        data.changes.truncate(FEED_HISTORY_MAX_EVENTS);
+        data.snapshots.retain(|_, s| now_ms - s.seen_ms <= FEED_SNAPSHOT_RETENTION_MS);
+        if !fresh.is_empty()
+            || data.changes.len() != changes_before
+            || data.snapshots.len() != snapshots_before
+        {
+            self.save_locked(&data);
+        }
+        fresh
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FeedAuthor {
+    uid: String,
+    display_name: String,
+    avatar_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FeedMedia {
+    photo_id: String,
+    media_type: String,
+    url: String,
+    thumbnail: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FeedItem {
+    feed_id: String,
+    kind: String,
+    is_self: bool,
+    author: FeedAuthor,
+    date_str: String,
+    timestamp_ms: i64,
+    content: String,
+    status_badge: Option<String>,
+    media_list: Vec<FeedMedia>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct SocialUserProfile {
+    uid: String,
+    username: String,
+    display_name: String,
+    zalo_name: String,
+    avatar_url: String,
+    cover_url: String,
+    gender: i32,
+    sdob: String,
+    status: String,
+    is_friend: bool,
+    last_action_time: Option<u64>,
+}
+
+fn parse_u64_any(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn first_non_empty_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| obj.get(*k))
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+fn first_non_empty_id(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|k| obj.get(*k))
+        .map(|v| json_text(v).trim().to_owned())
+        .find(|s| !s.is_empty())
+}
+
+impl SocialUserProfile {
+    fn from_json(uid: &str, val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let resolved_uid = first_non_empty_id(obj, &["userId", "uid"]).unwrap_or_else(|| uid.trim().to_owned());
+        let display_name = first_non_empty_str(obj, &["displayName", "dpn", "dName"])
+            .unwrap_or(&resolved_uid)
+            .to_owned();
+        let zalo_name = first_non_empty_str(obj, &["zaloName"])
+            .unwrap_or(&display_name)
+            .to_owned();
+        let username = first_non_empty_str(obj, &["username"]).unwrap_or("").to_owned();
+        let avatar_url = first_non_empty_str(obj, &["avatar", "avt", "fullAvt"])
+            .unwrap_or("")
+            .to_owned();
+        let cover_url = first_non_empty_str(obj, &["cover", "bgavatar"])
+            .or_else(|| {
+                obj.get("cover")
+                    .and_then(|c| c.as_object())
+                    .and_then(|c| first_non_empty_str(c, &["coverUrl", "url"]))
+            })
+            .unwrap_or("")
+            .to_owned();
+        let gender = obj.get("gender").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let sdob = first_non_empty_str(obj, &["sdob", "dob"]).unwrap_or("").to_owned();
+        let status = first_non_empty_str(obj, &["status", "statusMsg", "bio"])
+            .unwrap_or("")
+            .to_owned();
+        let is_friend = obj
+            .get("isFr")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok()))
+            .map(|v| v == 1)
+            .unwrap_or(true);
+        let last_action_time = parse_u64_any(obj.get("lastActionTime"))
+            .or_else(|| parse_u64_any(obj.get("lastUpdateTime")))
+            .or_else(|| parse_u64_any(obj.get("lastUpdate")));
+
+        Some(Self {
+            uid: resolved_uid,
+            username,
+            display_name,
+            zalo_name,
+            avatar_url,
+            cover_url,
+            gender,
+            sdob,
+            status,
+            is_friend,
+            last_action_time,
+        })
+    }
+}
+
+/// Thuật toán Howard Hinnant `civil_from_days` chuyển số ngày kể từ Unix epoch (1970-01-01) thành `(năm, tháng, ngày)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d as u32)
+}
+
+fn normalize_ts_ms_u64(ts: u64) -> i64 {
+    let ms = if ts < 100_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    };
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+fn format_vn_timestamp_ms(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let normalized_ms = if ts_ms < 100_000_000_000 {
+        ts_ms.saturating_mul(1000)
+    } else {
+        ts_ms
+    };
+    let total_secs = normalized_ms.div_euclid(1000).saturating_add(7 * 3600);
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{day:02}/{month:02}/{year:04} lúc {hour:02}:{minute:02}:{second:02}")
+}
+
+fn normalize_social_media_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".jxl") {
+        format!("{}.jpg", &trimmed[..trimmed.len() - 4])
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn proxy_image_url(raw: &str) -> String {
+    let norm = normalize_social_media_url(raw);
+    if norm.starts_with("https://") || norm.starts_with("http://") {
+        format!(
+            "/api/feed/image?url={}",
+            percent_encoding::utf8_percent_encode(&norm, percent_encoding::NON_ALPHANUMERIC)
+        )
+    } else {
+        String::new()
+    }
+}
+
+fn query_param(uri: &Uri, key: &str) -> Option<String> {
+    let q = uri.query()?;
+    reqwest::Url::parse(&format!("http://local.invalid/?{q}"))
+        .ok()?
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn fresh_cached(cache: &FeedCache) -> Option<Value> {
+    let guard = cache.entry.lock().unwrap();
+    let cached = guard.as_ref()?;
+    let elapsed = cached.at.elapsed();
+    if elapsed >= FEED_CACHE_TTL {
+        return None;
+    }
+    let mut payload = cached.payload.clone();
+    payload["cached"] = json!(true);
+    payload["stale"] = json!(false);
+    payload["age_seconds"] = json!(elapsed.as_secs());
+    Some(payload)
+}
+
+fn stale_cached(cache: &FeedCache) -> Option<Value> {
+    let guard = cache.entry.lock().unwrap();
+    let cached = guard.as_ref()?;
+    let mut payload = cached.payload.clone();
+    payload["cached"] = json!(true);
+    payload["stale"] = json!(true);
+    payload["age_seconds"] = json!(cached.at.elapsed().as_secs());
+    Some(payload)
+}
+
+enum FeedFetchError {
+    LoggedOut,
+    Upstream,
+}
+
+fn parse_avatar_list(val: &Value) -> Vec<FeedMedia> {
+    let photo_arr = val
+        .get("photos")
+        .or_else(|| val.get("items"))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+        .or_else(|| {
+            val.get("data").and_then(|d| {
+                d.get("photos")
+                    .or_else(|| d.get("items"))
+                    .and_then(Value::as_array)
+                    .or_else(|| d.as_array())
+            })
+        });
+    let mut out = Vec::new();
+    for p in photo_arr.into_iter().flatten() {
+        let photo_id = p
+            .get("photoId")
+            .or_else(|| p.get("id"))
+            .map(json_text)
+            .unwrap_or_default();
+        let raw_url = p
+            .get("url")
+            .or_else(|| p.get("photoUrl"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let url = proxy_image_url(raw_url);
+        if url.is_empty() {
+            continue;
+        }
+        let raw_thumb = p
+            .get("thumbnail")
+            .or_else(|| p.get("thumbUrl"))
+            .or_else(|| p.get("thumb"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let thumb_proxy = proxy_image_url(raw_thumb);
+        let thumbnail = if thumb_proxy.is_empty() {
+            url.clone()
+        } else {
+            thumb_proxy
+        };
+        let width = p.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let height = p.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+        out.push(FeedMedia {
+            photo_id,
+            media_type: "image".to_owned(),
+            url,
+            thumbnail,
+            width,
+            height,
+        });
+    }
+    out
+}
+
+fn parse_profiles_response(val: &Value, seen_uids: &mut HashSet<String>, out: &mut Vec<SocialUserProfile>) {
+    let container = val
+        .get("changed_profiles")
+        .or_else(|| val.get("profiles"))
+        .or_else(|| {
+            val.get("data")
+                .and_then(|d| d.get("changed_profiles").or_else(|| d.get("profiles")))
+        })
+        .or_else(|| val.get("data"))
+        .filter(|v| v.is_object() || v.is_array())
+        .unwrap_or(val);
+
+    if let Some(arr) = container.as_array() {
+        for item in arr {
+            if let Some(p) = SocialUserProfile::from_json("", item) {
+                if !p.uid.is_empty() && seen_uids.insert(p.uid.clone()) {
+                    out.push(p);
+                }
+            }
+        }
+    } else if let Some(map) = container.as_object() {
+        for (uid, item) in map {
+            if let Some(p) = SocialUserProfile::from_json(uid, item) {
+                if !p.uid.is_empty() && seen_uids.insert(p.uid.clone()) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Value), FeedFetchError> {
+    let chat = &receive.chat;
+    let my_uid = chat.own();
+    let imei = chat.device();
+
+    let mut attempt_count = 0usize;
+    let mut logged_out_count = 0usize;
+    let mut any_success = false;
+
+    attempt_count += 1;
+    let my_profile = match chat
+        .request(
+            false,
+            PROFILE_HOST,
+            "/api/social/profile/me-v2",
+            json!({"avatar_size": 240, "imei": imei}),
+        )
+        .await
+    {
+        Ok(data) => {
+            any_success = true;
+            let target_obj = data
+                .get(&my_uid)
+                .or_else(|| data.get("profile"))
+                .unwrap_or(&data);
+            SocialUserProfile::from_json(&my_uid, target_obj)
+        }
+        Err(ChatError::LoggedOut) => {
+            logged_out_count += 1;
+            None
+        }
+        Err(_) => None,
+    };
+
+    attempt_count += 1;
+    let my_avatars = match chat
+        .request(
+            false,
+            PROFILE_HOST,
+            "/api/social/avatar-list",
+            json!({"page": 1, "albumId": "0", "count": 20, "imei": imei}),
+        )
+        .await
+    {
+        Ok(data) => {
+            any_success = true;
+            parse_avatar_list(&data)
+        }
+        Err(ChatError::LoggedOut) => {
+            logged_out_count += 1;
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    };
+
+    let mut friend_set = receive.contacts.book().friend_ids();
+    if friend_set.is_none() {
+        if let Ok(contacts_val) = receive.contacts.get(false).await {
+            friend_set = receive.contacts.book().friend_ids().or_else(|| {
+                contacts_val["friends"]["rows"].as_array().map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| {
+                            let id = json_text(&r["id"]).trim().to_owned();
+                            (!id.is_empty()).then_some(id)
+                        })
+                        .collect()
+                })
+            });
+        }
+    }
+
+    let mut friend_uids: Vec<String> = friend_set
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty() && u != &my_uid)
+        .collect();
+    friend_uids.sort();
+    friend_uids.dedup();
+    friend_uids.truncate(MAX_FEED_FRIENDS);
+
+    let mut profiles = Vec::new();
+    let mut seen_uids = HashSet::new();
+    for chunk in friend_uids.chunks(PROFILE_BATCH_SIZE) {
+        let pversion_map: Vec<String> = chunk
+            .iter()
+            .map(|u| if u.contains('_') { u.clone() } else { format!("{u}_0") })
+            .collect();
+        attempt_count += 1;
+        let body = json!({
+            "phonebook_version": 0,
+            "friend_pversion_map": pversion_map,
+            "avatar_size": 240,
+            "language": "vi",
+            "show_online_status": 1,
+            "imei": imei,
+        });
+        match chat
+            .request(true, PROFILE_HOST, "/api/social/friend/getprofiles/v2", body)
+            .await
+        {
+            Ok(data) => {
+                any_success = true;
+                parse_profiles_response(&data, &mut seen_uids, &mut profiles);
+            }
+            Err(ChatError::LoggedOut) => {
+                logged_out_count += 1;
+            }
+            Err(_) => {}
+        }
+    }
+
+    if !any_success {
+        if attempt_count > 0 && logged_out_count == attempt_count {
+            return Err(FeedFetchError::LoggedOut);
+        }
+        return Err(FeedFetchError::Upstream);
+    }
+
+    let now_f = crate::auth::now();
+    let fetched_at = now_f as u64;
+    let now_ms = (now_f * 1000.0) as i64;
+
+    let my_name = my_profile
+        .as_ref()
+        .map(|p| p.display_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Tôi".to_owned());
+    let my_ava_proxy = my_profile
+        .as_ref()
+        .map(|p| proxy_image_url(&p.avatar_url))
+        .unwrap_or_default();
+
+    let mut items = Vec::new();
+    if !my_avatars.is_empty() {
+        let my_ts_ms = my_profile
+            .as_ref()
+            .and_then(|p| p.last_action_time)
+            .map(normalize_ts_ms_u64)
+            .unwrap_or(now_ms);
+        let date_str = if my_ts_ms > 0 {
+            format_vn_timestamp_ms(my_ts_ms)
+        } else {
+            "Kho ảnh cá nhân".to_owned()
+        };
+        let content = my_profile
+            .as_ref()
+            .filter(|p| !p.status.trim().is_empty())
+            .map(|p| p.status.clone())
+            .unwrap_or_else(|| format!("Album ảnh đại diện mạng xã hội ({} ảnh)", my_avatars.len()));
+        items.push(FeedItem {
+            feed_id: format!("my_album_{my_uid}"),
+            kind: "my_album".to_owned(),
+            is_self: true,
+            author: FeedAuthor {
+                uid: my_uid.clone(),
+                display_name: my_name,
+                avatar_url: my_ava_proxy,
+            },
+            date_str,
+            timestamp_ms: my_ts_ms,
+            content,
+            status_badge: Some("Album ảnh".to_owned()),
+            media_list: my_avatars.clone(),
+        });
+    }
+
+    for prof in &profiles {
+        if prof.uid == my_uid {
+            continue;
+        }
+        let has_status = !prof.status.trim().is_empty();
+        let cover_proxy = proxy_image_url(&prof.cover_url);
+        let has_cover = !cover_proxy.is_empty();
+        let avatar_proxy = proxy_image_url(&prof.avatar_url);
+        let has_avatar = !avatar_proxy.is_empty();
+        let has_recent_avatar = has_avatar && prof.last_action_time.unwrap_or(0) > 0;
+        if !has_status && !has_cover && !has_recent_avatar {
+            continue;
+        }
+
+        let mut media_list = Vec::new();
+        if has_cover {
+            media_list.push(FeedMedia {
+                photo_id: format!("cover_{}", prof.uid),
+                media_type: "image".to_owned(),
+                url: cover_proxy.clone(),
+                thumbnail: cover_proxy,
+                width: 0,
+                height: 0,
+            });
+        } else if !has_status && has_avatar {
+            media_list.push(FeedMedia {
+                photo_id: format!("avatar_{}", prof.uid),
+                media_type: "image".to_owned(),
+                url: avatar_proxy.clone(),
+                thumbnail: avatar_proxy.clone(),
+                width: 0,
+                height: 0,
+            });
+        }
+
+        let status_badge = if has_status && has_cover {
+            Some("Tiểu sử & Ảnh bìa".to_owned())
+        } else if has_status {
+            Some("Trạng thái".to_owned())
+        } else if has_cover {
+            Some("Ảnh bìa".to_owned())
+        } else {
+            Some("Ảnh đại diện".to_owned())
+        };
+
+        let ts_ms = prof
+            .last_action_time
+            .map(normalize_ts_ms_u64)
+            .unwrap_or(0);
+        let date_str = if ts_ms > 0 {
+            format_vn_timestamp_ms(ts_ms)
+        } else {
+            "Hoạt động gần đây".to_owned()
+        };
+
+        items.push(FeedItem {
+            feed_id: format!("profile_activity_{}", prof.uid),
+            kind: "profile_activity".to_owned(),
+            is_self: false,
+            author: FeedAuthor {
+                uid: prof.uid.clone(),
+                display_name: prof.display_name.clone(),
+                avatar_url: avatar_proxy,
+            },
+            date_str,
+            timestamp_ms: ts_ms,
+            content: prof.status.clone(),
+            status_badge,
+            media_list,
+        });
+    }
+
+    if let Some(mp) = my_profile {
+        if !profiles.iter().any(|p| p.uid == mp.uid) {
+            profiles.push(mp);
+        }
+    }
+
+    // Ghi biến động từ snapshot local: lần thấy đầu chỉ lưu snapshot, field thật sự
+    // đổi mới thành sự kiện; mất field/không đổi không tạo bài giả.
+    history.record(&profiles, now_ms);
+    let stored_changes = history.changes();
+    let avatar_by_uid: HashMap<&str, &str> = profiles
+        .iter()
+        .map(|p| (p.uid.as_str(), p.avatar_url.as_str()))
+        .collect();
+    for change in &stored_changes {
+        let author_avatar = avatar_by_uid
+            .get(change.uid.as_str())
+            .copied()
+            .unwrap_or("")
+            .to_owned();
+        let (content, media_list) = match change.kind.as_str() {
+            "avatar" => {
+                let url = proxy_image_url(&change.new_value);
+                (
+                    String::new(),
+                    if url.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![FeedMedia {
+                            photo_id: format!("change_avatar_{}", change.uid),
+                            media_type: "image".to_owned(),
+                            url: url.clone(),
+                            thumbnail: url,
+                            width: 0,
+                            height: 0,
+                        }]
+                    },
+                )
+            }
+            "cover" => {
+                let url = proxy_image_url(&change.new_value);
+                (
+                    String::new(),
+                    if url.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![FeedMedia {
+                            photo_id: format!("change_cover_{}", change.uid),
+                            media_type: "image".to_owned(),
+                            url: url.clone(),
+                            thumbnail: url,
+                            width: 0,
+                            height: 0,
+                        }]
+                    },
+                )
+            }
+            _ => (change.new_value.clone(), Vec::new()),
+        };
+        items.push(FeedItem {
+            feed_id: format!("change_{}_{}_{}", change.uid, change.kind, change.at_ms),
+            kind: "profile_change".to_owned(),
+            is_self: change.uid == my_uid,
+            author: FeedAuthor {
+                uid: change.uid.clone(),
+                display_name: change.display_name.clone(),
+                avatar_url: proxy_image_url(&author_avatar),
+            },
+            date_str: format_vn_timestamp_ms(change.at_ms),
+            timestamp_ms: change.at_ms,
+            content,
+            status_badge: Some(change_kind_label(&change.kind).to_owned()),
+            media_list,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| b.feed_id.cmp(&a.feed_id))
+    });
+
+    let payload = json!({
+        "ok": true,
+        "cached": false,
+        "stale": false,
+        "fetched_at": fetched_at,
+        "age_seconds": 0,
+        "cache_ttl_seconds": FEED_CACHE_TTL.as_secs(),
+        "note": "Tổng hợp hoạt động hồ sơ mạng xã hội bạn bè và kho ảnh đại diện (Zalo Web/PC không cung cấp API dòng thời gian đầy đủ như di động).",
+        "my_uid": my_uid,
+        "my_avatars": my_avatars,
+        "items": items,
+        "changes": stored_changes,
+        "history_retention_days": 90,
+        "history_max_events": FEED_HISTORY_MAX_EVENTS,
+        "profiles_count": profiles.len(),
+    });
+    Ok((fetched_at, payload))
+}
+
+fn require_receive(app: &App, headers: &HeaderMap) -> Result<Arc<Receive>, Response> {
+    if !authenticated(app, headers) {
+        return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"));
+    }
+    if !app.zalo.has_session() {
+        return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"));
+    }
+    app.zalo
+        .receive()
+        .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "kho_nhan_tin_chua_san_sang"))
+}
+
+pub(super) async fn get_feed(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
+    let receive = match require_receive(&app, &headers) {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+
+    let force = query_param(&uri, "force").is_some_and(|v| v == "1");
+    if !force {
+        if let Some(cached) = fresh_cached(&app.zalo.feed_cache) {
+            return Json(cached).into_response();
+        }
+    }
+
+    let _guard = app.zalo.feed_cache.fetch_lock.lock().await;
+    if !force {
+        if let Some(cached) = fresh_cached(&app.zalo.feed_cache) {
+            return Json(cached).into_response();
+        }
+    }
+
+    match fetch_feed(&receive, &app.zalo.feed_history).await {
+        Ok((fetched_at, payload)) => {
+            {
+                let mut entry = app.zalo.feed_cache.entry.lock().unwrap();
+                *entry = Some(CachedFeed {
+                    at: Instant::now(),
+                    fetched_at,
+                    payload: payload.clone(),
+                });
+            }
+            Json(payload).into_response()
+        }
+        Err(FeedFetchError::LoggedOut) => error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"),
+        Err(FeedFetchError::Upstream) => {
+            if let Some(stale) = stale_cached(&app.zalo.feed_cache) {
+                return Json(stale).into_response();
+            }
+            error(StatusCode::BAD_GATEWAY, "khong_tai_duoc_nhat_ky")
+        }
+    }
+}
+
+pub(super) async fn image(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
+    let receive = match require_receive(&app, &headers) {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+
+    let target = query_param(&uri, "url").unwrap_or_default();
+    let target = target.trim();
+    if target.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "thieu_url");
+    }
+
+    let fetched = match receive.file_inbox.fetch(target, None, Duration::from_secs(20)).await {
+        Ok(value) => value,
+        Err(err) => {
+            let status = match err {
+                FileInboxError::Blocked => StatusCode::FORBIDDEN,
+                FileInboxError::Upstream(410) => StatusCode::GONE,
+                FileInboxError::Upstream(500..=599)
+                | FileInboxError::Network
+                | FileInboxError::Timeout
+                | FileInboxError::Integrity
+                | FileInboxError::Local => StatusCode::BAD_GATEWAY,
+                FileInboxError::Upstream(_) => StatusCode::NOT_FOUND,
+                FileInboxError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            };
+            return error(status, &err.message());
+        }
+    };
+
+    if fetched.data.len() > MAX_FEED_IMAGE_BYTES {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "anh_qua_lon");
+    }
+
+    let upstream_mime = fetched
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let candidate = if matches!(
+        upstream_mime.as_str(),
+        "" | "application/octet-stream" | "binary/octet-stream"
+    ) {
+        match image_size::format(&fetched.data) {
+            Some("jpg") => "image/jpeg",
+            Some("png") => "image/png",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            _ => "",
+        }
+    } else {
+        upstream_mime.as_str()
+    };
+
+    let mime: &'static str = match candidate {
+        "image/jpeg" => "image/jpeg",
+        "image/png" => "image/png",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/avif" => "image/avif",
+        _ => return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong_phai_anh"),
+    };
+
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    out_headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    out_headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    out_headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    (StatusCode::OK, out_headers, Bytes::from(fetched.data)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        extract::Request,
+        http::{Method, Request as HttpRequest},
+        routing::{get, post},
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        rest::{
+            router, router_with_endpoints,
+            tests::{login_ok, send},
+        },
+        storage::write_private_atomic,
+        test_support::{FakeZalo, Fixture},
+        zalo::{crypto, http::ZaloEndpoints},
+    };
+
+    const TEST_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+
+    fn envelope(data: Value) -> Json<Value> {
+        Json(json!({
+            "error_code": 0,
+            "data": crypto::session_encrypt(TEST_KEY, &json!({"error_code": 0, "data": data})).unwrap()
+        }))
+    }
+
+    async fn decode_params(req: Request) -> Value {
+        let encoded = if req.method() == Method::GET {
+            let parsed = reqwest::Url::parse(&format!("http://fake.invalid{}", req.uri())).unwrap();
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == "params")
+                .unwrap()
+                .1
+                .into_owned()
+        } else {
+            let raw = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+            let form = reqwest::Url::parse(&format!(
+                "http://fake.invalid/?{}",
+                String::from_utf8(raw.to_vec()).unwrap()
+            ))
+            .unwrap();
+            form.query_pairs()
+                .find(|(k, _)| k == "params")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        crypto::postlogin(&json!({"data": encoded}), TEST_KEY).unwrap()
+    }
+
+    async fn get_bytes(app: &Router, uri: &str, cookie: &str) -> (StatusCode, HeaderMap, Bytes) {
+        let req = HttpRequest::builder()
+            .uri(uri)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let (parts, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+        (parts.status, parts.headers, to_bytes(body, 64 * 1024).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn feed_requires_app_login_and_zalo_session() {
+        let root = Fixture::new();
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+
+        // send() ở cây này trả header thật (axum gắn content-type cho Json) nên chỉ
+        // so mã trạng thái + thân JSON, không so toàn bộ HeaderMap như bản 27/11.
+        let (code, _, body) = send(&app, "GET", "/api/feed", "", "").await;
+        assert_eq!((code, body), (401, json!({"error": "chua_dang_nhap_app"})));
+        let img_uri = "/api/feed/image?url=https%3A%2F%2Fs120.ava.talk.zdn.vn%2Fa.jpg";
+        assert_eq!(send(&app, "GET", img_uri, "", "").await.0, 401);
+        assert_eq!(
+            send(&app, "GET", img_uri, "", "").await.2,
+            json!({"error": "chua_dang_nhap_app"})
+        );
+
+        let cookie = login_ok(&app).await;
+        assert_eq!(send(&app, "GET", "/api/feed", &cookie, "").await.0, 401);
+        assert_eq!(
+            send(&app, "GET", "/api/feed", &cookie, "").await.2,
+            json!({"error": "chua_dang_nhap"})
+        );
+        assert_eq!(send(&app, "GET", img_uri, &cookie, "").await.0, 401);
+        assert_eq!(
+            send(&app, "GET", img_uri, &cookie, "").await.2,
+            json!({"error": "chua_dang_nhap"})
+        );
+
+        assert_eq!(
+            send(&app, "GET", "/api/feed?account=unknown", &cookie, "").await.0,
+            404
+        );
+        assert_eq!(
+            send(&app, "GET", "/api/feed?account=unknown", &cookie, "").await.2,
+            json!({"error": "khong_ro_tai_khoan"})
+        );
+        assert_eq!(
+            send(&app, "GET", &format!("{img_uri}&account=unknown"), &cookie, "")
+                .await
+                .0,
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn feed_fetches_profiles_and_avatars_uses_proxy_urls_and_caches_five_minutes() {
+        let me_hits = Arc::new(AtomicUsize::new(0));
+        let avatar_hits = Arc::new(AtomicUsize::new(0));
+        let profiles_hits = Arc::new(AtomicUsize::new(0));
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/api/social/friend/getfriends",
+                    get(|headers: HeaderMap| async move {
+                        assert_eq!(headers[header::COOKIE], "zpw_sek=fake-cookie");
+                        envelope(json!({
+                            "friends": [
+                                {"userId": "435550501", "displayName": "Nguyễn Thành"}
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/group/getlg/v4",
+                    get(|| async { envelope(json!({"gridVerMap": {}})) }),
+                )
+                .route(
+                    "/api/social/profile/me-v2",
+                    get({
+                        let me_hits = me_hits.clone();
+                        move |headers: HeaderMap, req: Request| {
+                            let me_hits = me_hits.clone();
+                            async move {
+                                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-cookie");
+                                let params = decode_params(req).await;
+                                assert_eq!(params["avatar_size"], 240);
+                                me_hits.fetch_add(1, Ordering::Relaxed);
+                                envelope(json!({
+                                    "displayName": "Tài khoản của tôi",
+                                    "avatar": "https://s120.ava.talk.zdn.vn/me.jxl",
+                                    "status": "Chào buổi sáng",
+                                    "lastActionTime": 1762958400000u64
+                                }))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/api/social/avatar-list",
+                    get({
+                        let avatar_hits = avatar_hits.clone();
+                        move |headers: HeaderMap, req: Request| {
+                            let avatar_hits = avatar_hits.clone();
+                            async move {
+                                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-cookie");
+                                let params = decode_params(req).await;
+                                assert_eq!(params["count"], 20);
+                                avatar_hits.fetch_add(1, Ordering::Relaxed);
+                                envelope(json!({
+                                    "photos": [
+                                        {
+                                            "photoId": "p1",
+                                            "url": "https://s120.ava.talk.zdn.vn/album1.JXL",
+                                            "thumbnail": "https://s120.ava.talk.zdn.vn/album1_thumb.jxl",
+                                            "width": 640,
+                                            "height": 640
+                                        }
+                                    ]
+                                }))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/api/social/friend/getprofiles/v2",
+                    post({
+                        let profiles_hits = profiles_hits.clone();
+                        move |headers: HeaderMap, req: Request| {
+                            let profiles_hits = profiles_hits.clone();
+                            async move {
+                                assert_eq!(headers[header::COOKIE], "zpw_sek=fake-cookie");
+                                let params = decode_params(req).await;
+                                assert_eq!(params["friend_pversion_map"], json!(["435550501_0"]));
+                                profiles_hits.fetch_add(1, Ordering::Relaxed);
+                                envelope(json!({
+                                    "changed_profiles": {
+                                        "435550501": {
+                                            "displayName": "Nguyễn Thành",
+                                            "zaloName": "Thanh",
+                                            "avatar": "https://s120.ava.talk.zdn.vn/a.jpg",
+                                            "cover": "https://cover-talk.zadn.vn/c.jpg",
+                                            "gender": 0,
+                                            "sdob": "01/01/2000",
+                                            "status": "Zalo Rust",
+                                            "isFr": 1,
+                                            "lastActionTime": 1762958439000u64
+                                        }
+                                    }
+                                }))
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        write_private_atomic(
+            &root.0.join("session.json"),
+            &serde_json::to_vec(&json!({
+                "zpw_sek": "fake-cookie",
+                "uid": "999999",
+                "client": "pc",
+                "device_id": "fake-device",
+                "zpw_enk": TEST_KEY
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let app = router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+            ZaloEndpoints::loopback(fake.addr),
+        );
+        let cookie = login_ok(&app).await;
+
+        let (code, _, body) = send(&app, "GET", "/api/feed", &cookie, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["cached"], false);
+        assert_eq!(body["stale"], false);
+        assert_eq!(body["cache_ttl_seconds"], 300);
+        assert_eq!(body["my_uid"], "999999");
+
+        let my_avatars = body["my_avatars"].as_array().unwrap();
+        assert_eq!(my_avatars.len(), 1);
+        assert_eq!(my_avatars[0]["url"], proxy_image_url("https://s120.ava.talk.zdn.vn/album1.jpg"));
+        assert_eq!(
+            my_avatars[0]["thumbnail"],
+            proxy_image_url("https://s120.ava.talk.zdn.vn/album1_thumb.jpg")
+        );
+
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["feed_id"], "profile_activity_435550501");
+        assert_eq!(items[0]["kind"], "profile_activity");
+        assert_eq!(items[0]["is_self"], false);
+        assert_eq!(items[0]["author"]["display_name"], "Nguyễn Thành");
+        assert_eq!(
+            items[0]["author"]["avatar_url"],
+            proxy_image_url("https://s120.ava.talk.zdn.vn/a.jpg")
+        );
+        assert_eq!(items[0]["content"], "Zalo Rust");
+        assert_eq!(items[0]["status_badge"], "Tiểu sử & Ảnh bìa");
+        assert_eq!(items[0]["timestamp_ms"], 1762958439000i64);
+        assert_eq!(items[0]["date_str"], "12/11/2025 lúc 21:40:39");
+        assert_eq!(
+            items[0]["media_list"][0]["url"],
+            proxy_image_url("https://cover-talk.zadn.vn/c.jpg")
+        );
+
+        assert_eq!(items[1]["feed_id"], "my_album_999999");
+        assert_eq!(items[1]["kind"], "my_album");
+        assert_eq!(items[1]["is_self"], true);
+        assert_eq!(
+            items[1]["author"]["avatar_url"],
+            proxy_image_url("https://s120.ava.talk.zdn.vn/me.jpg")
+        );
+
+        for item in items {
+            let av = item["author"]["avatar_url"].as_str().unwrap();
+            assert!(av.starts_with("/api/feed/image?url="));
+            assert!(!av.to_ascii_lowercase().contains(".jxl"));
+            for media in item["media_list"].as_array().unwrap() {
+                let u = media["url"].as_str().unwrap();
+                let t = media["thumbnail"].as_str().unwrap();
+                assert!(u.starts_with("/api/feed/image?url="));
+                assert!(t.starts_with("/api/feed/image?url="));
+                assert!(!u.to_ascii_lowercase().contains("jxl"));
+                assert!(!t.to_ascii_lowercase().contains("jxl"));
+            }
+        }
+
+        assert_eq!(me_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(avatar_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(profiles_hits.load(Ordering::Relaxed), 1);
+
+        let (code2, _, body2) = send(&app, "GET", "/api/feed", &cookie, "").await;
+        assert_eq!(code2, 200);
+        assert_eq!(body2["cached"], true);
+        assert_eq!(body2["stale"], false);
+        assert_eq!(me_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(avatar_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(profiles_hits.load(Ordering::Relaxed), 1);
+
+        let (code3, _, body3) = send(&app, "GET", "/api/feed?force=1", &cookie, "").await;
+        assert_eq!(code3, 200);
+        assert_eq!(body3["cached"], false);
+        assert_eq!(body3["stale"], false);
+        assert_eq!(me_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(avatar_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(profiles_hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn feed_image_proxy_serves_images_and_blocks_foreign_or_svg() {
+        const JPG_BYTES: &[u8] = b"\xff\xd8\xff\xe0fake-jpg";
+        const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01";
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/a.jpg",
+                    get(|headers: HeaderMap| async move {
+                        assert_eq!(headers[header::COOKIE], "zpw_sek=fake-cookie");
+                        ([(header::CONTENT_TYPE, "image/jpeg")], JPG_BYTES).into_response()
+                    }),
+                )
+                .route(
+                    "/octet.png",
+                    get(|| async {
+                        ([(header::CONTENT_TYPE, "application/octet-stream")], PNG_BYTES).into_response()
+                    }),
+                )
+                .route(
+                    "/bad.svg",
+                    get(|| async {
+                        ([(header::CONTENT_TYPE, "image/svg+xml")], "<svg></svg>").into_response()
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        write_private_atomic(
+            &root.0.join("session.json"),
+            &serde_json::to_vec(&json!({
+                "zpw_sek": "fake-cookie",
+                "uid": "999999",
+                "client": "pc",
+                "device_id": "fake-device",
+                "zpw_enk": TEST_KEY
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let app = router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+            ZaloEndpoints::loopback(fake.addr),
+        );
+        let cookie = login_ok(&app).await;
+
+        let jpg_target = format!("http://{}/a.jpg", fake.addr);
+        let jpg_uri = proxy_image_url(&jpg_target);
+        assert_eq!(get_bytes(&app, &jpg_uri, "").await.0, StatusCode::UNAUTHORIZED);
+
+        let (code, _, body) = send(&app, "GET", "/api/feed/image?url=", &cookie, "").await;
+        assert_eq!((code, body), (400, json!({"error": "thieu_url"})));
+
+        let foreign_uri = proxy_image_url("https://example.invalid/a.jpg");
+        assert_eq!(send(&app, "GET", &foreign_uri, &cookie, "").await.0, 403);
+
+        let svg_uri = proxy_image_url(&format!("http://{}/bad.svg", fake.addr));
+        let (code, _, body) = send(&app, "GET", &svg_uri, &cookie, "").await;
+        assert_eq!((code, body), (415, json!({"error": "khong_phai_anh"})));
+
+        let (status, headers, data) = get_bytes(&app, &jpg_uri, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(headers[header::CONTENT_DISPOSITION], "inline");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=3600");
+        assert_eq!(data.as_ref(), JPG_BYTES);
+
+        let png_uri = proxy_image_url(&format!("http://{}/octet.png", fake.addr));
+        let (status, headers, data) = get_bytes(&app, &png_uri, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(data.as_ref(), PNG_BYTES);
+    }
+
+    #[test]
+    fn format_vn_timestamp_and_jxl_normalization_work() {
+        assert_eq!(format_vn_timestamp_ms(0), "");
+        assert_eq!(format_vn_timestamp_ms(-100), "");
+        assert_eq!(format_vn_timestamp_ms(1_762_958_439_000), "12/11/2025 lúc 21:40:39");
+        assert_eq!(format_vn_timestamp_ms(1_762_958_439), "12/11/2025 lúc 21:40:39");
+        assert_eq!(format_vn_timestamp_ms(1_000), "01/01/1970 lúc 07:16:40");
+
+        assert_eq!(
+            normalize_social_media_url("  https://s120.ava.talk.zdn.vn/a.jxl  "),
+            "https://s120.ava.talk.zdn.vn/a.jpg"
+        );
+        assert_eq!(
+            normalize_social_media_url("https://s120.ava.talk.zdn.vn/a.JXL"),
+            "https://s120.ava.talk.zdn.vn/a.jpg"
+        );
+        assert_eq!(
+            normalize_social_media_url("https://s120.ava.talk.zdn.vn/a.png"),
+            "https://s120.ava.talk.zdn.vn/a.png"
+        );
+        assert_eq!(normalize_social_media_url(".jxl"), ".jxl");
+
+        assert_eq!(
+            proxy_image_url("https://s120.ava.talk.zdn.vn/a.jxl"),
+            "/api/feed/image?url=https%3A%2F%2Fs120%2Eava%2Etalk%2Ezdn%2Evn%2Fa%2Ejpg"
+        );
+        assert_eq!(proxy_image_url("javascript:alert(1)"), "");
+        assert_eq!(proxy_image_url(""), "");
+    }
+
+    #[test]
+    fn profile_history_records_only_real_changes_and_persists() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let now_ms = 1_764_000_000_000i64;
+        let prof = |avatar: &str, cover: &str, status: &str, name: &str| {
+            SocialUserProfile::from_json(
+                "111",
+                &json!({
+                    "userId": "111",
+                    "displayName": name,
+                    "avatar": avatar,
+                    "cover": cover,
+                    "status": status,
+                    "lastActionTime": 1_762_958_439_000u64
+                }),
+            )
+            .unwrap()
+        };
+        // Lần thấy đầu: chỉ lưu snapshot, không tạo sự kiện.
+        assert!(
+            history
+                .record(
+                    &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào", "An")],
+                    now_ms
+                )
+                .is_empty()
+        );
+        assert!(history.changes().is_empty());
+        // Không đổi: không sự kiện.
+        assert!(
+            history
+                .record(
+                    &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào", "An")],
+                    now_ms
+                )
+                .is_empty()
+        );
+        // Mất field (rỗng): không sự kiện, snapshot giữ giá trị cũ.
+        assert!(history.record(&[prof("", "", "", "An")], now_ms).is_empty());
+        assert!(history.changes().is_empty());
+        // Đổi avatar + trạng thái: 2 sự kiện, ghi đúng cũ/mới.
+        let fresh = history.record(
+            &[prof("https://x/a2.jpg", "https://x/c1.jpg", "Chào buổi sáng", "An")],
+            now_ms,
+        );
+        assert_eq!(fresh.len(), 2);
+        assert!(
+            fresh
+                .iter()
+                .any(|c| c.kind == "avatar" && c.old_value == "https://x/a1.jpg" && c.new_value == "https://x/a2.jpg")
+        );
+        assert!(
+            fresh
+                .iter()
+                .any(|c| c.kind == "status" && c.new_value == "Chào buổi sáng")
+        );
+        // Đổi lại đúng giá trị cũ vẫn là biến động so với snapshot hiện tại.
+        let fresh = history.record(
+            &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào buổi sáng", "An")],
+            now_ms,
+        );
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].kind, "avatar");
+        // Bền: mở lại cùng thư mục tài khoản vẫn thấy đủ 3 sự kiện.
+        assert_eq!(FeedHistory::new(&root.0).changes().len(), 3);
+        // Retention: sự kiện quá 90 ngày bị dọn ở lần ghi sau.
+        let later = now_ms + 91 * 24 * 3600 * 1000;
+        assert!(
+            history
+                .record(
+                    &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào buổi sáng", "An")],
+                    later
+                )
+                .is_empty()
+        );
+        assert!(history.changes().is_empty());
+    }
+}
