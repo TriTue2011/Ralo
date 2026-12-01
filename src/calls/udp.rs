@@ -9,6 +9,8 @@ pub struct UdpConfig {
     pub port:u16,
     pub dead_media:Duration,
     pub setup_retries:usize,
+    /// Số backup relay tối đa được init sớm cho cuộc gọi đến (P0-1/P0-5, port từ nhánh cứu; mặc định 3, chặn ≤3).
+    pub incoming_init_backups:usize,
     pub mic_agc:bool,
     pub mic_agc_max_db:f64,
     pub echo_delay:(u64,u64),
@@ -22,7 +24,7 @@ pub struct UdpConfig {
     #[cfg(test)] pub voice_hold:Duration,
 }
 impl Default for UdpConfig {
-    fn default()->Self {Self {port:0,dead_media:Duration::from_secs(8),setup_retries:3,mic_agc:true,mic_agc_max_db:18.0,echo_delay:(300,750),echo_ratio:2.0,source_root:None,
+    fn default()->Self {Self {port:0,dead_media:Duration::from_secs(8),setup_retries:3,incoming_init_backups:std::env::var("ZALO_PC_INCOMING_INIT_BACKUPS").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(3).min(3),mic_agc:true,mic_agc_max_db:18.0,echo_delay:(300,750),echo_ratio:2.0,source_root:None,
         allow_loopback:false,#[cfg(test)] allow_loopback_relays:false,#[cfg(test)] ping_interval:Duration::from_millis(100),#[cfg(test)] connected_ping_interval:Duration::from_secs(1),#[cfg(test)] probe_delay:Duration::from_millis(200),#[cfg(test)] voice_hold:Duration::from_millis(250)}}
 }
 impl UdpConfig {
@@ -158,6 +160,8 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
 
 struct Shared {
     stop:AtomicBool, init:AtomicBool, hold:AtomicBool, answered:AtomicBool,flush:AtomicBool,video_active:AtomicBool,
+    /// Đã nhận gói media đầu của điện thoại (guard hủy rescue / chặn đổi relay sau first media, P0-5).
+    phone_received:AtomicBool,
     state:Mutex<MediaState>, stats:Mutex<Stats>, source:Mutex<Option<tokio::task::JoinHandle<()>>>,sink:Mutex<Option<tokio::task::JoinHandle<()>>>,video_source:Mutex<Option<tokio::task::JoinHandle<()>>>,
     pcm_tx:mpsc::Sender<audio::PcmFrame>, video_tx:mpsc::Sender<video::VideoFrame>, video_generation:std::sync::atomic::AtomicU64, output:broadcast::Sender<Vec<u8>>, token:String,
     speaker_output:broadcast::Sender<Vec<u8>>, echo:Mutex<Option<echo::Gate>>, duplex_started:Mutex<Option<Instant>>,
@@ -289,7 +293,7 @@ impl MediaTransport for UdpMedia {
             per_relay:families.iter().map(|&family|RelayStats {family,..Default::default()}).collect(),
             ..Default::default()
         };
-        let shared=Arc::new(Shared {stop:AtomicBool::new(false),init:AtomicBool::new(false),hold:AtomicBool::new(options.hold_media),answered:AtomicBool::new(false),flush:AtomicBool::new(false),video_active:AtomicBool::new(false),
+        let shared=Arc::new(Shared {stop:AtomicBool::new(false),init:AtomicBool::new(false),hold:AtomicBool::new(options.hold_media),answered:AtomicBool::new(false),flush:AtomicBool::new(false),video_active:AtomicBool::new(false),phone_received:AtomicBool::new(false),
             state:Mutex::new(MediaState {srtp_wired:relay.srtp_key.is_some(),..Default::default()}),stats:Mutex::new(initial_stats),source:Mutex::new(None),sink:Mutex::new(None),video_source:Mutex::new(None),pcm_tx,video_tx,video_generation:Default::default(),output,token,
             speaker_output,echo:Mutex::new(None),duplex_started:Mutex::new(None),
             speaker_url:Mutex::new(None),
@@ -319,6 +323,9 @@ impl MediaTransport for UdpMedia {
     }
     fn relay_selected(&self,id:u32)->Option<tokio::sync::watch::Receiver<Option<RelayEndpoint>>> {
         self.with(id,|s|Ok(s.relay_selected.subscribe())).ok()
+    }
+    fn phone_received(&self,id:u32)->bool {
+        self.with(id,|s|Ok(s.phone_received.load(Ordering::Acquire))).unwrap_or(false)
     }
     fn set_hold_media(&self,id:u32,hold:bool)->Result<(),MediaError>{self.with(id,|s|{s.hold.store(hold,Ordering::Release);Ok(())})}
     fn mark_answered(&self,id:u32){let _=self.with(id,|s|{s.answered.store(true,Ordering::Release);Ok(())});}
@@ -634,8 +641,11 @@ impl Worker {
     }
     fn follow(&mut self,i:usize) {
         // Như Python `_maybe_follow_phone`: chỉ MỘT lần mỗi cuộc, chỉ khi relay chính CHƯA có media của điện thoại và relay phụ đã Join (có phiên riêng).
+        // P0-1: chi follow relay co media peer hop le (follow chi duoc goi sau khi giai ma/RTCP hop le); dong bo lua chon ve service qua relay_selected
+        // de answer dong bang cung tuple (session, role, selected RTP/RTCP).
         if i==self.selected || self.first || self.media_seen || self.role==CallRole::Caller || self.relays[i].session.is_none() || self.shared.stats.lock().unwrap().switched{return;}
         let old=self.selected;self.selected=i;let mut stats=self.shared.stats.lock().unwrap();stats.selected=i;stats.switched=true;drop(stats);
+        self.shared.relay_selected.send_replace(Some(RelayEndpoint {rtp_address:self.relays[i].rtp.to_string(),rtcp_address:self.relays[i].rtcp.to_string()}));
         if !self.relays[old].dropped {let _=self.events.send(MediaEvent::RelayDropped {index:old});}
     }
     fn peer(&self,id:u32)->bool {id!=0 && id!=self.own && self.peer.is_none_or(|peer|peer==id)}
@@ -716,7 +726,10 @@ impl Worker {
                     .or_else(||self.relays[i].join_sent.then(||wire::reply(p,self.own,self.call,13)).flatten());
                 if let Some(session)=session {
                     // Save at Init, not only Join. The patched Python regression.
+                    // P0-1 (port tu nhanh cuu): ACK cua backup KHONG tu thay relay chinh — chi chon khi
+                    // chinh no la relay nay, hoac role Caller, hoac relay chinh da dropped.
                     let select=!self.first
+                        &&(i==self.selected||self.role==CallRole::Caller||self.relays[self.selected].dropped)
                         &&(self.relays[self.selected].session.is_none()
                             ||self.relays[self.selected].dropped
                             ||(self.role==CallRole::Caller&&i==0));
@@ -832,7 +845,7 @@ impl Worker {
         self.highest_rx_seq=seq;
         self.audio_peer_ssrc=Some(peer);
         self.peer=Some(peer);self.plain=plain[0]&16==0;self.first=true;self.valid_audio=true;
-        if !self.first_packet {self.first_packet=true;let _=self.events.send(MediaEvent::FirstPhonePacket);}
+        if !self.first_packet {self.first_packet=true;self.shared.phone_received.store(true,Ordering::Release);let _=self.events.send(MediaEvent::FirstPhonePacket);}
         let gain=*self.shared.speaker_gain.lock().unwrap();
         let ordered=self.jitter.push(seq,decoded[..n].to_vec());
         {
@@ -1193,7 +1206,7 @@ impl Worker {
             if self.shared.flush.swap(false,Ordering::AcqRel){while self.pcm.try_recv().is_ok(){}voice_until=None;}
             if init_at.is_none() && self.shared.init.load(Ordering::Acquire) {
                 init_at=Some(now);
-                let count=if self.options.init_all_relays || self.role==CallRole::Caller{self.relays.len()}else{1};
+                let count=if self.options.init_all_relays || self.role==CallRole::Caller{self.relays.len()}else{(1+self.config.incoming_init_backups).min(self.relays.len())};
                 for i in 0..count {
                     for seq in 0..20 {
                         if self.send(&wire::probe(seq,start.elapsed().as_millis() as u32),self.relays[i].rtp) {
@@ -1207,7 +1220,7 @@ impl Worker {
                 }
             }
             if !setup && init_at.is_some_and(|at|at.elapsed()>=self.config.probe_delay()) {
-                setup=true;let count=if self.options.init_all_relays || self.role==CallRole::Caller{self.relays.len()}else{1};
+                setup=true;let count=if self.options.init_all_relays || self.role==CallRole::Caller{self.relays.len()}else{(1+self.config.incoming_init_backups).min(self.relays.len())};
                 for i in 0..count {self.init_relay(i,wire::role_command(self.role));}
                 self.shared.initial_init.send_replace(true);
             }
