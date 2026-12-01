@@ -170,8 +170,8 @@ mod tests {
         let services=catalog["services"].as_array().unwrap();
         assert_eq!(services.len(),include_str!("svc_actions.txt").split_whitespace().count());
         assert_eq!(services.iter().filter(|s|s["status"]=="supported").count(),9);
-        assert_eq!(catalog["counts"]["total"].as_u64(), Some(325_u64));
-        assert_eq!(catalog["counts"]["kiem_chung"].as_object().unwrap().len(), 325_usize);
+        assert_eq!(catalog["counts"]["total"].as_u64(), Some(326_u64));
+        assert_eq!(catalog["counts"]["kiem_chung"].as_object().unwrap().len(), 326_usize);
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["manual"].as_u64(), Some(3_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["noi_san"].as_u64(), Some(24_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["moi_lam"].as_u64(), Some(53_u64));
@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["zalo_404_bo"].as_u64(), Some(6_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["loi"].as_u64(), Some(5_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["co_tac_dung_chua_kiem"].as_u64(), Some(124_u64));
-        assert_eq!(catalog["counts"]["kiem_chung_counts"]["chua_kiem_chung"].as_u64(), Some(70_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["chua_kiem_chung"].as_u64(), Some(71_u64));
         let kc_map = catalog["counts"]["kiem_chung"].as_object().unwrap();
         let kc_meta = catalog["counts"]["kiem_chung_meta"].as_object().unwrap();
         assert_eq!(kc_meta.len(), 51_usize);

@@ -177,6 +177,13 @@ async fn svc_boundary_auth_types_and_upstream_error_codes() {
         let response=send(&app,"POST","/api/svc/block_user",&cookie,r#"{"user_id":"fake-peer"}"#).await;
         assert_eq!((response.0,response.2),(502,json!({"error":expected})));
     }
+    // RALO-TRIEN-KHAI-1-12: giới hạn tra cứu theo SĐT (312/313, cả lớp ngoài lẫn lớp trong)
+    // trả 429 tim_kiem_sdt_bi_gioi_han thay vì 502 chung chung.
+    for payload in [json!({"error_code":312,"error_message":"fake-limit"}),json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":313})).unwrap()})] {
+        *state.reply.lock().unwrap()=Some((200,payload));
+        let response=send(&app,"POST","/api/svc/get_user_by_phone",&cookie,r#"{"phone":"+84900000000"}"#).await;
+        assert_eq!((response.0,response.2),(429,json!({"error":"tim_kiem_sdt_bi_gioi_han","retry_after_seconds":60})));
+    }
     send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
     for action in include_str!("svc_actions.txt").split_whitespace() {
         assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,401,"{action}");

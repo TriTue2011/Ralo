@@ -159,6 +159,7 @@ READ_ONLY_ACTIONS: frozenset[str] = frozenset(
         "get_unread_mark",
         "get_usage_my_cloud",
         "get_usage_z_cloud",
+        "get_user_by_phone",
         "get_user_info",
         "last_online",
         "preload_conversations",
@@ -724,6 +725,8 @@ def build_sample_payload(
     elif action == "fetch_important" and friend_id:
         payload = {"thread_id": friend_id, "type": "user"}
     elif action == "find_user" and own_phone:
+        payload = {"phone": own_phone}
+    elif action == "get_user_by_phone" and own_phone:
         payload = {"phone": own_phone}
     elif action == "find_user_by_username" and own_username:
         payload = {"username": own_username}
