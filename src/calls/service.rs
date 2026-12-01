@@ -1756,6 +1756,14 @@ impl CallService {
         }
         let warning = match response {
             Ok(ref val) => {
+                if Self::request_step_rejected(val) {
+                    let code = val.get("error_code").or_else(|| val.get("status")).and_then(Value::as_i64).unwrap_or(0);
+                    self.trace.note(call_id, "answer_result", &format!("code={code} ok=false rejected=true"));
+                    self.trace.note(call_id, "error", "from=answer11303 reason=server_rejected");
+                    self.stop_media(call_id);
+                    media_guard.armed = false;
+                    return Err(CallServiceError::Business("server_rejected"));
+                }
                 let code = val.get("error_code").or_else(|| val.get("status")).and_then(Value::as_i64).unwrap_or(0);
                 self.trace.note(call_id, "answer_result", &format!("code={code} ok=true"));
                 None
