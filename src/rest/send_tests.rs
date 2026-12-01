@@ -61,6 +61,47 @@ async fn text_user_group_mention_wire_sqlite_and_burst_ids(){
     for task in tasks{assert_eq!(task.await.unwrap(),200);}
     let mut ids:Vec<_>=state.calls.lock().unwrap().iter().map(|(_,_,v)|v["clientId"].as_u64().unwrap()).collect();let count=ids.len();ids.sort_unstable();ids.dedup();assert_eq!(ids.len(),count);
 }
+
+/// RALO-TRIEN-KHAI-1-4 (P1-10): tin dài chia theo ngân sách 3000 byte/tin; mention chỉ đi kèm đoạn
+/// chứa nó (pos đã dời); tin > 150.000 ký tự lỗi trước khi gửi, không gửi lượt nào.
+#[tokio::test]
+async fn long_text_splits_at_3000_bytes_and_overlong_text_is_rejected_before_sending(){
+    let (app,_root,_fake,state,cookie)=setup().await;
+    // 3001 ASCII → 2 lượt gửi (3000+1), 2 bản ghi trong lịch sử, trả về parts=2.
+    let long="a".repeat(3001);
+    let (code,_,result)=send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":long}).to_string()).await;
+    assert_eq!(code,200);assert_eq!(result["parts"],json!(2));
+    {
+        let calls=state.calls.lock().unwrap();
+        let sends:Vec<_>=calls.iter().filter(|(_,p,_)|p.ends_with("/sms")).collect();
+        assert_eq!(sends.len(),2);
+        assert_eq!(sends[0].2["message"].as_str().unwrap().len(),3000);
+        assert_eq!(sends[1].2["message"].as_str().unwrap(),"a");
+    }
+    let history=send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2;
+    assert_eq!(history["messages"].as_array().unwrap().len(),2);
+    // Nhóm, mention ở đoạn 2: đoạn 1 đi /api/group/sendmsg (không mention), đoạn 2 đi
+    // /api/group/mention với mentionInfo pos đã dời về 0.
+    let text="x".repeat(2995)+" @Tên"+&"y".repeat(100);
+    let (code,_,_)=send(&app,"POST","/api/thread/g-raw/send",&cookie,json!({"message":text,"type":"group","mentions":[{"uid":"fake-peer","name":"Tên"}]}).to_string()).await;
+    assert_eq!(code,200);
+    {
+        let calls=state.calls.lock().unwrap();
+        let plain:Vec<_>=calls.iter().filter(|(_,p,_)|p.ends_with("/api/group/sendmsg")).collect();
+        let tagged:Vec<_>=calls.iter().filter(|(_,p,_)|p.ends_with("/api/group/mention")).collect();
+        assert_eq!((plain.len(),tagged.len()),(1,1));
+        assert_eq!(plain[0].2["message"].as_str().unwrap().len(),2996);
+        let info:Value=serde_json::from_str(tagged[0].2["mentionInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(info,json!([{"pos":0,"uid":"fake-peer","len":4,"type":0}]));
+    }
+    // 150001 ký tự → 413 (JSON 64 KiB của REST chặn trước), không gửi lượt nào.
+    // Giới hạn 150.000 ký tự của tầng chat được kiểm riêng trong chat.rs (send_text không
+    // chạm mạng khi vượt giới hạn).
+    let overlong="b".repeat(150001);
+    let before=state.calls.lock().unwrap().len();
+    assert_eq!(send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":overlong}).to_string()).await.0,413);
+    assert_eq!(state.calls.lock().unwrap().len(),before);
+}
 #[tokio::test]
 async fn send_auth_validation_and_upstream_errors_do_not_record(){
     let (app,root,_fake,state,cookie)=setup().await;

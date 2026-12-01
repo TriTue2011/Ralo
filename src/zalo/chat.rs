@@ -34,7 +34,13 @@ pub struct Chat {
     pub file_timeout:Duration,
     ttl_cache:tokio::sync::Mutex<(Option<std::time::Instant>,std::collections::HashMap<String,u64>)>,
 }
+#[derive(Debug)]
 pub struct Sent {pub data:Value,pub client_id:u64,pub file_url:Option<String>,pub thumb_url:Option<String>}
+
+/// Một đoạn tin chữ đã gửi: bản ghi Zalo trả về + nội dung/mention/style của riêng đoạn đó
+/// (để handler lưu từng đoạn vào kho tin với pos/len đã dời về đầu đoạn).
+#[derive(Debug)]
+pub struct TextPart {pub sent:Sent,pub text:String,pub mentions:Vec<Value>,pub styles:Option<Value>}
 
 impl Chat {
     pub fn new(http:Arc<ZaloHttp>,endpoints:ZaloEndpoints,session:Session,identity:(i64,i64),valid:Arc<AtomicBool>,files:Arc<super::file_async::FileAsync>)->Self {
@@ -110,7 +116,22 @@ impl Chat {
         let (ty,version,ua)=resolve_voicecall_identity(&kind,version_override.as_deref(),self.identity,self.session.saved_user_agent());
         self.request_as_with_options(false,"https://voicecall-wpa.zalo.me",&format!("/api/voicecall/{path}"),body,(ty,version),Some(&ua),false).await
     }
-    pub async fn send_text(&self,kind:&str,id:&str,message:&str,ttl:u64,mentions:Vec<Value>,styles:Option<Value>)->Result<Sent,Error> {
+    /// Gửi tin chữ, chia theo ngân sách 3.000 byte/tin của Zalo PC (P1-10): tin dài được gửi
+    /// thành nhiều đoạn liên tiếp, mỗi đoạn ≤ 3000 byte, mention/style tính lại theo đoạn.
+    /// Tin > 150.000 ký tự (UTF-16) thì lỗi trước khi gửi, không gửi đoạn nào.
+    pub async fn send_text(&self,kind:&str,id:&str,message:&str,ttl:u64,mentions:Vec<Value>,styles:Option<Value>)->Result<Vec<TextPart>,Error> {
+        if message.encode_utf16().count()>SEND_TEXT_MAX_CHARS{return Err(Error::Protocol("tin_vuot_150000_ky_tu"));}
+        let mut out=Vec::new();
+        for chunk in split_text(message) {
+            let end=chunk.start+chunk.text.encode_utf16().count();
+            let chunk_mentions=mentions_for_range(&mentions,chunk.start,end);
+            let chunk_styles=styles.as_ref().and_then(|s|s.as_array()).map(|a|Value::Array(styles_for_range(a,chunk.start,end))).filter(|v|!v.as_array().is_some_and(|a|a.is_empty()));
+            let sent=self.send_text_one(kind,id,&chunk.text,ttl,chunk_mentions.clone(),chunk_styles.clone()).await?;
+            out.push(TextPart {sent,text:chunk.text,mentions:chunk_mentions,styles:chunk_styles});
+        }
+        Ok(out)
+    }
+    async fn send_text_one(&self,kind:&str,id:&str,message:&str,ttl:u64,mentions:Vec<Value>,styles:Option<Value>)->Result<Sent,Error> {
         let client_id=new_client_id();
         let mut body=json!({"message":message,"clientId":client_id,"ttl":ttl});
         let (host,path,post)=if kind=="group" {
@@ -239,6 +260,198 @@ pub fn mentions(message:&str,input:&Value)->Result<Vec<Value>,&'static str> {
         out.push(json!({"pos":pos,"uid":uid,"len":len,"type":if uid=="-1"{1}else{0}}));
     }Ok(out)
 }
+
+/// Ngân sách tin nhắn của Zalo PC: 3.000 byte/tin (limitMsgByte), kiểm tra ở 1.500 đơn vị UTF-16
+/// (limitMsgCheckThreshold = limitMsgByte/2), tối đa 150.000 ký tự/lượt gửi (limitSendTextPerTurn,
+/// đếm theo `String.length` của JS, tức đơn vị UTF-16).
+pub const MSG_BYTE_LIMIT: usize = 3000;
+pub const MSG_CHECK_THRESHOLD: usize = 1500;
+pub const SEND_TEXT_MAX_CHARS: usize = 150000;
+
+/// Độ dài byte UTF-8 trên đơn vị UTF-16 — đúng Zalo PC `getStringByteLength`:
+/// ASCII=1, 128–2047=2, 2048–65535=3, cặp surrogate (low 0xDC00–0xDFFF bỏ qua 1 đơn vị)=4.
+pub fn byte_len(text: &str) -> usize {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut len = units.len();
+    let mut i = units.len();
+    while i > 0 {
+        i -= 1;
+        let a = units[i];
+        if (128..=2047).contains(&a) {
+            len += 1;
+        } else if a >= 2048 {
+            len += 2;
+        }
+        if (0xDC00..=0xDFFF).contains(&a) && i > 0 {
+            i -= 1; // bỏ qua high surrogate đi kèm low surrogate
+        }
+    }
+    len
+}
+
+/// Một đoạn của tin đã chia, kèm vị trí bắt đầu (đơn vị UTF-16) trong tin gốc — để tính lại
+/// pos/len mention/style theo đoạn.
+pub struct TextChunk {
+    pub text: String,
+    pub start: usize,
+}
+
+/// Zalo PC `findIndexBreak(threshold, text, start, includeBreak, maxTraverse)`:
+/// quét ngược từ ước lượng tối đa `max_traverse` ký tự; gặp newline trả ngay; không thì ký tự
+/// ngắt tốt nhất trong " ,;)!?." mà ký tự sau là khoảng trắng hoặc cuối chuỗi.
+/// Trả `None` khi không có điểm ngắt nào trong cửa sổ quét (PC trả threshold trong trường hợp
+/// này — xem `first_chunk` vì sao Ralo không dùng điểm rơi đó).
+fn find_index_break(threshold: usize, units: &[u16], start: usize, include_break: bool, max_traverse: usize) -> Option<usize> {
+    const BREAKS: &[u8] = b" ,;)!?."; // thứ tự = mức ưu tiên trong PC (indexOf)
+    let r = if start == 0 { threshold.saturating_sub(1) } else { start };
+    let s = r.saturating_sub(max_traverse);
+    let mut best_rank: i32 = -1;
+    let mut cut: Option<usize> = None;
+    let mut c = r;
+    loop {
+        if c < units.len() {
+            let ch = units[c];
+            if ch == b'\n' as u16 {
+                return Some(c);
+            }
+            if let Some(rank) = BREAKS.iter().position(|&b| b as u16 == ch) {
+                let next_is_space_or_end = ch == b' ' as u16 || c + 1 >= units.len() || units[c + 1] == b' ' as u16;
+                if (rank as i32) > best_rank && next_is_space_or_end {
+                    cut = Some(c + usize::from(include_break || ch != b' ' as u16));
+                    best_rank = rank as i32;
+                }
+            }
+        }
+        if c == s {
+            break;
+        }
+        c -= 1;
+    }
+    cut
+}
+
+/// Tiền tố dài nhất (số đơn vị UTF-16) có `byte_len` ≤ `budget`, không cắt đôi surrogate pair.
+fn max_prefix_within_budget(text: &str, budget: usize) -> usize {
+    let mut used = 0usize;
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let b = ch.len_utf8();
+        if used + b > budget {
+            break;
+        }
+        used += b;
+        units += ch.len_utf16();
+    }
+    units
+}
+
+/// Một đoạn đầu theo Zalo PC `getTextToSend`: ước lượng điểm cắt rồi tìm điểm ngắt tốt.
+/// Khác PC ở điểm rơi khi không có ký tự ngắt trong cửa sổ quét: PC trả threshold (1500 đơn vị
+/// UTF-16) nên tin 3001 ASCII thành 1500+1501; Ralo cắt tại ngân sách byte (đoạn dài nhất
+/// ≤ 3000 byte) để tin 3001 ASCII thành 3000+1 — vẫn đúng «3000 byte/đoạn» của phiếu.
+fn first_chunk(text: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let n = byte_len(text);
+    let a = units.len();
+    let s = ((MSG_BYTE_LIMIT as f64 / n as f64) * a as f64).round() as usize;
+    let max_traverse = s * 2 / 3;
+    let budget = max_prefix_within_budget(text, MSG_BYTE_LIMIT);
+    let mut cut = find_index_break(MSG_CHECK_THRESHOLD, &units, s, true, max_traverse).unwrap_or(budget);
+    if cut > budget {
+        cut = budget;
+    }
+    // Không cắt đôi surrogate pair: biên cắt nằm giữa high và low surrogate thì lùi 1 đơn vị.
+    if cut > 0 && cut < units.len() && (0xDC00..=0xDFFF).contains(&units[cut]) {
+        cut -= 1;
+    }
+    let mut byte_cut = text.len();
+    let mut u = 0usize;
+    for (i, ch) in text.char_indices() {
+        if u >= cut {
+            byte_cut = i;
+            break;
+        }
+        u += ch.len_utf16();
+    }
+    text[..byte_cut].to_owned()
+}
+
+/// Chia tin dài theo Zalo PC: mỗi đoạn ≤ 3000 byte, ngắt tại newline/dấu câu khi có;
+/// phần còn lại được trim như `getRemainText` của PC. Mỗi đoạn kèm vị trí bắt đầu
+/// (đơn vị UTF-16) trong tin gốc.
+pub fn split_text(text: &str) -> Vec<TextChunk> {
+    let mut out = Vec::new();
+    let mut start_byte = 0usize;
+    let mut rest = text;
+    while byte_len(rest) > MSG_BYTE_LIMIT {
+        let chunk = first_chunk(rest);
+        let start = text[..start_byte].encode_utf16().count();
+        if chunk.is_empty() {
+            // Điểm ngắt ở 0 (newline đầu tin): PC trim phần còn lại nên vòng lặp vẫn tiến.
+            let trimmed = rest.trim_start();
+            if trimmed.len() == rest.len() {
+                let n = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                start_byte += n;
+                rest = &text[start_byte..];
+            } else {
+                start_byte += rest.len() - trimmed.len();
+                rest = trimmed;
+            }
+            continue;
+        }
+        out.push(TextChunk { text: chunk.clone(), start });
+        start_byte += chunk.len();
+        rest = &text[start_byte..];
+        let trimmed = rest.trim_start();
+        start_byte += rest.len() - trimmed.len();
+        rest = trimmed;
+    }
+    if !rest.is_empty() {
+        out.push(TextChunk { text: rest.to_string(), start: text[..start_byte].encode_utf16().count() });
+    }
+    out
+}
+
+/// Giữ lại mention nằm trọn trong đoạn [start, end) (đơn vị UTF-16), dời pos về đầu đoạn.
+/// Mention vượt biên đoạn bị bỏ (không gửi thẻ sai sang đoạn khác).
+pub fn mentions_for_range(mentions: &[Value], start: usize, end: usize) -> Vec<Value> {
+    mentions
+        .iter()
+        .filter_map(|m| {
+            let pos = m["pos"].as_u64()? as usize;
+            let len = m["len"].as_u64()? as usize;
+            if pos >= start && pos.checked_add(len).is_some_and(|e| e <= end) {
+                let mut m = m.clone();
+                m["pos"] = json!(pos - start);
+                Some(m)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Cắt style theo biên đoạn [start, end) (đơn vị UTF-16), dời start về đầu đoạn; bỏ style ngoài đoạn.
+pub fn styles_for_range(styles: &[Value], start: usize, end: usize) -> Vec<Value> {
+    styles
+        .iter()
+        .filter_map(|s| {
+            let style_start = s["start"].as_u64()? as usize;
+            let len = s["len"].as_u64()? as usize;
+            let seg_start = style_start.max(start);
+            let seg_end = style_start.saturating_add(len).min(end);
+            if seg_end > seg_start {
+                let mut s = s.clone();
+                s["start"] = json!(seg_start - start);
+                s["len"] = json!(seg_end - seg_start);
+                Some(s)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 pub fn integer(value:&Value)->Option<u64> {value.as_u64().or_else(||value.as_str()?.parse().ok())}
 
 #[cfg(test)]
@@ -411,6 +624,116 @@ mod tests {
             Arc::new(crate::zalo::file_async::FileAsync::default()),
         );
         assert!(!chat_pc.is_web_session());
+    }
+
+    /// RALO-TRIEN-KHAI-1-4 (P1-10): chia tin theo ngân sách 3.000 byte/tin của Zalo PC
+    /// (getStringByteLength/getTextToSend/findIndexBreak, limitMsgByte=3000).
+    #[test]
+    fn split_text_uses_pc_byte_budget() {
+        // byte_len theo đúng thuật toán PC trên đơn vị UTF-16 (ASCII=1, 128-2047=2, 2048-65535=3, surrogate pair=4).
+        assert_eq!(byte_len(""), 0);
+        assert_eq!(byte_len("a"), 1);
+        assert_eq!(byte_len("à"), 2);
+        assert_eq!(byte_len("ệ"), 3);
+        assert_eq!(byte_len("😀"), 4);
+        assert_eq!(byte_len("aàệ😀"), 10);
+        // 3000 ASCII, 1500 'à', 1000 'ệ', 750 emoji — mỗi cái đúng 3000 byte → 1 đoạn.
+        for text in ["a".repeat(3000), "à".repeat(1500), "ệ".repeat(1000), "😀".repeat(750)] {
+            let parts = split_text(&text);
+            assert_eq!(parts.len(), 1, "3000 byte phải là 1 đoạn");
+            assert_eq!(byte_len(&parts[0].text), 3000);
+            assert_eq!(parts[0].start, 0);
+        }
+        // 3001 ASCII → 2 đoạn (3000+1).
+        let parts = split_text(&"a".repeat(3001));
+        assert_eq!(parts.len(), 2);
+        assert_eq!((byte_len(&parts[0].text), byte_len(&parts[1].text)), (3000, 1));
+        assert_eq!(parts[1].text, "a");
+        // Ngắt tại newline: đoạn đầu dừng ngay trước '\n', phần còn lại được trim.
+        let parts = split_text(&("a".repeat(2000) + "\n" + &"a".repeat(2000)));
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].text, "a".repeat(2000));
+        assert_eq!(parts[1].text, "a".repeat(2000));
+        assert_eq!(parts[1].start, 2001, "vị trí đoạn 2 tính cả ký tự newline đã bỏ");
+        // Ngắt tại dấu câu + khoảng trắng: đoạn đầu kết thúc bằng dấu phẩy, không vượt ngân sách.
+        let text = "ab, ".repeat(1000);
+        let parts = split_text(&text);
+        assert!(parts.len() >= 2);
+        assert!(parts.iter().all(|p| byte_len(&p.text) <= 3000), "mọi đoạn ≤ 3000 byte");
+        assert!(parts[0].text.ends_with(','), "đoạn đầu ngắt tại dấu phẩy: {:?}", &parts[0].text[parts[0].text.len().saturating_sub(8)..]);
+        // Emoji không bị cắt đôi surrogate pair; mọi đoạn ≤ 3000 byte.
+        let parts = split_text(&"😀".repeat(1000));
+        assert_eq!(parts.len(), 2);
+        assert_eq!((byte_len(&parts[0].text), byte_len(&parts[1].text)), (3000, 1000));
+        assert_eq!(parts[0].text.chars().count(), 750);
+    }
+
+    /// Mention/style chỉ nằm trong đoạn chứa nó, pos/len (UTF-16) đã dời về đầu đoạn.
+    #[test]
+    fn split_mentions_and_styles_rebase_per_chunk() {
+        let text = "x".repeat(2995) + " @Tên" + &"y".repeat(100);
+        let parts = split_text(&text);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].text, "x".repeat(2995) + " ");
+        assert_eq!(parts[1].start, 2996);
+        let all = mentions(&text, &json!([{"uid": "fake-peer", "name": "Tên"}])).unwrap();
+        assert_eq!(all, vec![json!({"pos": 2996, "uid": "fake-peer", "len": 4, "type": 0})]);
+        let first = mentions_for_range(&all, parts[0].start, parts[0].start + parts[0].text.encode_utf16().count());
+        let second = mentions_for_range(&all, parts[1].start, parts[1].start + parts[1].text.encode_utf16().count());
+        assert!(first.is_empty(), "mention nằm ở đoạn 2, không gửi kèm đoạn 1");
+        assert_eq!(second, vec![json!({"pos": 0, "uid": "fake-peer", "len": 4, "type": 0})]);
+        // Style vượt đoạn bị cắt theo biên đoạn, bỏ phần ngoài đoạn.
+        let styles = vec![json!({"start": 2990, "len": 20, "st": "b"})];
+        let first_styles = styles_for_range(&styles, parts[0].start, parts[0].start + parts[0].text.encode_utf16().count());
+        let second_styles = styles_for_range(&styles, parts[1].start, parts[1].start + parts[1].text.encode_utf16().count());
+        assert_eq!(first_styles, vec![json!({"start": 2990, "len": 6, "st": "b"})]);
+        assert_eq!(second_styles, vec![json!({"start": 0, "len": 14, "st": "b"})]);
+    }
+
+    /// Tin > 150.000 ký tự (UTF-16) thì lỗi trước khi gửi, không chạm mạng (P1-10, limitSendTextPerTurn của PC).
+    #[tokio::test]
+    async fn send_text_over_150000_chars_fails_before_any_request() {
+        use std::sync::atomic::AtomicUsize;
+        use axum::{Router, routing::any};
+        use crate::test_support::FakeZalo;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        let server = FakeZalo::spawn(Router::new().route(
+            "/{*path}",
+            any(move || {
+                let hits_handler = hits_handler.clone();
+                async move {
+                    hits_handler.fetch_add(1, Ordering::Relaxed);
+                    "{}"
+                }
+            }),
+        ))
+        .await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": "MDEyMzQ1Njc4OWFiY2RlZg==",
+            "device_id": "fake-device",
+            "uid": "fake-own",
+            "client": "pc"
+        }))
+        .unwrap();
+        let chat = Chat::new(
+            http,
+            endpoints,
+            session,
+            (24, 697),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(crate::zalo::file_async::FileAsync::default()),
+        );
+        let err = chat.send_text("user", "fake-peer", &"c".repeat(150001), 0, Vec::new(), None).await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(msg) if msg == "tin_vuot_150000_ky_tu"), "{err}");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        // Đúng 150.000 ký tự thì được gửi (máy giả trả "{}" nên decode lỗi — chỉ cần chứng minh đã chạm mạng).
+        let err = chat.send_text("user", "fake-peer", &"c".repeat(150000), 0, Vec::new(), None).await.unwrap_err();
+        assert!(!matches!(err, Error::Protocol(msg) if msg == "tin_vuot_150000_ky_tu"), "{err}");
+        assert!(hits.load(Ordering::Relaxed) > 0);
     }
 }
 
