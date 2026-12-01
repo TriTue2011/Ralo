@@ -717,6 +717,110 @@ test("P2-6. Poll: hiện bình chọn từ bảng tin, lựa chọn là ô nhậ
   assert.equal(vote.body.option_ids, "a");
 });
 
+test("P2-6c. Poll M3 (5-sua1): options dang chuoi CSV van ve duoc, todo van chay, vote gui dung option_ids", async () => {
+  const env = makeEnv({
+    get_list_board: { data: [{ poll_id: "7", question: "Ăn gì trưa nay?", options: "Cơm,Phở", closed: false, multi: false, num_vote: 8 }] },
+    get_todo_list: TODOS,
+  });
+  env.hooks.S.groups = [{ id: "g1", name: "Nhóm Thử", type: "group" }];
+  env.hooks.S.p2Group = "g1";
+  const box = env.byId.get("svc-page");
+  await env.hooks.renderP2Board(box);
+  await flushN(5);
+  assert.ok(box.textContent.includes("Ăn gì trưa nay?"), "hiện câu hỏi poll từ bảng tin (options CSV)");
+  assert.ok(box.textContent.includes("Cơm"), "hiện lựa chọn Cơm (options CSV)");
+  assert.ok(box.textContent.includes("Phở"), "hiện lựa chọn Phở (options CSV)");
+  assert.ok(box.textContent.includes("Mua vé"), "todo vẫn chạy dù options là CSV");
+  const voteBtn = buttonsNamed(box, "Đổi bình chọn")[0];
+  assert.ok(voteBtn, "poll CSV đang mở có nút đổi bình chọn");
+  voteBtn.click();
+  await flushN(3);
+  const radios = box.querySelectorAll('input[type="radio"]');
+  assert.ok(radios.length >= 2, "form vote CSV dùng radio riêng từng lựa chọn");
+  radios[0].checked = true;
+  const sendBtn = buttonsNamed(box, "Gửi phiếu")[0];
+  assert.ok(sendBtn, "có nút gửi phiếu (options CSV)");
+  await sendBtn.onclick();
+  await flushN(5);
+  const vote = svcCall(env, "vote_poll");
+  assert.ok(vote, "đã gọi vote_poll (options CSV)");
+  assert.equal(vote.body.poll_id, "7");
+  assert.equal(vote.body.option_ids, "0", "options CSV không có id thật nên vote gửi id vị trí, không phải 'undefined'");
+});
+
+test("P2-6d. Poll M3 (5-sua1): options dang mang chuoi van ve duoc, vote gui id vi tri", async () => {
+  const env = makeEnv({
+    get_list_board: { data: [{ poll_id: "7", question: "Ăn gì trưa nay?", options: ["Cơm", "Phở"], closed: false, multi: false, num_vote: 8 }] },
+    get_todo_list: TODOS,
+  });
+  env.hooks.S.groups = [{ id: "g1", name: "Nhóm Thử", type: "group" }];
+  env.hooks.S.p2Group = "g1";
+  const box = env.byId.get("svc-page");
+  await env.hooks.renderP2Board(box);
+  await flushN(5);
+  assert.ok(box.textContent.includes("Cơm"), "hiện lựa chọn Cơm (mảng chuỗi)");
+  assert.ok(box.textContent.includes("Phở"), "hiện lựa chọn Phở (mảng chuỗi)");
+  assert.ok(box.textContent.includes("Mua vé"), "todo vẫn chạy dù options là mảng chuỗi");
+  const voteBtn = buttonsNamed(box, "Đổi bình chọn")[0];
+  assert.ok(voteBtn, "poll mảng chuỗi đang mở có nút đổi bình chọn");
+  voteBtn.click();
+  await flushN(3);
+  const radios = box.querySelectorAll('input[type="radio"]');
+  assert.ok(radios.length >= 2, "form vote mảng chuỗi dùng radio riêng từng lựa chọn");
+  radios[1].checked = true;
+  const sendBtn = buttonsNamed(box, "Gửi phiếu")[0];
+  await sendBtn.onclick();
+  await flushN(5);
+  const vote = svcCall(env, "vote_poll");
+  assert.ok(vote, "đã gọi vote_poll (mảng chuỗi)");
+  assert.equal(vote.body.option_ids, "1", "vote lựa chọn thứ hai gửi id vị trí '1', không phải 'undefined'");
+});
+
+test("P2-6e. Poll M3 (5-sua1): normalizePollOptions chuan hoa ca 3 dang options", () => {
+  const env = makeEnv({});
+  const { normalizePollOptions } = env.hooks;
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(plain(normalizePollOptions("Cơm,Phở")), [
+    { option_id: "0", content: "Cơm", votes: 0 },
+    { option_id: "1", content: "Phở", votes: 0 },
+  ]);
+  assert.deepEqual(plain(normalizePollOptions(["Cơm", "Phở"])), [
+    { option_id: "0", content: "Cơm", votes: 0 },
+    { option_id: "1", content: "Phở", votes: 0 },
+  ]);
+  assert.deepEqual(plain(normalizePollOptions([{ option_id: "a", content: "Cơm", votes: 3 }])), [
+    { option_id: "a", content: "Cơm", votes: 3 },
+  ]);
+  assert.deepEqual(plain(normalizePollOptions([{ content: "Cơm" }])), [
+    { option_id: "0", content: "Cơm", votes: 0 },
+  ]);
+  assert.deepEqual(plain(normalizePollOptions('[{"option_id":"a","content":"Cơm","votes":3}]')), [
+    { option_id: "a", content: "Cơm", votes: 3 },
+  ]);
+  assert.deepEqual(plain(normalizePollOptions(null)), []);
+  assert.deepEqual(plain(normalizePollOptions(42)), []);
+  assert.deepEqual(plain(normalizePollOptions("")), []);
+});
+
+test("P2-6f. Poll M3 (5-sua1): mot dong hong khong lam sap ca bang tin, todo van chay", async () => {
+  const env = makeEnv({
+    get_list_board: { data: [
+      { poll_id: "7", question: "Ăn gì trưa nay?", options: [{ option_id: "a", content: "Cơm", votes: 3 }], closed: false, multi: false, num_vote: 3 },
+      { poll_id: "8", question: "Poll hỏng", options: 42 },
+      { title: "Tin thường" },
+    ] },
+    get_todo_list: TODOS,
+  });
+  env.hooks.S.groups = [{ id: "g1", name: "Nhóm Thử", type: "group" }];
+  env.hooks.S.p2Group = "g1";
+  const box = env.byId.get("svc-page");
+  await env.hooks.renderP2Board(box);
+  await flushN(5);
+  assert.ok(box.textContent.includes("Ăn gì trưa nay?"), "poll tốt vẫn hiện dù có dòng hỏng");
+  assert.ok(box.textContent.includes("Tin thường"), "mục thường vẫn hiện dù có dòng hỏng");
+  assert.ok(box.textContent.includes("Mua vé"), "todo vẫn chạy dù có dòng bảng tin hỏng");
+});
+
 test("P2-6b. Todo: hiện danh sách, tạo việc bằng ô riêng, Ding/ACK/xóa gọi đúng svc", async () => {
   const env = makeEnv({
     get_list_board: { data: [] },
