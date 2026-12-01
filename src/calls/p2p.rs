@@ -50,8 +50,7 @@ pub fn candidates(offer: &Value, local: &[Ipv4Addr], allow_loopback: bool) -> Ve
 pub fn advertise(extend: &mut Value, hosts: &[Ipv4Addr], port: u16) {
     extend["p2p"] = json!(hosts.iter().map(|ip| json!({"ip":ip.to_string(),"port":port,"type":0})).collect::<Vec<_>>());
     extend["sP2P"] = json!(1);
-    extend["select2side"] = json!(1);
-    extend["numServers"] = json!(0);
+    // P0-3: parser 2026 khong doc numServers/select2side — khong quang cao hai key du nay nua.
     extend["supportCallBusy"] = json!(0);
 }
 

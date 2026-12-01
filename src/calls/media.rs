@@ -150,6 +150,8 @@ pub trait MediaTransport: Send + Sync {
     fn send_init(&self, call_id: u32) -> Result<(), MediaError>;
     fn initial_init(&self,_call_id:u32)->Option<tokio::sync::watch::Receiver<bool>>{None}
     fn relay_selected(&self, _call_id: u32) -> Option<tokio::sync::watch::Receiver<Option<RelayEndpoint>>> { None }
+    /// Đã nhận gói media đầu của điện thoại cho cuộc gọi này (P0-5: guard hủy rescue / chặn đổi relay sau first media). Mặc định false.
+    fn phone_received(&self, _call_id: u32) -> bool { false }
     fn set_hold_media(&self, call_id: u32, hold: bool) -> Result<(), MediaError>;
     fn send_audio(&self, call_id: u32, audio: &[u8]) -> Result<(), MediaError>;
     fn stop(&self, call_id: u32) -> Result<(), MediaError>;
