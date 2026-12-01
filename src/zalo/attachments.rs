@@ -2,6 +2,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use md5::{Digest,Md5};
 use serde_json::{Value,json};
 use super::{chat::{Chat,Error,Sent,FILES,confirmed,new_client_id},crypto,image_size};
+use crate::rest::upload_policy::CHUNK_BYTES;
 
 fn format_zalo_client_time() -> String {
     let secs: u64 = SystemTime::now()
@@ -100,8 +101,8 @@ impl Chat {
         .await
     }
     pub(super) async fn upload(&self,kind:&str,id:&str,name:&str,data:&[u8])->Result<Uploaded,Error>{
-        let started=Instant::now();let client_id=new_client_id();let count=data.len().div_ceil(256000);let mut uploaded=Value::Null;
-        for (index,chunk) in data.chunks(256000).enumerate(){
+        let started=Instant::now();let client_id=new_client_id();let count=data.len().div_ceil(CHUNK_BYTES);let mut uploaded=Value::Null;
+        for (index,chunk) in data.chunks(CHUNK_BYTES).enumerate(){
             let mut params=json!({"totalChunk":count,"fileName":name,"clientId":client_id,"totalSize":data.len(),"imei":self.session.device_id,"chunkId":index+1});
             params[if kind=="group"{"grid"}else{"toid"}]=json!(id);
             uploaded=self.multipart(kind,if kind=="group"{"/api/group/asyncfile/upload"}else{"/api/message/asyncfile/upload"},params,"chunkContent",name,"application/octet-stream",chunk).await?;
@@ -233,7 +234,7 @@ impl Chat {
         };
         let started = Instant::now();
         let client_id = new_client_id();
-        let chunk_size: usize = 256_000;
+        let chunk_size: usize = CHUNK_BYTES;
         let total_chunk = data.len().div_ceil(chunk_size);
         let mut final_res = Value::Null;
         for (index, chunk) in data.chunks(chunk_size).enumerate() {

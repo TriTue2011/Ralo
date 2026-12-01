@@ -140,13 +140,20 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
     let Some(file)=attachment.files.get("file")else{return bad("thieu file (field 'file')")};
     if file.filename.trim().is_empty(){return bad("dinh kem: thieu ten file");}
     if file.data.is_empty(){return bad("file rong (0 byte)");}
+    // Thống nhất với đường service upload_attachment: chặn đuôi thực thi và
+    // MIME chứa ký tự điều khiển ở cả hai đường (B5; trước đây sendfile
+    // không chặn gì ở bước này).
+    if let Err(code)=super::upload_policy::validate_file_part(&file.filename,&file.mime){return bad(code);}
     let requested=text(&input,"kind").unwrap_or("");if !matches!(requested,""|"file"|"photo"|"video"){return bad("kind phai la file|photo|video");}
-    let extension=file.filename.rsplit_once('.').map(|(_,s)|s.to_lowercase()).unwrap_or_default();
+    let extension=super::upload_policy::extension_of(&file.filename);
     let photo=requested=="photo"&&(matches!(extension.as_str(),"jpg"|"jpeg"|"png"|"webp")||(extension.is_empty()&&matches!(file.mime.as_str(),"image/jpeg"|"image/png"|"image/webp")));
     let video=!photo&&matches!(extension.as_str(),"mp4"|"mov"|"m4v"|"webm"|"mkv"|"3gp");
     if photo {
         if file.data.len()>super::attachment::MAX_PHOTO{return bad("anh qua lon (>25MB)");}
         if !matches!(crate::zalo::image_size::format(&file.data),Some("jpg"|"png"|"webp")){return bad("file khong phai anh that (JPEG/PNG/WebP)");}
+        // MIME khai báo của ảnh kiểm như đường service; ảnh thật đã qua
+        // magic bytes ở trên.
+        if let Err(code)=super::upload_policy::validate_image_mime(&file.mime){return bad(code);}
     }
     let mut params=match photo_bundle(&attachment.fields){Ok(v)=>v,Err(e)=>return e};
     let album=if photo{album_params(&params)}else{None};

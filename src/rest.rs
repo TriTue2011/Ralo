@@ -8,6 +8,7 @@ mod zalo_login;
 mod receive;
 mod send;
 mod attachment;
+pub(crate) mod upload_policy;
 mod svc;
 mod call_api;
 mod call_video;

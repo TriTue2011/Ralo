@@ -451,3 +451,41 @@ fn album_gui_di_giu_vi_tri_album_trong_ban_ghi_tu_gui() {
     assert_eq!(content["params"]["is_group_layout"],1);
     assert!(super::send::album_params_for_test(&json!({"width":640})).is_none(), "ảnh lẻ không có dấu album");
 }
+
+#[tokio::test]
+async fn sendfile_chan_duoi_thuc_thi_va_mime_anh_nhu_duong_service() {
+    // B5: trước phiếu này sendfile không chặn đuôi thực thi (chỉ đường
+    // service chặn); sau phiếu này cả hai đường dùng chung upload_policy.
+    // Trên mã cũ, case .exe này không bị chặn ở REST mà đi tiếp tới
+    // upstream — test đỏ (không trả 400); trên mã mới trả 400 và không
+    // gọi upstream lần nào.
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+    let (app, _root, _fake, state, cookie) = setup().await;
+    let post = |body: Vec<u8>| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/api/thread/fake-peer/sendfile")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=r")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let exe = b"--r\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.exe\"\r\nContent-Type: application/octet-stream\r\n\r\nhi\r\n--r--\r\n".to_vec();
+    let res = app.clone().oneshot(post(exe)).await.unwrap();
+    assert_eq!(res.status(), 400);
+    let body = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "dinh_dang_tep_bi_chan");
+    assert!(state.calls.lock().unwrap().is_empty(), "file bi chan khong duoc goi upstream");
+
+    // Ảnh có magic bytes JPEG thật nhưng khai MIME ngoài danh sách cho phép.
+    let mut photo = b"--r\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\nphoto\r\n--r\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jpg\"\r\nContent-Type: image/gif\r\n\r\n".to_vec();
+    photo.extend_from_slice(b"\xff\xd8\xff fake-jpeg");
+    photo.extend_from_slice(b"\r\n--r--\r\n");
+    let res = app.clone().oneshot(post(photo)).await.unwrap();
+    assert_eq!(res.status(), 400);
+    let body = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "mime_anh_khong_hop_le");
+    assert!(state.calls.lock().unwrap().is_empty(), "anh mime la khong duoc goi upstream");
+}
