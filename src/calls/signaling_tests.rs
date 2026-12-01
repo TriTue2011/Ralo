@@ -2062,3 +2062,52 @@ async fn video_decode_events_record_calltrace_and_media_status_exposes_video_vie
     }
     service.shutdown();
 }
+
+/// RALO-TRIEN-KHAI-1-4 (P1-9): dedup cuộc gọi sống qua khởi động lại — event đã thấy trong 120 s
+/// bị drop sau khi tạo service mới cùng dir; event khác call_id vẫn qua; key quá 120 s không bị chặn.
+async fn restart_service(wire: &Wire, root: &Fixture, server: &FakeZalo) -> Arc<CallService> {
+    let endpoints = ZaloEndpoints::loopback(server.addr);
+    let mut http = ZaloHttp::new(endpoints.clone(), "synthetic-agent").unwrap();
+    http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+    let session: Session = serde_json::from_value(json!({"zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "synthetic-device", "uid": "fake-own", "client": "pc"})).unwrap();
+    let chat = Arc::new(Chat::new(Arc::new(http), endpoints, session, (24, 697), Arc::new(std::sync::atomic::AtomicBool::new(true)), Arc::new(crate::zalo::file_async::FileAsync::default())));
+    let hooks = Webhooks::open(&root.0, &json!({"call_webhook_url": format!("http://{}/hook", server.addr)}));
+    let media = Arc::new(FakeMedia { actions: wire.timeline.clone(), ..Default::default() });
+    let mut service = CallService::new(chat, hooks, Arc::new(EventHub::default()), Some(media), &root.0);
+    let inner = Arc::get_mut(&mut service).unwrap();
+    inner.min_ring = Duration::ZERO;
+    inner.connect_wait = Duration::from_millis(100);
+    service
+}
+
+#[tokio::test]
+async fn call_event_dedup_survives_restart_within_120s() {
+    let (service, _media, wire, root, server) = setup(0, 0, false, false).await;
+    let incoming = event("request", 71);
+    service.handle_batch(&incoming);
+    assert_eq!(service.store.snapshot()["calls"].as_array().unwrap().len(), 1);
+    // Khởi động lại: service mới, cùng dir (file call_event_dedup.json đã lưu).
+    drop(service);
+    let service2 = restart_service(&wire, &root, &server).await;
+    service2.handle_batch(&incoming);
+    assert_eq!(service2.store.snapshot()["calls"].as_array().unwrap().len(), 0, "event đã thấy trước restart phải bị drop");
+    service2.handle_batch(&event("request", 72));
+    assert_eq!(service2.store.snapshot()["calls"].as_array().unwrap().len(), 1, "event khác call_id vẫn qua");
+    // Key quá 120 s: sửa saved_at của mọi key về quá khứ rồi khởi động lại lần nữa → event qua.
+    let path = root.0.join("call_event_dedup.json");
+    let mut entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(entries.len(), 2, "file dedup phải có 2 key (71, 72)");
+    let old = (crate::auth::now() * 1000.0) as u64 - 130_000;
+    for e in &mut entries {
+        e["saved_at"] = json!(old);
+    }
+    std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+    drop(service2);
+    let service3 = restart_service(&wire, &root, &server).await;
+    service3.handle_batch(&incoming);
+    assert_eq!(service3.store.snapshot()["calls"].as_array().unwrap().len(), 1, "key quá 120 s không bị chặn");
+    let fresh: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(fresh.len(), 1);
+    assert!(fresh[0]["saved_at"].as_u64().unwrap() > old, "key mới được lưu lại sau restart");
+    service3.shutdown();
+}
