@@ -5428,7 +5428,7 @@ function openContactDialog() {
     const k = plain(q.value);
     const rows = friends.filter((f) => !k || plain(f.name || "").includes(k)).slice(0, 60);
     put(box, rows.length ? rows.map((f) =>
-      h("button", { type: "button", class: "fwd-row", onclick: async () => { if (sending) return; sending = true; try { await sendContact(f, dlg); } finally { sending = false; } } }, avatar({ id: f.id, name: f.name, avatar: f.avatar }, "sm"), h("span", {}, f.name || f.id)))
+      h("button", { type: "button", class: "fwd-row", onclick: async () => { if (sending) return; sending = true; try { await sendContact(f, dlg); } finally { sending = false; } } }, avatar({ id: f.id, name: f.name, avatar: f.avatar }, "sm"), h("span", {}, displayName(f))))
       : h("div", { style: "padding:.5rem .25rem;opacity:.7" }, "Chưa có liên hệ nào"));
   };
   q.addEventListener("input", draw);
@@ -5447,7 +5447,7 @@ async function sendContact(f, dlg) {
     if (S.cur === cur) { mergeMsgs([r.message], cur); setStickBottom(true, { force: true }); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
     renderList();
   }
-  toast("Đã gửi danh thiếp " + (f.name || f.id));
+  toast("Đã gửi danh thiếp " + displayName(f));
 }
 function msgActions(m) {
   const b = [];
