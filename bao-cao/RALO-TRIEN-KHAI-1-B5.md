@@ -48,6 +48,14 @@ Test mới được viết để đỏ trên mã cũ: trên mã gốc, case `.ex
 - **Kết quả: 0 critical, 0 high.** Không có `unwrap`/`expect`/`panic!`/`unsafe` mới ở đường production; mã lỗi giữ nguyên chuỗi cũ; hành vi đường service không đổi; các chặn mới ở sendfile đúng ý B5; không log bí mật; không đổi thứ tự kiểm tra gây lỗ hổng (đuôi thực thi vẫn chặn trước khi xử lý nội dung).
 - **Medium còn lại: không có.** Lưu ý non-blocking duy nhất: `extension_of` cấp phát một `String` mỗi request (không đáng kể so với việc đọc thân multipart).
 
+## Đẩy nhánh — BỊ CHẶN ở phía server (cần Ba/GM xử lý)
+
+- Đã commit cục bộ 2 commit trên nhánh `muse/muse8-tho-rust/RALO-TRIEN-KHAI-1-B5` (`83264c419` code, `8077f3e88` báo cáo), worktree sạch. **Chưa push được lên kho nhà.**
+- Lỗi push: `remote unpack failed: unable to create temporary object directory`.
+- Nguyên nhân đã đo: trên server, `/srv/nha-muse/git/du-an.git/objects`, `refs/heads/muse` và `refs/heads/muse/muse8-tho-rust` đều KHÔNG ghi được với user `muse8-tho-rust` (objects thuộc `muse-git:muse-users` mode `r-x` cho nhóm; refs thuộc `muse-git:muse-git` không có quyền ghi cho nhóm `muse-users`). User này có trong nhóm `muse-users` nhưng nhóm đó không có quyền ghi. Server không có `sudo`. Hook `update` thì cho phép đúng nhánh này nên không phải do hook chặn.
+- Bản lưu dự phòng: bundle của nhánh tại `~/workspace/RALO-TRIEN-KHAI-1-B5.bundle` (đã `git bundle verify`, đủ lịch sử, đầu `8077f3e88`) — Ba/GM có thể lấy bundle này đẩy lên khi sửa xong quyền, hoặc cấp quyền ghi rồi con đẩy lại.
+- Không tự sửa quyền server, không push bằng user khác, không force-push (đúng luật nhà §7).
+
 ## Rủi ro còn mở
 
 - Trần server thực theo tài khoản Ralo, danh sách cấm đầy đủ phía server, trần album server, giới hạn riêng video PC: chưa có căn cứ đo — giữ mở như LIM §5.6, cần kiểm bằng ma trận kênh/tài khoản và trường hợp `limit-1, limit, limit+1` trên server thật, không chỉ thông báo UI.
