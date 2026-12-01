@@ -20,6 +20,7 @@ PLIST = ROOT / "deploy" / "macos" / "Info.plist"
 ICNS = ROOT / "deploy" / "macos" / "AppIcon.icns"
 PNG = ROOT / "deploy" / "macos" / "AppIcon.png"
 MACOS_WF = ROOT / ".github" / "workflows" / "macos.yml"
+MACOS_APP = ROOT / "src" / "bin" / "macos_app.rs"
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +204,55 @@ def check_mutation_guard() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Kiểm P3-2 (RALO-TRIEN-KHAI-1-14): quyền camera/mic luôn hỏi người dùng
+# ---------------------------------------------------------------------------
+
+def check_permission_handler() -> None:
+    src = MACOS_APP.read_text(encoding="utf-8")
+
+    # Handler phải gắn trên CẢ 2 webview (chính + cửa sổ video); wry không đặt
+    # handler thì tự cấp quyền (Grant) nên thiếu 1 chỗ là còn lỗ hổng.
+    count = src.count("with_permission_handler")
+    assert count >= 2, (
+        f"macos_app.rs: chỉ có {count} with_permission_handler, cần >= 2 "
+        "(cửa sổ chính + cửa sổ video)"
+    )
+
+    # Handler phải xét rõ Camera và Microphone.
+    assert "PermissionKind::Camera" in src, (
+        "macos_app.rs: permission handler thiếu PermissionKind::Camera"
+    )
+    assert "PermissionKind::Microphone" in src, (
+        "macos_app.rs: permission handler thiếu PermissionKind::Microphone"
+    )
+
+    # KHÔNG BAO GIỜ trả Allow cho quyền media: Default = Prompt trên macOS.
+    assert "PermissionResponse::Allow" not in src, (
+        "macos_app.rs: permission handler không được trả PermissionResponse::Allow "
+        "(P3-2: camera/mic luôn hỏi người dùng, không tự cấp)"
+    )
+
+    # Đột biến: đổi Default -> Allow trong handler thì kiểm này phải đỏ.
+    mutated = src.replace("PermissionResponse::Default", "PermissionResponse::Allow", 1)
+    assert "PermissionResponse::Allow" in mutated, (
+        "Guard: đột biến Allow không tạo được"
+    )
+    assert "PermissionResponse::Allow" not in src, (
+        "Guard: kiểm không phát hiện PermissionResponse::Allow"
+    )
+
+    # Bảng chính sách thuần phải tồn tại và pin camera/mic -> Prompt.
+    assert "fn media_permission_decision" in src, (
+        "macos_app.rs: thiếu hàm thuần media_permission_decision"
+    )
+    assert '"camera" | "microphone"' in src, (
+        "macos_app.rs: media_permission_decision phải pin \"camera\" | \"microphone\""
+    )
+
+    print(f"  [OK] P3-2 permission handler: {count} webview, Camera/Microphone -> Prompt, không Allow")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -216,6 +266,7 @@ def main() -> int:
         ("AppIcon.png", check_png),
         ("macos.yml workflow", check_macos_workflow),
         ("Mutation guard", check_mutation_guard),
+        ("P3-2 permission handler", check_permission_handler),
     ]:
         try:
             fn()

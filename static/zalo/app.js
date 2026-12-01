@@ -6754,7 +6754,10 @@ async function startBrowserMic() {
   let stream = null, ctx = null;
   try {
     try { stream = await getMedia("mic", { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
-    catch (e) { return toast("Không mở được mic: " + (e && e.name === "NotAllowedError" ? "bạn chưa cho phép dùng mic cho trang này." : (e.message || e)), 7000); }
+    catch (e) {
+      if (e && e.name === "NotAllowedError") reportMacPermissionDenied("mic");
+      return toast("Không mở được mic: " + (e && e.name === "NotAllowedError" ? "bạn chưa cho phép dùng mic cho trang này." : (e.message || e)), 7000);
+    }
     const cur = S.calls.active;
     if (gen !== bmicGen || !cur || cur.call_id !== id || bmic) {
       stream.getTracks().forEach((t) => t.stop());
@@ -7238,6 +7241,7 @@ async function startBrowserCam() {
       const reason = CAM_ERR_MSG[errName] || (e && e.message ? e.message : String(e));
       setCamDiag({ stage: "get_media_err", errorName: errName, text: "Camera [" + errName + "]: " + reason });
       reportCamTrace(id, { stage: "get_media_err", error_name: errName, detail: errName });
+      if (errName === "NotAllowedError") reportMacPermissionDenied("cam");
       return toast("Không mở được camera [" + errName + "]: " + reason, 8000);
     }
     const cur = S.calls.active;
@@ -8114,6 +8118,13 @@ function postMacIpc(payload) {
     }
   } catch (e) { /* ignore */ }
   return false;
+}
+// P3-2: báo cho phía native khi quyền camera/mic bị từ chối ở tầng WKWebView
+// (người dùng bấm Không cho phép ở hộp thoại native) — native chỉ ghi log,
+// không tự cấp lại quyền.
+function reportMacPermissionDenied(kind) {
+  if (kind !== "cam" && kind !== "mic") return;
+  if (isMacDesktop()) postMacIpc({ type: "mac_permission_denied", kind });
 }
 function isVideoCallActive(a, mc) {
   const counters = mc || (a && a.media && a.media.counters);

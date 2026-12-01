@@ -386,6 +386,7 @@ function createCamHarness(opts = {}) {
       removeItem: (k) => storage.delete(k),
     },
     sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    ipc: opts.ipc !== undefined ? opts.ipc : null,
     location: { origin: "http://127.0.0.1:8080", href: "http://127.0.0.1:8080/", search: "", pathname: "/", protocol: "http:", host: "127.0.0.1:8080", reload() {} },
     history: { replaceState() {}, pushState() {} },
     AudioContext: FakeAudioContext,
@@ -841,5 +842,35 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     rejectGum(err);
     await pending;
     assert.equal(envRace.hook.S.cm.camDiag, null, "cancelled startBrowserCam must not write stale camDiag");
+  });
+
+  it("9. reports WKWebView permission denial to Rust via mac_permission_denied IPC (P3-2)", async () => {
+    // Từ chối ở tầng WKWebView (người dùng bấm Không cho phép ở hộp thoại native)
+    // thì webui phải báo rõ cho Rust qua IPC — không tự cấp lại, không im lặng.
+    const ipcCalls = [];
+    const env = createCamHarness({
+      ipc: { postMessage: (msg) => ipcCalls.push(msg) },
+      mediaDevices: {
+        enumerateDevices: async () => [],
+        getUserMedia: async () => {
+          const e = new Error("Permission denied");
+          e.name = "NotAllowedError";
+          throw e;
+        },
+      },
+    });
+    await flushMicrotasks();
+    env.hook.S.calls.active = { call_id: "511", thread_id: "u1", type: "video", status: "answered", answered_at: 10, media: { settling: false } };
+    env.hook.S.cm.id = "511";
+    env.hook.S.cm.loaded = true;
+    await env.hook.startBrowserCam();
+    assert.match(env.getCamDiagText(), /\[NotAllowedError\]/);
+    const denied = ipcCalls
+      .map((m) => { try { return JSON.parse(m); } catch { return null; } })
+      .filter(Boolean);
+    assert.ok(
+      denied.some((m) => m.type === "mac_permission_denied" && m.kind === "cam"),
+      "expected mac_permission_denied IPC for cam, got: " + JSON.stringify(denied)
+    );
   });
 });

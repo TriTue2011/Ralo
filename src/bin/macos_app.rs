@@ -661,6 +661,68 @@ fn save_video_window_bounds(data_dir: &Path, bounds: VideoWindowBounds) {
     let _ = std::fs::write(path, json);
 }
 
+/// P3-2 (RALO-TRIEN-KHAI-1-14): bảng chính sách quyền media cho WKWebView.
+///
+/// Camera/microphone LUÔN hỏi người dùng (Prompt). Wry không đặt permission
+/// handler thì tự cấp quyền (Grant) — xem `wry::wkwebview::class::
+/// wry_web_view_ui_delegate` (`request_media_capture_permission`: không có
+/// handler → `WKPermissionDecision::Grant`; `PermissionResponse::Default` →
+/// `WKPermissionDecision::Prompt`). Vì vậy handler là bắt buộc và không có
+/// nhánh nào được trả Allow: enum này không có biến thể Allow nên chính sách
+/// không thể vô tình cấp quyền từ mã.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaPermissionDecision {
+    /// Hỏi người dùng bằng hộp thoại native của WebKit.
+    Prompt,
+    /// Hành vi mặc định của nền tảng (các loại quyền không phải media).
+    Default,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn media_permission_decision(kind: &str) -> MediaPermissionDecision {
+    match kind {
+        "camera" | "microphone" => MediaPermissionDecision::Prompt,
+        _ => MediaPermissionDecision::Default,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn media_permission_requires_prompt(kind: &str) -> bool {
+    media_permission_decision(kind) == MediaPermissionDecision::Prompt
+}
+
+/// P3-2: IPC báo quyền camera/mic bị từ chối ở tầng WKWebView.
+/// Chỉ nhận kind "cam"/"mic"; mọi giá trị khác → None (không ghi log rác).
+#[cfg(any(target_os = "macos", test))]
+fn parse_permission_denied_ipc(val: &serde_json::Value) -> Option<&'static str> {
+    if val.get("type").and_then(|v| v.as_str())? != "mac_permission_denied" {
+        return None;
+    }
+    match val.get("kind").and_then(|v| v.as_str()) {
+        Some("cam") => Some("cam"),
+        Some("mic") => Some("mic"),
+        _ => None,
+    }
+}
+
+/// P3-2: dịch bảng chính sách thuần sang `wry::PermissionResponse`.
+/// Trên macOS, `Default` → `WKPermissionDecision::Prompt` nên cả Prompt lẫn
+/// Default đều dịch thành Default; không có đường nào dịch thành Allow.
+#[cfg(target_os = "macos")]
+fn permission_response_for(kind: wry::PermissionKind) -> wry::PermissionResponse {
+    let decision = match kind {
+        wry::PermissionKind::Camera => media_permission_decision("camera"),
+        wry::PermissionKind::Microphone => media_permission_decision("microphone"),
+        _ => media_permission_decision("other"),
+    };
+    match decision {
+        MediaPermissionDecision::Prompt | MediaPermissionDecision::Default => {
+            wry::PermissionResponse::Default
+        }
+    }
+}
+
 /// Mở URL ngoài bằng `/usr/bin/open` và THU HỒI tiến trình con (wait ở luồng riêng, `open` thoát sau vài ms) —
 /// trước đây `.spawn()` rồi bỏ `Child` ⇒ mỗi lần bấm liên kết để lại một tiến trình zombie tới khi ứng dụng thoát.
 #[cfg(target_os = "macos")]
@@ -772,6 +834,8 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
         .with_devtools(cfg!(debug_assertions))
         .with_autoplay(true)
         .with_clipboard(true)
+        // P3-2: camera/mic luôn hỏi người dùng (Prompt), không tự cấp.
+        .with_permission_handler(permission_response_for)
         .with_navigation_handler(move |url| {
             if is_allowed_webview_url(&url, actual_port) {
                 true
@@ -801,6 +865,16 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
         .with_ipc_handler(move |req| {
             if !is_local_origin(&req.uri().to_string(), actual_port) {
                 return;
+            }
+            // P3-2: webui báo quyền camera/mic bị từ chối ở tầng WKWebView —
+            // chỉ ghi log, không tự cấp lại quyền.
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(req.body()) {
+                if let Some(kind) = parse_permission_denied_ipc(&val) {
+                    eprintln!(
+                        "Ralo macOS: quyền {kind} bị từ chối ở tầng WKWebView (người dùng không cho phép)"
+                    );
+                    return;
+                }
             }
             if let Some(cmd) = parse_ipc_command(req.body()) {
                 if matches!(
@@ -1038,6 +1112,8 @@ fn build_video_window(
         .with_devtools(cfg!(debug_assertions))
         .with_autoplay(true)
         .with_clipboard(true)
+        // P3-2: camera/mic luôn hỏi người dùng (Prompt), không tự cấp.
+        .with_permission_handler(permission_response_for)
         .with_navigation_handler(move |url| {
             let trimmed = url.trim();
             trimmed.eq_ignore_ascii_case("about:blank")
@@ -1702,6 +1778,74 @@ mod tests {
         assert_eq!(
             serialize_video_ui_action_js(&VideoUiAction::Fullscreen),
             "window.__raloMacVideoUiAction && window.__raloMacVideoUiAction(\"fullscreen\");"
+        );
+    }
+
+    #[test]
+    fn media_permission_decision_requires_prompt_for_camera_and_mic() {
+        // P3-2: camera/mic LUÔN hỏi người dùng (Prompt), không bao giờ tự cấp.
+        assert_eq!(
+            media_permission_decision("camera"),
+            MediaPermissionDecision::Prompt
+        );
+        assert_eq!(
+            media_permission_decision("microphone"),
+            MediaPermissionDecision::Prompt
+        );
+        // Các loại quyền khác dùng hành vi mặc định của nền tảng.
+        for kind in ["geolocation", "notifications", "clipboard", "other", ""] {
+            assert_eq!(
+                media_permission_decision(kind),
+                MediaPermissionDecision::Default,
+                "kind {:?} phải dùng Default",
+                kind
+            );
+        }
+        // Bảng chính sách là duy nhất: chỉ camera + microphone được Prompt.
+        assert!(media_permission_requires_prompt("camera"));
+        assert!(media_permission_requires_prompt("microphone"));
+        assert!(!media_permission_requires_prompt("geolocation"));
+    }
+
+    #[test]
+    fn parse_permission_denied_ipc_accepts_only_cam_or_mic() {
+        assert_eq!(
+            parse_permission_denied_ipc(&serde_json::json!({
+                "type": "mac_permission_denied",
+                "kind": "cam",
+            })),
+            Some("cam")
+        );
+        assert_eq!(
+            parse_permission_denied_ipc(&serde_json::json!({
+                "type": "mac_permission_denied",
+                "kind": "mic",
+            })),
+            Some("mic")
+        );
+        assert_eq!(
+            parse_permission_denied_ipc(&serde_json::json!({
+                "type": "mac_permission_denied",
+                "kind": "screen",
+            })),
+            None
+        );
+        assert_eq!(
+            parse_permission_denied_ipc(&serde_json::json!({
+                "type": "mac_permission_denied",
+            })),
+            None
+        );
+        assert_eq!(
+            parse_permission_denied_ipc(&serde_json::json!({
+                "type": "close_video_window",
+                "kind": "cam",
+            })),
+            None
+        );
+        assert_eq!(
+            parse_permission_denied_ipc(&serde_json::json!("not-an-object")),
+            None
         );
     }
 }
