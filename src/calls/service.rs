@@ -1401,11 +1401,13 @@ impl CallService {
         let use_event=event_relay.is_some()&&std::env::var("ZALO_PC_INCOMING_RELAY").as_deref()!=Ok("alloc");
         let mut relay=if use_event{event_relay.clone().unwrap()}else{allocated.clone()};
         if relay.rtp_address.is_empty(){if let Some(event)=event_relay.clone(){relay=event;}}
+        let raw_ls = super::relay::layers(&raw);
+        let ev_srtp_mode = super::relay::srtp_mode(&raw_ls);
         let force=std::env::var("ZALO_PC_INCOMING_SRTP").unwrap_or_default();
-        let forced_key=match force.as_str(){"off"=>Some(None),"event"=>Some(super::relay::key_from_session(&offer.session_id)),"alloc"=>Some(super::relay::key_from_session(&allocated.session_id)),_=>None};
+        // P0-4: offer srtpMode=0 thi chan ep khoa (worker va answer cung 0).
+        let forced_key=forced_srtp_key(&force, ev_srtp_mode == Some(0), &offer.session_id, &allocated.session_id);
         if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
         let mut role=if has_event_relay&&relay.session_id==offer.session_id{CallRole::Callee}else{CallRole::Caller};
-        let raw_ls = super::relay::layers(&raw);
         let ev_local = field(&raw_ls, &["uidTo"]).and_then(|v| super::relay::u32_id(&v));
         let ev_peer = field(&raw_ls, &["uidFrom"]).and_then(|v| super::relay::u32_id(&v));
         let is_event_src = has_event_relay && relay.session_id == offer.session_id;
@@ -1429,7 +1431,6 @@ impl CallService {
         let peer_match = ev_peer
             .zip(allocated.peer_session)
             .map_or("-", |(a, b)| if a == b { "true" } else { "false" });
-        let ev_srtp_mode = super::relay::srtp_mode(&raw_ls);
         let key_src = if forced_key.is_some() {
             "forced"
         } else if ev_srtp_mode == Some(0) {
@@ -2444,6 +2445,18 @@ fn role_str(role: CallRole) -> &'static str {
     }
 }
 
+/// Ép nguồn khóa SRTP theo `ZALO_PC_INCOMING_SRTP` (P0-4): offer `srtpMode=0` thì chặn mọi
+/// ép khóa từ session (worker và answer cùng 0); chỉ "off" vẫn được phép vì nó chỉ xóa khóa.
+fn forced_srtp_key(force: &str, offer_srtp_off: bool, offer_session: &str, alloc_session: &str) -> Option<Option<Vec<u8>>> {
+    if offer_srtp_off && force != "off" { return None; }
+    match force {
+        "off" => Some(None),
+        "event" => Some(super::relay::key_from_session(offer_session)),
+        "alloc" => Some(super::relay::key_from_session(alloc_session)),
+        _ => None,
+    }
+}
+
 fn safe_act(raw: &str) -> String {
     let clean: String = raw
         .chars()
@@ -2681,6 +2694,21 @@ mod tests {
         assert!(CallService::parse_events(&json!({"controls":[{"content":{"act_type":"voip","data":"{\"act\":\"request\",\"callId\":0,\"callerId\":\"fake\"}"}}]})).is_empty());
         let relay=super::super::relay::allocation(&json!({"servers":[{"rtpaddr":"127.0.0.1:4200","rtcpaddr":"127.0.0.1:4201"}],"sessId":"synthetic-session"})).unwrap();
         assert_eq!(relay.rtcp_address,"127.0.0.1:4201");
+    }
+
+    #[test]
+    fn p0_forced_srtp_key_blocked_when_offer_says_srtp_off() {
+        // P0-4: offer srtpMode=0 thi worker va answer cung 0 — khong ep khoa tu session.
+        let offer = "offer-session-0123456789abcdefghij";
+        let alloc = "alloc-session-0123456789abcdefghij";
+        assert_eq!(forced_srtp_key("event", true, offer, alloc), None);
+        assert_eq!(forced_srtp_key("alloc", true, offer, alloc), None);
+        // "off" van duoc phep vi no chi xoa khoa (da la None).
+        assert_eq!(forced_srtp_key("off", true, offer, alloc), Some(None));
+        // Offer khong tat SRTP: ep khoa nhu cu.
+        assert_eq!(forced_srtp_key("event", false, offer, alloc), Some(Some(b"offer-session-0123456789abcdef".to_vec())));
+        assert_eq!(forced_srtp_key("alloc", false, offer, alloc), Some(Some(b"alloc-session-0123456789abcdef".to_vec())));
+        assert_eq!(forced_srtp_key("", false, offer, alloc), None);
     }
 
     #[tokio::test]
