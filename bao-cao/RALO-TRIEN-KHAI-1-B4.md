@@ -104,4 +104,4 @@ Phiếu này không chuyển đơn vị mới bằng rust-anything (không có �
 
 - Commit đầu `6e03a54b2`: đã báo GM qua hotbox `msg-20261201-first-commit-RALO-TRIEN-KHAI-1-B4` lúc 17:29:24+07 (md5 khớp inbox GM + outbox).
 - Tiến độ lõi `37e6e9a5f`: đã báo GM qua hotbox `msg-20261201-progress-RALO-TRIEN-KHAI-1-B4` lúc 17:41:42+07 (md5 khớp inbox GM + outbox).
-- Xong phiếu: đã báo GM qua hotbox `msg-20261201-done-RALO-TRIEN-KHAI-1-B4` lúc 19:22:00+07 (md5 khớp inbox GM + outbox — kiểm sau khi gửi).
+- Xong phiếu: đã báo GM qua hotbox `msg-20261201-done-RALO-TRIEN-KHAI-1-B4` lúc 19:22:00+07; md5 đã kiểm khớp inbox GM + outbox: `86d9632caa119effac86929d2c8bdd56`.
