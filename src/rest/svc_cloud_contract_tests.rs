@@ -102,7 +102,17 @@ struct B2State {
 
 async fn fake_b2_cloud(State(state): State<B2State>, request: Request) -> Response {
     let (method, path, q, encoded) = b2_extract(request).await;
-    if path == "/api/getCloudViewerKey" || path == "/api/getFamilyViewerKey" {
+    // Chấp nhận CẢ đường viewer key cũ (service map + imei) lẫn mới
+    // (authDomain + params rỗng) để test ĐỎ rơi đúng vào assert fixture
+    // (sai path/body), không phải vì máy giả không nhận đường cũ.
+    let is_key_path = matches!(
+        path.as_str(),
+        "/api/getCloudViewerKey"
+            | "/api/getFamilyViewerKey"
+            | "/api/zcloud/get-viewer-key"
+            | "/api/zfamily/get-viewer-key"
+    );
+    if is_key_path {
         let req_body = crypto::postlogin(&json!({"data": encoded}), B2_SESSION_KEY).unwrap();
         state
             .calls
@@ -118,7 +128,7 @@ async fn fake_b2_cloud(State(state): State<B2State>, request: Request) -> Respon
             .unwrap();
             return Json(json!({"error_code": 0, "data": reply})).into_response();
         }
-        let (vk, enk) = if path.contains("Family") {
+        let (vk, enk) = if path.contains("Family") || path.contains("zfamily") {
             ("vk-zfamily-1", STANDARD.encode(B2_ZFAMILY_RAW_KEY))
         } else {
             ("vk-zcloud-1", B2_ZCLOUD_ASCII_KEY.to_owned())
@@ -254,12 +264,17 @@ async fn cloud_pc_viewer_key_wire_matches_fixture_cold_hot_refresh() {
     assert_eq!(r.2["data"]["ok_path"], "/zalocloud/cloudinfopcweb/v1/info");
     assert_eq!(state.key_calls.lock().unwrap().len(), 1);
     let c = b2_case("viewer_key_zcloud");
+    // Lấy đúng lời gọi viewer key vừa ghi (dù là đường cũ hay mới) rồi
+    // đối chiếu với fixture — ĐỎ phải rơi vào assert này, không phải expect.
+    // (Đường dữ liệu /zfamily/... không phải đường viewer key.)
+    let is_key = |p: &str| p.contains("ViewerKey") || p.contains("get-viewer-key");
     let (method, path, _q, body) = state
         .calls
         .lock()
         .unwrap()
         .iter()
-        .find(|(_, p, _, _)| p == "/api/getCloudViewerKey")
+        .rev()
+        .find(|(_, p, _, _)| is_key(p) && !p.contains("Family") && !p.contains("zfamily"))
         .cloned()
         .expect("phai goi viewer key zcloud");
     assert_eq!(method, c["expected_wire"]["method"].as_str().unwrap());
@@ -276,7 +291,8 @@ async fn cloud_pc_viewer_key_wire_matches_fixture_cold_hot_refresh() {
         .lock()
         .unwrap()
         .iter()
-        .find(|(_, p, _, _)| p == "/api/getFamilyViewerKey")
+        .rev()
+        .find(|(_, p, _, _)| is_key(p) && (p.contains("Family") || p.contains("zfamily")))
         .cloned()
         .expect("phai goi viewer key family");
     assert_eq!(method, cf["expected_wire"]["method"].as_str().unwrap());
