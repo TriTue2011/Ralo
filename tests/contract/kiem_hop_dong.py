@@ -78,6 +78,7 @@ RECEIVE_ROUTES = (
     ("POST", "/api/retention"),
     ("POST", "/api/retention/run"),
     ("GET", "/api/history-sync/status"),
+    ("GET", "/api/history/search?q=test"),
 )
 
 SEND_ROUTES = tuple(("POST", f"/api/thread/fake-peer/{action}")

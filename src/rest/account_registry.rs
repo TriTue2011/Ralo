@@ -52,6 +52,7 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
     let scoped = path == "/api/status" || path.starts_with("/api/qr/") || path == "/api/zalo/logout"
         || path == "/api/calls" || path.starts_with("/api/call/") || path.starts_with("/api/calltrace")
         || path.starts_with("/api/thread/") || path.starts_with("/api/svc/") || matches!(path,"/api/contacts"|"/api/contacts/profiles")
+        || path == "/api/history/search"
         || matches!(path, "/api/conversations" | "/api/watch" | "/api/inbox/summary" | "/api/events")
         || path.starts_with("/api/webhooks") || path.starts_with("/api/retention")
         || path.starts_with("/api/history-sync/") || path.starts_with("/api/settings/") || path.starts_with("/api/voice2text")

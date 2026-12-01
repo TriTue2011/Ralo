@@ -27,6 +27,21 @@ fn first_text(value: &Value, keys: &[&str]) -> String {
     keys.iter().map(|key| text(&value[key])).find(|v| !v.is_empty()).unwrap_or_default()
 }
 
+/// Chuẩn hoá chuỗi để tìm kiếm: tách dấu tổ hợp (NFD), bỏ dấu, đ→d, chữ thường.
+/// Cùng quy tắc với `plain()` ở `static/zalo/app.js` để tìm trong chat và tìm
+/// toàn cục cho cùng một kết quả với cùng một từ khoá.
+pub fn fold_search_text(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let folded = s.nfd()
+        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+        .collect::<String>()
+        .replace('đ', "d")
+        .replace('Đ', "d")
+        .to_lowercase();
+    // Gấp giống plain() ở webui: gom khoảng trắng thừa để "ha  noi" vẫn khớp "Hà Nội".
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn dedup_key(message: &Value) -> String {
     let id = first(&message["raw"], &["msgId","msgID","cliMsgId","cliMsgID"]);
     let id = if id.is_empty() { first(message, &["id","client_id"]) } else { id };
@@ -1141,6 +1156,64 @@ impl Store {
         Ok((out,more))
     }
 
+    /// Tìm trong lịch sử đã lưu trên máy này (cột `content` = text/file_name).
+    /// Khớp không phân biệt hoa-thường và không dấu, giống `plain()` ở webui
+    /// (SQLite LIKE chỉ gấp ASCII nên không gấp được À/à — phải gấp bằng Rust).
+    /// Trả `(tin đã heal, mới nhất trước, tổng số khớp, số dòng đã quét)`.
+    /// Không bao giờ tìm trên server: chỉ dữ liệu local của tài khoản này.
+    pub fn search_history(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize) -> Result<(Vec<Value>, usize, usize), Error> {
+        let needle = fold_search_text(query.trim());
+        if needle.is_empty() || count == 0 {
+            return Ok((Vec::new(), 0, 0));
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from("SELECT thread_type, thread_id, content, raw_json FROM messages WHERE msg_type <> 'system'");
+        let mut args: Vec<String> = Vec::new();
+        if let Some(k) = kind {
+            sql.push_str(" AND thread_type=?");
+            args.push(k.to_owned());
+        }
+        if let Some(t) = thread {
+            sql.push_str(" AND thread_id=?");
+            args.push(t.to_owned());
+        }
+        sql.push_str(" ORDER BY ts DESC, rowid DESC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let scanned = rows.len();
+        // Lọc tin đã thu hồi/hệ thống TRƯỚC khi đếm tổng, để total khớp với
+        // số tin thật sự trả được (không lệch trang cuối như khi lọc sau).
+        let mut hits: Vec<Value> = Vec::new();
+        for (k, t, content, raw) in rows {
+            if !fold_search_text(&content).contains(&needle) {
+                continue;
+            }
+            let Ok(m) = serde_json::from_str::<Value>(&raw) else { continue };
+            if !m.is_object() {
+                continue;
+            }
+            let mut m = crate::ingress::heal(&m, &self.uid);
+            if m["recalled"] == true || m["kind"].as_str() == Some("system") {
+                continue;
+            }
+            m["thread_type"] = json!(k);
+            m["thread_id"] = json!(t);
+            hits.push(m);
+        }
+        let total = hits.len();
+        let out: Vec<Value> = hits.into_iter().skip(offset).take(count).collect();
+        Ok((out, total, scanned))
+    }
+
     pub fn mark_read(&self, kind: &str, thread: &str) -> Result<bool, Error> {
         let conn = self.conn.lock().unwrap();
         let had_unread: bool = conn.query_row(
@@ -2041,6 +2114,53 @@ mod tests {
         store.record("user","fake-peer",&message(3,3.0)).unwrap();
         let other = Store::open(&root.0,"fake-other").unwrap(); assert_eq!(other.usage().unwrap()["messages"],0); assert_eq!(store.usage().unwrap()["messages"],1);
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777,0o600); }
+    }
+
+    #[test]
+    fn search_history_matches_text_case_and_diacritics_with_scope_and_pagination() {
+        // Gấp chuỗi giống plain() ở webui: "ha noi" khớp "Hà Nội", "da xong" khớp "đã xong".
+        assert_eq!(fold_search_text("Hà Nội ĐÃ Xong"), "ha noi da xong");
+        assert_eq!(fold_search_text("  "), "");
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let seed = |kind: &str, thread: &str, id: &str, text: &str, at: f64| {
+            store.record(kind, thread, &json!({"id":id,"sender_id":"fake-peer","text":text,"time":at,"raw":{"msgId":id}})).unwrap()
+        };
+        seed("user", "peer-a", "m1", "Hà Nội họp lúc 9h", 1.0);
+        seed("user", "peer-a", "m2", "đã xong báo cáo", 2.0);
+        seed("user", "peer-b", "m3", "hà nội mưa to", 3.0);
+        seed("group", "grp-1", "m4", "Hà Nội đi chơi", 4.0);
+        seed("user", "peer-a", "m5", "không liên quan", 5.0);
+        // Tin hệ thống (msg_type system) không lọt vào kết quả tìm.
+        store.record("user", "peer-a", &json!({"id":"m6","sender_id":"fake-peer","msg_type":"system","text":"Hà Nội hệ thống","time":6.0,"raw":{"msgId":"m6"}})).unwrap();
+        // Không dấu + không phân biệt hoa-thường, mới nhất trước.
+        let (hits, total, scanned) = store.search_history("ha noi", None, None, 10, 0).unwrap();
+        assert_eq!((total, scanned), (3, 5));
+        assert_eq!(hits.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["m4", "m3", "m1"]);
+        assert_eq!(hits[0]["thread_type"], "group");
+        assert_eq!(hits[0]["thread_id"], "grp-1");
+        // đ → d.
+        let (hits, total, _) = store.search_history("da xong", None, None, 10, 0).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(hits[0]["id"], "m2");
+        // Phạm vi theo loại hội thoại + theo hội thoại.
+        assert_eq!(store.search_history("ha noi", Some("user"), None, 10, 0).unwrap().1, 2);
+        assert_eq!(store.search_history("ha noi", Some("group"), None, 10, 0).unwrap().1, 1);
+        assert_eq!(store.search_history("ha noi", Some("user"), Some("peer-a"), 10, 0).unwrap().1, 1);
+        assert_eq!(store.search_history("ha noi", Some("user"), Some("peer-b"), 10, 0).unwrap().1, 1);
+        // Phân trang: tổng vẫn đủ, trang sau lấy đúng phần còn lại.
+        let (page1, total, _) = store.search_history("ha noi", None, None, 2, 0).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0]["id"], "m4");
+        let (page2, total, _) = store.search_history("ha noi", None, None, 2, 2).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(page2.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["m1"]);
+        assert_eq!(store.search_history("ha noi", None, None, 2, 3).unwrap().0.len(), 0);
+        // Không khớp / từ khoá rỗng.
+        assert_eq!(store.search_history("khong co", None, None, 10, 0).unwrap(), (Vec::new(), 0, 5));
+        assert_eq!(store.search_history("   ", None, None, 10, 0).unwrap(), (Vec::new(), 0, 0));
+        assert_eq!(store.search_history("ha noi", None, None, 0, 0).unwrap(), (Vec::new(), 0, 0));
     }
     #[test]
     fn corrupt_database_and_oversized_message_preserve_old_bytes_and_rows() {
