@@ -1140,9 +1140,19 @@ describe("zalo audit fixes", () => {
     const dataEl = await hook.setData();
     assert.ok(findNode(dataEl, (n) => n.textContent.includes("Anh An")), "setData must resolve exception name from S.conv");
 
-    // setUi hides #set-notify when Notification is absent
+    // setUi: macOS hiện #set-notify dù không có Notification (thông báo đi
+    // qua trung tâm native, P3-5) + #set-autostart; web vẫn ẩn khi không có
+    // Notification.
     const uiEl = await hook.setUi();
-    assert.equal(findNode(uiEl, (n) => n.id === "set-notify"), null);
+    const notifyRow = findNode(uiEl, (n) => n.id === "set-notify");
+    assert.ok(notifyRow, "macOS desktop must show #set-notify without Notification API");
+    assert.ok(notifyRow.parentNode.textContent.includes("macOS"), "macOS label must say hệ thống macOS");
+    assert.ok(findNode(uiEl, (n) => n.id === "set-autostart"), "macOS desktop must show #set-autostart");
+    const webEnv = loadApp({ hasNotification: false });
+    await flushMicrotasks();
+    const webUi = await webEnv.hook.setUi();
+    assert.equal(findNode(webUi, (n) => n.id === "set-notify"), null, "web must hide #set-notify when Notification is absent");
+    assert.equal(findNode(webUi, (n) => n.id === "set-autostart"), null, "web must hide #set-autostart");
 
     // svcBody re-enables button on throw
     const sb = hook.svcBody({ addon: "boom", action: "boom", status: "supported", fields: [] });

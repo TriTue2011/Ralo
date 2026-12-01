@@ -858,7 +858,8 @@ function renderBadges() {
   w.hidden = st <= 0; w.textContent = st > 99 ? "99+" : String(st);
   document.title = (total > 0 ? "(" + total + ") " : "") + "Ralo";
   // P3-5: app macOS — đẩy số chưa đọc lên badge Dock (chỉ gửi khi số đổi).
-  if (macVideoWinSupported() && S.macBadgeCount !== total) {
+  // typeof-guard: một số test eval renderBadges tách rời khỏi app.js.
+  if (typeof macVideoWinSupported === "function" && macVideoWinSupported() && S.macBadgeCount !== total) {
     S.macBadgeCount = total;
     postMacIpc({ type: "set_notification_badge", count: total });
   }
@@ -10377,7 +10378,8 @@ function notifyIncoming(c, msg, type, id) {          // chỉ khi tab đang ẩn
   if (!document.hidden || !notifyOn()) return;
   // P3-5: app macOS — gửi qua IPC để Rust hiện thông báo hệ thống
   // (UNUserNotificationCenter) thay vì Notification của trình duyệt.
-  if (macVideoWinSupported()) {
+  // typeof-guard: một số test eval notifyIncoming tách rời khỏi app.js.
+  if (typeof macVideoWinSupported === "function" && macVideoWinSupported()) {
     postMacIpc({ type: "notify_message", title: convName(c), body: (msg.text || "[tệp]").slice(0, 120), tag: type + "|" + id });
     return;
   }
