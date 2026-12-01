@@ -35,7 +35,7 @@
 
 Phiếu và báo cáo 1-8 ghi «PC theo dõi 26 field», nhưng danh sách ở 1-8 §1.2 liệt kê **27 tên** (`userId, avatar, bgavatar, cover, displayName, dob, gender, isActive, isActivePC, isActiveWeb, isFr, isBlocked, isValid, phoneNumber, sdob, zaloName, type, user_mode, username, userKey, status, accountStatus, oaInfo, key, bizInfo, createdTs, globalId` — đếm lại là 27). Con giữ đủ 27 trường như danh sách liệt kê (bỏ một trường khi không có căn cứ sẽ mất dấu thay đổi), và ghi rõ lệch này ở đây để GM/Kiểm Định chốt lại con số đúng. Test `diff_covers_27_tracked_fields_...` assert `TRACKED_FIELDS.len() == 27`.
 
-Ghi chú khác: tin giao việc có nhắc «thứ tự làm việc là B6, B5, B7» nhưng phiếu 1-11 và báo cáo căn cứ 1-8 không có mục B5/B6/B7 nào; con đã tìm trong `bang-viec/RALO-TRIEN-KHAI-1-1*.md` và các nhánh `RALO-TONG-HOP` mà không thấy B-mục nào gắn với phiếu này nên làm theo đúng phạm vi phiếu. GM cho con biết B6/B5/B7 là gì nếu thứ tự đó áp dụng cho phiếu này.
+Ghi chú khác: tin giao việc có nhắc «thứ tự làm việc là B6, B5, B7». Con tìm thấy nhánh `muse/muse8-tho-rust/RALO-TRIEN-KHAI-1-B6` và commit `6084e2187` «Kiểm Định B6: REVIEW PASS tường thay đổi hồ sơ» — B6 đã xong và qua kiểm định. Con không tìm thấy phiếu/tài liệu B5, B7 trong `bang-viec/` nên không làm thêm ngoài phiếu 1-11 này; GM cho con biết B5/B7 là gì nếu thứ tự đó áp dụng cho phiếu này.
 
 ## 4. Lệnh kiểm chứng đã chạy và kết quả thật
 
@@ -71,7 +71,13 @@ Chạy từ gốc worktree (máy làm việc, cargo 1.90.0). VM dùng chung ch�
   - Không dùng `unwrap()` ở đường production ngoài `unwrap_or` có mặc định; không giữ lock đồng bộ qua `.await` (`apply` thả guard trước `save()`); không ghi bí mật/log tên hồ sơ vào log; không có đường dẫn máy tuyệt đối trong file commit.
 - Medium còn mở: không có.
 
-## 6. Rủi ro còn mở
+## 6. Trạng thái nộp (cập nhật sau khi commit)
+
+- Commit local: `86b940b8e` trên nhánh `muse/muse8-tho-rust/RALO-TRIEN-KHAI-1-11` (13 tệp, 945 thêm, 16 xoá), `git diff --check` đạt, không push main/GitHub, không force.
+- **Push lên kho nhà BỊ CHẶN (chưa đẩy được):** `git push origin muse/muse8-tho-rust/RALO-TRIEN-KHAI-1-11` trả `remote unpack failed: unable to create temporary object directory` (thử lại 1 lần, lỗi y hệt). Nguyên nhân đo được: `/srv/nha-muse/git/du-an.git/objects` mode `750 muse-git:muse-users` (nhóm chỉ đọc, không ghi); con thuộc nhóm `muse-users` nhưng vẫn `Permission denied` khi thử ghi. Đĩa còn 9.3G trống nên không phải hết đĩa. Các nhánh khác vẫn được cập nhật gần đây (muse6 03:25, muse3 02:57) nên có thể đường push của các bạn khác khác với con, hoặc quyền repo đã đổi. Con dừng ở đây theo luật nhà, không tự sửa quyền máy chủ — nhờ GM/host cấp lại quyền ghi (hoặc đường push đúng) rồi con đẩy lại commit `86b940b8e`.
+- **Về thứ tự B6, B5, B7:** con tìm thấy nhánh `muse/muse8-tho-rust/RALO-TRIEN-KHAI-1-B6` và commit `6084e2187` «Kiểm Định B6: REVIEW PASS tường thay đổi hồ sơ» — B6 đã xong và qua kiểm định. Con không tìm thấy phiếu/tài liệu B5, B7 trong `bang-viec/` nên không làm thêm ngoài phiếu 1-11 này.
+
+## 7. Rủi ro còn mở
 
 - **Đồng bộ toàn bộ bạn bè có thể chạy lâu:** chunk 100 uid, mỗi chunk timeout 10 giây, gọi tuần tự; danh bạ lớn (hàng nghìn bạn) mà mạng chậm thì một request HTTP có thể kéo dài nhiều phút, không có deadline tổng. Chunk lỗi thì dừng sớm nên trường hợp xấu nhất chỉ xảy ra khi mọi chunk đều chậm nhưng thành công. Chưa đặt deadline tổng vì phiếu không yêu cầu; Kiểm Định cho ý kiến có cần không.
 - **Lịch sử thay đổi chỉ đầy đủ từ lần đồng bộ thứ hai trở đi:** lần đầu chỉ lưu ảnh chụp (cố ý, để không tràn dòng thời gian bằng toàn bộ danh bạ).
