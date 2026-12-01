@@ -18,13 +18,13 @@ use crate::{
         chat::{CHAT, GROUP, new_client_id},
         contacts::classify_contact_meta,
         cursor,
-        svc_transport::Host,
     },
 };
 
 const CONVERS_HOST: &str = "https://tt-convers-wpa.chat.zalo.me";
 const PROFILE_HOST: &str = "https://profile-wpa.zalo.me";
-const ZCLOUD_FALLBACK: &str = "https://zcloud-api.zalo.me";
+/// Auth domain của Zalo (wpa.zalo.me) — PC gọi viewer key ở đây, không qua service map.
+const AUTH_HOST: &str = "https://wpa.zalo.me";
 const DEFAULT_CODEC: &str =
     "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]";
 const VIEWER_KEY_TTL: Duration = Duration::from_secs(900);
@@ -90,28 +90,10 @@ pub(super) async fn dispatch(
         "send_report" => send_report(receive, body).await,
         "get_o_a_profile" => get_o_a_profile(receive, body).await,
         "get_cloud_viewer_key" => {
-            get_viewer_key(
-                receive,
-                body,
-                &ZCLOUD_VIEWER_CACHE,
-                "zcloud",
-                "mycloud",
-                ZCLOUD_FALLBACK,
-                "/api/zcloud/get-viewer-key",
-            )
-            .await
+            get_viewer_key(receive, body, &ZCLOUD_VIEWER_CACHE, "/api/getCloudViewerKey").await
         }
         "get_family_viewer_key" => {
-            get_viewer_key(
-                receive,
-                body,
-                &ZFAMILY_VIEWER_CACHE,
-                "zfamily",
-                "zcloud",
-                ZCLOUD_FALLBACK,
-                "/api/zfamily/get-viewer-key",
-            )
-            .await
+            get_viewer_key(receive, body, &ZFAMILY_VIEWER_CACHE, "/api/getFamilyViewerKey").await
         }
         "hold_voice_call" => voicecall_hold(receive, body, "holdreq", "holdresp").await,
         "unhold_voice_call" => voicecall_hold(receive, body, "unholdreq", "unholdresp").await,
@@ -1415,45 +1397,19 @@ async fn get_o_a_profile(receive: &Receive, body: &Value) -> Result<Value, Respo
     }))
 }
 
-fn resolve_service_host(
-    chat: &crate::zalo::chat::Chat,
-    primary: &str,
-    secondary: &str,
-    fallback: &str,
-) -> Result<String, Response> {
-    let first = Host::Service {
-        service: primary.to_owned(),
-        fallback: None,
-    }
-    .resolve(chat)
-    .map_err(send::upstream)?;
-    if let Some(host) = first {
-        return Ok(host);
-    }
-    let second = Host::Service {
-        service: secondary.to_owned(),
-        fallback: Some(fallback.to_owned()),
-    }
-    .resolve(chat)
-    .map_err(send::upstream)?;
-    Ok(second.unwrap_or_else(|| fallback.to_owned()))
-}
-
 async fn get_viewer_key(
     receive: &Receive,
     body: &Value,
     cache: &Mutex<BoundedCache<Value>>,
-    primary: &str,
-    secondary: &str,
-    fallback: &str,
     path: &str,
 ) -> Result<Value, Response> {
     let force_refresh = match present(body, &["force_refresh", "forceRefresh"]) {
         Some(v) => parse_bool(v, "force_refresh phai la bool")?,
         None => false,
     };
-    let host = resolve_service_host(&receive.chat, primary, secondary, fallback)?;
-    let cache_key = format!("{}|{}|{host}", receive.chat.own(), receive.chat.device());
+    // PC gọi viewer key trên authDomain (https://wpa.zalo.me), params rỗng — không tra
+    // service map zcloud/zfamily và không thêm imei (K7, P1-11a).
+    let cache_key = format!("{}|{}|{AUTH_HOST}", receive.chat.own(), receive.chat.device());
     if !force_refresh {
         let cached = cache.lock().unwrap().get_cloned(&cache_key);
         if let Some(cached) = cached {
@@ -1462,7 +1418,7 @@ async fn get_viewer_key(
     }
     let data = receive
         .chat
-        .request(false, &host, path, json!({"imei": receive.chat.device()}))
+        .request(false, AUTH_HOST, path, json!({}))
         .await
         .map_err(send::upstream)?;
     cache.lock().unwrap().insert(cache_key, data.clone());
