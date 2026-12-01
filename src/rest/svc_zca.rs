@@ -265,6 +265,18 @@ fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
                     }),
                 }
             }
+            // Registry expressions are data compiled into the binary, never caller supplied code.
+            // Only the exact "<arg>.replace(/^g/, \"\")" shape is evaluated (Zalo PC: grid = groupId
+            // without the leading "g", e.g. pin/unpin board, invite/v2); every other raw expression keeps the
+            // old behaviour (omitted unless the caller supplies explicit params).
+            // Port từ commit de6feefdc của RALO-TRIEN-KHAI-1-3 (cùng 11 dòng, để GM gộp khi hợp nhất).
+            "raw"=>match name.strip_suffix(".replace(/^g/, \"\")") {
+                Some(base)=>input.get(base).filter(|v|!v.is_null()&&*v!="").map(|v|{
+                    let s=crate::zalo::cursor::text(v);
+                    json!(s.strip_prefix('g').unwrap_or(&s))
+                }),
+                None=>None,
+            },
             _=>match value {
                 None=>None,Some(v)=>Some(match op {
                     "bool01"=>json!(u8::from(coerce(v,"boolean")?.as_bool().unwrap())),
