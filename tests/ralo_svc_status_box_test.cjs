@@ -686,6 +686,11 @@ test("2. APP JS VM: renderServices hien hop tinh trang dich vu day du so dem + t
   assert.ok(txt.includes("upload 5"), "hop hien upload 5");
   assert.ok(txt.includes("manual 3"), "hop hien manual 3");
   assert.ok(txt.includes("183"), "hop hien unverified 183");
+  // B8-sua1 M1 (DO truoc): nhan dong 183 khong duoc dung cum "Chưa kiểm chứng"
+  // (trung voi muc "Danh sách chưa kiểm chứng (247)" ben duoi) — phai noi ro
+  // day la so dich vu TRA unverified (zca hoac multistep).
+  assert.ok(txt.includes("Trả unverified (zca hoặc multistep): 183"), "hop hien nhan unverified moi, khong nham voi danh sach 247");
+  assert.equal(txt.includes("Chưa kiểm chứng (trả unverified)"), false, "khong con nhan cu gay nham voi danh sach chua kiem 247");
   assert.ok(txt.includes("Tài khoản chính"), "hop hien nhan tai khoan chinh");
   assert.ok(txt.includes("Tài khoản phụ"), "hop hien nhan tai khoan phu");
   assert.ok(txt.includes("đồng bộ: idle"), "hop hien trang thai dong bo tai khoan chinh");

@@ -372,6 +372,9 @@ mod tests {
         assert!(text.contains("wire: 81"));
         assert!(text.contains("zca: 168"));
         assert!(text.contains("unverified (zca hoac multistep): 183"));
+        // B8-sua1 L3 (DO truoc): tai khoan chua co nhan phai hien fallback "Tài khoản",
+        // khong de nhan trong trong trace.
+        assert!(text.contains("Tài khoản: dang nhap="), "trace phai co fallback 'Tài khoản' khi chua co nhan");
         assert!(!text.contains("fake-secret-version"));
         assert!(!text.contains("cookie=") && !text.contains("cookie:"), "trace khong duoc chua gia tri cookie");
     }
