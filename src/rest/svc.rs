@@ -17,6 +17,42 @@ mod multistep;
 mod upload;
 
 pub(super) const IMPLEMENTED:&[&str]=&["add_reaction","undo_message","delete_message","forward_message","mark_seen","send_typing_event","quote_message","parse_link","get_auto_delete_chat"];
+/// B8: phan loai handler theo dung thu tu nhanh trong `dispatch`
+/// (manual -> upload -> wire -> zca -> multistep -> legacy -> native ->
+/// chua_trien_khai). Moi action chi thuoc mot loai; unverified = zca hoac
+/// multistep (dispatch danh dau `unverified: true` cho hai loai nay).
+pub(super) fn handler_summary() -> Value {
+    let mut counts = serde_json::Map::new();
+    for kind in ["manual", "upload", "wire", "zca", "multistep", "legacy", "native", "chua_trien_khai"] {
+        counts.insert(kind.to_owned(), json!(0));
+    }
+    let mut unverified: Vec<String> = Vec::new();
+    for (action, entry) in wire::ENTRIES.iter() {
+        let kind = if entry.manual.is_some() {
+            "manual"
+        } else if entry.upload == Some(true) {
+            "upload"
+        } else if entry.wire.is_some() {
+            "wire"
+        } else if entry.zca.is_some() {
+            "zca"
+        } else if entry.multistep {
+            "multistep"
+        } else if entry.legacy == Some(true) {
+            "legacy"
+        } else if entry.native {
+            "native"
+        } else {
+            "chua_trien_khai"
+        };
+        counts[kind] = json!(counts[kind].as_u64().unwrap_or(0) + 1);
+        if entry.zca.is_some() || entry.multistep {
+            unverified.push(action.clone());
+        }
+    }
+    json!({"total": wire::ENTRIES.len(), "handler": counts, "unverified": unverified, "unverified_count": unverified.len()})
+}
+
 fn id(body:&Value,key:&str)->Result<String,Response>{
     if !matches!(body.get(key), Some(Value::String(_)|Value::Number(_))) { return Err(bad(&format!("{key} phai la chuoi hoac so"))); }
     let value=crate::zalo::cursor::text(&body[key]);if value.trim().is_empty(){return Err(bad(&format!("thieu {key}")));}Ok(value.trim().into())

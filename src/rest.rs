@@ -111,6 +111,8 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/diagnostics", get(info_api::diagnostics))
         .route("/api/engine/status", get(info_api::engine_status))
         .route("/api/svc/catalog", get(info_api::catalog))
+        .route("/api/svc/status", get(info_api::svc_status))
+        .route("/api/svc/status/trace", get(info_api::svc_status_trace))
         .route("/api/status", get(status))
         .route("/api/qr/new", post(qr_new))
         .route("/api/qr/status", get(qr_status))
