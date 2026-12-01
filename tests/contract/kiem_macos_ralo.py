@@ -322,6 +322,99 @@ def check_single_instance_menu_tray() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Kiểm P3-5 (RALO-TRIEN-KHAI-1-14): thông báo hệ thống + badge Dock + tự khởi động
+# ---------------------------------------------------------------------------
+
+APP_JS = ROOT / "static" / "zalo" / "app.js"
+
+
+def check_notification_system_src(src: str, js: str, cargo_toml: str) -> None:
+    # IPC app-level: đủ 4 type, parser thuần tồn tại.
+    assert "fn parse_app_ipc" in src, (
+        "macos_app.rs: thiếu hàm thuần parse_app_ipc"
+    )
+    for ipc in (
+        '"notify_message"',
+        '"set_notification_badge"',
+        '"set_autostart"',
+        '"request_notification_permission"',
+    ):
+        assert ipc in src, f"macos_app.rs: parse_app_ipc thiếu {ipc}"
+
+    # Thông báo qua UNUserNotificationCenter (API hiện tại), không dùng
+    # NSUserNotification (đã deprecated) và không dùng crate mac-notification-sys.
+    assert "UNUserNotificationCenter::currentNotificationCenter" in src, (
+        "macos_app.rs: phải dùng UNUserNotificationCenter::currentNotificationCenter"
+    )
+    assert "requestAuthorizationWithOptions_completionHandler" in src, (
+        "macos_app.rs: phải xin quyền qua requestAuthorizationWithOptions"
+    )
+    assert "addNotificationRequest_withCompletionHandler" in src, (
+        "macos_app.rs: phải gửi qua addNotificationRequest"
+    )
+    assert "mac-notification-sys" not in cargo_toml, (
+        "Cargo.toml: không dùng mac-notification-sys (NSUserNotification deprecated)"
+    )
+
+    # Badge Dock qua NSDockTile; LaunchAgent đúng Label + RunAtLoad.
+    assert "dockTile()" in src and "setBadgeLabel" in src, (
+        "macos_app.rs: badge Dock phải qua dockTile().setBadgeLabel"
+    )
+    assert "fn build_launch_agent_plist" in src, (
+        "macos_app.rs: thiếu hàm thuần build_launch_agent_plist"
+    )
+    assert "io.github.tritue2011.ralo.plist" in src, (
+        "macos_app.rs: LaunchAgent phải dùng Label io.github.tritue2011.ralo"
+    )
+    assert "RunAtLoad" in src, (
+        "macos_app.rs: plist tự khởi động phải có RunAtLoad"
+    )
+
+    # IPC được nối vào vòng lặp sự kiện (không chỉ parse rồi bỏ).
+    assert "AppEvent::AppIpc" in src, (
+        "macos_app.rs: thiếu AppEvent::AppIpc (IPC chưa nối vào vòng lặp)"
+    )
+
+    # Webui: notifyIncoming gửi IPC trên macOS; badge đẩy khi số chưa đọc
+    # đổi; Cài đặt có checkbox tự khởi động chỉ trên macOS.
+    assert 'postMacIpc({ type: "notify_message"' in js, (
+        "app.js: notifyIncoming phải gửi IPC notify_message trên macOS"
+    )
+    assert '"set_notification_badge"' in js, (
+        "app.js: renderBadges phải gửi IPC set_notification_badge"
+    )
+    assert '"request_notification_permission"' in js, (
+        "app.js: setNotifyPref phải gửi IPC request_notification_permission trên macOS"
+    )
+    assert 'id: "set-autostart"' in js, (
+        "app.js: Cài đặt thiếu checkbox #set-autostart"
+    )
+
+
+def check_notification_system() -> None:
+    src = MACOS_APP.read_text(encoding="utf-8")
+    js = APP_JS.read_text(encoding="utf-8")
+    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    check_notification_system_src(src, js, cargo_toml)
+
+    # Đột biến: đổi UNUserNotificationCenter -> NSUserNotificationCenter
+    # (API deprecated) thì kiểm phải đỏ.
+    mutated = src.replace(
+        "UNUserNotificationCenter", "NSUserNotificationCenter"
+    )
+    try:
+        check_notification_system_src(mutated, js, cargo_toml)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(
+            "Guard: kiểm không phát hiện NSUserNotificationCenter (deprecated)"
+        )
+
+    print("  [OK] P3-5 notification/badge/autostart: UNUserNotificationCenter, dockTile badge, LaunchAgent RunAtLoad, IPC nối vòng lặp")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -337,6 +430,7 @@ def main() -> int:
         ("Mutation guard", check_mutation_guard),
         ("P3-2 permission handler", check_permission_handler),
         ("P3-4 single-instance/menu/tray", check_single_instance_menu_tray),
+        ("P3-5 notification/badge/autostart", check_notification_system),
     ]:
         try:
             fn()

@@ -937,6 +937,158 @@ fn post_focus(port: u16) -> std::io::Result<()> {
 /// (alpha 255); các kiểu khác (xám, palette 16-bit...) -> None.
 /// Dùng `png` thuần (không qua `image`) để giữ cây dependency nhỏ.
 #[cfg(any(target_os = "macos", test))]
+// ---------------------------------------------------------------------------
+// P3-5 (RALO-TRIEN-KHAI-1-14): thông báo hệ thống + badge Dock + tự khởi động
+// — phần thuần (chạy được trên Linux để test; phần macOS-only ở cuối file).
+// ---------------------------------------------------------------------------
+
+/// P3-5: lệnh app-level từ webui (không phải lệnh cửa sổ video — chúng đi
+/// qua `parse_ipc_command` riêng).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AppIpcCommand {
+    /// Gửi thông báo hệ thống macOS (UNUserNotificationCenter).
+    NotifyMessage {
+        title: String,
+        body: String,
+        tag: String,
+    },
+    /// Đặt nhãn badge Dock theo số tin chưa đọc (0 = xóa badge).
+    SetBadge { count: u32 },
+    /// Bật/tắt tự khởi động cùng macOS (LaunchAgent).
+    SetAutostart { enabled: bool },
+    /// Xin quyền thông báo hệ thống (UNUserNotificationCenter).
+    RequestNotificationPermission,
+}
+
+/// P3-5: phân tích IPC app-level. Trả None cho mọi type khác (kể cả lệnh
+/// cửa sổ video). Title/tag thiếu hoặc rỗng -> mặc định "Ralo"/"ralo-message";
+/// ký tự điều khiển bị lọc; độ dài bị cắt (title 128, body 256, tag 128);
+/// count bị kẹp 0..=9999.
+#[cfg(any(target_os = "macos", test))]
+fn parse_app_ipc(val: &serde_json::Value) -> Option<AppIpcCommand> {
+    match val.get("type").and_then(|v| v.as_str())? {
+        "notify_message" => {
+            let raw_title = val.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let title = sanitize_control_text(raw_title.trim(), 128);
+            let title = if title.is_empty() {
+                "Ralo".to_string()
+            } else {
+                title
+            };
+            let body =
+                sanitize_control_text(val.get("body").and_then(|v| v.as_str()).unwrap_or(""), 256);
+            let raw_tag = val.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            let tag = sanitize_control_text(raw_tag.trim(), 128);
+            let tag = if tag.is_empty() {
+                "ralo-message".to_string()
+            } else {
+                tag
+            };
+            Some(AppIpcCommand::NotifyMessage { title, body, tag })
+        }
+        "set_notification_badge" => {
+            let count = val.get("count").and_then(|v| v.as_u64())?;
+            Some(AppIpcCommand::SetBadge {
+                count: count.min(9999) as u32,
+            })
+        }
+        "set_autostart" => {
+            let enabled = val.get("enabled").and_then(|v| v.as_bool())?;
+            Some(AppIpcCommand::SetAutostart { enabled })
+        }
+        "request_notification_permission" => Some(AppIpcCommand::RequestNotificationPermission),
+        _ => None,
+    }
+}
+
+/// P3-5: nhãn badge Dock theo số chưa đọc — 0 là xóa badge.
+#[cfg(any(target_os = "macos", test))]
+fn dock_badge_label(count: u32) -> Option<String> {
+    if count == 0 {
+        None
+    } else {
+        Some(count.to_string())
+    }
+}
+
+/// P3-5: thoát ký tự đặc biệt XML cho nội dung plist.
+#[cfg(any(target_os = "macos", test))]
+fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// P3-5: đường dẫn chương trình trong bundle (.app/Contents/MacOS/<bin>).
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_program_path(bundle_path: &Path) -> PathBuf {
+    bundle_path
+        .join("Contents")
+        .join("MacOS")
+        .join("zalo-rs-macos")
+}
+
+/// P3-5: nội dung plist LaunchAgent tự khởi động (RunAtLoad).
+#[cfg(any(target_os = "macos", test))]
+fn build_launch_agent_plist(bundle_path: &Path) -> String {
+    let program = escape_xml_text(&launch_agent_program_path(bundle_path).to_string_lossy());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>Label</key>\n\
+         \t<string>io.github.tritue2011.ralo</string>\n\
+         \t<key>ProgramArguments</key>\n\
+         \t<array>\n\
+         \t\t<string>{program}</string>\n\
+         \t</array>\n\
+         \t<key>RunAtLoad</key>\n\
+         \t<true/>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+/// P3-5: đường dẫn file LaunchAgent trong nhà người dùng.
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_path(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join("io.github.tritue2011.ralo.plist")
+}
+
+/// P3-5: suy đường dẫn bundle (.app) từ đường dẫn thực thi.
+/// Chỉ nhận dạng .../<Tên>.app/Contents/MacOS/<bin>; chạy từ cargo target
+/// hay đường dẫn khác -> None (không đoán bundle).
+#[cfg(any(target_os = "macos", test))]
+fn bundle_path_from_exe(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    let name = bundle.file_name().and_then(|n| n.to_str())?;
+    if !name.ends_with(".app") {
+        return None;
+    }
+    Some(bundle.to_path_buf())
+}
+
+/// P3-4: giải mã PNG icon tray (AppIcon.png -> RGBA).
+#[cfg(any(target_os = "macos", test))]
 fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     // Decoder yêu cầu Read + Seek -> bọc slice trong Cursor.
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -1036,6 +1188,132 @@ fn build_tray_icon() -> Option<tray_icon::TrayIcon> {
         .ok()
 }
 
+/// P3-5: xin quyền thông báo hệ thống (UNUserNotificationCenter) — chỉ gọi
+/// một lần mỗi lần chạy (cờ tĩnh); hệ thống cũng chỉ hiện hộp thoại lần đầu.
+/// Gọi lười khi webui bật thông báo hoặc khi có tin mới đầu tiên. Không dùng
+/// NSUserNotification (đã deprecated) — kiểm tra mã nguồn crate:
+/// objc2-user-notifications 0.3.2 gọi thẳng UNUserNotificationCenter.
+#[cfg(target_os = "macos")]
+fn request_notification_authorization() {
+    use objc2_foundation::NSError;
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let options = UNAuthorizationOptions::Alert
+        | UNAuthorizationOptions::Sound
+        | UNAuthorizationOptions::Badge;
+    let block = block2::RcBlock::new(|granted: objc2::runtime::Bool, _error: *mut NSError| {
+        if !granted.as_bool() {
+            eprintln!(
+                "Ralo macOS: chưa có quyền thông báo hệ thống (bật ở System Settings > Notifications)"
+            );
+        }
+    });
+    center.requestAuthorizationWithOptions_completionHandler(options, &block);
+}
+
+/// P3-5: gửi thông báo hệ thống qua UNUserNotificationCenter (`trigger:
+/// None` = gửi ngay). `tag` làm identifier nên tin cùng tag sẽ thay thế
+/// tin cũ. Click vào thông báo chỉ kích hoạt lại app theo mặc định hệ thống
+/// — chưa có delegate riêng (UNUserNotificationCenterDelegate cần define
+/// class, lớp macOS-only dày hơn khuôn mẫu phiếu) nên chưa focus cửa sổ chủ
+/// động; ghi rõ trong báo cáo, không bịa.
+#[cfg(target_os = "macos")]
+fn send_system_notification(title: &str, body: &str, tag: &str) {
+    use objc2_foundation::NSString;
+    use objc2_user_notifications::{
+        UNMutableNotificationContent, UNNotificationRequest, UNUserNotificationCenter,
+    };
+    request_notification_authorization();
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(tag),
+        &content,
+        None,
+    );
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let block = block2::RcBlock::new(|error: *mut objc2_foundation::NSError| {
+        if !error.is_null() {
+            eprintln!("Ralo macOS: gửi thông báo hệ thống lỗi (xem Console.app)");
+        }
+    });
+    center.addNotificationRequest_withCompletionHandler(&request, Some(&block));
+}
+
+/// P3-5: đặt nhãn badge Dock (số chưa đọc; 0 = xóa). Cần MainThreadMarker —
+/// gọi từ vòng lặp sự kiện tao nên luôn ở luồng chính; nếu không lấy được
+/// marker thì bỏ qua (không crash app).
+#[cfg(target_os = "macos")]
+fn set_dock_badge(count: u32) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
+    let Some(mtm) = MainThreadMarker::new() else {
+        eprintln!("Ralo macOS: không đặt được badge Dock (không ở luồng chính)");
+        return;
+    };
+    let label = dock_badge_label(count);
+    let ns_label = label.as_deref().map(NSString::from_str);
+    NSApplication::sharedApplication(mtm)
+        .dockTile()
+        .setBadgeLabel(ns_label.as_deref());
+}
+
+/// P3-5: bật/tắt tự khởi động: ghi/xóa plist LaunchAgent + `launchctl`
+/// load/unload. Bật: unload trước (bỏ qua lỗi — có thể chưa từng load) rồi
+/// load lại để bật lại sau khi bundle đổi chỗ vẫn đúng. Trả Err(String) để
+/// vòng lặp ghi log, không crash app.
+#[cfg(target_os = "macos")]
+fn apply_autostart(enabled: bool) -> Result<(), String> {
+    let home = std::env::var("HOME").map_err(|_| "không đọc được HOME".to_string())?;
+    let path = launch_agent_path(Path::new(&home));
+    if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("không đọc được đường dẫn thực thi: {e}"))?;
+        let bundle = bundle_path_from_exe(&exe)
+            .ok_or_else(|| "không suy được bundle .app từ đường dẫn thực thi".to_string())?;
+        let plist = build_launch_agent_plist(&bundle);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("không tạo được ~/Library/LaunchAgents: {e}"))?;
+        }
+        std::fs::write(&path, plist)
+            .map_err(|e| format!("không ghi được plist tự khởi động: {e}"))?;
+        let _ = std::process::Command::new("launchctl")
+            .arg("unload")
+            .arg(&path)
+            .output();
+        let status = std::process::Command::new("launchctl")
+            .arg("load")
+            .arg(&path)
+            .output()
+            .map_err(|e| format!("không chạy được launchctl load: {e}"))?;
+        if !status.status.success() {
+            return Err(format!(
+                "launchctl load lỗi: {}",
+                String::from_utf8_lossy(&status.stderr).trim()
+            ));
+        }
+        Ok(())
+    } else {
+        // Unload trước (lỗi thì bỏ qua — có thể chưa từng load), rồi xóa file.
+        let _ = std::process::Command::new("launchctl")
+            .arg("unload")
+            .arg(&path)
+            .output();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("không xóa được plist tự khởi động: {e}")),
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 use tao::{
     dpi::{LogicalPosition, LogicalSize, Position, Size},
@@ -1056,6 +1334,8 @@ enum AppEvent {
     MenuAction(MenuAction),
     /// P3-4: bấm trái vào icon tray -> hiện cửa sổ chính.
     ShowMainWindow,
+    /// P3-5: lệnh app-level từ webui (thông báo / badge Dock / tự khởi động).
+    AppIpc(AppIpcCommand),
 }
 
 #[cfg(target_os = "macos")]
@@ -1264,6 +1544,11 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     return;
                 }
+                // P3-5: lệnh app-level (thông báo / badge / tự khởi động).
+                if let Some(cmd) = parse_app_ipc(&val) {
+                    let _ = main_proxy.send_event(AppEvent::AppIpc(cmd));
+                    return;
+                }
             }
             if let Some(cmd) = parse_ipc_command(req.body()) {
                 if matches!(
@@ -1333,6 +1618,23 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 MenuAction::Quit => {
                     *control_flow = ControlFlow::Exit;
+                }
+            },
+            // P3-5: lệnh app-level từ webui (thông báo / badge / tự khởi động).
+            Event::UserEvent(AppEvent::AppIpc(cmd)) => match cmd {
+                AppIpcCommand::NotifyMessage { title, body, tag } => {
+                    send_system_notification(&title, &body, &tag);
+                }
+                AppIpcCommand::SetBadge { count } => {
+                    set_dock_badge(count);
+                }
+                AppIpcCommand::SetAutostart { enabled } => {
+                    if let Err(e) = apply_autostart(enabled) {
+                        eprintln!("Ralo macOS: tự khởi động lỗi: {e}");
+                    }
+                }
+                AppIpcCommand::RequestNotificationPermission => {
+                    request_notification_authorization();
                 }
             },
             Event::UserEvent(AppEvent::VideoWindow(cmd)) => match cmd {
@@ -2439,5 +2741,203 @@ mod tests {
         assert_eq!(rgba.len(), 1024 * 1024 * 4);
         assert!(decode_png_rgba(b"khong phai png").is_none());
         assert!(decode_png_rgba(&[]).is_none());
+    }
+
+    // P3-5: IPC notify_message — hợp lệ, mặc định title/tag, lọc ký tự
+    // điều khiển, cắt vượt giới hạn.
+    #[test]
+    fn parse_app_ipc_notify_message_validates_and_sanitizes() {
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({
+                "type": "notify_message",
+                "title": "An",
+                "body": "Chào bạn",
+                "tag": "message|123",
+            })),
+            Some(AppIpcCommand::NotifyMessage {
+                title: "An".to_string(),
+                body: "Chào bạn".to_string(),
+                tag: "message|123".to_string(),
+            })
+        );
+        // Thiếu title/tag -> mặc định "Ralo" / "ralo-message".
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "notify_message", "body": "x"})),
+            Some(AppIpcCommand::NotifyMessage {
+                title: "Ralo".to_string(),
+                body: "x".to_string(),
+                tag: "ralo-message".to_string(),
+            })
+        );
+        // Title toàn khoảng trắng -> mặc định "Ralo".
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "notify_message", "title": "   "})),
+            Some(AppIpcCommand::NotifyMessage {
+                title: "Ralo".to_string(),
+                body: String::new(),
+                tag: "ralo-message".to_string(),
+            })
+        );
+        // Title dài bị cắt ở 128 ký tự; ký tự điều khiển trong body bị lọc.
+        let cmd = parse_app_ipc(&serde_json::json!({
+            "type": "notify_message",
+            "title": "A".repeat(200),
+            "body": "b\nc",
+        }))
+        .expect("notify_message hợp lệ");
+        match cmd {
+            AppIpcCommand::NotifyMessage { title, body, .. } => {
+                assert_eq!(title.chars().count(), 128);
+                assert_eq!(body, "bc");
+            }
+            other => panic!("sai lệnh: {other:?}"),
+        }
+    }
+
+    // P3-5: IPC set_notification_badge — kẹp 0..=9999, từ chối số âm/thực/chuỗi.
+    #[test]
+    fn parse_app_ipc_badge_clamps_and_rejects_bad_count() {
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_notification_badge", "count": 0})),
+            Some(AppIpcCommand::SetBadge { count: 0 })
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_notification_badge", "count": 42})),
+            Some(AppIpcCommand::SetBadge { count: 42 })
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_notification_badge", "count": 10000})),
+            Some(AppIpcCommand::SetBadge { count: 9999 })
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_notification_badge"})),
+            None
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_notification_badge", "count": -1})),
+            None
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_notification_badge", "count": 1.5})),
+            None
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_notification_badge", "count": "3"})),
+            None
+        );
+    }
+
+    // P3-5: IPC set_autostart / request_notification_permission + loại lạ.
+    #[test]
+    fn parse_app_ipc_autostart_and_permission() {
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_autostart", "enabled": true})),
+            Some(AppIpcCommand::SetAutostart { enabled: true })
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_autostart", "enabled": false})),
+            Some(AppIpcCommand::SetAutostart { enabled: false })
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_autostart", "enabled": "yes"})),
+            None
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "set_autostart"})),
+            None
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "request_notification_permission"})),
+            Some(AppIpcCommand::RequestNotificationPermission)
+        );
+        assert_eq!(
+            parse_app_ipc(&serde_json::json!({"type": "open_video_window", "call_id": "1"})),
+            None
+        );
+        assert_eq!(parse_app_ipc(&serde_json::json!("not-an-object")), None);
+        assert_eq!(parse_app_ipc(&serde_json::json!({})), None);
+    }
+
+    // P3-5: nhãn badge Dock — 0 là xóa, còn lại là số tin.
+    #[test]
+    fn dock_badge_label_zero_clears_others_show_count() {
+        assert_eq!(dock_badge_label(0), None);
+        assert_eq!(dock_badge_label(1).as_deref(), Some("1"));
+        assert_eq!(dock_badge_label(42).as_deref(), Some("42"));
+        assert_eq!(dock_badge_label(9999).as_deref(), Some("9999"));
+    }
+
+    // P3-5: đường dẫn LaunchAgent + đường dẫn chương trình trong bundle.
+    #[test]
+    fn launch_agent_paths_use_ralo_label() {
+        let home = Path::new("/Users/an");
+        assert_eq!(
+            launch_agent_path(home),
+            PathBuf::from("/Users/an/Library/LaunchAgents/io.github.tritue2011.ralo.plist")
+        );
+        assert_eq!(
+            launch_agent_program_path(Path::new("/Applications/Ralo.app")),
+            PathBuf::from("/Applications/Ralo.app/Contents/MacOS/zalo-rs-macos")
+        );
+    }
+
+    // P3-5: suy bundle từ đường dẫn thực thi — chỉ nhận .../*.app/Contents/MacOS/*.
+    #[test]
+    fn bundle_path_from_exe_requires_app_contents_macos() {
+        assert_eq!(
+            bundle_path_from_exe(Path::new(
+                "/Applications/Ralo.app/Contents/MacOS/zalo-rs-macos"
+            )),
+            Some(PathBuf::from("/Applications/Ralo.app"))
+        );
+        assert_eq!(
+            bundle_path_from_exe(Path::new("/Applications/Ralo.app/Contents/MacOS/khac")),
+            Some(PathBuf::from("/Applications/Ralo.app"))
+        );
+        // Chạy từ target/debug (cargo) -> không có bundle.
+        assert_eq!(
+            bundle_path_from_exe(Path::new("/home/u/du-an/target/debug/zalo-rs-macos")),
+            None
+        );
+        // Thiếu tầng MacOS.
+        assert_eq!(
+            bundle_path_from_exe(Path::new("/Applications/Ralo.app/Contents/zalo-rs-macos")),
+            None
+        );
+        // Thư mục cha không kết thúc bằng .app.
+        assert_eq!(
+            bundle_path_from_exe(Path::new("/Applications/Ralo/Contents/MacOS/zalo-rs-macos")),
+            None
+        );
+    }
+
+    // P3-5: plist tự khởi động — đúng Label/Program/RunAtLoad, thoát ký tự XML.
+    #[test]
+    fn build_launch_agent_plist_contains_label_program_run_at_load() {
+        let plist = build_launch_agent_plist(Path::new("/Applications/Ralo.app"));
+        assert!(
+            plist.contains("<string>io.github.tritue2011.ralo</string>"),
+            "plist: {plist}"
+        );
+        assert!(
+            plist.contains("<string>/Applications/Ralo.app/Contents/MacOS/zalo-rs-macos</string>"),
+            "plist: {plist}"
+        );
+        assert!(plist.contains("<key>RunAtLoad</key>"), "plist: {plist}");
+        assert!(plist.contains("<true/>"), "plist: {plist}");
+        // Đường dẫn chứa ký tự đặc biệt XML phải được thoát.
+        let escaped = build_launch_agent_plist(Path::new("/Applications/R & D <Test>.app"));
+        assert!(
+            escaped.contains("R &amp; D &lt;Test&gt;.app"),
+            "plist: {escaped}"
+        );
+        assert!(!escaped.contains("R & D"), "plist chưa thoát &: {escaped}");
+    }
+
+    // P3-5: thoát ký tự XML cho nội dung plist.
+    #[test]
+    fn escape_xml_text_escapes_special_chars() {
+        assert_eq!(escape_xml_text("a&b<c>d\"e"), "a&amp;b&lt;c&gt;d\"e");
+        assert_eq!(escape_xml_text("bình thường"), "bình thường");
     }
 }
