@@ -520,8 +520,14 @@ async fn cloud_pc_data_business_error_surfaces() {
     let r1 = send(&app, "POST", "/api/svc/get_cloud_info", &cookie, "{}").await;
     assert_eq!(r1.0, 200, "{}", r1.2);
     // Lần 2: upstream trả error_code 40001 — phải lộ ra cho caller, không nuốt.
+    // (Tầng svc ánh xạ inner error_code thành 502 "inner error_code=40001",
+    // xem src/zalo/crypto.rs ZaloError::Inner — đó là cách lỗi lộ ra, không
+    // phải nuốt thành ok:true.)
     *state.business_error.lock().unwrap() = Some(40001);
     let r2 = send(&app, "POST", "/api/svc/get_cloud_info", &cookie, "{}").await;
-    assert_eq!(r2.0, 200, "{}", r2.2);
-    assert_eq!(r2.2["data"]["error_code"], 40001, "loi business phai hien ra, khong duoc nuot");
+    assert_eq!(r2.0, 502, "{}", r2.2);
+    assert_eq!(
+        r2.2["error"], "inner error_code=40001",
+        "loi business phai hien ra, khong duoc nuot"
+    );
 }
