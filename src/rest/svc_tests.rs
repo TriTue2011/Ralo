@@ -79,6 +79,8 @@ mod transport;
 mod native_tests;
 #[path = "svc_multistep_tests.rs"]
 mod multistep_tests;
+#[path = "svc_cloud_contract_tests.rs"]
+mod cloud_contract_tests;
 #[tokio::test]
 async fn recall_delete_local_rows_and_seen_v2_use_original_message(){
     let (app,root,_fake,state,cookie)=setup().await;
