@@ -523,7 +523,7 @@ document.addEventListener("click", (e) => { if (popEl && !popEl.contains(e.targe
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePop(); });
 
 // ---- điều hướng ---------------------------------------------------------------------
-const WIDE = new Set(["watch", "services", "settings"]);
+const WIDE = new Set(["watch", "services", "settings", "cloud"]);
 const LIST_TABS = new Set(["chats", "contacts", "calls"]);
 function syncRailButtons(tab) {
   const btns = [...document.querySelectorAll(".rail-btn[data-tab]")];
@@ -568,6 +568,7 @@ function setTab(tab) {
   if (tab === "services") renderServices();
   if (tab === "settings") renderSettings();
   if (tab === "watch") renderWatch();
+  if (tab === "cloud") renderCloud();
   syncInfo();
   if (tab === "chats" && S.cur) onVisibilityOrFocus();
 }
@@ -8467,6 +8468,95 @@ async function renderWatch() {
         })))));
 }
 
+// ---- Cloud của tôi (chỉ đọc) --------------------------------------------------------------------------------------------------
+// Tab Cloud chỉ HIỂN THỊ dung lượng + cấu hình qua backend Ralo (POST /api/svc/<action>).
+// Không gọi viewer key/khóa giải mã, không gọi upload URL, di trú, reset queue, không gọi thẳng route PC cũ.
+const CLOUD_SVC = ["get_usage_my_cloud", "get_cloud_info", "get_cloud_settings"];
+const CLOUD_SENSITIVE_KEY = /(viewer[_-]?key|enk|decrypt|password|passwd|token|secret|private[_-]?key|access[_-]?key)/i;
+function cloudFmtBytes(n) {
+  n = Number(n);
+  if (!Number.isFinite(n) || n < 0) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+  if (n < 1099511627776) return (n / 1073741824).toFixed(1) + " GB";
+  return (n / 1099511627776).toFixed(1) + " TB";
+}
+function cloudUsageNumbers(d) {
+  // Dạng trả về của Zalo không có đặc tả trong kho: nhận diện cặp số đã dùng/tổng ở cấp ngoài hoặc lồng một cấp trong "data".
+  const cands = [];
+  if (d && typeof d === "object") {
+    cands.push(d);
+    if (d.data && typeof d.data === "object") cands.push(d.data);
+  }
+  const keys = [["used", "total"], ["usedBytes", "totalBytes"], ["used_size", "total_size"], ["usedStorage", "totalStorage"]];
+  for (const o of cands) {
+    for (const [uk, tk] of keys) {
+      const u = Number(o[uk]), t = Number(o[tk]);
+      if (Number.isFinite(u) && Number.isFinite(t) && u >= 0 && t > 0) return { used: u, total: t };
+    }
+  }
+  return null;
+}
+function cloudSafeEntries(obj, depth) {
+  // Trả danh sách [khóa, giá trị hiển thị] đã bỏ mọi khóa nhạy cảm (khóa phiên/khóa giải mã/token/...) ở mọi cấp.
+  // Chỉ hiển thị scalar; object lồng tối đa 1 cấp, sâu hơn hiện "…" để không rò dữ liệu lạ.
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return [];
+  const out = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (CLOUD_SENSITIVE_KEY.test(k)) continue;
+    if (v == null) out.push([k, "—"]);
+    else if (typeof v === "object") {
+      if ((depth || 0) >= 1) out.push([k, "…"]);
+      else for (const [sk, sv] of cloudSafeEntries(v, (depth || 0) + 1)) out.push([k + "." + sk, sv]);
+    } else out.push([k, String(v)]);
+  }
+  return out;
+}
+const cloudUnwrap = (d) => (d && d.data && typeof d.data === "object" ? d.data : d);
+async function renderCloud() {
+  const box = $("cloud-page");
+  if (!box) return;
+  $("cloud-sub").textContent = "Đang tải…";
+  box.replaceChildren(
+    h("div", { class: "card wide" }, h("h3", {}, "Dung lượng Cloud của tôi"), h("p", { class: "inote" }, "Đang tải…")),
+    h("div", { class: "card wide" }, h("h3", {}, "Thông tin gói Cloud"), h("p", { class: "inote" }, "Đang tải…")),
+    h("div", { class: "card wide" }, h("h3", {}, "Cấu hình Cloud"), h("p", { class: "inote" }, "Đang tải…")),
+  );
+  const [usage, info, settings] = await Promise.allSettled(CLOUD_SVC.map((a) => svcRead(a)));
+  const kvTable = (entries) => entries.length
+    ? h("table", { class: "tbl" }, h("tbody", {}, ...entries.map(([k, v]) => h("tr", {}, h("td", { class: "nw" }, k), h("td", {}, v)))))
+    : h("p", { class: "inote" }, "Không có dữ liệu.");
+  const sec = (title, res, bodyFn) => {
+    if (res.status === "rejected") {
+      const e = res.reason;
+      return h("div", { class: "card wide" }, h("h3", {}, title),
+        h("p", { class: "notice bad" }, "Không đọc được: " + (e && e.message || e)));
+    }
+    return h("div", { class: "card wide" }, h("h3", {}, title), ...bodyFn(res.value));
+  };
+  const usageBody = (d) => {
+    const nums = cloudUsageNumbers(d);
+    const out = [];
+    if (nums) {
+      const pct = Math.round((nums.used / nums.total) * 100);
+      out.push(h("p", { style: "margin:0 0 .5rem" }, "Đã dùng " + cloudFmtBytes(nums.used) + " / " + cloudFmtBytes(nums.total) + " (" + pct + "%)"));
+      out.push(h("div", { class: "cloud-bar", style: "height:.5rem;border-radius:.25rem;background:#e2e8f0;overflow:hidden" },
+        h("div", { class: "cloud-fill", style: "height:100%;width:" + pct + "%;background:#2563eb" })));
+    }
+    out.push(kvTable(cloudSafeEntries(cloudUnwrap(d))));
+    return out;
+  };
+  box.replaceChildren(
+    sec("Dung lượng Cloud của tôi", usage, usageBody),
+    sec("Thông tin gói Cloud", info, (d) => [kvTable(cloudSafeEntries(cloudUnwrap(d)))]),
+    sec("Cấu hình Cloud", settings, (d) => [kvTable(cloudSafeEntries(cloudUnwrap(d)))]),
+    h("div", { style: "margin-top:.75rem" }, h("button", { class: "btn sm", type: "button", onclick: () => renderCloud() }, "Tải lại")),
+  );
+  const ok = [usage, info, settings].filter((r) => r.status === "fulfilled").length;
+  $("cloud-sub").textContent = ok + "/3 mục đã tải" + (ok < 3 ? " · có mục lỗi, xem chi tiết bên dưới" : "");
+}
+
 // ---- Dịch vụ Ralo -----------------------------------------------------------------------------------------------------------
 const SVC_PURPOSE_GROUPS = [
   { id: "tin_nhan", label: "Tin nhắn" },
@@ -10998,6 +11088,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();
