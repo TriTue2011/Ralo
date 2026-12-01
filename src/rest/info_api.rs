@@ -244,8 +244,11 @@ pub(super) fn service_status_trace(app: &App) -> String {
     if let Some(rows) = v["tai_khoan"].as_array() {
         out.push_str("tai khoan (chi nhan + trang thai, khong uid/so dien thoai):\n");
         for row in rows {
+            // B8-sua1 L3: tai khoan chua co nhan (thieu/rong) hien fallback
+            // "Tài khoản", giong WebUI (a.nhan || "Tài khoản"), khong de trong.
+            let nhan = row["nhan"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Tài khoản");
             out.push_str(&format!("  {}: dang nhap={}, may chu={}, dong bo={}, co loi={}\n",
-                row["nhan"].as_str().unwrap_or("?"),
+                nhan,
                 row["da_dang_nhap"].as_bool().unwrap_or(false),
                 row["may_chu"].as_str().unwrap_or(""),
                 row["dong_bo"].as_str().unwrap_or("chua_biet"),

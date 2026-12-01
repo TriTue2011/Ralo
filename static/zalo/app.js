@@ -8685,7 +8685,7 @@ function svcStatusBox(st) {
         h("button", { class: "btn sm", type: "button", onclick: exportTrace }, "Xuất trace"))),
     h("p", { class: "svc-status-line" }, handlerLine),
     h("p", { class: "svc-status-line" }, kcLine),
-    h("p", { class: "svc-status-line" }, "Chưa kiểm chứng (trả unverified): " + (hd.unverified_count || 0) + " dịch vụ"),
+    h("p", { class: "svc-status-line" }, "Trả unverified (zca hoặc multistep): " + (hd.unverified_count || 0) + " dịch vụ"),
     acctRows.length ? h("div", { class: "svc-status-accts" }, ...acctRows) : null,
     unv.length ? h("details", { class: "svc-status-unv" },
       h("summary", {}, "Danh sách chưa kiểm chứng (" + unv.length + ")"),
