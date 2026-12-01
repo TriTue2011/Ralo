@@ -20,12 +20,18 @@ const appCss = read("static/zalo/app.css");
 const blockMatch = appSrc.match(/\/\/ ---- bao-cao-vi-pham \(P1-4\) BEGIN ----([\s\S]*?)\/\/ ---- bao-cao-vi-pham \(P1-4\) END ----/);
 assert.ok(blockMatch, "Tìm thấy khối báo cáo vi phạm trong static/zalo/app.js");
 const block = blockMatch[1];
-const sandbox = { module: { exports: {} } };
-vm.runInNewContext(
-  block + "\nmodule.exports = { REPORT_REASONS, reportReasonLabel, reportValidate, reportPayload };",
-  sandbox
+// Chay khoi trich trong CUNG realm voi test: vm.runInNewContext tao realm moi,
+// object tao trong do co prototype khac realm chinh nen assert.deepStrictEqual
+// luon hong du gia tri dung (M1, REVIEW FAIL). Boc khoi trong mot ham roi chay
+// bang vm.runInThisContext de moi gia tri mang prototype cua realm chinh.
+// Dung noi chuoi (khong dung template literal) de noi dung khoi khong bi noi suy.
+const factory = vm.runInThisContext(
+  "(function (module) {\n" + block + "\nmodule.exports = { REPORT_REASONS, reportReasonLabel, reportValidate, reportPayload };\n})",
+  { filename: "bao-cao-vi-pham-block.cjs" }
 );
-const { REPORT_REASONS, reportReasonLabel, reportValidate, reportPayload } = sandbox.module.exports;
+const mod = { exports: {} };
+factory(mod);
+const { REPORT_REASONS, reportReasonLabel, reportValidate, reportPayload } = mod.exports;
 
 test("nút Báo cáo ở header khung chat, icon cờ đã đăng ký", () => {
   assert.match(indexHtml, /id="btn-report"[^>]*aria-label="Báo cáo vi phạm"/);
