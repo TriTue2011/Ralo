@@ -158,6 +158,21 @@ impl Chat {
         }else{body["toId"]=json!(id);body["mentionInfo"]=json!("");(CHAT,"/api/message/link")};
         let data=self.request(true,host,path,body).await?;confirmed(&data)?;Ok(Sent {data,client_id,file_url:None,thumb_url:None})
     }
+    /// Gửi danh thiếp (P1-5) — Zalo PC `forwardContactOA`: nhóm POST /api/group/contact
+    /// (cmd 11827), 1-1 POST /api/message/contact (cmd 11774). `qr_code_url`/`oa_short_link`
+    /// lấy từ liên hệ khi có, không thì chuỗi rỗng; nhóm dùng `g_contact_id` khi có,
+    /// không thì `contactId`. Grid nhóm bỏ tiền tố 'g' như PC (khác send_text truyền
+    /// nguyên id — xem báo cáo).
+    pub async fn send_contact(&self,kind:&str,id:&str,contact_id:&str,qr_code_url:&str,oa_short_link:&str,g_contact_id:Option<&str>,ttl:u64)->Result<Sent,Error> {
+        let client_id=new_client_id();
+        let mut body=json!({"qrCodeUrl":qr_code_url,"oaShortLink":oa_short_link,"clientId":client_id,"ttl":ttl});
+        if let Some(g)=g_contact_id {body["gContactId"]=json!(g);} else {body["contactId"]=json!(contact_id);}
+        let (host,path)=if kind=="group" {
+            body["grid"]=json!(id.strip_prefix('g').unwrap_or(id));body["visibility"]=json!(0);body["imei"]=json!(self.session.device_id);
+            (GROUP,"/api/group/contact")
+        }else{body["toId"]=json!(id);(CHAT,"/api/message/contact")};
+        let data=self.request(true,host,path,body).await?;confirmed(&data)?;Ok(Sent {data,client_id,file_url:None,thumb_url:None})
+    }
     pub async fn undo_message(&self,kind:&str,thread:&str,msg_id:&str,cli_msg_id:Option<u64>)->Result<Value,Error> {
         let client_id=new_client_id();
         let mut body=json!({"msgId":msg_id,"clientId":client_id});

@@ -102,6 +102,35 @@ async fn long_text_splits_at_3000_bytes_and_overlong_text_is_rejected_before_sen
     assert_eq!(send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":overlong}).to_string()).await.0,413);
     assert_eq!(state.calls.lock().unwrap().len(),before);
 }
+/// RALO-TRIEN-KHAI-1-4 (P1-5): gửi danh thiếp 1-1 + nhóm theo forwardContactOA của PC
+/// (nhóm POST /api/group/contact cmd 11827, 1-1 POST /api/message/contact cmd 11774).
+#[tokio::test]
+async fn contact_wire_group_and_user_match_pc_forward_contact(){
+    let (app,_root,_fake,state,cookie)=setup().await;
+    for (kind,thread,path,grid_key) in [("user","fake-peer","/api/message/contact","toId"),("group","g123","/api/group/contact","grid")] {
+        let input=json!({"type":kind,"contact_id":"fake-peer","name":"Fake Peer","avatar":"https://img.zdn.vn/fake-avt","qr_code_url":"https://qr.zdn.vn/fake","oa_short_link":"https://oa.zalo.me/fake","ttl":98765});
+        let result=send(&app,"POST",&format!("/api/thread/{thread}/sendcontact"),&cookie,input.to_string()).await;
+        assert_eq!(result.0,200,"{kind}: {}",result.2);
+        let calls=state.calls.lock().unwrap();let (method,actual_path,body)=calls.last().unwrap();
+        assert_eq!(method,"POST");assert_eq!(actual_path,path);
+        assert_eq!(body[grid_key],if kind=="group"{"123"}else{"fake-peer"});
+        assert_eq!(body["qrCodeUrl"],"https://qr.zdn.vn/fake");assert_eq!(body["oaShortLink"],"https://oa.zalo.me/fake");
+        assert_eq!(body["contactId"],"fake-peer");assert_eq!(body["ttl"],98765);
+        assert!(body["clientId"].is_u64());
+        assert_eq!(body.get("visibility").is_some(),kind=="group");assert_eq!(body.get("imei").is_some(),kind=="group");
+        assert_eq!(result.2["message"]["kind"],"contact");assert_eq!(result.2["message"]["text"],"Fake Peer");
+    }
+    let history=send(&app,"GET","/api/thread/g123/history?type=group",&cookie,"").await.2;
+    let saved=history["messages"].as_array().unwrap().iter().find(|m|m["kind"]=="contact").expect("danh thiếp nhóm phải có trong lịch sử");
+    assert_eq!(saved["raw"]["content"]["action"],"recommened.user");
+    assert_eq!(saved["raw"]["content"]["params"],"fake-peer");
+    // Thiếu contact_id / sai type → 400, không gửi.
+    let before=state.calls.lock().unwrap().len();
+    for body in [r#"{"type":"user"}"#,r#"{"type":"user","contact_id":""}"#,r#"{"type":"user","contact_id":4}"#,r#"{"type":"nhom","contact_id":"fake-peer"}"#]{
+        assert_eq!(send(&app,"POST","/api/thread/fake-peer/sendcontact",&cookie,body).await.0,400,"{body}");
+    }
+    assert_eq!(state.calls.lock().unwrap().len(),before);
+}
 #[tokio::test]
 async fn send_auth_validation_and_upstream_errors_do_not_record(){
     let (app,root,_fake,state,cookie)=setup().await;

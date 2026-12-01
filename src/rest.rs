@@ -143,6 +143,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/calltrace/{id}",get(call_api::calltrace_read))
         .route("/api/thread/{id}/send",post(send::send))
         .route("/api/thread/{id}/sendlink",post(send::sendlink))
+        .route("/api/thread/{id}/sendcontact",post(send::sendcontact))
         .route("/api/thread/{id}/sendfile",post(send::sendfile))
         .route("/api/thread/{id}/sendvoice",post(send::sendvoice))
         .route("/api/thread/{id}/seen",post(svc::seen_route))
