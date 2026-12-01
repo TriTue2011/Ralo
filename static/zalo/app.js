@@ -8241,6 +8241,8 @@ if (typeof window !== "undefined") {
     if (a) renderCallCard();
   };
   window.__raloMacVideoControl = handleMacVideoControl;
+  // P3-4: menu bar Find (Cmd+F) gọi từ Rust qua evaluate_script.
+  window.__raloMacOpenChatSearch = openChatSearch;
 }
 // Cửa sổ riêng của hình đối tác (#vidwin): giữ NGUYÊN phần tử khung giữa các lần vẽ lại thẻ để luồng hình không bị khởi động lại.
 function showVideoWin(box) {

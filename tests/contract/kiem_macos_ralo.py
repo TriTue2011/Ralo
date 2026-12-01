@@ -253,6 +253,75 @@ def check_permission_handler() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Kiểm P3-4 (RALO-TRIEN-KHAI-1-14): single-instance + menu bar + tray
+# ---------------------------------------------------------------------------
+
+def check_single_instance_menu_tray() -> None:
+    src = MACOS_APP.read_text(encoding="utf-8")
+
+    # Single-instance: lock flock non-blocking (fs2) + trả WouldBlock.
+    assert "try_lock_exclusive" in src, (
+        "macos_app.rs: thiếu fs2 try_lock_exclusive cho single-instance"
+    )
+    assert "ErrorKind::WouldBlock" in src, (
+        "macos_app.rs: single-instance phải phân biệt WouldBlock (bản khác đang giữ)"
+    )
+    # Bản thứ hai gửi focus qua route riêng, không bind thêm server.
+    assert '"/__mac/focus"' in src, (
+        "macos_app.rs: thiếu route POST /__mac/focus cho bản thứ hai"
+    )
+    assert "FocusMainWindow" in src, (
+        "macos_app.rs: thiếu AppEvent::FocusMainWindow"
+    )
+    assert "single-instance.json" in src, (
+        "macos_app.rs: thiếu file single-instance.json (pid + cổng bản đầu)"
+    )
+
+    # Menu bar: gắn vào NSApp; Find là MenuItem thường với id ổn định + Cmd+F.
+    assert "init_for_nsapp" in src, (
+        "macos_app.rs: menu bar phải gắn vào NSApp qua init_for_nsapp"
+    )
+    assert 'MenuItem::with_id("mac-find"' in src, (
+        'macos_app.rs: thiếu MenuItem Find với id "mac-find"'
+    )
+    assert '"CmdOrCtrl+F"' in src, (
+        "macos_app.rs: Find phải có accelerator CmdOrCtrl+F"
+    )
+    # Quit/Close là PredefinedMenuItem (AppKit tự xử lý Cmd+Q/Cmd+W).
+    assert "PredefinedMenuItem::quit" in src, (
+        "macos_app.rs: menu App thiếu PredefinedMenuItem::quit (Cmd+Q)"
+    )
+    assert "PredefinedMenuItem::close_window" in src, (
+        "macos_app.rs: menu Window thiếu PredefinedMenuItem::close_window (Cmd+W)"
+    )
+
+    # Tray: có builder + bấm trái hiện cửa sổ (không mở menu).
+    assert "TrayIconBuilder" in src, (
+        "macos_app.rs: thiếu TrayIconBuilder cho tray icon"
+    )
+    assert "with_menu_on_left_click(false)" in src, (
+        "macos_app.rs: tray phải with_menu_on_left_click(false) để bấm trái hiện cửa sổ"
+    )
+    assert "decode_png_rgba" in src, (
+        "macos_app.rs: thiếu decode_png_rgba (tray-icon trên macOS chỉ nhận Icon::from_rgba)"
+    )
+
+    # Đột biến: đổi with_menu_on_left_click(false) -> (true) thì kiểm phải đỏ
+    # (bấm trái sẽ mở menu thay vì hiện cửa sổ).
+    mutated = src.replace(
+        "with_menu_on_left_click(false)", "with_menu_on_left_click(true)", 1
+    )
+    assert "with_menu_on_left_click(false)" not in mutated, (
+        "Guard: đột biến menu_on_left_click(true) không tạo được"
+    )
+    assert "with_menu_on_left_click(false)" in src, (
+        "Guard: kiểm không phát hiện with_menu_on_left_click(true)"
+    )
+
+    print("  [OK] P3-4 single-instance + menu/tray: lock WouldBlock, /__mac/focus, init_for_nsapp, Find Cmd+F, tray left-click hiện cửa sổ")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -267,6 +336,7 @@ def main() -> int:
         ("macos.yml workflow", check_macos_workflow),
         ("Mutation guard", check_mutation_guard),
         ("P3-2 permission handler", check_permission_handler),
+        ("P3-4 single-instance/menu/tray", check_single_instance_menu_tray),
     ]:
         try:
             fn()

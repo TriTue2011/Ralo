@@ -39,10 +39,16 @@ tower = { version = "=0.5.2", features = ["util"] }
 
 [features]
 default = []
-macos-app = ["dep:tao", "dep:wry"]
+macos-app = ["dep:tao", "dep:wry", "dep:fs2", "dep:muda", "dep:tray-icon", "dep:png"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# P3-4: fs2 (khoa single-instance) + png (giai ma icon tray). Ca hai deu
+# can cho test tren Linux (qua [dev-dependencies] duoi) va cho bin macOS.
+fs2 = { version = "0.4.3", optional = true }
+png = { version = "0.18.1", optional = true }
+muda = { version = "0.21.2", optional = true }
 tao = { version = "0.37.3", optional = true }
+tray-icon = { version = "0.26.1", optional = true }
 wry = { version = "0.57.4", optional = true }
 
 [[bin]]
@@ -56,3 +62,7 @@ required-features = ["macos-app"]
 
 [dev-dependencies]
 axum = { version = "=0.8.6", default-features = false, features = ["ws"] }
+# P3-4: test cac ham thuan single-instance/PNG tren Linux (bin macOS dung
+# ban optional o [target.'cfg(target_os = "macos")'.dependencies]).
+fs2 = "=0.4.3"
+png = "=0.18.1"

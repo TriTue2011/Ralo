@@ -409,6 +409,7 @@ function createCamHarness(opts = {}) {
 
   return {
     hook,
+    window: sandbox,
     document,
     body,
     docListeners,
@@ -872,5 +873,21 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
       denied.some((m) => m.type === "mac_permission_denied" && m.kind === "cam"),
       "expected mac_permission_denied IPC for cam, got: " + JSON.stringify(denied)
     );
+  });
+
+  it("10. exposes __raloMacOpenChatSearch on window for the native Find menu (P3-4)", async () => {
+    // Menu bar Find (Cmd+F) gọi từ Rust qua evaluate_script — hàm phải nằm
+    // trên window (nằm trong IIFE thì Rust không gọi được).
+    const env = createCamHarness();
+    await flushMicrotasks();
+    assert.equal(
+      typeof env.window.__raloMacOpenChatSearch,
+      "function",
+      "window.__raloMacOpenChatSearch phải là hàm để menu Find gọi được"
+    );
+    assert.equal(env.window.__raloMacOpenChatSearch, env.hook.openChatSearch);
+    env.hook.S.cur = { id: "u1", type: "user", name: "Người Thử" };
+    env.window.__raloMacOpenChatSearch();
+    assert.equal(env.hook.S.chatSearch.open, true);
   });
 });

@@ -661,6 +661,68 @@ fn save_video_window_bounds(data_dir: &Path, bounds: VideoWindowBounds) {
     let _ = std::fs::write(path, json);
 }
 
+/// P3-7 (RALO-TRIEN-KHAI-1-14): vùng làm việc của một màn hình (tọa độ logic:
+/// gốc trên-trái, đã trừ thanh menu + Dock). Runtime macOS lấy từ
+/// `NSScreen::visibleFrame` (qua `MonitorHandleExtMacOS::ns_screen()`); khi
+/// không lấy được thì dùng hình chữ nhật màn hình đầy đủ.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WorkArea {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// P3-7: kẹp vị trí cửa sổ video vào vùng làm việc của màn hình đang tồn tại.
+///
+/// - Chưa có vị trí lưu, hoặc không có màn hình nào → giữ nguyên.
+/// - Chọn vùng làm việc giao nhau nhiều nhất với cửa sổ; không giao vùng nào
+///   (màn hình đã lưu đã bị rút) → dùng vùng đầu tiên (màn hình chính).
+/// - Chỉ kẹp vị trí, không đổi kích thước; cửa sổ rộng hơn vùng thì ghim vào
+///   mép trái/trên của vùng.
+#[cfg(any(target_os = "macos", test))]
+fn clamp_bounds_to_work_areas(
+    bounds: VideoWindowBounds,
+    areas: &[WorkArea],
+) -> VideoWindowBounds {
+    let b = bounds.sanitized();
+    let (Some(x), Some(y)) = (b.x, b.y) else {
+        return b;
+    };
+    if areas.is_empty() {
+        return b;
+    }
+    let mut best: Option<&WorkArea> = None;
+    let mut best_overlap = 0.0_f64;
+    for area in areas {
+        let overlap_x = ((x + b.width).min(area.x + area.width) - x.max(area.x)).max(0.0);
+        let overlap_y = ((y + b.height).min(area.y + area.height) - y.max(area.y)).max(0.0);
+        let overlap = overlap_x * overlap_y;
+        if overlap > best_overlap {
+            best_overlap = overlap;
+            best = Some(area);
+        }
+    }
+    let area = best.unwrap_or(&areas[0]);
+    let nx = if b.width >= area.width {
+        area.x
+    } else {
+        x.clamp(area.x, area.x + area.width - b.width)
+    };
+    let ny = if b.height >= area.height {
+        area.y
+    } else {
+        y.clamp(area.y, area.y + area.height - b.height)
+    };
+    VideoWindowBounds {
+        width: b.width,
+        height: b.height,
+        x: Some(nx),
+        y: Some(ny),
+    }
+}
+
 /// P3-2 (RALO-TRIEN-KHAI-1-14): bảng chính sách quyền media cho WKWebView.
 ///
 /// Camera/microphone LUÔN hỏi người dùng (Prompt). Wry không đặt permission
@@ -723,6 +785,178 @@ fn permission_response_for(kind: wry::PermissionKind) -> wry::PermissionResponse
     }
 }
 
+// ---------------------------------------------------------------------------
+// P3-4 (RALO-TRIEN-KHAI-1-14): single-instance + menu/tray — phần thuần
+// (chạy được trên Linux để test; phần macOS-only ở cuối file).
+// ---------------------------------------------------------------------------
+
+/// P3-4: hành động từ menu bar / menu tray (ánh xạ thuần từ id của item).
+/// Quit/Close là `PredefinedMenuItem` của muda nên AppKit tự xử lý, không
+/// phát MenuEvent — chỉ Find (menu bar) và Show/Quit (tray) đi qua kênh này.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    /// Mở ô tìm kiếm trong đoạn chat (Cmd+F).
+    Find,
+    /// Hiện + focus cửa sổ chính.
+    ShowMainWindow,
+    /// Thoát ứng dụng.
+    Quit,
+}
+
+/// P3-4: id item menu -> hành động. Id do mã tự đặt khi tạo menu/tray.
+#[cfg(any(target_os = "macos", test))]
+fn menu_action_for(id: &str) -> Option<MenuAction> {
+    match id {
+        "mac-find" => Some(MenuAction::Find),
+        "tray-show" => Some(MenuAction::ShowMainWindow),
+        "tray-quit" => Some(MenuAction::Quit),
+        _ => None,
+    }
+}
+
+/// P3-4: thông tin bản chạy đầu tiên, để bản thứ hai gửi focus.
+/// Ghi vào `<data_dir>/single-instance.json` sau khi bản đầu bind xong cổng.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InstanceInfo {
+    pid: u32,
+    port: u16,
+}
+
+/// P3-4: đường dẫn file lock single-instance (flock).
+#[cfg(any(target_os = "macos", test))]
+fn single_instance_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("single-instance.lock")
+}
+
+/// P3-4: đường dẫn file thông tin bản đầu tiên.
+#[cfg(any(target_os = "macos", test))]
+fn single_instance_info_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("single-instance.json")
+}
+
+/// P3-4: thử giữ lock single-instance (fs2 `flock`, non-blocking).
+/// - `Ok(Some(file))`: bản đầu tiên — GIỮ `file` sống suốt thời gian chạy;
+///   drop `file` là thả lock (kernel giải phóng flock khi đóng fd).
+/// - `Ok(None)`: một bản khác đang giữ (lỗi `WouldBlock`).
+/// - `Err`: lỗi I/O thật (không tạo được/mở được file lock).
+#[cfg(any(target_os = "macos", test))]
+fn try_acquire_single_instance_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use fs2::FileExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// P3-4: ghi thông tin bản đầu tiên (pid + cổng loopback).
+#[cfg(any(target_os = "macos", test))]
+fn write_instance_info(data_dir: &Path, info: &InstanceInfo) -> std::io::Result<()> {
+    let text = serde_json::json!({ "pid": info.pid, "port": info.port }).to_string();
+    std::fs::write(single_instance_info_path(data_dir), text)
+}
+
+/// P3-4: đọc + kiểm tra `single-instance.json`. Chỉ nhận đúng dạng
+/// `{"pid": <u32>, "port": <u16 khác 0>}`; mọi thứ khác -> None.
+#[cfg(any(target_os = "macos", test))]
+fn parse_instance_info(text: &str) -> Option<InstanceInfo> {
+    let val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let pid = val.get("pid")?.as_u64()?;
+    let port = val.get("port")?.as_u64()?;
+    if pid > u32::MAX as u64 || port == 0 || port > u16::MAX as u64 {
+        return None;
+    }
+    Some(InstanceInfo {
+        pid: pid as u32,
+        port: port as u16,
+    })
+}
+
+/// P3-4: đọc thông tin bản đầu tiên (không chờ).
+#[cfg(any(target_os = "macos", test))]
+fn read_instance_info(data_dir: &Path) -> Option<InstanceInfo> {
+    let text = std::fs::read_to_string(single_instance_info_path(data_dir)).ok()?;
+    parse_instance_info(&text)
+}
+
+/// P3-4: đọc thông tin bản đầu tiên, thử lại vài lần (bản đầu có thể đang
+/// giữ lock nhưng chưa kịp ghi file sau khi bind). Trả None khi hết lượt.
+#[cfg(any(target_os = "macos", test))]
+fn read_instance_info_with_retry(
+    data_dir: &Path,
+    attempts: u32,
+    delay_ms: u64,
+) -> Option<InstanceInfo> {
+    for _ in 0..attempts {
+        if let Some(info) = read_instance_info(data_dir) {
+            return Some(info);
+        }
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+    }
+    None
+}
+
+/// P3-4: URL focus của bản đầu tiên (route `POST /__mac/focus`, xem dưới).
+#[cfg(any(target_os = "macos", test))]
+fn focus_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/__mac/focus")
+}
+
+/// P3-4: bản thứ hai gửi POST `/__mac/focus` tới bản đầu tiên.
+/// Dùng TcpStream thô thay vì client HTTP: chỉ cần một request loopback
+/// fire-and-forget, không muốn kéo thêm dependency. Đọc tối đa 512 byte
+/// phản hồi rồi đóng; lỗi đọc không làm hỏng kết quả gửi.
+#[cfg(any(target_os = "macos", test))]
+fn post_focus(port: u16) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let req = format!(
+        "POST /__mac/focus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes())?;
+    let mut buf = [0u8; 512];
+    let _ = stream.read(&mut buf);
+    Ok(())
+}
+
+/// P3-4: giải mã PNG thành RGBA 8-bit cho icon tray (`tray-icon` trên macOS
+/// chỉ nhận `Icon::from_rgba`). Nhận RGBA trực tiếp; RGB được nâng lên RGBA
+/// (alpha 255); các kiểu khác (xám, palette 16-bit...) -> None.
+/// Dùng `png` thuần (không qua `image`) để giữ cây dependency nhỏ.
+#[cfg(any(target_os = "macos", test))]
+fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    // Decoder yêu cầu Read + Seek -> bọc slice trong Cursor.
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = buf[..info.buffer_size()].to_vec();
+    match info.color_type {
+        png::ColorType::Rgba => Some((data, info.width, info.height)),
+        png::ColorType::Rgb => {
+            let mut rgba = Vec::with_capacity(data.len() / 3 * 4);
+            for px in data.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Some((rgba, info.width, info.height))
+        }
+        _ => None,
+    }
+}
+
 /// Mở URL ngoài bằng `/usr/bin/open` và THU HỒI tiến trình con (wait ở luồng riêng, `open` thoát sau vài ms) —
 /// trước đây `.spawn()` rồi bỏ `Child` ⇒ mỗi lần bấm liên kết để lại một tiến trình zombie tới khi ứng dụng thoát.
 #[cfg(target_os = "macos")]
@@ -730,6 +964,76 @@ fn open_external(url: &str) {
     if let Ok(mut child) = std::process::Command::new("/usr/bin/open").arg("--").arg(url).spawn() {
         let _ = std::thread::Builder::new().name("zrs-open-reap".into()).spawn(move || { let _ = child.wait(); });
     }
+}
+
+/// P3-4: menu bar macOS (muda). Quit/Close/Minimize/... là PredefinedMenuItem
+/// nên AppKit tự chạy selector gốc (Cmd+Q/Cmd+W có sẵn, không phát MenuEvent);
+/// chỉ Find là MenuItem thường (id "mac-find", Cmd+F) và phát MenuEvent.
+/// Lỗi muda được đổi thành String (tránh phụ thuộc `Error` của crate) vì mã
+/// này chỉ biên dịch trên macOS, không kiểm được bằng `cargo check` trên Linux.
+#[cfg(target_os = "macos")]
+fn build_mac_menu() -> Result<muda::Menu, Box<dyn std::error::Error>> {
+    use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+    let menu = Menu::new();
+    let app_menu = Submenu::with_items(
+        "Ralo",
+        true,
+        &[
+            &PredefinedMenuItem::about(None, None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::services(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::hide(None),
+            &PredefinedMenuItem::hide_others(None),
+            &PredefinedMenuItem::show_all(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::quit(None),
+        ],
+    )
+    .map_err(|e| format!("không tạo được menu App: {e}"))?;
+    let find_accel: muda::accelerator::Accelerator = "CmdOrCtrl+F"
+        .parse()
+        .map_err(|e| format!("accelerator Find không hợp lệ: {e}"))?;
+    let find_item = MenuItem::with_id("mac-find", "Find…", true, Some(find_accel));
+    let edit_menu = Submenu::with_items("Edit", true, &[&find_item])
+        .map_err(|e| format!("không tạo được menu Edit: {e}"))?;
+    let window_menu = Submenu::with_items(
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(None),
+            &PredefinedMenuItem::zoom(None),
+            &PredefinedMenuItem::fullscreen(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::close_window(None),
+        ],
+    )
+    .map_err(|e| format!("không tạo được menu Window: {e}"))?;
+    menu.append_items(&[&app_menu, &edit_menu, &window_menu])
+        .map_err(|e| format!("không gắn được menu bar: {e}"))?;
+    menu.init_for_nsapp();
+    Ok(menu)
+}
+
+/// P3-4: tray icon macOS (tray-icon + menu muda). Bấm trái hiện cửa sổ (xử
+/// lý ở `TrayIconEvent`, chỉ tính lúc nhấn xuống); bấm phải mở menu
+/// (Hiện cửa sổ / Thoát). Trả None khi bất cứ bước nào lỗi — tray là tính
+/// năng phụ, ứng dụng vẫn chạy không có tray.
+#[cfg(target_os = "macos")]
+fn build_tray_icon() -> Option<tray_icon::TrayIcon> {
+    let (rgba, width, height) = decode_png_rgba(include_bytes!("../../deploy/macos/AppIcon.png"))?;
+    let icon = tray_icon::Icon::from_rgba(rgba, width, height).ok()?;
+    let tray_menu = muda::Menu::new();
+    let show_item = muda::MenuItem::with_id("tray-show", "Hiện cửa sổ", true, None);
+    let quit_item = muda::MenuItem::with_id("tray-quit", "Thoát", true, None);
+    tray_menu.append_items(&[&show_item, &quit_item]).ok()?;
+    tray_icon::TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu))
+        .with_tooltip("Ralo")
+        .with_menu_on_left_click(false)
+        .with_icon(icon)
+        .build()
+        .ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -746,6 +1050,12 @@ use wry::{NewWindowResponse, WebViewBuilder};
 #[derive(Debug, Clone)]
 enum AppEvent {
     VideoWindow(VideoWindowCommand),
+    /// P3-4: bản thứ hai gửi POST /__mac/focus -> hiện cửa sổ chính.
+    FocusMainWindow,
+    /// P3-4: hành động từ menu bar / menu tray (Find / Hiện cửa sổ / Thoát).
+    MenuAction(MenuAction),
+    /// P3-4: bấm trái vào icon tray -> hiện cửa sổ chính.
+    ShowMainWindow,
 }
 
 #[cfg(target_os = "macos")]
@@ -776,10 +1086,70 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
         let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
     }
 
+    // 1b. P3-4: single-instance — giữ flock suốt thời gian chạy. Bản thứ hai
+    // không giữ được lock thì gửi focus cho bản đầu rồi thoát 0, không bind
+    // thêm server. Giữ `file` trong `_instance_lock` tới khi thoát.
+    let _instance_lock = match try_acquire_single_instance_lock(&single_instance_lock_path(
+        &data_dir,
+    )) {
+        Ok(Some(file)) => Some(file),
+        Ok(None) => match read_instance_info_with_retry(&data_dir, 20, 100) {
+            Some(info) => {
+                if post_focus(info.port).is_ok() {
+                    eprintln!(
+                        "Ralo đã chạy (pid {}); đã gửi yêu cầu hiện cửa sổ.",
+                        info.pid
+                    );
+                } else {
+                    eprintln!(
+                        "Ralo đã chạy (pid {}) nhưng không gửi được focus tới cổng {}; vẫn thoát để tránh chạy trùng.",
+                        info.pid, info.port
+                    );
+                }
+                return Ok(());
+            }
+            None => {
+                return Err(
+                    "Ralo đã chạy (không giữ được lock single-instance) nhưng không đọc được thông tin bản đầu tiên.".into(),
+                );
+            }
+        },
+        Err(e) => return Err(format!("Không giữ được lock single-instance: {e}").into()),
+    };
+
     // 2. Sinh khóa phiên ngẫu nhiên (32 bytes hex) trao trực tiếp cho webview
     let mut random_bytes = [0u8; 32];
     getrandom::fill(&mut random_bytes).map_err(|e| format!("Không lấy được entropy: {e}"))?;
     let personal_token = random_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    // 2b. P3-4: khởi tạo Event Loop của Tao TRƯỚC server — proxy cần cho
+    // route focus `/__mac/focus` (đăng ký ở bước 4) và cho handler menu/tray.
+    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let main_proxy = event_loop.create_proxy();
+    let video_proxy = event_loop.create_proxy();
+
+    // P3-4: chuyển tiếp sự kiện menu bar (muda) vào vòng lặp tao. Chỉ các
+    // MenuItem thường mới phát MenuEvent (Find, item của tray); Quit/Close
+    // là PredefinedMenuItem nên AppKit tự xử lý, không qua kênh này.
+    let menu_proxy = main_proxy.clone();
+    muda::MenuEvent::set_event_handler(Some(move |event| {
+        if let Some(action) = menu_action_for(event.id().as_ref()) {
+            let _ = menu_proxy.send_event(AppEvent::MenuAction(action));
+        }
+    }));
+    // P3-4: bấm trái vào icon tray (chỉ tính lúc nhấn xuống, tránh đếm 2 lần
+    // Down/Up) -> hiện cửa sổ chính. Menu của tray vẫn mở khi bấm phải.
+    let tray_proxy = main_proxy.clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+        if let tray_icon::TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Down,
+            ..
+        } = event
+        {
+            let _ = tray_proxy.send_event(AppEvent::ShowMainWindow);
+        }
+    }));
 
     // 3. Khởi tạo runtime Tokio nền cho máy chủ Axum
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -808,7 +1178,20 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
             _ => std::env::var(key).ok(),
         }).map_err(std::io::Error::other)?;
 
-        let app = zalo_rs::router(config);
+        // P3-4: route focus cho bản thứ hai. Ghép TRƯỚC router chính để giữ
+        // nguyên fallback_service của nó (kiểm tra token/tài khoản); route
+        // khớp trước fallback nên POST này không cần token phiên (bản thứ
+        // hai không biết token) và không chạm tới tài khoản.
+        let focus_proxy = main_proxy.clone();
+        let app = axum::Router::new()
+            .route(
+                "/__mac/focus",
+                axum::routing::post(move || {
+                    let _ = focus_proxy.send_event(AppEvent::FocusMainWindow);
+                    "ok"
+                }),
+            )
+            .merge(zalo_rs::router(config));
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
         });
@@ -816,10 +1199,16 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
         Ok::<_, Box<dyn std::error::Error>>((port, handle))
     })?;
 
-    // 5. Khởi tạo Event Loop của Tao và cửa sổ chính
-    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
-    let main_proxy = event_loop.create_proxy();
-    let video_proxy = event_loop.create_proxy();
+    // P3-4: bản đầu đã bind xong cổng -> ghi thông tin cho bản thứ hai đọc.
+    let _ = write_instance_info(
+        &data_dir,
+        &InstanceInfo {
+            pid: std::process::id(),
+            port: actual_port,
+        },
+    );
+
+    // 5. Khởi tạo cửa sổ chính (Event Loop đã tạo ở bước 2b)
     let window = WindowBuilder::new()
         .with_title("Ralo")
         .with_inner_size(Size::Logical(LogicalSize::new(1280.0, 760.0)))
@@ -892,11 +1281,24 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(&window)?;
 
+    // P3-4: menu bar macOS (App/Edit/Window). Giữ `Menu` sống suốt thời gian
+    // chạy — drop Menu đang là main menu thì AppKit tự gỡ nó khỏi NSApp.
+    let _mac_menu = match build_mac_menu() {
+        Ok(menu) => Some(menu),
+        Err(e) => {
+            eprintln!("Ralo macOS: không tạo được menu bar: {e}");
+            None
+        }
+    };
+
     let mut video_win: Option<VideoWindow> = None;
     let mut video_bounds = load_video_window_bounds(&data_dir);
 
     // 7. Vòng lặp sự kiện: Đóng cửa sổ chính = Ẩn xuống nền; Bấm Dock/Reopen = Hiện lại;
     //    quản lý cửa sổ gọi video độc lập qua UserEvent.
+    // P3-4: tray icon tạo lười ở lần Init đầu (tray-icon yêu cầu vòng lặp đã
+    // đang chạy, không chỉ mới tạo) và giữ sống trong closure.
+    let mut tray_icon: Option<tray_icon::TrayIcon> = None;
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
@@ -905,7 +1307,34 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
                 // Đảm bảo cửa sổ hiển thị và có focus khi bắt đầu
                 window.set_visible(true);
                 window.set_focus();
+                if tray_icon.is_none() {
+                    tray_icon = build_tray_icon();
+                    if tray_icon.is_none() {
+                        eprintln!("Ralo macOS: không tạo được tray icon");
+                    }
+                }
             }
+            // P3-4: bản thứ hai (POST /__mac/focus) hoặc bấm trái tray.
+            Event::UserEvent(AppEvent::FocusMainWindow)
+            | Event::UserEvent(AppEvent::ShowMainWindow) => {
+                window.set_visible(true);
+                window.set_focus();
+            }
+            // P3-4: hành động từ menu bar / menu tray.
+            Event::UserEvent(AppEvent::MenuAction(action)) => match action {
+                MenuAction::Find => {
+                    let _ = webview.evaluate_script(
+                        "window.__raloMacOpenChatSearch && window.__raloMacOpenChatSearch();",
+                    );
+                }
+                MenuAction::ShowMainWindow => {
+                    window.set_visible(true);
+                    window.set_focus();
+                }
+                MenuAction::Quit => {
+                    *control_flow = ControlFlow::Exit;
+                }
+            },
             Event::UserEvent(AppEvent::VideoWindow(cmd)) => match cmd {
                 VideoWindowCommand::Open {
                     call_id,
@@ -1847,5 +2276,168 @@ mod tests {
             parse_permission_denied_ipc(&serde_json::json!("not-an-object")),
             None
         );
+    }
+
+    #[test]
+    fn clamp_bounds_to_work_areas_keeps_inside_and_recovers_removed_monitor() {
+        let primary = WorkArea {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 875.0,
+        };
+        let second = WorkArea {
+            x: 1440.0,
+            y: 25.0,
+            width: 1920.0,
+            height: 1055.0,
+        };
+        // Nằm gọn trong màn hình → giữ nguyên.
+        let inside = VideoWindowBounds {
+            width: 680.0,
+            height: 520.0,
+            x: Some(100.0),
+            y: Some(100.0),
+        }
+        .sanitized();
+        assert_eq!(
+            clamp_bounds_to_work_areas(inside, &[primary, second]),
+            inside
+        );
+        // Màn phụ đã rút (x=2000, chỉ còn màn chính) → dời vào màn chính.
+        let gone = VideoWindowBounds {
+            width: 680.0,
+            height: 520.0,
+            x: Some(2000.0),
+            y: Some(100.0),
+        }
+        .sanitized();
+        let clamped = clamp_bounds_to_work_areas(gone, &[primary]);
+        assert!(clamped.x.unwrap() >= 0.0 && clamped.x.unwrap() + clamped.width <= 1440.0);
+        assert_eq!(clamped.y, Some(100.0));
+        // Lệch một phần ra ngoài mép phải → kẹp mép phải vào trong.
+        let off_right = VideoWindowBounds {
+            width: 680.0,
+            height: 520.0,
+            x: Some(1200.0),
+            y: Some(100.0),
+        }
+        .sanitized();
+        assert_eq!(
+            clamp_bounds_to_work_areas(off_right, &[primary]).x,
+            Some(760.0)
+        );
+        // Không có vị trí lưu → giữ nguyên (tao tự căn giữa).
+        let no_pos = VideoWindowBounds::default_bounds();
+        assert_eq!(clamp_bounds_to_work_areas(no_pos, &[primary]), no_pos);
+        // Không có màn hình nào → giữ nguyên.
+        assert_eq!(clamp_bounds_to_work_areas(inside, &[]), inside);
+        // Rộng hơn cả màn hình → ghim vào mép trái vùng làm việc.
+        let wide = VideoWindowBounds {
+            width: 2000.0,
+            height: 520.0,
+            x: Some(100.0),
+            y: Some(100.0),
+        }
+        .sanitized();
+        assert_eq!(
+            clamp_bounds_to_work_areas(wide, &[primary]).x,
+            Some(0.0)
+        );
+    }
+
+    // P3-4: single-instance — bản thứ hai không giữ được lock.
+    #[test]
+    fn single_instance_lock_second_acquire_returns_none() {
+        let guard = TempDirGuard::new("single-instance");
+        let path = single_instance_lock_path(&guard.0);
+        let first =
+            try_acquire_single_instance_lock(&path).expect("acquire lần đầu phải thành công");
+        assert!(first.is_some(), "bản đầu tiên giữ được lock");
+        let second = try_acquire_single_instance_lock(&path)
+            .expect("acquire lần hai phải trả WouldBlock, không phải lỗi khác");
+        assert!(second.is_none(), "bản thứ hai không giữ được lock");
+        drop(first);
+        let third = try_acquire_single_instance_lock(&path)
+            .expect("sau khi bản đầu thả lock phải giữ được lại");
+        assert!(third.is_some(), "thả lock rồi giữ lại được");
+    }
+
+    // P3-4: ghi/đọc single-instance.json khứ hồi; JSON hỏng bị từ chối.
+    #[test]
+    fn instance_info_round_trip_and_parse_rejects_bad_json() {
+        let guard = TempDirGuard::new("instance-info");
+        let info = InstanceInfo {
+            pid: 4242,
+            port: 18080,
+        };
+        write_instance_info(&guard.0, &info).expect("ghi instance info");
+        let read = read_instance_info(&guard.0).expect("đọc được instance info vừa ghi");
+        assert_eq!(read, info);
+        assert!(parse_instance_info("không phải json").is_none());
+        assert!(parse_instance_info("{\"pid\": 1}").is_none());
+        assert!(parse_instance_info("{\"pid\": 1, \"port\": 0}").is_none());
+        assert!(parse_instance_info("{\"pid\": 1, \"port\": 18080, \"thua\": true}").is_some());
+    }
+
+    // P3-4: đọc info khi chưa có file -> None ngay (không chờ).
+    #[test]
+    fn read_instance_info_with_retry_missing_returns_none() {
+        let guard = TempDirGuard::new("instance-info-missing");
+        assert!(read_instance_info_with_retry(&guard.0, 1, 0).is_none());
+    }
+
+    // P3-4: URL focus của bản đầu tiên.
+    #[test]
+    fn focus_url_format() {
+        assert_eq!(focus_url(18080), "http://127.0.0.1:18080/__mac/focus");
+    }
+
+    // P3-4: post_focus gửi đúng "POST /__mac/focus" tới loopback.
+    #[test]
+    fn post_focus_sends_post_to_focus_path() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind listener test");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).expect("read request");
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        post_focus(port).expect("post_focus phải thành công");
+        let request = handle.join().expect("server thread");
+        assert!(
+            request.starts_with("POST /__mac/focus HTTP/1.1\r\n"),
+            "request phải là POST /__mac/focus, nhận được: {request:?}"
+        );
+        assert!(request.contains(&format!("Host: 127.0.0.1:{port}")));
+    }
+
+    // P3-4: ánh xạ id menu/tray -> hành động.
+    #[test]
+    fn menu_action_for_maps_known_ids() {
+        assert_eq!(menu_action_for("mac-find"), Some(MenuAction::Find));
+        assert_eq!(
+            menu_action_for("tray-show"),
+            Some(MenuAction::ShowMainWindow)
+        );
+        assert_eq!(menu_action_for("tray-quit"), Some(MenuAction::Quit));
+        assert_eq!(menu_action_for("mac-quit"), None);
+        assert_eq!(menu_action_for(""), None);
+    }
+
+    // P3-4: giải mã PNG icon tray (AppIcon.png thật: 1024x1024 RGBA).
+    #[test]
+    fn decode_png_rgba_decodes_app_icon() {
+        let bytes = include_bytes!("../../deploy/macos/AppIcon.png");
+        let (rgba, width, height) =
+            decode_png_rgba(bytes).expect("AppIcon.png phải giải mã được thành RGBA");
+        assert_eq!((width, height), (1024, 1024));
+        assert_eq!(rgba.len(), 1024 * 1024 * 4);
+        assert!(decode_png_rgba(b"khong phai png").is_none());
+        assert!(decode_png_rgba(&[]).is_none());
     }
 }
