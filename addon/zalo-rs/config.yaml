@@ -49,6 +49,9 @@ options:
   save_photos: false
   p2p: "auto"
   p2p_hosts: ""
+  incoming_init_backups: 3
+  incoming_no_platform: false
+  incoming_gcc_off: false
 schema:
   # TOKEN GITHUB chỉ đọc kho zalo-rs (bắt buộc, tối thiểu 20 ký tự; để trống thì Supervisor KHÔNG cho khởi động).
   # Lần chạy đầu add-on dùng token để tải từ kho riêng (image loader công khai nhưng KHÔNG chứa mã).
@@ -75,3 +78,6 @@ schema:
   save_photos: bool
   p2p: list(auto|1|0)
   p2p_hosts: str?
+  incoming_init_backups: int(0,3)?
+  incoming_no_platform: bool
+  incoming_gcc_off: bool

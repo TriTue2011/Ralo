@@ -60,6 +60,9 @@ Khởi chạy máy chủ HTTP bằng `zalo-rs serve`. Cần cung cấp `ZALO_PC_
 | `ZALO_PC_HTTPS_REDIRECT` | bật khi HTTPS bật | Điều hướng HTML trực tiếp qua HTTP từ LAN nhận `308` sang HTTPS cùng host, cổng, đường dẫn và query; đặt `0` để tắt chuyển hướng |
 | `ZALO_PC_TLS_NAMES` | rỗng | Tên máy/IP thêm vào chứng chỉ tự ký khi sinh lần đầu, cách nhau bằng dấu phẩy |
 | `ZALO_PC_UDP_PORT` | `0` | Cổng UDP media (`0` = ephemeral) |
+| `ZALO_PC_INCOMING_INIT_BACKUPS` | `3` | Số backup relay tối đa được init sớm cho cuộc gọi đến (chính + tối đa 3; `0` = chỉ init relay chính) |
+| `ZALO_PC_INCOMING_NO_PLATFORM` | tắt | Thử nghiệm A/B: đặt `1` để bỏ khóa `platform` khỏi thân trả lời 11303; mặc định giữ `platform:2` |
+| `ZALO_PC_INCOMING_GCC_OFF` | tắt | Thử nghiệm A/B: đặt `1` để gửi `gccMode=0`, `gccAudio=0`, `gccSVLR=0` |
 | `ZALO_PC_DATA_DIR` | `./data` | Thư mục lưu phiên, cơ sở dữ liệu và cấu hình |
 | `ZALO_PC_VERSION` | phiên bản crate | Nhãn phiên bản trả về ở `/api/status` |
 | `ZALO_PC_APP_SESSION_HOURS` | `8` | Thời hạn phiên ứng dụng (giờ) |

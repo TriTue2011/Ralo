@@ -27,6 +27,12 @@ impl Default for UdpConfig {
     fn default()->Self {Self {port:0,dead_media:Duration::from_secs(8),setup_retries:3,incoming_init_backups:std::env::var("ZALO_PC_INCOMING_INIT_BACKUPS").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(3).min(3),mic_agc:true,mic_agc_max_db:18.0,echo_delay:(300,750),echo_ratio:2.0,source_root:None,
         allow_loopback:false,#[cfg(test)] allow_loopback_relays:false,#[cfg(test)] ping_interval:Duration::from_millis(100),#[cfg(test)] connected_ping_interval:Duration::from_secs(1),#[cfg(test)] probe_delay:Duration::from_millis(200),#[cfg(test)] voice_hold:Duration::from_millis(250)}}
 }
+/// Số relay được init sớm cho cuộc gọi đến: chính + tối đa `incoming_init_backups` backup (P0-1/P0-5, port từ nhánh cứu).
+/// Caller hoặc `init_all_relays` thì init hết. Chặn trên theo số relay thực có.
+fn incoming_init_count(relays:usize,init_all_relays:bool,caller:bool,incoming_init_backups:usize)->usize {
+    if init_all_relays || caller { relays } else { (1+incoming_init_backups).min(relays) }
+}
+
 impl UdpConfig {
     fn allow_source_loopback(&self)->bool {self.allow_loopback}
     fn allow_relay_loopback(&self)->bool {#[cfg(test)] {self.allow_loopback || self.allow_loopback_relays} #[cfg(not(test))] {false}}
@@ -912,7 +918,7 @@ impl Worker {
         let Some(relay)=self.video_relay else{return;};self.follow(relay);if relay!=self.selected{return;}
         for frame in frames {
             self.first=true;self.valid_audio=true;
-            if !self.first_packet{self.first_packet=true;let _=self.events.send(MediaEvent::FirstPhonePacket);}
+            if !self.first_packet{self.first_packet=true;self.shared.phone_received.store(true,Ordering::Release);let _=self.events.send(MediaEvent::FirstPhonePacket);}
             if !self.video_on{self.video_on=true;let _=self.events.send(MediaEvent::PeerVideo {enabled:true});}
             if !self.video_decoder.frame(frame){self.video.need_key=true;}
         }
@@ -1206,7 +1212,7 @@ impl Worker {
             if self.shared.flush.swap(false,Ordering::AcqRel){while self.pcm.try_recv().is_ok(){}voice_until=None;}
             if init_at.is_none() && self.shared.init.load(Ordering::Acquire) {
                 init_at=Some(now);
-                let count=if self.options.init_all_relays || self.role==CallRole::Caller{self.relays.len()}else{(1+self.config.incoming_init_backups).min(self.relays.len())};
+                let count=incoming_init_count(self.relays.len(),self.options.init_all_relays,self.role==CallRole::Caller,self.config.incoming_init_backups);
                 for i in 0..count {
                     for seq in 0..20 {
                         if self.send(&wire::probe(seq,start.elapsed().as_millis() as u32),self.relays[i].rtp) {
@@ -1220,7 +1226,7 @@ impl Worker {
                 }
             }
             if !setup && init_at.is_some_and(|at|at.elapsed()>=self.config.probe_delay()) {
-                setup=true;let count=if self.options.init_all_relays || self.role==CallRole::Caller{self.relays.len()}else{(1+self.config.incoming_init_backups).min(self.relays.len())};
+                setup=true;let count=incoming_init_count(self.relays.len(),self.options.init_all_relays,self.role==CallRole::Caller,self.config.incoming_init_backups);
                 for i in 0..count {self.init_relay(i,wire::role_command(self.role));}
                 self.shared.initial_init.send_replace(true);
             }

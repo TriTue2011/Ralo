@@ -64,6 +64,9 @@ Hai tuỳ chọn đầu dành cho trình nạp kho riêng (`github_token`, `app_
 | `save_photos` | `ZALO_PC_SAVE_PHOTOS` | `false` (`0`) | Tự động tải và lưu ảnh nhận được (mặc định chỉ tự tải tệp đính kèm). |
 | `p2p` | `ZALO_PC_P2P` | `"auto"` | Chế độ P2P media (`auto` = mặc định hệ thống, `1` = bật, `0` = tắt). |
 | `p2p_hosts` | `ZALO_PC_P2P_HOSTS` | `""` | Danh sách địa chỉ IPv4 ứng viên P2P cách nhau bởi dấu phẩy. |
+| `incoming_init_backups` | `ZALO_PC_INCOMING_INIT_BACKUPS` | `3` | Số backup relay tối đa được init sớm cho cuộc gọi đến (chính + tối đa 3; `0` = chỉ init relay chính). |
+| `incoming_no_platform` | `ZALO_PC_INCOMING_NO_PLATFORM` | `false` (`0`) | Thử nghiệm A/B: bỏ khóa `platform` khỏi thân trả lời 11303 (`true` sẽ đặt `ZALO_PC_INCOMING_NO_PLATFORM=1`); mặc định giữ `platform:2`. |
+| `incoming_gcc_off` | `ZALO_PC_INCOMING_GCC_OFF` | `false` (`0`) | Thử nghiệm A/B: gửi `gccMode=0`, `gccAudio=0`, `gccSVLR=0` khi đường tắc nghẽn không tương thích (`true` sẽ đặt `ZALO_PC_INCOMING_GCC_OFF=1`). |
 
 ## 3. Chế độ không giao diện web (`ui: false`)
 
