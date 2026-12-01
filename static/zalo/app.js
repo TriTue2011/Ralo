@@ -74,6 +74,7 @@ const ICONS = {
   fit: '<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M8 9.5h8v5H8z"/>',
   swap: '<path d="M7 7h11l-3-3M17 17H6l3 3"/>',
   chev_down: '<path d="m7 10 5 5 5-5"/>',
+  flag: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" x2="4" y1="22" y2="15"/>',
 };
 function svg(name) {
   const s = document.createElementNS(NS, "svg");
@@ -5397,6 +5398,150 @@ async function doForward(list, conv, dlg) {
   dlg.remove(); if (S.sel) exitSelect();
   toast(ok ? "Đã chuyển tiếp " + ok + " tin tới " + convName(conv) + (err ? " (một số lỗi: " + err + ")" : "") : "Lỗi chuyển tiếp: " + err, ok ? 2500 : 5000);
 }
+// ---- bao-cao-vi-pham (P1-4) BEGIN ----
+// Dung API send_report DA CO (POST /api/svc/send_report, src/rest/svc_native.rs),
+// KHONG tao route moi, KHONG goi thang endpoint abuse-v2 cua Zalo tu webui.
+// Luong 3 buoc: (1) chon ly do -> (2) xem lai -> (3) xac nhan.
+// Mac dinh BAT che do thu (mock): chi xem truoc payload, KHONG goi mang,
+// KHONG gui gi len he thong kiem duyet that. Muon gui that phai tat mock
+// roi bam xac nhan o buoc 3.
+const REPORT_REASONS = [
+  { code: 0, label: "Khác — cần ghi rõ nội dung bên dưới" },
+  { code: 1, label: "Lý do 1" },
+  { code: 2, label: "Lý do 2" },
+  { code: 3, label: "Lý do 3" },
+  { code: 4, label: "Lý do 4" },
+  { code: 5, label: "Lý do 5" },
+  { code: 6, label: "Lý do 6" },
+  { code: 7, label: "Lý do 7" },
+  { code: 8, label: "Lý do 8" },
+  { code: 9, label: "Lý do 9" },
+  { code: 10, label: "Lý do 10" },
+];
+function reportReasonLabel(code) {
+  const r = REPORT_REASONS.find((x) => x.code === code);
+  return r ? r.label : ("Lý do " + code);
+}
+// Thuan: kiem tra dau vao. Tra "" khi hop le, nguoc lai tra thong bao loi.
+// Server cung kiem tra lai (thieu reason, reason ngoai 0..=10, reason=0 ma
+// thieu content deu 400) — UI chi chan som de khoi goi mang vo ich.
+function reportValidate(reason, content) {
+  if (!Number.isInteger(reason) || reason < 0 || reason > 10) return "Lý do phải trong khoảng 0–10.";
+  if (reason === 0 && !String(content || "").trim()) return "Lý do “Khác” cần ghi rõ nội dung.";
+  return "";
+}
+// Thuan: body gui dung POST /api/svc/send_report.
+// thread_id + type bat buoc; reason la so nguyen 0..=10; content chi gui
+// khi co chu (server mac dinh "" va tu suy obj_id theo loai thread).
+function reportPayload(threadId, type, reason, content) {
+  const body = { thread_id: String(threadId), type: type === "group" ? "group" : "user", reason: reason };
+  const c = String(content || "");
+  if (c.trim()) body.content = c;
+  return body;
+}
+function openReportDialog() {
+  if (!S.cur) { toast("Mở một cuộc trò chuyện trước đã.", 3000); return; }
+  const old = document.getElementById("report-dlg");
+  if (old) old.remove();
+  const cur = S.cur;
+  const targetName = displayName(cur) || String(cur.id || "");
+  const type = typeParam();
+  const st = { step: 1, reason: 0, content: "", mock: true, sending: false };
+  const err = h("div", { class: "report-err", id: "report-error" });
+  const bodyBox = h("div", { class: "report-body" });
+  const actions = h("div", { class: "wp-actions" });
+  const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); close(); } };
+  const close = () => { document.removeEventListener("keydown", onKey); dlg.remove(); };
+  const dlg = h("div", { class: "fwd-dlg report-dlg", id: "report-dlg", role: "dialog", "aria-modal": "true", "aria-label": "Báo cáo vi phạm" },
+    h("div", { class: "fwd-box" },
+      h("div", { class: "fwd-t" }, "Báo cáo vi phạm"),
+      h("div", { class: "row-sub" }, (type === "group" ? "Nhóm: " : "Cá nhân: ") + targetName),
+      bodyBox, err, actions));
+  const payload = () => reportPayload(cur.id, type, st.reason, st.content);
+  const render = () => {
+    err.textContent = "";
+    put(bodyBox);
+    put(actions);
+    if (st.step === 1) {
+      const sel = h("select", { id: "report-reason", "aria-label": "Lý do báo cáo" },
+        REPORT_REASONS.map((r) => h("option", { value: String(r.code), selected: r.code === st.reason ? true : null }, r.code + " — " + r.label)));
+      sel.addEventListener("change", () => { st.reason = parseInt(sel.value, 10); });
+      const ta = h("textarea", { id: "report-content", rows: "3", placeholder: "Nội dung bổ sung — bắt buộc khi chọn “Khác”", "aria-label": "Nội dung bổ sung" }, st.content);
+      ta.addEventListener("input", () => { st.content = ta.value; });
+      const mock = h("input", { type: "checkbox", id: "report-mock", checked: st.mock ? true : null });
+      mock.addEventListener("change", () => { st.mock = !!mock.checked; });
+      put(bodyBox,
+        h("p", { class: "report-warn" }, "Báo cáo được gửi tới hệ thống kiểm duyệt của Zalo. Đây không phải thao tác nhẹ — chỉ báo cáo khi thật sự vi phạm."),
+        h("label", { class: "fld" }, h("span", {}, "Lý do"), sel),
+        h("p", { class: "report-note" }, "Mã lý do (0–10) được gửi nguyên văn tới hệ thống kiểm duyệt. Chưa có bảng tên lý do chính thức trong kho — ghi rõ nội dung bổ sung để kiểm duyệt hiểu."),
+        h("label", { class: "fld" }, h("span", {}, "Nội dung bổ sung"), ta),
+        h("label", { class: "fld-check" }, mock, h("span", {}, " Chế độ thử (mock) — chỉ xem trước, không gửi thật")),
+        h("p", { class: "report-note" }, "Mặc định bật: bấm qua các bước sẽ KHÔNG gửi gì lên Zalo. Muốn gửi thật thì tắt chế độ thử rồi xác nhận ở bước 3."));
+      put(actions,
+        h("button", { type: "button", class: "btn", onclick: close }, "Hủy"),
+        h("button", { type: "button", class: "btn primary", onclick: () => {
+          const e = reportValidate(st.reason, st.content);
+          if (e) { err.textContent = e; return; }
+          st.step = 2; render();
+        } }, "Tiếp tục →"));
+      sel.focus();
+    } else if (st.step === 2) {
+      const p = payload();
+      put(bodyBox,
+        h("p", { class: "report-note" }, "Xem lại trước khi xác nhận. " + (st.mock ? "Đang ở chế độ thử — sẽ KHÔNG gửi lên Zalo." : "Đang ở chế độ gửi thật.")),
+        h("dl", { class: "kv" },
+          h("dt", {}, "Đối tượng"), h("dd", {}, targetName),
+          h("dt", {}, "Loại"), h("dd", {}, type === "group" ? "Nhóm" : "Cá nhân"),
+          h("dt", {}, "Thread ID"), h("dd", { class: "mono" }, String(cur.id)),
+          h("dt", {}, "Lý do"), h("dd", {}, st.reason + " — " + reportReasonLabel(st.reason)),
+          h("dt", {}, "Nội dung"), h("dd", {}, st.content.trim() ? st.content : "—"),
+          h("dt", {}, "Chế độ"), h("dd", {}, st.mock ? "Thử (mock)" : "Gửi thật")),
+        h("p", { class: "report-note" }, "Payload sẽ gửi tới POST /api/svc/send_report:"),
+        h("pre", { class: "report-payload mono" }, JSON.stringify(p, null, 2)));
+      put(actions,
+        h("button", { type: "button", class: "btn", onclick: () => { st.step = 1; render(); } }, "← Quay lại"),
+        h("button", { type: "button", class: "btn primary", onclick: () => { st.step = 3; render(); } }, "Tiếp tục →"));
+    } else {
+      put(bodyBox,
+        h("p", { class: "report-warn" }, st.mock
+          ? "Chế độ thử: bấm “Chạy thử” chỉ mô phỏng — không gọi mạng, không gửi gì lên Zalo."
+          : "Bạn sắp gửi báo cáo vi phạm tới hệ thống kiểm duyệt Zalo đối với “" + targetName + "”. Hành động này không thể hoàn tác."));
+      const goBtn = h("button", { type: "button", class: st.mock ? "btn primary" : "btn danger", onclick: async () => {
+        if (st.sending) return;
+        if (st.mock) {
+          put(bodyBox,
+            h("p", {}, "Chạy thử xong (mock): đã xem trước đầy đủ, chưa gửi gì lên Zalo."),
+            h("pre", { class: "report-payload mono" }, JSON.stringify(payload(), null, 2)));
+          put(actions, h("button", { type: "button", class: "btn primary", onclick: close }, "Đóng"));
+          toast("Chạy thử báo cáo xong (mock) — chưa gửi gì.", 3000);
+          return;
+        }
+        st.sending = true;
+        goBtn.disabled = true;
+        err.textContent = "";
+        let r;
+        try {
+          r = await api("/api/svc/send_report", "POST", payload());
+        } catch (e) {
+          err.textContent = "Gửi báo cáo lỗi: " + ((e && e.message) || "lỗi mạng");
+          st.sending = false; goBtn.disabled = false;
+          return;
+        }
+        st.sending = false; goBtn.disabled = false;
+        if (r && r.error) { err.textContent = "Gửi báo cáo lỗi: " + r.error; return; }
+        close();
+        toast("Đã gửi báo cáo vi phạm.");
+      } }, st.mock ? "Chạy thử (mock)" : "Gửi báo cáo");
+      put(actions,
+        h("button", { type: "button", class: "btn", onclick: () => { st.step = 2; render(); } }, "← Quay lại"),
+        goBtn);
+    }
+  };
+  document.addEventListener("keydown", onKey);
+  document.body.append(dlg);
+  render();
+}
+// ---- bao-cao-vi-pham (P1-4) END ----
 function msgActions(m) {
   const b = [];
   if (canReact(m)) b.push(h("button", { class: "mact mact-rx", type: "button", "data-pop": "1", "aria-label": "Thả cảm xúc", title: "Thả cảm xúc", onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); closePop(); const el = h("div", { class: "pop rxpop", role: "menu" }, reactionBarFor(m, closePop)); document.body.append(el); popEl = el;
@@ -10891,6 +11036,7 @@ if ($("btn-scroll-bottom")) $("btn-scroll-bottom").addEventListener("click", () 
 document.addEventListener("visibilitychange", onVisibilityOrFocus);
 window.addEventListener("focus", onVisibilityOrFocus);
 $("btn-info").addEventListener("click", () => { if (root.dataset.bp === "phone") { S.infoPage = !S.infoPage; syncInfo(); return; } S.info = !S.info; syncInfo(); });
+$("btn-report").addEventListener("click", () => openReportDialog());
 $("btn-thread-svc").addEventListener("click", () => toggleChatSvcPanel());
 $("btn-send").addEventListener("click", sendText); $("btn-like").addEventListener("click", () => sendRaw("👍"));
 $("btn-attach").addEventListener("click", () => $("file-in").click()); $("btn-img").addEventListener("click", () => $("img-in").click());
