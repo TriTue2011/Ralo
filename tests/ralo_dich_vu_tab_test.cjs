@@ -2,7 +2,8 @@
 // 1. HTML (static/zalo/index.html): không còn chuỗi cứng "Dịch vụ (96)" hay "96 dịch vụ", có #svc-title.
 // 2. Dữ liệu (src/rest/svc_kiem_chung.json): đủ 325 khoá khớp svc_actions.txt và svc_catalog.json, đúng số lượng 8 nhóm trạng thái (40 da_kiem_chung, 24 noi_san, 53 moi_lam, 70 chua_kiem_chung, 124 co_tac_dung_chua_kiem, 3 manual, 6 zalo_404_bo, 5 loi_*), svc_catalog.json còn 3 manual.
 // 3. Rust (src/rest/info_api.rs): nạp svc_kiem_chung.json, giữ hợp đồng supported == 9, xuất kiem_chung, kiem_chung_meta, 8 bộ đếm kiem_chung_counts (manual == 3, moi_lam == 53), service_fields và 18 nhóm.
-// 4. app.js thật trong VM — Phân nhóm mục đích & ẩn/hiện dịch vụ 404 (#svc-show-dead), kiểm tra 24 noi_san, 53 moi_lam, 3 manual ("đang làm").
+// 4. app.js thật trong VM — Phân nhóm mục đích & ẩn/hiện dịch vụ 404 (#svc-show-dead), kiểm tra 24 noi_san, 53 moi_lam, 3 manual ("đang làm"); mặc định ẩn thêm 196 dịch vụ nâng cao (doanh_nghiep + có tác dụng) -> 123 thẻ .svc.
+// 10. app.js thật trong VM — Chế độ Nâng cao (#svc-advanced): mặc định ẩn 196 dịch vụ nâng cao, bật lên hiện đủ 319 (325 khi bật cả #svc-show-dead).
 // 5. app.js thật trong VM — Tiêu đề nhóm thu gọn được (.svc-grp-head), bộ đếm đã kiểm chứng & thứ tự xếp hạng trạng thái.
 // 6. app.js thật trong VM — Tìm kiếm không dấu & xác nhận uiConfirm (.warn-btn) trước khi POST dịch vụ có tác dụng.
 // 7. app.js thật trong VM — Lối tắt "Dịch vụ khác…" từ Thông tin nhóm (renderInfo -> [data-svc-shortcut="info"]).
@@ -687,7 +688,7 @@ test("3. RUST: info_api.rs nạp svc_kiem_chung.json, giữ supported == 9, xu�
   assert.match(infoApiRs, /catalog\["counts"\]\["kiem_chung_counts"\]\["moi_lam"\]\.as_u64\(\),\s*Some\(53_u64\)/);
 });
 
-test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6 zalo_404_bo, đủ 8 trạng thái (24 noi_san, 53 moi_lam, 3 manual) và bật #svc-show-dead hiện đủ 325", async () => {
+test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6 zalo_404_bo + 196 nâng cao -> 123 thẻ, đủ 8 trạng thái (24 noi_san, 53 moi_lam, 3 manual) và bật #svc-show-dead hiện 129", async () => {
   let overrides = {};
   const { hooks, byId, svcRailBtn } = createServicesAppVm(() => buildCatalogResponse(overrides));
 
@@ -702,7 +703,7 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
   }
   assert.equal(hooks.S.svcShowDead, false);
 
-  // Mặc định ẩn 6 zalo_404_bo -> 319 dịch vụ hoạt động
+  // Mặc định ẩn 6 zalo_404_bo + 196 nâng cao (doanh_nghiep / có tác dụng) -> 123 dịch vụ thường
   assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (319)");
   assert.equal(svcRailBtn.getAttribute("title"), "319 / 325 dịch vụ");
   assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (319/325)");
@@ -717,10 +718,11 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
   assert.ok(subText.includes("124 có tác dụng – chưa kiểm"), subText);
   assert.ok(subText.includes("5 lỗi"), subText);
   assert.ok(subText.includes("ẩn 6 không dùng được"), subText);
+  assert.ok(subText.includes("ẩn 196 nâng cao"), subText);
 
   const svcPage = byId.get("svc-page");
   const cards = svcPage.querySelectorAll(".svc");
-  assert.equal(cards.length, 319, "Mặc định chỉ ẩn 6 zalo_404_bo, còn 319 thẻ .svc");
+  assert.equal(cards.length, 123, "Mặc định ẩn 6 zalo_404_bo + 196 nâng cao, còn 123 thẻ .svc");
 
   let countDa = 0;
   let countChua = 0;
@@ -767,15 +769,15 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
       assert.fail(`data-kc không hợp lệ: ${kcKey}`);
     }
   }
-  assert.equal(countDa, 40);
-  assert.equal(countNoiSan, 24);
-  assert.equal(countMoiLam, 53);
-  assert.equal(countChua, 70);
-  assert.equal(countManual, 3);
-  assert.equal(countSide, 124);
+  assert.equal(countDa, 35);
+  assert.equal(countNoiSan, 3);
+  assert.equal(countMoiLam, 14);
+  assert.equal(countChua, 64);
+  assert.equal(countManual, 2);
+  assert.equal(countSide, 0);
   assert.equal(countLoi, 5);
 
-  // Tích #svc-show-dead để hiện cả 325 dịch vụ (bao gồm 6 zalo_404_bo)
+  // Tích #svc-show-dead để hiện 129 dịch vụ (123 + 6 zalo_404_bo; vẫn ẩn 196 nâng cao)
   const showDeadChk = byId.get("svc-show-dead");
   assert.ok(showDeadChk, "Phải có checkbox #svc-show-dead");
   showDeadChk.checked = true;
@@ -787,7 +789,7 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
   assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (325)");
 
   const cardsAll = svcPage.querySelectorAll(".svc");
-  assert.equal(cardsAll.length, 325);
+  assert.equal(cardsAll.length, 129);
   const deadCards = cardsAll.filter((c) => c.querySelector(".pill").getAttribute("data-kc") === "zalo_404_bo");
   assert.equal(deadCards.length, 6);
   for (const dc of deadCards) {
@@ -881,6 +883,14 @@ test("6. APP JS VM: Tìm kiếm không dấu ('binh chon' / 'get_my_profile') & 
   const vmEnv = createServicesAppVm(() => buildCatalogResponse(), { confirm: false });
   const { hooks, byId, confirmCalls, fetchCalls, setConfirm } = vmEnv;
   await hooks.renderServices();
+
+  // create_poll / change_group_name là dịch vụ có tác dụng -> cần bật Nâng cao mới tìm thấy
+  const advChk = byId.get("svc-advanced");
+  assert.ok(advChk, "Phải có checkbox #svc-advanced");
+  advChk.checked = true;
+  advChk.dispatchEvent({ type: "change" });
+  await flush();
+  assert.equal(hooks.S.svcAdvanced, true);
 
   const svcPage = byId.get("svc-page");
   const searchInput = svcPage.querySelector("[data-svcq]");
@@ -1331,4 +1341,76 @@ test("9. APP JS VM: 18 dịch vụ moi_lam mới, svcVerifyInfo, svcHasSideEffec
     assert.equal(svcCalls.length, 1, `${action} phải gọi thẳng POST /api/svc/${action}`);
     assert.equal(svcCalls[0].method, "POST");
   }
+});
+
+test("10. APP JS VM: Chế độ Nâng cao (#svc-advanced) ẩn mặc định 196 dịch vụ nâng cao, bật lên hiện đủ 319/325", async () => {
+  const { hooks, byId, svcRailBtn } = createServicesAppVm(() => buildCatalogResponse());
+
+  await hooks.renderServices();
+
+  assert.equal(hooks.S.svcAdvanced, false);
+  const advChk = byId.get("svc-advanced");
+  assert.ok(advChk, "Phải có checkbox #svc-advanced");
+  assert.equal(advChk.checked, false);
+
+  const svcPage = byId.get("svc-page");
+  const byAction = hooks.S.catalog.byAction;
+  const isAdvanced = (action) => {
+    const s = byAction.get(action);
+    if (!s) return false;
+    return hooks.svcPurposeGroup(s) === "doanh_nghiep" || hooks.svcHasSideEffect(s);
+  };
+  const cardsOf = () => svcPage.querySelectorAll(".svc");
+
+  // Mặc định: 123 thẻ, không thẻ nào thuộc nhóm nâng cao
+  let cards = cardsOf();
+  assert.equal(cards.length, 123);
+  let nAdvancedShown = 0;
+  let nBusinessShown = 0;
+  for (const c of cards) {
+    const a = c.getAttribute("data-svc-action");
+    if (isAdvanced(a)) nAdvancedShown++;
+    const s = byAction.get(a);
+    if (s && hooks.svcPurposeGroup(s) === "doanh_nghiep") nBusinessShown++;
+  }
+  assert.equal(nAdvancedShown, 0, "Mặc định không hiện dịch vụ nâng cao");
+  assert.equal(nBusinessShown, 0, "Mặc định không hiện nhóm Doanh nghiệp & ngân hàng");
+  assert.ok(byId.get("svc-sub").textContent.includes("ẩn 196 nâng cao"));
+
+  // Bật Nâng cao: hiện đủ 319 dịch vụ hoạt động (vẫn ẩn 6 zalo_404_bo)
+  advChk.checked = true;
+  advChk.dispatchEvent({ type: "change" });
+  await flush();
+  assert.equal(hooks.S.svcAdvanced, true);
+  cards = cardsOf();
+  assert.equal(cards.length, 319);
+  nAdvancedShown = 0;
+  nBusinessShown = 0;
+  for (const c of cards) {
+    const a = c.getAttribute("data-svc-action");
+    if (isAdvanced(a)) nAdvancedShown++;
+    const s = byAction.get(a);
+    if (s && hooks.svcPurposeGroup(s) === "doanh_nghiep") nBusinessShown++;
+  }
+  assert.equal(nAdvancedShown, 196);
+  assert.equal(nBusinessShown, 30);
+  assert.ok(!byId.get("svc-sub").textContent.includes("nâng cao"));
+
+  // Tắt lại: về 123 thẻ
+  advChk.checked = false;
+  advChk.dispatchEvent({ type: "change" });
+  await flush();
+  assert.equal(hooks.S.svcAdvanced, false);
+  assert.equal(cardsOf().length, 123);
+
+  // Bật cả Nâng cao + Hiện dịch vụ chưa dùng được: đủ 325
+  const showDeadChk = byId.get("svc-show-dead");
+  showDeadChk.checked = true;
+  showDeadChk.dispatchEvent({ type: "change" });
+  await flush();
+  advChk.checked = true;
+  advChk.dispatchEvent({ type: "change" });
+  await flush();
+  assert.equal(cardsOf().length, 325);
+  assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (325)");
 });

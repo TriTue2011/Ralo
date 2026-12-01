@@ -226,7 +226,7 @@ const S = {
   stickerUrls: new Map(), stickerSpriteMeta: new Map(), stickerCatLoaded: new Set(), stickerCatInflight: new Map(), stickerDetailInflight: new Map(), stickerDetailFetched: new Set(),
   calls: { active: null, calls: [] },
   macVideoWin: { open: false, callId: "", title: "", dockedCallId: "", ready: false, lastStateSig: "" },
-  catalog: null, svcGroup: "all", svcQ: "", svcOpen: null, svcShowDead: false, svcCollapsed: {}, svcContext: null,
+  catalog: null, svcGroup: "all", svcQ: "", svcOpen: null, svcShowDead: false, svcAdvanced: false, svcCollapsed: {}, svcContext: null,
   chatSvcOpen: false, chatSvcMode: "thread", chatSvcAction: null, chatSvcMsg: null, chatSvcQ: "", composerSvcAction: null,
   setSec: "account", pending: [], replyTo: null, mentions: [], recalled: new Set(), deleted: new Set(), removedThreads: new Set(), reacts: {}, sel: null, ringId: "",
   watchOpen: null, watchMsgs: {}, rec: null, qrT: null, qrClient: null, qrGen: 0, sound: true, me: { avatar: "" }, people: new Map(), profileUntil: new Map(),
@@ -8900,6 +8900,7 @@ async function renderServices() {
 
   const visiblePool = items.filter((s) => {
     if (!S.svcShowDead && s._kc.hiddenByDefault) return false;
+    if (!S.svcAdvanced && (s._pg === "doanh_nghiep" || svcHasSideEffect(s))) return false;
     if (ctx) {
       if (ctx.type === "group" && s.thread === "user") return false;
       if (ctx.type === "user" && s.thread === "group") return false;
@@ -8928,6 +8929,8 @@ async function renderServices() {
   );
   if (nLoi) subParts.push(nLoi + " lỗi");
   if (!S.svcShowDead && n404) subParts.push("ẩn " + n404 + " không dùng được");
+  const nAdvancedHidden = items.filter((s) => (S.svcShowDead || !s._kc.hiddenByDefault) && (s._pg === "doanh_nghiep" || svcHasSideEffect(s))).length;
+  if (!S.svcAdvanced && nAdvancedHidden) subParts.push("ẩn " + nAdvancedHidden + " nâng cao");
   if (ctx) subParts.push("lọc: " + ctx.name);
   else if (S.cur) subParts.push("đang chọn: " + displayName(S.cur));
   $("svc-sub").textContent = subParts.join(" · ");
@@ -8975,6 +8978,14 @@ async function renderServices() {
   });
   deadToggle.checked = !!S.svcShowDead;
 
+  const advToggle = h("input", {
+    type: "checkbox",
+    id: "svc-advanced",
+    checked: !!S.svcAdvanced,
+    onchange: (e) => { S.svcAdvanced = !!e.target.checked; renderServices(); },
+  });
+  advToggle.checked = !!S.svcAdvanced;
+
   const ctxBanner = ctx ? h("div", { class: "svc-ctx-banner" },
     h("span", {}, "Đang lọc cho " + (ctx.type === "group" ? "nhóm" : "người dùng") + ": ", h("strong", {}, ctx.name), " (", h("span", { class: "mono" }, ctx.id), ")"),
     h("button", { class: "btn sm", type: "button", onclick: () => { S.svcContext = null; S.svcGroup = "all"; renderServices(); } }, "Xem tất cả")
@@ -8983,7 +8994,8 @@ async function renderServices() {
     ctxBanner,
     h("div", { class: "svc-toolbar" },
       h("div", { class: "search", style: "flex:1;min-width:14rem" }, svg("search"), h("input", { type: "search", "data-svcq": "1", placeholder: "Tìm theo tên tiếng Việt hoặc khóa…", value: S.svcQ, "aria-label": "Tìm dịch vụ", oninput: (e) => { S.svcQ = e.target.value; renderServices(); } })),
-      h("label", { class: "svc-switch", for: "svc-show-dead" }, deadToggle, h("span", {}, "Hiện cả dịch vụ chưa dùng được" + (n404 ? " (" + n404 + ")" : "")))
+      h("label", { class: "svc-switch", for: "svc-show-dead" }, deadToggle, h("span", {}, "Hiện cả dịch vụ chưa dùng được" + (n404 ? " (" + n404 + ")" : ""))),
+      h("label", { class: "svc-switch", for: "svc-advanced" }, advToggle, h("span", {}, "Nâng cao" + (!S.svcAdvanced && nAdvancedHidden ? " (" + nAdvancedHidden + " ẩn)" : "")))
     ),
     h("div", { class: "chips", style: "margin-bottom:.75rem;max-width:48.75rem" }, chips.map((g) => h("button", { class: "chip", type: "button", "aria-pressed": String(S.svcGroup === g.id), onclick: () => { S.svcGroup = g.id; renderServices(); } }, g.label))),
     ...(groupNodes.length ? groupNodes : [h("p", { style: "color:var(--muted)" }, "Không có dịch vụ phù hợp.")])
