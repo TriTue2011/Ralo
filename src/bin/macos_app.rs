@@ -678,7 +678,7 @@ use tao::{
     window::{Window, WindowBuilder},
 };
 #[cfg(target_os = "macos")]
-use wry::WebViewBuilder;
+use wry::{NewWindowResponse, WebViewBuilder};
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
@@ -782,11 +782,11 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
                 false
             }
         })
-        .with_new_window_req_handler(move |url| {
+        .with_new_window_req_handler(move |url, _features| {
             if is_external_openable_url(&url, actual_port) {
                 open_external(&url);
             }
-            false
+            NewWindowResponse::Deny
         })
         .with_download_started_handler(move |url, path| {
             if !is_downloadable_url(&url, actual_port) {
@@ -1043,7 +1043,7 @@ fn build_video_window(
             trimmed.eq_ignore_ascii_case("about:blank")
                 || is_allowed_video_window_url(trimmed, child_port)
         })
-        .with_new_window_req_handler(|_| false)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_ipc_handler(move |req| {
             if !is_local_origin(&req.uri().to_string(), child_port) {
                 return;

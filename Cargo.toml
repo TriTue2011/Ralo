@@ -42,8 +42,8 @@ default = []
 macos-app = ["dep:tao", "dep:wry"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tao = { version = "0.31", optional = true }
-wry = { version = "0.47", optional = true }
+tao = { version = "0.37.3", optional = true }
+wry = { version = "0.57.4", optional = true }
 
 [[bin]]
 name = "zalo-rs"
