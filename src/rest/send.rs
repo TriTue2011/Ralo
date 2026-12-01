@@ -150,7 +150,7 @@ pub(super) async fn sendcontact(State(app):State<Arc<App>>,Path(id):Path<String>
             // Bản ghi tự gửi mang đúng dạng PC `_sendContact`: content {action: "recommened.user"
             // (đúng lỗi chính tả PC), description: JSON {qrCodeUrl}, params: userId, thumb, title}.
             let title=if name.is_empty(){contact_id}else{name};
-            let content=json!({"action":"recommened.user","description":serde_json::to_string(&json!({"qrCodeUrl":qr})).unwrap(),"params":contact_id,"thumb":avatar,"title":title});
+            let content=json!({"action":"recommened.user","description":json!({"qrCodeUrl":qr}).to_string(),"params":contact_id,"thumb":avatar,"title":title});
             match record_full(&receive,kind,&id,sent,"contact",title,"",recall_after,Some(content),&[]).await {
                 Ok(value)=>Json(value).into_response(),Err(e)=>e
             }

@@ -577,7 +577,7 @@ impl CallService {
             .iter()
             .map(|(k, (at, _))| json!({"key": k, "saved_at": now_ms.saturating_sub(at.elapsed().as_millis() as u64)}))
             .collect();
-        let _ = crate::storage::write_private_atomic(&self.dedup_path, &serde_json::to_vec(&entries).unwrap());
+        if let Ok(bytes) = serde_json::to_vec(&entries) { let _ = crate::storage::write_private_atomic(&self.dedup_path, &bytes); }
         None
     }
 
