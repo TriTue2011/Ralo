@@ -54,6 +54,6 @@
 
 ## Commit / push
 
-- **Commit:** `038cad006ad3d0972f346047dfbbf4b3a01ed705` ("RALO-TRIEN-KHAI-2-4: gui tin dai loi giua chung, tra ket qua tung phan, khong mat ban ghi doan da gui")
+- **Commit:** 2 commit trên nhánh nộp (xem `git log` nhánh `muse/muse8-tho-rust/RALO-TRIEN-KHAI-2-4`; mã đầy đủ trong tin báo GM).
 - **Nhánh nộp:** `muse/muse8-tho-rust/RALO-TRIEN-KHAI-2-4`, đẩy bằng `--receive-pack=/usr/local/bin/nha-muse-receive-pack`; kiểm chứng `git ls-remote` head trên server khớp commit local.
 - **Báo GM:** tin commit đầu tiên + tin done (trả lời tin chuyển phiếu `msg-20261202-gm-chuyen-2-4-muse8`), nhờ GM giao benbap115 soát.
