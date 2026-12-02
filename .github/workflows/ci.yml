@@ -61,3 +61,6 @@ jobs:
 
       - name: "Kiểm loader add-on (máy chủ GitHub giả — tải, token hỏng chạy bản lưu, không lộ token)"
         run: python3 tests/contract/kiem_loader.py
+
+      - name: "Kiểm cây không còn tệp .pyc được đưa vào nhánh"
+        run: python3 tests/contract/kiem_khong_pyc.py
