@@ -119,17 +119,23 @@ impl Chat {
     /// Gửi tin chữ, chia theo ngân sách 3.000 byte/tin của Zalo PC (P1-10): tin dài được gửi
     /// thành nhiều đoạn liên tiếp, mỗi đoạn ≤ 3000 byte, mention/style tính lại theo đoạn.
     /// Tin > 150.000 ký tự (UTF-16) thì lỗi trước khi gửi, không gửi đoạn nào.
-    pub async fn send_text(&self,kind:&str,id:&str,message:&str,ttl:u64,mentions:Vec<Value>,styles:Option<Value>)->Result<Vec<TextPart>,Error> {
-        if message.encode_utf16().count()>SEND_TEXT_MAX_CHARS{return Err(Error::Protocol("tin_vuot_150000_ky_tu"));}
+    /// RALO-TRIEN-KHAI-2-4: trả kết quả từng phần — đoạn đã tới Zalo vẫn nằm trong `sent`
+    /// khi đoạn sau lỗi, để handler lưu chúng rồi báo partial (retry chỉ gửi phần còn lại).
+    pub async fn send_text(&self,kind:&str,id:&str,message:&str,ttl:u64,mentions:Vec<Value>,styles:Option<Value>)->SendTextOutcome {
+        let chunks=split_text(message);
+        let total=chunks.len();
+        if message.encode_utf16().count()>SEND_TEXT_MAX_CHARS{return SendTextOutcome {sent:Vec::new(),error:Some(Error::Protocol("tin_vuot_150000_ky_tu")),total};}
         let mut out=Vec::new();
-        for chunk in split_text(message) {
+        for chunk in chunks {
             let end=chunk.start+chunk.text.encode_utf16().count();
             let chunk_mentions=mentions_for_range(&mentions,chunk.start,end);
             let chunk_styles=styles.as_ref().and_then(|s|s.as_array()).map(|a|Value::Array(styles_for_range(a,chunk.start,end))).filter(|v|!v.as_array().is_some_and(|a|a.is_empty()));
-            let sent=self.send_text_one(kind,id,&chunk.text,ttl,chunk_mentions.clone(),chunk_styles.clone()).await?;
-            out.push(TextPart {sent,text:chunk.text,mentions:chunk_mentions,styles:chunk_styles});
+            match self.send_text_one(kind,id,&chunk.text,ttl,chunk_mentions.clone(),chunk_styles.clone()).await {
+                Ok(sent)=>out.push(TextPart {sent,text:chunk.text,mentions:chunk_mentions,styles:chunk_styles}),
+                Err(e)=>return SendTextOutcome {sent:out,error:Some(e),total},
+            }
         }
-        Ok(out)
+        SendTextOutcome {sent:out,error:None,total}
     }
     async fn send_text_one(&self,kind:&str,id:&str,message:&str,ttl:u64,mentions:Vec<Value>,styles:Option<Value>)->Result<Sent,Error> {
         let client_id=new_client_id();
@@ -389,6 +395,26 @@ fn first_chunk(text: &str) -> String {
         u += ch.len_utf16();
     }
     text[..byte_cut].to_owned()
+}
+
+/// Kết quả gửi tin dài từng phần: các đoạn đã tới Zalo + lỗi đoạn dừng (nếu có) + tổng số đoạn.
+/// Đoạn đã gửi không mất khi đoạn sau lỗi — handler lưu chúng rồi báo partial để retry
+/// chỉ gửi phần còn lại, không gửi trùng (RALO-TRIEN-KHAI-2-4).
+#[derive(Debug)]
+pub struct SendTextOutcome {pub sent:Vec<TextPart>,pub error:Option<Error>,pub total:usize}
+
+/// Hậu tố chưa gửi của tin dài sau khi đã gửi `sent` đoạn: bắt đầu từ vị trí (UTF-16)
+/// của đoạn chưa gửi đầu tiên — retry gửi đúng phần còn lại, không gửi trùng đoạn đã tới Zalo.
+pub fn unsent_text(message:&str,sent:usize)->&str {
+    let chunks=split_text(message);
+    let Some(chunk)=chunks.get(sent)else{return "";};
+    let start=chunk.start;
+    let mut units=0usize;
+    for (i,ch) in message.char_indices() {
+        if units>=start{return &message[i..];}
+        units+=ch.len_utf16();
+    }
+    ""
 }
 
 /// Chia tin dài theo Zalo PC: mỗi đoạn ≤ 3000 byte, ngắt tại newline/dấu câu khi có;
@@ -742,13 +768,74 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
             Arc::new(crate::zalo::file_async::FileAsync::default()),
         );
-        let err = chat.send_text("user", "fake-peer", &"c".repeat(150001), 0, Vec::new(), None).await.unwrap_err();
+        let outcome = chat.send_text("user", "fake-peer", &"c".repeat(150001), 0, Vec::new(), None).await;
+        assert!(outcome.sent.is_empty());
+        let err = outcome.error.expect("tin quá dài phải lỗi");
         assert!(matches!(err, Error::Protocol(msg) if msg == "tin_vuot_150000_ky_tu"), "{err}");
         assert_eq!(hits.load(Ordering::Relaxed), 0);
         // Đúng 150.000 ký tự thì được gửi (máy giả trả "{}" nên decode lỗi — chỉ cần chứng minh đã chạm mạng).
-        let err = chat.send_text("user", "fake-peer", &"c".repeat(150000), 0, Vec::new(), None).await.unwrap_err();
-        assert!(!matches!(err, Error::Protocol(msg) if msg == "tin_vuot_150000_ky_tu"), "{err}");
+        let outcome = chat.send_text("user", "fake-peer", &"c".repeat(150000), 0, Vec::new(), None).await;
+        assert!(!matches!(outcome.error, Some(Error::Protocol(msg)) if msg == "tin_vuot_150000_ky_tu"), "{:?}", outcome.error);
+        assert!(outcome.error.is_some());
         assert!(hits.load(Ordering::Relaxed) > 0);
+    }
+
+    /// RALO-TRIEN-KHAI-2-4: đoạn 1 tới Zalo, đoạn 2 lỗi (503) → vẫn trả đoạn 1 kèm lỗi,
+    /// không mất bản ghi đoạn đã gửi; retry chỉ gửi phần còn lại (unsent_text).
+    #[tokio::test]
+    async fn send_text_returns_sent_parts_when_a_later_part_fails() {
+        use std::sync::atomic::AtomicUsize;
+        use axum::{Router, routing::any};
+        use axum::response::IntoResponse;
+        use crate::test_support::FakeZalo;
+        const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        let server = FakeZalo::spawn(Router::new().route(
+            "/{*path}",
+            any(move |req: axum::extract::Request| {
+                let hits_handler = hits_handler.clone();
+                async move {
+                    let n = hits_handler.fetch_add(1, Ordering::Relaxed);
+                    if n > 0 {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}").into_response();
+                    }
+                    let query = reqwest::Url::parse(&format!("http://fake.invalid{}", req.uri())).unwrap();
+                    let q: std::collections::HashMap<_, _> = query.query_pairs().into_owned().collect();
+                    let body = crate::zalo::crypto::postlogin(&json!({"data": q["params"]}), KEY).unwrap();
+                    let resp = json!({"msgId": format!("fake-msg-{}", body["clientId"])});
+                    axum::Json(json!({"error_code": 0, "data": crate::zalo::crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": resp})).unwrap()})).into_response()
+                }
+            }),
+        ))
+        .await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-device",
+            "uid": "fake-own",
+            "client": "pc"
+        }))
+        .unwrap();
+        let chat = Chat::new(
+            http,
+            endpoints,
+            session,
+            (24, 697),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(crate::zalo::file_async::FileAsync::default()),
+        );
+        let message = "a".repeat(3001);
+        let outcome = chat.send_text("user", "fake-peer", &message, 0, Vec::new(), None).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(outcome.total, 2);
+        assert_eq!(outcome.sent.len(), 1, "đoạn 1 đã tới Zalo phải được trả về, không được mất");
+        assert_eq!(outcome.sent[0].text.len(), 3000);
+        assert!(outcome.sent[0].sent.data["msgId"].as_str().is_some_and(|s| s.starts_with("fake-msg-")));
+        assert!(matches!(outcome.error, Some(Error::Status(503))), "lỗi đoạn 2: {:?}", outcome.error);
+        assert_eq!(super::unsent_text(&message, outcome.sent.len()), "a", "retry chỉ gửi đoạn 2");
     }
 }
 

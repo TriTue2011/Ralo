@@ -98,22 +98,29 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
     let ttl=match ttl(&body){Ok(0)=>receive.chat.conversation_ttl(&id).await,Ok(n)=>n,Err(e)=>return e};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
     let mentions=if kind=="group"{match chat::mentions(&message,&body["mentions"]){Ok(v)=>v,Err(e)=>return bad(e)}}else{Vec::new()};
     if message.encode_utf16().count()>chat::SEND_TEXT_MAX_CHARS{return bad("tin_vuot_150000_ky_tu");}
-    match receive.chat.send_text(kind,&id,&message,ttl,mentions,styles).await {
-        Ok(parts)=>{
-            // Tin dài chia nhiều đoạn: lưu từng đoạn vào kho (mỗi đoạn một mã tin riêng);
-            // trả về bản ghi của đoạn cuối + số đoạn khi > 1.
-            let total=parts.len();
-            let mut last:Option<Value>=None;
-            for part in parts {
-                match record_full(&receive,kind,&id,part.sent,"text",&part.text,"",recall_after,None,&part.mentions).await {
-                    Ok(value)=>{last=Some(value);},Err(e)=>return e,
-                }
-            }
-            match last {
-                Some(mut value)=>{value["ai_style"]=json!(ai_used);if total>1{value["parts"]=json!(total);}Json(value).into_response()},
-                None=>bad("message rong"),
-            }
-        },Err(e)=>upstream(e),
+    let outcome=receive.chat.send_text(kind,&id,&message,ttl,mentions,styles).await;
+    let total=outcome.total;
+    let sent_count=outcome.sent.len();
+    // Tin dài chia nhiều đoạn: lưu từng đoạn vào kho (mỗi đoạn một mã tin riêng);
+    // đoạn đã tới Zalo được lưu ngay cả khi đoạn sau lỗi (RALO-TRIEN-KHAI-2-4).
+    let mut saved:Vec<Value>=Vec::new();
+    let mut last:Option<Value>=None;
+    for part in outcome.sent {
+        match record_full(&receive,kind,&id,part.sent,"text",&part.text,"",recall_after,None,&part.mentions).await {
+            Ok(value)=>{saved.push(value["message"].clone());last=Some(value);},Err(e)=>return e,
+        }
+    }
+    match outcome.error {
+        None=>match last {
+            Some(mut value)=>{value["ai_style"]=json!(ai_used);if total>1{value["parts"]=json!(total);}Json(value).into_response()},
+            None=>bad("message rong"),
+        },
+        Some(e)=>if saved.is_empty() {upstream(e)} else {
+            // Đã gửi được một phần: trả lỗi kèm bản ghi các đoạn đã lưu + phần chưa gửi,
+            // để phía gọi retry chỉ gửi phần còn lại, không gửi trùng đoạn đã tới Zalo.
+            let status=if matches!(e,chat::Error::LoggedOut){StatusCode::UNAUTHORIZED}else{StatusCode::BAD_GATEWAY};
+            (status,Json(json!({"error":e.to_string(),"partial":true,"sent":saved,"sent_parts":sent_count,"parts":total,"remaining":chat::unsent_text(&message,sent_count),"ai_style":ai_used}))).into_response()
+        },
     }
 }
 pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,request:Request)->Response {

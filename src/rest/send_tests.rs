@@ -521,3 +521,63 @@ fn album_gui_di_giu_vi_tri_album_trong_ban_ghi_tu_gui() {
     assert_eq!(content["params"]["is_group_layout"],1);
     assert!(super::send::album_params_for_test(&json!({"width":640})).is_none(), "ảnh lẻ không có dấu album");
 }
+
+/// RALO-TRIEN-KHAI-2-4: tin dài 3001 ký tự, đoạn 1 tới Zalo, đoạn 2 lỗi MẠNG (máy giả cắt
+/// kết nối giữa chừng) → lịch sử vẫn có đoạn 1, API trả partial + phần còn lại; gửi lại
+/// phần còn lại thì chỉ gửi đoạn 2, không gửi trùng đoạn 1.
+#[tokio::test]
+async fn long_text_partial_network_failure_keeps_first_part_and_retry_sends_only_remainder(){
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    #[derive(Clone)]
+    struct Flaky { sends:Arc<AtomicUsize>, calls:Arc<Mutex<Vec<(String,Value)>>> }
+    async fn flaky(State(state):State<Flaky>,request:Request)->Response {
+        let path=request.uri().path().to_owned();
+        if path.ends_with("/conv/autodelete/getConvers"){return Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":{"convers":[]}})).unwrap()})).into_response();}
+        let query=reqwest::Url::parse(&format!("http://fake.invalid{}",request.uri())).unwrap();
+        let q:std::collections::HashMap<_,_>=query.query_pairs().into_owned().collect();
+        let encoded=if request.method()==Method::GET {q["params"].clone()}else{
+            let bytes=to_bytes(request.into_body(),1024*1024).await.unwrap();
+            let form=reqwest::Url::parse(&format!("http://fake.invalid/?{}",String::from_utf8(bytes.to_vec()).unwrap())).unwrap();
+            form.query_pairs().find(|(k,_)|k=="params").unwrap().1.into_owned()
+        };
+        let body=crypto::postlogin(&json!({"data":encoded}),KEY).unwrap();
+        state.calls.lock().unwrap().push((path.clone(),body.clone()));
+        // Lượt gửi thứ 2: cắt kết nối giữa chừng (thân trả về lỗi) → phía gửi thấy lỗi mạng, không phải lỗi Zalo.
+        if state.sends.fetch_add(1,Ordering::Relaxed)==1 {
+            let stream=futures_util::stream::once(async {Err::<axum::body::Bytes,std::io::Error>(std::io::Error::new(std::io::ErrorKind::ConnectionReset,"fake-reset"))});
+            return (StatusCode::OK,axum::body::Body::from_stream(stream)).into_response();
+        }
+        let response=json!({"msgId":format!("fake-msg-{}",body["clientId"])});
+        Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":response})).unwrap()})).into_response()
+    }
+    let state=Flaky {sends:Arc::new(AtomicUsize::new(0)),calls:Arc::new(Mutex::new(Vec::new()))};
+    let fake=FakeZalo::spawn(Router::new().fallback(flaky).with_state(state.clone())).await;
+    let root=Fixture::new();saved(&root);
+    let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(fake.addr));
+    let cookie=login_ok(&app).await;
+    let long="a".repeat(3001);
+    let (code,_,result)=send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":long}).to_string()).await;
+    assert_eq!(code,502,"lỗi mạng ở đoạn 2 phải trả 502: {result}");
+    assert_eq!(result["error"],"loi_ket_noi_zalo","{result}");
+    assert_eq!(result["partial"],true,"{result}");
+    assert_eq!(result["sent_parts"],1,"{result}");
+    assert_eq!(result["parts"],2,"{result}");
+    assert_eq!(result["remaining"],"a","retry chỉ gửi đoạn 2: {result}");
+    assert_eq!(result["sent"].as_array().unwrap().len(),1,"{result}");
+    assert_eq!(result["sent"][0]["text"].as_str().unwrap().len(),3000,"{result}");
+    // Lịch sử có đoạn 1 dù đoạn 2 lỗi.
+    let history=send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2;
+    let messages=history["messages"].as_array().unwrap();
+    assert_eq!(messages.len(),1,"lịch sử phải có đoạn 1: {history}");
+    assert_eq!(messages[0]["text"].as_str().unwrap().len(),3000);
+    // Retry đúng phần còn lại: chỉ 1 lượt gửi nữa, đoạn 1 không bị gửi trùng.
+    let (code,_,_)=send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":result["remaining"]}).to_string()).await;
+    assert_eq!(code,200);
+    let calls=state.calls.lock().unwrap();
+    let sends:Vec<_>=calls.iter().filter(|(p,_)|p.ends_with("/sms")).collect();
+    assert_eq!(sends.len(),3,"2 lượt lần đầu (1 OK + 1 lỗi mạng) + 1 lượt retry: {sends:?}");
+    assert_eq!(sends.iter().filter(|(_,b)|b["message"].as_str().unwrap().len()==3000).count(),1,"đoạn 1 chỉ gửi đúng 1 lần");
+    assert_eq!(sends[2].1["message"],"a");
+    let history=send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2;
+    assert_eq!(history["messages"].as_array().unwrap().len(),2,"sau retry lịch sử đủ 2 đoạn");
+}
