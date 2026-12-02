@@ -1741,7 +1741,10 @@ async fn moi_lam_all_14_group_call_services() {
         assert_eq!(body, &json!({"callId": 101, "groupId": "grp-1", "imei": "fake-device"}));
     }
 
-    // 2. request_group_call
+    // 2. request_group_call — schema PC {groupId,callId,typeRequest,data,partners} (cmd 12433)
+    // DEFAULT_CODEC o svc_native.rs la private (khong dung truc tiep duoc) — khoa dung
+    // chuoi mac dinh o day de test do neu mac dinh doi.
+    let default_codec = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]";
     assert_eq!(
         send(&app, "POST", "/api/svc/request_group_call", &cookie, "{}")
             .await
@@ -1754,6 +1757,7 @@ async fn moi_lam_all_14_group_call_services() {
             .0,
         400
     );
+    // video:true -> typeRequest 6 (PC makeCall: nhom+video=6), data mac dinh mang codec
     let r = send(
         &app,
         "POST",
@@ -1767,12 +1771,59 @@ async fn moi_lam_all_14_group_call_services() {
         let calls = vc.calls.lock().unwrap();
         let (_, path, body) = calls.last().unwrap();
         assert_eq!(path, "/api/voicecall/group/requestcall");
-        assert_eq!(body["groupId"], "grp-1");
-        assert_eq!(body["callId"], 102);
-        assert_eq!(body["memberIds"], json!(["u1", "u2"]));
-        assert_eq!(body["callType"], 3);
-        assert_eq!(body["imei"], "fake-device");
+        assert_eq!(
+            body,
+            &json!({"groupId": "grp-1", "callId": 102, "typeRequest": 6, "data": {"codec": default_codec}, "partners": ["u1", "u2"]})
+        );
     }
+    // khong video -> typeRequest 5 (PC makeCall: nhom+voice=5)
+    let r = send(
+        &app,
+        "POST",
+        "/api/svc/request_group_call",
+        &cookie,
+        r#"{"group_id":"grp-1","member_ids":["u1"],"call_id":103}"#,
+    )
+    .await;
+    assert_eq!(r.0, 200);
+    {
+        let calls = vc.calls.lock().unwrap();
+        let (_, path, body) = calls.last().unwrap();
+        assert_eq!(path, "/api/voicecall/group/requestcall");
+        assert_eq!(body["typeRequest"], 5);
+        assert_eq!(body["partners"], json!(["u1"]));
+        assert_eq!(body["data"], json!({"codec": default_codec}));
+    }
+    // type_request tuong minh thang video mac dinh; data caller truyen thang qua
+    let r = send(
+        &app,
+        "POST",
+        "/api/svc/request_group_call",
+        &cookie,
+        r#"{"group_id":"grp-1","member_ids":["u1"],"call_id":104,"video":true,"type_request":5,"data":{"codec":"custom","x":1}}"#,
+    )
+    .await;
+    assert_eq!(r.0, 200);
+    {
+        let calls = vc.calls.lock().unwrap();
+        let (_, path, body) = calls.last().unwrap();
+        assert_eq!(path, "/api/voicecall/group/requestcall");
+        assert_eq!(body["typeRequest"], 5);
+        assert_eq!(body["data"], json!({"codec": "custom", "x": 1}));
+    }
+    // type_request kieu 1-1 (1/3) bi tu choi o endpoint nhom
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/svc/request_group_call",
+            &cookie,
+            r#"{"group_id":"grp-1","member_ids":["u1"],"call_id":105,"type_request":3}"#,
+        )
+        .await
+        .0,
+        400
+    );
 
     // 3. send_request_group_call
     for bad in [
