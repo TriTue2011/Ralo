@@ -412,6 +412,8 @@ impl SyncCoordinator {
                 }
                 // B4: lưu cursor SAU ingress thành công (giống Poller::run); chỉ tăng khi batch mang
                 // trường cursor mới, lỗi lưu thì giữ con trỏ cũ — không tăng vượt event chưa xử lý.
+                // 2-15: sau khi lưu thành công, nạp lại từ store để bản sao cục bộ không tụt dưới
+                // giá trị poller vừa lưu (hai writer ghi cùng kênh).
                 let channel = ws_cursor_channel(&data);
                 let cursor = match channel { Channel::Msg => &mut msg_cursor, Channel::Ctrl => &mut ctrl_cursor };
                 let mut next = cursor.clone();
@@ -421,7 +423,7 @@ impl SyncCoordinator {
                     let saved = next.clone();
                     let own = uid.clone();
                     match tokio::task::spawn_blocking(move || store.save(channel, &own, &saved)).await {
-                        Ok(Ok(())) => *cursor = next,
+                        Ok(Ok(())) => *cursor = cursors.load(channel, &uid),
                         _ => ws_err.lock().unwrap().last_error = "khong_luu_duoc_cursor_ws".into(),
                     }
                 }

@@ -175,7 +175,9 @@ impl Poller {
                     if next!=self.cursor {
                         let store=cursors.clone();let saved=next.clone();let own=uid.clone();
                         match tokio::task::spawn_blocking(move ||store.save(channel,&own,&saved)).await {
-                            Ok(Ok(()))=>self.cursor=next,_=>result=Err(Error::Storage),
+                            // 2-15: nạp lại từ store sau khi lưu để bản sao cục bộ không tụt dưới
+                            // giá trị WS consumer vừa lưu (hai writer ghi cùng kênh).
+                            Ok(Ok(()))=>self.cursor=cursors.load(channel,&uid),_=>result=Err(Error::Storage),
                         }
                     }
                 }

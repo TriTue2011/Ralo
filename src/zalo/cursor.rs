@@ -18,6 +18,15 @@ impl Default for Cursor {
     fn default() -> Self { Self(json!({"lastActionId":"1","lastActionIdOther":"1","queues":{}})) }
 }
 
+/// Con trỏ đơn điệu: giá trị mới chỉ thay giá trị cũ khi lớn hơn (so dạng số khi parse được).
+/// Giá trị không parse được dạng số giữ hành vi cũ (ghi đè) để không đổi ngữ nghĩa các id lạ.
+fn moi_hon(cu: &Value, moi: &Value) -> bool {
+    match (text(cu).parse::<i64>(), text(moi).parse::<i64>()) {
+        (Ok(cu), Ok(moi)) => moi > cu,
+        _ => true,
+    }
+}
+
 impl Cursor {
     pub fn from_value(value: &Value) -> Self {
         let mut out = Self::default();
@@ -31,12 +40,27 @@ impl Cursor {
         if let Some(queues) = queues.as_object() {
             for (name, info) in queues {
                 if info.is_object() && info.get("lastId").is_some() {
+                    // 2-15: lastId của hàng đợi cũng đơn điệu — frame đến sau mang lastId cũ hơn
+                    // không được lùi mục đã lưu.
+                    if let Some(old) = self.0["queues"][name].get("lastId") {
+                        if !moi_hon(old, &info["lastId"]) { continue; }
+                    }
                     let mut entry = json!({"lastId":text(&info["lastId"])});
                     if let Some(ids) = info["ids"].as_array() { entry["ids"] = json!(ids.iter().take(10).map(text).collect::<Vec<_>>()); }
                     self.0["queues"][name] = entry;
                 }
             }
         }
+    }
+
+    /// Gộp con trỏ mới vào con trỏ hiện tại theo nguyên tắc đơn điệu từng trường
+    /// (chỉ lấy giá trị mới khi mới hơn, so dạng số khi parse được). Dùng ở
+    /// `CursorStore::save` để hai writer (WS/poll) ghi cùng kênh không làm lùi nhau.
+    pub fn merge_newer(&mut self, other: &Cursor) {
+        for key in ["lastActionId", "lastActionIdOther"] {
+            if moi_hon(&self.0[key], &other.0[key]) { self.0[key] = other.0[key].clone(); }
+        }
+        self.merge_queues(&other.0["queues"]);
     }
 
     pub fn update(&mut self, data: &Value) {
@@ -46,7 +70,9 @@ impl Cursor {
         }
         for key in ["lastActionId", "lastActionIdOther"] {
             let val = text(&data[key]);
-            if !val.is_empty() { self.0[key] = json!(val); }
+            // 2-15: chỉ tăng khi giá trị mới lớn hơn (so dạng số khi parse được);
+            // frame đến sau mang id cũ hơn không được lùi con trỏ.
+            if !val.is_empty() && moi_hon(&self.0[key], &json!(val)) { self.0[key] = json!(val); }
         }
         self.merge_queues(&data["queueStatus"]);
     }
@@ -83,7 +109,11 @@ impl CursorStore {
         let mut next = if !saved.is_empty() && saved != uid { json!({}) } else { data.clone() };
         next["uid"] = json!(uid);
         for name in ["msg", "ctrl"] { if !next[name].is_object() { next[name] = Cursor::default().0; } }
-        next[channel.name()] = cursor.0.clone();
+        // 2-15: lưu max(đã lưu, mới) từng trường, nguyên tử dưới mutex của store — writer
+        // đến sau mang giá trị cũ hơn (WS/poll lệch nhau) không được lùi con trỏ đã lưu.
+        let mut effective = Cursor::from_value(&next[channel.name()]);
+        effective.merge_newer(cursor);
+        next[channel.name()] = effective.0.clone();
         write_private_atomic(&self.path, &serde_json::to_vec_pretty(&next)?)?;
         *data = next;
         Ok(())
@@ -129,5 +159,70 @@ mod tests {
         assert_eq!(cursor.0["lastActionId"], "900");
         store.save(Channel::Msg, "222", &cursor).unwrap();
         assert_eq!(store.load(Channel::Ctrl, "222"), Cursor::default());
+    }
+
+    #[test]
+    fn update_khong_lui_khi_frame_mang_last_action_id_cu_hon() {
+        let mut cursor = Cursor::default();
+        cursor.update(&json!({"lastActionId": 120, "lastActionIdOther": 50}));
+        assert_eq!(cursor.0["lastActionId"], "120");
+        // Frame WS đến sau mang lastActionId cũ hơn: con trỏ không được lùi.
+        cursor.update(&json!({"lastActionId": 110}));
+        assert_eq!(cursor.0["lastActionId"], "120");
+        cursor.update(&json!({"lastActionIdOther": 40}));
+        assert_eq!(cursor.0["lastActionIdOther"], "50");
+        // Giá trị mới lớn hơn vẫn tăng bình thường.
+        cursor.update(&json!({"lastActionId": 130, "lastActionIdOther": 60}));
+        assert_eq!(cursor.0["lastActionId"], "130");
+        assert_eq!(cursor.0["lastActionIdOther"], "60");
+        // Giá trị không parse được dạng số giữ hành vi cũ (ghi đè).
+        cursor.update(&json!({"lastActionId": "recovered"}));
+        assert_eq!(cursor.0["lastActionId"], "recovered");
+        // Server chủ động reset vẫn có hiệu lực.
+        cursor.update(&json!({"resetLastActionId": 81}));
+        assert_eq!(cursor.0["lastActionId"], "81");
+        // Hàng đợi: lastId cũ hơn không lùi, lớn hơn thì tăng.
+        cursor.update(&json!({"queueStatus": {"q": {"lastId": 7, "ids": [7]}}}));
+        cursor.update(&json!({"queueStatus": {"q": {"lastId": 5, "ids": [5]}}}));
+        assert_eq!(cursor.0["queues"]["q"]["lastId"], "7");
+        cursor.update(&json!({"queueStatus": {"q": {"lastId": 9, "ids": [9]}}}));
+        assert_eq!(cursor.0["queues"]["q"]["lastId"], "9");
+    }
+
+    #[test]
+    fn hai_writer_lech_nhau_store_khong_lui() {
+        let root = Fixture::new();
+        let store = CursorStore::open(&root.0);
+        // Poll lưu Msg = 120 trước.
+        let mut poll_cursor = Cursor::default();
+        poll_cursor.update(&json!({"lastActionId": 120}));
+        store.save(Channel::Msg, "fake-own", &poll_cursor).unwrap();
+        assert_eq!(store.load(Channel::Msg, "fake-own").0["lastActionId"], "120");
+        // WS giữ bản sao cục bộ cũ (100), frame đến sau mang 110: lưu xong store vẫn 120.
+        let mut ws_cursor = Cursor::default();
+        ws_cursor.update(&json!({"lastActionId": 100}));
+        ws_cursor.update(&json!({"lastActionId": 110}));
+        store.save(Channel::Msg, "fake-own", &ws_cursor).unwrap();
+        assert_eq!(store.load(Channel::Msg, "fake-own").0["lastActionId"], "120");
+        // WS nhận frame mới hơn (130) thì store tăng lên 130.
+        ws_cursor.update(&json!({"lastActionId": 130}));
+        store.save(Channel::Msg, "fake-own", &ws_cursor).unwrap();
+        assert_eq!(store.load(Channel::Msg, "fake-own").0["lastActionId"], "130");
+        // Hai writer ghi đồng thời, lệch nhau: giá trị cuối vẫn là max.
+        let shared = std::sync::Arc::new(CursorStore::open(&root.0));
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let st = shared.clone();
+                s.spawn(move || {
+                    let mut c = Cursor::default();
+                    c.update(&json!({"lastActionId": 110 + i}));
+                    st.save(Channel::Msg, "fake-own", &c).unwrap();
+                    let mut d = Cursor::default();
+                    d.update(&json!({"lastActionId": 130}));
+                    st.save(Channel::Msg, "fake-own", &d).unwrap();
+                });
+            }
+        });
+        assert_eq!(shared.load(Channel::Msg, "fake-own").0["lastActionId"], "130");
     }
 }
