@@ -8472,6 +8472,7 @@ async function renderWatch() {
 // Tab Cloud chỉ HIỂN THỊ dung lượng + cấu hình qua backend Ralo (POST /api/svc/<action>).
 // Không gọi viewer key/khóa giải mã, không gọi upload URL, di trú, reset queue, không gọi thẳng route PC cũ.
 const CLOUD_SVC = ["get_usage_my_cloud", "get_cloud_info", "get_cloud_settings"];
+const CLOUD_MEDIA_SVC = ["get_conversation_media", "get_cloud_download_urls", "verify_cloud_media"];
 const CLOUD_SENSITIVE_KEY = /(viewer[_-]?key|enk|decrypt|password|passwd|token|secret|private[_-]?key|access[_-]?key)/i;
 function cloudFmtBytes(n) {
   n = Number(n);
@@ -8514,6 +8515,169 @@ function cloudSafeEntries(obj, depth) {
   return out;
 }
 const cloudUnwrap = (d) => (d && d.data && typeof d.data === "object" ? d.data : d);
+function cloudMediaList(d) {
+  // Trích mảng mục media từ nhiều dạng trả về của Zalo (data.items / items / data.list / data là mảng).
+  if (!d || typeof d !== "object") return [];
+  const cands = [d.items, d.data && d.data.items, d.data && d.data.list, d.data && d.data.media, d.data, d];
+  for (const c of cands) if (Array.isArray(c)) return c;
+  return [];
+}
+function cloudParseNoiseIds(v) {
+  // Nhận CSV "n1, n2" hoặc JSON array '["n1","n2"]' → mảng noiseId đã cắt khoảng trắng, bỏ mục rỗng.
+  const s = String(v == null ? "" : v).trim();
+  if (!s) return [];
+  if (s.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(s);
+      if (Array.isArray(parsed)) return parsed.map((x) => String(x)).map((x) => x.trim()).filter(Boolean);
+      if (typeof parsed === "string" && parsed.trim()) return [parsed.trim()];
+    } catch (e) { /* không phải JSON hợp lệ: xử lý như CSV bên dưới */ }
+  }
+  return s.split(",").map((x) => x.trim()).filter(Boolean);
+}
+function cloudMediaUrls(d) {
+  // Trích danh sách {noiseId, url} từ data.urls / urls / data là mảng (chuỗi hoặc object).
+  if (!d || typeof d !== "object") return [];
+  const cands = [d.data && d.data.urls, d.urls, d.data, d];
+  let arr = null;
+  for (const c of cands) if (Array.isArray(c)) { arr = c; break; }
+  if (!arr) return [];
+  const out = [];
+  for (const it of arr) {
+    if (typeof it === "string") { if (it.trim()) out.push({ noiseId: "", url: it.trim() }); }
+    else if (it && typeof it === "object") {
+      const url = String(it.url || it.link || "").trim();
+      if (url) out.push({ noiseId: String(it.noiseId || it.noise_id || it.id || ""), url });
+    }
+  }
+  return out;
+}
+const cloudMediaType = (it) => String((it && (it.media_type || it.type || it.mediaType)) || "khác");
+function cloudMediaName(it) {
+  if (!it || typeof it !== "object") return "";
+  return String(it.fileName || it.file_name || it.name || it.title || it.noiseId || it.noise_id || it.id || "");
+}
+async function renderCloudMediaSearch() {
+  // Duyệt kho media: chỉ gọi get_conversation_media (ZCA GET /api/mediastore/list qua POST /api/svc).
+  const box = $("cloud-media-result");
+  if (!box) return;
+  const threadId = ($("cloud-media-thread") && $("cloud-media-thread").value || "").trim();
+  const groupId = ($("cloud-media-group") && $("cloud-media-group").value || "").trim();
+  const mediaType = ($("cloud-media-type") && $("cloud-media-type").value || "").trim();
+  const limitRaw = ($("cloud-media-limit") && $("cloud-media-limit").value || "").trim();
+  const limit = Number.parseInt(limitRaw, 10);
+  const body = {};
+  if (threadId) body.threadId = threadId;
+  if (groupId) body.groupId = groupId;
+  if (mediaType) body.mediaType = mediaType;
+  body.limit = Number.isFinite(limit) && limit > 0 ? limit : 20;
+  box.replaceChildren(h("p", { class: "inote" }, "Đang tải…"));
+  try {
+    const d = await svcRead("get_conversation_media", body);
+    const items = cloudMediaList(d);
+    const hasMore = !!(d && d.hasMore);
+    const counts = {};
+    for (const it of items) { const t = cloudMediaType(it); counts[t] = (counts[t] || 0) + 1; }
+    const summary = Object.entries(counts).map(([t, n]) => t + ": " + n).join(" · ");
+    const rows = items.map((it) => {
+      const name = cloudMediaName(it) || "(không tên)";
+      const size = Number(it.size);
+      const sizeTxt = Number.isFinite(size) && size >= 0 ? cloudFmtBytes(size) : "";
+      const url = String(it.url || it.link || "").trim();
+      const line = name + " · " + cloudMediaType(it) + (sizeTxt ? " · " + sizeTxt : "");
+      return h("li", {}, url ? h("a", { href: safeUrl(url) || undefined, target: "_blank", rel: "noopener" }, line) : line);
+    });
+    box.replaceChildren(
+      h("p", { class: "inote" }, items.length + " mục" + (hasMore ? " (còn nữa, chỉ hiện trang đầu)" : "") + (summary ? " · " + summary : "")),
+      items.length ? h("ul", { class: "plain" }, ...rows) : h("p", { class: "inote" }, "Không có mục nào."),
+    );
+  } catch (e) {
+    box.replaceChildren(h("p", { class: "notice bad" }, "Không đọc được: " + (e && e.message || e)));
+  }
+}
+async function renderCloudDownloads() {
+  // Lấy link tải hàng loạt: chỉ gọi get_cloud_download_urls (GET /cloudmedia/downloadurls/pc/v1 theo P1-11).
+  const box = $("cloud-dl-result");
+  if (!box) return;
+  const ids = cloudParseNoiseIds($("cloud-media-noise") && $("cloud-media-noise").value || "");
+  if (!ids.length) {
+    box.replaceChildren(h("p", { class: "notice bad" }, "Nhập ít nhất một noiseId."));
+    return;
+  }
+  box.replaceChildren(h("p", { class: "inote" }, "Đang tải…"));
+  try {
+    const d = await svcRead("get_cloud_download_urls", { listNoiseIds: ids });
+    const urls = cloudMediaUrls(d);
+    box.replaceChildren(
+      h("p", { class: "inote" }, urls.length + " link"),
+      urls.length ? h("ul", { class: "plain" }, ...urls.map((u) => h("li", {}, h("a", { href: safeUrl(u.url) || undefined, target: "_blank", rel: "noopener" }, u.noiseId ? u.noiseId + ": " + u.url : u.url)))) : h("p", { class: "inote" }, "Không có link nào."),
+    );
+  } catch (e) {
+    box.replaceChildren(h("p", { class: "notice bad" }, "Không đọc được: " + (e && e.message || e)));
+  }
+}
+async function renderCloudVerify() {
+  // Kiểm tra media: chỉ gọi verify_cloud_media (GET /cloudmedia/queue/pc/verify theo P1-11).
+  const box = $("cloud-verify-result");
+  if (!box) return;
+  const raw = ($("cloud-media-options") && $("cloud-media-options").value || "").trim();
+  let options = {};
+  if (raw) {
+    try { options = JSON.parse(raw); } catch (e) {
+      box.replaceChildren(h("p", { class: "notice bad" }, "options phải là JSON hợp lệ."));
+      return;
+    }
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      box.replaceChildren(h("p", { class: "notice bad" }, "options phải là JSON object."));
+      return;
+    }
+  }
+  box.replaceChildren(h("p", { class: "inote" }, "Đang kiểm tra…"));
+  try {
+    const d = await svcRead("verify_cloud_media", { options });
+    const items = cloudMediaList(d);
+    const rows = items.map((it) => {
+      const id = String(it.noiseId || it.noise_id || it.id || "");
+      const st = String(it.status || it.state || "");
+      return h("li", {}, (id ? id + " · " : "") + (st || "(không rõ trạng thái)"));
+    });
+    box.replaceChildren(
+      h("p", { class: "inote" }, items.length + " mục"),
+      items.length ? h("ul", { class: "plain" }, ...rows) : h("p", { class: "inote" }, "Không có mục nào."),
+    );
+  } catch (e) {
+    box.replaceChildren(h("p", { class: "notice bad" }, "Không đọc được: " + (e && e.message || e)));
+  }
+}
+function cloudMediaCard() {
+  // Thẻ "Kho media Cloud" (P2-4b): 3 form chỉ đọc — duyệt kho media, lấy link tải, kiểm tra media.
+  // Chỉ hiển thị tên/loại/dung lượng/trạng thái đã lọc; không bao giờ hiển thị viewer key hay khóa giải mã.
+  return h("div", { class: "card wide" }, h("h3", {}, "Kho media Cloud"),
+    h("p", { class: "inote" }, "Duyệt / lấy link tải / kiểm tra media trong kho Cloud. Chỉ đọc — không hiển thị khóa giải mã, không chạm upload/di trú/reset queue."),
+    h("h4", { style: "margin:.75rem 0 .25rem" }, "Duyệt kho media"),
+    h("div", {},
+      h("input", { id: "cloud-media-thread", type: "text", placeholder: "Mã hội thoại (threadId)", "aria-label": "Mã hội thoại", style: "width:100%;margin:.25rem 0" }),
+      h("input", { id: "cloud-media-group", type: "text", placeholder: "Mã nhóm (groupId, nếu có)", "aria-label": "Mã nhóm", style: "width:100%;margin:.25rem 0" })),
+    h("div", {},
+      h("select", { id: "cloud-media-type", "aria-label": "Loại media", style: "margin:.25rem .5rem .25rem 0" },
+        h("option", { value: "media" }, "Ảnh/Video (media)"),
+        h("option", { value: "file" }, "File"),
+        h("option", { value: "link" }, "Link")),
+      h("input", { id: "cloud-media-limit", type: "number", min: "1", value: "20", "aria-label": "Số mục tối đa", style: "width:5rem" })),
+    h("div", { style: "margin:.5rem 0" }, h("button", { class: "btn sm", type: "button", onclick: () => renderCloudMediaSearch() }, "Tìm media")),
+    h("div", { id: "cloud-media-result" }),
+    h("h4", { style: "margin:.75rem 0 .25rem" }, "Lấy link tải hàng loạt"),
+    h("div", {},
+      h("input", { id: "cloud-media-noise", type: "text", placeholder: "Danh sách noiseId, cách nhau bằng dấu phẩy", "aria-label": "Danh sách noiseId", style: "width:100%;margin:.25rem 0" })),
+    h("div", { style: "margin:.5rem 0" }, h("button", { class: "btn sm", type: "button", onclick: () => renderCloudDownloads() }, "Lấy link tải")),
+    h("div", { id: "cloud-dl-result" }),
+    h("h4", { style: "margin:.75rem 0 .25rem" }, "Kiểm tra media"),
+    h("div", {},
+      h("input", { id: "cloud-media-options", type: "text", placeholder: 'Tuỳ chọn JSON (vd: {"lastNoiseId":"n0","loadType":1})', "aria-label": "Tuỳ chọn kiểm tra (JSON)", style: "width:100%;margin:.25rem 0" })),
+    h("div", { style: "margin:.5rem 0" }, h("button", { class: "btn sm", type: "button", onclick: () => renderCloudVerify() }, "Kiểm tra media")),
+    h("div", { id: "cloud-verify-result" }),
+  );
+}
 async function renderCloud() {
   const box = $("cloud-page");
   if (!box) return;
@@ -8551,6 +8715,7 @@ async function renderCloud() {
     sec("Dung lượng Cloud của tôi", usage, usageBody),
     sec("Thông tin gói Cloud", info, (d) => [kvTable(cloudSafeEntries(cloudUnwrap(d)))]),
     sec("Cấu hình Cloud", settings, (d) => [kvTable(cloudSafeEntries(cloudUnwrap(d)))]),
+    cloudMediaCard(),
     h("div", { style: "margin-top:.75rem" }, h("button", { class: "btn sm", type: "button", onclick: () => renderCloud() }, "Tải lại")),
   );
   const ok = [usage, info, settings].filter((r) => r.status === "fulfilled").length;
@@ -11088,6 +11253,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();
