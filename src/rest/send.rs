@@ -168,8 +168,19 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
     }
     let ttl=match ttl(&input){Ok(0)=>receive.chat.conversation_ttl(&id).await,Ok(n)=>n,Err(e)=>return e};
     let caption=text(&input,"desc").unwrap_or("").trim().chars().take(4000).collect::<String>();
+    // zca-js/apis/sendMessage.js:282 gửi mentionInfo là chuỗi JSON cùng desc của ảnh nhóm.
+    // Áp dụng cấu trúc này vào đường sendpt sẵn có của Ralo; cần chủ máy kiểm tra trên điện thoại.
+    // pos/len tính theo UTF-16 của desc đã trim (cùng cách JS đếm).
+    let mut sent_mentions:Vec<Value>=Vec::new();
+    if photo&&kind=="group"{
+        if let Some(raw)=attachment.fields.get("mentions").filter(|v|!v.trim().is_empty()){
+            let list=match serde_json::from_str::<Value>(raw){Ok(v)=>v,Err(_)=>return bad("mentions phai la JSON danh sach")};
+            sent_mentions=match chat::mentions(&caption,&list){Ok(v)=>v,Err(e)=>return bad(e)};
+        }
+    }
     let result=if photo {
         params["width"]=json!(width);params["height"]=json!(height);params["desc"]=json!(caption);if ttl>0{params["ttl"]=json!(ttl);}
+        if !sent_mentions.is_empty(){params["mentionInfo"]=json!(Value::Array(sent_mentions.clone()).to_string());}
         receive.chat.send_photo(kind,&id,&file.filename,&file.mime,&file.data,params).await
     }else if video {
         let thumb_bytes=thumb.map(|p|p.data.as_slice()).or(probed_thumb.as_deref());
@@ -181,7 +192,7 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
             let canonical_id=if mid.is_empty(){sent.client_id.to_string()}else{mid.clone()};
             let url=sent.file_url.as_deref().unwrap_or("");
             let _ = receive.file_inbox.save(kind, &id, &canonical_id, url, &file.data);
-            match record_full(&receive,kind,&id,sent,if photo{"photo"}else if video{"video"}else{"file"},if (photo||video)&&!caption.is_empty(){&caption}else{&file.filename},&file.filename,recall_after,album,&[]).await{Ok(v)=>Json(v).into_response(),Err(e)=>e}
+            match record_full(&receive,kind,&id,sent,if photo{"photo"}else if video{"video"}else{"file"},if (photo||video)&&!caption.is_empty(){&caption}else{&file.filename},&file.filename,recall_after,album,&sent_mentions).await{Ok(v)=>Json(v).into_response(),Err(e)=>e}
         },
         Err(e)=>upstream(e),
     }

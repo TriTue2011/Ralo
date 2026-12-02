@@ -1004,7 +1004,7 @@ function assertChip(chip, uid, label) {
 // 1. Picker (updateMentions + pickMention)
 // =============================================================================
 
-test("1. Picker: @Ng opens #mentions; picking member replaces @Ng with chip + space, caret after space, S.mentions updated; also @Tất cả", () => {
+test("1. Picker: @Ng opens #mentions; picking member replaces @Ng with chip + space, caret after space, S.mentions updated; also @All (thẻ cả nhóm của Zalo là «@All»)", () => {
   const env = createSandbox();
   const { hook, document, selection } = env;
   const ed = setupGroup(env);
@@ -1032,20 +1032,21 @@ test("1. Picker: @Ng opens #mentions; picking member replaces @Ng with chip + sp
   assert.equal(r1.startContainer, ed.childNodes[1]);
   assert.equal(r1.startOffset, 1, "caret must stand right after trailing space");
 
-  // Also test @Tất cả (uid="-1")
-  typeText(env, ed, "@Tất");
-  assert.equal(box.hidden, false, "#mentions must open on @Tất");
-  const allBtn = box.querySelectorAll("button").find((b) => b.textContent.includes("Tất cả"));
-  assert.ok(allBtn, "picker must list Tất cả for @Tất");
+  // Thẻ cả nhóm (uid="-1") — chữ «@All» như Zalo PC/điện thoại.
+  typeText(env, ed, "@Al");
+  assert.equal(box.hidden, false, "#mentions must open on @Al");
+  const allBtn = box.querySelectorAll("button").find((b) => b.textContent.includes("All · Báo cho cả nhóm"));
+  assert.ok(allBtn, "picker must list All for @Al");
+  assert.ok(!box.querySelectorAll("button").some((b) => b.textContent.includes("Tất cả")), "không còn nhãn «Tất cả»");
   allBtn.dispatchEvent(env.makeEvent("click"));
 
   const chips = ed.querySelectorAll("span.mention-tag");
   assert.equal(chips.length, 2);
-  assertChip(chips[1], "-1", "@Tất cả");
-  assert.equal(ed.textContent, "@Nguyễn Huy Văn @Tất cả ");
+  assertChip(chips[1], "-1", "@All");
+  assert.equal(ed.textContent, "@Nguyễn Huy Văn @All ");
   assert.deepEqual(plainJson(hook.S.mentions), [
     { uid: "u1", name: "Nguyễn Huy Văn" },
-    { uid: "-1", name: "Tất cả" },
+    { uid: "-1", name: "All" },
   ]);
   const r2 = selection.getRangeAt(0);
   assert.equal(r2.collapsed, true);

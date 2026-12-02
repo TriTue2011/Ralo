@@ -69,6 +69,14 @@ Hai tuỳ chọn đầu dành cho trình nạp kho riêng (`github_token`, `app_
 
 Khi đặt `ui: false`, `entrypoint` truyền `ZALO_PC_UI=0` vào `zalo-rs`. Toàn bộ tài nguyên WebUI bị vô hiệu hoá, `/api/*` vẫn hoạt động đầy đủ cho tích hợp Home Assistant và các lệnh tự động hoá.
 
+### HTTPS và chuyển hướng khi mở giao diện
+
+Giao diện qua **Home Assistant ingress** đã dùng HTTPS của HA; yêu cầu có header `X-Ingress-Path` được miễn chuyển hướng HTTP → HTTPS ở backend, nên giữ nguyên đường dẫn ingress và luồng đăng nhập HA. Header này chỉ miễn chuyển hướng; cơ chế xác thực ingress vẫn kiểm tra nguồn Supervisor như trước. API `/api/*`, webhook, SSE/WebSocket và các yêu cầu không phải điều hướng vẫn được phục vụ qua HTTP để tương thích tích hợp HA.
+
+Nếu mở cổng trực tiếp của add-on ra LAN, GET điều hướng có `Accept: text/html` tới `/`, `/login` hoặc trang giao diện khác mặc định nhận `308` sang `https://` **cùng host, cổng, đường dẫn và query**. Trình duyệt hỏi tin cậy chứng chỉ tự ký lần đầu; chứng chỉ lưu ở `<data>/tls` để dùng lại. Biến môi trường `ZALO_PC_TLS_NAMES` (các tên/IP cách nhau bằng dấu phẩy) thêm tên máy vào chứng chỉ khi sinh lần đầu, không tự thay chứng chỉ đã lưu. Cookie phiên qua TLS tự có `Secure`; sau khi đổi sang HTTPS có thể cần đăng nhập lại một lần. Liên kết xem/tải tệp tương đối trong trang HTTPS sẽ dùng HTTPS, còn API HTTP được gọi trực tiếp không bị chuyển hướng.
+
+Ở môi trường triển khai có thể truyền biến môi trường: `ZALO_PC_HTTPS_REDIRECT=0` tắt riêng chuyển hướng; `ZALO_PC_HTTPS=0` tắt HTTPS và chuyển hướng. Đây là biến môi trường của ứng dụng, chưa có tuỳ chọn tương ứng trong giao diện cấu hình add-on. Nguồn loopback `127.0.0.1`/`::1` được miễn chuyển hướng (bao gồm WebView của app macOS).
+
 ## 4. Chạy bằng Docker độc lập (không qua Home Assistant)
 
 Khi chạy trực tiếp bằng ảnh ứng dụng `ghcr.io/tritue2011/zalo-rs:latest` (từ kho riêng, cần `docker login ghcr.io` bằng token có quyền `read:packages`, hoặc tự dựng từ `Dockerfile`), container khởi động bằng `entrypoint` tự `chown 10001:10001` thư mục `/data` rồi hạ quyền xuống UID/GID `10001` (`zalo`).

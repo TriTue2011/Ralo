@@ -56,12 +56,15 @@ Khởi chạy máy chủ HTTP bằng `zalo-rs serve`. Cần cung cấp `ZALO_PC_
 | `ZALO_PC_APP_PASSWORD_HASH` | rỗng | Chuỗi hash `$pbkdf2-sha256$iterations$salt_b64$hash_b64` |
 | `ZALO_PC_HOST` | `127.0.0.1` | Địa chỉ lắng nghe HTTP |
 | `ZALO_PC_PORT` | `8080` | Cổng HTTP |
+| `ZALO_PC_HTTPS` | bật | HTTP và HTTPS tự ký trên cùng cổng; đặt `0` để chỉ phục vụ HTTP |
+| `ZALO_PC_HTTPS_REDIRECT` | bật khi HTTPS bật | Điều hướng HTML trực tiếp qua HTTP từ LAN nhận `308` sang HTTPS cùng host, cổng, đường dẫn và query; đặt `0` để tắt chuyển hướng |
+| `ZALO_PC_TLS_NAMES` | rỗng | Tên máy/IP thêm vào chứng chỉ tự ký khi sinh lần đầu, cách nhau bằng dấu phẩy |
 | `ZALO_PC_UDP_PORT` | `0` | Cổng UDP media (`0` = ephemeral) |
 | `ZALO_PC_DATA_DIR` | `./data` | Thư mục lưu phiên, cơ sở dữ liệu và cấu hình |
 | `ZALO_PC_VERSION` | phiên bản crate | Nhãn phiên bản trả về ở `/api/status` |
 | `ZALO_PC_APP_SESSION_HOURS` | `8` | Thời hạn phiên ứng dụng (giờ) |
 | `ZALO_PC_APP_LOGIN_MAX_FAILS` | `5` | Số lần sai tối đa theo IP trong 900 giây |
-| `ZALO_PC_APP_COOKIE_SECURE` | tắt | Đặt `1` để gắn cờ `Secure` cho cookie sau HTTPS |
+| `ZALO_PC_APP_COOKIE_SECURE` | tắt | Đặt `1` để ép cookie `Secure` khi dùng reverse proxy HTTPS; kết nối TLS trực tiếp tự gắn `Secure` cho cookie phiên |
 | `ZALO_PC_APP_PIN` / `ZALO_PC_APP_PIN_HASH` | rỗng (tắt) | PIN riêng tư bảo vệ API khi khóa |
 | `ZALO_PC_UI` | bật | Đặt `0` để tắt giao diện web nhúng |
 | `FFMPEG_BIN` | `ffmpeg` | Đường dẫn tệp thực thi FFmpeg do quản trị chỉ định |
@@ -71,6 +74,10 @@ Lưu trữ nội bộ tạo thư mục dữ liệu với quyền `0700`, các t�
 ## Chạy bằng Docker / Docker Compose
 
 Container có sẵn `ffmpeg`, `libopus` và `entrypoint` tự động `chown 10001:10001 /data` rồi hạ quyền xuống người dùng không đặc quyền `zalo` (`10001:10001`). Nếu bỏ trống cả `ZALO_PC_APP_PASSWORD` và `ZALO_PC_APP_PASSWORD_HASH`, container tự sinh mật khẩu ngẫu nhiên ở lần khởi chạy đầu tiên, in một lần vào log và lưu tại `/data/THONG-TIN-DANG-NHAP.txt`.
+
+HTTPS và chuyển hướng trình duyệt đều bật mặc định, kể cả Docker: mở `http://<máy>:<cổng>/` hoặc `/login` từ LAN sẽ nhận `308` sang `https://` trên **cùng host và cổng**, giữ nguyên đường dẫn và query. Lần đầu trình duyệt sẽ yêu cầu bạn tin cậy chứng chỉ tự ký; chứng chỉ được lưu trong `<data>/tls` và dùng lại. Để tên máy/IP có trong chứng chỉ, đặt `ZALO_PC_TLS_NAMES=ralo.lan,192.168.1.20` **trước lần sinh chứng chỉ đầu tiên**; đổi biến này không tự thay chứng chỉ đã lưu. Nếu đã có chứng chỉ, hãy sao lưu rồi chủ động cấp lại chứng chỉ theo quy trình vận hành của bạn.
+
+Chỉ GET có `Accept: text/html` được xét chuyển hướng; API `/api/*` (kể cả xem/tải tệp), webhook, SSE/WebSocket, fetch/XHR, yêu cầu có `X-Ingress-Path` và nguồn loopback `127.0.0.1`/`::1` vẫn giữ HTTP. Sau khi trang mở qua HTTPS, các liên kết tệp tương đối của WebUI cũng dùng HTTPS. URL API HTTP được gọi trực tiếp vẫn là HTTP. App macOS tải từ `http://127.0.0.1` tiếp tục hoạt động như cũ. Cookie phiên trả qua TLS tự gắn `Secure`; sau khi chuyển sang HTTPS có thể cần đăng nhập lại một lần. Home Assistant vẫn có thể gọi API HTTP. Đặt `ZALO_PC_HTTPS_REDIRECT=0` trong `.env` để tắt riêng chuyển hướng; `ZALO_PC_HTTPS=0` tắt cả HTTPS lẫn chuyển hướng. Reverse proxy kết thúc TLS cần gửi `X-Ingress-Path` khi dùng HA ingress, hoặc tắt chuyển hướng tại backend để tránh vòng chuyển hướng.
 
 > Vì kho `zalo-rs` là **riêng tư**, trước khi kéo ảnh `ghcr.io/tritue2011/zalo-rs:latest` cần đăng nhập GHCR bằng token có quyền `read:packages` (`docker login ghcr.io`), hoặc tự dựng ảnh cục bộ bằng `docker build -t ghcr.io/tritue2011/zalo-rs:latest .`.
 
@@ -114,6 +121,9 @@ services:
       ZALO_PC_WEBHOOK_URL: "${ZALO_PC_WEBHOOK_URL:-}"
       ZALO_PC_HOST: "0.0.0.0"
       ZALO_PC_PORT: "8080"
+      ZALO_PC_HTTPS: "${ZALO_PC_HTTPS:-1}"
+      ZALO_PC_HTTPS_REDIRECT: "${ZALO_PC_HTTPS_REDIRECT:-1}"
+      ZALO_PC_TLS_NAMES: "${ZALO_PC_TLS_NAMES:-}"
       ZALO_PC_CALL_CLIENT: "auto"
       ZALO_PC_UI: "1"
     restart: unless-stopped

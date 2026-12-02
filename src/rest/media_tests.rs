@@ -133,6 +133,43 @@ async fn multipart_rest_file_via_ctrl_poll_photo_dimensions_album_and_video(){
     assert_eq!(send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2["messages"].as_array().unwrap().len(),1);
     send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
 }
+/// Chú thích ảnh có thẻ @All/@Tên: giao thức zca-js gửi kèm mentionInfo = JSON.stringify([{pos,len,uid,type}]);
+/// thiếu nó điện thoại hiện chữ đen thường (ảnh chủ máy 30/11). Chỉ nhóm + ảnh; mentions sai ⇒ 400, không gọi mạng.
+#[tokio::test]
+async fn group_photo_caption_mentions_all_sent_as_mention_info_like_zalo_pc(){
+    let (server,state)=fake_media(None,true,false).await;let root=Fixture::new();
+    let session=session(json!({"poll_ctl_urls":[format!("http://{}/ctrl",server.addr)]}));write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session).unwrap()).unwrap();
+    let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(server.addr));let cookie=login_ok(&app).await;
+    let mut png=b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();png.extend(640u32.to_be_bytes());png.extend(360u32.to_be_bytes());
+    // «😀 @All cap nhat»: 😀 = 2 đơn vị UTF-16 ⇒ «@All» ở pos 3, len 4 (gồm «@»), uid "-1", type 1.
+    let mentions=r#"[{"uid":"-1","pos":3,"len":4}]"#;
+    let result=upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","photo"),("type","group"),("ttl","1000"),("desc","😀 @All cap nhat"),("mentions",mentions)],Some(("fake.png","image/png",&png))).await;
+    assert_eq!(result.0,200);
+    let (path,wire)={let calls=state.calls.lock().unwrap();let last=calls.last().unwrap();(last.0.clone(),last.1.clone())};
+    assert!(path.ends_with("/api/group/sendpt"),"{path}");
+    assert_eq!(wire["desc"],"😀 @All cap nhat");
+    let info:Value=serde_json::from_str(wire["mentionInfo"].as_str().expect("mentionInfo phai la chuoi JSON")).unwrap();
+    assert_eq!(info,json!([{"pos":3,"uid":"-1","len":4,"type":1}]));
+    // bản ghi tự gửi mang mentions như tin nhận để web tô thẻ
+    assert_eq!(result.1["message"]["mentions"],json!([{"pos":3,"uid":"-1","len":4,"type":1}]));
+    // chọn theo tên (không pos/len): dò «@Tu» + «@All» trong chú thích
+    let result=upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","photo"),("type","group"),("ttl","1000"),("desc","@Tu @All"),("mentions",r#"[{"uid":"u1","name":"Tu"},{"uid":"-1"}]"#)],Some(("fake.png","image/png",&png))).await;
+    assert_eq!(result.0,200);
+    let wire=state.calls.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(serde_json::from_str::<Value>(wire["mentionInfo"].as_str().unwrap()).unwrap(),json!([{"pos":0,"uid":"u1","len":3,"type":0},{"pos":4,"uid":"-1","len":4,"type":1}]));
+    // không gửi mentions ⇒ không có mentionInfo; ảnh 1-1 bỏ qua mentions (chỉ nhóm có thẻ)
+    upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","photo"),("type","group"),("ttl","1000"),("desc","@All")],Some(("fake.png","image/png",&png))).await;
+    assert!(state.calls.lock().unwrap().last().unwrap().1.get("mentionInfo").is_none());
+    upload_request(&app,&cookie,"/api/thread/fake-peer/sendfile",&[("kind","photo"),("ttl","1000"),("desc","@All"),("mentions",r#"[{"uid":"-1","pos":0,"len":4}]"#)],Some(("fake.png","image/png",&png))).await;
+    assert!(state.calls.lock().unwrap().last().unwrap().1.get("mentionInfo").is_none());
+    // mentions sai (vượt độ dài / không phải JSON / thiếu uid) ⇒ 400, không gọi thêm mạng
+    let before=state.calls.lock().unwrap().len();
+    for wrong in [r#"[{"uid":"-1","pos":5,"len":4}]"#,"{","[{}]"]{
+        let result=upload_request(&app,&cookie,"/api/thread/fake-group/sendfile",&[("kind","photo"),("type","group"),("ttl","1000"),("desc","@All"),("mentions",wrong)],Some(("fake.png","image/png",&png))).await;
+        assert_eq!(result.0,400,"{wrong}");
+    }
+    assert_eq!(state.calls.lock().unwrap().len(),before);
+}
 #[tokio::test]
 async fn multipart_validation_happens_before_any_network(){
     let (server,state)=fake_media(None,false,false).await;let root=Fixture::new();write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session(json!({}))).unwrap()).unwrap();

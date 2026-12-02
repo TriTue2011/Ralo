@@ -26,6 +26,11 @@ services:
       ZALO_PC_WEBHOOK_URL: "${ZALO_PC_WEBHOOK_URL:-}"
       ZALO_PC_HOST: "0.0.0.0"
       ZALO_PC_PORT: "8080"
+      ZALO_PC_HTTPS: "${ZALO_PC_HTTPS:-1}"
+      # Điều hướng trình duyệt HTTP trực tiếp -> HTTPS cùng cổng (trừ API/ingress/loopback).
+      ZALO_PC_HTTPS_REDIRECT: "${ZALO_PC_HTTPS_REDIRECT:-1}"
+      # Tên/IP thêm vào chứng chỉ tự ký khi sinh lần đầu.
+      ZALO_PC_TLS_NAMES: "${ZALO_PC_TLS_NAMES:-}"
       # Danh tính cuộc gọi theo kiểu đăng nhập (như bản Python chạy thật); bỏ dòng này sẽ mặc định kiểu PC.
       ZALO_PC_CALL_CLIENT: "auto"
     # Cuộc gọi dùng cổng UDP tạm thời đi RA tới relay Zalo: KHÔNG ánh xạ cổng UDP cố định (cổng cố định làm hỏng chọn relay).

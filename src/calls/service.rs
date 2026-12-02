@@ -2143,7 +2143,11 @@ impl CallService {
                 if !service.media_sessions.lock().unwrap().get(&call_id).is_some_and(|(_,_,active)|Arc::ptr_eq(active,&generation)){return;}
                 match event {
                     MediaEvent::FirstPhonePacket => {
-                        service.trace.note(call_id, "first_media", "ok=true");
+                        // Kèm ghi vết từng relay lúc có gói đầu của điện thoại — để so với cuộc dead_media (30/11).
+                        let diag = service.media.as_ref().and_then(|m| m.diagnostics(call_id));
+                        let rd = diag.as_ref().map(relay_detail).unwrap_or_default();
+                        let idx = diag.as_ref().and_then(|c| c["relay_selected"].as_u64()).unwrap_or(0);
+                        service.trace.note(call_id, "first_media", &format!("ok=true relay_idx={idx} {rd}"));
                         if let Some(tx)=service.connected.lock().unwrap().get(&call_id){tx.send_replace(true);}
                         if service.store.find(call_id).is_some_and(|entry|entry.direction=="out"){service.peer_answer_source(call_id,"media");}
                     },
@@ -2166,17 +2170,13 @@ impl CallService {
                                 let calls_seen = service.calls_seen.load(Ordering::Acquire);
                                 let startup_detail = service.startup_detail(calls_seen);
                                 // Từng relay: chỉ số:họ:đã-join(j/-):init gửi/type02 nhận/tổng nhận — để biết điện thoại có gửi tới relay nào không (30/11: 3 cuộc rx=0).
-                                let relay_detail = counters["relays"].as_array().map(|rs| rs.iter().map(|r| format!(
-                                    "{}:{}:{}:{}/{}/{}",
-                                    r["index"].as_u64().unwrap_or(0), r["family"].as_str().unwrap_or("?"),
-                                    if r["joined"].as_bool().unwrap_or(false) {"j"} else {"-"},
-                                    r["probe_tx"].as_u64().unwrap_or(0), r["type02_rx"].as_u64().unwrap_or(0), r["rx_total"].as_u64().unwrap_or(0),
-                                )).collect::<Vec<_>>().join(",")).unwrap_or_default();
+                                // Mỗi relay một mục NGẮN «rN=<họ 4|6><j|-><init>/<type02>/<nhận>» — chuỗi gộp dài bị sanitize_bare_value che thành <an> (đo 30/11 cuộc 724406693).
+                                let relay_detail = relay_detail(&counters);
                                 service.trace.note(
                                     call_id,
                                     "dead_media",
                                     &format!(
-                                        "direction=in reason=dead_media rx_total={} rtp_rx={} rtp_tx={} rtp_rx_dropped={} rtp_rx_ssrc_mismatch={} rtp_rx_srtp_fail={} rtcp_rx={} rtcp_tx={} video_rx={} video_bad={} type02_rx={} ping_reply_rx={} unknown_rx={} setup_init_tx={} alt_join_tx={} relay_selected_idx={} relay_switched={} send_errors={} recv_errors={} relays=[{relay_detail}] {startup_detail}",
+                                        "direction=in reason=dead_media rx_total={} rtp_rx={} rtp_tx={} rtp_rx_dropped={} rtp_rx_ssrc_mismatch={} rtp_rx_srtp_fail={} rtcp_rx={} rtcp_tx={} video_rx={} video_bad={} type02_rx={} ping_reply_rx={} unknown_rx={} setup_init_tx={} alt_join_tx={} relay_selected_idx={} relay_switched={} send_errors={} recv_errors={} {relay_detail} {startup_detail}",
                                         cnt("rx_total"),
                                         cnt("rtp_rx"),
                                         cnt("rtp_tx"),
@@ -2622,6 +2622,17 @@ fn incoming_shape_detail(raw: &Value, ws_cmd: Option<u64>) -> String {
     parts.push(format!("raw_keys={}", safe_key_list(raw)));
     parts.push(format!("ext_keys={}", safe_key_list(&ext_obj)));
     parts.join(" ")
+}
+
+/// Mỗi relay một mục NGẮN «rN=<họ 4|6><j|-><init>/<type02>/<nhận>» — chuỗi gộp dài bị sanitize_bare_value che thành <an> (đo 30/11 cuộc 724406693).
+fn relay_detail(counters: &Value) -> String {
+    counters["relays"].as_array().map(|rs| rs.iter().map(|r| format!(
+        "r{}={}{}{}/{}/{}",
+        r["index"].as_u64().unwrap_or(0),
+        if r["family"].as_str().unwrap_or("").contains('6') {"6"} else {"4"},
+        if r["joined"].as_bool().unwrap_or(false) {"j"} else {"-"},
+        r["probe_tx"].as_u64().unwrap_or(0), r["type02_rx"].as_u64().unwrap_or(0), r["rx_total"].as_u64().unwrap_or(0),
+    )).collect::<Vec<_>>().join(" ")).unwrap_or_default()
 }
 
 #[cfg(test)]

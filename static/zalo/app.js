@@ -2080,7 +2080,10 @@ const fileRecOf = (m) => { const rec = S.files && m && S.files[m._id]; return re
 const msgHasThread = (m) => Boolean(m && (m._tid || (S.cur && S.cur.id)));
 const msgThreadIsCur = (m) => !m || !m._tid || Boolean(S.cur && String(S.cur.id) === String(m._tid) && (!m._tt || typeParam() === m._tt));
 const localSrc = (m) => { const rec = fileRecOf(m); return (m && m.localUrl) || (rec && rec.status === "downloaded" ? downloadUrl(m) : ""); };      // bản ĐÃ có trên máy chủ (không tính xem trực tiếp)
-const mediaSrc = (m) => { const rec = fileRecOf(m); return rec && rec.status === "downloaded" ? downloadUrl(m) : ((m && m.localUrl) || (m && safeUrl(m.file_url) && msgHasThread(m) && m._id ? viewUrl(m) : "")); };
+// /api/file/view chỉ phục vụ ảnh/video/âm thanh (mime_for_name ở src/rest/file_inbox.rs, khác thì 415) — tệp thường (.xlsx, .pdf…) KHÔNG được dựng viewUrl (30/11: «Lưu về máy» tệp xlsx hỏng).
+const AUDIO_EXT = /\.(mp3|aac|m4a|ogg|wav)$/i;
+const viewableMsg = (m) => Boolean(m && (m.kind === "photo" || m.kind === "voice" || isImageMsg(m) || isVideoMsg(m) || AUDIO_EXT.test(m.file_name || "")));
+const mediaSrc = (m) => { const rec = fileRecOf(m); return rec && rec.status === "downloaded" ? downloadUrl(m) : ((m && m.localUrl) || (m && safeUrl(m.file_url) && msgHasThread(m) && m._id && viewableMsg(m) ? viewUrl(m) : "")); };
 function photoSrc(m) { const rec = fileRecOf(m); return (m && m.localUrl) || (rec && rec.status === "downloaded" ? downloadUrl(m) : (m && safeUrl(m.file_url) && msgHasThread(m) && m._id ? viewUrl(m) : "")); }
 const MEDIA_SLOW_MSG = "Máy chủ Zalo chậm, thử lại";
 const MEDIA_PROCESSING_MSG = "Ảnh đang xử lý";
@@ -2671,7 +2674,7 @@ const URL_RE = /(https?:\/\/[^\s<>"']+)/g;
 // Bấm vào @Tên trong tin nhắn: mở hội thoại 1-1 với người đó (đã có hồ sơ thì dùng luôn, chưa có thì mở hội thoại mới) —
 // cách chủ máy xác nhận cho "ra thông tin tài khoản" (vào hội thoại rồi bấm nút Thông tin cũng xem được hồ sơ đầy đủ).
 function openMentionThread(uid, name) {
-  if (uid === "-1") return;   // "Tất cả" không phải một người, không có gì để mở
+  if (uid === "-1") return;   // «@All» (cả nhóm) không phải một người, không có gì để mở
   openThread(rowOf("user", uid) || { type: "user", id: String(uid), name: name || "" });
 }
 // tin chữ thường có URL ⇒ bấm mở thẳng tab mới (giống Tele); mentions (pos/len tính theo UTF-16, khớp cách JS đếm ký tự chuỗi sẵn,
@@ -4371,7 +4374,7 @@ function insertMentionChipAtCursor(ed, uid, name, replaceChars) {
 function mentionCandidates() {
   if (typeof groupMembers !== "function" || typeof displayName !== "function") return [];
   const seen = new Set(), out = [];
-  const raw = [{ uid: "-1", name: "Tất cả" }].concat(
+  const raw = [{ uid: "-1", name: "All" }].concat(
     groupMembers().map((m) => ({
       uid: String(m.id),
       name: String(displayName(m, { type: "user", id: m.id }) || "").trim()
@@ -4605,7 +4608,12 @@ async function sendText() {
   const cur = S.cur, input = $("msg-in");
   if (cur && cur.type === "group") convertTypedMentions(input, { finalize: true });
   const { text, entities, mentions: chipMentions } = extractComposerContent(input), styles = entitiesToZaloStyles(text, entities);
-  if (S.pending.length) { const list = S.pending; S.pending = []; renderTray(); clearComposer(); autosize(); await sendFiles(list, text.trim()); return; }
+  if (S.pending.length) {
+    // Chú thích kèm tệp/ảnh có @: gửi thẻ thật (mentions tính trên chú thích đã trim, UTF-16) — thiếu thì điện thoại hiện chữ đen thường.
+    const cap = prepareMentionsForSend(text, cur && cur.type === "group" ? autoMentions(text, chipMentions.length ? chipMentions : S.mentions) : [], true);
+    const list = S.pending; S.pending = []; S.mentions = []; renderTray(); clearComposer(); autosize(); $("mentions").hidden = true;
+    await sendFiles(list, cap.text, cap.mentions); return;
+  }
   if (!text.trim() || !cur) return;
   const reply = S.replyTo, keep = S.mentions, saved = input.cloneNode(true);
   const rawMents = cur.type === "group" ? autoMentions(text, chipMentions.length ? chipMentions : keep) : [];
@@ -5245,10 +5253,20 @@ async function loadReactions() {
 }
 setInterval(noOverlap(() => { if (S.cur && !document.hidden) return loadReactions(); }), 4000);
 async function saveToDevice(m) {
-  const frec = fileRecOf(m), downloaded = !!(frec && frec.status === "downloaded");
+  const frec = fileRecOf(m);
+  let downloaded = !!(frec && frec.status === "downloaded"), savedName = "";
+  // Tệp thường chưa có trên máy chủ: /api/file/view không phục vụ (415), địa chỉ gốc Zalo khác nguồn (download bị bỏ qua, macOS fetch bị CORS)
+  // ⇒ nhờ Ralo tải về trước (redownload chờ tới khi xong) rồi lưu từ /api/file/download — chạy như nhau trên web, add-on và macOS.
+  if (!downloaded && !viewableMsg(m) && m && m._id && msgHasThread(m) && safeUrl(m.file_url)) {
+    toast("Đang lấy tệp…", 2000);
+    const r = await api("/api/file/redownload", "POST", { thread_type: m._tt || typeParam(), thread_id: m._tid || (S.cur && S.cur.id) || "", msg_id: m._id });
+    if (!r || r.error) return toast(r && r.status === 503 ? MEDIA_PROCESSING_MSG : (r && r.status === 504 ? MEDIA_SLOW_MSG : ("Không lấy được tệp: " + ((r && r.error) || "lỗi"))), 4000);
+    downloaded = true; savedName = r.file_name || "";
+    if (typeof loadFiles === "function") loadFiles();
+  }
   const src = safeUrl((downloaded ? downloadUrl(m) : "") || mediaSrc(m) || (!m._out && m.file_url) || "");
   if (!src) return toast("Tệp chưa có trên máy chủ để lưu.", 3000);
-  const fname = (frec && frec.file_name) || m.file_name || "tep";
+  const fname = savedName || (frec && frec.file_name) || m.file_name || "tep";
   const trigger = (href, blank) => {
     const props = { href, download: fname };
     if (blank) { props.target = "_blank"; props.rel = "noopener"; }
@@ -5532,7 +5550,9 @@ function refreshPeople() {
 function groupMembers() {
   return memberRows(S.cur).filter((m) => m.id !== S.uid);
 }
-const ALL_MENTION = { id: "-1", name: "Tất cả" };    // gắn thẻ mọi người trong nhóm (uid="-1" ⇒ backend tự đặt type:1, xem chat.rs::mentions — đúng mã Ralo thật, đối chiếu zca-js)
+// Zalo dùng chữ «@All» cho thẻ cả nhóm; giao thức zca-js đặt uid="-1" và type:1.
+// Nhãn không phải «@Tất cả». Gõ «tất cả»/«tat ca» vẫn tìm ra mục All.
+const ALL_MENTION = { id: "-1", name: "All" }, ALL_MENTION_ALIASES = ["tat ca", "moi nguoi", "ca nhom"], ALL_MENTION_HINT = "Báo cho cả nhóm";
 function updateMentions() {
   const box = $("mentions"), ta = $("msg-in"); if (!box) return;
   if (!S.cur || S.cur.type !== "group") { box.hidden = true; return; }
@@ -5540,11 +5560,11 @@ function updateMentions() {
   const members = groupMembers(); queueProfiles(members);
   const labelOf = (m) => m.id === ALL_MENTION.id ? ALL_MENTION.name : displayName(m, { type: "user", id: m.id });
   const q = plain(mt[2]);
-  const allMatches = !q || plain(ALL_MENTION.name).includes(q) || "all".startsWith(q);
+  const allMatches = !q || plain(ALL_MENTION.name).includes(q) || ALL_MENTION_ALIASES.some((a) => a.includes(q));
   const list = (allMatches ? [ALL_MENTION] : []).concat(members.filter((m) => !q || plain(labelOf(m)).includes(q))).slice(0, 8);
   if (!list.length) { box.hidden = true; return; }
   const tokenLen = mt[0].length - mt[1].length;
-  put(box, list.map((m) => h("button", { type: "button", role: "option", onmousedown: (e) => e.preventDefault(), onclick: () => pickMention({ ...m, name: labelOf(m) }, tokenLen) }, avatar(m, "sm"), h("span", {}, labelOf(m)))));
+  put(box, list.map((m) => h("button", { type: "button", role: "option", onmousedown: (e) => e.preventDefault(), onclick: () => pickMention({ ...m, name: labelOf(m) }, tokenLen) }, avatar(m, "sm"), h("span", {}, labelOf(m)), m.id === ALL_MENTION.id ? h("span", { class: "mention-hint" }, " · " + ALL_MENTION_HINT) : null)));
   box.hidden = false;
 }
 // Nhắc tên khi GỬI: tên đã chọn từ gợi ý + mọi «@Tên» gõ tay khớp ĐÚNG tên hiển thị của một thành viên nhóm (dữ liệu thật của nhóm,
@@ -5568,7 +5588,8 @@ function autoMentions(text, picked) {
       }
     }
   }
-  const cands = groupMembers().map((m) => ({ uid: String(m.id), name: displayName(m, { type: "user", id: m.id }) }))
+  // Giữ thẻ cả nhóm khi dò văn bản gõ tay, kể cả khi chưa chuyển thành chip.
+  const cands = [{ uid: "-1", name: "All" }].concat(groupMembers().map((m) => ({ uid: String(m.id), name: displayName(m, { type: "user", id: m.id }) })))
     .filter((c) => c.name && !taken.has(c.uid)).sort((a, b) => b.name.length - a.name.length);
   for (const c of cands) {
     const needle = "@" + c.name; let at = text.indexOf(needle);
@@ -5881,13 +5902,17 @@ function renderTray() {
 }
 // Gửi: nhiều ảnh (không phải GIF) gắn chung một nhóm để bên nhận thấy thành MỘT album; ảnh đơn kèm chú thích thì chú thích đi cùng ảnh
 // (desc), còn nhiều ảnh/tệp thì chú thích gửi thành tin chữ riêng (cách zca-js làm).
-async function sendFiles(files, caption) {
+async function sendFiles(files, caption, mentions) {
+  mentions = Array.isArray(mentions) ? mentions : [];
   const cur = S.cur; if (!cur) return toast("Hãy mở một cuộc trò chuyện trước.");
   const tt = cur.type === "group" ? "group" : "user";
   const list = [...files]; let ok = 0;
   const photoIdx = list.map((f, i) => (PHOTO.test(f.type) ? i : -1)).filter((i) => i >= 0), nPhoto = photoIdx.length, layoutId = String(Date.now());
   const single = list.length === 1 && nPhoto === 1;
   const singleVideo = list.length === 1 && isVideoFile(list[0]);
+  // zca-js chỉ gắn mentionInfo vào ảnh; chú thích video có @ đi thành tin chữ riêng kèm mentions.
+  const inlineCaption = single || (singleVideo && !mentions.length);
+  const wireMentions = mentions.map((x) => ({ uid: x.uid, pos: x.pos, len: x.len }));
   for (let i = 0; i < list.length; i++) {
     const f = list[i]; toast("Đang gửi " + (i + 1) + "/" + list.length + ": " + f.name, 30000);
     const form = new FormData(); form.append("type", tt);
@@ -5895,7 +5920,10 @@ async function sendFiles(files, caption) {
     form.append("kind", photo ? "photo" : (video ? "video" : "file"));
     if (photo) { const d = await imageDims(f); form.append("width", d.w); form.append("height", d.h); }
     if (photo && nPhoto > 1) { form.append("groupLayoutId", layoutId); form.append("totalItemInGroup", String(nPhoto)); form.append("isGroupLayout", "1"); form.append("idInGroup", String(photoIdx.indexOf(i))); }
-    if ((photo && single && caption) || (singleVideo && caption)) form.append("desc", caption);      // ảnh đơn / video đơn: chú thích đi cùng tin
+    if (caption && inlineCaption && (photo || singleVideo)) {
+      form.append("desc", caption);      // ảnh đơn / video đơn: chú thích đi cùng tin
+      if (photo && wireMentions.length) form.append("mentions", JSON.stringify(wireMentions));   // thẻ @ trong chú thích ảnh (mentionInfo của sendpt)
+    }
     let fname = f.name || (video ? "video.mp4" : "file");
     if (video && !VIDEO_EXT.test(fname)) {
       const ext = (f.type || "").split("/")[1] || "mp4";
@@ -5912,7 +5940,10 @@ async function sendFiles(files, caption) {
       renderList();
     }
   }
-  if (caption && !single && !singleVideo && ok && S.cur === cur) await sendRaw(caption);
+  if (caption && !inlineCaption && ok && S.cur === cur) {
+    const sent = await sendRaw(caption, wireMentions.length ? { mentions: wireMentions } : null);
+    if (!sent) { toast("Đã gửi " + ok + " tệp, chưa gửi được chú thích.", 5000); return; }
+  }
   if (ok) { setNotice(""); toast("Đã gửi " + ok + " tệp."); } else $("toast").hidden = true;
 }
 let recStarting = false, cancelRecFn = null;

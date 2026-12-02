@@ -282,6 +282,23 @@ mod tests {
         assert_eq!(mentions("😀 @Tên",&json!([{"uid":"fake-peer","name":"Tên"}])).unwrap(),vec![json!({"uid":"fake-peer","pos":3,"len":4,"type":0})]);
         for input in [json!({}),json!([{}]),json!([{"uid":"fake","pos":100,"len":1}]),json!([{"uid":"fake","name":"absent"}])]{assert!(mentions("test",&input).is_err());}
     }
+    /// Chủ máy xác nhận chữ «@All»; zca-js/apis/sendMessage.js:121 dùng uid "-1", type 1
+    /// cho cả tin chữ và chú thích ảnh. len gồm dấu @; pos/len tính theo UTF-16.
+    #[test]
+    fn mention_all_is_at_all_type_1_for_text_and_photo_caption() {
+        // Tin chữ: dò «@All» không cần name; pos/len theo UTF-16 (😀 = 2 đơn vị).
+        assert_eq!(mentions("😀 @All cap nhat",&json!([{"uid":"-1"}])).unwrap(),vec![json!({"pos":3,"uid":"-1","len":4,"type":1})]);
+        // Chú thích ảnh: người (type 0) + cả nhóm (type 1), dò theo tên.
+        let caption="Anh 😀 @Tu @All";
+        let expected=vec![json!({"pos":7,"uid":"u1","len":3,"type":0}),json!({"pos":11,"uid":"-1","len":4,"type":1})];
+        assert_eq!(mentions(caption,&json!([{"uid":"u1","name":"Tu"},{"uid":"-1","name":"All"}])).unwrap(),expected);
+        // pos/len trình duyệt gửi sẵn (chú thích ảnh): giữ nguyên, type theo uid.
+        assert_eq!(mentions(caption,&json!([{"uid":"u1","pos":7,"len":3},{"uid":"-1","pos":11,"len":4}])).unwrap(),expected);
+        // vượt độ dài chú thích (15 đơn vị UTF-16) ⇒ lỗi, không gửi thẻ sai.
+        assert!(mentions(caption,&json!([{"uid":"-1","pos":12,"len":4}])).is_err());
+        // «@Tất cả» không còn là thẻ cả nhóm: không có «@All» trong chú thích ⇒ lỗi.
+        assert!(mentions("@Tat ca moi nguoi",&json!([{"uid":"-1"}])).is_err());
+    }
 
     #[test]
     fn voicecall_identity_resolves_pc_mobile_web_and_auto() {
