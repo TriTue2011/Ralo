@@ -54,6 +54,6 @@
 
 - Nhánh: `muse/muse3-tho-rust/RALO-TRIEN-KHAI-2-15`, nền `13faf311a`.
 - Commit: `f619344b4` (code + test) + báo cáo này.
-- Đầu nhánh trên kho (đã kiểm trực tiếp): PENDING.
-- Tin báo GM: `msg-20261202-progress-RALO-TRIEN-KHAI-2-15-commit-dau` (md5 `f5ff7651ab5f5a5c0e0a9524da52110e`, khớp inbox GM + outbox server + outbox local); tin xong: PENDING.
+- Đầu nhánh trên kho lúc gửi tin xong (đã kiểm trực tiếp): `a6db4a4ae2a9893908a61b5bd64be1c56a080c97` (= HEAD local lúc đó; commit ghi md5 này đẩy sau sẽ thành đầu nhánh mới — tin xong ghi đúng đầu lúc gửi, như tiền lệ B4).
+- Tin báo GM: `msg-20261202-progress-RALO-TRIEN-KHAI-2-15-commit-dau` (md5 `f5ff7651ab5f5a5c0e0a9524da52110e`, khớp inbox GM + outbox server + outbox local); tin xong: `msg-20261202-done-RALO-TRIEN-KHAI-2-15` (md5 `79aa9e256c63442467a71ecf79e469b9`, khớp inbox GM + outbox server + outbox local).
 - Môi trường: rustc/cargo 1.100.1, rust-anything 4.1.0, OCR 1.14.4, Node v24.22.1.
