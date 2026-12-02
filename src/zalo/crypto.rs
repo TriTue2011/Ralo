@@ -108,7 +108,13 @@ fn postlogin_with_key_bytes(payload: &Value, key: &[u8]) -> Result<Value, Error>
     if let Some(code) = payload.get("error_code") {
         if code.as_i64() != Some(0) { return Err(Error::Outer(code.as_i64())); }
     }
-    let Some(encoded) = payload["data"].as_str() else { return Ok(payload["data"].clone()); };
+    let Some(encoded) = payload["data"].as_str() else {
+        let data = &payload["data"];
+        if let Some(code) = data.get("error_code") {
+            if code.as_i64() != Some(0) { return Err(Error::Inner(code.as_i64())); }
+        }
+        return Ok(data.clone());
+    };
     if encoded.is_empty() { return Ok(Value::Null); }
     let mut bytes = STANDARD.decode(encoded).map_err(|_| Error::Decrypt)?;
     macro_rules! decrypt { ($aes:ty) => {
@@ -326,5 +332,17 @@ mod tests {
             assert_eq!(decoded, sample);
         }
         assert_eq!(decode_flex_aes_key("short"), Err(Error::KeyLength));
+    }
+
+    #[test]
+    fn postlogin_rejects_business_code_in_unencrypted_data() {
+        // Oracle: loi ngoai (error_code phong bi) + loi long trong data (khong ma hoa).
+        let key = "MDEyMzQ1Njc4OWFiY2RlZg==";
+        assert_eq!(postlogin(&json!({"error_code":19000,"data":{"x":1}}), key), Err(Error::Outer(Some(19000))));
+        assert_eq!(postlogin(&json!({"error_code":0,"data":{"error_code":-9,"x":1}}), key), Err(Error::Inner(Some(-9))));
+        assert_eq!(postlogin(&json!({"error_code":0,"data":{"error_code":114}}), key), Err(Error::Inner(Some(114))));
+        assert_eq!(postlogin(&json!({"error_code":0,"data":{"ok":true,"x":1}}), key), Ok(json!({"ok":true,"x":1})));
+        assert_eq!(postlogin(&json!({"error_code":0,"data":{"error_code":0,"x":1}}), key), Ok(json!({"error_code":0,"x":1})));
+        assert_eq!(postlogin(&json!({"error_code":0,"data":42}), key), Ok(json!(42)));
     }
 }
