@@ -18,6 +18,8 @@ use crate::{
 };
 
 const VIEWER_CACHE_TTL: Duration = Duration::from_secs(900);
+/// Auth domain của Zalo (wpa.zalo.me) — PC gọi viewer key ở đây (K7, P1-11a).
+const AUTH_HOST: &str = "https://wpa.zalo.me";
 const ZNOISE_BATCH_LIMIT: usize = 100_usize;
 const MAX_ID_LIST_LEN: usize = 200_usize;
 
@@ -352,18 +354,18 @@ async fn resolve_viewer_key(
         .or_else(|| body.get("force_refresh").filter(|v| !v.is_null()));
     let force_refresh = parse_bool_flag(force_val, "forceRefresh", false)?;
 
-    let (primary, secondary, viewer_path) = if is_family {
-        ("zfamily", Some("zcloud"), "/api/zfamily/get-viewer-key")
+    // PC gọi viewer key trên authDomain (https://wpa.zalo.me), params rỗng (K7, P1-11a).
+    let viewer_path = if is_family {
+        "/api/getFamilyViewerKey"
     } else {
-        ("zcloud", Some("mycloud"), "/api/zcloud/get-viewer-key")
+        "/api/getCloudViewerKey"
     };
-    let key_host = resolve_service_host(&receive.chat, primary, secondary, "https://zcloud-api.zalo.me")?;
     let cache = if is_family {
         &ZFAMILY_VIEWER_CACHE
     } else {
         &ZCLOUD_VIEWER_CACHE
     };
-    let cache_key = format!("{}|{}|{key_host}", receive.chat.own(), receive.chat.device());
+    let cache_key = format!("{}|{}|{AUTH_HOST}", receive.chat.own(), receive.chat.device());
 
     if !force_refresh {
         let cached = cache.lock().unwrap().get_cloned(&cache_key);
@@ -374,7 +376,7 @@ async fn resolve_viewer_key(
 
     let resp = receive
         .chat
-        .request(false, &key_host, viewer_path, json!({"imei": receive.chat.device()}))
+        .request(false, AUTH_HOST, viewer_path, json!({}))
         .await
         .map_err(send::upstream)?;
     let pair = extract_viewer_pair(&resp)
@@ -495,12 +497,12 @@ fn zcloud_spec_and_body(
         "get_family_usage" => (Method::Get, false, "/cloudmedia/info/pc/v1/family-usage"),
         "get_family_profile" => (Method::Get, true, "/zfamily/pc/family-profile/v1/family"),
         "get_cloud_upload_url" => (Method::Get, false, "/zalocloud/migration/v1/getuploadurl"),
-        "get_cloud_download_urls" => (Method::Post, false, "/cloudmedia/downloadurls/pc/v1"),
-        "verify_cloud_media" => (Method::Post, false, "/cloudmedia/queue/pc/verify"),
+        "get_cloud_download_urls" => (Method::Get, false, "/cloudmedia/downloadurls/pc/v1"),
+        "verify_cloud_media" => (Method::Get, false, "/cloudmedia/queue/pc/verify"),
         "ack_cloud_onboarding" => (Method::Post, false, "/cloudmedia/onboarding/pc/ack/v1"),
         "submit_cloud_verify_action" => (Method::Post, false, "/cloudmedia/onboarding/pc/ack/v2"),
         "migrate_cloud_recent" => (Method::Post, false, "/zalocloud/migration/v1/migraterecent"),
-        "reset_cloud_queue" => (Method::Post, false, "/cloudmedia/queue/pc/reset"),
+        "reset_cloud_queue" => (Method::Get, false, "/cloudmedia/queue/pc/reset"),
         "submit_cloud_media_ext_info" => (Method::Post, false, "/cloudmedia/queue/pc/submitMediaExtInfo"),
         _ => unreachable!(),
     };
@@ -531,11 +533,11 @@ fn zcloud_spec_and_body(
         | "reset_cloud_queue" => json!({"imei": imei}),
         "get_cloud_upload_url" => {
             let count = parse_upload_file_count(body)?;
-            json!({"numberOfFiles": count, "imei": imei})
+            json!({"number_of_files": count, "imei": imei})
         }
         "get_cloud_download_urls" => {
             let list = parse_noise_ids(body)?;
-            json!({"listNoiseIds": list, "imei": imei})
+            json!({"list_noise_ids": list, "imei": imei})
         }
         "verify_cloud_media" => {
             let mut obj = parse_json_object_opt(body.get("options"), "options")?.unwrap_or_default();
@@ -565,13 +567,16 @@ fn zcloud_spec_and_body(
 
 async fn run_zcloud(receive: &Receive, action: &str, body: &Value) -> Result<Value, Response> {
     let (method, is_family, path, req_body) = zcloud_spec_and_body(action, body, receive.chat.device())?;
-    let pair = resolve_viewer_key(receive, body, is_family).await?;
-
+    // Kiểm tra host đích TRƯỚC khi lấy viewer key: host đích độc (service map trỏ
+    // evil.invalid) phải lỗi url_zalo_bi_chan mà không gọi mạng lần nào — kể cả cuộc
+    // gọi viewer key hợp lệ lên authDomain (P1-11a đổi host viewer key sang cố định,
+    // nên thứ tự cũ sẽ gọi mạng trước khi chặn).
     let target_host = if is_family {
         resolve_service_host(&receive.chat, "zfamily", None, "https://zfml.chat.zalo.me")?
     } else {
         resolve_service_host(&receive.chat, "zcloud", None, "https://zcld.chat.zalo.me")?
     };
+    let pair = resolve_viewer_key(receive, body, is_family).await?;
     let mut query = BTreeMap::new();
     if !pair.viewer_key.is_empty() {
         query.insert("viewer_key".to_owned(), json!(pair.viewer_key));
