@@ -162,7 +162,7 @@ Các biến dưới đây là biến app cần đọc để giữ tương thích
 | `ZALO_PC_INCOMING_INIT_BACKUPS` | `3` | Số backup relay tối đa được init sớm cho cuộc gọi đến (chính + tối đa 3; `0` = chỉ init relay chính). (`src/calls/udp.rs`.) |
 | `ZALO_PC_INCOMING_NO_PLATFORM` | tắt | Thử nghiệm A/B: bỏ khóa `platform` khỏi thân trả lời 11303; mặc định giữ `platform:2`. (`src/calls/relay.rs`.) |
 | `ZALO_PC_INCOMING_GCC_OFF` | tắt | Thử nghiệm A/B: gửi `gccMode=0`, `gccAudio=0`, `gccSVLR=0`. (`src/calls/relay.rs`.) |
-| `ZALO_PC_INCOMING_RESCUE` | `0` (tắt) | Cơ chế cứu cuộc gọi đến (gửi lại 11303, đổi relay) CHƯA triển khai trong nhánh này theo quyết định của chủ máy; mã nguồn không đọc biến này. Chỉ port phần tốt: init sớm backup, guard `phone_received` khi có media đầu. |
+| `ZALO_PC_INCOMING_RESCUE` | `0` (tắt) | Cơ chế cứu cuộc gọi đến (gửi lại 11303, đổi relay) CHƯA triển khai trong nhánh này theo quyết định của chủ máy; mã nguồn không đọc biến này. Chỉ port phần tốt: init sớm backup, guard chặn đổi relay sau media đầu (`Worker::first`/`media_seen`; cờ `phone_received` đã bỏ ở RALO-TRIEN-KHAI-2-7 vì không có caller). |
 | `ZALO_PC_P2P` / `ZALO_PC_P2P_HOSTS` | tự chọn / rỗng | Bật P2P và danh sách host có thể tới từ điện thoại. (`APP/incoming_call.py:48–54,496–500`.) |
 | `ZALO_PC_ECHO_DELAY_MS` / `ZALO_PC_ECHO_RATIO` | `300-750` / `2.0` | Khoảng trễ và tỷ lệ chống vọng. (`APP/audio_rx.py:36–56`.) |
 | `ZALO_PC_MIC_AGC` / `ZALO_PC_MIC_AGC_MAX_DB` | bật / `18` dB | AGC mic và gain tối đa. (`APP/audio_gain.py:43–60`.) |

@@ -166,8 +166,6 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
 
 struct Shared {
     stop:AtomicBool, init:AtomicBool, hold:AtomicBool, answered:AtomicBool,flush:AtomicBool,video_active:AtomicBool,
-    /// Đã nhận gói media đầu của điện thoại (guard hủy rescue / chặn đổi relay sau first media, P0-5).
-    phone_received:AtomicBool,
     state:Mutex<MediaState>, stats:Mutex<Stats>, source:Mutex<Option<tokio::task::JoinHandle<()>>>,sink:Mutex<Option<tokio::task::JoinHandle<()>>>,video_source:Mutex<Option<tokio::task::JoinHandle<()>>>,
     pcm_tx:mpsc::Sender<audio::PcmFrame>, video_tx:mpsc::Sender<video::VideoFrame>, video_generation:std::sync::atomic::AtomicU64, output:broadcast::Sender<Vec<u8>>, token:String,
     speaker_output:broadcast::Sender<Vec<u8>>, echo:Mutex<Option<echo::Gate>>, duplex_started:Mutex<Option<Instant>>,
@@ -299,7 +297,7 @@ impl MediaTransport for UdpMedia {
             per_relay:families.iter().map(|&family|RelayStats {family,..Default::default()}).collect(),
             ..Default::default()
         };
-        let shared=Arc::new(Shared {stop:AtomicBool::new(false),init:AtomicBool::new(false),hold:AtomicBool::new(options.hold_media),answered:AtomicBool::new(false),flush:AtomicBool::new(false),video_active:AtomicBool::new(false),phone_received:AtomicBool::new(false),
+        let shared=Arc::new(Shared {stop:AtomicBool::new(false),init:AtomicBool::new(false),hold:AtomicBool::new(options.hold_media),answered:AtomicBool::new(false),flush:AtomicBool::new(false),video_active:AtomicBool::new(false),
             state:Mutex::new(MediaState {srtp_wired:relay.srtp_key.is_some(),..Default::default()}),stats:Mutex::new(initial_stats),source:Mutex::new(None),sink:Mutex::new(None),video_source:Mutex::new(None),pcm_tx,video_tx,video_generation:Default::default(),output,token,
             speaker_output,echo:Mutex::new(None),duplex_started:Mutex::new(None),
             speaker_url:Mutex::new(None),
@@ -329,9 +327,6 @@ impl MediaTransport for UdpMedia {
     }
     fn relay_selected(&self,id:u32)->Option<tokio::sync::watch::Receiver<Option<RelayEndpoint>>> {
         self.with(id,|s|Ok(s.relay_selected.subscribe())).ok()
-    }
-    fn phone_received(&self,id:u32)->bool {
-        self.with(id,|s|Ok(s.phone_received.load(Ordering::Acquire))).unwrap_or(false)
     }
     fn set_hold_media(&self,id:u32,hold:bool)->Result<(),MediaError>{self.with(id,|s|{s.hold.store(hold,Ordering::Release);Ok(())})}
     fn mark_answered(&self,id:u32){let _=self.with(id,|s|{s.answered.store(true,Ordering::Release);Ok(())});}
@@ -851,7 +846,7 @@ impl Worker {
         self.highest_rx_seq=seq;
         self.audio_peer_ssrc=Some(peer);
         self.peer=Some(peer);self.plain=plain[0]&16==0;self.first=true;self.valid_audio=true;
-        if !self.first_packet {self.first_packet=true;self.shared.phone_received.store(true,Ordering::Release);let _=self.events.send(MediaEvent::FirstPhonePacket);}
+        if !self.first_packet {self.first_packet=true;let _=self.events.send(MediaEvent::FirstPhonePacket);}
         let gain=*self.shared.speaker_gain.lock().unwrap();
         let ordered=self.jitter.push(seq,decoded[..n].to_vec());
         {
@@ -918,7 +913,7 @@ impl Worker {
         let Some(relay)=self.video_relay else{return;};self.follow(relay);if relay!=self.selected{return;}
         for frame in frames {
             self.first=true;self.valid_audio=true;
-            if !self.first_packet{self.first_packet=true;self.shared.phone_received.store(true,Ordering::Release);let _=self.events.send(MediaEvent::FirstPhonePacket);}
+            if !self.first_packet{self.first_packet=true;let _=self.events.send(MediaEvent::FirstPhonePacket);}
             if !self.video_on{self.video_on=true;let _=self.events.send(MediaEvent::PeerVideo {enabled:true});}
             if !self.video_decoder.frame(frame){self.video.need_key=true;}
         }
