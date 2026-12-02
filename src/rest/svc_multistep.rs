@@ -567,13 +567,16 @@ fn zcloud_spec_and_body(
 
 async fn run_zcloud(receive: &Receive, action: &str, body: &Value) -> Result<Value, Response> {
     let (method, is_family, path, req_body) = zcloud_spec_and_body(action, body, receive.chat.device())?;
-    let pair = resolve_viewer_key(receive, body, is_family).await?;
-
+    // Kiểm tra host đích TRƯỚC khi lấy viewer key: host đích độc (service map trỏ
+    // evil.invalid) phải lỗi url_zalo_bi_chan mà không gọi mạng lần nào — kể cả cuộc
+    // gọi viewer key hợp lệ lên authDomain (P1-11a đổi host viewer key sang cố định,
+    // nên thứ tự cũ sẽ gọi mạng trước khi chặn).
     let target_host = if is_family {
         resolve_service_host(&receive.chat, "zfamily", None, "https://zfml.chat.zalo.me")?
     } else {
         resolve_service_host(&receive.chat, "zcloud", None, "https://zcld.chat.zalo.me")?
     };
+    let pair = resolve_viewer_key(receive, body, is_family).await?;
     let mut query = BTreeMap::new();
     if !pair.viewer_key.is_empty() {
         query.insert("viewer_key".to_owned(), json!(pair.viewer_key));
