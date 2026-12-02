@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, path::Path, sync::{Arc, Mutex, atomic::{AtomicU32, AtomicU64, Ordering}}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicU32, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -55,8 +55,69 @@ pub struct StartupStatus {
     pub backfill_done: bool,
 }
 
+/// TTL khóa chống trùng (giây) — khớp `ZALO_PC_INCOMING_MAX_AGE` mặc định 120 s
+/// (docs/HOP-DONG.md): request phát lại trong 120 s sau khởi động lại vẫn là trùng.
+const DEDUP_TTL_SECS: f64 = 120.0;
+/// Số khóa chống trùng giữ tối đa trong bộ nhớ (và trên đĩa).
+const DEDUP_MAX_ENTRIES: usize = 4000;
+/// Tệp lưu bền khóa chống trùng, đặt cạnh `answer_mode.json` trong cùng thư mục dữ liệu.
+const DEDUP_FILE: &str = "call_dedup.json";
+
+/// Một khóa chống trùng đã thấy: `at` đơn điệu để cắt theo TTL trong bộ nhớ,
+/// `wall` (giây wall-clock) để nạp lại sau khởi động lại, `via` là kênh nhận đầu tiên.
+struct DedupEntry { at: Instant, wall: f64, via: String }
+
 #[derive(Default)]
-struct EventDedup { seen: HashMap<String, (Instant, String)> }
+struct EventDedup { seen: HashMap<String, DedupEntry>, path: PathBuf }
+
+impl EventDedup {
+    /// Nạp khóa đã lưu bền từ `dir/call_dedup.json`; chỉ giữ mục còn trong TTL.
+    /// Tệp thiếu/hỏng, mục hỏng, mục quá hạn → bỏ qua, không bao giờ làm hỏng khởi động.
+    /// Mục quá hạn trong tệp được dọn khỏi đĩa ngay lúc nạp để tệp không phình.
+    fn load(dir: &Path) -> Self {
+        let path = dir.join(DEDUP_FILE);
+        let mut seen: HashMap<String, DedupEntry> = HashMap::new();
+        let now = crate::auth::now();
+        let mut total = 0usize;
+        if let Some(entries) = std::fs::read(&path).ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| value.as_array().cloned())
+        {
+            total = entries.len();
+            for entry in entries {
+                let Some(key) = entry["k"].as_str() else { continue };
+                let Some(wall) = entry["t"].as_f64() else { continue };
+                let Some(via) = entry["v"].as_str() else { continue };
+                let age = now - wall;
+                if !(0.0..DEDUP_TTL_SECS).contains(&age) { continue; }
+                seen.insert(key.to_owned(), DedupEntry {
+                    at: Instant::now() - Duration::from_secs_f64(age),
+                    wall, via: via.to_owned(),
+                });
+            }
+        }
+        let this = Self { seen, path };
+        if total > this.seen.len() {
+            // Tệp có mục quá hạn/hỏng: ghi lại chỉ phần còn dùng được.
+            let _ = this.save();
+        }
+        this
+    }
+
+    /// Ghi toàn bộ khóa còn trong TTL ra đĩa (ghi nguyên tử, quyền 0600 — theo mẫu
+    /// `AnswerModes`). Trả `None` khi chưa cấu hình đường dẫn (bản sao test-only),
+    /// `Some(false)` khi ghi lỗi — chống trùng trong bộ nhớ vẫn chạy, người gọi ghi vết.
+    fn save(&self) -> Option<bool> {
+        if self.path.as_os_str().is_empty() { return None; }
+        let now = crate::auth::now();
+        let entries: Vec<Value> = self.seen.iter()
+            .filter(|(_, entry)| (0.0..DEDUP_TTL_SECS).contains(&(now - entry.wall)))
+            .map(|(key, entry)| json!({"k": key, "t": entry.wall, "v": entry.via}))
+            .collect();
+        let bytes = serde_json::to_vec(&Value::Array(entries)).ok()?;
+        Some(crate::storage::write_private_atomic(&self.path, &bytes).is_ok())
+    }
+}
 
 /// Ngủ `delay`; trả false nếu cuộc gọi kết thúc trước (bên gửi huỷ bị thả hoặc phát tín hiệu) ⇒ bộ hẹn phải thoát ngay.
 async fn sleep_or_cancelled(delay: Duration, mut cancel: tokio::sync::watch::Receiver<()>) -> bool {
@@ -157,7 +218,7 @@ impl CallService {
 
     pub fn new_with_trace(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>, dir: &Path, trace: Arc<CallTrace>) -> Arc<Self> {
         Arc::new(Self { own: chat.own(), chat, hooks, events, store: Arc::new(CallStore::default()),
-            offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()),
+            offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::load(dir)),batch_gate:Mutex::new(()),
             answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()), media,
             min_ring:env_seconds("ZALO_PC_INCOMING_MIN_RING_SECONDS",3.0,15.0),connect_wait:env_seconds("ZALO_PC_INCOMING_CONNECT_WAIT",3.0,30.0),
             select_timeout:env_seconds("ZALO_PC_RELAY_SELECT_TIMEOUT",5.0,30.0),ring_timeout:Duration::from_secs(super::RING_TIMEOUT_SECONDS),
@@ -517,16 +578,23 @@ impl CallService {
     fn duplicate(&self, event: &CallEvent, via: &str) -> Option<String> {
         let key = crate::auth::digest(&format!("{}|{}|{}", event.action, event.call_id, event.raw));
         let mut dedup = self.event_dedup.lock().unwrap();
-        dedup.seen.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(120));
-        if let Some((_, first_via)) = dedup.seen.get(&key) {
-            return Some(first_via.clone());
+        dedup.seen.retain(|_, entry| entry.at.elapsed() < Duration::from_secs_f64(DEDUP_TTL_SECS));
+        if let Some(entry) = dedup.seen.get(&key) {
+            return Some(entry.via.clone());
         }
-        if dedup.seen.len() >= 4000 {
-            if let Some(oldest) = dedup.seen.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone()) {
+        if dedup.seen.len() >= DEDUP_MAX_ENTRIES {
+            if let Some(oldest) = dedup.seen.iter().min_by_key(|(_, entry)| entry.at).map(|(key, _)| key.clone()) {
                 dedup.seen.remove(&oldest);
             }
         }
-        dedup.seen.insert(key, (Instant::now(), via.to_owned()));
+        dedup.seen.insert(key, DedupEntry { at: Instant::now(), wall: crate::auth::now(), via: via.to_owned() });
+        // Lưu bền ngay khi ghi nhận khóa mới để tiến trình chết/khởi động lại giữa
+        // chừng vẫn nhận ra bản phát lại; lỗi ghi không chặn xử lý cuộc gọi.
+        let persisted = dedup.save();
+        drop(dedup);
+        if persisted == Some(false) {
+            self.trace.note_general("dedup_persist", "ok=false reason=persist_failed");
+        }
         None
     }
 

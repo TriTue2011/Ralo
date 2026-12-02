@@ -2062,3 +2062,113 @@ async fn video_decode_events_record_calltrace_and_media_status_exposes_video_vie
     }
     service.shutdown();
 }
+
+/// P1-9 (RALO-TRIEN-KHAI-2-10): dung lai CallService tren CUNG thu muc du lieu,
+/// mo phong khoi dong lai ung dung — chi tep tren dia con song, bo nho da mat.
+fn restart_service(root: &Fixture, wire: &Wire, addr: std::net::SocketAddr) -> Arc<CallService> {
+    let endpoints = ZaloEndpoints::loopback(addr);
+    let mut http = ZaloHttp::new(endpoints.clone(), "synthetic-agent").unwrap();
+    http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+    let session: Session = serde_json::from_value(json!({"zpw_sek":"fake-cookie","zpw_enk":KEY,"device_id":"synthetic-device","uid":"fake-own","client":"pc"})).unwrap();
+    let chat = Arc::new(Chat::new(Arc::new(http), endpoints, session, (24, 697), Arc::new(std::sync::atomic::AtomicBool::new(true)), Arc::new(crate::zalo::file_async::FileAsync::default())));
+    let hooks = Webhooks::open(&root.0, &json!({"call_webhook_url": format!("http://{}/hook", addr)}));
+    let media = Arc::new(FakeMedia { first: false, actions: wire.timeline.clone(), ..Default::default() });
+    let mut service = CallService::new(chat, hooks, Arc::new(EventHub::default()), Some(media), &root.0);
+    let inner = Arc::get_mut(&mut service).unwrap();
+    inner.min_ring = Duration::ZERO;
+    inner.connect_wait = Duration::from_millis(100);
+    service
+}
+
+#[tokio::test]
+async fn dedup_keys_survive_restart_request_replay_is_duplicate() {
+    let (service, _media, wire, root, server) = setup(0, 0, false, false).await;
+    let batch = event("request", 921);
+    service.handle_batch_from(&batch, "ws");
+    assert!(service.store.find(921).is_some(), "request phai tao cuoc goi incoming");
+    let dedup_file = root.0.join("call_dedup.json");
+    assert!(dedup_file.exists(), "khoa chong trung phai duoc luu ben vao call_dedup.json");
+    service.shutdown();
+    drop(service);
+    let restarted = restart_service(&root, &wire, server.addr);
+    restarted.handle_batch_from(&batch, "ctrl_poll");
+    let log = std::fs::read_to_string(root.0.join("calltrace/921.log")).unwrap();
+    assert!(
+        log.contains("via=ctrl_poll ignored=true reason=duplicate same_raw=true first_via=ws"),
+        "phat lai sau khoi dong lai phai bi loai bo nhu trung lap, log:\n{log}"
+    );
+    restarted.shutdown();
+}
+
+#[tokio::test]
+async fn dedup_expired_keys_are_dropped_on_restart() {
+    let (service, _media, wire, root, server) = setup(0, 0, false, false).await;
+    let batch = event("request", 922);
+    service.handle_batch_from(&batch, "ws");
+    assert!(service.store.find(922).is_some());
+    // Gia khoa da luu thanh 300 s truoc (qua TTL 120 s), roi khoi dong lai.
+    let dedup_file = root.0.join("call_dedup.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&dedup_file).unwrap()).unwrap();
+    for entry in data.as_array_mut().unwrap() {
+        entry["t"] = json!(crate::auth::now() - 300.0);
+    }
+    std::fs::write(&dedup_file, serde_json::to_vec(&data).unwrap()).unwrap();
+    service.shutdown();
+    drop(service);
+    let restarted = restart_service(&root, &wire, server.addr);
+    restarted.handle_batch_from(&batch, "ctrl_poll");
+    assert!(restarted.store.find(922).is_some(), "khoa het han phai duoc quen: phat lai phai tao cuoc goi moi");
+    let log = std::fs::read_to_string(root.0.join("calltrace/922.log")).unwrap();
+    assert!(
+        !log.contains("reason=duplicate same_raw=true"),
+        "khoa het han khong duoc coi la trung lap, log:\n{log}"
+    );
+    restarted.shutdown();
+}
+
+#[tokio::test]
+async fn dedup_answer_ack_replay_after_restart_is_noop() {
+    let (service, _media, wire, root, server) = setup(0, 0, false, false).await;
+    let batch = event("answer_ack", 923);
+    service.handle_batch_from(&batch, "ws");
+    service.shutdown();
+    drop(service);
+    let restarted = restart_service(&root, &wire, server.addr);
+    restarted.handle_batch_from(&batch, "ctrl_poll");
+    let log = std::fs::read_to_string(root.0.join("calltrace/923.log")).unwrap();
+    assert_eq!(
+        log.matches("stage=answer_ack").count(),
+        1,
+        "answer_ack phat lai sau khoi dong lai phai la no-op, log:\n{log}"
+    );
+    restarted.shutdown();
+}
+
+#[tokio::test]
+async fn dedup_corrupt_file_does_not_break_startup() {
+    let root = Fixture::new();
+    std::fs::write(root.0.join("call_dedup.json"), b"khong phai json {").unwrap();
+    let wire = Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        hooks: Arc::new(Mutex::new(Vec::new())),
+        answer_code: 0,
+        request_status: 0,
+        redirect: false,
+        token: URL_SAFE_NO_PAD.encode([31u8; 115]),
+        allocation_key: Arc::new(Mutex::new(None)),
+        timeline: Default::default(),
+    };
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/api/voicecall/{*path}", get(signal))
+            .route("/hook", post(hook))
+            .with_state(wire.clone()),
+    )
+    .await;
+    let service = restart_service(&root, &wire, server.addr);
+    service.handle_batch_from(&event("request", 924), "ws");
+    assert!(service.store.find(924).is_some(), "tep dedup hong khong duoc chan cuoc goi den");
+    let data: Value = serde_json::from_slice(&std::fs::read(root.0.join("call_dedup.json")).unwrap()).unwrap();
+    assert!(data.is_array(), "sau khi ghi khoa moi, tep dedup phai la JSON hop le");
+    service.shutdown();
+}
