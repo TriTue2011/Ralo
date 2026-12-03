@@ -1,5 +1,9 @@
 name: Image
 
+# Đẩy ảnh lên GHCR (:latest, :vX, :X), nhị phân Linux vào Release và ảnh loader CHỈ khi có thẻ phát hành (job publish có `if` theo thẻ).
+# Thẻ tới từ auto-release.yml (workflow_dispatch với `tag`), và auto-release chỉ chạy SAU KHI ci.yml xanh trên đúng commit đó;
+# hoặc từ deploy/phat-hanh.py chạy tay (đã `./build.sh test`). Lượt push main thường chỉ dựng thử + kiểm khói (job verify),
+# KHÔNG đẩy gì lên GHCR — nên commit làm hỏng cargo test không bao giờ thành :latest (Watchtower/add-on kéo :latest).
 on:
   push:
     branches: [main]
@@ -36,7 +40,6 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
-          GITHUB_REF_FULL: ${{ github.ref }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -63,11 +66,9 @@ jobs:
 
           IMAGE="ghcr.io/tritue2011/zalo-rs"
           TAGS="${IMAGE}:sha-${SHA:0:7}"
-          if [ -n "$TAG" ] || [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
-            TAGS="${TAGS}"$'\n'"${IMAGE}:latest"
-          fi
+          # :latest chỉ đi cùng thẻ phát hành (đã qua cổng CI của auto-release.yml); lượt push main thường không bao giờ đẩy ảnh.
           if [ -n "$TAG" ]; then
-            TAGS="${TAGS}"$'\n'"${IMAGE}:${TAG}"$'\n'"${IMAGE}:${VER}"
+            TAGS="${TAGS}"$'\n'"${IMAGE}:latest"$'\n'"${IMAGE}:${TAG}"$'\n'"${IMAGE}:${VER}"
           fi
 
           # Image loader công khai cho add-on (kho riêng): chỉ đẩy khi có thẻ phát hành; thẻ không chữ v = «version» của add-on.
@@ -163,9 +164,54 @@ jobs:
             exit 1
           fi
 
+      # Nhánh add-on của entrypoint.sh (có /data/options.json): đọc tuỳ chọn, dời dữ liệu sang /data/state, bật Ingress, chown rồi hạ quyền.
+      # Nhánh này không chạy ở lượt trên (chỉ biến môi trường) và trước đây chỉ được `bash -n`.
+      - name: Kiểm nhánh add-on (options.json giả, /data/state, Ingress, không-root)
+        run: |
+          set -euo pipefail
+          DATA="$RUNNER_TEMP/addon-data"
+          mkdir -p "$DATA"
+          printf '%s' '{"app_user":"ci-user","app_password":"ci-fake-password-only","ui":true}' > "$DATA/options.json"
+          docker rm -f zalo-rs-smoke-addon >/dev/null 2>&1 || true
+          trap 'docker rm -f zalo-rs-smoke-addon >/dev/null 2>&1 || true' EXIT
+          docker run -d --name zalo-rs-smoke-addon -p 127.0.0.1:18081:8080 -v "$DATA:/data" zalo-rs:verify
+
+          ok=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18081/api/app/status >/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::Nhánh add-on: API sức khoẻ không trả lời sau 60 giây — nhật ký container:"
+            docker logs zalo-rs-smoke-addon 2>&1 | sed 's/ci-fake-password-only/***/g' | tail -50
+            exit 1
+          fi
+          SRV_UID="$(docker exec zalo-rs-smoke-addon awk '/^Uid:/{print $2}' /proc/1/status)"
+          if [ "$SRV_UID" = "0" ]; then
+            echo "::error::Nhánh add-on: tiến trình zalo-rs chạy bằng root (Uid=$SRV_UID)"
+            exit 1
+          fi
+          if [ "$(stat -c %u "$DATA/state")" != "10001" ]; then
+            echo "::error::Nhánh add-on: /data/state không thuộc uid 10001 (không có thư mục, hoặc chown không chạy)"
+            exit 1
+          fi
+          ENV_DUMP="$(docker exec zalo-rs-smoke-addon cat /proc/1/environ | tr '\0' '\n')"
+          if ! grep -qx 'ZALO_PC_INGRESS=1' <<< "$ENV_DUMP"; then
+            echo "::error::Nhánh add-on: ZALO_PC_INGRESS=1 chưa được bật khi có options.json"
+            exit 1
+          fi
+          if docker logs zalo-rs-smoke-addon 2>&1 | grep -qF "ci-fake-password-only"; then
+            echo "::error::Nhánh add-on: phát hiện mật khẩu trong log container"
+            exit 1
+          fi
+
   publish:
     name: Đẩy ảnh đa kiến trúc lên GHCR
     needs: verify
+    if: needs.verify.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:

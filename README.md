@@ -2,7 +2,7 @@
 
 **Ralo** — gateway Zalo viết bằng Rust chạy nền, cung cấp API HTTP/SSE tương thích tích hợp Home Assistant và giao diện web nhúng.
 
-> **Lưu ý kho riêng tư (private):** Khác với `tele-rust` (kho công khai, kéo ảnh chạy thẳng không cần token), kho **`Ralo` là kho RIÊNG TƯ**. Khi cài đặt qua **Add-on Home Assistant**, add-on dùng ảnh khởi động công khai (`ghcr.io/tritue2011/zalo-rs-loader`, không chứa mã) và bắt buộc có **`github_token`** (chỉ đọc kho riêng `TriTue2011/zalo-rs`) ở lần chạy đầu để tải bản chạy về `/data`; sau lần đầu, token hết hạn vẫn chạy bình thường bằng bản đã lưu. Xem chi tiết tại [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md).
+> **Lưu ý kho riêng tư (private):** Khác với `tele-rust` (kho công khai, kéo ảnh chạy thẳng không cần token), kho **`Ralo` là kho RIÊNG TƯ**. Khi cài đặt qua **Add-on Home Assistant**, add-on dùng ảnh khởi động công khai (`ghcr.io/tritue2011/zalo-rs-loader`, không chứa mã) và bắt buộc có **`github_token`** (chỉ đọc kho riêng `TriTue2011/Ralo`) ở lần chạy đầu để tải bản chạy về `/data`; sau lần đầu, token hết hạn vẫn chạy bình thường bằng bản đã lưu. Xem chi tiết tại [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md).
 
 > **Cảnh báo:** Đây là **dự án không chính thức, không liên kết, không được tài trợ hay xác nhận bởi Zalo / VNG**. Người dùng tự chịu trách nhiệm khi triển khai, cấu hình và vận hành với tài khoản của mình.
 
@@ -82,7 +82,7 @@ HTTPS và chuyển hướng trình duyệt đều bật mặc định, kể cả
 
 Chỉ GET có `Accept: text/html` được xét chuyển hướng; API `/api/*` (kể cả xem/tải tệp), webhook, SSE/WebSocket, fetch/XHR, yêu cầu có `X-Ingress-Path` và nguồn loopback `127.0.0.1`/`::1` vẫn giữ HTTP. Sau khi trang mở qua HTTPS, các liên kết tệp tương đối của WebUI cũng dùng HTTPS. URL API HTTP được gọi trực tiếp vẫn là HTTP. App macOS tải từ `http://127.0.0.1` tiếp tục hoạt động như cũ. Cookie phiên trả qua TLS tự gắn `Secure`; sau khi chuyển sang HTTPS có thể cần đăng nhập lại một lần. Home Assistant vẫn có thể gọi API HTTP. Đặt `ZALO_PC_HTTPS_REDIRECT=0` trong `.env` để tắt riêng chuyển hướng; `ZALO_PC_HTTPS=0` tắt cả HTTPS lẫn chuyển hướng. Reverse proxy kết thúc TLS cần gửi `X-Ingress-Path` khi dùng HA ingress, hoặc tắt chuyển hướng tại backend để tránh vòng chuyển hướng.
 
-> Vì kho `zalo-rs` là **riêng tư**, trước khi kéo ảnh `ghcr.io/tritue2011/zalo-rs:latest` cần đăng nhập GHCR bằng token có quyền `read:packages` (`docker login ghcr.io`), hoặc tự dựng ảnh cục bộ bằng `docker build -t ghcr.io/tritue2011/zalo-rs:latest .`.
+> Vì kho `Ralo` là **riêng tư**, trước khi kéo ảnh `ghcr.io/tritue2011/zalo-rs:latest` cần đăng nhập GHCR bằng token có quyền `read:packages` (`docker login ghcr.io`), hoặc tự dựng ảnh cục bộ bằng `docker build -t ghcr.io/tritue2011/zalo-rs:latest .`.
 
 ### 1. Chạy bằng `docker run`
 
@@ -149,9 +149,9 @@ docker compose logs -f zalo-rs
 
 ## Add-on Home Assistant (kho riêng tư + token GitHub)
 
-> **Quan trọng:** Kho `zalo-rs` là **kho RIÊNG TƯ (private)** — khác với `tele-rust` (công khai, không cần token). Để cài đặt và chạy add-on trên Home Assistant, bạn **bắt buộc phải có token GitHub chỉ đọc (`github_token`)** ở lần khởi chạy đầu tiên.
+> **Quan trọng:** Kho `Ralo` là **kho RIÊNG TƯ (private)** — khác với `tele-rust` (công khai, không cần token). Để cài đặt và chạy add-on trên Home Assistant, bạn **bắt buộc phải có token GitHub chỉ đọc (`github_token`)** ở lần khởi chạy đầu tiên.
 
-- **Cơ chế hoạt động (giống `zalo_calling`):** Add-on khai báo ảnh khởi động công khai `ghcr.io/tritue2011/zalo-rs-loader` (không chứa mã nguồn/nhị phân riêng). Ở lần khởi động đầu, loader dùng `github_token` (`password(20,255)`, quyền `Contents: Read-only` vào kho `TriTue2011/zalo-rs`) để tải bản chạy về lưu trong `/data` (có thể ghim phiên bản qua `app_version`, để trống = bản theo add-on, `latest` = bản mới nhất).
+- **Cơ chế hoạt động (giống `zalo_calling`):** Add-on khai báo ảnh khởi động công khai `ghcr.io/tritue2011/zalo-rs-loader` (không chứa mã nguồn/nhị phân riêng). Ở lần khởi động đầu, loader dùng `github_token` (`password(20,255)`, quyền `Contents: Read-only` vào kho `TriTue2011/Ralo`) để tải bản chạy về lưu trong `/data` (có thể ghim phiên bản qua `app_version`, để trống = bản theo add-on, `latest` = bản mới nhất).
 - **Khi token hết hạn:** Sau lần tải đầu tiên, nếu token hết hạn hoặc bị thu hồi, add-on **vẫn khởi động và chạy bình thường** bằng bản đã lưu trên đĩa; chỉ khi cần cập nhật lên phiên bản mới mới cần cấp lại token còn hạn.
 - **Hướng dẫn chi tiết:** Xem cách tạo token Fine-grained PAT, cách thêm kho add-on và bảng ánh xạ toàn bộ tuỳ chọn cấu hình trong [`addon/zalo-rs/DOCS.md`](addon/zalo-rs/DOCS.md) và [`addon/zalo-rs/README.md`](addon/zalo-rs/README.md).
 

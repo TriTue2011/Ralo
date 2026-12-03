@@ -31,7 +31,7 @@ FROM debian:bookworm-slim AS runtime
 
 ARG APP_VERSION=""
 
-LABEL org.opencontainers.image.source="https://github.com/TriTue2011/zalo-rs" \
+LABEL org.opencontainers.image.source="https://github.com/TriTue2011/Ralo" \
       org.opencontainers.image.title="zalo-rs" \
       org.opencontainers.image.description="Gateway Zalo viết bằng Rust chạy nền, API HTTP/SSE cho Home Assistant và giao diện web nhúng" \
       org.opencontainers.image.licenses="MIT" \

@@ -84,12 +84,13 @@ Nếu mở cổng trực tiếp của add-on ra LAN, GET điều hướng có `A
 
 Khi chạy trực tiếp bằng ảnh ứng dụng `ghcr.io/tritue2011/zalo-rs:latest` (từ kho riêng, cần `docker login ghcr.io` bằng token có quyền `read:packages`, hoặc tự dựng từ `Dockerfile`), container khởi động bằng `entrypoint` tự `chown 10001:10001` thư mục `/data` rồi hạ quyền xuống UID/GID `10001` (`zalo`).
 
-Ví dụ `docker run`:
+Ví dụ `docker run` (giữ `--init`: zalo-rs không tự xử lý SIGTERM, thiếu cờ này `docker stop` treo 10 giây rồi bị SIGKILL):
 
 ```bash
 docker run -d \
   --name zalo-rs \
   --restart unless-stopped \
+  --init \
   -p 127.0.0.1:8080:8080 \
   -v zalo-rs-data:/data \
   -e ZALO_PC_APP_USER=admin \

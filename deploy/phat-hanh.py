@@ -144,8 +144,8 @@ def main():
     if git("rev-list", "--count", "HEAD..origin/main") != "0":
         die("main cục bộ tụt sau origin/main, hãy kéo về trước")
     if os.environ.get("PHAT_HANH_SKIP_BUILD_TEST"):
-        # auto-release.yml chạy trong GitHub Actions: bỏ qua ./build.sh test VÌ ci.yml đã tự kiểm cargo test
-        # trên cloud runner cho ĐÚNG commit này rồi (workflow riêng, cùng push). Không bỏ qua khi chạy tay.
+        # auto-release.yml chạy trong GitHub Actions SAU KHI ci.yml xanh (workflow_run) và chỉ khi đầu main vẫn là đúng commit CI đã kiểm:
+        # bỏ qua ./build.sh test VÌ cargo test đã chạy xong và đạt trên cloud runner cho ĐÚNG commit này. Không bỏ qua khi chạy tay.
         print("== bỏ qua ./build.sh test (PHAT_HANH_SKIP_BUILD_TEST=1, ci.yml đã kiểm trên cloud runner)")
     else:
         print("== chạy ./build.sh test (phải mã thoát 0)")

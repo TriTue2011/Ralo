@@ -1,16 +1,25 @@
 name: Auto Release
 
-# Mỗi lần đẩy lên main (trừ chính bản thân commit phát hành, tránh vòng lặp vô tận): tự tăng patch version,
-# gắn thẻ, tạo GitHub Release — y hệt deploy/phat-hanh.py chạy tay, chỉ bỏ bước build.sh test (cần Rust/Docker
-# hoặc máy dựng riêng, gây trùng lặp) vì ci.yml đã tự kiểm cargo test cho ĐÚNG commit này trong một workflow
-# riêng chạy song song trên cùng lần push.
+# Chạy SAU KHI workflow «CI» (ci.yml: cargo test + kiểm Python/loader) kết thúc XANH trên push vào main — không còn chạy song song
+# với CI. Tự tăng patch version, gắn thẻ, tạo GitHub Release — y hệt deploy/phat-hanh.py chạy tay, chỉ bỏ bước build.sh test
+# (cần Rust/Docker hoặc máy dựng riêng, gây trùng lặp) vì ci.yml đã chạy cargo test cho ĐÚNG commit này và đã xanh.
+# Tên workflow ở dòng `workflows:` PHẢI trùng `name:` của ci.yml (đổi tên CI mà không đổi ở đây ⇒ không bản nào được phát hành);
+# tests/contract/kiem_addon_ci.py kiểm sự khớp này.
+#
+# Ba bảo đảm (đều là điều kiện của job bên dưới, không dựa vào tin tưởng):
+#  1. CI kết luận `success` và là lần chạy do `push` (không phải pull_request).
+#  2. Đầu nhánh main lúc phát hành vẫn ĐÚNG commit CI đã kiểm. Nếu có commit mới đẩy lên trong lúc CI chạy thì bỏ qua lượt này:
+#     commit mới có lần CI riêng và sẽ tự kích hoạt lượt phát hành của nó (không bao giờ gắn thẻ lên mã chưa qua CI).
+#  3. Commit phát hành («release: v…») và commit có «[skip release]» bị bỏ qua, tránh vòng lặp vô tận.
 #
 # BÀI HỌC từ tele-rust (26/11): thẻ do GITHUB_TOKEN tự đẩy KHÔNG kích hoạt lại workflow Image/CI (GitHub tự
 # chặn push do GITHUB_TOKEN gây ra kích hoạt lại workflow khác, tránh vòng lặp vô hạn) — nên KHÔNG dựa vào
 # push:tags kích hoạt image.yml, chủ động gọi workflow_dispatch của nó ngay sau khi tạo thẻ (API call, không
-# phải push, GITHUB_TOKEN gọi được bình thường).
+# phải push, GITHUB_TOKEN gọi được bình thường). image.yml chỉ đẩy ảnh (:latest, :vX, nhị phân Release) cho lượt có thẻ này.
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
 
 permissions:
@@ -27,26 +36,47 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: >-
-      !startsWith(github.event.head_commit.message, 'release: v') &&
-      !contains(github.event.head_commit.message, '[skip release]')
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      !startsWith(github.event.workflow_run.head_commit.message, 'release: v') &&
+      !contains(github.event.workflow_run.head_commit.message, '[skip release]')
     steps:
+      # phat-hanh.py đòi đứng ở NHÁNH main (không chấp nhận HEAD tách rời) nên lấy main rồi so với commit CI đã kiểm ở bước sau.
       - uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Chỉ phát hành đúng commit mà CI đã xanh
+        id: khop
+        env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          MAIN_SHA="$(git rev-parse HEAD)"
+          if [ "$MAIN_SHA" = "$TESTED_SHA" ]; then
+            echo "phat_hanh=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main đã tiến tới ${MAIN_SHA:0:7}, CI xanh là của ${TESTED_SHA:0:7} — bỏ qua; CI của commit mới sẽ phát hành."
+            echo "phat_hanh=0" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Cấu hình tác giả commit
+        if: steps.khop.outputs.phat_hanh == '1'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Tăng phiên bản patch + tag + Release
+        if: steps.khop.outputs.phat_hanh == '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PHAT_HANH_SKIP_BUILD_TEST: "1"
         run: python3 deploy/phat-hanh.py patch
 
       - name: Tự kích hoạt dựng ảnh cho đúng thẻ vừa tạo (push:tags bị GitHub chặn cascade từ GITHUB_TOKEN)
+        if: steps.khop.outputs.phat_hanh == '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

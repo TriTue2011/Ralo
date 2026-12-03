@@ -54,7 +54,7 @@ reason() {  # reason <mã HTTP>
 api_json() {  # api_json <đường> <tệp ra>: in mã HTTP
   curl -sS -L -o "$2" -w '%{http_code}' --max-time 30 \
     -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $TOKEN" \
-    "$API$1" 2>/dev/null || echo 000
+    "$API$1" 2>/dev/null || true   # curl lỗi (mất mạng) đã tự in 000 qua -w; KHÔNG thêm `echo 000` (thành 000000, reason() không khớp)
 }
 
 cached() {  # cached <thẻ>: có bản lưu dùng được không
@@ -93,7 +93,7 @@ download() {  # download: in thẻ đã tải vào stdout; lỗi ⇒ trả 1 và
   log "tải $tag ($ASSET) từ kho riêng…"
   # Bước 1 có token tới api.github.com; GitHub chuyển hướng sang máy chủ tải — curl không gửi Authorization sang máy khác.
   code="$(curl -sS -L -o "$tmp/a.tgz" -w '%{http_code}' --max-time 600 --max-filesize 268435456 \
-    -H "Accept: application/octet-stream" -H "Authorization: Bearer $TOKEN" "$url" 2>/dev/null || echo 000)"
+    -H "Accept: application/octet-stream" -H "Authorization: Bearer $TOKEN" "$url" 2>/dev/null || true)"
   [ "$code" = 200 ] || { log "không tải được tệp: $(reason "$code")."; return 1; }
   mkdir "$tmp/x"
   tar -xzf "$tmp/a.tgz" -C "$tmp/x" --no-same-owner zalo-rs entrypoint.sh 2>/dev/null \
