@@ -11,6 +11,11 @@ on:
         description: 'Phiên bản đóng gói (mặc định đọc từ Cargo.toml)'
         required: false
         type: string
+      allow_unsigned:
+        description: 'Cho phép dựng bản không ký số/công chứng (mặc định false; bật sẽ gắn -unsigned và kèm GATEKEEPER.md)'
+        required: false
+        type: boolean
+        default: false
     secrets:
       APPLE_SIGNING_IDENTITY:
         required: false
@@ -37,6 +42,11 @@ on:
         description: 'Phiên bản đóng gói (mặc định đọc từ Cargo.toml)'
         required: false
         type: string
+      allow_unsigned:
+        description: 'Cho phép dựng bản không ký số/công chứng (mặc định false; bật sẽ gắn -unsigned và kèm GATEKEEPER.md)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +65,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 60
     outputs:
-      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      artifact_name: ${{ steps.gate.outputs.artifact_name }}
       version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
@@ -89,37 +99,53 @@ jobs:
           print(m.group(1))
           ')"
           fi
-          # MAC_SIGN_STATE_BEGIN
-          # Cấu hình ký DỞ DANG (chỉ một phần bộ secrets) phải làm workflow FAIL, không được lặng lẽ rơi về ký ad-hoc.
-          # Không có secret ký nào = cho phép, nhưng artifact mang hậu tố -unsigned (xem deploy/macos/GATEKEEPER.md).
-          count_set() { local n=0 v; for v in "$@"; do if [ -n "$v" ]; then n=$((n + 1)); fi; done; echo "$n"; }
-          SIGN_SET="$(count_set "${APPLE_SIGNING_IDENTITY:-}" "${APPLE_CERTIFICATE_P12:-}" "${APPLE_CERTIFICATE_PASSWORD:-}")"
-          NOTARY_SET="$(count_set "${APPLE_NOTARY_APPLE_ID:-}" "${APPLE_NOTARY_TEAM_ID:-}" "${APPLE_NOTARY_PASSWORD:-}")"
-          SIGN_SUFFIX=""
-          if [ "$SIGN_SET" != 0 ] && [ "$SIGN_SET" != 3 ]; then
-            echo "::error::Cấu hình ký số dở dang: có ${SIGN_SET}/3 secret" \
-              "(APPLE_SIGNING_IDENTITY, APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD). Đặt đủ 3 hoặc xoá hết."
-            exit 1
-          fi
-          if [ "$NOTARY_SET" != 0 ] && [ "$NOTARY_SET" != 3 ]; then
-            echo "::error::Cấu hình công chứng dở dang: có ${NOTARY_SET}/3 secret" \
-              "(APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_TEAM_ID, APPLE_NOTARY_PASSWORD). Đặt đủ 3 hoặc xoá hết."
-            exit 1
-          fi
-          if [ "$SIGN_SET" = 0 ] && [ "$NOTARY_SET" != 0 ]; then
-            echo "::error::Có secret công chứng nhưng không có secret ký số: không công chứng được bản chưa ký."
-            exit 1
-          fi
-          if [ "$SIGN_SET" = 0 ]; then
-            SIGN_SUFFIX="-unsigned"
-            echo "::warning::Không có secret ký số Apple: dựng bản chưa ký (artifact -unsigned, ký ad-hoc)."
-          elif [ "$NOTARY_SET" = 0 ]; then
-            echo "::warning::Đã ký số nhưng không có secret công chứng:" \
-              "bản dựng chưa được công chứng, Gatekeeper vẫn có thể cảnh báo."
-          fi
-          # MAC_SIGN_STATE_END
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=ralo-${VER}-macos-universal${SIGN_SUFFIX}" >> "$GITHUB_OUTPUT"
+
+      - name: Kiểm cổng ký số và công chứng macOS (fail-fast)
+        id: gate
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned || false }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # BEGIN_MACOS_SIGNING_GATE
+          HAVE_SIGNING=0
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ -n "${APPLE_CERTIFICATE_P12:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then HAVE_SIGNING=1; fi
+          HAVE_NOTARY=0
+          if [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ] && [ -n "${APPLE_NOTARY_PASSWORD:-}" ]; then HAVE_NOTARY=1; fi
+          if [ "$HAVE_SIGNING" = "0" ] && [ "${ALLOW_UNSIGNED:-false}" != "true" ]; then
+            echo "::error::Thiếu secrets ký số Apple (APPLE_SIGNING_IDENTITY/P12/PASSWORD)." \
+              "Bổ sung secrets hoặc dispatch allow_unsigned=true (-unsigned + GATEKEEPER.md)."
+            exit 1
+          fi
+          if [ "$HAVE_NOTARY" = "0" ] && [ "${ALLOW_UNSIGNED:-false}" != "true" ]; then
+            echo "::error::Thiếu secrets công chứng Apple (APPLE_NOTARY_APPLE_ID/TEAM_ID/PASSWORD)." \
+              "Bổ sung secrets hoặc dispatch allow_unsigned=true (-unsigned + GATEKEEPER.md)."
+            exit 1
+          fi
+          IS_UNSIGNED=1
+          if [ "$HAVE_SIGNING" = "1" ] && [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi
+          if [ "$IS_UNSIGNED" = "1" ]; then
+            ARTIFACT_NAME="ralo-${VER:-0.0.0}-macos-universal-unsigned"
+          else
+            ARTIFACT_NAME="ralo-${VER:-0.0.0}-macos-universal"
+          fi
+          # END_MACOS_SIGNING_GATE
+          if [ "$IS_UNSIGNED" = "1" ]; then
+            echo "artifact_name=ralo-${VER}-macos-universal-unsigned" >> "$GITHUB_OUTPUT"
+          else
+            echo "artifact_name=ralo-${VER}-macos-universal" >> "$GITHUB_OUTPUT"
+          fi
+          echo "is_unsigned=${IS_UNSIGNED}" >> "$GITHUB_OUTPUT"
+          echo "MACOS_SIGNING_GATE_OK=1 HAVE_SIGNING=${HAVE_SIGNING}" \
+            "HAVE_NOTARY=${HAVE_NOTARY} IS_UNSIGNED=${IS_UNSIGNED}" \
+            "ARTIFACT_NAME=${ARTIFACT_NAME} ALLOW_UNSIGNED=${ALLOW_UNSIGNED:-false}"
 
       - name: Cài cmake nếu thiếu (không cài opus Homebrew để liên kết tĩnh)
         run: |
@@ -409,7 +435,8 @@ jobs:
       - name: Đóng gói app macOS (.app), tar.gz, dmg và sha256
         env:
           VER: ${{ steps.meta.outputs.version }}
-          ARTIFACT_NAME: ${{ steps.meta.outputs.artifact_name }}
+          ARTIFACT_NAME: ${{ steps.gate.outputs.artifact_name }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned || false }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -418,7 +445,32 @@ jobs:
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
         run: |
           set -euo pipefail
-          NAME="$ARTIFACT_NAME"
+          # BEGIN_MACOS_PACKAGE
+          HAVE_SIGNING=0
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ -n "${APPLE_CERTIFICATE_P12:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then HAVE_SIGNING=1; fi
+          HAVE_NOTARY=0
+          if [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ] && [ -n "${APPLE_NOTARY_PASSWORD:-}" ]; then HAVE_NOTARY=1; fi
+          if [ "$HAVE_SIGNING" = "0" ] && [ "${ALLOW_UNSIGNED:-false}" != "true" ]; then
+            echo "::error::Thiếu secrets ký số Apple (APPLE_SIGNING_IDENTITY/P12/PASSWORD)." \
+              "Bổ sung secrets hoặc dispatch allow_unsigned=true (-unsigned + GATEKEEPER.md)."
+            exit 1
+          fi
+          if [ "$HAVE_NOTARY" = "0" ] && [ "${ALLOW_UNSIGNED:-false}" != "true" ]; then
+            echo "::error::Thiếu secrets công chứng Apple (APPLE_NOTARY_APPLE_ID/TEAM_ID/PASSWORD)." \
+              "Bổ sung secrets hoặc dispatch allow_unsigned=true (-unsigned + GATEKEEPER.md)."
+            exit 1
+          fi
+          IS_UNSIGNED=1
+          if [ "$HAVE_SIGNING" = "1" ] && [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi
+          if [ "$IS_UNSIGNED" = "1" ]; then
+            NAME="ralo-${VER}-macos-universal-unsigned"
+          else
+            NAME="ralo-${VER}-macos-universal"
+          fi
+          if [ -n "${ARTIFACT_NAME:-}" ] && [ "$NAME" != "$ARTIFACT_NAME" ]; then
+            echo "::error::Tên gói ($NAME) lệch artifact_name ($ARTIFACT_NAME)"
+            exit 1
+          fi
           STAGE="dist/stage/${NAME}"
           mkdir -p "$STAGE"
 
@@ -449,13 +501,16 @@ jobs:
           # 3. Tạo symlink /Applications để kéo-thả cài đặt trong DMG chuẩn macOS
           ln -s /Applications "$STAGE/Applications"
 
-          # 4. Ký số bundle và nhị phân
-          if [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_CERTIFICATE_P12" ]; then
+          # 4. Ký số bundle và nhị phân (chỉ ký ad-hoc khi allow_unsigned=true — lựa chọn tường minh).
+          if [ "$HAVE_SIGNING" = "1" ]; then
             KC="$RUNNER_TEMP/dmg-signing.keychain-db"
             P12="$RUNNER_TEMP/dmg-cert.p12"
             cleanup() {
               security delete-keychain "$KC" >/dev/null 2>&1 || true
               rm -f "$P12"
+              if [ -n "${CLI_NOTARY_ZIP:-}" ]; then
+                rm -f "$CLI_NOTARY_ZIP"
+              fi
             }
             trap cleanup EXIT
             printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$P12"
@@ -485,7 +540,7 @@ jobs:
             codesign --force --options runtime --timestamp \
               --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/zalo-rs"
           else
-            # Ký ad-hoc để Gatekeeper không báo file hỏng
+            echo "::warning::Bản phát triển KHÔNG ký số Apple Developer (allow_unsigned=true) — ký ad-hoc, artifact mang hậu tố -unsigned và kèm GATEKEEPER.md."
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/ffmpeg"
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/ffprobe"
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
@@ -493,13 +548,19 @@ jobs:
             codesign --force --sign - "$STAGE/zalo-rs"
           fi
           codesign --verify --deep --strict "$APP_BUNDLE"
+          codesign --verify --strict "$STAGE/zalo-rs"
 
-          # 5. Đóng gói tar.gz
-          tar -C dist/stage -czf "dist/${NAME}.tar.gz" "$NAME"
+          # Kèm hướng dẫn Gatekeeper chỉ khi bản dựng chưa ký số hoặc chưa công chứng
+          if [ "$IS_UNSIGNED" = "1" ]; then
+            cp deploy/macos/GATEKEEPER.md "$STAGE/GATEKEEPER.md"
+          fi
 
-          # 6. DMG cài đặt chuẩn macOS GIỐNG Raling (chủ máy 27/11: «Ralo dmg không cài đặt như Raling»): cửa sổ chỉ có Ralo.app bên
+          # 5. DMG cài đặt chuẩn macOS GIỐNG Raling (chủ máy 27/11: «Ralo dmg không cài đặt như Raling»): cửa sổ chỉ có Ralo.app bên
           #    trái + mũi tên kéo vào Applications bên phải, icon ổ đĩa. CLI zalo-rs + README/LICENSE vẫn có trong tar.gz.
           DMG_SRC="dist/dmg-src"; mkdir -p "$DMG_SRC"; cp -R "$APP_BUNDLE" "$DMG_SRC/"
+          if [ "$IS_UNSIGNED" = "1" ]; then
+            cp deploy/macos/GATEKEEPER.md "$DMG_SRC/GATEKEEPER.md"
+          fi
           brew list create-dmg >/dev/null 2>&1 || brew install create-dmg
           create-dmg --volname "Ralo ${VER}" --window-size 560 360 --icon-size 96 \
             --volicon deploy/macos/AppIcon.icns --icon "Ralo.app" 140 170 --app-drop-link 420 170 \
@@ -508,26 +569,61 @@ jobs:
                  --volicon deploy/macos/AppIcon.icns --icon "Ralo.app" 140 170 --app-drop-link 420 170 \
                  --skip-jenkins "dist/${NAME}.dmg" "$DMG_SRC"
 
-          # 7. Ký số & công chứng DMG nếu có Apple Notary
-          if [ -n "$APPLE_SIGNING_IDENTITY" ] && [ -n "$APPLE_CERTIFICATE_P12" ]; then
+          # 6. Ký số & công chứng DMG và CLI zalo-rs TRƯỚC khi đóng gói tar.gz (chỉ bỏ qua công chứng khi allow_unsigned=true — lựa chọn tường minh).
+          if [ "$HAVE_SIGNING" = "1" ]; then
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dist/${NAME}.dmg"
 
-            if [ -n "$APPLE_NOTARY_APPLE_ID" ] && [ -n "$APPLE_NOTARY_TEAM_ID" ] && [ -n "$APPLE_NOTARY_PASSWORD" ]; then
-              xcrun notarytool submit "dist/${NAME}.dmg" \
+            if [ "$HAVE_NOTARY" = "1" ]; then
+              check_notary_json() {
+                NOTARY_JSON="$1" NOTARY_LABEL="$2" python3 -c '
+          import json, os, sys
+          label = os.environ["NOTARY_LABEL"]
+          try:
+              data = json.loads(os.environ["NOTARY_JSON"])
+          except Exception as exc:
+              sys.exit(f"::error::notarytool ({label}) trả JSON không hợp lệ: {exc}")
+          status = data.get("status") if isinstance(data, dict) else None
+          if status != "Accepted":
+              sub_id = data.get("id", "-") if isinstance(data, dict) else "-"
+              sys.exit(f"::error::Công chứng {label} thất bại: status={status!r} id={sub_id}")
+          '
+              }
+              DMG_NOTARY_OUT="$(xcrun notarytool submit "dist/${NAME}.dmg" \
                 --apple-id "$APPLE_NOTARY_APPLE_ID" \
                 --team-id "$APPLE_NOTARY_TEAM_ID" \
                 --password "$APPLE_NOTARY_PASSWORD" \
-                --wait
+                --output-format json \
+                --wait)"
+              check_notary_json "$DMG_NOTARY_OUT" "DMG"
               xcrun stapler staple "dist/${NAME}.dmg"
+
+              CLI_NOTARY_ZIP="$RUNNER_TEMP/${NAME}-cli-notary.zip"
+              rm -f "$CLI_NOTARY_ZIP"
+              zip -q -j "$CLI_NOTARY_ZIP" "$STAGE/zalo-rs"
+              CLI_NOTARY_OUT="$(xcrun notarytool submit "$CLI_NOTARY_ZIP" \
+                --apple-id "$APPLE_NOTARY_APPLE_ID" \
+                --team-id "$APPLE_NOTARY_TEAM_ID" \
+                --password "$APPLE_NOTARY_PASSWORD" \
+                --output-format json \
+                --wait)"
+              check_notary_json "$CLI_NOTARY_OUT" "CLI"
+              rm -f "$CLI_NOTARY_ZIP"
+            else
+              echo "::warning::DMG KHÔNG công chứng (allow_unsigned=true) — xem GATEKEEPER.md trong bản phát hành."
             fi
+          else
+            echo "::warning::DMG KHÔNG ký số và KHÔNG công chứng (allow_unsigned=true) — xem GATEKEEPER.md trong bản phát hành."
           fi
 
+          # 7. Đóng gói tar.gz và sha256 CHỈ SAU khi ký & công chứng thành công
+          tar -C dist/stage -czf "dist/${NAME}.tar.gz" "$NAME"
           (cd dist && shasum -a 256 "${NAME}.tar.gz" "${NAME}.dmg" > "${NAME}.sha256")
           ls -lh "dist/${NAME}.tar.gz" "dist/${NAME}.dmg" "dist/${NAME}.sha256"
+          # END_MACOS_PACKAGE
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.meta.outputs.artifact_name }}
+          name: ${{ steps.gate.outputs.artifact_name }}
           path: |
             dist/ralo-*-macos-universal.tar.gz
             dist/ralo-*-macos-universal.dmg

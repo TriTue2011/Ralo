@@ -1,22 +1,53 @@
-# Mở Ralo trên macOS khi Gatekeeper cảnh báo
+# Hướng dẫn mở Ralo trên macOS khi gặp cảnh báo Gatekeeper
 
-Tệp có hậu tố **`-unsigned`** (ví dụ `ralo-<phiên bản>-macos-universal-unsigned.dmg`) là bản dựng **chưa ký số và chưa công chứng Apple**: workflow không có secret ký nào nên chỉ ký ad-hoc. macOS sẽ báo «không thể xác minh nhà phát triển» hoặc «đã hỏng». Đây là cơ chế Gatekeeper, tệp không hỏng.
-Bản đã ký và công chứng thì không có hậu tố này.
+> **Lưu ý phát hành:** Các bản phát hành chính thức đã được ký số Apple Developer và công chứng (notarized) đầy đủ sẽ **không** có hậu tố `-unsigned` trong tên tệp và **không** kèm tệp `GATEKEEPER.md` này.
 
-## Cách mở (chỉ cần làm một lần)
+## Vì sao macOS Gatekeeper chặn bản dựng?
 
-1. Kéo `Ralo.app` vào `/Applications`, rồi mở nó. Hộp thoại cảnh báo hiện ra, bấm **Xong**.
-2. Vào **Cài đặt hệ thống → Quyền riêng tư & Bảo mật**, cuộn xuống mục Bảo mật, bấm **Vẫn mở** cạnh dòng nhắc tới Ralo, rồi xác nhận bằng mật khẩu máy.
+Khi bạn tải một bản dựng phát triển hoặc bản dựng chưa ký số / chưa công chứng Apple (nhận biết qua hậu tố `-unsigned` trong tên artifact, tệp `.tar.gz`, `.dmg` và sự hiện diện của `GATEKEEPER.md`), macOS Gatekeeper sẽ hiển thị thông báo kiểu:
+- *"Ralo.app cannot be opened because the developer cannot be verified"* hoặc
+- *"Ralo.app is damaged and can't be opened"* (khi tệp được ký ad-hoc và có cờ `com.apple.quarantine` từ trình duyệt).
 
-Từ macOS 15 (Sequoia), mẹo cũ «chuột phải → Mở» không còn vượt được Gatekeeper; chỉ còn đường qua Cài đặt hệ thống như trên (theo thông báo của Apple).
+Đây là **hành vi bình thường của macOS Gatekeeper** đối với ứng dụng chưa công chứng Apple, **không phải tệp bị hỏng**.
 
-## Hoặc gỡ cờ cách ly bằng Terminal
+## Cách nhận biết bản chưa ký số / chưa công chứng
 
-```sh
-xattr -dr com.apple.quarantine /Applications/Ralo.app
+- Tên artifact / `.tar.gz` / `.dmg` mang hậu tố **`-unsigned`** (ví dụ `ralo-<version>-macos-universal-unsigned.dmg`).
+- Bên trong gói `.tar.gz` và `.dmg` có kèm tệp **`GATEKEEPER.md`** này.
+
+## Cách mở ứng dụng (chỉ cần làm 1 lần)
+
+### Cách 1 (khuyên dùng): Mở qua menu ngữ cảnh Finder
+
+1. Kéo `Ralo.app` vào thư mục `/Applications`.
+2. Trong Finder, tìm `Ralo.app` trong `/Applications`, **Chuột phải** (hoặc giữ phím **Control + bấm**) vào `Ralo.app`.
+3. Chọn **Mở** (**Open**).
+4. Trong hộp thoại xác nhận hiện ra, bấm **Mở** (**Open**) một lần nữa. Từ các lần sau bạn có thể mở bình thường.
+
+### Cách 2: Gỡ cờ cách ly (`com.apple.quarantine`) bằng Terminal
+
+Sau khi chép `Ralo.app` vào `/Applications`, mở Terminal và chạy:
+
+```bash
+xattr -d com.apple.quarantine /Applications/Ralo.app
 ```
 
-## Lưu ý
+(Nếu cần áp dụng đệ quy cho toàn bộ bundle: `xattr -dr com.apple.quarantine /Applications/Ralo.app`.)
 
-- Các bước trên **chưa được thử trên máy Mac thật** trong lần soạn tài liệu này; tên mục trong Cài đặt có thể khác giữa các bản macOS.
-- Thông báo «Ralo muốn dùng camera/micro» là hộp thoại quyền riêng biệt, luôn hỏi người dùng, không liên quan Gatekeeper.
+## Kiểm tra chữ ký & trạng thái công chứng trước khi mở
+
+Bạn có thể tự kiểm tra trạng thái chữ ký và Gatekeeper của ứng dụng bằng các lệnh sau:
+
+```bash
+# Kiểm tra đánh giá Gatekeeper
+spctl --assess -vv /Applications/Ralo.app
+
+# Kiểm tra toàn vẹn chữ ký bên trong bundle
+codesign --verify --deep --strict /Applications/Ralo.app
+
+# Kiểm tra cờ cách ly (quarantine) còn gắn trên bundle hay không
+xattr -p com.apple.quarantine /Applications/Ralo.app
+
+# Kiểm tra vé công chứng (staple) gắn trên tệp DMG (nếu là bản phát hành đã công chứng)
+xcrun stapler validate Ralo.dmg
+```

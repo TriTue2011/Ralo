@@ -11,11 +11,18 @@ struct FakeMedia {
     starts:Mutex<Vec<(u32,RelayInfo,CallRole,MediaOptions)>>,
     events:Mutex<HashMap<u32,tokio::sync::mpsc::UnboundedSender<MediaEvent>>>,
     actions:Arc<Mutex<Vec<String>>>,audio:Mutex<Vec<u8>>,first:bool,
+    fail_first: std::sync::atomic::AtomicBool,
     state:Mutex<Option<super::super::media::MediaState>>,
 }
 impl MediaTransport for FakeMedia {
     fn start(&self,id:u32,relay:&RelayInfo,role:CallRole,options:MediaOptions,events:tokio::sync::mpsc::UnboundedSender<MediaEvent>)->Result<(),MediaError>{
-        self.starts.lock().unwrap().push((id,relay.clone(),role,options));self.events.lock().unwrap().insert(id,events);self.actions.lock().unwrap().push("start".into());Ok(())
+        self.starts.lock().unwrap().push((id,relay.clone(),role,options));
+        if self.fail_first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(MediaError::Start);
+        }
+        self.events.lock().unwrap().insert(id,events);
+        self.actions.lock().unwrap().push("start".into());
+        Ok(())
     }
     fn send_init(&self,id:u32)->Result<(),MediaError>{self.actions.lock().unwrap().push("init".into());if self.first{self.emit(id,MediaEvent::FirstPhonePacket);}Ok(())}
     fn initial_init(&self,_:u32)->Option<tokio::sync::watch::Receiver<bool>>{Some(tokio::sync::watch::channel(true).1)}
@@ -2370,3 +2377,234 @@ async fn b4_duplicate_event_still_gets_ack_after_restart_while_durable_dedup_blo
     assert_eq!(service2.store.snapshot()["calls"].as_array().unwrap().len(), 0, "dedup bền vẫn chặn tác động trạng thái sau restart");
     assert_eq!(acks.lock().unwrap().len(), 1);
     service2.shutdown();}
+
+fn event_with_codec(id: u32, codec: &str) -> Value {
+    json!({"controls":[{"content":{"act_type":"voip","data":json!({"act":"request","callId":id,"callerId":"fake-peer","callerName":"synthetic-phone-must-not-log",
+        "uidTo":11,"uidFrom":12,"session":URL_SAFE_NO_PAD.encode([11u8;115]),"codec":codec,"rtpAddress":"127.0.0.1:4400","rtcpAddress":"127.0.0.1:4401",
+        "params":json!({"ts":crate::auth::now()*1000.0,"extendData":json!({"srtpMode":0,"serverResult":[{"rtp":"127.0.0.1:4500","rtt":999,"recv":2}]}).to_string()}).to_string()}).to_string()}}]})
+}
+
+#[tokio::test]
+async fn m10_unsupported_codec_offer_stops_before_media_start_and_answer_11303() {
+    let (service, media, wire, root, _server) = setup(0, 0, false, true).await;
+    let bad_offers = [
+        (1011u32, r#"[{"name":"pcma/8000/1","payload":8}]"#),
+        (1012u32, r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/48000/2","payload":112}]"#),
+        (1013u32, "{broken-json"),
+    ];
+    for (cid, bad_codec) in bad_offers {
+        service.handle_batch(&event_with_codec(cid, bad_codec));
+        let err = service.answer(Some(cid)).await.unwrap_err();
+        assert!(matches!(err, CallServiceError::Unsupported("unsupported_codec")), "cid={cid} err={err:?}");
+        assert_eq!(err.error(), "unsupported_codec");
+        assert!(media.starts.lock().unwrap().is_empty(), "cid={cid} must not start media");
+        assert!(
+            !wire.requests.lock().unwrap().iter().any(|(p, _)| p.ends_with("/answer") || p.ends_with("/requestcall")),
+            "cid={cid} must not send /answer or /requestcall"
+        );
+        let log = std::fs::read_to_string(root.0.join(format!("calltrace/{cid}.log"))).unwrap();
+        assert!(log.contains("stage=codec_negotiated ok=false reason=unsupported_codec"), "cid={cid} log={log}");
+        assert!(!log.contains("stage=media_start"), "cid={cid} must not reach media_start:\n{log}");
+        assert!(!log.contains("stage=answer11303"), "cid={cid} must not reach answer11303:\n{log}");
+    }
+
+    service.handle_batch(&event("request", 1014));
+    let err = service
+        .answer_with(Some(1014), &json!({"codec": r#"[{"name":"pcma/8000/1","payload":8}]"#}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CallServiceError::Unsupported("unsupported_codec")), "err={err:?}");
+    assert_eq!(err.error(), "unsupported_codec");
+    assert!(media.starts.lock().unwrap().is_empty());
+    assert!(!wire.requests.lock().unwrap().iter().any(|(p, _)| p.ends_with("/answer")));
+
+    let multi_codec = r#"[{"name":"pcma/8000/1","payload":8},{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+    service.handle_batch(&event_with_codec(1015, multi_codec));
+    let res = service.answer(Some(1015)).await.unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(media.starts.lock().unwrap().len(), 1);
+    assert_eq!(
+        media.starts.lock().unwrap()[0].1.codec,
+        r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#
+    );
+    let answer_req = wire
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p.ends_with("/answer"))
+        .cloned()
+        .expect("missing /answer request for valid multi-codec offer");
+    assert_eq!(
+        answer_req.1["codec"],
+        r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#
+    );
+
+    service.shutdown();
+}
+
+fn event_with_raw_codec(id: u32, codec: Value) -> Value {
+    json!({"controls":[{"content":{"act_type":"voip","data":json!({"act":"request","callId":id,"callerId":"fake-peer","callerName":"synthetic-phone-must-not-log",
+        "uidTo":11,"uidFrom":12,"session":URL_SAFE_NO_PAD.encode([11u8;115]),"codec":codec,"rtpAddress":"127.0.0.1:4400","rtcpAddress":"127.0.0.1:4401",
+        "params":json!({"ts":crate::auth::now()*1000.0,"extendData":json!({"srtpMode":0,"serverResult":[{"rtp":"127.0.0.1:4500","rtt":999,"recv":2}]}).to_string()}).to_string()}).to_string()}}]})
+}
+
+fn event_without_codec(id: u32) -> Value {
+    json!({"controls":[{"content":{"act_type":"voip","data":json!({"act":"request","callId":id,"callerId":"fake-peer","callerName":"synthetic-phone-must-not-log",
+        "uidTo":11,"uidFrom":12,"session":URL_SAFE_NO_PAD.encode([11u8;115]),"rtpAddress":"127.0.0.1:4400","rtcpAddress":"127.0.0.1:4401",
+        "params":json!({"ts":crate::auth::now()*1000.0,"extendData":json!({"srtpMode":0,"serverResult":[{"rtp":"127.0.0.1:4500","rtt":999,"recv":2}]}).to_string()}).to_string()}).to_string()}}]})
+}
+
+#[tokio::test]
+async fn m10_answer_codec_param_cannot_override_unsupported_peer_offer_and_only_narrows() {
+    let (service, media, wire, root, _server) = setup(0, 0, false, true).await;
+
+    service.handle_batch(&event_with_codec(
+        1021,
+        r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/48000/2","payload":112}]"#,
+    ));
+    let err = service
+        .answer_with(Some(1021), &json!({"codec": CODEC}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CallServiceError::Unsupported("unsupported_codec")), "err={err:?}");
+    assert_eq!(err.error(), "unsupported_codec");
+    assert!(media.starts.lock().unwrap().is_empty());
+    assert!(
+        !wire.requests.lock().unwrap().iter().any(|(p, _)| p.ends_with("/answer") || p.ends_with("/requestcall")),
+        "must not send /answer or /requestcall when peer offer is unsupported"
+    );
+    let log = std::fs::read_to_string(root.0.join("calltrace/1021.log")).unwrap();
+    assert!(log.contains("stage=codec_negotiated ok=false reason=unsupported_codec"), "log={log}");
+    assert!(!log.contains("stage=media_start"), "log={log}");
+    assert!(!log.contains("stage=answer11303"), "log={log}");
+
+    let two_tuples = r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":112},{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+    let dyn1 = r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+    service.handle_batch(&event_with_codec(1022, two_tuples));
+    let res = service
+        .answer_with(Some(1022), &json!({"codec": dyn1}))
+        .await
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(media.starts.lock().unwrap().len(), 1);
+    assert_eq!(media.starts.lock().unwrap()[0].1.codec, dyn1);
+    let answer_req = wire
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p.ends_with("/answer"))
+        .cloned()
+        .expect("missing /answer request");
+    assert_eq!(answer_req.1["codec"], dyn1);
+
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn m10_empty_or_wrong_type_codec_event_is_not_rewritten_to_opus() {
+    let (service, media, wire, root, _server) = setup(0, 0, false, true).await;
+    for (cid, bad_codec) in [
+        (1031u32, json!("")),
+        (1032u32, json!([{"name": "pcma/8000/1", "payload": 8}])),
+        (1033u32, Value::Null),
+        (1034u32, json!(123)),
+        (1035u32, json!({})),
+    ] {
+        service.handle_batch(&event_with_raw_codec(cid, bad_codec));
+        let err = service.answer(Some(cid)).await.unwrap_err();
+        assert!(matches!(err, CallServiceError::Unsupported("unsupported_codec")), "cid={cid} err={err:?}");
+        assert_eq!(err.error(), "unsupported_codec");
+        assert!(media.starts.lock().unwrap().is_empty(), "cid={cid} must not start media");
+        assert!(
+            !wire.requests.lock().unwrap().iter().any(|(p, _)| p.ends_with("/answer") || p.ends_with("/requestcall")),
+            "cid={cid} must not send /answer or /requestcall"
+        );
+        let log = std::fs::read_to_string(root.0.join(format!("calltrace/{cid}.log"))).unwrap();
+        assert!(log.contains("stage=codec_negotiated ok=false reason=unsupported_codec"), "cid={cid} log={log}");
+    }
+
+    service.handle_batch(&event_without_codec(1036));
+    let res = service.answer(Some(1036)).await.unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(media.starts.lock().unwrap().len(), 1);
+    let answer_req = wire
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p.ends_with("/answer"))
+        .cloned()
+        .expect("missing /answer request for event without codec");
+    assert_eq!(answer_req.1["codec"], CODEC);
+
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn m10_negotiated_codec_is_passed_to_worker_on_primary_and_fallback_relays() {
+    let (service, media, _wire, _root, _server) = setup(0, 0, false, true).await;
+    media.fail_first.store(true, std::sync::atomic::Ordering::Release);
+    let expected = r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+    service.handle_batch(&event_with_codec(
+        1041,
+        r#"[{"name":"pcma/8000/1","payload":8},{"dynamicFptime":1,"frmPtime":20,"name":"\u006fpus/16000/1","payload":112}]"#,
+    ));
+    let res = service.answer(Some(1041)).await.unwrap();
+    assert_eq!(res["ok"], true);
+    let starts = media.starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].1.codec, expected);
+    assert_eq!(starts[0].2, CallRole::Callee);
+    assert_eq!(starts[1].1.codec, expected);
+    assert_eq!(starts[1].2, CallRole::Caller);
+    service.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m10_escaped_opus_offer_succeeds_with_real_udp_worker_without_codec_rejection() {
+    use super::super::udp::{UdpConfig, UdpMedia};
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let (good_addr, good_task) = spawn_fake_relay(timeline.clone(), "good", true, [7; 4]).await;
+    let event_token = URL_SAFE_NO_PAD.encode([11u8; 115]);
+    let alloc_token = URL_SAFE_NO_PAD.encode([22u8; 115]);
+    let wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: timeline.clone(),
+        alloc_addrs: vec![good_addr.clone()],
+        alloc_token,
+        step2_override: None,
+        answer_delay_ms: 10,
+        request_delay_ms: 0,
+    };
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true,
+        probe_delay: Duration::from_millis(10),
+        ping_interval: Duration::from_millis(20),
+        ..Default::default()
+    }));
+    let (service, wire, root, _server) = setup_b35(wire, Some(media), Duration::from_millis(800)).await;
+    let escaped_event = json!({"controls":[{"content":{"act_type":"voip","data":json!({
+        "act": "request", "callId": 1042, "callerId": "fake-peer", "callerName": "Fake Peer",
+        "uidTo": 11, "uidFrom": 12, "session": &event_token,
+        "codec": r#"[{"dynamicFptime":0,"frmPtime":20,"name":"\u006fpus/16000/1","payload":112}]"#,
+        "rtpAddress": &good_addr, "rtcpAddress": &good_addr,
+        "params": json!({"ts": crate::auth::now() * 1000.0, "extendData": json!({"srtpMode": 0}).to_string()}).to_string()
+    }).to_string()}}]});
+    service.handle_batch(&escaped_event);
+    let answered = service.answer(Some(1042)).await.unwrap();
+    assert_eq!(answered["ok"], true);
+    let reqs = wire.requests.lock().unwrap();
+    let ans = &reqs.iter().find(|r| r.0.ends_with("/answer")).unwrap().1;
+    assert_eq!(ans["rtpAddress"], good_addr);
+    assert_eq!(ans["rtcpAddress"], good_addr);
+    assert_eq!(ans["session_id"], event_token);
+    assert_eq!(ans["codec"], CODEC);
+    drop(reqs);
+    let log = std::fs::read_to_string(root.0.join("calltrace/1042.log")).unwrap();
+    assert!(!log.contains("codec_khong_phai_opus"), "log={log}");
+    assert!(!log.contains("stage=fallback"), "log={log}");
+    service.shutdown();
+    good_task.abort();
+}

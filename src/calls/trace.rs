@@ -549,6 +549,7 @@ pub fn safe_reason(reason: &str) -> String {
         | "call_id_khong_hop_le"
         | "loi_cau_hinh"
         | "codec_khong_hop_le"
+        | "unsupported_codec"
         | "action_khong_hop_le"
         | "target_khong_hop_le"
         | "event_relay"
@@ -1574,5 +1575,29 @@ mod tests {
                 "missing expected calltrace line `{expected}` in:\n{body}"
             );
         }
+    }
+
+    #[test]
+    fn m10_unsupported_codec_reason_is_whitelisted_in_calltrace() {
+        assert_eq!(safe_reason("unsupported_codec"), "unsupported_codec");
+        assert_eq!(
+            sanitize_detail("ok=false reason=unsupported_codec"),
+            "ok=false reason=unsupported_codec"
+        );
+
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+        trace.note(804, "codec_negotiated", "ok=false reason=unsupported_codec");
+        trace.note(804, "error", "from=codec_negotiate reason=unsupported_codec");
+
+        let body = trace.read("804").unwrap();
+        assert!(
+            body.contains("stage=codec_negotiated ok=false reason=unsupported_codec"),
+            "missing codec_negotiated line in:\n{body}"
+        );
+        assert!(
+            body.contains("stage=error from=codec_negotiate reason=unsupported_codec"),
+            "missing error line in:\n{body}"
+        );
     }
 }

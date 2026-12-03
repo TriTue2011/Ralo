@@ -24,7 +24,7 @@ pub struct CallEvent {
     pub caller_name: String,
     pub call_type: i64,
     pub session_id: String,
-    pub codec: String,
+    pub codec: Option<String>,
     pub rtp_address: String,
     pub rtcp_address: String,
     pub timestamp: Option<f64>,
@@ -423,7 +423,7 @@ impl CallService {
             out.push(CallEvent { action, call_id, caller_id: caller,
                 caller_name: field(&layers, &["callerName", "caller_name", "name", "displayName"]).and_then(|value|value_text(&value)).unwrap_or_default(),
                 call_type, session_id,
-                codec: field(&layers, &["codec"]).and_then(|value|value_text(&value)).unwrap_or_default(),
+                codec: event_codec(&layers),
                 rtp_address: rtp.clone(), rtcp_address: if rtcp.is_empty() { rtp } else { rtcp }, timestamp, raw: dedup_raw, need_ack, ack_command });
         }
         out
@@ -778,7 +778,7 @@ impl CallService {
         self.offers.lock().unwrap().insert(event.call_id, IncomingOffer {
             caller_id: event.caller_id.clone(),
             session_id: event.session_id,
-            codec: if event.codec.is_empty() { CODEC.into() } else { event.codec },
+            codec: event.codec.unwrap_or_else(|| CODEC.into()),
             rtp_address: event.rtp_address,
             rtcp_address: event.rtcp_address,
             call_type: event.call_type,
@@ -1446,8 +1446,16 @@ impl CallService {
             self.trace.note(call_id, "min_ring_wait", "aborted=true reason=no_incoming_call");
             return Err(err);
         }
-        let mut offer = self.offers.lock().unwrap().get(&call_id).cloned().ok_or(CallServiceError::Business("no_incoming_call"))?;
-        if let Some(codec)=body["codec"].as_str().filter(|s|!s.is_empty()){offer.codec=codec.into();}
+        let offer = self.offers.lock().unwrap().get(&call_id).cloned().ok_or(CallServiceError::Business("no_incoming_call"))?;
+        let requested_codec = body["codec"].as_str().filter(|s| !s.is_empty());
+        let negotiated_codec = match super::relay::negotiate_codec_with(&offer.codec, requested_codec) {
+            Ok(codec) => codec,
+            Err(reason) => {
+                self.trace.note(call_id, "codec_negotiated", &format!("ok=false reason={reason}"));
+                self.trace.note(call_id, "error", &format!("from=codec_negotiate reason={reason}"));
+                return Err(CallServiceError::Unsupported(reason));
+            }
+        };
         if !offer.ringring_sent {
             let rr = self.chat.voicecall("ringring",json!({"callerId":offer.caller_id,"callId":call_id,"status":0,"imei":self.chat.device()})).await;
             match rr {
@@ -1479,7 +1487,7 @@ impl CallService {
             self.trace.note(call_id, "req11300", "skipped=true reason=event_relay");
             Value::Null
         } else {
-            match self.chat.voicecall("requestcall", json!({"calleeId":offer.caller_id,"callId":call_id,"codec":offer.codec,"typeRequest":1,"imei":self.chat.device()})).await {
+            match self.chat.voicecall("requestcall", json!({"calleeId":offer.caller_id,"callId":call_id,"codec":&negotiated_codec,"typeRequest":1,"imei":self.chat.device()})).await {
                 Ok(val) => {
                     let code = val.get("status").and_then(Value::as_i64).unwrap_or(0);
                     let alloc_preview = super::relay::allocation(&val);
@@ -1515,10 +1523,18 @@ impl CallService {
         let alloc_had_explicit_key = allocated.srtp_key.is_some();
         // Negotiate the key once, independently of which relay variant starts.
         allocated.srtp_key=super::relay::incoming(&raw,&allocated).srtp_key;
-        let event_relay=if has_event_relay {Some(super::relay::incoming(&raw,&allocated))}else{None};
+        allocated.codec = negotiated_codec.clone();
+        let event_relay=if has_event_relay {
+            let mut ev = super::relay::incoming(&raw,&allocated);
+            ev.codec = negotiated_codec.clone();
+            Some(ev)
+        }else{
+            None
+        };
         let use_event=event_relay.is_some()&&std::env::var("ZALO_PC_INCOMING_RELAY").as_deref()!=Ok("alloc");
         let mut relay=if use_event{event_relay.clone().unwrap()}else{allocated.clone()};
         if relay.rtp_address.is_empty(){if let Some(event)=event_relay.clone(){relay=event;}}
+        relay.codec = negotiated_codec.clone();
         let raw_ls = super::relay::layers(&raw);
         let ev_srtp_mode = super::relay::srtp_mode(&raw_ls);
         let force=std::env::var("ZALO_PC_INCOMING_SRTP").unwrap_or_default();
@@ -1589,7 +1605,6 @@ impl CallService {
             "codec":codec,"rtcpAddress":relay.rtcp_address,"rtpAddress":relay.rtp_address,
             "session_id":relay.session_id,"extendData":extend,"subCommand":3});
         let experimental_body=|relay:&RelayInfo| {
-            let codec=super::relay::negotiate_codec(&offer.codec);
             let mut extend=super::relay::native_extend_with(relay,target.call_type=="video",true,&raw,&super::relay::ExtendOptions::from_env());
             if self.early_p2p {
                 let hosts=super::p2p::hosts();
@@ -1599,7 +1614,7 @@ impl CallService {
                     extend=data.to_string();
                 }
             }
-            make_body(relay,&codec,extend)
+            make_body(relay,&negotiated_codec,extend)
         };
         let mut early_response=None;
         let mut media_guard = AnswerMediaGuard { service: self, call_id, armed: false };
@@ -1663,7 +1678,7 @@ impl CallService {
                             return Err(err);
                         }
                         self.trace.note(call_id, "fallback", "action=lazy_req11300");
-                        allocation = match self.chat.voicecall("requestcall", json!({"calleeId":offer.caller_id,"callId":call_id,"codec":offer.codec,"typeRequest":1,"imei":self.chat.device()})).await {
+                        allocation = match self.chat.voicecall("requestcall", json!({"calleeId":offer.caller_id,"callId":call_id,"codec":&negotiated_codec,"typeRequest":1,"imei":self.chat.device()})).await {
                             Ok(val) => {
                                 let code = val.get("status").and_then(Value::as_i64).unwrap_or(0);
                                 self.trace.note(call_id, "req11300", &format!("fallback=true code={code} ok=true"));
@@ -1686,6 +1701,7 @@ impl CallService {
                         }
                         if let Some(mut next_alloc) = super::relay::allocation(&allocation) {
                             next_alloc.srtp_key = super::relay::incoming(&raw, &next_alloc).srtp_key;
+                            next_alloc.codec = negotiated_codec.clone();
                             allocated = next_alloc;
                         }
                     }
@@ -1702,6 +1718,7 @@ impl CallService {
                     };
                     role = if fallback.session_id == offer.session_id { CallRole::Callee } else { CallRole::Caller };
                     relay = fallback;
+                    relay.codec = negotiated_codec.clone();
                     if let Some(key) = &forced_key {
                         relay.srtp_key = if force == "alloc" { super::relay::key_from_session(&allocated.session_id) } else { key.clone() };
                     }
@@ -1807,6 +1824,7 @@ impl CallService {
                     };
                     *role=if fallback.session_id==offer.session_id {CallRole::Callee}else{CallRole::Caller};
                     *relay=fallback;
+                    relay.codec = negotiated_codec.clone();
                     if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
                     self.trace.note(call_id, "fallback", &format!("available=true next_role={} next_rtp={}", role_str(*role), trace::safe_relay_addr(&relay.rtp_address)));
                     if let Err(error2)=self.start_media(call_id,relay,*role,hold) {
@@ -1852,7 +1870,6 @@ impl CallService {
                 _=>start_transport(&mut relay,&mut role)?,
             }
         }
-        let codec=super::relay::negotiate_codec(&offer.codec);
         let early=mode.early&&has_event_relay;
         // P0-3: cong tac A/B doc tu bien moi truong, chi o lop bien (answer_with); mac dinh tat.
         let mut extend=super::relay::native_extend_with(&relay,target.call_type=="video",early,&raw,&super::relay::ExtendOptions::from_env());
@@ -1869,7 +1886,7 @@ impl CallService {
         }
         let response = match early_response {
             Some(response)=>response,
-            None=>self.experimental_answer(call_id, role, early, experiment, &relay.rtp_address, &relay.rtcp_address, relay.session_id.len(), make_body(&relay,&codec,extend)).await,
+            None=>self.experimental_answer(call_id, role, early, experiment, &relay.rtp_address, &relay.rtcp_address, relay.session_id.len(), make_body(&relay,&negotiated_codec,extend)).await,
         };
         // Release on every HTTP result, including errors; Init/ping remain independent.
         if let Some(media)=&self.media {
@@ -2741,6 +2758,25 @@ fn event_call_type(layers: &[Value]) -> i64 {
     0
 }
 
+fn event_codec(layers: &[Value]) -> Option<String> {
+    let mut found: Option<&Value> = None;
+    for layer in layers {
+        if let Some(value) = layer.get("codec") {
+            if found.is_none() {
+                found = Some(value);
+            }
+            if let Some(text) = value.as_str().filter(|s| !s.is_empty()) {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    found.map(|value| match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
 fn event_address(layers: &[Value], rtp: bool) -> String {
     let names = if rtp { ["rtpAddress", "rtpIP", "rtpServer"] } else { ["rtcpAddress", "rtcpIP", "rtcpServer"] };
     if let Some(value) = field(layers, &names).and_then(|value|value_text(&value)).filter(|value|!value.is_empty()) { return value; }
@@ -2920,6 +2956,58 @@ mod tests {
         assert!(signals.iter().any(|(path,body,_,_)|path.ends_with("answer")&&body["callId"]==77&&body["session_id"]=="synthetic-session"));
         assert!(signals.iter().any(|(path,body,_,_)|path.ends_with("ringring")&&body["callId"]==77));
         assert!(signals.iter().filter(|(path,_,_,_)|path.ends_with("requestcall")).all(|(_,body,_,_)|!body.to_string().contains("synthetic-session")));
+    }
+
+    #[test]
+    fn m10_parse_events_preserves_present_empty_and_wrong_type_codec() {
+        let make_batch = |data: Value| {
+            json!({"controls": [{"content": {"act_type": "voip", "data": data.to_string()}}]})
+        };
+
+        let absent = CallService::parse_events(&make_batch(json!({
+            "act": "request",
+            "callId": 201,
+            "callerId": "fake-peer"
+        })));
+        assert_eq!(absent.len(), 1);
+        assert_eq!(absent[0].codec, None);
+
+        let empty = CallService::parse_events(&make_batch(json!({
+            "act": "request",
+            "callId": 202,
+            "callerId": "fake-peer",
+            "codec": ""
+        })));
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].codec.as_deref(), Some(""));
+
+        let pcma_array = json!([{"name": "pcma/8000/1", "payload": 8}]);
+        let array_ev = CallService::parse_events(&make_batch(json!({
+            "act": "request",
+            "callId": 203,
+            "callerId": "fake-peer",
+            "codec": pcma_array
+        })));
+        assert_eq!(array_ev.len(), 1);
+        assert_eq!(array_ev[0].codec, Some(pcma_array.to_string()));
+
+        let null_ev = CallService::parse_events(&make_batch(json!({
+            "act": "request",
+            "callId": 204,
+            "callerId": "fake-peer",
+            "codec": Value::Null
+        })));
+        assert_eq!(null_ev.len(), 1);
+        assert_eq!(null_ev[0].codec.as_deref(), Some(""));
+
+        let num_ev = CallService::parse_events(&make_batch(json!({
+            "act": "request",
+            "callId": 205,
+            "callerId": "fake-peer",
+            "codec": 123
+        })));
+        assert_eq!(num_ev.len(), 1);
+        assert_eq!(num_ev[0].codec.as_deref(), Some("123"));
     }
 }
 

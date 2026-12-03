@@ -17,6 +17,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = ROOT / "scripts" / "kiem_dich_vu.py"
 CATALOG_PATH = ROOT / "src" / "rest" / "svc_catalog.json"
+ACTIONS_PATH = ROOT / "src" / "rest" / "svc_actions.txt"
+STATUS_PATH = ROOT / "src" / "rest" / "svc_kiem_chung.json"
 
 SENSITIVE_STRINGS = (
     "9999888877776666",
@@ -35,10 +37,29 @@ def _load_script_module():
     return module
 
 
+def _assert_catalog_actions_status_sync(
+    catalog: dict[str, Any],
+    actions: list[str],
+    status: dict[str, Any],
+    mod: Any,
+) -> None:
+    assert len(actions) == len(set(actions)), "svc_actions.txt contains duplicate actions"
+    catalog_keys = set(catalog.keys())
+    assert catalog_keys == set(actions), f"catalog/actions mismatch: {catalog_keys ^ set(actions)}"
+    assert catalog_keys == set(status.keys()), f"catalog/status mismatch: {catalog_keys ^ set(status.keys())}"
+    assert mod.READ_ONLY_ACTIONS.issubset(catalog_keys), (
+        f"orphan READ_ONLY_ACTIONS: {mod.READ_ONLY_ACTIONS - catalog_keys}"
+    )
+    assert mod.SAFE_READONLY_CONFIRM_ALLOWLIST.issubset(mod.READ_ONLY_ACTIONS)
+    assert len(catalog_keys) >= 328
+
+
 def test_catalog_safety_gate_excludes_all_side_effects_and_manual_actions():
     mod = _load_script_module()
     catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-    assert len(catalog) == 327
+    actions = ACTIONS_PATH.read_text(encoding="utf-8").split()
+    status = json.loads(STATUS_PATH.read_text(encoding="utf-8"))
+    _assert_catalog_actions_status_sync(catalog, actions, status, mod)
 
     forbidden_actions = [
         "create_bank_account",
@@ -64,6 +85,7 @@ def test_catalog_safety_gate_excludes_all_side_effects_and_manual_actions():
         "translate_message",
         "parse_link",
         "get_cookie",
+        "invite_members_v2",
     ]
 
     callable_actions: list[str] = []
@@ -378,7 +400,9 @@ def test_cli_live_verification_safety_zero_leak_and_status_update(tmp_path: Path
 
         # Assert --update-status updated only ok -> da_kiem_chung and preserved existing da_kiem_chung
         updated_status = json.loads(status_text)
-        assert len(updated_status) == 327
+        catalog_keys = set(json.loads(CATALOG_PATH.read_text(encoding="utf-8")).keys())
+        assert set(updated_status.keys()) == catalog_keys
+        assert updated_status["invite_members_v2"] == "chua_kiem_chung"
         assert updated_status["get_list_bank"] == "da_kiem_chung"
         assert updated_status["get_list_bank_account"] == "da_kiem_chung"
         assert updated_status["get_my_profile"] == "da_kiem_chung"
@@ -1117,3 +1141,40 @@ def test_classify_action_for_18_new_multistep_services():
             "co_tac_dung",
             {},
         ), f"catalog[{action}] must be blocked as co_tac_dung"
+
+
+def test_catalog_actions_status_key_sync_and_missing_key_detection(tmp_path: Path):
+    mod = _load_script_module()
+    catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+    actions = ACTIONS_PATH.read_text(encoding="utf-8").split()
+    status = json.loads(STATUS_PATH.read_text(encoding="utf-8"))
+
+    _assert_catalog_actions_status_sync(catalog, actions, status, mod)
+    assert mod.classify_action("invite_members_v2", catalog["invite_members_v2"]) == (
+        False,
+        "co_tac_dung",
+        {},
+    )
+
+    missing_status = dict(status)
+    missing_status.pop("invite_members_v2")
+    with pytest.raises(AssertionError, match="catalog/status mismatch"):
+        _assert_catalog_actions_status_sync(catalog, actions, missing_status, mod)
+
+    missing_actions = [a for a in actions if a != "invite_members_v2"]
+    with pytest.raises(AssertionError, match="catalog/actions mismatch"):
+        _assert_catalog_actions_status_sync(catalog, missing_actions, status, mod)
+
+    duplicate_actions = [*actions, actions[0]]
+    with pytest.raises(AssertionError, match="duplicate actions"):
+        _assert_catalog_actions_status_sync(catalog, duplicate_actions, status, mod)
+
+    partial_status_path = tmp_path / "svc_kiem_chung.json"
+    partial_status_path.write_text(
+        json.dumps(missing_status, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    mod.update_status_file(partial_status_path, catalog, [])
+    repaired_status = json.loads(partial_status_path.read_text(encoding="utf-8"))
+    assert set(repaired_status.keys()) == set(catalog.keys())
+    assert repaired_status["invite_members_v2"] == "chua_kiem_chung"
