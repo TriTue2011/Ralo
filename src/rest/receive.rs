@@ -1,5 +1,5 @@
 use std::{collections::HashMap,convert::Infallible,sync::Arc,time::Duration};
-use axum::{Json,body::to_bytes,extract::{State,Path,Request},http::{HeaderMap,StatusCode,Uri},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}}};
+use axum::{Json,extract::{State,Path,Request},http::{HeaderMap,StatusCode,Uri},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}}};
 use serde_json::{Value,json};
 use super::{App,authenticated,error,MAX_JSON};
 use crate::{receive::Receive,store::Store,zalo::contacts::Error as ContactError};
@@ -17,7 +17,7 @@ fn query(uri:&Uri)->HashMap<String,String>{
     url.query_pairs().into_owned().collect()
 }
 async fn body(request:Request)->Result<Value,Response>{
-    let raw=to_bytes(request.into_body(),MAX_JSON).await.map_err(|_|error(StatusCode::PAYLOAD_TOO_LARGE,"json_qua_lon"))?;
+    let raw=super::read_body(request.into_body(),MAX_JSON).await.map_err(|e|e.response("json_qua_lon"))?;
     let value:Value=serde_json::from_slice(&raw).map_err(|_|error(StatusCode::BAD_REQUEST,"json_khong_hop_le"))?;
     if !value.is_object(){return Err(error(StatusCode::BAD_REQUEST,"json_phai_la_object"));}Ok(value)
 }
@@ -587,9 +587,9 @@ pub(super) async fn history_sync_start(State(app): State<Arc<App>>, request: Req
         q.get(*k)
             .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
     });
-    let raw = match to_bytes(request.into_body(), MAX_JSON).await {
+    let raw = match super::read_body(request.into_body(), MAX_JSON).await {
         Ok(b) => b,
-        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon"),
+        Err(e) => return e.response("json_qua_lon"),
     };
     if !raw.iter().all(|b| b.is_ascii_whitespace()) {
         let value: Value = match serde_json::from_slice(&raw) {

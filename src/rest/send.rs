@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use axum::{Json,body::to_bytes,extract::{State,Path,Request},http::StatusCode,response::{IntoResponse,Response}};
+use axum::{Json,extract::{State,Path,Request},http::StatusCode,response::{IntoResponse,Response}};
 use serde_json::{Value,json};
 use super::{App,authenticated,error,MAX_JSON};
 use crate::{receive::Receive,zalo::{chat::{self,Sent},recall,rich_text}};
@@ -10,7 +10,7 @@ pub(super) fn receiving(app:&App,request:&Request)->Result<Arc<Receive>,Response
     app.zalo.receive().ok_or_else(||error(StatusCode::SERVICE_UNAVAILABLE,"kho_nhan_tin_chua_san_sang"))
 }
 pub(super) async fn body(request:Request)->Result<Value,Response> {
-    let raw=to_bytes(request.into_body(),MAX_JSON).await.map_err(|_|error(StatusCode::PAYLOAD_TOO_LARGE,"json_qua_lon"))?;
+    let raw=super::read_body(request.into_body(),MAX_JSON).await.map_err(|e|e.response("json_qua_lon"))?;
     let value:Value=serde_json::from_slice(&raw).map_err(|_|error(StatusCode::BAD_REQUEST,"json_khong_hop_le"))?;
     if !value.is_object(){return Err(bad("json_phai_la_object"));}Ok(value)
 }

@@ -185,13 +185,13 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
             let size = local.size;
             let mut headers = bytes_headers(mime, "inline");
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
-            let data = Bytes::from(local.data);
+            let body = local_body(local.file, local.len);
             return match local.window {
                 Ok(Some((first,last))) => {
                     headers.insert(header::CONTENT_RANGE, format!("bytes {first}-{last}/{size}").parse().unwrap());
-                    (StatusCode::PARTIAL_CONTENT, headers, data).into_response()
+                    (StatusCode::PARTIAL_CONTENT, with_length(headers, local.len), body).into_response()
                 }
-                Ok(None) => (headers, data).into_response(),
+                Ok(None) => (with_length(headers, local.len), body).into_response(),
                 Err(()) => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response(),
             };
         }
@@ -240,8 +240,12 @@ async fn local(receive: &Receive, file: Attachment) -> Option<Vec<u8>> {
         .await.ok()?.ok()?.ok()
 }
 
-/// Kết quả đọc cục bộ theo khoảng: `data` chỉ chứa phần được yêu cầu (Range) hoặc cả tệp (không Range); `head` = ≤64 byte đầu để nhận dạng định dạng.
-struct LocalWindow { size: usize, head: Vec<u8>, window: Result<Option<(usize,usize)>,()>, data: Vec<u8> }
+/// Kết quả mở tệp cục bộ theo khoảng: KHÔNG đọc nội dung vào RAM. `file` đã đặt sẵn tại đầu khoảng, `len` = số byte của khoảng (0 khi 416);
+/// `head` = ≤64 byte đầu để nhận dạng định dạng. Thân phản hồi dựng bằng [`local_body`] (phát theo luồng).
+struct LocalWindow { size: usize, head: Vec<u8>, window: Result<Option<(usize,usize)>,()>, file: std::fs::File, len: u64 }
+
+/// Cỡ một khối đọc khi phát tệp cục bộ: đỉnh RAM mỗi yêu cầu chỉ cỡ này, không phụ thuộc cỡ tệp hay khoảng Range.
+const LOCAL_CHUNK: usize = 256 * 1024;
 
 async fn local_window(receive: &Receive, file: Attachment, range_header: Option<HeaderValue>) -> Option<LocalWindow> {
     let inbox = receive.file_inbox.clone();
@@ -254,11 +258,35 @@ async fn local_window(receive: &Receive, file: Attachment, range_header: Option<
         let mut head = vec![0u8; size.min(64)];
         opened.read_exact(&mut head).ok()?;
         opened.seek(SeekFrom::Start(start as u64)).ok()?;
-        let mut data: Vec<u8> = Vec::with_capacity(end - start);
-        opened.take((end - start) as u64).read_to_end(&mut data).ok()?;
-        if data.len() != end - start { return None; }
-        Some(LocalWindow { size, head, window, data })
+        Some(LocalWindow { size, head, window, file: opened, len: (end - start) as u64 })
     })).await.ok()?.ok()?
+}
+
+/// Phát `len` byte từ vị trí hiện tại của `file` theo từng khối [`LOCAL_CHUNK`]; mỗi khối đọc trong `spawn_blocking` (không chặn luồng async).
+/// Tệp bị cắt ngắn giữa chừng thì luồng báo lỗi (kết nối bị đóng) chứ không gửi thiếu mà vẫn tuyên bố đủ Content-Length.
+fn local_body(file: std::fs::File, len: u64) -> axum::body::Body {
+    use std::io::Read;
+    let stream = futures_util::stream::unfold(Some((file, len)), |state| async move {
+        let (mut file, left) = state?;
+        if left == 0 { return None; }
+        let want = left.min(LOCAL_CHUNK as u64) as usize;
+        let read = tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; want];
+            let result = file.read_exact(&mut buf).map(|()| buf);
+            (file, result)
+        }).await;
+        match read {
+            Ok((file, Ok(buf))) => Some((Ok(Bytes::from(buf)), Some((file, left - want as u64)))),
+            Ok((_, Err(err))) => Some((Err(err), None)),
+            Err(err) => Some((Err(std::io::Error::other(err)), None)),
+        }
+    });
+    axum::body::Body::from_stream(stream)
+}
+
+fn with_length(mut headers: HeaderMap, len: u64) -> HeaderMap {
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    headers
 }
 
 fn absent_download(status: &str, id: &str, reason: &str) -> Response {
@@ -288,13 +316,13 @@ pub(super) async fn download(State(app): State<Arc<App>>, request: Request) -> R
     let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{utf8}");
     let mut headers = bytes_headers(mime_for_name(&file.name).unwrap_or("application/octet-stream"), &disposition);
     let size = local.size;
-    let data = Bytes::from(local.data);
+    let body = local_body(local.file, local.len);
     match local.window {
         Ok(Some((first,last))) => {
             headers.insert(header::CONTENT_RANGE, format!("bytes {first}-{last}/{size}").parse().unwrap());
-            (StatusCode::PARTIAL_CONTENT, headers, data).into_response()
+            (StatusCode::PARTIAL_CONTENT, with_length(headers, local.len), body).into_response()
         }
-        Ok(None) => (headers, data).into_response(),
+        Ok(None) => (with_length(headers, local.len), body).into_response(),
         Err(()) => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE,format!("bytes */{size}"))]).into_response(),
     }
 }
@@ -907,5 +935,72 @@ mod tests {
         assert_eq!(canonical_media_mime("image/jpg", b"RIFF\0\0\0\0WEBP"), "image/webp");
         assert_eq!(canonical_media_mime("image/svg+xml", b"<svg/>"), "image/svg+xml");
         assert_eq!(canonical_media_mime("video/mp4", b"ftyp"), "video/mp4");
+    }
+
+    /// Tệp cục bộ phải được phát theo luồng (nhiều khung, có Content-Length) chứ không nạp cả khoảng yêu cầu vào RAM:
+    /// `Range: bytes=0-` là yêu cầu mở đầu thông thường của thẻ <video>.
+    #[tokio::test]
+    async fn local_media_is_streamed_in_chunks_with_content_length_for_any_range() {
+        const SIZE: usize = 1024 * 1024;
+        let pattern: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let served = pattern.clone();
+        let fake = FakeZalo::spawn(Router::new()
+            .route("/big.mp4", get(move || { let served = served.clone(); async move { ([(header::CONTENT_TYPE, "video/mp4")], served) } }))).await;
+        let root = Fixture::new();
+        let second = Accounts::open(&root.0, None).prepare_additional("two").unwrap();
+        for (dir, uid) in [(&root.0, "one"), (&second, "two")] {
+            let data = json!({"uid":uid,"zpw_sek":format!("fake-{uid}"),"client":"pc","device_id":"fake-device",
+                "zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg==","poll_msg_urls":[format!("http://{}/msg",fake.addr)]});
+            write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
+        }
+        let store = crate::store::Store::open(&second, "two").unwrap();
+        assert!(store.record("user", "peer", &json!({"id":"big","global_msg_id":"global-big","kind":"file","file_name":"big.mp4",
+            "file_url":format!("http://{}/big.mp4", fake.addr),"file_size":SIZE})).unwrap());
+        drop(store);
+        let app = router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(), ZaloEndpoints::loopback(fake.addr));
+        let cookie = login_ok(&app).await;
+        let (code, _, saved) = send(&app, "POST", "/api/file/redownload?account=two", &cookie, r#"{"thread_id":"peer","msg_id":"big"}"#).await;
+        assert_eq!((code, saved["size_bytes"].as_u64()), (200, Some(SIZE as u64)));
+
+        async fn fetch(app: &Router, uri: &str, cookie: &str, range: Option<&str>) -> (StatusCode, HeaderMap, Vec<usize>, Vec<u8>) {
+            use futures_util::StreamExt;
+            let mut builder = HttpRequest::builder().uri(uri).header(header::COOKIE, cookie);
+            if let Some(range) = range { builder = builder.header(header::RANGE, range); }
+            let (parts, body) = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap().into_parts();
+            let mut stream = body.into_data_stream();
+            let (mut sizes, mut data) = (Vec::new(), Vec::new());
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(frame) = stream.next().await { let frame = frame.unwrap(); sizes.push(frame.len()); data.extend_from_slice(&frame); }
+            }).await.expect("đọc hết thân phản hồi trong 15 giây");
+            (parts.status, parts.headers, sizes, data)
+        }
+        for route in ["download", "view"] {
+            let uri = format!("/api/file/{route}?thread_id=peer&msg_id=big&account=two");
+            let (code, headers, sizes, data) = fetch(&app, &uri, &cookie, Some("bytes=0-")).await;
+            assert_eq!(code, 206, "{route}");
+            assert_eq!(headers[header::CONTENT_RANGE], format!("bytes 0-{}/{SIZE}", SIZE - 1), "{route}");
+            assert_eq!(headers[header::CONTENT_LENGTH], SIZE.to_string(), "{route}");
+            assert!(sizes.len() > 1, "{route}: thân phải được phát theo nhiều khung, không phải một khối {SIZE} byte");
+            assert!(data == pattern, "{route}: nội dung phải đúng từng byte");
+            let (code, headers, _, data) = fetch(&app, &uri, &cookie, Some("bytes=100-199")).await;
+            assert_eq!((code, headers[header::CONTENT_LENGTH].to_str().unwrap().to_owned()), (StatusCode::PARTIAL_CONTENT, "100".into()), "{route}");
+            assert_eq!(headers[header::CONTENT_RANGE], format!("bytes 100-199/{SIZE}"));
+            assert_eq!(data, &pattern[100..200]);
+            let (code, headers, _, data) = fetch(&app, &uri, &cookie, Some("bytes=-4")).await;
+            assert_eq!(code, 206, "{route}");
+            assert_eq!(headers[header::CONTENT_LENGTH], "4");
+            assert_eq!(data, &pattern[SIZE - 4..]);
+            let (code, headers, _, data) = fetch(&app, &uri, &cookie, Some("bytes=99999999-")).await;
+            assert_eq!(code, 416, "{route}");
+            assert_eq!(headers[header::CONTENT_RANGE], format!("bytes */{SIZE}"));
+            assert!(data.is_empty());
+        }
+        // Không có Range (tải về): 200, Content-Length đủ, vẫn theo luồng.
+        let (code, headers, sizes, data) = fetch(&app, "/api/file/download?thread_id=peer&msg_id=big&account=two", &cookie, None).await;
+        assert_eq!(code, 200);
+        assert_eq!(headers[header::CONTENT_LENGTH], SIZE.to_string());
+        assert!(headers.get(header::CONTENT_RANGE).is_none());
+        assert!(sizes.len() > 1);
+        assert!(data == pattern);
     }
 }

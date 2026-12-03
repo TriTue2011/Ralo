@@ -76,11 +76,14 @@ const IMAGE_MIME_ALLOWLIST: &[&str] = &[
     "image/webp",
 ];
 
-/// Đuôi (chữ thường ASCII) sau dấu `.` cuối của tên tệp; `""` nếu không có.
+/// Đuôi (chữ thường ASCII) sau dấu `.` cuối của tên tệp (đã bỏ `.`/khoảng trắng ở cuối tên); `""` nếu không có.
 /// Dùng `to_ascii_lowercase` như đường service trước đây (không đổi độ dài
 /// chuỗi như `to_lowercase` với ký tự Unicode).
 pub fn extension_of(filename: &str) -> String {
+    // Windows bỏ dấu chấm và khoảng trắng cuối khi lưu tên tệp (`a.exe.` thành `a.exe`):
+    // lấy đuôi sau khi chuẩn hoá như vậy, nếu không đuôi thực thi trốn được khỏi danh sách chặn.
     filename
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .rsplit_once('.')
         .map(|(_, s)| s.to_ascii_lowercase())
         .unwrap_or_default()
@@ -225,5 +228,19 @@ mod tests {
         assert_eq!(canonical_image_mime("jpg"), "image/jpeg");
         assert_eq!(canonical_image_mime("png"), "image/png");
         assert_eq!(canonical_image_mime("webp"), "image/webp");
+    }
+
+    /// Windows bỏ dấu chấm và khoảng trắng cuối khi lưu tên tệp: `a.exe.` thành `a.exe`. Đuôi phải lấy sau khi chuẩn hoá như vậy.
+    #[test]
+    fn trailing_dots_and_spaces_do_not_hide_an_executable_extension() {
+        for name in ["a.exe.", "a.exe..", "a.exe. .", "a.EXE ", "a.bat. ", "a.txt.exe."] {
+            assert_eq!(validate_file_part(name, ""), Err("dinh_dang_tep_bi_chan"), "{name:?}");
+        }
+        assert_eq!(extension_of("a.exe."), "exe");
+        assert_eq!(extension_of("anh.png."), "png");
+        for name in ["a.txt.", "readme", "a.", "...", ""] {
+            assert_eq!(validate_file_part(name, ""), Ok(()), "{name:?}");
+        }
+        assert_eq!(extension_of("a."), "");
     }
 }

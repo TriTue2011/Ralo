@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS reads (thread_type TEXT NOT NULL, thread_id TEXT NOT 
  PRIMARY KEY (thread_type, thread_id));
 CREATE TABLE IF NOT EXISTS left_groups (thread_id TEXT PRIMARY KEY, left_at REAL NOT NULL DEFAULT 0);";
 const MAX_MESSAGE: usize = 256 * 1024;
+/// Số dòng mỗi lô khi quét tìm lịch sử (pha 1: chỉ đọc `content`) và khi nạp `raw_json` của tin khớp (pha 2).
+const SEARCH_SCAN_BATCH: usize = 1000;
+const SEARCH_FETCH_BATCH: usize = 100;
 
 pub fn first(value: &Value, keys: &[&str]) -> String {
     keys.iter().map(|key| text(&value[key])).find(|v| !v.is_empty() && v != "0").unwrap_or_default()
@@ -1162,55 +1165,88 @@ impl Store {
     /// Trả `(tin đã heal, mới nhất trước, tổng số khớp, số dòng đã quét)`.
     /// Không bao giờ tìm trên server: chỉ dữ liệu local của tài khoản này.
     pub fn search_history(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize) -> Result<(Vec<Value>, usize, usize), Error> {
+        self.search_history_batched(query, kind, thread, count, offset, SEARCH_SCAN_BATCH)
+    }
+
+    /// Cách quét: KHÔNG nạp cả bảng vào RAM và KHÔNG giữ khoá `conn` suốt lúc quét.
+    /// Pha 1 quét theo lô `rowid` (mỗi lô một lần khoá), chỉ đọc `content`, giữ lại `(ts, rowid)` của tin khớp.
+    /// Pha 2 sắp các tin khớp theo `ts` giảm dần rồi `rowid` giảm dần (đúng thứ tự `ORDER BY ts DESC, rowid DESC` cũ), đọc `raw_json`
+    /// theo lô nhỏ (lại nhả khoá giữa các lô), lọc tin thu hồi/hệ thống, đếm `total` và chỉ dựng đủ `[offset, offset+count)`.
+    fn search_history_batched(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize, batch: usize) -> Result<(Vec<Value>, usize, usize), Error> {
         let needle = fold_search_text(query.trim());
         if needle.is_empty() || count == 0 {
             return Ok((Vec::new(), 0, 0));
         }
-        let conn = self.conn.lock().unwrap();
-        let mut sql = String::from("SELECT thread_type, thread_id, content, raw_json FROM messages WHERE msg_type <> 'system'");
+        let batch = batch.max(1);
+        // NOT INDEXED: ép quét theo khoá chính rowid, không để SQLite chọn chỉ mục (thread_type, thread_id, ts) rồi phải sắp lại cả hội thoại ở MỖI lô.
+        let mut scan_sql = String::from("SELECT rowid, ts, content FROM messages NOT INDEXED WHERE rowid > ?1 AND msg_type <> 'system'");
         let mut args: Vec<String> = Vec::new();
         if let Some(k) = kind {
-            sql.push_str(" AND thread_type=?");
             args.push(k.to_owned());
+            scan_sql.push_str(&format!(" AND thread_type = ?{}", args.len() + 1));
         }
         if let Some(t) = thread {
-            sql.push_str(" AND thread_id=?");
             args.push(t.to_owned());
+            scan_sql.push_str(&format!(" AND thread_id = ?{}", args.len() + 1));
         }
-        sql.push_str(" ORDER BY ts DESC, rowid DESC");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let scanned = rows.len();
-        // Lọc tin đã thu hồi/hệ thống TRƯỚC khi đếm tổng, để total khớp với
-        // số tin thật sự trả được (không lệch trang cuối như khi lọc sau).
-        let mut hits: Vec<Value> = Vec::new();
-        for (k, t, content, raw) in rows {
-            if !fold_search_text(&content).contains(&needle) {
-                continue;
+        scan_sql.push_str(&format!(" ORDER BY rowid LIMIT {batch}"));
+
+        let mut matched: Vec<(f64, i64)> = Vec::new();
+        let mut scanned = 0usize;
+        let mut last_rowid = i64::MIN;
+        loop {
+            let rows: Vec<(i64, f64, String)> = {
+                let conn = self.conn.lock().unwrap();
+                let mut stmt = conn.prepare_cached(&scan_sql)?;
+                let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(args.len() + 1);
+                bound.push(&last_rowid);
+                for a in &args { bound.push(a); }
+                stmt.query_map(bound.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let Some(&(newest, _, _)) = rows.last() else { break };
+            scanned += rows.len();
+            for (rowid, ts, content) in &rows {
+                if fold_search_text(content).contains(&needle) {
+                    matched.push((*ts, *rowid));
+                }
             }
-            let Ok(m) = serde_json::from_str::<Value>(&raw) else { continue };
-            if !m.is_object() {
-                continue;
-            }
-            let mut m = crate::ingress::heal(&m, &self.uid);
-            if m["recalled"] == true || m["kind"].as_str() == Some("system") {
-                continue;
-            }
-            m["thread_type"] = json!(k);
-            m["thread_id"] = json!(t);
-            hits.push(m);
+            last_rowid = newest;
+            if rows.len() < batch { break; }
         }
-        let total = hits.len();
-        let out: Vec<Value> = hits.into_iter().skip(offset).take(count).collect();
+        matched.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+
+        let mut out: Vec<Value> = Vec::new();
+        let mut total = 0usize;
+        for chunk in matched.chunks(SEARCH_FETCH_BATCH) {
+            let fetched: Vec<Option<(String, String, String)>> = {
+                let conn = self.conn.lock().unwrap();
+                let mut stmt = conn.prepare_cached("SELECT thread_type, thread_id, raw_json FROM messages WHERE rowid = ?1")?;
+                let mut part = Vec::with_capacity(chunk.len());
+                for (_, rowid) in chunk {
+                    part.push(stmt.query_row([rowid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).optional()?);
+                }
+                part
+            };
+            // Lọc tin đã thu hồi/hệ thống TRƯỚC khi đếm tổng, để total khớp với số tin thật sự trả được (không lệch trang cuối như khi lọc sau).
+            for row in fetched {
+                let Some((k, t, raw)) = row else { continue }; // tin vừa bị xoá giữa hai pha
+                let Ok(m) = serde_json::from_str::<Value>(&raw) else { continue };
+                if !m.is_object() {
+                    continue;
+                }
+                let mut m = crate::ingress::heal(&m, &self.uid);
+                if m["recalled"] == true || m["kind"].as_str() == Some("system") {
+                    continue;
+                }
+                if total >= offset && out.len() < count {
+                    m["thread_type"] = json!(k);
+                    m["thread_id"] = json!(t);
+                    out.push(m);
+                }
+                total += 1;
+            }
+        }
         Ok((out, total, scanned))
     }
 
@@ -2161,6 +2197,85 @@ mod tests {
         assert_eq!(store.search_history("khong co", None, None, 10, 0).unwrap(), (Vec::new(), 0, 5));
         assert_eq!(store.search_history("   ", None, None, 10, 0).unwrap(), (Vec::new(), 0, 0));
         assert_eq!(store.search_history("ha noi", None, None, 0, 0).unwrap(), (Vec::new(), 0, 0));
+    }
+    /// Bảo vệ tương đương: kho lớn hơn một lô quét, ts KHÔNG đơn điệu theo rowid, có tin hệ thống và nhiều hội thoại.
+    /// Thứ tự (mới nhất trước, hoà thì rowid lớn trước), `total`, `scanned` và các trang phải đúng bất kể cách quét nội bộ.
+    #[test]
+    fn search_history_order_total_and_pages_hold_on_a_store_larger_than_one_scan_batch() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let n = 2500usize;
+        // (rowid, ts, id) của các tin phải khớp; dựng song song với dữ liệu để đối chiếu độc lập.
+        let mut expected: Vec<(i64, f64, String)> = Vec::new();
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..n {
+                let kind = if i % 3 == 0 { "group" } else { "user" };
+                let thread = format!("t{}", i % 7);
+                // ts hoán vị + nhiều tin trùng ts để kiểm tra phép hoà.
+                let ts = ((i * 7919) % 1000) as f64;
+                let text = if i % 2 == 0 { format!("Hà Nội tin {i}") } else { format!("mưa to tin {i}") };
+                let system = i % 11 == 0;
+                let raw = json!({"id": format!("m{i}"), "sender_id": "fake-peer", "text": text, "time": ts, "raw": {"msgId": format!("m{i}")}}).to_string();
+                tx.execute(
+                    "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                    params![kind, thread, format!("id:m{i}"), "fake-peer", format!("m{i}"), if system { "system" } else { "" }, text, ts, raw],
+                ).unwrap();
+                let rowid = tx.last_insert_rowid();
+                if !system && i % 2 == 0 { expected.push((rowid, ts, format!("m{i}"))); }
+            }
+            tx.commit().unwrap();
+        }
+        let sorted = |mut v: Vec<(i64, f64, String)>| { v.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0))); v };
+        let all = sorted(expected.clone());
+        let ids = |hits: &[Value]| hits.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let non_system = (0..n).filter(|i| i % 11 != 0).count();
+
+        let (hits, total, scanned) = store.search_history("ha noi", None, None, 50, 0).unwrap();
+        assert_eq!((total, scanned), (all.len(), non_system));
+        assert_eq!(ids(&hits), all.iter().take(50).map(|e| e.2.clone()).collect::<Vec<_>>());
+        // Trang giữa, đi qua ranh giới lô quét, và trang cuối ngắn hơn count.
+        for offset in [37usize, 999, 1000, 1001, all.len() - 7] {
+            let (page, total, _) = store.search_history("ha noi", None, None, 50, offset).unwrap();
+            assert_eq!(total, all.len(), "offset {offset}");
+            assert_eq!(ids(&page), all.iter().skip(offset).take(50).map(|e| e.2.clone()).collect::<Vec<_>>(), "offset {offset}");
+        }
+        assert!(store.search_history("ha noi", None, None, 50, all.len()).unwrap().0.is_empty());
+        // Phạm vi loại + hội thoại.
+        let scoped = sorted(expected.iter().filter(|e| {
+            let i: usize = e.2[1..].parse().unwrap();
+            i % 3 != 0 && i % 7 == 2
+        }).cloned().collect());
+        let (hits, total, _) = store.search_history("ha noi", Some("user"), Some("t2"), 50, 0).unwrap();
+        assert_eq!(total, scoped.len());
+        assert_eq!(ids(&hits), scoped.iter().take(50).map(|e| e.2.clone()).collect::<Vec<_>>());
+    }
+    /// Mọi cỡ lô quét (kể cả 1 dòng/lô) cho đúng cùng kết quả, và kho không bị giữ khoá giữa các lô.
+    #[test]
+    fn search_history_result_does_not_depend_on_scan_batch_size() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        for i in 0..40usize {
+            let text = if i % 3 == 0 { format!("Hà Nội {i}") } else { format!("khác {i}") };
+            let ts = ((i * 13) % 9) as f64;
+            store.record(if i % 2 == 0 { "user" } else { "group" }, &format!("t{}", i % 4),
+                &json!({"id":format!("m{i}"),"sender_id":"fake-peer","text":text,"time":ts,"raw":{"msgId":format!("m{i}")}})).unwrap();
+        }
+        let reference = store.search_history("ha noi", None, None, 5, 3).unwrap();
+        assert_eq!(reference.1, 14);
+        for batch in [1usize, 2, 3, 7, 13, 40, 41, 1000] {
+            assert_eq!(store.search_history_batched("ha noi", None, None, 5, 3, batch).unwrap(), reference, "batch {batch}");
+            let scoped = store.search_history_batched("ha noi", Some("user"), Some("t0"), 50, 0, batch).unwrap();
+            assert_eq!(scoped, store.search_history("ha noi", Some("user"), Some("t0"), 50, 0).unwrap(), "batch {batch}");
+        }
+        // Nhả khoá: một luồng khác ghi được trong lúc luồng này đang tìm lặp lại nhiều lần.
+        let store = std::sync::Arc::new(store);
+        let searcher = { let store = store.clone(); std::thread::spawn(move || { for _ in 0..50 { store.search_history_batched("ha noi", None, None, 5, 0, 1).unwrap(); } }) };
+        for i in 100..140usize {
+            store.record("user", "t0", &json!({"id":format!("w{i}"),"sender_id":"fake-peer","text":"ghi song song","time":i as f64,"raw":{"msgId":format!("w{i}")}})).unwrap();
+        }
+        searcher.join().unwrap();
     }
     #[test]
     fn corrupt_database_and_oversized_message_preserve_old_bytes_and_rows() {

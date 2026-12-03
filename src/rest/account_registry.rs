@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use axum::{body::{Body, to_bytes}, extract::Request, http::{StatusCode, Uri}, response::Response};
+use axum::{body::Body, extract::Request, http::{StatusCode, Uri}, response::Response};
 use crate::accounts::{Accounts, valid_uid};
 
 use super::{AccountRuntime, App, authenticated, error, MAX_JSON};
@@ -79,7 +79,7 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
         .is_some_and(|v| v.as_bytes().get(..10).is_some_and(|p| p.eq_ignore_ascii_case(b"multipart/")));
     if request.method() == "POST" && !raw_audio && !multipart {
         let (parts, body) = request.into_parts();
-        let raw = to_bytes(body, MAX_JSON).await.map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon"))?;
+        let raw = super::read_body(body, MAX_JSON).await.map_err(|e| e.response("json_qua_lon"))?;
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
             if let Some(account) = value.get("account") {
                 let account = account.as_str().ok_or_else(|| error(StatusCode::BAD_REQUEST, "account_phai_la_chuoi"))?;
