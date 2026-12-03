@@ -1883,6 +1883,16 @@ impl CallService {
             || response.get("ok").and_then(Value::as_bool) == Some(false)
     }
 
+    /// Danh gia mot buoc tin hieu 11303: chi Ok khi tra ve Ok VA khong mang business code loi.
+    /// Tra (ok, loi): loi la "" khi ok, "server_rejected" khi body mang business code, public_error khi loi tang duoi.
+    fn signal_step_ok(result: &Result<Value, chat::Error>) -> (bool, &'static str) {
+        match result {
+            Ok(val) if Self::request_step_rejected(val) => (false, "server_rejected"),
+            Ok(_) => (true, ""),
+            Err(err) => (false, public_error(err)),
+        }
+    }
+
     fn require_incoming(&self,call_id:u32)->Result<(),CallServiceError>{
         if self.store.find(call_id).is_some_and(|entry|entry.status=="incoming"){Ok(())}else{Err(CallServiceError::Business("no_incoming_call"))}
     }
@@ -1944,15 +1954,17 @@ impl CallService {
         self.finish(call_id,"user_rejected").ok_or(CallServiceError::Business("no_incoming_call"))?;
         let answer = self.chat.voicecall("answer", json!({"callerId":offer.caller_id,"callId":call_id,"status":3,"codec":"[]\n",
             "rtcpAddress":"","rtpAddress":"","session_id":offer.session_id,"extendData":"{}\n","subCommand":3})).await;
-        let mut zalo_ok = answer.is_ok(); let mut zalo_error = answer.err().map(|err| public_error(&err)).unwrap_or_default();
+        let (mut zalo_ok, mut zalo_error) = Self::signal_step_ok(&answer);
         if zalo_ok {
             self.trace.note(call_id, "reject_request", "signal=11303_status3 zalo_ok=true");
         } else {
             self.trace.note(call_id, "fallback", "from=reject_11303 action=cancel_and_endcall");
             let cancelled = self.chat.voicecall("cancel", json!({"callerId":offer.caller_id,"callId":call_id,"callType":if target.call_type == "video" { 3 } else { 1 },"status":0,"imei":self.chat.device()})).await;
             let ended_peer = self.chat.voicecall("endcall", json!({"uidTo":offer.caller_id,"callId":call_id,"status":3,"imei":self.chat.device()})).await;
-            zalo_ok = cancelled.is_ok() && ended_peer.is_ok();
-            if !zalo_ok { zalo_error = public_error(cancelled.as_ref().err().or(ended_peer.as_ref().err()).unwrap()); }
+            let (cancel_ok, cancel_err) = Self::signal_step_ok(&cancelled);
+            let (end_ok, end_err) = Self::signal_step_ok(&ended_peer);
+            zalo_ok = cancel_ok && end_ok;
+            if !zalo_ok { zalo_error = if !cancel_ok { cancel_err } else { end_err }; }
             self.trace.note(
                 call_id,
                 "reject_request",
