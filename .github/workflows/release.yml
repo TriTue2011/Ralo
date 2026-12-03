@@ -96,7 +96,8 @@ jobs:
             release-assets/*.sha256
           body: |
             **Nhị phân macOS Universal (`arm64` + `x86_64`)**: giải nén `.tar.gz` hoặc mở `.dmg`.
-            Nếu chưa ký số Apple Developer, macOS có thể cảnh báo Gatekeeper: chọn chuột phải → Mở (hoặc kiểm `xattr`) khi chạy lần đầu.
+            Tệp có hậu tố `-unsigned` là bản chưa ký số/công chứng Apple: macOS sẽ cảnh báo Gatekeeper.
+            Xem `deploy/macos/GATEKEEPER.md` (từ macOS 15 phải vào Cài đặt hệ thống → Quyền riêng tư & Bảo mật → «Vẫn mở»).
             **Ảnh Docker**: `ghcr.io/tritue2011/zalo-rs:${{ needs.check.outputs.tag }}`
             (cùng thẻ `:${{ needs.check.outputs.version }}` và `:latest`, đa kiến trúc `amd64`/`arm64`).
             **Add-on Home Assistant**: cập nhật trực tiếp từ kho add-on `https://github.com/TriTue2011/has-addons` khi phiên bản mới sẵn sàng.

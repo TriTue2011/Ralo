@@ -45,7 +45,7 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "12.0"
   FFMPEG_VERSION: "7.1.1"
   FFMPEG_SHA256: "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
-  FFMPEG_CONFIG_REV: "lgpl-vt-v1"
+  FFMPEG_CONFIG_REV: "lgpl-vt-v2-ffprobe"
   # CMake 4 (macos-latest) bỏ tương thích cmake_minimum_required < 3.5 — Opus trong audiopus_sys 0.2.2 (27/11).
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
@@ -66,6 +66,12 @@ jobs:
         id: meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
         run: |
           set -euo pipefail
           if [ -n "$INPUT_VERSION" ]; then
@@ -83,8 +89,37 @@ jobs:
           print(m.group(1))
           ')"
           fi
+          # MAC_SIGN_STATE_BEGIN
+          # Cấu hình ký DỞ DANG (chỉ một phần bộ secrets) phải làm workflow FAIL, không được lặng lẽ rơi về ký ad-hoc.
+          # Không có secret ký nào = cho phép, nhưng artifact mang hậu tố -unsigned (xem deploy/macos/GATEKEEPER.md).
+          count_set() { local n=0 v; for v in "$@"; do if [ -n "$v" ]; then n=$((n + 1)); fi; done; echo "$n"; }
+          SIGN_SET="$(count_set "${APPLE_SIGNING_IDENTITY:-}" "${APPLE_CERTIFICATE_P12:-}" "${APPLE_CERTIFICATE_PASSWORD:-}")"
+          NOTARY_SET="$(count_set "${APPLE_NOTARY_APPLE_ID:-}" "${APPLE_NOTARY_TEAM_ID:-}" "${APPLE_NOTARY_PASSWORD:-}")"
+          SIGN_SUFFIX=""
+          if [ "$SIGN_SET" != 0 ] && [ "$SIGN_SET" != 3 ]; then
+            echo "::error::Cấu hình ký số dở dang: có ${SIGN_SET}/3 secret" \
+              "(APPLE_SIGNING_IDENTITY, APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD). Đặt đủ 3 hoặc xoá hết."
+            exit 1
+          fi
+          if [ "$NOTARY_SET" != 0 ] && [ "$NOTARY_SET" != 3 ]; then
+            echo "::error::Cấu hình công chứng dở dang: có ${NOTARY_SET}/3 secret" \
+              "(APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_TEAM_ID, APPLE_NOTARY_PASSWORD). Đặt đủ 3 hoặc xoá hết."
+            exit 1
+          fi
+          if [ "$SIGN_SET" = 0 ] && [ "$NOTARY_SET" != 0 ]; then
+            echo "::error::Có secret công chứng nhưng không có secret ký số: không công chứng được bản chưa ký."
+            exit 1
+          fi
+          if [ "$SIGN_SET" = 0 ]; then
+            SIGN_SUFFIX="-unsigned"
+            echo "::warning::Không có secret ký số Apple: dựng bản chưa ký (artifact -unsigned, ký ad-hoc)."
+          elif [ "$NOTARY_SET" = 0 ]; then
+            echo "::warning::Đã ký số nhưng không có secret công chứng:" \
+              "bản dựng chưa được công chứng, Gatekeeper vẫn có thể cảnh báo."
+          fi
+          # MAC_SIGN_STATE_END
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=ralo-${VER}-macos-universal" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=ralo-${VER}-macos-universal${SIGN_SUFFIX}" >> "$GITHUB_OUTPUT"
 
       - name: Cài cmake nếu thiếu (không cài opus Homebrew để liên kết tĩnh)
         run: |
@@ -108,7 +143,9 @@ jobs:
         id: ffmpeg-cache
         uses: actions/cache@v4
         with:
-          path: dist/universal/ffmpeg
+          path: |
+            dist/universal/ffmpeg
+            dist/universal/ffprobe
           key: ffmpeg-${{ runner.os }}-${{ env.FFMPEG_VERSION }}-${{ env.FFMPEG_SHA256 }}-${{ env.FFMPEG_CONFIG_REV }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}
 
       - name: Dựng ffmpeg LGPL tối thiểu universal (arm64 + x86_64)
@@ -137,6 +174,7 @@ jobs:
             --enable-static
             --disable-programs
             --enable-ffmpeg
+            --enable-ffprobe
             --disable-doc
             --disable-network
             --disable-debug
@@ -223,8 +261,8 @@ jobs:
                 --cxx="clang++ -arch ${ARCH}" \
                 --extra-cflags="-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET} -ffile-prefix-map=${SRC}=." \
                 --extra-ldflags="-arch ${ARCH} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
-              make -j"$NCPU" ffmpeg
-              strip -x ffmpeg
+              make -j"$NCPU" ffmpeg ffprobe
+              strip -x ffmpeg ffprobe
             )
           done
 
@@ -234,6 +272,12 @@ jobs:
             "$WORK/build-x86_64/ffmpeg" \
             -output dist/universal/ffmpeg
           chmod 0755 dist/universal/ffmpeg
+          # ffprobe: src/zalo/file_probe.rs đo kích thước/thời lượng video gửi đi (thiếu duration Zalo từ chối, error_code=114).
+          lipo -create \
+            "$WORK/build-arm64/ffprobe" \
+            "$WORK/build-x86_64/ffprobe" \
+            -output dist/universal/ffprobe
+          chmod 0755 dist/universal/ffprobe
           rm -rf "$WORK"
 
       - name: Dựng aarch64-apple-darwin
@@ -276,7 +320,7 @@ jobs:
       - name: Kiểm kiến trúc, liên kết động, dấu vết đường dẫn và chạy thử
         run: |
           set -euo pipefail
-          for BIN in dist/universal/zalo-rs dist/universal/zalo-rs-macos dist/universal/ffmpeg; do
+          for BIN in dist/universal/zalo-rs dist/universal/zalo-rs-macos dist/universal/ffmpeg dist/universal/ffprobe; do
             ARCHS="$(lipo -archs "$BIN")"
             echo "$BIN lipo -archs: $ARCHS"
             echo "$ARCHS" | grep -q "x86_64"
@@ -293,6 +337,8 @@ jobs:
             echo "$BIN strings /opt/ hits: $OPT_HITS"
             test "$OPT_HITS" -eq 0
           done
+
+          ./dist/universal/ffprobe -version | head -1
 
           FFMPEG_VER_OUT="$(./dist/universal/ffmpeg -version)"
           echo "$FFMPEG_VER_OUT"
@@ -363,6 +409,7 @@ jobs:
       - name: Đóng gói app macOS (.app), tar.gz, dmg và sha256
         env:
           VER: ${{ steps.meta.outputs.version }}
+          ARTIFACT_NAME: ${{ steps.meta.outputs.artifact_name }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -371,7 +418,7 @@ jobs:
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
         run: |
           set -euo pipefail
-          NAME="ralo-${VER}-macos-universal"
+          NAME="$ARTIFACT_NAME"
           STAGE="dist/stage/${NAME}"
           mkdir -p "$STAGE"
 
@@ -385,6 +432,9 @@ jobs:
 
           cp dist/universal/ffmpeg "$APP_BUNDLE/Contents/MacOS/ffmpeg"
           chmod 0755 "$APP_BUNDLE/Contents/MacOS/ffmpeg"
+
+          cp dist/universal/ffprobe "$APP_BUNDLE/Contents/MacOS/ffprobe"
+          chmod 0755 "$APP_BUNDLE/Contents/MacOS/ffprobe"
 
           # Cập nhật Info.plist và chèn phiên bản thực
           sed "s/0.1.0/${VER}/g" deploy/macos/Info.plist > "$APP_BUNDLE/Contents/Info.plist"
@@ -422,6 +472,10 @@ jobs:
 
             codesign --force --options runtime --timestamp \
               --entitlements deploy/macos/entitlements.plist \
+              --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE/Contents/MacOS/ffprobe"
+
+            codesign --force --options runtime --timestamp \
+              --entitlements deploy/macos/entitlements.plist \
               --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
 
             codesign --force --options runtime --timestamp \
@@ -433,6 +487,7 @@ jobs:
           else
             # Ký ad-hoc để Gatekeeper không báo file hỏng
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/ffmpeg"
+            codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/ffprobe"
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE"
             codesign --force --sign - "$STAGE/zalo-rs"
@@ -477,4 +532,7 @@ jobs:
             dist/ralo-*-macos-universal.tar.gz
             dist/ralo-*-macos-universal.dmg
             dist/ralo-*-macos-universal.sha256
+            dist/ralo-*-macos-universal-unsigned.tar.gz
+            dist/ralo-*-macos-universal-unsigned.dmg
+            dist/ralo-*-macos-universal-unsigned.sha256
           if-no-files-found: error

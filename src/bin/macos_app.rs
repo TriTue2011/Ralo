@@ -692,11 +692,28 @@ fn sanitize_dropped_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     kept
 }
 
+/// P3-7: đổi các khung `visibleFrame` của Cocoa (gốc DƯỚI-trái của MÀN HÌNH CHÍNH, y hướng lên; mỗi phần tử là
+/// `(x, y, rộng, cao)`) sang vùng làm việc gốc TRÊN-trái đúng như tao/`outer_position`: tao đổi bằng chiều cao màn hình
+/// chính (`CGDisplay::main().pixels_high() - (y + h)`, tao-0.37.3 `platform_impl/macos/util/mod.rs`), nên gốc ở đây cũng
+/// phải là chiều cao màn hình chính — KHÔNG phải mép trên cao nhất của mọi màn hình (màn phụ đặt phía trên màn chính sẽ
+/// có y âm, đúng như tao báo). `primary_height` là `frame().size.height` của `NSScreen::screens()[0]`.
+#[cfg(any(target_os = "macos", test))]
+fn work_areas_from_cocoa(primary_height: f64, visible: &[(f64, f64, f64, f64)]) -> Vec<WorkArea> {
+    visible
+        .iter()
+        .map(|&(x, y, width, height)| WorkArea {
+            x,
+            y: primary_height - (y + height),
+            width,
+            height,
+        })
+        .collect()
+}
+
 /// P3-7: vùng làm việc của mọi màn hình đang tồn tại (tọa độ logic, gốc
-/// trên-trái như tao). Lấy từ `NSScreen::visibleFrame` (đã trừ thanh menu +
-/// Dock); đổi gốc Cocoa (dưới-trái) sang gốc trên-trái qua mép trên cao nhất
-/// của mọi màn hình. Không lấy được marker luồng chính hoặc không có màn hình
-/// nào -> rỗng (clamp giữ nguyên bounds).
+/// trên-trái của màn hình chính như tao). Lấy từ `NSScreen::visibleFrame` (đã
+/// trừ thanh menu + Dock). Không lấy được marker luồng chính hoặc không có
+/// màn hình nào -> rỗng (clamp giữ nguyên bounds).
 #[cfg(target_os = "macos")]
 fn current_work_areas() -> Vec<WorkArea> {
     use objc2::MainThreadMarker;
@@ -705,28 +722,19 @@ fn current_work_areas() -> Vec<WorkArea> {
         return Vec::new();
     };
     let screens = NSScreen::screens(mtm);
-    if screens.is_empty() {
+    // Phần tử đầu của NSScreen.screens là màn hình chính (có thanh menu) — cùng màn hình với CGDisplay::main().
+    let Some(primary) = screens.iter().next() else {
         return Vec::new();
-    }
-    let max_top = screens
-        .iter()
-        .map(|s| {
-            let f = s.frame();
-            f.origin.y + f.size.height
-        })
-        .fold(0.0_f64, f64::max);
-    screens
+    };
+    let primary_height = primary.frame().size.height;
+    let visible: Vec<(f64, f64, f64, f64)> = screens
         .iter()
         .map(|s| {
             let v = s.visibleFrame();
-            WorkArea {
-                x: v.origin.x,
-                y: max_top - (v.origin.y + v.size.height),
-                width: v.size.width,
-                height: v.size.height,
-            }
+            (v.origin.x, v.origin.y, v.size.width, v.size.height)
         })
-        .collect()
+        .collect();
+    work_areas_from_cocoa(primary_height, &visible)
 }
 
 /// P3-7: kẹp vị trí cửa sổ video vào vùng làm việc của màn hình đang tồn tại.
@@ -1202,8 +1210,24 @@ fn build_mac_menu() -> Result<muda::Menu, Box<dyn std::error::Error>> {
         .parse()
         .map_err(|e| format!("accelerator Find không hợp lệ: {e}"))?;
     let find_item = MenuItem::with_id("mac-find", "Find…", true, Some(find_accel));
-    let edit_menu = Submenu::with_items("Edit", true, &[&find_item])
-        .map_err(|e| format!("không tạo được menu Edit: {e}"))?;
+    // WKWebView nhận Cmd+Z/X/C/V/A qua menu chính (performKeyEquivalent); thiếu các mục này thì không dán/chép được
+    // bằng bàn phím trong ô soạn tin. tao không tạo menu mặc định nên phải tự thêm.
+    let edit_menu = Submenu::with_items(
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(None),
+            &PredefinedMenuItem::redo(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::cut(None),
+            &PredefinedMenuItem::copy(None),
+            &PredefinedMenuItem::paste(None),
+            &PredefinedMenuItem::select_all(None),
+            &PredefinedMenuItem::separator(),
+            &find_item,
+        ],
+    )
+    .map_err(|e| format!("không tạo được menu Edit: {e}"))?;
     let window_menu = Submenu::with_items(
         "Window",
         true,
@@ -1319,10 +1343,11 @@ fn set_dock_badge(count: u32) {
         .setBadgeLabel(ns_label.as_deref());
 }
 
-/// P3-5: bật/tắt tự khởi động: ghi/xóa plist LaunchAgent + `launchctl`
-/// load/unload. Bật: unload trước (bỏ qua lỗi — có thể chưa từng load) rồi
-/// load lại để bật lại sau khi bundle đổi chỗ vẫn đúng. Trả Err(String) để
-/// vòng lặp ghi log, không crash app.
+/// P3-5: bật/tắt tự khởi động: CHỈ ghi/xóa plist LaunchAgent. Không gọi `launchctl load/unload`: LaunchAgent có
+/// `RunAtLoad` và Label trùng bundle id, nên khi ứng dụng đang chạy do chính launchd khởi động lúc đăng nhập thì
+/// `launchctl unload` gửi SIGTERM cho chính tiến trình này (tắt «tự khởi động» làm ứng dụng biến mất), còn `load` khi
+/// đang chạy tay thì bật thêm bản thứ hai. launchd tự đọc `~/Library/LaunchAgents` ở lần đăng nhập sau nên không cần
+/// nạp ngay. Trả Err(String) để vòng lặp ghi log, không crash app.
 #[cfg(target_os = "macos")]
 fn apply_autostart(enabled: bool) -> Result<(), String> {
     let home = std::env::var("HOME").map_err(|_| "không đọc được HOME".to_string())?;
@@ -1339,28 +1364,8 @@ fn apply_autostart(enabled: bool) -> Result<(), String> {
         }
         std::fs::write(&path, plist)
             .map_err(|e| format!("không ghi được plist tự khởi động: {e}"))?;
-        let _ = std::process::Command::new("launchctl")
-            .arg("unload")
-            .arg(&path)
-            .output();
-        let status = std::process::Command::new("launchctl")
-            .arg("load")
-            .arg(&path)
-            .output()
-            .map_err(|e| format!("không chạy được launchctl load: {e}"))?;
-        if !status.status.success() {
-            return Err(format!(
-                "launchctl load lỗi: {}",
-                String::from_utf8_lossy(&status.stderr).trim()
-            ));
-        }
         Ok(())
     } else {
-        // Unload trước (lỗi thì bỏ qua — có thể chưa từng load), rồi xóa file.
-        let _ = std::process::Command::new("launchctl")
-            .arg("unload")
-            .arg(&path)
-            .output();
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1521,7 +1526,8 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
         let app = axum::Router::new()
             .route(
                 "/__mac/focus",
-                axum::routing::post(move || {
+                // axum 0.8: handler phải là closure trả Future (closure trả thẳng &str không phải Handler).
+                axum::routing::post(move || async move {
                     let _ = focus_proxy.send_event(AppEvent::FocusMainWindow);
                     "ok"
                 }),
@@ -1923,6 +1929,8 @@ fn build_video_window(
                     );
                     true
                 }
+                // wry::DragDropEvent là #[non_exhaustive]: biến thể mới (nếu có) cứ để WebKit xử lý như Enter/Over.
+                _ => false,
             }
         })
         .with_navigation_handler(move |url| {
@@ -2657,6 +2665,36 @@ mod tests {
         assert_eq!(
             parse_permission_denied_ipc(&serde_json::json!("not-an-object")),
             None
+        );
+    }
+
+    /// M9: gốc toạ độ phải là chiều cao MÀN HÌNH CHÍNH (như tao), không phải mép trên cao nhất của mọi màn hình.
+    /// Bố cục: màn chính 1440x900 (Cocoa y 0..900, thanh menu 25 → visibleFrame cao 875) và màn phụ 1440x800 đặt
+    /// PHÍA TRÊN (Cocoa y 900..1700). Theo tao, màn phụ nằm ở y âm (-800..0).
+    #[test]
+    fn work_areas_use_primary_screen_height_as_origin_when_secondary_is_above() {
+        let areas = work_areas_from_cocoa(
+            900.0,
+            &[(0.0, 0.0, 1440.0, 875.0), (0.0, 900.0, 1440.0, 800.0)],
+        );
+        assert_eq!(
+            areas[0],
+            WorkArea { x: 0.0, y: 25.0, width: 1440.0, height: 875.0 }
+        );
+        assert_eq!(
+            areas[1],
+            WorkArea { x: 0.0, y: -800.0, width: 1440.0, height: 800.0 }
+        );
+        // Cửa sổ hợp lệ trên màn chính (toạ độ tao) phải được giữ nguyên, không bị «cứu» sang màn phụ.
+        let on_primary = VideoWindowBounds { width: 680.0, height: 520.0, x: Some(100.0), y: Some(100.0) }.sanitized();
+        assert_eq!(clamp_bounds_to_work_areas(on_primary, &areas), on_primary);
+        // Cửa sổ trên màn phụ phía trên (y âm) cũng được giữ nguyên.
+        let on_secondary = VideoWindowBounds { width: 680.0, height: 520.0, x: Some(100.0), y: Some(-700.0) }.sanitized();
+        assert_eq!(clamp_bounds_to_work_areas(on_secondary, &areas), on_secondary);
+        // Một màn hình: kết quả khớp công thức cũ.
+        assert_eq!(
+            work_areas_from_cocoa(900.0, &[(0.0, 0.0, 1440.0, 875.0)]),
+            vec![WorkArea { x: 0.0, y: 25.0, width: 1440.0, height: 875.0 }]
         );
     }
 

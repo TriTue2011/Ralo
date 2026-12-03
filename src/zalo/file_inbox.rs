@@ -378,15 +378,15 @@ impl FileInbox {
             && error.kind() != io::ErrorKind::AlreadyExists { return Err(error); }
         if !fs::symlink_metadata(&canonical)?.is_dir() || canonical.canonicalize()? != canonical { return Err(unsafe_path()); }
         let handle = File::open(&canonical)?;
-        let descriptor = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
-        if !handle.metadata()?.is_dir() || fs::read_link(&descriptor)? != canonical { return Err(unsafe_path()); }
-        Ok(CacheDir { _handle: handle, canonical, descriptor })
+        if !handle.metadata()?.is_dir() || crate::fd_path::of_fd(handle.as_raw_fd())? != canonical { return Err(unsafe_path()); }
+        let descriptor = crate::fd_path::dir_base(handle.as_raw_fd(), &canonical);
+        Ok(CacheDir { handle, canonical, descriptor })
     }
 }
 
 fn unsafe_path() -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, "duong dan tep khong an toan") }
 
-struct CacheDir { _handle: File, canonical: PathBuf, descriptor: PathBuf }
+struct CacheDir { handle: File, canonical: PathBuf, descriptor: PathBuf }
 
 impl CacheDir {
     fn open_file(&self, name: &str) -> io::Result<File> {
@@ -396,7 +396,7 @@ impl CacheDir {
         if !before.is_file() || before.nlink() != 1 || path.canonicalize()? != expected { return Err(unsafe_path()); }
         let file = File::open(path)?;
         let after = file.metadata()?;
-        let opened = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        let opened = crate::fd_path::of_fd(file.as_raw_fd())?;
         if !after.is_file() || after.nlink() != 1 || (before.dev(), before.ino()) != (after.dev(), after.ino()) || opened != expected {
             return Err(unsafe_path());
         }
@@ -414,7 +414,7 @@ impl CacheDir {
 
     fn write(&self, name: &str, data: &[u8]) -> io::Result<()> {
         let path = self.descriptor.join(name);
-        if fs::read_link(&self.descriptor)? != self.canonical { return Err(unsafe_path()); }
+        if crate::fd_path::of_fd(self.handle.as_raw_fd())? != self.canonical { return Err(unsafe_path()); }
         if let Ok(meta) = fs::symlink_metadata(&path) && (!meta.is_file() || meta.nlink() != 1) { return Err(unsafe_path()); }
         crate::storage::write_private_atomic(&path, data)
     }

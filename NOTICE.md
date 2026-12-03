@@ -16,7 +16,7 @@ bản quyền (c) 2024 - 2025 RFS-ADRENO, truong9c2208, JustKemForFun, giấy ph
 Mã được viết lại độc lập bằng Rust và không sao chép nguyên văn tệp JS vào kho.
 
 ## FFmpeg (LGPL-2.1, đóng gói trong bản phát hành macOS)
-Bản phát hành macOS (`Ralo.app`) đi kèm nhị phân universal (`arm64` + `x86_64`) của **FFmpeg 7.1.1** tại `Ralo.app/Contents/MacOS/ffmpeg`.
+Bản phát hành macOS (`Ralo.app`) đi kèm nhị phân universal (`arm64` + `x86_64`) của **FFmpeg 7.1.1** tại `Ralo.app/Contents/MacOS/ffmpeg`, kèm `ffprobe` (cùng bản dựng, cùng giấy phép) tại `Ralo.app/Contents/MacOS/ffprobe` để đo kích thước/thời lượng video gửi đi.
 
 - **Tên & phiên bản**: `FFmpeg 7.1.1`
 - **Giấy phép**: **LGPL-2.1-or-later** (tuyệt đối không bật `--enable-gpl`, `--enable-nonfree`, `--enable-version3`, hay `libx264`).
@@ -29,7 +29,7 @@ Bản phát hành macOS (`Ralo.app`) đi kèm nhị phân universal (`arm64` + `
   --disable-everything
   --disable-autodetect
   --disable-shared --enable-static
-  --disable-programs --enable-ffmpeg
+  --disable-programs --enable-ffmpeg --enable-ffprobe
   --disable-doc --disable-network --disable-debug --enable-stripping
   --enable-pthreads --enable-videotoolbox
   --enable-encoder=h264_videotoolbox --enable-encoder=mjpeg --enable-encoder=pcm_s16le --enable-encoder=aac
