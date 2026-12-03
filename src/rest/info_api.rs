@@ -244,8 +244,11 @@ pub(super) fn service_status_trace(app: &App) -> String {
     if let Some(rows) = v["tai_khoan"].as_array() {
         out.push_str("tai khoan (chi nhan + trang thai, khong uid/so dien thoai):\n");
         for row in rows {
+            // B8-sua1 L3: tai khoan chua co nhan (thieu/rong) hien fallback
+            // "Tài khoản", giong WebUI (a.nhan || "Tài khoản"), khong de trong.
+            let nhan = row["nhan"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Tài khoản");
             out.push_str(&format!("  {}: dang nhap={}, may chu={}, dong bo={}, co loi={}\n",
-                row["nhan"].as_str().unwrap_or("?"),
+                nhan,
                 row["da_dang_nhap"].as_bool().unwrap_or(false),
                 row["may_chu"].as_str().unwrap_or(""),
                 row["dong_bo"].as_str().unwrap_or("chua_biet"),
@@ -372,6 +375,9 @@ mod tests {
         assert!(text.contains("wire: 81"));
         assert!(text.contains("zca: 168"));
         assert!(text.contains("unverified (zca hoac multistep): 183"));
+        // B8-sua1 L3 (DO truoc): tai khoan chua co nhan phai hien fallback "Tài khoản",
+        // khong de nhan trong trong trace.
+        assert!(text.contains("Tài khoản: dang nhap="), "trace phai co fallback 'Tài khoản' khi chua co nhan");
         assert!(!text.contains("fake-secret-version"));
         assert!(!text.contains("cookie=") && !text.contains("cookie:"), "trace khong duoc chua gia tri cookie");
     }
