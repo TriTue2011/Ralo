@@ -1679,19 +1679,35 @@ async fn request_group_call(receive: &Receive, body: &Value) -> Result<Value, Re
         Some(v) => parse_bool(v, "video phai la bool")?,
         None => false,
     };
-    let call_type: i64 = match present(body, &["call_type", "callType", "type_request", "typeRequest"]) {
-        Some(v) => parse_i64(v, "call_type phai la so")?,
+    // PC makeCall (bundle PC): nhom+video=6, nhom+voice=5 (n?t?6:5:t?3:1); 1/3 la kieu
+    // 1-1 nen bi tu choi o endpoint nhom — giong request_voice_call chi nhan 1|3.
+    let type_request: i64 = match present(body, &["type_request", "typeRequest", "call_type", "callType"]) {
+        Some(v) => {
+            let n = parse_i64(v, "type_request phai la 5 hoac 6")?;
+            if !matches!(n, 5 | 6) {
+                return Err(bad("type_request phai la 5 hoac 6"));
+            }
+            n
+        }
         None => {
             if video {
-                3
+                6
             } else {
-                1
+                5
             }
         }
     };
     let codec = opt_str_any(body, &["codec"], "codec phai la chuoi")?
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_CODEC.to_owned());
+    // PC group/requestcall (cmd 12433) gui dung {groupId,callId,typeRequest,data,partners}
+    // (bundle PC: static requestCallGroup) — khong co codec/imei/memberIds/callType o
+    // cap tren; codec di trong data. Caller co the truyen data rieng (giong
+    // notify_group_call); khong truyen thi data mac dinh mang codec.
+    let data = match present(body, &["data"]) {
+        Some(v) => v.clone(),
+        None => json!({"codec": codec}),
+    };
     receive
         .chat
         .voicecall(
@@ -1699,10 +1715,9 @@ async fn request_group_call(receive: &Receive, body: &Value) -> Result<Value, Re
             json!({
                 "groupId": gid,
                 "callId": cid,
-                "memberIds": members,
-                "callType": call_type,
-                "codec": codec,
-                "imei": receive.chat.device(),
+                "typeRequest": type_request,
+                "data": data,
+                "partners": members,
             }),
         )
         .await
