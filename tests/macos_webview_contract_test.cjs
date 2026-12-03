@@ -86,7 +86,7 @@ describe("macOS WKWebView contract (src/bin/macos_app.rs)", () => {
     assert.ok(minWidth > 900, `Expected min inner window width > 900, got ${minWidth}`);
   });
 
-  it("configures WebViewBuilder with autoplay, clipboard, navigation, new_window_req, and download_started handlers without NewWindowResponse", () => {
+  it("configures WebViewBuilder with autoplay, clipboard, navigation, new_window_req, and download_started handlers returning NewWindowResponse::Deny (wry 0.57.4)", () => {
     const src = readMacosApp();
     assert.match(src, /WebViewBuilder::new\(\)/);
     assert.match(src, /\.with_autoplay\(\s*true\s*\)/);
@@ -95,9 +95,9 @@ describe("macOS WKWebView contract (src/bin/macos_app.rs)", () => {
     assert.match(src, /\.with_new_window_req_handler\(/);
     assert.match(src, /\.with_download_started_handler\(/);
     assert.equal(
-      src.includes("NewWindowResponse"),
-      false,
-      "Must NOT use NewWindowResponse (not present in wry 0.47.2; with_new_window_req_handler returns bool)"
+      src.includes("NewWindowResponse::Deny"),
+      true,
+      "wry 0.57.4: with_new_window_req_handler must return NewWindowResponse (deny new windows)"
     );
   });
 

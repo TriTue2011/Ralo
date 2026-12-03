@@ -20,6 +20,7 @@ PLIST = ROOT / "deploy" / "macos" / "Info.plist"
 ICNS = ROOT / "deploy" / "macos" / "AppIcon.icns"
 PNG = ROOT / "deploy" / "macos" / "AppIcon.png"
 MACOS_WF = ROOT / ".github" / "workflows" / "macos.yml"
+MACOS_APP = ROOT / "src" / "bin" / "macos_app.rs"
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +204,303 @@ def check_mutation_guard() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Kiểm P3-2 (RALO-TRIEN-KHAI-1-14): quyền camera/mic luôn hỏi người dùng
+# ---------------------------------------------------------------------------
+
+def check_permission_handler() -> None:
+    src = MACOS_APP.read_text(encoding="utf-8")
+
+    # Handler phải gắn trên CẢ 2 webview (chính + cửa sổ video); wry không đặt
+    # handler thì tự cấp quyền (Grant) nên thiếu 1 chỗ là còn lỗ hổng.
+    count = src.count("with_permission_handler")
+    assert count >= 2, (
+        f"macos_app.rs: chỉ có {count} with_permission_handler, cần >= 2 "
+        "(cửa sổ chính + cửa sổ video)"
+    )
+
+    # Handler phải xét rõ Camera và Microphone.
+    assert "PermissionKind::Camera" in src, (
+        "macos_app.rs: permission handler thiếu PermissionKind::Camera"
+    )
+    assert "PermissionKind::Microphone" in src, (
+        "macos_app.rs: permission handler thiếu PermissionKind::Microphone"
+    )
+
+    # KHÔNG BAO GIỜ trả Allow cho quyền media: Default = Prompt trên macOS.
+    assert "PermissionResponse::Allow" not in src, (
+        "macos_app.rs: permission handler không được trả PermissionResponse::Allow "
+        "(P3-2: camera/mic luôn hỏi người dùng, không tự cấp)"
+    )
+
+    # Đột biến: đổi Default -> Allow trong handler thì kiểm này phải đỏ.
+    mutated = src.replace("PermissionResponse::Default", "PermissionResponse::Allow", 1)
+    assert "PermissionResponse::Allow" in mutated, (
+        "Guard: đột biến Allow không tạo được"
+    )
+    assert "PermissionResponse::Allow" not in src, (
+        "Guard: kiểm không phát hiện PermissionResponse::Allow"
+    )
+
+    # Bảng chính sách thuần phải tồn tại và pin camera/mic -> Prompt.
+    assert "fn media_permission_decision" in src, (
+        "macos_app.rs: thiếu hàm thuần media_permission_decision"
+    )
+    assert '"camera" | "microphone"' in src, (
+        "macos_app.rs: media_permission_decision phải pin \"camera\" | \"microphone\""
+    )
+
+    print(f"  [OK] P3-2 permission handler: {count} webview, Camera/Microphone -> Prompt, không Allow")
+
+
+# ---------------------------------------------------------------------------
+# Kiểm P3-4 (RALO-TRIEN-KHAI-1-14): single-instance + menu bar + tray
+# ---------------------------------------------------------------------------
+
+def check_single_instance_menu_tray() -> None:
+    src = MACOS_APP.read_text(encoding="utf-8")
+
+    # Single-instance: lock flock non-blocking (fs2) + trả WouldBlock.
+    assert "try_lock_exclusive" in src, (
+        "macos_app.rs: thiếu fs2 try_lock_exclusive cho single-instance"
+    )
+    assert "ErrorKind::WouldBlock" in src, (
+        "macos_app.rs: single-instance phải phân biệt WouldBlock (bản khác đang giữ)"
+    )
+    # Bản thứ hai gửi focus qua route riêng, không bind thêm server.
+    assert '"/__mac/focus"' in src, (
+        "macos_app.rs: thiếu route POST /__mac/focus cho bản thứ hai"
+    )
+    assert "FocusMainWindow" in src, (
+        "macos_app.rs: thiếu AppEvent::FocusMainWindow"
+    )
+    assert "single-instance.json" in src, (
+        "macos_app.rs: thiếu file single-instance.json (pid + cổng bản đầu)"
+    )
+
+    # Menu bar: gắn vào NSApp; Find là MenuItem thường với id ổn định + Cmd+F.
+    assert "init_for_nsapp" in src, (
+        "macos_app.rs: menu bar phải gắn vào NSApp qua init_for_nsapp"
+    )
+    assert 'MenuItem::with_id("mac-find"' in src, (
+        'macos_app.rs: thiếu MenuItem Find với id "mac-find"'
+    )
+    assert '"CmdOrCtrl+F"' in src, (
+        "macos_app.rs: Find phải có accelerator CmdOrCtrl+F"
+    )
+    # Quit/Close là PredefinedMenuItem (AppKit tự xử lý Cmd+Q/Cmd+W).
+    assert "PredefinedMenuItem::quit" in src, (
+        "macos_app.rs: menu App thiếu PredefinedMenuItem::quit (Cmd+Q)"
+    )
+    assert "PredefinedMenuItem::close_window" in src, (
+        "macos_app.rs: menu Window thiếu PredefinedMenuItem::close_window (Cmd+W)"
+    )
+
+    # Tray: có builder + bấm trái hiện cửa sổ (không mở menu).
+    assert "TrayIconBuilder" in src, (
+        "macos_app.rs: thiếu TrayIconBuilder cho tray icon"
+    )
+    assert "with_menu_on_left_click(false)" in src, (
+        "macos_app.rs: tray phải with_menu_on_left_click(false) để bấm trái hiện cửa sổ"
+    )
+    assert "decode_png_rgba" in src, (
+        "macos_app.rs: thiếu decode_png_rgba (tray-icon trên macOS chỉ nhận Icon::from_rgba)"
+    )
+
+    # Đột biến: đổi with_menu_on_left_click(false) -> (true) thì kiểm phải đỏ
+    # (bấm trái sẽ mở menu thay vì hiện cửa sổ).
+    mutated = src.replace(
+        "with_menu_on_left_click(false)", "with_menu_on_left_click(true)", 1
+    )
+    assert "with_menu_on_left_click(false)" not in mutated, (
+        "Guard: đột biến menu_on_left_click(true) không tạo được"
+    )
+    assert "with_menu_on_left_click(false)" in src, (
+        "Guard: kiểm không phát hiện with_menu_on_left_click(true)"
+    )
+
+    print("  [OK] P3-4 single-instance + menu/tray: lock WouldBlock, /__mac/focus, init_for_nsapp, Find Cmd+F, tray left-click hiện cửa sổ")
+
+
+# ---------------------------------------------------------------------------
+# Kiểm P3-5 (RALO-TRIEN-KHAI-1-14): thông báo hệ thống + badge Dock + tự khởi động
+# ---------------------------------------------------------------------------
+
+APP_JS = ROOT / "static" / "zalo" / "app.js"
+
+
+def check_notification_system_src(src: str, js: str, cargo_toml: str) -> None:
+    # IPC app-level: đủ 4 type, parser thuần tồn tại.
+    assert "fn parse_app_ipc" in src, (
+        "macos_app.rs: thiếu hàm thuần parse_app_ipc"
+    )
+    for ipc in (
+        '"notify_message"',
+        '"set_notification_badge"',
+        '"set_autostart"',
+        '"request_notification_permission"',
+    ):
+        assert ipc in src, f"macos_app.rs: parse_app_ipc thiếu {ipc}"
+
+    # Thông báo qua UNUserNotificationCenter (API hiện tại), không dùng
+    # NSUserNotification (đã deprecated) và không dùng crate mac-notification-sys.
+    assert "UNUserNotificationCenter::currentNotificationCenter" in src, (
+        "macos_app.rs: phải dùng UNUserNotificationCenter::currentNotificationCenter"
+    )
+    assert "requestAuthorizationWithOptions_completionHandler" in src, (
+        "macos_app.rs: phải xin quyền qua requestAuthorizationWithOptions"
+    )
+    assert "addNotificationRequest_withCompletionHandler" in src, (
+        "macos_app.rs: phải gửi qua addNotificationRequest"
+    )
+    assert "mac-notification-sys" not in cargo_toml, (
+        "Cargo.toml: không dùng mac-notification-sys (NSUserNotification deprecated)"
+    )
+
+    # Badge Dock qua NSDockTile; LaunchAgent đúng Label + RunAtLoad.
+    assert "dockTile()" in src and "setBadgeLabel" in src, (
+        "macos_app.rs: badge Dock phải qua dockTile().setBadgeLabel"
+    )
+    assert "fn build_launch_agent_plist" in src, (
+        "macos_app.rs: thiếu hàm thuần build_launch_agent_plist"
+    )
+    assert "io.github.tritue2011.ralo.plist" in src, (
+        "macos_app.rs: LaunchAgent phải dùng Label io.github.tritue2011.ralo"
+    )
+    assert "RunAtLoad" in src, (
+        "macos_app.rs: plist tự khởi động phải có RunAtLoad"
+    )
+
+    # IPC được nối vào vòng lặp sự kiện (không chỉ parse rồi bỏ).
+    assert "AppEvent::AppIpc" in src, (
+        "macos_app.rs: thiếu AppEvent::AppIpc (IPC chưa nối vào vòng lặp)"
+    )
+
+    # Webui: notifyIncoming gửi IPC trên macOS; badge đẩy khi số chưa đọc
+    # đổi; Cài đặt có checkbox tự khởi động chỉ trên macOS.
+    assert 'postMacIpc({ type: "notify_message"' in js, (
+        "app.js: notifyIncoming phải gửi IPC notify_message trên macOS"
+    )
+    assert '"set_notification_badge"' in js, (
+        "app.js: renderBadges phải gửi IPC set_notification_badge"
+    )
+    assert '"request_notification_permission"' in js, (
+        "app.js: setNotifyPref phải gửi IPC request_notification_permission trên macOS"
+    )
+    assert 'id: "set-autostart"' in js, (
+        "app.js: Cài đặt thiếu checkbox #set-autostart"
+    )
+
+
+def check_notification_system() -> None:
+    src = MACOS_APP.read_text(encoding="utf-8")
+    js = APP_JS.read_text(encoding="utf-8")
+    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    check_notification_system_src(src, js, cargo_toml)
+
+    # Đột biến: đổi UNUserNotificationCenter -> NSUserNotificationCenter
+    # (API deprecated) thì kiểm phải đỏ.
+    mutated = src.replace(
+        "UNUserNotificationCenter", "NSUserNotificationCenter"
+    )
+    try:
+        check_notification_system_src(mutated, js, cargo_toml)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(
+            "Guard: kiểm không phát hiện NSUserNotificationCenter (deprecated)"
+        )
+
+    print("  [OK] P3-5 notification/badge/autostart: UNUserNotificationCenter, dockTile badge, LaunchAgent RunAtLoad, IPC nối vòng lặp")
+
+
+# ---------------------------------------------------------------------------
+# Kiểm P3-7 (RALO-TRIEN-KHAI-1-14): clamp bounds theo màn hình thật + drop
+# cửa sổ video + paste ảnh + ghi rõ hành vi sleep/lock
+# ---------------------------------------------------------------------------
+
+APP_CSS = ROOT / "static" / "zalo" / "app.css"
+
+
+def check_video_window_clamp_and_drop_src(src: str, js: str, css: str) -> None:
+    # Hàm thuần clamp đã có (P3-7 trước đó) và runtime phải nối vào
+    # build_video_window: lấy vùng làm việc thật rồi kẹp bounds.
+    assert "fn clamp_bounds_to_work_areas" in src, (
+        "macos_app.rs: thiếu hàm thuần clamp_bounds_to_work_areas"
+    )
+    assert "fn current_work_areas" in src, (
+        "macos_app.rs: thiếu current_work_areas (NSScreen::visibleFrame)"
+    )
+    assert "NSScreen::screens" in src and "visibleFrame()" in src, (
+        "macos_app.rs: current_work_areas phải dùng NSScreen::screens + visibleFrame"
+    )
+    assert "clamp_bounds_to_work_areas(bounds, &current_work_areas())" in src, (
+        "macos_app.rs: build_video_window phải kẹp bounds bằng current_work_areas"
+    )
+
+    # Drop: chỉ cửa sổ video gắn handler (nuốt drop để khỏi điều hướng);
+    # cửa sổ chính KHÔNG gắn (DOM đã stage File thật qua mainpane).
+    count = src.count("with_drag_drop_handler")
+    assert count == 1, (
+        f"macos_app.rs: with_drag_drop_handler phải xuất hiện đúng 1 lần "
+        f"(cửa sổ video), có {count} lần"
+    )
+    assert "fn sanitize_dropped_paths" in src, (
+        "macos_app.rs: thiếu hàm thuần sanitize_dropped_paths"
+    )
+    assert "kept.len() >= 64" in src, (
+        "macos_app.rs: sanitize_dropped_paths phải kẹp tối đa 64 file"
+    )
+
+    # Paste ảnh screenshot: handler paste phải nhận clipboardData.items.
+    assert "cd.items" in js, (
+        "app.js: handler paste phải nhận clipboardData.items (ảnh screenshot)"
+    )
+    # Sleep/lock: ghi rõ SSE tự nối lại, không đổi logic reconnect.
+    assert "ngủ/khóa máy" in js, (
+        "app.js: thiếu ghi chú hành vi ngủ/khóa máy (SSE tự nối lại)"
+    )
+    # #vidwin web đã kẹp bằng CSS (fixed + 100vw/100vh), không cần clamp JS.
+    assert ".vidwin { position: fixed" in css, (
+        "app.css: #vidwin phải position: fixed (kẹp trong viewport bằng CSS)"
+    )
+
+
+def check_video_window_clamp_and_drop() -> None:
+    src = MACOS_APP.read_text(encoding="utf-8")
+    js = APP_JS.read_text(encoding="utf-8")
+    css = APP_CSS.read_text(encoding="utf-8")
+    check_video_window_clamp_and_drop_src(src, js, css)
+
+    # Đột biến: bỏ clamp runtime (dùng lại bounds.sanitized) thì kiểm phải đỏ.
+    mutated = src.replace(
+        "clamp_bounds_to_work_areas(bounds, &current_work_areas())",
+        "bounds.sanitized()",
+    )
+    try:
+        check_video_window_clamp_and_drop_src(mutated, js, css)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(
+            "Guard: kiểm không phát hiện build_video_window bỏ clamp"
+        )
+
+    # Đột biến: gỡ handler drop cửa sổ video thì kiểm phải đỏ.
+    mutated2 = src.replace("with_drag_drop_handler", "with_drag_drop_handled", 1)
+    try:
+        check_video_window_clamp_and_drop_src(mutated2, js, css)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(
+            "Guard: kiểm không phát hiện mất with_drag_drop_handler"
+        )
+
+    print("  [OK] P3-7 clamp video bounds + drop cửa sổ video + paste items + ghi chú sleep/lock")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -216,6 +514,10 @@ def main() -> int:
         ("AppIcon.png", check_png),
         ("macos.yml workflow", check_macos_workflow),
         ("Mutation guard", check_mutation_guard),
+        ("P3-2 permission handler", check_permission_handler),
+        ("P3-4 single-instance/menu/tray", check_single_instance_menu_tray),
+        ("P3-5 notification/badge/autostart", check_notification_system),
+        ("P3-7 clamp video/drop/paste/sleep", check_video_window_clamp_and_drop),
     ]:
         try:
             fn()

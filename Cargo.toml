@@ -39,11 +39,26 @@ tower = { version = "=0.5.2", features = ["util"] }
 
 [features]
 default = []
-macos-app = ["dep:tao", "dep:wry"]
+macos-app = ["dep:tao", "dep:wry", "dep:fs2", "dep:muda", "dep:tray-icon", "dep:png", "dep:objc2-user-notifications", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2", "dep:block2"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tao = { version = "0.31", optional = true }
-wry = { version = "0.47", optional = true }
+# P3-4: fs2 (khoa single-instance) + png (giai ma icon tray). Ca hai deu
+# can cho test tren Linux (qua [dev-dependencies] duoi) va cho bin macOS.
+fs2 = { version = "0.4.3", optional = true }
+png = { version = "0.18.1", optional = true }
+muda = { version = "0.21.2", optional = true }
+tao = { version = "0.37.3", optional = true }
+tray-icon = { version = "0.26.1", optional = true }
+wry = { version = "0.57.4", optional = true }
+# P3-5: UNUserNotificationCenter (thông báo hệ thống) + NSDockTile (badge
+# Dock). Phiên bản ghim đúng Cargo.lock hiện có (dep bắc cầu của tao/wry).
+# Tắt default features (kéo theo objc2-core-video... không có trong cache) và
+# chỉ bật đúng class cần dùng.
+objc2-user-notifications = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
+objc2-app-kit = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSScreen"] }
+objc2-foundation = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSString"] }
+objc2 = { version = "=0.6.5", optional = true }
+block2 = { version = "=0.6.2", optional = true }
 
 [[bin]]
 name = "zalo-rs"
@@ -56,3 +71,7 @@ required-features = ["macos-app"]
 
 [dev-dependencies]
 axum = { version = "=0.8.6", default-features = false, features = ["ws"] }
+# P3-4: test cac ham thuan single-instance/PNG tren Linux (bin macOS dung
+# ban optional o [target.'cfg(target_os = "macos")'.dependencies]).
+fs2 = "=0.4.3"
+png = "=0.18.1"
