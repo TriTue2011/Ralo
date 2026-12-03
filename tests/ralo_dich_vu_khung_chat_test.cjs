@@ -482,7 +482,8 @@ function createMockDom() {
     makeEl("btn-chat-search", "button"),
     makeEl("btn-call", "button"),
     makeEl("btn-video", "button"),
-    makeEl("btn-info", "button")
+    makeEl("btn-info", "button"),
+    makeEl("btn-report", "button")
   );
 
   const msgsStage = makeEl("msgs-stage", "div");
@@ -1032,7 +1033,6 @@ test("4. Menu tin nhắn ⋯ (msgMenuItems): Ghim, Dịch (điền sẵn), Lưu 
   assert.equal(topicTypeInput.value, "", "type của pin_board_topic không được bị điền nhầm thành 'group'");
   topicTypeInput.value = "1";
   getEl("cpanel-pin_board_topic-topicId").value = "topic-9001";
-  getEl("cpanel-pin_board_topic-params").value = '{"topicId":"topic-9001","type":1}';
   svcPosts.length = 0;
   panel.querySelector(".svc-body button.btn").click();
   await flush();

@@ -25,6 +25,18 @@ RAW_BUILDERS = {
     "translateMessageSuggest": "translate_suggest",
     "updateTranslateSetting": "update_translate_setting",
 }
+TEMPLATE_EXPR_OPS = {"lit", "now", "ctx", "arg", "arg_or_ctx", "bool01", "str", "num", "json", "join"}
+RAW_PREFIX_REPLACE = re.compile(r'''[A-Za-z_][A-Za-z0-9_-]*\.replace\(/\^[A-Za-z0-9_-]+/, (?:"[^"\\$\r\n]*"|'[^'\\$\r\n]*')\)''')
+
+
+def valid_template_expr(expr):
+    if not isinstance(expr, list) or not expr or not isinstance(expr[0], str):
+        return False
+    if expr[0] in TEMPLATE_EXPR_OPS:
+        return True
+    return expr[0] == "raw" and len(expr) == 2 and isinstance(expr[1], str) and RAW_PREFIX_REPLACE.fullmatch(expr[1]) is not None
+
+
 SECURITY = {
     "parse_link": "Xử lý URL ngoài cần ghim DNS và chặn chuyển hướng; endpoint Zalo tự tải URL nên chưa bảo đảm được chính sách source.rs.",
     "change_group_avatar": "Tải avatar lên từ tệp/URL cần multipart và kiểm nguồn bằng DNS ghim; JSON gateway chưa có đường upload được duyệt.",
@@ -332,7 +344,7 @@ def main():
             assert e["zca"]["encrypted"]==source.get("encrypted",True),name
             assert e["zca"]["query"]==source.get("query",{}),name
             if e["zca"]["mode"]=="template":
-                assert all(v[0] in ("lit","now","ctx","arg","bool01","str","num","json","join") for v in e["zca"]["params"].values()),name
+                assert all(valid_template_expr(v) for v in e["zca"]["params"].values()),name
     for kind,names in groups.items():
         done=sorted(n for n in names if n in table and any(table[n].get(k) for k in ("wire","zca","legacy","native","multistep")))
         manual=sorted(n for n in names if n in table and table[n].get("manual"))

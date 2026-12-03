@@ -265,18 +265,25 @@ fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
                     }),
                 }
             }
-            // Registry expressions are data compiled into the binary, never caller supplied code.
-            // Only the exact "<arg>.replace(/^g/, \"\")" shape is evaluated (Zalo PC: grid = groupId
-            // without the leading "g", e.g. pin/unpin board, invite/v2); every other raw expression keeps the
-            // old behaviour (omitted unless the caller supplies explicit params).
-            // Port từ commit de6feefdc của RALO-TRIEN-KHAI-1-3 (cùng 11 dòng, để GM gộp khi hợp nhất).
-            "raw"=>match name.strip_suffix(".replace(/^g/, \"\")") {
-                Some(base)=>input.get(base).filter(|v|!v.is_null()&&*v!="").map(|v|{
-                    let s=crate::zalo::cursor::text(v);
-                    json!(s.strip_prefix('g').unwrap_or(&s))
-                }),
-                None=>None,
-            },
+            "raw" => {
+                // Raw la bieu thuc JS; chi ho tro dang `<truong>.replace(/^<tien-to>/, '<thay-the>')`,
+                // vd grid = groupId "g123" -> "123". Dang khac bao loi thay vi bo qua lang le.
+                let raw_unsupported = || bad(&format!("raw chua ho tro: {name}"));
+                let Some((field, rest)) = name.split_once(".replace(") else { return Err(raw_unsupported()); };
+                let Some(rest) = rest.strip_suffix(')') else { return Err(raw_unsupported()); };
+                let Some((pattern, replacement)) = rest.split_once(", ") else { return Err(raw_unsupported()); };
+                let Some(prefix) = pattern.strip_prefix("/^").and_then(|p| p.strip_suffix('/')) else { return Err(raw_unsupported()); };
+                if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { return Err(raw_unsupported()); }
+                let Some(replacement) = replacement.strip_prefix('"').and_then(|r| r.strip_suffix('"')).or_else(|| replacement.strip_prefix('\'').and_then(|r| r.strip_suffix('\''))) else { return Err(raw_unsupported()); };
+                if replacement.contains('\\') { return Err(raw_unsupported()); }
+                match input.get(field).filter(|v| !v.is_null() && *v != "") {
+                    None => None,
+                    Some(v) => {
+                        let text = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
+                        Some(json!(if let Some(stripped) = text.strip_prefix(prefix) { format!("{replacement}{stripped}") } else { text }))
+                    }
+                }
+            }
             _=>match value {
                 None=>None,Some(v)=>Some(match op {
                     "bool01"=>json!(u8::from(coerce(v,"boolean")?.as_bool().unwrap())),

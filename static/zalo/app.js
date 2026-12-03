@@ -225,7 +225,7 @@ const S = {
   unreadNewIds: [], unreadNewSet: new Set(), seenInflight: false,
   infoMediaTab: "media", infoMediaAll: false,
   hasMore: false, nextOffset: 0, loadingMore: false, chatSearch: { open: false, q: "", matches: [], idx: -1 },
-  groupPins: null, pinExpanded: false,
+  groupPins: null, pinExpanded: false, pinTopics: null, pinBoardVersion: 0,
   stickerUrls: new Map(), stickerSpriteMeta: new Map(), stickerCatLoaded: new Set(), stickerCatInflight: new Map(), stickerDetailInflight: new Map(), stickerDetailFetched: new Set(),
   calls: { active: null, calls: [] },
   macVideoWin: { open: false, callId: "", title: "", dockedCallId: "", ready: false, lastStateSig: "" },
@@ -1388,10 +1388,14 @@ async function loadGroupPins(row, force) {
     }
     if (reqId !== pinReqId || !S.cur || String(S.cur.id) !== targetId || S.cur.type !== "group") return;
     if (!res || res.error || !res.data) {
+      S.pinTopics = null; S.pinBoardVersion = 0;
       hidePinBar();
       return;
     }
     const rawItems = Array.isArray(res.data.items) ? res.data.items : [];
+    // Giữ toàn bộ loại chủ đề ghim để đối chiếu trạng thái trên bảng tin.
+    S.pinTopics = rawItems;
+    S.pinBoardVersion = Number(res.data.boardVersion) || 0;
     const validItems = [];
     for (const item of rawItems) {
       if (item.type !== 2) continue;
@@ -1402,6 +1406,7 @@ async function loadGroupPins(row, force) {
       if (!p || typeof p !== "object") continue;
       validItems.push({
         id: String(item.id || ""),
+        type: item.type,
         emoji: item.emoji || "📌",
         createTime: Number(item.createTime) || 0,
         parsed: p,
@@ -1416,8 +1421,76 @@ async function loadGroupPins(row, force) {
     renderPinBar();
   } catch (e) {
     if (reqId === pinReqId && S.cur && String(S.cur.id) === targetId) {
+      S.pinTopics = null; S.pinBoardVersion = 0;
       hidePinBar();
     }
+  }
+}
+// ---- Ghim/bỏ ghim từng mục bảng tin nhóm ----
+function boardItemTopicId(item) {
+  const d = (item && item.data) || {};
+  return String(d.poll_id || d.id || d.topicId || d.topic_id || d.todo_id || d.note_id || "");
+}
+function boardItemTitle(item) {
+  const d = (item && item.data) || {};
+  return String(d.question || d.title || d.text || d.content || "").trim();
+}
+function boardItemTypeLabel(item) {
+  return Number(item && item.boardType) === 3 ? "Bình chọn" : "Bảng tin";
+}
+function isBoardItemPinned(item) {
+  const id = boardItemTopicId(item);
+  const type = Number(item && item.boardType);
+  if (!id || !Number.isFinite(type)) return false;
+  return (S.pinTopics || []).some((p) => String((p && p.id) || "") === id && Number(p.type) === type);
+}
+async function toggleBoardPin(row, item, btn) {
+  if (!row || row.type !== "group") return false;
+  const topicId = boardItemTopicId(item);
+  const type = Number(item && item.boardType);
+  if (!topicId || !Number.isFinite(type)) { toast("Mục này chưa rõ ID hoặc loại chủ đề nên chưa ghim được.", 5000); return false; }
+  const pinned = isBoardItemPinned(item);
+  if (btn) btn.disabled = true;
+  try {
+    const groupId = String(row.id);
+    if (pinned) {
+      await svcOn(row, "unpin_board_topic", { groupId, topic: { topicId, topicType: type }, boardVersion: Number(S.pinBoardVersion) || 0 });
+      toast("Đã bỏ ghim khỏi bảng tin.");
+    } else {
+      await svcOn(row, "pin_board_topic", { groupId, topicId, type });
+      toast("Đã ghim lên bảng tin.");
+    }
+    await loadGroupPins(row, true);
+    resetInfoCache();
+    syncInfo();
+    return true;
+  } catch (e) {
+    toast("Không " + (pinned ? "bỏ ghim" : "ghim") + " được: " + ((e && e.message) || e), 6000);
+    return false;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function unpinPinBarItem(item, btn) {
+  if (!S.cur || S.cur.type !== "group" || !item || !item.id) return false;
+  const row = S.cur;
+  if (btn) btn.disabled = true;
+  try {
+    await svcOn(row, "unpin_board_topic", {
+      groupId: String(row.id),
+      topic: { topicId: String(item.id), topicType: Number(item.type) || 0 },
+      boardVersion: Number(S.pinBoardVersion) || 0,
+    });
+    toast("Đã bỏ ghim.");
+    await loadGroupPins(row, true);
+    resetInfoCache();
+    syncInfo();
+    return true;
+  } catch (e) {
+    toast("Không bỏ ghim được: " + ((e && e.message) || e), 6000);
+    return false;
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 const PIN_URL_RE = /(https?:\/\/[^\s<>"']+)/g;
@@ -1666,7 +1739,13 @@ function renderPinBar() {
           h("div", { class: "pin-item-title" }, renderPinTitleContent(titleStr, isLink)),
           h("div", { class: "pin-item-sender" }, senderText)
         ),
-        thumb ? h("img", { class: "pin-item-thumb", src: thumb, alt: "", referrerpolicy: "no-referrer" }) : null
+        thumb ? h("img", { class: "pin-item-thumb", src: thumb, alt: "", referrerpolicy: "no-referrer" }) : null,
+        h("button", {
+          class: "btn sm pin-btn-unpin",
+          type: "button",
+          "aria-label": "Bỏ ghim " + titleStr,
+          onclick: (e) => { if (e && e.stopPropagation) e.stopPropagation(); unpinPinBarItem(item, e && e.currentTarget ? e.currentTarget : null); },
+        }, "Bỏ ghim")
       );
     });
 
@@ -6539,7 +6618,7 @@ async function buildExtras(row, x) {
   const g = row.type === "group", special = isSpecialRow(row), cloud = isCloudRow(row), oa = isOaRow(row);
   const [gi, mu, hi, bl, lk, bd] = (await Promise.allSettled([
     g ? svcOn(row, "get_group_info") : null, svcRead("get_mute"), svcRead("get_hidden_conversations"), (g || cloud) ? null : svcRead("get_block_list"),
-    g ? svcOn(row, "get_group_link") : null, g ? svcOn(row, "get_list_board") : null, loadPins(true)])).map(settled);
+    g ? svcOn(row, "get_group_link") : null, g ? svcOn(row, "get_list_board") : null, loadPins(true), g ? loadGroupPins(row, true) : null])).map(settled);
   if (S.xi !== x) return;                                            // đã có bản mới (đổi cuộc trò chuyện / vừa thao tác)
   const info = g ? infoOf(gi, row.id) : null, rl = info ? rolesOf(info) : null, mine = String(S.uid || "");
   const isAdmin = !!(rl && mine && (rl.owner === mine || rl.admins.includes(mine)));
@@ -6595,7 +6674,23 @@ async function buildExtras(row, x) {
     out.push(h("div", { class: "isec" }, h("h4", {}, "Link nhóm"),
       swRow(on ? "Đang bật" : "Đang tắt", on, !isAdmin, (v) => infoAct(v ? "Đã bật link nhóm" : "Đã tắt link nhóm", () => svcOn(row, v ? "enable_group_link" : "disable_group_link")), isAdmin ? "" : "Chỉ trưởng/phó nhóm đổi được"),
       on ? h("div", { class: "imember" }, h("span", { class: "mono", style: "flex:1;min-width:0;overflow-wrap:anywhere" }, link.link), h("button", { class: "btn sm", type: "button", onclick: () => copyText(link.link, "link nhóm") }, "Sao chép")) : null));
-    out.push(h("div", { class: "isec" }, h("h4", {}, "Bảng tin nhóm"), h("p", { class: "inote" }, bd ? ((bd.items || []).length ? (bd.items || []).length + " mục (ghi chú, bình chọn, tin ghim)" : "Chưa có ghi chú, bình chọn hay tin ghim nào.") : "Không đọc được bảng tin.")));
+    const boardItems = (bd && Array.isArray(bd.items)) ? bd.items : null;
+    const boardRows = (boardItems || []).map((item) => {
+      const topicId = boardItemTopicId(item);
+      const canToggle = !!topicId && Number.isFinite(Number(item && item.boardType));
+      const title = boardItemTitle(item) || "Mục bảng tin";
+      const pinned = canToggle && isBoardItemPinned(item);
+      return h("div", { class: "irow board-row" },
+        h("span", { class: "board-item", style: "flex:1;min-width:0" }, h("span", { class: "board-kind" }, boardItemTypeLabel(item) + ": "), title),
+        canToggle ? h("button", {
+          class: "btn sm" + (pinned ? " warn-btn" : ""),
+          type: "button",
+          "aria-label": (pinned ? "Bỏ ghim " : "Ghim ") + title,
+          onclick: (e) => toggleBoardPin(row, item, e && e.currentTarget ? e.currentTarget : null),
+        }, pinned ? "Bỏ ghim" : "Ghim") : null);
+    });
+    out.push(h("div", { class: "isec" }, h("h4", {}, "Bảng tin nhóm"),
+      boardItems ? (boardItems.length ? h("div", { class: "board-list" }, boardRows) : h("p", { class: "inote" }, "Chưa có ghi chú, bình chọn hay tin ghim nào.")) : h("p", { class: "inote" }, "Không đọc được bảng tin.")));
   } else if (!special) {
     const common = S.groups.filter((gr) => (gr.member_ids || []).concat((gr.members || []).map((m) => (typeof m === "object" ? m.id || m.userId : m))).map(String).includes(row.id));
     const roleBox = h("div", { class: "imembers" }, common.length ? common.map((gr) => h("div", { class: "imember" }, avatar(gr, "sm"), h("span", { style: "flex:1;min-width:0" }, displayName(gr, { type: "group", id: gr.id })))) : h("p", { class: "inote" }, "Chưa có nhóm chung nào trong danh bạ đã tải."));
@@ -12615,6 +12710,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

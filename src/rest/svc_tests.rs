@@ -147,6 +147,36 @@ async fn get_list_pin_topics_returns_empty_200_on_zalo_business_errors_but_keeps
     }
 }
 
+/// Board pin/unpin must use the endpoint and wire payload recorded in svc_catalog.json.
+#[tokio::test]
+async fn pin_unpin_board_topic_send_exact_catalog_cases_on_mock_code_0() {
+    let (app, _root, _fake, state, cookie) = setup().await;
+    for (action, input, path, body) in [
+        (
+            "pin_board_topic",
+            r#"{"groupId":"g123","topicId":"456","type":3}"#,
+            "/api/board/pinv2",
+            json!({"grid": "123", "topicId": "456", "type": 3}),
+        ),
+        (
+            "unpin_board_topic",
+            r#"{"groupId":"g123","topic":{"topicId":"456","topicType":3},"boardVersion":0}"#,
+            "/api/board/unpinv2",
+            json!({"grid": "123", "topic": {"topicId": "456", "topicType": 3}, "boardVersion": 0, "imei": "fake-device"}),
+        ),
+    ] {
+        let res = send(&app, "POST", &format!("/api/svc/{action}"), &cookie, input).await;
+        assert_eq!(res.0, 200, "{action}: {}", res.2);
+        assert_eq!(res.2["ok"], true);
+        assert_eq!(res.2["action"], action);
+        let calls = state.calls.lock().unwrap();
+        let (method, upstream_path, upstream_body) = calls.last().unwrap();
+        assert_eq!(method, "GET", "{action}");
+        assert_eq!(upstream_path, path, "{action}");
+        assert_eq!(upstream_body, &body, "{action}");
+    }
+}
+
 #[tokio::test]
 async fn vote_poll_delete_message_owner_and_zca_coercion_regressions() {
     let (app, _root, _fake, state, cookie) = setup().await;
