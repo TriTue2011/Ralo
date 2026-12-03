@@ -11,11 +11,18 @@ struct FakeMedia {
     starts:Mutex<Vec<(u32,RelayInfo,CallRole,MediaOptions)>>,
     events:Mutex<HashMap<u32,tokio::sync::mpsc::UnboundedSender<MediaEvent>>>,
     actions:Arc<Mutex<Vec<String>>>,audio:Mutex<Vec<u8>>,first:bool,
+    fail_first: std::sync::atomic::AtomicBool,
     state:Mutex<Option<super::super::media::MediaState>>,
 }
 impl MediaTransport for FakeMedia {
     fn start(&self,id:u32,relay:&RelayInfo,role:CallRole,options:MediaOptions,events:tokio::sync::mpsc::UnboundedSender<MediaEvent>)->Result<(),MediaError>{
-        self.starts.lock().unwrap().push((id,relay.clone(),role,options));self.events.lock().unwrap().insert(id,events);self.actions.lock().unwrap().push("start".into());Ok(())
+        self.starts.lock().unwrap().push((id,relay.clone(),role,options));
+        if self.fail_first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(MediaError::Start);
+        }
+        self.events.lock().unwrap().insert(id,events);
+        self.actions.lock().unwrap().push("start".into());
+        Ok(())
     }
     fn send_init(&self,id:u32)->Result<(),MediaError>{self.actions.lock().unwrap().push("init".into());if self.first{self.emit(id,MediaEvent::FirstPhonePacket);}Ok(())}
     fn initial_init(&self,_:u32)->Option<tokio::sync::watch::Receiver<bool>>{Some(tokio::sync::watch::channel(true).1)}
@@ -2416,6 +2423,10 @@ async fn m10_unsupported_codec_offer_stops_before_media_start_and_answer_11303()
     let res = service.answer(Some(1015)).await.unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(media.starts.lock().unwrap().len(), 1);
+    assert_eq!(
+        media.starts.lock().unwrap()[0].1.codec,
+        r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#
+    );
     let answer_req = wire
         .requests
         .lock()
@@ -2477,6 +2488,7 @@ async fn m10_answer_codec_param_cannot_override_unsupported_peer_offer_and_only_
         .unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(media.starts.lock().unwrap().len(), 1);
+    assert_eq!(media.starts.lock().unwrap()[0].1.codec, dyn1);
     let answer_req = wire
         .requests
         .lock()
@@ -2528,4 +2540,71 @@ async fn m10_empty_or_wrong_type_codec_event_is_not_rewritten_to_opus() {
     assert_eq!(answer_req.1["codec"], CODEC);
 
     service.shutdown();
+}
+
+#[tokio::test]
+async fn m10_negotiated_codec_is_passed_to_worker_on_primary_and_fallback_relays() {
+    let (service, media, _wire, _root, _server) = setup(0, 0, false, true).await;
+    media.fail_first.store(true, std::sync::atomic::Ordering::Release);
+    let expected = r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+    service.handle_batch(&event_with_codec(
+        1041,
+        r#"[{"name":"pcma/8000/1","payload":8},{"dynamicFptime":1,"frmPtime":20,"name":"\u006fpus/16000/1","payload":112}]"#,
+    ));
+    let res = service.answer(Some(1041)).await.unwrap();
+    assert_eq!(res["ok"], true);
+    let starts = media.starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].1.codec, expected);
+    assert_eq!(starts[0].2, CallRole::Callee);
+    assert_eq!(starts[1].1.codec, expected);
+    assert_eq!(starts[1].2, CallRole::Caller);
+    service.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m10_escaped_opus_offer_succeeds_with_real_udp_worker_without_codec_rejection() {
+    use super::super::udp::{UdpConfig, UdpMedia};
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let (good_addr, good_task) = spawn_fake_relay(timeline.clone(), "good", true, [7; 4]).await;
+    let event_token = URL_SAFE_NO_PAD.encode([11u8; 115]);
+    let alloc_token = URL_SAFE_NO_PAD.encode([22u8; 115]);
+    let wire = B35Wire {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        timeline: timeline.clone(),
+        alloc_addrs: vec![good_addr.clone()],
+        alloc_token,
+        step2_override: None,
+        answer_delay_ms: 10,
+        request_delay_ms: 0,
+    };
+    let media = Arc::new(UdpMedia::new(UdpConfig {
+        allow_loopback: true,
+        probe_delay: Duration::from_millis(10),
+        ping_interval: Duration::from_millis(20),
+        ..Default::default()
+    }));
+    let (service, wire, root, _server) = setup_b35(wire, Some(media), Duration::from_millis(800)).await;
+    let escaped_event = json!({"controls":[{"content":{"act_type":"voip","data":json!({
+        "act": "request", "callId": 1042, "callerId": "fake-peer", "callerName": "Fake Peer",
+        "uidTo": 11, "uidFrom": 12, "session": &event_token,
+        "codec": r#"[{"dynamicFptime":0,"frmPtime":20,"name":"\u006fpus/16000/1","payload":112}]"#,
+        "rtpAddress": &good_addr, "rtcpAddress": &good_addr,
+        "params": json!({"ts": crate::auth::now() * 1000.0, "extendData": json!({"srtpMode": 0}).to_string()}).to_string()
+    }).to_string()}}]});
+    service.handle_batch(&escaped_event);
+    let answered = service.answer(Some(1042)).await.unwrap();
+    assert_eq!(answered["ok"], true);
+    let reqs = wire.requests.lock().unwrap();
+    let ans = &reqs.iter().find(|r| r.0.ends_with("/answer")).unwrap().1;
+    assert_eq!(ans["rtpAddress"], good_addr);
+    assert_eq!(ans["rtcpAddress"], good_addr);
+    assert_eq!(ans["session_id"], event_token);
+    assert_eq!(ans["codec"], CODEC);
+    drop(reqs);
+    let log = std::fs::read_to_string(root.0.join("calltrace/1042.log")).unwrap();
+    assert!(!log.contains("codec_khong_phai_opus"), "log={log}");
+    assert!(!log.contains("stage=fallback"), "log={log}");
+    service.shutdown();
+    good_task.abort();
 }

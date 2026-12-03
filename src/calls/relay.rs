@@ -223,16 +223,20 @@ pub const SUPPORTED_CODEC_JSON: &str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"
 /// Đọc một entry codec dạng `{"name":"opus/16000/1","payload":112,"frmPtime":20,"dynamicFptime":0}`.
 /// Chỉ nhận đúng tuple worker hỗ trợ; mọi thứ khác trả `None`.
 pub fn parse_codec_tuple(entry: &Value) -> Option<CodecTuple> {
-    let name = entry["name"].as_str()?;
+    let name = entry.get("name")?.as_str()?;
     let mut parts = name.split('/');
     if parts.next() != Some("opus") || parts.next() != Some("16000") || parts.next() != Some("1") || parts.next().is_some() {
         return None;
     }
-    let payload = entry["payload"].as_u64()?;
+    let payload = entry.get("payload")?.as_u64()?;
     if payload != 112 { return None; }
-    let frm_ptime = entry["frmPtime"].as_u64()?;
+    let frm_ptime = entry.get("frmPtime")?.as_u64()?;
     if frm_ptime != 20 { return None; }
-    Some(CodecTuple { payload: payload as u32, frm_ptime: frm_ptime as u32, dynamic_fptime: entry["dynamicFptime"].as_u64().unwrap_or(0) as u32 })
+    let dynamic_fptime = match entry.get("dynamicFptime") {
+        None => 0u32,
+        Some(v) => u32::try_from(v.as_u64()?).ok()?,
+    };
+    Some(CodecTuple { payload: 112, frm_ptime: 20, dynamic_fptime })
 }
 
 fn parse_supported_tuples(raw: &str) -> Result<Vec<CodecTuple>, &'static str> {
@@ -499,6 +503,10 @@ mod tests {
             r#"[{"dynamicFptime":0,"name":"opus/16000/1","payload":112}]"#,
             r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1"}]"#,
             r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1/extra","payload":112}]"#,
+            r#"[{"dynamicFptime":4294967296,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#,
+            r#"[{"dynamicFptime":"x","frmPtime":20,"name":"opus/16000/1","payload":112}]"#,
+            r#"[{"dynamicFptime":null,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#,
+            r#"[{"dynamicFptime":-1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#,
             "",
             "[]",
             "{broken",
@@ -601,5 +609,18 @@ mod tests {
         let dyn0 = r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
         assert_eq!(negotiate_codec_with(two_tuples, Some(dyn1)), Ok(dyn1.to_string()));
         assert_eq!(negotiate_codec_with(dyn1, Some(dyn0)), Err("unsupported_codec"));
+        let overflow_dyn = r#"[{"dynamicFptime":4294967296,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+        let str_dyn = r#"[{"dynamicFptime":"x","frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+        assert_eq!(negotiate_codec_with(overflow_dyn, Some(dyn0)), Err("unsupported_codec"));
+        assert_eq!(negotiate_codec_with(str_dyn, Some(dyn0)), Err("unsupported_codec"));
+        assert_eq!(negotiate_codec_with(dyn0, Some(overflow_dyn)), Err("unsupported_codec"));
+        assert_eq!(negotiate_codec_with(dyn0, Some(str_dyn)), Err("unsupported_codec"));
+        assert_eq!(
+            negotiate_codec_with(
+                r#"[{"dynamicFptime":0,"frmPtime":20,"name":"\u006fpus/16000/1","payload":112}]"#,
+                None,
+            ),
+            Ok(SUPPORTED_CODEC_JSON.to_string())
+        );
     }
 }

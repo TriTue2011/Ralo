@@ -10,7 +10,9 @@ Kiểm thử:
 - Đột biến: trả tên cũ → test đỏ
 """
 
+import os
 import re
+import shlex
 import struct
 import subprocess
 import sys
@@ -19,6 +21,8 @@ import tempfile
 import textwrap
 import zipfile
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CARGO_TOML = ROOT / "Cargo.toml"
@@ -314,6 +318,36 @@ def check_mutation_guard() -> None:
                 'if [ "$HAVE_SIGNING" = "1" ] || [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi',
             ),
         ),
+        (
+            "ALLOW_UNSIGNED || false -> || true (cả 2 step)",
+            wf_text.replace("inputs.allow_unsigned || false", "inputs.allow_unsigned || true"),
+        ),
+        (
+            "ALLOW_UNSIGNED || false -> || true (chỉ step gate)",
+            wf_text.replace("inputs.allow_unsigned || false", "inputs.allow_unsigned || true", 1),
+        ),
+        (
+            "ALLOW_UNSIGNED || false -> || true (chỉ step package)",
+            "inputs.allow_unsigned || true".join(
+                wf_text.rsplit("inputs.allow_unsigned || false", 1)
+            ),
+        ),
+        (
+            "xóa lệnh ký CLI zalo-rs",
+            re.sub(
+                r'codesign --force --options runtime --timestamp \\\s*\n\s*--sign "\$APPLE_SIGNING_IDENTITY" "\$STAGE/zalo-rs"',
+                "true",
+                wf_text,
+            ),
+        ),
+        (
+            "bỏ kiểm tra JSON công chứng CLI",
+            wf_text.replace('check_notary_json "$CLI_NOTARY_OUT" "CLI"', "true"),
+        ),
+        (
+            "bỏ --output-format json khỏi notarytool submit",
+            re.sub(r"\n[ \t]*--output-format json \\", "", wf_text),
+        ),
     ]
     for label, mutated_wf in p33_mutations:
         assert mutated_wf != wf_text, f"Guard P3-3 ({label}): đột biến không thay đổi workflow"
@@ -540,17 +574,34 @@ def _run_packaging_case(
         '#!/bin/bash\n'
         'set -euo pipefail\n'
         'printf "%s\\n" "$*" >> "$MOCK_LOG_DIR/xcrun.log"\n'
+        'out_fmt=""\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [ "$prev" = "--output-format" ]; then\n'
+        '    out_fmt="$arg"\n'
+        '  fi\n'
+        '  prev="$arg"\n'
+        'done\n'
         'if [ "${1:-}" = "notarytool" ] && [ "${2:-}" = "submit" ]; then\n'
         '  target="${3:-}"\n'
+        '  status="Accepted"\n'
         '  case "$target" in\n'
         '    *.dmg)\n'
         '      if [ "${MOCK_FAIL_CMD:-}" = "notary_dmg" ]; then exit 1; fi\n'
+        '      status="${MOCK_NOTARY_STATUS_DMG:-Accepted}"\n'
         '      ;;\n'
         '    *.zip)\n'
         '      if [ -f "$target" ]; then cp "$target" "$MOCK_SUBMIT_DIR/cli-submitted.zip"; fi\n'
         '      if [ "${MOCK_FAIL_CMD:-}" = "notary_cli" ]; then exit 1; fi\n'
+        '      status="${MOCK_NOTARY_STATUS_CLI:-Accepted}"\n'
         '      ;;\n'
         '  esac\n'
+        '  if [ "$out_fmt" = "json" ]; then\n'
+        '    printf \'{"id":"fake-sub-id","message":"Processing complete","status":"%s"}\\n\' "$status"\n'
+        '  else\n'
+        '    printf \'status: %s\\n\' "$status"\n'
+        '  fi\n'
+        '  exit 0\n'
         'elif [ "${1:-}" = "stapler" ] && [ "${2:-}" = "staple" ]; then\n'
         '  if [ "${MOCK_FAIL_CMD:-}" = "stapler_dmg" ]; then exit 1; fi\n'
         'fi\n',
@@ -621,43 +672,77 @@ def run_packaging_simulation(wf_text: str | None = None) -> None:
             codesign_log_path = mock_logs / "codesign.log"
             assert codesign_log_path.is_file(), "Thiếu mock_logs/codesign.log (codesign chưa từng được gọi)"
             codesign_log = codesign_log_path.read_text(encoding="utf-8")
-            assert "--sign -" not in codesign_log, f"Không được ký ad-hoc khi đủ secrets:\n{codesign_log}"
-            for target in (
-                "Contents/MacOS/ffmpeg",
-                "Contents/MacOS/zalo-rs-macos",
-                "Ralo.app",
-                "zalo-rs",
-                f"dist/{pkg_name}.dmg",
-            ):
+            parsed_codesign = [shlex.split(line) for line in codesign_log.splitlines() if line.strip()]
+
+            def _has_flag_pair(tokens: list[str], flag: str, value: str) -> bool:
+                return any(tokens[i] == flag and tokens[i + 1] == value for i in range(len(tokens) - 1))
+
+            assert not any(_has_flag_pair(tokens, "--sign", "-") for tokens in parsed_codesign), (
+                f"Không được ký ad-hoc khi đủ secrets:\n{codesign_log}"
+            )
+            signed_targets = [
+                (f"dist/stage/{pkg_name}/Ralo.app/Contents/MacOS/ffmpeg", True),
+                (f"dist/stage/{pkg_name}/Ralo.app/Contents/MacOS/zalo-rs-macos", True),
+                (f"dist/stage/{pkg_name}/Ralo.app", True),
+                (f"dist/stage/{pkg_name}/zalo-rs", True),
+                (f"dist/{pkg_name}.dmg", False),
+            ]
+            for target_path, require_runtime in signed_targets:
+                norm_target = os.path.normpath(target_path)
                 assert any(
-                    "--sign fake-identity" in line and target in line
-                    for line in codesign_log.splitlines()
-                ), f"Thiếu codesign --sign fake-identity cho {target}"
-            assert any("--verify --deep --strict" in line and "Ralo.app" in line for line in codesign_log.splitlines())
-            assert any("--verify --strict" in line and "zalo-rs" in line for line in codesign_log.splitlines())
+                    os.path.normpath(tokens[-1]) == norm_target
+                    and _has_flag_pair(tokens, "--sign", "fake-identity")
+                    and "--timestamp" in tokens
+                    and (not require_runtime or _has_flag_pair(tokens, "--options", "runtime"))
+                    for tokens in parsed_codesign
+                ), f"Thiếu codesign --sign fake-identity hợp lệ cho {target_path}:\n{codesign_log}"
+
+            verify_targets = [
+                (f"dist/stage/{pkg_name}/Ralo.app", ("--verify", "--deep", "--strict")),
+                (f"dist/stage/{pkg_name}/zalo-rs", ("--verify", "--strict")),
+            ]
+            for target_path, required_flags in verify_targets:
+                norm_target = os.path.normpath(target_path)
+                assert any(
+                    os.path.normpath(tokens[-1]) == norm_target
+                    and all(flag in tokens for flag in required_flags)
+                    for tokens in parsed_codesign
+                ), f"Thiếu codesign {' '.join(required_flags)} cho {target_path}:\n{codesign_log}"
 
             xcrun_log_path = mock_logs / "xcrun.log"
             assert xcrun_log_path.is_file(), "Thiếu mock_logs/xcrun.log (notarytool/stapler chưa từng được gọi)"
             xcrun_lines = xcrun_log_path.read_text(encoding="utf-8").splitlines()
             dmg_submit_idx = next(
-                (i for i, line in enumerate(xcrun_lines) if "notarytool submit" in line and f"{pkg_name}.dmg" in line and "--wait" in line),
+                (
+                    i for i, line in enumerate(xcrun_lines)
+                    if "notarytool submit" in line
+                    and f"{pkg_name}.dmg" in line
+                    and "--output-format json" in line
+                    and "--wait" in line
+                ),
                 -1,
             )
             dmg_staple_idx = next(
                 (i for i, line in enumerate(xcrun_lines) if "stapler staple" in line and f"{pkg_name}.dmg" in line),
                 -1,
             )
-            assert dmg_submit_idx >= 0, f"Thiếu notarytool submit DMG trong xcrun.log:\n{xcrun_lines}"
+            assert dmg_submit_idx >= 0, f"Thiếu notarytool submit DMG (--output-format json) trong xcrun.log:\n{xcrun_lines}"
             assert dmg_staple_idx >= 0, f"Thiếu stapler staple DMG trong xcrun.log:\n{xcrun_lines}"
             assert dmg_submit_idx < dmg_staple_idx, (
                 f"notarytool submit DMG ({dmg_submit_idx}) phải chạy TRƯỚC stapler staple ({dmg_staple_idx})"
             )
 
             cli_submit_idx = next(
-                (i for i, line in enumerate(xcrun_lines) if "notarytool submit" in line and ".zip" in line and "--wait" in line),
+                (
+                    i for i, line in enumerate(xcrun_lines)
+                    if "notarytool submit" in line
+                    and ".zip" in line
+                    and "--output-format json" in line
+                    and "--wait" in line
+                ),
                 -1,
             )
-            assert cli_submit_idx >= 0, f"Thiếu notarytool submit .zip cho CLI trong xcrun.log:\n{xcrun_lines}"
+            assert cli_submit_idx >= 0, f"Thiếu notarytool submit .zip CLI (--output-format json) trong xcrun.log:\n{xcrun_lines}"
             submitted_zip = mock_submit / "cli-submitted.zip"
             assert submitted_zip.is_file(), "Thiếu bản sao file .zip của CLI được gửi notarytool"
             with zipfile.ZipFile(submitted_zip, "r") as zf:
@@ -749,6 +834,41 @@ def run_packaging_simulation(wf_text: str | None = None) -> None:
                 xc_f = xc_f_path.read_text(encoding="utf-8")
                 assert "stapler" not in xc_f, "Ca lỗi notary_dmg không được chạy tiếp stapler"
 
+        # 6. notarytool trả exit code 0 nhưng JSON status="Invalid" phải dừng trước .tar.gz và .sha256
+        invalid_cases = [
+            (
+                "notary_cli_invalid_rc0",
+                {"MOCK_NOTARY_STATUS_DMG": "Accepted", "MOCK_NOTARY_STATUS_CLI": "Invalid"},
+                False,
+            ),
+            (
+                "notary_dmg_invalid_rc0",
+                {"MOCK_NOTARY_STATUS_DMG": "Invalid"},
+                True,
+            ),
+        ]
+        for case_name, extra_env, forbid_stapler in invalid_cases:
+            res_inv, wd_inv, logs_inv, _, _ = _run_packaging_case(
+                pkg_script,
+                root_tmp / case_name,
+                {
+                    "ALLOW_UNSIGNED": "false",
+                    "ARTIFACT_NAME": "ralo-0.2.17-macos-universal",
+                    **extra_env,
+                    **full_signing,
+                    **full_notary,
+                },
+            )
+            assert res_inv.returncode != 0, f"Ca {case_name} phải thất bại (rc != 0)"
+            for ext in ("tar.gz", "sha256"):
+                out_f = wd_inv / "dist" / f"ralo-0.2.17-macos-universal.{ext}"
+                assert not out_f.exists(), f"Ca {case_name} không được tạo {out_f.name}"
+            if forbid_stapler:
+                xc_inv_path = logs_inv / "xcrun.log"
+                assert xc_inv_path.is_file(), f"Ca {case_name} thiếu xcrun.log"
+                xc_inv = xc_inv_path.read_text(encoding="utf-8")
+                assert "stapler" not in xc_inv, f"Ca {case_name} không được chạy tiếp stapler"
+
 
 def check_signing_gate(
     wf_text: str | None = None,
@@ -778,18 +898,46 @@ def check_signing_gate(
             re.M,
         ), f"macos.yml: {section_name}.inputs thiếu allow_unsigned (type: boolean, default: false)"
 
-    # 2. Exact ALLOW_UNSIGNED env var ở step gate và step đóng gói (>= 2); cấm typo 'ALLOW UNSIGNED'
+    # 2. Exact ALLOW_UNSIGNED env var ở step gate và step đóng gói; cấm typo 'ALLOW UNSIGNED'
     assert "ALLOW UNSIGNED" not in text, (
         "macos.yml: phát hiện typo 'ALLOW UNSIGNED' (thiếu dấu gạch dưới)"
     )
-    allow_env_matches = re.findall(
-        r"ALLOW_UNSIGNED:\s*\$\{\{\s*inputs\.allow_unsigned\b",
-        text,
-    )
-    assert len(allow_env_matches) >= 2, (
-        f"macos.yml: ALLOW_UNSIGNED: ${{{{ inputs.allow_unsigned ... }}}} phải xuất hiện ở step gate và step đóng gói (>= 2), "
-        f"mới có {len(allow_env_matches)}"
-    )
+    try:
+        wf_data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise AssertionError(f"macos.yml: YAML không hợp lệ: {exc}") from exc
+
+    assert isinstance(wf_data, dict), "macos.yml: gốc YAML phải là mapping"
+    steps = wf_data.get("jobs", {}).get("build", {}).get("steps", [])
+    assert isinstance(steps, list) and steps, "macos.yml: thiếu jobs.build.steps"
+
+    gate_steps = [s for s in steps if isinstance(s, dict) and s.get("id") == "gate"]
+    assert len(gate_steps) == 1, f"macos.yml: phải có đúng 1 step id=gate, có {len(gate_steps)}"
+    pkg_steps = [
+        s for s in steps
+        if isinstance(s, dict) and "# BEGIN_MACOS_PACKAGE" in str(s.get("run", ""))
+    ]
+    assert len(pkg_steps) == 1, f"macos.yml: phải có đúng 1 step BEGIN_MACOS_PACKAGE, có {len(pkg_steps)}"
+
+    allow_unsigned_re = re.compile(r"^\$\{\{\s*inputs\.allow_unsigned\s*\|\|\s*false\s*\}\}$")
+    for label, step in (("gate", gate_steps[0]), ("package", pkg_steps[0])):
+        env_map = step.get("env")
+        assert isinstance(env_map, dict), f"macos.yml: step {label} thiếu env"
+        val = env_map.get("ALLOW_UNSIGNED")
+        assert isinstance(val, str) and allow_unsigned_re.fullmatch(val.strip()), (
+            f"macos.yml: step {label} ALLOW_UNSIGNED phải khớp "
+            f"'${{{{ inputs.allow_unsigned || false }}}}': {val!r}"
+        )
+
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        env_map = step.get("env")
+        if isinstance(env_map, dict) and "ALLOW_UNSIGNED" in env_map:
+            val = env_map["ALLOW_UNSIGNED"]
+            assert isinstance(val, str) and allow_unsigned_re.fullmatch(val.strip()), (
+                f"macos.yml: step #{idx} gán ALLOW_UNSIGNED sai: {val!r}"
+            )
 
     # 3. steps.gate.outputs.artifact_name dùng ở cả job output và upload-artifact
     gate_out_refs = re.findall(

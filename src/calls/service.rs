@@ -1523,10 +1523,18 @@ impl CallService {
         let alloc_had_explicit_key = allocated.srtp_key.is_some();
         // Negotiate the key once, independently of which relay variant starts.
         allocated.srtp_key=super::relay::incoming(&raw,&allocated).srtp_key;
-        let event_relay=if has_event_relay {Some(super::relay::incoming(&raw,&allocated))}else{None};
+        allocated.codec = negotiated_codec.clone();
+        let event_relay=if has_event_relay {
+            let mut ev = super::relay::incoming(&raw,&allocated);
+            ev.codec = negotiated_codec.clone();
+            Some(ev)
+        }else{
+            None
+        };
         let use_event=event_relay.is_some()&&std::env::var("ZALO_PC_INCOMING_RELAY").as_deref()!=Ok("alloc");
         let mut relay=if use_event{event_relay.clone().unwrap()}else{allocated.clone()};
         if relay.rtp_address.is_empty(){if let Some(event)=event_relay.clone(){relay=event;}}
+        relay.codec = negotiated_codec.clone();
         let raw_ls = super::relay::layers(&raw);
         let ev_srtp_mode = super::relay::srtp_mode(&raw_ls);
         let force=std::env::var("ZALO_PC_INCOMING_SRTP").unwrap_or_default();
@@ -1693,6 +1701,7 @@ impl CallService {
                         }
                         if let Some(mut next_alloc) = super::relay::allocation(&allocation) {
                             next_alloc.srtp_key = super::relay::incoming(&raw, &next_alloc).srtp_key;
+                            next_alloc.codec = negotiated_codec.clone();
                             allocated = next_alloc;
                         }
                     }
@@ -1709,6 +1718,7 @@ impl CallService {
                     };
                     role = if fallback.session_id == offer.session_id { CallRole::Callee } else { CallRole::Caller };
                     relay = fallback;
+                    relay.codec = negotiated_codec.clone();
                     if let Some(key) = &forced_key {
                         relay.srtp_key = if force == "alloc" { super::relay::key_from_session(&allocated.session_id) } else { key.clone() };
                     }
@@ -1814,6 +1824,7 @@ impl CallService {
                     };
                     *role=if fallback.session_id==offer.session_id {CallRole::Callee}else{CallRole::Caller};
                     *relay=fallback;
+                    relay.codec = negotiated_codec.clone();
                     if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
                     self.trace.note(call_id, "fallback", &format!("available=true next_role={} next_rtp={}", role_str(*role), trace::safe_relay_addr(&relay.rtp_address)));
                     if let Err(error2)=self.start_media(call_id,relay,*role,hold) {

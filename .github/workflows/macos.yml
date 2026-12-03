@@ -137,7 +137,9 @@ jobs:
             echo "artifact_name=ralo-${VER}-macos-universal" >> "$GITHUB_OUTPUT"
           fi
           echo "is_unsigned=${IS_UNSIGNED}" >> "$GITHUB_OUTPUT"
-          echo "MACOS_SIGNING_GATE_OK=1 HAVE_SIGNING=${HAVE_SIGNING} HAVE_NOTARY=${HAVE_NOTARY} IS_UNSIGNED=${IS_UNSIGNED} ARTIFACT_NAME=${ARTIFACT_NAME} ALLOW_UNSIGNED=${ALLOW_UNSIGNED:-false}"
+          echo "MACOS_SIGNING_GATE_OK=1 HAVE_SIGNING=${HAVE_SIGNING}" \
+            "HAVE_NOTARY=${HAVE_NOTARY} IS_UNSIGNED=${IS_UNSIGNED}" \
+            "ARTIFACT_NAME=${ARTIFACT_NAME} ALLOW_UNSIGNED=${ALLOW_UNSIGNED:-false}"
 
       - name: Cài cmake nếu thiếu (không cài opus Homebrew để liên kết tĩnh)
         run: |
@@ -547,21 +549,39 @@ jobs:
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dist/${NAME}.dmg"
 
             if [ "$HAVE_NOTARY" = "1" ]; then
-              xcrun notarytool submit "dist/${NAME}.dmg" \
+              check_notary_json() {
+                NOTARY_JSON="$1" NOTARY_LABEL="$2" python3 -c '
+          import json, os, sys
+          label = os.environ["NOTARY_LABEL"]
+          try:
+              data = json.loads(os.environ["NOTARY_JSON"])
+          except Exception as exc:
+              sys.exit(f"::error::notarytool ({label}) trả JSON không hợp lệ: {exc}")
+          status = data.get("status") if isinstance(data, dict) else None
+          if status != "Accepted":
+              sub_id = data.get("id", "-") if isinstance(data, dict) else "-"
+              sys.exit(f"::error::Công chứng {label} thất bại: status={status!r} id={sub_id}")
+          '
+              }
+              DMG_NOTARY_OUT="$(xcrun notarytool submit "dist/${NAME}.dmg" \
                 --apple-id "$APPLE_NOTARY_APPLE_ID" \
                 --team-id "$APPLE_NOTARY_TEAM_ID" \
                 --password "$APPLE_NOTARY_PASSWORD" \
-                --wait
+                --output-format json \
+                --wait)"
+              check_notary_json "$DMG_NOTARY_OUT" "DMG"
               xcrun stapler staple "dist/${NAME}.dmg"
 
               CLI_NOTARY_ZIP="$RUNNER_TEMP/${NAME}-cli-notary.zip"
               rm -f "$CLI_NOTARY_ZIP"
               zip -q -j "$CLI_NOTARY_ZIP" "$STAGE/zalo-rs"
-              xcrun notarytool submit "$CLI_NOTARY_ZIP" \
+              CLI_NOTARY_OUT="$(xcrun notarytool submit "$CLI_NOTARY_ZIP" \
                 --apple-id "$APPLE_NOTARY_APPLE_ID" \
                 --team-id "$APPLE_NOTARY_TEAM_ID" \
                 --password "$APPLE_NOTARY_PASSWORD" \
-                --wait
+                --output-format json \
+                --wait)"
+              check_notary_json "$CLI_NOTARY_OUT" "CLI"
               rm -f "$CLI_NOTARY_ZIP"
             else
               echo "::warning::DMG KHÔNG công chứng (allow_unsigned=true) — xem GATEKEEPER.md trong bản phát hành."

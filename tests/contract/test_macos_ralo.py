@@ -304,12 +304,28 @@ def test_ralo_gatekeeper_doc_content():
             'if [ "$HAVE_SIGNING" = "1" ] && [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi',
             'if [ "$HAVE_SIGNING" = "1" ] || [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi',
         ),
+        ("inputs.allow_unsigned || false", "inputs.allow_unsigned || true"),
+        ('check_notary_json "$CLI_NOTARY_OUT" "CLI"', "true"),
     ],
 )
 def test_macos_signing_gate_mutation_guards(old_str, new_str):
     wf_text = MACOS_WF.read_text(encoding="utf-8")
     mutated = wf_text.replace(old_str, new_str)
     assert mutated != wf_text, f"Đột biến không thay đổi workflow cho '{old_str}'"
+    with pytest.raises(AssertionError):
+        kiem_macos_ralo.check_signing_gate(wf_text=mutated)
+
+
+@pytest.mark.parametrize("which", ["gate_only", "package_only"])
+def test_macos_allow_unsigned_single_step_mutation_guards(which):
+    wf_text = MACOS_WF.read_text(encoding="utf-8")
+    old = "inputs.allow_unsigned || false"
+    new = "inputs.allow_unsigned || true"
+    if which == "gate_only":
+        mutated = wf_text.replace(old, new, 1)
+    else:
+        mutated = new.join(wf_text.rsplit(old, 1))
+    assert mutated != wf_text, f"Đột biến không thay đổi workflow cho {which}"
     with pytest.raises(AssertionError):
         kiem_macos_ralo.check_signing_gate(wf_text=mutated)
 
@@ -322,6 +338,11 @@ def test_macos_signing_gate_mutation_guards(old_str, new_str):
             r'if \[ "\$IS_UNSIGNED" = "1" \]; then(\s*\n\s*NAME=)',
             r'if [ "${ALLOW_UNSIGNED:-false}" = "true" ]; then\1',
         ),
+        (
+            r'codesign --force --options runtime --timestamp \\\s*\n\s*--sign "\$APPLE_SIGNING_IDENTITY" "\$STAGE/zalo-rs"',
+            "true",
+        ),
+        (r"\n[ \t]*--output-format json \\", ""),
     ],
 )
 def test_macos_packaging_regex_mutation_guards(pattern, replacement):
