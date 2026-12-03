@@ -9007,6 +9007,12 @@ async function p2ReloadAutoReply(slot) {
   const rows = list.length ? list.map((it) => p2AutoReplyRow(it, slot)) : [h("p", { style: "color:var(--muted);margin:0" }, "Chưa có kịch bản nào.")];
   slot.replaceChildren(h("p", { style: "margin:0 0 .5rem" }, list.length + " kịch bản"), form, ...rows);
 }
+function p2AutoReplyUids(it) {
+  const u = it && it.uids;
+  if (Array.isArray(u)) return u.map((x) => String(x).trim()).filter(Boolean);
+  if (typeof u === "string") return u.split(",").map((s) => s.trim()).filter(Boolean);
+  return [];
+}
 function p2AutoReplyRow(it, slot) {
   const id = Number(it.id ?? NaN);
   const status = h("span", { class: "cmeta" }, "");
@@ -9014,7 +9020,15 @@ function p2AutoReplyRow(it, slot) {
     if (!Number.isFinite(id)) { status.textContent = "Không rõ ID kịch bản."; return; }
     status.textContent = "Đang lưu…";
     try {
-      const r = await api("/api/svc/update_auto_reply", "POST", { id, content: String(it.content || ""), isEnable: !(it.isEnable ?? it.enable ?? false), startTime: Number(it.startTime || 0), endTime: Number(it.endTime || 0), scope: it.scope || "" });
+      // update_auto_reply là zca mode raw (svc_catalog.json): server chỉ nhận params
+      // là body gốc gửi thẳng lên Zalo, nên gửi đủ body theo mapping catalog — gồm
+      // enable (không phải isEnable), recurrence, và uids hiện tại của kịch bản.
+      // Bỏ uids khi bật/tắt sẽ khiến endpoint thay toàn bộ cấu hình và xóa phạm vi
+      // người nhận của kịch bản giới hạn UID (REVIEW FAIL #3).
+      const uids = p2AutoReplyUids(it);
+      const params = { cliLang: "vi", id, enable: !(it.isEnable ?? it.enable ?? false), content: String(it.content || ""), startTime: Number(it.startTime || 0), endTime: Number(it.endTime || 0), recurrence: "[\"RRULE:FREQ=DAILY;\"]", scope: it.scope || "" };
+      if (uids.length) params.uids = uids;
+      const r = await api("/api/svc/update_auto_reply", "POST", { params });
       if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
       await p2ReloadAutoReply(slot);
     } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }

@@ -630,6 +630,55 @@ test("P2-5a. Trả lời tự động: hiện danh sách, tạo kịch bản b�
   assert.equal(delCall.body.confirm, true);
 });
 
+test("P2-5c. Trả lời tự động: bật/tắt gửi lại uids (REVIEW FAIL #3, M1 của -5)", async () => {
+  // Kịch bản giới hạn UID: tắt rồi đọc lại, UID không mất; bật lại vẫn giữ UID.
+  const state = { isEnable: true };
+  const list = () => ({ data: [{ id: 5, content: "Chỉ VIP", isEnable: state.isEnable, startTime: 8 * 3600 * 1000, endTime: 17 * 3600 * 1000, scope: "uids", uids: ["u111", "u222"] }] });
+  const env = makeEnv({
+    get_auto_reply_list: list,
+    update_auto_reply: (body) => { state.isEnable = body.params ? body.params.enable : body.isEnable; return { ok: true }; },
+  });
+  const box = env.byId.get("svc-page");
+  await env.hooks.renderP2AutoReply(box);
+  await flushN(5);
+  assert.ok(box.textContent.includes("Chỉ VIP"));
+  const updates = () => env.fetchCalls.filter((c) => c.url.includes("/api/svc/update_auto_reply"));
+  buttonsNamed(box, "Tắt")[0].click();
+  await flushN(5);
+  assert.equal(updates().length, 1, "đã gọi update_auto_reply khi tắt");
+  const off = updates()[0].body;
+  assert.ok(off.params && typeof off.params === "object", "update_auto_reply gửi params (zca mode raw, theo svc_catalog.json)");
+  assert.equal(off.params.enable, false);
+  assert.deepEqual(off.params.uids, ["u111", "u222"], "tắt vẫn gửi lại uids hiện tại");
+  assert.equal(off.params.id, 5);
+  assert.equal(off.params.content, "Chỉ VIP");
+  assert.equal(off.params.scope, "uids");
+  // Đọc lại sau khi tắt: danh sách vẫn trả kịch bản kèm uids, nút thành "Bật".
+  assert.ok(box.textContent.includes("Chỉ VIP"), "đọc lại sau khi tắt vẫn thấy kịch bản");
+  assert.ok(buttonsNamed(box, "Bật").length >= 1, "đọc lại thấy kịch bản đã tắt");
+  buttonsNamed(box, "Bật")[0].click();
+  await flushN(5);
+  assert.equal(updates().length, 2, "đã gọi update_auto_reply khi bật lại");
+  const on = updates()[1].body;
+  assert.equal(on.params.enable, true);
+  assert.deepEqual(on.params.uids, ["u111", "u222"], "bật lại vẫn giữ uids sau khi đọc lại");
+});
+
+test("P2-5d. Trả lời tự động: kịch bản không giới hạn UID thì bật/tắt không tự thêm uids", async () => {
+  const env = makeEnv({ get_auto_reply_list: AUTOREPLIES });
+  const box = env.byId.get("svc-page");
+  await env.hooks.renderP2AutoReply(box);
+  await flushN(5);
+  buttonsNamed(box, "Tắt")[0].click();
+  await flushN(5);
+  const upd = svcCall(env, "update_auto_reply");
+  assert.ok(upd, "đã gọi update_auto_reply");
+  assert.ok(upd.body.params && typeof upd.body.params === "object", "update_auto_reply gửi params (zca mode raw, theo svc_catalog.json)");
+  assert.equal(upd.body.params.enable, false);
+  assert.equal("uids" in upd.body.params, false, "không có uids thì không tự thêm uids");
+  assert.equal(upd.body.params.id, 3);
+});
+
 test("P2-5b. Catalog: hiện danh sách, tạo/đổi tên/xóa và xem sản phẩm gọi đúng svc", async () => {
   const env = makeEnv({
     get_catalog_list: CATALOGS,
