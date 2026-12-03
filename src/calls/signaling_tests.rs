@@ -32,7 +32,7 @@ impl FakeMedia {
     fn emit(&self,id:u32,event:MediaEvent){if let Some(tx)=self.events.lock().unwrap().get(&id){let _=tx.send(event);}}
 }
 #[derive(Clone)]
-struct Wire {requests:Arc<Mutex<Vec<(String,Value)>>>,hooks:Arc<Mutex<Vec<Value>>>,answer_code:i64,request_status:i64,redirect:bool,token:String,allocation_key:Arc<Mutex<Option<String>>>,timeline:Arc<Mutex<Vec<String>>>}
+struct Wire {requests:Arc<Mutex<Vec<(String,Value)>>>,hooks:Arc<Mutex<Vec<Value>>>,answer_code:i64,answer_data:Arc<Mutex<Option<Value>>>,request_status:i64,redirect:bool,token:String,allocation_key:Arc<Mutex<Option<String>>>,timeline:Arc<Mutex<Vec<String>>>}
 async fn signal(State(wire):State<Wire>,request:Request)->axum::response::Response {
     let path=request.uri().path().to_owned();
     assert_eq!(request.headers()[axum::http::header::COOKIE],"zpw_sek=fake-cookie");
@@ -44,13 +44,15 @@ async fn signal(State(wire):State<Wire>,request:Request)->axum::response::Respon
     if wire.redirect {return (axum::http::StatusCode::FOUND,[("location","http://outside.invalid/forbidden")]).into_response();}
     let code=if path.ends_with("/answer"){wire.answer_code}else{0};
     let mut response=if path.ends_with("/requestcall"){json!({"status":0,"sessId":wire.token,"fromId":21,"toId":22,"servers":[{"rtpaddr":"127.0.0.1:4200","rtcpaddr":"127.0.0.1:4201"},{"rtpaddr":"127.0.0.1:4300","rtcpaddr":"127.0.0.1:4301"}]})}
-        else if path.ends_with("/request"){json!({"status":wire.request_status})}else{json!({"ok":true})};
+        else if path.ends_with("/request"){json!({"status":wire.request_status})}
+        else if path.ends_with("/answer"){wire.answer_data.lock().unwrap().clone().unwrap_or(json!({"ok":true}))}
+        else{json!({"ok":true})};
     if path.ends_with("/requestcall"){if let Some(key)=wire.allocation_key.lock().unwrap().as_ref(){response["srtpKey"]=json!(key);}}
     Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":code,"data":response})).unwrap()})).into_response()
 }
 async fn hook(State(wire):State<Wire>,headers:axum::http::HeaderMap,Json(body):Json<Value>){assert!(!headers.contains_key(axum::http::header::COOKIE));wire.hooks.lock().unwrap().push(body);}
 async fn setup(answer_code:i64,request_status:i64,redirect:bool,first:bool)->(Arc<CallService>,Arc<FakeMedia>,Wire,Fixture,FakeZalo) {
-    let root=Fixture::new();let wire=Wire {requests:Arc::new(Mutex::new(Vec::new())),hooks:Arc::new(Mutex::new(Vec::new())),answer_code,request_status,redirect,token:URL_SAFE_NO_PAD.encode([31u8;115]),allocation_key:Arc::new(Mutex::new(None)),timeline:Default::default()};
+    let root=Fixture::new();let wire=Wire {requests:Arc::new(Mutex::new(Vec::new())),hooks:Arc::new(Mutex::new(Vec::new())),answer_code,answer_data:Arc::new(Mutex::new(None)),request_status,redirect,token:URL_SAFE_NO_PAD.encode([31u8;115]),allocation_key:Arc::new(Mutex::new(None)),timeline:Default::default()};
     let server=FakeZalo::spawn(Router::new().route("/api/voicecall/{*path}",get(signal)).route("/hook",post(hook)).with_state(wire.clone())).await;
     let endpoints=ZaloEndpoints::loopback(server.addr);let mut http=ZaloHttp::new(endpoints.clone(),"synthetic-agent").unwrap();http.session_cookie("zpw_sek","fake-cookie").unwrap();
     let session:Session=serde_json::from_value(json!({"zpw_sek":"fake-cookie","zpw_enk":KEY,"device_id":"synthetic-device","uid":"fake-own","client":"pc"})).unwrap();
@@ -110,6 +112,29 @@ async fn incoming_reject_missed_and_answer_failure_release_hold_without_false_co
     assert!(wire.requests.lock().unwrap().iter().any(|(p,b)|p.ends_with("/answer")&&b["status"]==3&&b["codec"]=="[]\n"&&b["extendData"]=="{}\n"));
     service.handle_batch(&event("request",73));service.handle_batch(&event("cancel_call",73));assert_eq!(service.store.find(73).unwrap().detail,"missed");
     assert_eq!(service.answer(Some(73)).await.unwrap_err().error(),"no_incoming_call");
+}
+
+#[tokio::test]
+async fn incoming_answer_rejected_by_business_code_is_not_marked_answered() {
+    // Loi -9 (va moi business code != 0 trong data cua 11303): phong bi crypto van Ok
+    // (error_code phong bi = 0) nhung body mang loi; answer phai that bai, khong danh
+    // dau answered, khong tra ok=true, va cho phep thu tra loi lai khi server het loi.
+    for body in [json!({"error_code":-9}), json!({"status":7}), json!({"ok":false})] {
+        let (service,media,wire,_root,_server)=setup(0,0,false,false).await;
+        service.handle_batch(&event("request",101));
+        *wire.answer_data.lock().unwrap()=Some(body.clone());
+        let failed=service.answer(Some(101)).await;
+        assert_eq!(failed.unwrap_err().error(),"server_rejected","body={body}");
+        assert_eq!(service.store.find(101).unwrap().status,"incoming","body={body}");
+        assert!(service.answered_results.lock().unwrap().get(&101).is_none(),"body={body}");
+        assert!(service.media_sessions.lock().unwrap().is_empty(),"body={body}");
+        assert!(media.actions.lock().unwrap().iter().any(|s|s=="stop=101"),"body={body}");
+        *wire.answer_data.lock().unwrap()=None;
+        let ok=service.answer(Some(101)).await.unwrap();
+        assert_eq!(ok["ok"],true,"body={body}");
+        assert_eq!(service.store.find(101).unwrap().status,"answered","body={body}");
+        service.shutdown();
+    }
 }
 
 #[tokio::test]
@@ -1546,6 +1571,7 @@ async fn outgoing_upgrade_video_minus100_maps_to_conflict_caches_and_skips_media
         requests: Arc::new(Mutex::new(Vec::new())),
         hooks: Arc::new(Mutex::new(Vec::new())),
         answer_code: 0,
+        answer_data: Arc::new(Mutex::new(None)),
         request_status: 0,
         redirect: false,
         token: URL_SAFE_NO_PAD.encode([31u8; 115]),
@@ -1779,6 +1805,7 @@ async fn web_session_incoming_call_sends_zero_voicecall_and_emits_sse_and_webhoo
         requests: Arc::new(Mutex::new(Vec::new())),
         hooks: Arc::new(Mutex::new(Vec::new())),
         answer_code: 0,
+        answer_data: Arc::new(Mutex::new(None)),
         request_status: 0,
         redirect: false,
         token: URL_SAFE_NO_PAD.encode([31u8; 115]),
