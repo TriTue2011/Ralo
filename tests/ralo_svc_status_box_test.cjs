@@ -1,13 +1,13 @@
 // Kiểm thử hộp Tình trạng dịch vụ / chẩn đoán B8 (RALO-TRIEN-KHAI-1-B8):
 // 1. Rust: GET /api/svc/status + /api/svc/status/trace (info_api.rs, svc.rs
 //    handler_summary, route trong rest.rs, contract kiem_hop_dong.py):
-//    handler wire 82 / zca 168 / native 48 / multistep 15 / legacy 6 /
-//    upload 5 / manual 3 / chua_trien_khai 0 (tong 327, khop B1),
-//    unverified 183, kiem_chung 40/24/54/71/124/3/6/5, chua kiem 249,
+//    handler wire 82 / zca 169 / native 48 / multistep 15 / legacy 6 /
+//    upload 5 / manual 3 / chua_trien_khai 0 (tong 328, khop B1),
+//    unverified 184, kiem_chung 40/24/55/71/124/3/6/5, chua kiem 250,
 //    khong lo uid/so dien thoai/cookie.
 // 2. app.js thật trong VM — renderServices hiện hộp trạng thái: đủ số đếm
 //    handler + kiểm chứng, hàng tài khoản theo nhãn (không uid), danh sách
-//    chưa kiểm chứng 249 mục.
+//    chưa kiểm chứng 250 mục.
 // 3. app.js thật trong VM — nút Xuất trace tải file
 //    ralo-tinh-trang-dich-vu.txt (text đã che, có wire: 82, không cookie);
 //    nút Làm mới gọi lại /api/svc/status.
@@ -623,10 +623,10 @@ function buildStatusFixture() {
 
 const TRACE_TEXT = [
   "== Ralo — tinh trang dich vu (B8) ==",
-  "handler (tong 327):",
+  "handler (tong 328):",
   "  wire: 82",
-  "  zca: 168",
-  "unverified (zca hoac multistep): 183",
+  "  zca: 169",
+  "unverified (zca hoac multistep): 184",
   "Ghi chu: bao cao da che uid, so dien thoai, cookie, khoa va noi dung rieng tu.",
 ].join("\n");
 
@@ -661,11 +661,11 @@ test("1. RUST + ROUTE: /api/svc/status + /api/svc/status/trace ton tai, dung so 
   assert.ok(appJs.includes("ralo-tinh-trang-dich-vu.txt"), "app.js tai trace ve ten ralo-tinh-trang-dich-vu.txt");
   assert.ok(appCss.includes(".svc-status"), "app.css co kieu .svc-status");
   const fx = buildStatusFixture();
-  assert.equal(fx.handler.total, 327);
-  assert.deepEqual(fx.handler.handler, { wire: 82, zca: 168, native: 48, multistep: 15, legacy: 6, upload: 5, manual: 3, chua_trien_khai: 0 });
-  assert.equal(fx.handler.unverified_count, 183);
-  assert.deepEqual(fx.kiem_chung, { da_kiem_chung: 40, noi_san: 24, moi_lam: 54, chua_kiem_chung: 71, co_tac_dung_chua_kiem: 124, manual: 3, zalo_404_bo: 6, loi: 5 });
-  assert.equal(fx.chua_kiem_chung.length, 249);
+  assert.equal(fx.handler.total, 328);
+  assert.deepEqual(fx.handler.handler, { wire: 82, zca: 169, native: 48, multistep: 15, legacy: 6, upload: 5, manual: 3, chua_trien_khai: 0 });
+  assert.equal(fx.handler.unverified_count, 184);
+  assert.deepEqual(fx.kiem_chung, { da_kiem_chung: 40, noi_san: 24, moi_lam: 55, chua_kiem_chung: 71, co_tac_dung_chua_kiem: 124, manual: 3, zalo_404_bo: 6, loi: 5 });
+  assert.equal(fx.chua_kiem_chung.length, 250);
   const raw = JSON.stringify(fx);
   assert.equal(raw.includes('"uid"'), false, "fixture trang thai khong co khoa uid");
   assert.equal(raw.includes("phonenum"), false, "fixture trang thai khong co so dien thoai");
@@ -679,26 +679,26 @@ test("2. APP JS VM: renderServices hien hop tinh trang dich vu day du so dem + t
   const txt = allText(env);
   assert.ok(txt.includes("Tình trạng dịch vụ"), "hop co tieu de");
   assert.ok(txt.includes("wire 82"), "hop hien wire 82");
-  assert.ok(txt.includes("zca 168"), "hop hien zca 168");
+  assert.ok(txt.includes("zca 169"), "hop hien zca 169");
   assert.ok(txt.includes("native 48"), "hop hien native 48");
   assert.ok(txt.includes("multistep 15"), "hop hien multistep 15");
   assert.ok(txt.includes("legacy 6"), "hop hien legacy 6");
   assert.ok(txt.includes("upload 5"), "hop hien upload 5");
   assert.ok(txt.includes("manual 3"), "hop hien manual 3");
-  assert.ok(txt.includes("183"), "hop hien unverified 183");
-  // B8-sua1 M1 (DO truoc): nhan dong 183 khong duoc dung cum "Chưa kiểm chứng"
-  // (trung voi muc "Danh sách chưa kiểm chứng (249)" ben duoi) — phai noi ro
+  assert.ok(txt.includes("184"), "hop hien unverified 184");
+  // B8-sua1 M1 (DO truoc): nhan dong 184 khong duoc dung cum "Chưa kiểm chứng"
+  // (trung voi muc "Danh sách chưa kiểm chứng (250)" ben duoi) — phai noi ro
   // day la so dich vu TRA unverified (zca hoac multistep).
-  assert.ok(txt.includes("Trả unverified (zca hoặc multistep): 183"), "hop hien nhan unverified moi, khong nham voi danh sach 249");
-  assert.equal(txt.includes("Chưa kiểm chứng (trả unverified)"), false, "khong con nhan cu gay nham voi danh sach chua kiem 249");
+  assert.ok(txt.includes("Trả unverified (zca hoặc multistep): 184"), "hop hien nhan unverified moi, khong nham voi danh sach 250");
+  assert.equal(txt.includes("Chưa kiểm chứng (trả unverified)"), false, "khong con nhan cu gay nham voi danh sach chua kiem 250");
   assert.ok(txt.includes("Tài khoản chính"), "hop hien nhan tai khoan chinh");
   assert.ok(txt.includes("Tài khoản phụ"), "hop hien nhan tai khoan phu");
   assert.ok(txt.includes("đồng bộ: idle"), "hop hien trang thai dong bo tai khoan chinh");
   assert.ok(txt.includes("đồng bộ: logged_out"), "hop hien trang thai dong bo tai khoan phu");
-  assert.ok(txt.includes("Danh sách chưa kiểm chứng (249)"), "hop hien danh sach chua kiem 249 muc");
+  assert.ok(txt.includes("Danh sách chưa kiểm chứng (250)"), "hop hien danh sach chua kiem 250 muc");
   const lists = env.byId.get("svc-page").querySelectorAll(".svc-status-unv-list");
   assert.equal(lists.length, 1, "co 1 danh sach chua kiem");
-  assert.equal(lists[0].children.length, 249, "danh sach chua kiem co 249 muc");
+  assert.equal(lists[0].children.length, 250, "danh sach chua kiem co 250 muc");
   assert.ok(env.fetchCalls.some((c) => c.url === "/api/svc/status"), "renderServices goi /api/svc/status");
   assert.equal(txt.includes("3000"), false, "hop khong lo uid");
 });
@@ -719,7 +719,7 @@ test("3. APP JS VM: nut Xuat trace tai file da che, nut Lam moi goi lai trang th
   assert.equal(created[0].type, "text/plain;charset=utf-8");
   const text = await created[0].text();
   assert.ok(text.includes("wire: 82"), "trace co wire: 82");
-  assert.ok(text.includes("unverified (zca hoac multistep): 183"), "trace co unverified 183");
+  assert.ok(text.includes("unverified (zca hoac multistep): 184"), "trace co unverified 184");
   assert.equal(text.includes("cookie=") || text.includes("cookie:"), false, "trace khong chua gia tri cookie");
   const before = env.fetchCalls.filter((c) => c.url === "/api/svc/status").length;
   const refreshBtn = findButton(env, "Làm mới");

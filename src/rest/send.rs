@@ -108,13 +108,30 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
     if message.trim().is_empty(){return bad("message rong");}
     let ttl=match ttl(&body){Ok(0)=>receive.chat.conversation_ttl(&id).await,Ok(n)=>n,Err(e)=>return e};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
     let mentions=if kind=="group"{match chat::mentions(&message,&body["mentions"]){Ok(v)=>v,Err(e)=>return bad(e)}}else{Vec::new()};
-    let sent_mentions=mentions.clone();
-    match receive.chat.send_text(kind,&id,&message,ttl,mentions,styles).await {
-        Ok(sent)=>{
-            match record_full(&receive,kind,&id,sent,"text",&message,"",recall_after,None,&sent_mentions).await {
-                Ok(mut value)=>{value["ai_style"]=json!(ai_used);Json(value).into_response()},Err(e)=>e,
-            }
-        },Err(e)=>upstream(e),
+    if message.encode_utf16().count()>chat::SEND_TEXT_MAX_CHARS{return bad("tin_vuot_150000_ky_tu");}
+    let outcome=receive.chat.send_text(kind,&id,&message,ttl,mentions,styles).await;
+    let total=outcome.total;
+    let sent_count=outcome.sent.len();
+    // Tin dài chia nhiều đoạn: lưu từng đoạn vào kho (mỗi đoạn một mã tin riêng);
+    // đoạn đã tới Zalo được lưu ngay cả khi đoạn sau lỗi (RALO-TRIEN-KHAI-2-4).
+    let mut saved:Vec<Value>=Vec::new();
+    let mut last:Option<Value>=None;
+    for part in outcome.sent {
+        match record_full(&receive,kind,&id,part.sent,"text",&part.text,"",recall_after,None,&part.mentions).await {
+            Ok(value)=>{saved.push(value["message"].clone());last=Some(value);},Err(e)=>return e,
+        }
+    }
+    match outcome.error {
+        None=>match last {
+            Some(mut value)=>{value["ai_style"]=json!(ai_used);if total>1{value["parts"]=json!(total);}Json(value).into_response()},
+            None=>bad("message rong"),
+        },
+        Some(e)=>if saved.is_empty() {upstream(e)} else {
+            // Đã gửi được một phần: trả lỗi kèm bản ghi các đoạn đã lưu + phần chưa gửi,
+            // để phía gọi retry chỉ gửi phần còn lại, không gửi trùng đoạn đã tới Zalo.
+            let status=if matches!(e,chat::Error::LoggedOut){StatusCode::UNAUTHORIZED}else{StatusCode::BAD_GATEWAY};
+            (status,Json(json!({"error":e.to_string(),"partial":true,"sent":saved,"sent_parts":sent_count,"parts":total,"remaining":chat::unsent_text(&message,sent_count),"ai_style":ai_used}))).into_response()
+        },
     }
 }
 pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,request:Request)->Response {
@@ -129,6 +146,33 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
     match receive.chat.send_link(kind,&id,&body,ttl).await {
         Ok(sent)=>{let message=text(&body,"message").unwrap();
             match record_with_recall(&receive,kind,&id,sent,"text",if message.is_empty(){link}else{message},"",recall_after).await {Ok(value)=>Json(value).into_response(),Err(e)=>e}},
+        Err(e)=>upstream(e),
+    }
+}
+pub(super) async fn sendcontact(State(app):State<Arc<App>>,Path(id):Path<String>,request:Request)->Response {
+    let receive=match receiving(&app,&request){Ok(r)=>r,Err(e)=>return e};
+    let body=match body(request).await{Ok(v)=>v,Err(e)=>return e};
+    let kind=match kind(&body){Ok(v)=>v,Err(e)=>return e};
+    let contact_id=match text(&body,"contact_id"){Ok(v)=>v.trim(),Err(e)=>return e};
+    if contact_id.is_empty(){return bad("contact_id rong");}
+    for key in ["name","avatar","qr_code_url","oa_short_link","g_contact_id"]{if let Err(e)=text(&body,key){return e;}}
+    let recall_after=match recall::parse_after(body.get("recall_after")){Ok(v)=>v,Err(e)=>return bad(e)};
+    let ttl=match ttl(&body){Ok(0)=>receive.chat.conversation_ttl(&id).await,Ok(n)=>n,Err(e)=>return e};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
+    let name=text(&body,"name").unwrap().trim();
+    let avatar=text(&body,"avatar").unwrap().trim();
+    let qr=text(&body,"qr_code_url").unwrap().trim();
+    let oa=text(&body,"oa_short_link").unwrap().trim();
+    let g_contact=text(&body,"g_contact_id").unwrap().trim();
+    match receive.chat.send_contact(kind,&id,contact_id,qr,oa,if g_contact.is_empty(){None}else{Some(g_contact)},ttl).await {
+        Ok(sent)=>{
+            // Bản ghi tự gửi mang đúng dạng PC `_sendContact`: content {action: "recommened.user"
+            // (đúng lỗi chính tả PC), description: JSON {qrCodeUrl}, params: userId, thumb, title}.
+            let title=if name.is_empty(){contact_id}else{name};
+            let content=json!({"action":"recommened.user","description":json!({"qrCodeUrl":qr}).to_string(),"params":contact_id,"thumb":avatar,"title":title});
+            match record_full(&receive,kind,&id,sent,"contact",title,"",recall_after,Some(content),&[]).await {
+                Ok(value)=>Json(value).into_response(),Err(e)=>e
+            }
+        },
         Err(e)=>upstream(e),
     }
 }

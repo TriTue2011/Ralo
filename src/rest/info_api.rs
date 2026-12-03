@@ -292,11 +292,11 @@ mod tests {
         let services=catalog["services"].as_array().unwrap();
         assert_eq!(services.len(),include_str!("svc_actions.txt").split_whitespace().count());
         assert_eq!(services.iter().filter(|s|s["status"]=="supported").count(),9);
-        assert_eq!(catalog["counts"]["total"].as_u64(), Some(327_u64));
-        assert_eq!(catalog["counts"]["kiem_chung"].as_object().unwrap().len(), 327_usize);
+        assert_eq!(catalog["counts"]["total"].as_u64(), Some(328_u64));
+        assert_eq!(catalog["counts"]["kiem_chung"].as_object().unwrap().len(), 328_usize);
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["manual"].as_u64(), Some(3_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["noi_san"].as_u64(), Some(24_u64));
-        assert_eq!(catalog["counts"]["kiem_chung_counts"]["moi_lam"].as_u64(), Some(54_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["moi_lam"].as_u64(), Some(55_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["da_kiem_chung"].as_u64(), Some(40_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["zalo_404_bo"].as_u64(), Some(6_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["loi"].as_u64(), Some(5_u64));
@@ -339,26 +339,26 @@ mod tests {
         }
         let (_, _, st) = super::super::tests::send(&app, "GET", "/api/svc/status", &cookie, "").await;
         let h = &st["handler"];
-        assert_eq!(h["total"].as_u64(), Some(325_u64));
-        assert_eq!(h["handler"]["wire"].as_u64(), Some(81_u64));
-        assert_eq!(h["handler"]["zca"].as_u64(), Some(168_u64));
-        assert_eq!(h["handler"]["native"].as_u64(), Some(47_u64));
+        assert_eq!(h["total"].as_u64(), Some(328_u64));
+        assert_eq!(h["handler"]["wire"].as_u64(), Some(82_u64));
+        assert_eq!(h["handler"]["zca"].as_u64(), Some(169_u64));
+        assert_eq!(h["handler"]["native"].as_u64(), Some(48_u64));
         assert_eq!(h["handler"]["multistep"].as_u64(), Some(15_u64));
         assert_eq!(h["handler"]["legacy"].as_u64(), Some(6_u64));
         assert_eq!(h["handler"]["upload"].as_u64(), Some(5_u64));
         assert_eq!(h["handler"]["manual"].as_u64(), Some(3_u64));
         assert_eq!(h["handler"]["chua_trien_khai"].as_u64(), Some(0_u64));
-        assert_eq!(h["unverified_count"].as_u64(), Some(183_u64));
-        assert_eq!(h["unverified"].as_array().unwrap().len(), 183_usize);
+        assert_eq!(h["unverified_count"].as_u64(), Some(184_u64));
+        assert_eq!(h["unverified"].as_array().unwrap().len(), 184_usize);
         assert_eq!(st["kiem_chung"]["da_kiem_chung"].as_u64(), Some(40_u64));
         assert_eq!(st["kiem_chung"]["noi_san"].as_u64(), Some(24_u64));
-        assert_eq!(st["kiem_chung"]["moi_lam"].as_u64(), Some(53_u64));
-        assert_eq!(st["kiem_chung"]["chua_kiem_chung"].as_u64(), Some(70_u64));
+        assert_eq!(st["kiem_chung"]["moi_lam"].as_u64(), Some(55_u64));
+        assert_eq!(st["kiem_chung"]["chua_kiem_chung"].as_u64(), Some(71_u64));
         assert_eq!(st["kiem_chung"]["co_tac_dung_chua_kiem"].as_u64(), Some(124_u64));
         assert_eq!(st["kiem_chung"]["manual"].as_u64(), Some(3_u64));
         assert_eq!(st["kiem_chung"]["zalo_404_bo"].as_u64(), Some(6_u64));
         assert_eq!(st["kiem_chung"]["loi"].as_u64(), Some(5_u64));
-        assert_eq!(st["chua_kiem_chung"].as_array().unwrap().len(), 247_usize);
+        assert_eq!(st["chua_kiem_chung"].as_array().unwrap().len(), 250_usize);
         // Khong lo uid / so dien thoai / cookie / khoa.
         let raw = st.to_string();
         assert!(!raw.contains("\"uid\""), "status phai che uid");
@@ -372,9 +372,9 @@ mod tests {
         }
         let (_, _, tr) = super::super::tests::send(&app, "GET", "/api/svc/status/trace", &cookie, "").await;
         let text = tr["text"].as_str().unwrap();
-        assert!(text.contains("wire: 81"));
-        assert!(text.contains("zca: 168"));
-        assert!(text.contains("unverified (zca hoac multistep): 183"));
+        assert!(text.contains("wire: 82"));
+        assert!(text.contains("zca: 169"));
+        assert!(text.contains("unverified (zca hoac multistep): 184"));
         // B8-sua1 L3 (DO truoc): tai khoan chua co nhan phai hien fallback "Tài khoản",
         // khong de nhan trong trong trace.
         assert!(text.contains("Tài khoản: dang nhap="), "trace phai co fallback 'Tài khoản' khi chua co nhan");

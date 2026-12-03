@@ -3174,6 +3174,10 @@ function bubbleBody(m) {
     const fMeta = [fmtSize(m.file_size || (rec && rec.size_bytes)), fUnavail ? "Tệp chỉ có trên điện thoại" : ""].filter(Boolean).join(" · ");
     return h("div", { class: "filecard" + (fUnavail ? " media-unavail file-unavail" : "") }, h("span", { class: "ficon" }, svg("file")), h("div", {}, h("div", { class: "fname" }, fTitle), h("div", { class: "fmeta" }, fMeta), act));
   }
+  if (m.kind === "contact") {   // danh thiếp tự gửi (P1-5): thẻ tên + avatar, xem chi tiết trên điện thoại
+    const c = (m.raw && m.raw.content) || {};
+    return h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("user")), h("div", {}, h("div", { class: "fname" }, c.title || m.text || "Danh thiếp"), h("div", { class: "fmeta" }, "Danh thiếp Zalo")));
+  }
   return linkify(m.text, m.mentions);
 }
 async function redownload(m) {
@@ -5095,6 +5099,20 @@ async function undoMsg(m) {
   if (r.error) return toast("Lỗi thu hồi: " + r.error, 5000);
   addCapped(S.recalled, m._id, CAP_MSG_FLAGS); if (S.cur === cur) { if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); } toast("Đã thu hồi tin nhắn");
 }
+// ---- thu hồi nhiều tin đã chọn (P1-6, theo B1: chỉ UI, gọi undo_multi_message hiện có;
+// đường gọi /api/group/undomulti và /api/message/undomulti KHÔNG đổi khi chưa có bằng chứng sống) ----
+async function undoMulti(list) {
+  const cur = S.cur; if (!cur) return;
+  const items = list.filter((m) => canUndo(m));
+  if (!items.length) return toast("Không có tin nào thu hồi được.", 3500);
+  if (!(await uiConfirm("Thu hồi " + items.length + " tin đã chọn? Người nhận sẽ thấy tin đã bị thu hồi."))) return;
+  const msgs = items.map((m) => { const raw = msgRaw(m); return { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId) }; });
+  const r = await api("/api/svc/undo_multi_message", "POST", Object.assign({}, threadBody(), { msgs }));
+  if (r.error) return toast("Lỗi thu hồi: " + r.error, 5000);
+  for (const m of items) addCapped(S.recalled, m._id, CAP_MSG_FLAGS);
+  exitSelect();
+  toast("Đã thu hồi " + items.length + " tin nhắn");
+}
 // ---- cảm xúc hiện dưới tin, menu chuột phải / «⋯», chuyển tiếp, lưu về máy, chọn nhiều, xóa phía tôi (như Ralo PC) ----
 const REACT_EMOJI = new Proxy({}, {
   get: (_, code) => {
@@ -5402,6 +5420,7 @@ function renderSelBar() {
   const n = S.sel.size;
   put(bar, h("span", { class: "sel-n" }, "Đã chọn " + n + " tin"),
     h("button", { class: "link", type: "button", disabled: !n, onclick: () => openForward(selectedMsgs()) }, "Chuyển tiếp"),
+    h("button", { class: "link red", type: "button", disabled: !selectedMsgs().some((m) => canUndo(m)), onclick: async () => { await undoMulti(selectedMsgs()); } }, "Thu hồi"),
     h("button", { class: "link red", type: "button", disabled: !n, onclick: async () => { await deleteMine(selectedMsgs()); exitSelect(); } }, "Xóa phía tôi"),
     h("button", { class: "link", type: "button", onclick: exitSelect }, "Hủy"));
   bar.hidden = false;
@@ -5577,6 +5596,39 @@ function openReportDialog() {
   render();
 }
 // ---- bao-cao-vi-pham (P1-4) END ----
+// ---- gửi danh thiếp (P1-5, như Zalo PC _sendContact: chọn liên hệ rồi gửi dạng tin MSG_CONTACT) ----
+function openContactDialog() {
+  const cur = S.cur; if (!cur) return;
+  const old = document.getElementById("contact-dlg"); if (old) old.remove();
+  const friends = (S.friends || []).filter((f) => f.id && String(f.id) !== String(S.uid));
+  const box = h("div", { class: "fwd-list" });
+  const q = h("input", { type: "search", placeholder: "Tìm liên hệ…", "aria-label": "Tìm liên hệ để gửi danh thiếp" });
+  let sending = false;
+  const draw = () => {
+    const k = plain(q.value);
+    const rows = friends.filter((f) => !k || plain(f.name || "").includes(k)).slice(0, 60);
+    put(box, rows.length ? rows.map((f) =>
+      h("button", { type: "button", class: "fwd-row", onclick: async () => { if (sending) return; sending = true; try { await sendContact(f, dlg); } finally { sending = false; } } }, avatar({ id: f.id, name: f.name, avatar: f.avatar }, "sm"), h("span", {}, displayName(f))))
+      : h("div", { style: "padding:.5rem .25rem;opacity:.7" }, "Chưa có liên hệ nào"));
+  };
+  q.addEventListener("input", draw);
+  const dlg = h("div", { class: "fwd-dlg", id: "contact-dlg", role: "dialog", "aria-label": "Gửi danh thiếp" },
+    h("div", { class: "fwd-box" }, h("div", { class: "fwd-t" }, "Gửi danh thiếp"), q, box, h("button", { class: "link", type: "button", onclick: () => dlg.remove() }, "Đóng")));
+  document.body.append(dlg); draw(); q.focus();
+}
+async function sendContact(f, dlg) {
+  const cur = S.cur; if (!cur) return;
+  const tt = cur.type === "group" ? "group" : "user";
+  const r = await api("/api/thread/" + encodeURIComponent(cur.id) + "/sendcontact", "POST", { type: tt, contact_id: String(f.id), name: f.name || "", avatar: f.avatar || "" });
+  dlg.remove();
+  if (r.error) return toast("Lỗi gửi danh thiếp: " + r.error, 5000);
+  if (r.message) {
+    touchConv(tt, cur.id, r.message, { open: S.cur === cur });
+    if (S.cur === cur) { mergeMsgs([r.message], cur); setStickBottom(true, { force: true }); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
+    renderList();
+  }
+  toast("Đã gửi danh thiếp " + displayName(f));
+}
 function msgActions(m) {
   const b = [];
   if (canReact(m)) b.push(h("button", { class: "mact mact-rx", type: "button", "data-pop": "1", "aria-label": "Thả cảm xúc", title: "Thả cảm xúc", onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); closePop(); const el = h("div", { class: "pop rxpop", role: "menu" }, reactionBarFor(m, closePop)); document.body.append(el); popEl = el;
@@ -12436,6 +12488,7 @@ $("btn-more").addEventListener("click", () => popup($("btn-more"), [
   { label: "Nhãn dán", icon: "sticker", run: () => $("btn-sticker").click() },
   { label: "Gửi 👍", icon: "thumb", run: () => $("btn-like").click() },
   { label: "Tin nhắn nhanh", icon: "bolt", run: () => openQuickMsgModal() },
+  { label: "Gửi danh thiếp", icon: "user", run: () => openContactDialog() },
   { label: "Dịch vụ cho hội thoại này", icon: "grid", run: () => toggleChatSvcPanel() },
   { label: "Dịch vụ khác…", icon: "grid", run: () => openServicesForContext(S.cur) }], { up: true, right: false }));
 document.querySelector("#pane-chat .head").addEventListener("click", (e) => { if (S.cur && e.target.closest("#chat-av, .head-main")) $("btn-info").click(); });
@@ -12562,6 +12615,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

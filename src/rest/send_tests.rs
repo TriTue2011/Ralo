@@ -61,6 +61,76 @@ async fn text_user_group_mention_wire_sqlite_and_burst_ids(){
     for task in tasks{assert_eq!(task.await.unwrap(),200);}
     let mut ids:Vec<_>=state.calls.lock().unwrap().iter().map(|(_,_,v)|v["clientId"].as_u64().unwrap()).collect();let count=ids.len();ids.sort_unstable();ids.dedup();assert_eq!(ids.len(),count);
 }
+
+/// RALO-TRIEN-KHAI-1-4 (P1-10): tin dài chia theo ngân sách 3000 byte/tin; mention chỉ đi kèm đoạn
+/// chứa nó (pos đã dời); tin > 150.000 ký tự lỗi trước khi gửi, không gửi lượt nào.
+#[tokio::test]
+async fn long_text_splits_at_3000_bytes_and_overlong_text_is_rejected_before_sending(){
+    let (app,_root,_fake,state,cookie)=setup().await;
+    // 3001 ASCII → 2 lượt gửi (3000+1), 2 bản ghi trong lịch sử, trả về parts=2.
+    let long="a".repeat(3001);
+    let (code,_,result)=send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":long}).to_string()).await;
+    assert_eq!(code,200);assert_eq!(result["parts"],json!(2));
+    {
+        let calls=state.calls.lock().unwrap();
+        let sends:Vec<_>=calls.iter().filter(|(_,p,_)|p.ends_with("/sms")).collect();
+        assert_eq!(sends.len(),2);
+        assert_eq!(sends[0].2["message"].as_str().unwrap().len(),3000);
+        assert_eq!(sends[1].2["message"].as_str().unwrap(),"a");
+    }
+    let history=send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2;
+    assert_eq!(history["messages"].as_array().unwrap().len(),2);
+    // Nhóm, mention ở đoạn 2: đoạn 1 đi /api/group/sendmsg (không mention), đoạn 2 đi
+    // /api/group/mention với mentionInfo pos đã dời về 0.
+    let text="x".repeat(2995)+" @Tên"+&"y".repeat(100);
+    let (code,_,_)=send(&app,"POST","/api/thread/g-raw/send",&cookie,json!({"message":text,"type":"group","mentions":[{"uid":"fake-peer","name":"Tên"}]}).to_string()).await;
+    assert_eq!(code,200);
+    {
+        let calls=state.calls.lock().unwrap();
+        let plain:Vec<_>=calls.iter().filter(|(_,p,_)|p.ends_with("/api/group/sendmsg")).collect();
+        let tagged:Vec<_>=calls.iter().filter(|(_,p,_)|p.ends_with("/api/group/mention")).collect();
+        assert_eq!((plain.len(),tagged.len()),(1,1));
+        assert_eq!(plain[0].2["message"].as_str().unwrap().len(),2996);
+        let info:Value=serde_json::from_str(tagged[0].2["mentionInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(info,json!([{"pos":0,"uid":"fake-peer","len":4,"type":0}]));
+    }
+    // 150001 ký tự → 413 (JSON 64 KiB của REST chặn trước), không gửi lượt nào.
+    // Giới hạn 150.000 ký tự của tầng chat được kiểm riêng trong chat.rs (send_text không
+    // chạm mạng khi vượt giới hạn).
+    let overlong="b".repeat(150001);
+    let before=state.calls.lock().unwrap().len();
+    assert_eq!(send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":overlong}).to_string()).await.0,413);
+    assert_eq!(state.calls.lock().unwrap().len(),before);
+}
+/// RALO-TRIEN-KHAI-1-4 (P1-5): gửi danh thiếp 1-1 + nhóm theo forwardContactOA của PC
+/// (nhóm POST /api/group/contact cmd 11827, 1-1 POST /api/message/contact cmd 11774).
+#[tokio::test]
+async fn contact_wire_group_and_user_match_pc_forward_contact(){
+    let (app,_root,_fake,state,cookie)=setup().await;
+    for (kind,thread,path,grid_key) in [("user","fake-peer","/api/message/contact","toId"),("group","g123","/api/group/contact","grid")] {
+        let input=json!({"type":kind,"contact_id":"fake-peer","name":"Fake Peer","avatar":"https://img.zdn.vn/fake-avt","qr_code_url":"https://qr.zdn.vn/fake","oa_short_link":"https://oa.zalo.me/fake","ttl":98765});
+        let result=send(&app,"POST",&format!("/api/thread/{thread}/sendcontact"),&cookie,input.to_string()).await;
+        assert_eq!(result.0,200,"{kind}: {}",result.2);
+        let calls=state.calls.lock().unwrap();let (method,actual_path,body)=calls.last().unwrap();
+        assert_eq!(method,"POST");assert_eq!(actual_path,path);
+        assert_eq!(body[grid_key],if kind=="group"{"123"}else{"fake-peer"});
+        assert_eq!(body["qrCodeUrl"],"https://qr.zdn.vn/fake");assert_eq!(body["oaShortLink"],"https://oa.zalo.me/fake");
+        assert_eq!(body["contactId"],"fake-peer");assert_eq!(body["ttl"],98765);
+        assert!(body["clientId"].is_u64());
+        assert_eq!(body.get("visibility").is_some(),kind=="group");assert_eq!(body.get("imei").is_some(),kind=="group");
+        assert_eq!(result.2["message"]["kind"],"contact");assert_eq!(result.2["message"]["text"],"Fake Peer");
+    }
+    let history=send(&app,"GET","/api/thread/g123/history?type=group",&cookie,"").await.2;
+    let saved=history["messages"].as_array().unwrap().iter().find(|m|m["kind"]=="contact").expect("danh thiếp nhóm phải có trong lịch sử");
+    assert_eq!(saved["raw"]["content"]["action"],"recommened.user");
+    assert_eq!(saved["raw"]["content"]["params"],"fake-peer");
+    // Thiếu contact_id / sai type → 400, không gửi.
+    let before=state.calls.lock().unwrap().len();
+    for body in [r#"{"type":"user"}"#,r#"{"type":"user","contact_id":""}"#,r#"{"type":"user","contact_id":4}"#,r#"{"type":"nhom","contact_id":"fake-peer"}"#]{
+        assert_eq!(send(&app,"POST","/api/thread/fake-peer/sendcontact",&cookie,body).await.0,400,"{body}");
+    }
+    assert_eq!(state.calls.lock().unwrap().len(),before);
+}
 #[tokio::test]
 async fn send_auth_validation_and_upstream_errors_do_not_record(){
     let (app,root,_fake,state,cookie)=setup().await;
@@ -488,4 +558,64 @@ async fn sendfile_chan_duoi_thuc_thi_va_mime_anh_nhu_duong_service() {
     let body = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "mime_anh_khong_hop_le");
     assert!(state.calls.lock().unwrap().is_empty(), "anh mime la khong duoc goi upstream");
+}
+
+/// RALO-TRIEN-KHAI-2-4: tin dài 3001 ký tự, đoạn 1 tới Zalo, đoạn 2 lỗi MẠNG (máy giả cắt
+/// kết nối giữa chừng) → lịch sử vẫn có đoạn 1, API trả partial + phần còn lại; gửi lại
+/// phần còn lại thì chỉ gửi đoạn 2, không gửi trùng đoạn 1.
+#[tokio::test]
+async fn long_text_partial_network_failure_keeps_first_part_and_retry_sends_only_remainder(){
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    #[derive(Clone)]
+    struct Flaky { sends:Arc<AtomicUsize>, calls:Arc<Mutex<Vec<(String,Value)>>> }
+    async fn flaky(State(state):State<Flaky>,request:Request)->Response {
+        let path=request.uri().path().to_owned();
+        if path.ends_with("/conv/autodelete/getConvers"){return Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":{"convers":[]}})).unwrap()})).into_response();}
+        let query=reqwest::Url::parse(&format!("http://fake.invalid{}",request.uri())).unwrap();
+        let q:std::collections::HashMap<_,_>=query.query_pairs().into_owned().collect();
+        let encoded=if request.method()==Method::GET {q["params"].clone()}else{
+            let bytes=to_bytes(request.into_body(),1024*1024).await.unwrap();
+            let form=reqwest::Url::parse(&format!("http://fake.invalid/?{}",String::from_utf8(bytes.to_vec()).unwrap())).unwrap();
+            form.query_pairs().find(|(k,_)|k=="params").unwrap().1.into_owned()
+        };
+        let body=crypto::postlogin(&json!({"data":encoded}),KEY).unwrap();
+        state.calls.lock().unwrap().push((path.clone(),body.clone()));
+        // Lượt gửi thứ 2: cắt kết nối giữa chừng (thân trả về lỗi) → phía gửi thấy lỗi mạng, không phải lỗi Zalo.
+        if state.sends.fetch_add(1,Ordering::Relaxed)==1 {
+            let stream=futures_util::stream::once(async {Err::<axum::body::Bytes,std::io::Error>(std::io::Error::new(std::io::ErrorKind::ConnectionReset,"fake-reset"))});
+            return (StatusCode::OK,axum::body::Body::from_stream(stream)).into_response();
+        }
+        let response=json!({"msgId":format!("fake-msg-{}",body["clientId"])});
+        Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":response})).unwrap()})).into_response()
+    }
+    let state=Flaky {sends:Arc::new(AtomicUsize::new(0)),calls:Arc::new(Mutex::new(Vec::new()))};
+    let fake=FakeZalo::spawn(Router::new().fallback(flaky).with_state(state.clone())).await;
+    let root=Fixture::new();saved(&root);
+    let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(fake.addr));
+    let cookie=login_ok(&app).await;
+    let long="a".repeat(3001);
+    let (code,_,result)=send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":long}).to_string()).await;
+    assert_eq!(code,502,"lỗi mạng ở đoạn 2 phải trả 502: {result}");
+    assert_eq!(result["error"],"loi_ket_noi_zalo","{result}");
+    assert_eq!(result["partial"],true,"{result}");
+    assert_eq!(result["sent_parts"],1,"{result}");
+    assert_eq!(result["parts"],2,"{result}");
+    assert_eq!(result["remaining"],"a","retry chỉ gửi đoạn 2: {result}");
+    assert_eq!(result["sent"].as_array().unwrap().len(),1,"{result}");
+    assert_eq!(result["sent"][0]["text"].as_str().unwrap().len(),3000,"{result}");
+    // Lịch sử có đoạn 1 dù đoạn 2 lỗi.
+    let history=send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2;
+    let messages=history["messages"].as_array().unwrap();
+    assert_eq!(messages.len(),1,"lịch sử phải có đoạn 1: {history}");
+    assert_eq!(messages[0]["text"].as_str().unwrap().len(),3000);
+    // Retry đúng phần còn lại: chỉ 1 lượt gửi nữa, đoạn 1 không bị gửi trùng.
+    let (code,_,_)=send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":result["remaining"]}).to_string()).await;
+    assert_eq!(code,200);
+    let calls=state.calls.lock().unwrap();
+    let sends:Vec<_>=calls.iter().filter(|(p,_)|p.ends_with("/sms")).collect();
+    assert_eq!(sends.len(),3,"2 lượt lần đầu (1 OK + 1 lỗi mạng) + 1 lượt retry: {sends:?}");
+    assert_eq!(sends.iter().filter(|(_,b)|b["message"].as_str().unwrap().len()==3000).count(),1,"đoạn 1 chỉ gửi đúng 1 lần");
+    assert_eq!(sends[2].1["message"],"a");
+    let history=send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2;
+    assert_eq!(history["messages"].as_array().unwrap().len(),2,"sau retry lịch sử đủ 2 đoạn");
 }

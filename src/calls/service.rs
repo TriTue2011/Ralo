@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, path::Path, sync::{Arc, Mutex, atomic::{AtomicU32, AtomicU64, Ordering}}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicU32, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -58,6 +58,37 @@ pub struct StartupStatus {
 #[derive(Default)]
 struct EventDedup { seen: HashMap<String, (Instant, String)> }
 
+/// P1-9: cửa sổ dedup (120 s) và sức chứa tối đa — khớp bộ nhớ (duplicate()).
+const DEDUP_TTL_MS: u64 = 120_000;
+const DEDUP_MAX: usize = 4000;
+
+/// P1-9: nạp key dedup đã lưu (`dir/call_event_dedup.json`, danh sách {key, saved_at} theo
+/// mili-giây unix); bỏ key quá 120 s, file hỏng coi như rỗng, chỉ giữ tối đa 4000 key mới nhất.
+fn load_dedup(path: &Path) -> Vec<(String, u64)> {
+    let data = match std::fs::read(path) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let entries: Vec<Value> = serde_json::from_slice(&data).unwrap_or_default();
+    let now_ms = (crate::auth::now() * 1000.0) as u64;
+    let mut out: Vec<(String, u64)> = entries
+        .into_iter()
+        .filter_map(|e| {
+            let key = e["key"].as_str()?.to_owned();
+            let saved_at = e["saved_at"].as_u64()?;
+            if key.is_empty() || now_ms.saturating_sub(saved_at) >= DEDUP_TTL_MS {
+                None
+            } else {
+                Some((key, saved_at))
+            }
+        })
+        .collect();
+    out.sort_by_key(|(_, at)| *at);
+    let skip = out.len().saturating_sub(DEDUP_MAX);
+    out.drain(..skip);
+    out
+}
+
 /// Ngủ `delay`; trả false nếu cuộc gọi kết thúc trước (bên gửi huỷ bị thả hoặc phát tín hiệu) ⇒ bộ hẹn phải thoát ngay.
 async fn sleep_or_cancelled(delay: Duration, mut cancel: tokio::sync::watch::Receiver<()>) -> bool {
     tokio::select! {
@@ -75,6 +106,7 @@ pub struct CallService {
     offers: Mutex<HashMap<u32, IncomingOffer>>,
     incoming_raw:Mutex<HashMap<u32,Value>>,
     event_dedup: Mutex<EventDedup>,
+    dedup_path: PathBuf,
     batch_gate:Mutex<()>,
     answer_gate: AsyncMutex<()>,
     answering: Mutex<HashSet<u32>>,
@@ -156,8 +188,18 @@ impl CallService {
     }
 
     pub fn new_with_trace(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>, dir: &Path, trace: Arc<CallTrace>) -> Arc<Self> {
+        // P1-9: nạp lại key dedup đã lưu để event phát lại trong 120 s vẫn bị drop sau khởi động lại.
+        let dedup_path = dir.join("call_event_dedup.json");
+        let mut dedup = EventDedup::default();
+        let now = Instant::now();
+        let now_ms = (crate::auth::now() * 1000.0) as u64;
+        for (key, saved_at) in load_dedup(&dedup_path) {
+            let elapsed = now_ms.saturating_sub(saved_at);
+            let at = now.checked_sub(Duration::from_millis(elapsed)).unwrap_or(now);
+            dedup.seen.insert(key, (at, "persisted".to_owned()));
+        }
         Arc::new(Self { own: chat.own(), chat, hooks, events, store: Arc::new(CallStore::default()),
-            offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()),
+            offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(dedup),dedup_path,batch_gate:Mutex::new(()),
             answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()), media,
             min_ring:env_seconds("ZALO_PC_INCOMING_MIN_RING_SECONDS",3.0,15.0),connect_wait:env_seconds("ZALO_PC_INCOMING_CONNECT_WAIT",3.0,30.0),
             select_timeout:env_seconds("ZALO_PC_RELAY_SELECT_TIMEOUT",5.0,30.0),ring_timeout:Duration::from_secs(super::RING_TIMEOUT_SECONDS),
@@ -218,7 +260,7 @@ impl CallService {
     pub fn with_min_ring(self: &Arc<Self>, duration: Duration) -> Arc<Self> {
         Arc::new(Self { own: self.own.clone(), chat: self.chat.clone(), hooks: self.hooks.clone(), events: self.events.clone(),
             store: self.store.clone(), offers: Mutex::new(self.offers.lock().unwrap().clone()),incoming_raw:Mutex::new(self.incoming_raw.lock().unwrap().clone()),
-            event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()),
+            event_dedup: Mutex::new(EventDedup::default()),dedup_path:self.dedup_path.clone(),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()),
             media: self.media.clone(), min_ring: duration,connect_wait:Duration::ZERO,select_timeout:self.select_timeout,ring_timeout:self.ring_timeout,
             incoming_ring_timeout:self.incoming_ring_timeout,
             answer_order:self.answer_order,answer_retry:self.answer_retry,early_p2p:self.early_p2p,
@@ -527,6 +569,15 @@ impl CallService {
             }
         }
         dedup.seen.insert(key, (Instant::now(), via.to_owned()));
+        // P1-9: lưu bền ngay khi chèn key mới (ghi nguyên tử như CallTrace/AnswerModes;
+        // lỗi ghi chỉ bỏ qua — dedup trong bộ nhớ vẫn chạy, chỉ mất khả năng sống qua restart).
+        let now_ms = (crate::auth::now() * 1000.0) as u64;
+        let entries: Vec<Value> = dedup
+            .seen
+            .iter()
+            .map(|(k, (at, _))| json!({"key": k, "saved_at": now_ms.saturating_sub(at.elapsed().as_millis() as u64)}))
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec(&entries) { let _ = crate::storage::write_private_atomic(&self.dedup_path, &bytes); }
         None
     }
 

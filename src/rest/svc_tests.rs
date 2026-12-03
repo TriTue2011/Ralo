@@ -12,7 +12,7 @@ async fn catalog_auth_unknown_deferred_validation_and_wire_methods(){
         assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,400,"{action}");
     }
     assert!(state.calls.lock().unwrap().is_empty());
-    let all:Vec<_>=include_str!("svc_actions.txt").split_whitespace().collect();assert_eq!(all.len(),327);
+    let all:Vec<_>=include_str!("svc_actions.txt").split_whitespace().collect();assert_eq!(all.len(),328);
     for (action,input,path) in [("get_auto_delete_chat",json!({}),"/api/conv/autodelete/getConvers")]{
         // Máy chủ giả (send_tests::fake) tự trả getConvers mà KHÔNG ghi vào calls — vì mọi lượt gửi giờ tra ttl «tin tự xoá» của hội thoại
         // qua đường này. Kiểm bằng kết quả: lấy đúng dữ liệu máy giả trả cho `path` ({"convers":[]}).
@@ -1301,5 +1301,34 @@ async fn new_account_pin_biz_and_scan_url_services_validation() {
         assert_eq!(method, "POST");
         assert_eq!(path, "/api/message/scanurl");
         assert_eq!(body, &json!({"url": "https://example.com/path?a=1"}));
+    }
+}
+
+/// RALO-TRIEN-KHAI-1-4 (P1-7): invite/v2 của Zalo PC — nhiều thành viên (kèm loại) vào MỘT nhóm
+/// (POST /api/group/invite/v2, cmd 12444); khác invite/multi (MỘT thành viên vào NHIỀU nhóm, cmd 12605).
+#[tokio::test]
+async fn invite_members_v2_sends_exact_pc_params() {
+    let (app, _root, _fake, state, cookie) = setup().await;
+    let res = send(&app, "POST", "/api/svc/invite_members_v2", &cookie, r#"{"groupId":"g123","members":["u1","u2"],"memberTypes":[0,0]}"#).await;
+    assert_eq!(res.0, 200, "invite_members_v2: {}", res.2);
+    {
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/group/invite/v2");
+        assert_eq!(body["grid"], "123");
+        assert_eq!(body["members"], json!(["u1", "u2"]));
+        assert_eq!(body["memberTypes"], json!([0, 0]));
+        assert_eq!(body["imei"], "fake-device");
+        assert_eq!(body["clientLang"], "vi");
+    }
+    // Không kèm memberTypes vẫn gửi được (optional).
+    let res = send(&app, "POST", "/api/svc/invite_members_v2", &cookie, r#"{"groupId":"g123","members":["u1"]}"#).await;
+    assert_eq!(res.0, 200, "invite_members_v2 không memberTypes: {}", res.2);
+    {
+        let calls = state.calls.lock().unwrap();
+        let (_, _, body) = calls.last().unwrap();
+        assert_eq!(body["grid"], "123");
+        assert!(body.get("memberTypes").is_none());
     }
 }

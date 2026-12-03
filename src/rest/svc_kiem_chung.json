@@ -411,6 +411,7 @@
   "get_user_by_phone": "chua_kiem_chung",
   "get_user_info": "chua_kiem_chung",
   "hold_voice_call": "moi_lam",
+  "invite_members_v2": "moi_lam",
   "invite_user_to_groups": "co_tac_dung_chua_kiem",
   "join_group": "co_tac_dung_chua_kiem",
   "join_group_call": "moi_lam",
