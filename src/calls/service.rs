@@ -1448,6 +1448,14 @@ impl CallService {
         }
         let mut offer = self.offers.lock().unwrap().get(&call_id).cloned().ok_or(CallServiceError::Business("no_incoming_call"))?;
         if let Some(codec)=body["codec"].as_str().filter(|s|!s.is_empty()){offer.codec=codec.into();}
+        let negotiated_codec = match super::relay::negotiate_codec(&offer.codec) {
+            Ok(codec) => codec,
+            Err(reason) => {
+                self.trace.note(call_id, "codec_negotiated", &format!("ok=false reason={reason}"));
+                self.trace.note(call_id, "error", &format!("from=codec_negotiate reason={reason}"));
+                return Err(CallServiceError::Unsupported(reason));
+            }
+        };
         if !offer.ringring_sent {
             let rr = self.chat.voicecall("ringring",json!({"callerId":offer.caller_id,"callId":call_id,"status":0,"imei":self.chat.device()})).await;
             match rr {
@@ -1589,7 +1597,6 @@ impl CallService {
             "codec":codec,"rtcpAddress":relay.rtcp_address,"rtpAddress":relay.rtp_address,
             "session_id":relay.session_id,"extendData":extend,"subCommand":3});
         let experimental_body=|relay:&RelayInfo| {
-            let codec=super::relay::negotiate_codec(&offer.codec);
             let mut extend=super::relay::native_extend_with(relay,target.call_type=="video",true,&raw,&super::relay::ExtendOptions::from_env());
             if self.early_p2p {
                 let hosts=super::p2p::hosts();
@@ -1599,7 +1606,7 @@ impl CallService {
                     extend=data.to_string();
                 }
             }
-            make_body(relay,&codec,extend)
+            make_body(relay,&negotiated_codec,extend)
         };
         let mut early_response=None;
         let mut media_guard = AnswerMediaGuard { service: self, call_id, armed: false };
@@ -1852,7 +1859,6 @@ impl CallService {
                 _=>start_transport(&mut relay,&mut role)?,
             }
         }
-        let codec=super::relay::negotiate_codec(&offer.codec);
         let early=mode.early&&has_event_relay;
         // P0-3: cong tac A/B doc tu bien moi truong, chi o lop bien (answer_with); mac dinh tat.
         let mut extend=super::relay::native_extend_with(&relay,target.call_type=="video",early,&raw,&super::relay::ExtendOptions::from_env());
@@ -1869,7 +1875,7 @@ impl CallService {
         }
         let response = match early_response {
             Some(response)=>response,
-            None=>self.experimental_answer(call_id, role, early, experiment, &relay.rtp_address, &relay.rtcp_address, relay.session_id.len(), make_body(&relay,&codec,extend)).await,
+            None=>self.experimental_answer(call_id, role, early, experiment, &relay.rtp_address, &relay.rtcp_address, relay.session_id.len(), make_body(&relay,&negotiated_codec,extend)).await,
         };
         // Release on every HTTP result, including errors; Init/ping remain independent.
         if let Some(media)=&self.media {

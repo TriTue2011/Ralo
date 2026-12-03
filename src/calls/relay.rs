@@ -235,19 +235,21 @@ pub fn parse_codec_tuple(entry: &Value) -> Option<CodecTuple> {
     Some(CodecTuple { payload: payload as u32, frm_ptime: frm_ptime as u32, dynamic_fptime: entry["dynamicFptime"].as_u64().unwrap_or(0) as u32 })
 }
 
-/// Chọn codec trả lời từ codec offered: giữ entry offered khớp tuple worker hỗ trợ,
-/// còn lại (kể cả không parse được) trả về tuple chuẩn. Không bao giờ trả codec worker không hỗ trợ.
-pub fn negotiate_codec(offered: &str) -> String {
-    let parsed: Value = serde_json::from_str(offered).unwrap_or(Value::Null);
-    if let Some(entries) = parsed.as_array() {
-        for entry in entries {
-            if let Some(tuple) = parse_codec_tuple(entry) {
-                return format!("[{{\"dynamicFptime\":{},\"frmPtime\":{},\"name\":\"opus/16000/1\",\"payload\":{}}}]",
-                    tuple.dynamic_fptime, tuple.frm_ptime, tuple.payload);
-            }
+/// Chọn codec trả lời từ codec offered: giữ entry offered khớp tuple worker hỗ trợ
+/// (Opus/16kHz/mono/PT112/20ms). Nếu JSON hỏng, không phải mảng, hoặc giao tập rỗng
+/// thì trả `Err("unsupported_codec")` — không tự chèn codec ngoài offer.
+pub fn negotiate_codec(offered: &str) -> Result<String, &'static str> {
+    let parsed: Value = serde_json::from_str(offered).map_err(|_| "unsupported_codec")?;
+    let entries = parsed.as_array().ok_or("unsupported_codec")?;
+    for entry in entries {
+        if let Some(tuple) = parse_codec_tuple(entry) {
+            return Ok(format!(
+                "[{{\"dynamicFptime\":{},\"frmPtime\":{},\"name\":\"opus/16000/1\",\"payload\":{}}}]",
+                tuple.dynamic_fptime, tuple.frm_ptime, tuple.payload
+            ));
         }
     }
-    SUPPORTED_CODEC_JSON.to_string()
+    Err("unsupported_codec")
 }
 
 /// Thương lượng `srtpMode` cho answer: offer 0 thì luôn 0 (worker và answer cùng 0);
@@ -444,24 +446,41 @@ mod tests {
     }
 
     #[test]
-    fn p0_negotiate_codec_keeps_supported_offered_tuple_and_falls_back_otherwise() {
-        // P0-4: chi nhan tuple offered ma worker ho tro (Opus/16k/mono/PT112/20ms).
+    fn p0_negotiate_codec_keeps_supported_offered_tuple_and_rejects_unsupported() {
+        // M10 + P0-4: chi nhan tuple offered ma worker ho tro (Opus/16k/mono/PT112/20ms);
+        // giao tap rong / JSON hong / khong phai mang phai tra Err("unsupported_codec").
         let offered = r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
-        let kept: Value = serde_json::from_str(&negotiate_codec(offered)).unwrap();
+        let kept: Value = serde_json::from_str(&negotiate_codec(offered).unwrap()).unwrap();
         let entry = kept.as_array().unwrap().first().unwrap();
         assert_eq!(entry["name"], "opus/16000/1");
         assert_eq!(entry["payload"], 112);
         assert_eq!(entry["frmPtime"], 20);
         assert_eq!(entry["dynamicFptime"], 1);
-        for bad in ["", "[]", r#"[{"name":"pcma/8000/1","payload":8}]"#,
+
+        let multi = r#"[{"name":"pcma/8000/1","payload":8},{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+        let selected: Value = serde_json::from_str(&negotiate_codec(multi).unwrap()).unwrap();
+        let selected_entry = selected.as_array().unwrap().first().unwrap();
+        assert_eq!(selected_entry["name"], "opus/16000/1");
+        assert_eq!(selected_entry["payload"], 112);
+        assert_eq!(selected_entry["frmPtime"], 20);
+        assert_eq!(selected_entry["dynamicFptime"], 0);
+
+        for bad in [
+            r#"[{"name":"pcma/8000/1","payload":8}]"#,
             r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/48000/2","payload":112}]"#,
-            r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":113}]"#] {
-            let fallback: Value = serde_json::from_str(&negotiate_codec(bad)).unwrap();
-            let entry = fallback.as_array().unwrap().first().unwrap();
-            assert_eq!(entry["name"], "opus/16000/1", "offered={bad}");
-            assert_eq!(entry["payload"], 112, "offered={bad}");
-            assert_eq!(entry["frmPtime"], 20, "offered={bad}");
-            assert_eq!(entry["dynamicFptime"], 0, "offered={bad}");
+            r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":113}]"#,
+            r#"[{"dynamicFptime":0,"frmPtime":40,"name":"opus/16000/1","payload":112}]"#,
+            r#"[{"dynamicFptime":0,"name":"opus/16000/1","payload":112}]"#,
+            r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1"}]"#,
+            r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1/extra","payload":112}]"#,
+            "",
+            "[]",
+            "{broken",
+            "{}",
+            "null",
+            "[123]",
+        ] {
+            assert_eq!(negotiate_codec(bad), Err("unsupported_codec"), "offered={bad}");
         }
     }
 

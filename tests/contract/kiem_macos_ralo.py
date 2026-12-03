@@ -12,13 +12,16 @@ Kiểm thử:
 
 import re
 import struct
+import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PLIST = ROOT / "deploy" / "macos" / "Info.plist"
 ICNS = ROOT / "deploy" / "macos" / "AppIcon.icns"
 PNG = ROOT / "deploy" / "macos" / "AppIcon.png"
+GATEKEEPER_DOC = ROOT / "deploy" / "macos" / "GATEKEEPER.md"
 MACOS_WF = ROOT / ".github" / "workflows" / "macos.yml"
 MACOS_APP = ROOT / "src" / "bin" / "macos_app.rs"
 
@@ -200,7 +203,255 @@ def check_mutation_guard() -> None:
     detected2 = "zalo" in m2.group(1).lower()
     assert detected2, "Guard: hàm kiểm không phát hiện đột biến CFBundleIdentifier"
 
-    print("  [OK] Mutation guard: trả tên cũ → test sẽ đỏ ✓")
+    # P3-3 mutation guards: gate ký số/công chứng macOS
+    wf_text = MACOS_WF.read_text(encoding="utf-8")
+    p33_mutations = [
+        ("bỏ allow_unsigned:", wf_text.replace("allow_unsigned:", "allow_dev_unsigned:")),
+        ("ALLOW_UNSIGNED: -> ALLOW UNSIGNED:", wf_text.replace("ALLOW_UNSIGNED:", "ALLOW UNSIGNED:")),
+        ("bỏ Thiếu secrets ký số", wf_text.replace("Thiếu secrets ký số", "Bỏ qua secrets ký số")),
+        ("bỏ Thiếu secrets công chứng", wf_text.replace("Thiếu secrets công chứng", "Bỏ qua secrets công chứng")),
+        ("bỏ hậu tố -unsigned", wf_text.replace("-unsigned", "")),
+    ]
+    for label, mutated_wf in p33_mutations:
+        try:
+            check_signing_gate(wf_text=mutated_wf)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"Guard P3-3 ({label}): check_signing_gate không phát hiện đột biến")
+
+    print("  [OK] Mutation guard: trả tên cũ hoặc hỏng gate P3-3 → test sẽ đỏ ✓")
+
+
+# ---------------------------------------------------------------------------
+# Kiểm P3-3: Gate ký số / công chứng macOS + allow_unsigned + GATEKEEPER.md
+# ---------------------------------------------------------------------------
+
+REQUIRED_SIGNING_SECRETS = (
+    "APPLE_SIGNING_IDENTITY",
+    "APPLE_CERTIFICATE_P12",
+    "APPLE_CERTIFICATE_PASSWORD",
+)
+REQUIRED_NOTARY_SECRETS = (
+    "APPLE_NOTARY_APPLE_ID",
+    "APPLE_NOTARY_TEAM_ID",
+    "APPLE_NOTARY_PASSWORD",
+)
+
+
+def extract_signing_gate_script(wf_text: str | None = None) -> str:
+    text = MACOS_WF.read_text(encoding="utf-8") if wf_text is None else wf_text
+    m = re.search(
+        r"# BEGIN_MACOS_SIGNING_GATE\n([\s\S]*?)# END_MACOS_SIGNING_GATE",
+        text,
+    )
+    assert m, "macos.yml: thiếu cặp mốc # BEGIN_MACOS_SIGNING_GATE .. # END_MACOS_SIGNING_GATE"
+    body = textwrap.dedent(m.group(1)).strip()
+    assert body, "macos.yml: khối BEGIN_MACOS_SIGNING_GATE rỗng"
+    return (
+        body
+        + '\necho "MACOS_SIGNING_GATE_OK=1 HAVE_SIGNING=${HAVE_SIGNING} HAVE_NOTARY=${HAVE_NOTARY} ALLOW_UNSIGNED=${ALLOW_UNSIGNED:-false}"\n'
+    )
+
+
+def run_signing_gate_case(
+    gate_script: str,
+    env_overrides: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    clean_env = {"PATH": "/usr/bin:/bin:/usr/local/bin"}
+    clean_env.update(env_overrides)
+    return subprocess.run(
+        ["/bin/bash", "-euo", "pipefail", "-c", gate_script],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def run_signing_gate_matrix(wf_text: str | None = None) -> None:
+    gate_script = extract_signing_gate_script(wf_text)
+    full_signing = {
+        "APPLE_SIGNING_IDENTITY": "fake-identity",
+        "APPLE_CERTIFICATE_P12": "fake-p12",
+        "APPLE_CERTIFICATE_PASSWORD": "fake-cert-password",
+    }
+    full_notary = {
+        "APPLE_NOTARY_APPLE_ID": "fake-apple-id",
+        "APPLE_NOTARY_TEAM_ID": "fake-team-id",
+        "APPLE_NOTARY_PASSWORD": "fake-notary-password",
+    }
+
+    cases = [
+        ("1. false + 0 secrets", {"ALLOW_UNSIGNED": "false"}, 1, ["Thiếu secrets ký số"]),
+        (
+            "2. false + partial signing (missing password)",
+            {
+                "ALLOW_UNSIGNED": "false",
+                "APPLE_SIGNING_IDENTITY": "fake-identity",
+                "APPLE_CERTIFICATE_P12": "fake-p12",
+            },
+            1,
+            ["Thiếu secrets ký số"],
+        ),
+        (
+            "3. false + full signing + 0 notary",
+            {"ALLOW_UNSIGNED": "false", **full_signing},
+            1,
+            ["Thiếu secrets công chứng"],
+        ),
+        (
+            "4. false + full signing + partial notary",
+            {
+                "ALLOW_UNSIGNED": "false",
+                **full_signing,
+                "APPLE_NOTARY_APPLE_ID": "fake-apple-id",
+                "APPLE_NOTARY_TEAM_ID": "fake-team-id",
+            },
+            1,
+            ["Thiếu secrets công chứng"],
+        ),
+        (
+            "5. false + all 6 secrets",
+            {"ALLOW_UNSIGNED": "false", **full_signing, **full_notary},
+            0,
+            ["HAVE_SIGNING=1", "HAVE_NOTARY=1"],
+        ),
+        (
+            "6. true + 0 secrets",
+            {"ALLOW_UNSIGNED": "true"},
+            0,
+            ["HAVE_SIGNING=0", "HAVE_NOTARY=0"],
+        ),
+        (
+            "7. true + full signing + 0 notary",
+            {"ALLOW_UNSIGNED": "true", **full_signing},
+            0,
+            ["HAVE_SIGNING=1", "HAVE_NOTARY=0"],
+        ),
+        (
+            "8. true + all 6 secrets",
+            {"ALLOW_UNSIGNED": "true", **full_signing, **full_notary},
+            0,
+            ["HAVE_SIGNING=1", "HAVE_NOTARY=1"],
+        ),
+    ]
+
+    for label, env_map, expected_rc, expected_tokens in cases:
+        res = run_signing_gate_case(gate_script, env_map)
+        combined = res.stdout + "\n" + res.stderr
+        assert res.returncode == expected_rc, (
+            f"Matrix case {label}: mong đợi rc={expected_rc}, thực tế rc={res.returncode}\n{combined}"
+        )
+        for token in expected_tokens:
+            assert token in combined, (
+                f"Matrix case {label}: thiếu '{token}' trong output:\n{combined}"
+            )
+
+
+def check_signing_gate(
+    wf_text: str | None = None,
+    gatekeeper_text: str | None = None,
+) -> None:
+    text = MACOS_WF.read_text(encoding="utf-8") if wf_text is None else wf_text
+
+    # 1. allow_unsigned khai báo ở CẢ workflow_call và workflow_dispatch
+    m_call = re.search(
+        r"workflow_call:\s*\n([\s\S]*?)\n\s*workflow_dispatch:",
+        text,
+    )
+    assert m_call, "macos.yml: thiếu khối workflow_call trước workflow_dispatch"
+    m_disp = re.search(
+        r"workflow_dispatch:\s*\n([\s\S]*?)\npermissions:",
+        text,
+    )
+    assert m_disp, "macos.yml: thiếu khối workflow_dispatch trước permissions"
+
+    for section_name, section_body in (
+        ("workflow_call", m_call.group(1)),
+        ("workflow_dispatch", m_disp.group(1)),
+    ):
+        assert re.search(
+            r"^\s+allow_unsigned:\s*[\s\S]*?type:\s*boolean\s*[\s\S]*?default:\s*false\b",
+            section_body,
+            re.M,
+        ), f"macos.yml: {section_name}.inputs thiếu allow_unsigned (type: boolean, default: false)"
+
+    # 2. Exact ALLOW_UNSIGNED env var ở meta, gate step và packaging step; cấm typo 'ALLOW UNSIGNED'
+    assert "ALLOW UNSIGNED" not in text, (
+        "macos.yml: phát hiện typo 'ALLOW UNSIGNED' (thiếu dấu gạch dưới)"
+    )
+    allow_env_matches = re.findall(
+        r"ALLOW_UNSIGNED:\s*\$\{\{\s*inputs\.allow_unsigned\b",
+        text,
+    )
+    assert len(allow_env_matches) >= 3, (
+        f"macos.yml: ALLOW_UNSIGNED: ${{{{ inputs.allow_unsigned ... }}}} phải xuất hiện ở cả 3 step "
+        f"(meta, gate, đóng gói), mới có {len(allow_env_matches)}"
+    )
+
+    # 3. Đủ cả 6 Apple secrets và cả 2 fail-fast guard đọc ${ALLOW_UNSIGNED:-false}
+    for secret in REQUIRED_SIGNING_SECRETS + REQUIRED_NOTARY_SECRETS:
+        assert secret in text, f"macos.yml: thiếu kiểm tra secret {secret}"
+    assert "Thiếu secrets ký số" in text, "macos.yml: thiếu thông báo lỗi Thiếu secrets ký số"
+    assert "Thiếu secrets công chứng" in text, "macos.yml: thiếu thông báo lỗi Thiếu secrets công chứng"
+    assert "${ALLOW_UNSIGNED:-false}" in text, "macos.yml: thiếu kiểm tra ${ALLOW_UNSIGNED:-false}"
+
+    # 4. Tên artifact & upload path hỗ trợ -unsigned khi allow_unsigned=true
+    assert "artifact_name=ralo-${VER}-macos-universal-unsigned" in text, (
+        "macos.yml: thiếu artifact_name hậu tố -unsigned khi allow_unsigned=true"
+    )
+    assert 'NAME="ralo-${VER}-macos-universal-unsigned"' in text, (
+        "macos.yml: thiếu NAME hậu tố -unsigned trong bước đóng gói"
+    )
+    for ext in ("tar.gz", "dmg", "sha256"):
+        assert f"dist/ralo-*-macos-universal-unsigned.{ext}" in text, (
+            f"macos.yml: upload-artifact thiếu dist/ralo-*-macos-universal-unsigned.{ext}"
+        )
+
+    # 5. GATEKEEPER.md chỉ đóng gói vào $STAGE và $DMG_SRC khi thiếu ký số hoặc công chứng
+    m_gk = re.search(
+        r'if \[ "\$HAVE_SIGNING" = "0" \] \|\| \[ "\$HAVE_NOTARY" = "0" \]; then\s*\n'
+        r'\s*cp deploy/macos/GATEKEEPER\.md "\$STAGE/GATEKEEPER\.md"\s*\n'
+        r'\s*fi',
+        text,
+    )
+    assert m_gk, (
+        "macos.yml: GATEKEEPER.md phải được chép vào $STAGE/GATEKEEPER.md chỉ khi HAVE_SIGNING=0 hoặc HAVE_NOTARY=0"
+    )
+    m_gk_dmg = re.search(
+        r'if \[ "\$HAVE_SIGNING" = "0" \] \|\| \[ "\$HAVE_NOTARY" = "0" \]; then\s*\n'
+        r'\s*cp deploy/macos/GATEKEEPER\.md "\$DMG_SRC/GATEKEEPER\.md"\s*\n'
+        r'\s*fi',
+        text,
+    )
+    assert m_gk_dmg, (
+        "macos.yml: GATEKEEPER.md phải được chép vào $DMG_SRC/GATEKEEPER.md chỉ khi HAVE_SIGNING=0 hoặc HAVE_NOTARY=0"
+    )
+
+    # 6. Bảo toàn notarytool + stapler
+    assert "xcrun notarytool submit" in text, "macos.yml: thiếu xcrun notarytool submit"
+    assert "xcrun stapler staple" in text, "macos.yml: thiếu xcrun stapler staple"
+
+    # 7. Kiểm file deploy/macos/GATEKEEPER.md
+    if gatekeeper_text is None:
+        assert GATEKEEPER_DOC.is_file(), f"Thiếu file {GATEKEEPER_DOC}"
+        gk = GATEKEEPER_DOC.read_text(encoding="utf-8")
+    else:
+        gk = gatekeeper_text
+    for required_term in (
+        "Gatekeeper",
+        "Chuột phải",
+        "xattr -d com.apple.quarantine",
+        "spctl --assess",
+        "codesign --verify",
+    ):
+        assert required_term in gk, f"deploy/macos/GATEKEEPER.md: thiếu nội dung '{required_term}'"
+
+    # 8. Ma trận 8 ca bash thực thi khối gate
+    run_signing_gate_matrix(text)
+
+    print("  [OK] P3-3 signing/notary gate: allow_unsigned, 6 secrets, 8-case bash matrix, -unsigned, GATEKEEPER.md")
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +764,7 @@ def main() -> int:
         ("AppIcon.icns", check_icns),
         ("AppIcon.png", check_png),
         ("macos.yml workflow", check_macos_workflow),
+        ("P3-3 macOS signing/notary gate", check_signing_gate),
         ("Mutation guard", check_mutation_guard),
         ("P3-2 permission handler", check_permission_handler),
         ("P3-4 single-instance/menu/tray", check_single_instance_menu_tray),

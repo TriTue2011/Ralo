@@ -6,14 +6,22 @@ chứa 'macos' hoặc 'ralo' để `-k "macos or ralo"` có thể lọc được
 
 import re
 import struct
+import sys
 from pathlib import Path
 
 import pytest
+
+CONTRACT_DIR = Path(__file__).resolve().parent
+if str(CONTRACT_DIR) not in sys.path:
+    sys.path.insert(0, str(CONTRACT_DIR))
+
+import kiem_macos_ralo  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PLIST = ROOT / "deploy" / "macos" / "Info.plist"
 ICNS = ROOT / "deploy" / "macos" / "AppIcon.icns"
 PNG = ROOT / "deploy" / "macos" / "AppIcon.png"
+GATEKEEPER_DOC = ROOT / "deploy" / "macos" / "GATEKEEPER.md"
 MACOS_WF = ROOT / ".github" / "workflows" / "macos.yml"
 
 
@@ -221,3 +229,47 @@ def test_macos_workflow_no_zalo_upload_path():
     assert 'dist/zalo-rs-*-macos-universal.tar.gz' not in text, (
         "macos.yml: upload path vẫn còn 'zalo-rs-*-macos-universal'"
     )
+
+
+# ---------------------------------------------------------------------------
+# P3-3: Gate ký số / công chứng macOS + allow_unsigned + GATEKEEPER.md
+# ---------------------------------------------------------------------------
+
+def test_macos_signing_gate_contract():
+    kiem_macos_ralo.check_signing_gate()
+
+
+def test_macos_signing_gate_bash_secrets_matrix():
+    kiem_macos_ralo.run_signing_gate_matrix()
+
+
+def test_ralo_gatekeeper_doc_content():
+    assert GATEKEEPER_DOC.is_file(), f"Thiếu {GATEKEEPER_DOC}"
+    gk = GATEKEEPER_DOC.read_text(encoding="utf-8")
+    for token in (
+        "Gatekeeper",
+        "Chuột phải",
+        "xattr -d com.apple.quarantine",
+        "spctl --assess",
+        "codesign --verify",
+        "-unsigned",
+    ):
+        assert token in gk, f"GATEKEEPER.md thiếu '{token}'"
+
+
+@pytest.mark.parametrize(
+    "old_str,new_str",
+    [
+        ("allow_unsigned:", "allow_dev_unsigned:"),
+        ("ALLOW_UNSIGNED:", "ALLOW UNSIGNED:"),
+        ("Thiếu secrets ký số", "Bỏ qua secrets ký số"),
+        ("Thiếu secrets công chứng", "Bỏ qua secrets công chứng"),
+        ("-unsigned", ""),
+    ],
+)
+def test_macos_signing_gate_mutation_guards(old_str, new_str):
+    wf_text = MACOS_WF.read_text(encoding="utf-8")
+    mutated = wf_text.replace(old_str, new_str)
+    assert mutated != wf_text, f"Đột biến không thay đổi workflow cho '{old_str}'"
+    with pytest.raises(AssertionError):
+        kiem_macos_ralo.check_signing_gate(wf_text=mutated)
