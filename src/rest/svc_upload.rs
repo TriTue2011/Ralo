@@ -5,6 +5,7 @@ use super::unavailable;
 use super::super::{
     attachment::{self, MAX_PHOTO, Part},
     send::{bad, upstream},
+    upload_policy,
 };
 use crate::{
     receive::Receive,
@@ -21,10 +22,6 @@ const BLOCKED_SOURCE_KEYS: &[&str] = &[
     "fileUrl",
     "source_url",
     "sourceUrl",
-];
-
-const BLOCKED_EXEC_EXTS: &[&str] = &[
-    "exe", "bat", "cmd", "msi", "scr", "com", "vbs", "pif", "cpl",
 ];
 
 const MAX_AVATAR_BYTES: usize = 10 * 1024 * 1024;
@@ -61,29 +58,10 @@ fn validate_image_part(part: &Part, max_bytes: usize) -> Result<(&'static str, &
         Some("webp") => "webp",
         _ => return Err(bad("file khong phai anh that (JPEG/PNG/WebP)")),
     };
-    if part.mime.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(bad("mime_anh_khong_hop_le"));
-    }
-    let declared = part
-        .mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if !matches!(
-        declared.as_str(),
-        "" | "application/octet-stream" | "image/jpeg" | "image/jpg" | "image/png" | "image/webp"
-    ) {
-        return Err(bad("mime_anh_khong_hop_le"));
-    }
-    let canonical_mime = match ext {
-        "jpg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        _ => unreachable!(),
-    };
-    Ok((ext, canonical_mime))
+    // MIME khai báo kiểm chung với đường sendfile (upload_policy); ảnh thật
+    // vẫn phải qua magic bytes ở trên.
+    upload_policy::validate_image_mime(&part.mime).map_err(bad)?;
+    Ok((ext, upload_policy::canonical_image_mime(ext)))
 }
 
 fn parse_optional_dim(fields: &HashMap<String, String>, key: &str) -> Result<Option<u32>, Response> {
@@ -170,17 +148,13 @@ pub(super) async fn run(receive: &Receive, action: &str, request: Request) -> Re
                 .map_err(upstream)
         }
         "upload_attachment" => {
-            let ext = clean_name
-                .rsplit_once('.')
-                .map(|(_, s)| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            if BLOCKED_EXEC_EXTS.contains(&ext.as_str()) {
-                return Err(bad("dinh_dang_tep_bi_chan"));
-            }
+            let ext = upload_policy::extension_of(&clean_name);
             if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
                 validate_image_part(file, MAX_PHOTO)?;
-            } else if file.mime.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                return Err(bad("mime_khong_hop_le"));
+            } else {
+                // Chặn đuôi thực thi + MIME lạ: cùng một kiểm tra với đường
+                // sendfile (upload_policy::validate_file_part).
+                upload_policy::validate_file_part(&clean_name, &file.mime).map_err(bad)?;
             }
             let thread_id = field_non_empty(&attachment.fields, "thread_id")
                 .or_else(|| field_non_empty(&attachment.fields, "threadId"))

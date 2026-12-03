@@ -1,4 +1,9 @@
 //! Multipart có giới hạn cho hợp đồng HA (tệp và trường chữ).
+//!
+//! Các trần dưới đây là trần tài nguyên Ralo, không phải trần Zalo:
+//! bảng nguồn từng giới hạn, danh sách đuôi chặn và kiểm tra MIME dùng chung
+//! cho cả hai đường gửi nằm ở `super::upload_policy` (phiếu
+//! RALO-TRIEN-KHAI-1-B5).
 use std::collections::HashMap;
 use axum::{body::to_bytes,extract::Request,http::header,response::Response};
 use super::send::bad;
