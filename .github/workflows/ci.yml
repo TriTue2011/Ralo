@@ -64,3 +64,6 @@ jobs:
 
       - name: "Kiểm pull ẩn danh image loader (docker giả)"
         run: bash tests/contract/kiem_pull_an_danh.sh
+
+      - name: "Kiểm cây không còn tệp .pyc được đưa vào nhánh"
+        run: python3 tests/contract/kiem_khong_pyc.py
