@@ -3,10 +3,10 @@
 
 Tình huống: tải lần đầu → chạy; token hỏng → chạy bản đã lưu; chưa có bản + không token → thoát 1 nói rõ lý do;
 nhị phân không chạy được trên máy → từ chối; token KHÔNG bị gửi sang máy chủ tải chuyển hướng; bản ghim đã lưu → không gọi mạng;
-token không lộ ra nhật ký.
+token không lộ ra nhật ký; mất mạng → lý do «không kết nối được GitHub (mạng)», không phải mã 000000.
 Chạy: python3 tests/contract/kiem_loader.py  (mã 0 = đạt)
 """
-import http.server, io, json, os, subprocess, sys, tarfile, tempfile, threading
+import http.server, io, json, os, socket, subprocess, sys, tarfile, tempfile, threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LOADER = os.path.join(ROOT, "docker", "loader.sh")
@@ -64,6 +64,15 @@ def run(work, token=TOKEN, ref=""):
     return subprocess.run(["bash", LOADER, "serve"], env=env, capture_output=True, text=True, timeout=60)
 
 
+def run_mat_mang(work):
+    """Máy chủ API không nghe (cổng vừa đóng): curl lỗi kết nối. Token qua biến môi trường để ca này không phụ thuộc jq."""
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); dead = s.getsockname()[1]; s.close()
+    env = dict(os.environ, ZALO_GITHUB_REPO="o/r", ZALO_GITHUB_API="http://127.0.0.1:%d" % dead, ZALO_GITHUB_TOKEN=TOKEN,
+               ZALO_APP_REF="latest", ZALO_LOADER_DIR=os.path.join(work, "cache"), ZALO_LOADER_BIN=os.path.join(work, "bin"),
+               ZALO_PC_OPTIONS_FILE=os.path.join(work, "options.json"))
+    return subprocess.run(["bash", LOADER, "serve"], env=env, capture_output=True, text=True, timeout=60)
+
+
 ports = [0, 0]
 api, dl = serve("api", ports), serve("dl", ports)
 ports[0], ports[1] = api.server_address[1], dl.server_address[1]
@@ -97,6 +106,12 @@ with tempfile.TemporaryDirectory() as work:
     r = run(work)
     check("nhị phân không chạy được trên máy ⇒ từ chối, không lưu", r.returncode == 1 and "không chạy được" in r.stderr
           and not os.path.exists(os.path.join(work, "cache", "v0.2.1")), r.stderr)
+
+with tempfile.TemporaryDirectory() as work:
+    os.makedirs(os.path.join(work, "bin"))
+    r = run_mat_mang(work)
+    check("mất mạng + chưa có bản ⇒ thoát 1, nói rõ là lỗi mạng (không phải mã 000000)",
+          r.returncode == 1 and "không kết nối được GitHub (mạng)" in r.stderr and "000000" not in r.stderr, r.stderr)
 
 api.shutdown(); dl.shutdown()
 print("KẾT QUẢ: %d hỏng" % len(fails))

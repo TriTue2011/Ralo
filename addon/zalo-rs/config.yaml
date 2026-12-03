@@ -57,13 +57,13 @@ options:
   incoming_no_platform: false
   incoming_gcc_off: false
 schema:
-  # TOKEN GITHUB chỉ đọc kho zalo-rs (bắt buộc, tối thiểu 20 ký tự; để trống thì Supervisor KHÔNG cho khởi động).
+  # TOKEN GITHUB chỉ đọc kho Ralo (bắt buộc, tối thiểu 20 ký tự; để trống thì Supervisor KHÔNG cho khởi động).
   # Lần chạy đầu add-on dùng token để tải từ kho riêng (image loader công khai nhưng KHÔNG chứa mã).
   # Sau lần đầu, token hết hạn thì add-on VẪN CHẠY bằng bản đã lưu, chỉ không cập nhật được.
   github_token: "password(20,255)"
   # Thẻ phiên bản mã cần tải (vd v0.1.0). Để trống = đúng bản đóng gói theo add-on; «latest» = bản phát hành mới nhất.
   app_version: "str?"
-  # Bỏ trống cả hai cũng được: add-on tự sinh mật khẩu, giữ ở THONG-TIN-DANG-NHAP.txt và in ra Nhật ký mỗi lần khởi động.
+  # Bỏ trống cả hai cũng được: add-on tự sinh mật khẩu, lưu ở /data/state/THONG-TIN-DANG-NHAP.txt và chỉ in ra Nhật ký MỘT LẦN lúc sinh (đọc lại ở tệp đó).
   app_user: str?
   app_password: password?
   app_password_hash: password?

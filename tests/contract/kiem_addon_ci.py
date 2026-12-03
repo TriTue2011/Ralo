@@ -205,6 +205,59 @@ def check_workflows() -> list[Path]:
     return files
 
 
+def _triggers(data: dict) -> dict:
+    """PyYAML đọc khoá `on:` thành True (YAML 1.1), nên tra cả hai."""
+    on = data.get("on", data.get(True))
+    return on if isinstance(on, dict) else {}
+
+
+def check_release_gate() -> None:
+    """Phát hành (thẻ, Release, ảnh :latest, nhị phân) chỉ chạy SAU KHI ci.yml xanh trên đúng commit — không song song với CI."""
+    wf_dir = ROOT / ".github" / "workflows"
+    ci = read_yaml_checked(wf_dir / "ci.yml")
+    ci_name = ci.get("name")
+    assert isinstance(ci_name, str) and ci_name, "ci.yml thiếu name"
+
+    auto_text = (wf_dir / "auto-release.yml").read_text(encoding="utf-8")
+    auto = read_yaml_checked(wf_dir / "auto-release.yml")
+    trig = _triggers(auto)
+    assert set(trig) == {"workflow_run"}, f"auto-release.yml chỉ được kích hoạt bằng workflow_run (CI xanh), thấy {sorted(map(str, trig))}"
+    wr = trig["workflow_run"]
+    assert wr.get("workflows") == [ci_name], f"auto-release.yml phải chờ đúng workflow «{ci_name}» của ci.yml: {wr.get('workflows')}"
+    assert wr.get("types") == ["completed"], f"auto-release.yml phải chờ CI completed: {wr.get('types')}"
+    assert wr.get("branches") == ["main"], f"auto-release.yml chỉ theo CI của nhánh main: {wr.get('branches')}"
+    cond = str(auto["jobs"]["release"].get("if", ""))
+    assert "github.event.workflow_run.conclusion == 'success'" in cond, "auto-release.yml thiếu điều kiện CI conclusion == 'success'"
+    assert "github.event.workflow_run.event == 'push'" in cond, "auto-release.yml thiếu điều kiện CI do push (không phải pull_request)"
+    assert "github.event.head_commit" not in auto_text, "auto-release.yml dùng github.event.head_commit (không có ở workflow_run)"
+    assert "head_sha" in auto_text, "auto-release.yml phải so đầu main với commit CI đã kiểm (workflow_run.head_sha)"
+    steps = auto["jobs"]["release"]["steps"]
+    run_steps = [st for st in steps if "phat-hanh.py" in str(st.get("run", ""))]
+    assert run_steps and all("steps.khop.outputs.phat_hanh" in str(st.get("if", "")) for st in run_steps), (
+        "bước chạy deploy/phat-hanh.py phải có điều kiện steps.khop.outputs.phat_hanh (đầu main đúng commit CI đã kiểm)"
+    )
+
+    image = read_yaml_checked(wf_dir / "image.yml")
+    publish_if = str(image["jobs"]["publish"].get("if", ""))
+    assert "needs.verify.outputs.tag != ''" in publish_if, "image.yml: job publish (đẩy GHCR/Release) phải chỉ chạy khi có thẻ phát hành"
+    image_text = (wf_dir / "image.yml").read_text(encoding="utf-8")
+    assert "refs/heads/main" not in image_text, "image.yml: không được gắn :latest theo nhánh main (chỉ theo thẻ đã qua CI)"
+
+
+def check_repo_names() -> None:
+    """Chỉ hai kho TriTue2011 được nhắc: Ralo (kho mã, loader tải từ đây) và has-addons (kho add-on HA đọc). Tên cũ zalo-rs/zalo-rust sai."""
+    allowed = {"Ralo", "has-addons"}
+    loader_repo = re.search(r'ZALO_GITHUB_REPO:-TriTue2011/([A-Za-z0-9._-]+)\}', (ROOT / "docker" / "loader.sh").read_text(encoding="utf-8"))
+    assert loader_repo and loader_repo.group(1) == "Ralo", "docker/loader.sh không còn tải từ TriTue2011/Ralo"
+    targets = [ROOT / "README.md", ROOT / "repository.yaml", ROOT / "Dockerfile", ROOT / "Dockerfile.loader", ROOT / "docker" / "loader.sh"]
+    targets += [p for p in sorted((ROOT / "addon" / "zalo-rs").glob("*")) if p.suffix in (".md", ".yaml")]
+    targets += sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+    for path in targets:
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for name in re.findall(r"TriTue2011/([A-Za-z0-9._-]+)", line):
+                assert name.rstrip(".") in allowed, f"{path.relative_to(ROOT)}:{lineno} nhắc kho TriTue2011/{name} (chỉ được Ralo hoặc has-addons)"
+
+
 def check_no_internal_traces(targets: list[Path]) -> None:
     forbidden = [
         "".join(["172.", "16."]),
@@ -233,6 +286,8 @@ def main() -> int:
     check_root_readme(src_vars)
     check_dockerfile()
     wf_files = check_workflows()
+    check_release_gate()
+    check_repo_names()
 
     scan_targets = [
         ROOT / "Dockerfile",
