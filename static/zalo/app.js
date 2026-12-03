@@ -22,6 +22,8 @@ const ICONS = {
   grid_fill: '<rect class="fill" x="3.2" y="3.2" width="7.6" height="7.6" rx="2.1"/><rect class="fill" x="13.2" y="3.2" width="7.6" height="7.6" rx="2.1"/><rect class="fill" x="3.2" y="13.2" width="7.6" height="7.6" rx="2.1"/><rect class="fill" x="13.2" y="13.2" width="7.6" height="7.6" rx="2.1"/>',
   eye: '<path class="duo" d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   eye_fill: '<path class="fill" fill-rule="evenodd" d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z M8.4 12a3.6 3.6 0 1 0 7.2 0 3.6 3.6 0 1 0-7.2 0z"/><circle class="fill" cx="12" cy="12" r="1.9"/>',
+  feed: '<rect class="duo" x="3.5" y="4" width="17" height="16" rx="2.5"/><rect x="3.5" y="4" width="17" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M12 9.5h4.5M7.5 14h9M7.5 17.5h6"/>',
+  feed_fill: '<path class="fill" fill-rule="evenodd" d="M6 4h12a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 18 20H6a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 6 4z M8.5 8a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z M12 8.7a.8.8 0 0 0 0 1.6h4.5a.8.8 0 0 0 0-1.6H12z M7.5 13.2a.8.8 0 0 0 0 1.6h9a.8.8 0 0 0 0-1.6h-9z M7.5 16.7a.8.8 0 0 0 0 1.6h6a.8.8 0 0 0 0-1.6h-6z"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>',
   cog: '<path class="duo" d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   cog_fill: '<path class="fill" fill-rule="evenodd" d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z M8.8 12a3.2 3.2 0 1 0 6.4 0 3.2 3.2 0 1 0-6.4 0z"/>',
@@ -231,6 +233,7 @@ const S = {
   chatSvcOpen: false, chatSvcMode: "thread", chatSvcAction: null, chatSvcMsg: null, chatSvcQ: "", composerSvcAction: null,
   setSec: "account", pending: [], replyTo: null, mentions: [], recalled: new Set(), deleted: new Set(), removedThreads: new Set(), reacts: {}, sel: null, ringId: "",
   watchOpen: null, watchMsgs: {}, rec: null, qrT: null, qrClient: null, qrGen: 0, sound: true, me: { avatar: "" }, people: new Map(), profileUntil: new Map(),
+  feed: null, feedErr: "", feedLoading: false, feedFilter: "all", feedBlocked: new Set(),
   quickMsgs: null, quickMsgsUid: "", quickMsgsErr: "", qmIdx: 0,
   desktop: "", desktopDevs: null,
   send2meId: "", unpinnedLocal: new Set(), syncingCloud: false,
@@ -524,7 +527,7 @@ document.addEventListener("click", (e) => { if (popEl && !popEl.contains(e.targe
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePop(); });
 
 // ---- điều hướng ---------------------------------------------------------------------
-const WIDE = new Set(["watch", "services", "settings", "cloud"]);
+const WIDE = new Set(["feed", "watch", "services", "settings", "cloud"]);
 const LIST_TABS = new Set(["chats", "contacts", "calls"]);
 function syncRailButtons(tab) {
   const btns = [...document.querySelectorAll(".rail-btn[data-tab]")];
@@ -568,6 +571,7 @@ function setTab(tab) {
   }
   if (tab === "services") renderServices();
   if (tab === "settings") renderSettings();
+  if (tab === "feed") renderFeed();
   if (tab === "watch") renderWatch();
   if (tab === "cloud") renderCloud();
   syncInfo();
@@ -9283,6 +9287,227 @@ function p2Hub() {
       h("button", { class: "btn sm primary", type: "button", onclick: () => { S.p2Screen = s.id; renderServices(); } }, "Mở"))));
 }
 
+// ---- thay đổi hồ sơ (hồ sơ bạn bè & kho ảnh đại diện) ---------------------------------------------------------------
+function feedImgUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("/api/feed/image?")) return withAcct(s);
+  if (/^https?:\/\//i.test(s)) return withAcct("/api/feed/image?url=" + encodeURIComponent(s));
+  return "";
+}
+function feedAvatar(author) {
+  const a = author || {};
+  const uid = String(a.uid || a.id || "");
+  const name = String(a.display_name || a.name || "");
+  const el = h("span", { class: "av sm", style: "--h:" + hue(uid) });
+  const fb = () => { el.textContent = initials(name, uid); };
+  const url = feedImgUrl(a.avatar_url || a.avatar || "");
+  if (url) {
+    const img = h("img", { src: url, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
+    img.addEventListener("error", () => { img.remove(); fb(); });
+    el.append(img);
+  } else {
+    fb();
+  }
+  return el;
+}
+async function loadFeed(force) {
+  const reqUid = S.uid;
+  S.feedLoading = true;
+  S.feedErr = "";
+  renderFeed();
+  let d;
+  try {
+    d = await api("/api/feed" + (force ? "?force=1" : ""));
+  } catch (e) {
+    if (S.uid !== reqUid) return;
+    S.feedLoading = false;
+    S.feedErr = "Không tải được thay đổi hồ sơ: " + ((e && e.message) || "lỗi mạng");
+    renderFeed();
+    return;
+  }
+  if (S.uid !== reqUid) return;
+  S.feedLoading = false;
+  if (!d || d.error) {
+    S.feedErr = (d && d.error) ? String(d.error) : "Không tải được thay đổi hồ sơ";
+  } else {
+    S.feed = d;
+    S.feedErr = "";
+  }
+  renderFeed();
+}
+async function toggleFeedBlock(uid) {
+  const id = String(uid || "").trim();
+  if (!id || id === String(S.uid || "")) return;
+  const nextBlock = !S.feedBlocked.has(id);
+  let r;
+  try {
+    r = await api("/api/svc/block_view_feed", "POST", { user_id: id, is_block_feed: nextBlock });
+  } catch (e) {
+    toast("Không cập nhật được quyền xem nhật ký: " + ((e && e.message) || "lỗi mạng"), 4000);
+    return;
+  }
+  if (!r || r.error) {
+    toast("Không cập nhật được: " + ((r && r.error) || "lỗi không rõ"), 4000);
+    return;
+  }
+  if (nextBlock) S.feedBlocked.add(id);
+  else S.feedBlocked.delete(id);
+  toast(nextBlock ? "Đã ẩn nhật ký của tôi với người này." : "Đã cho xem lại nhật ký của tôi.");
+  renderFeed();
+}
+function renderFeed() {
+  const box = $("feed-page");
+  if (!box) return;
+  if (!S.feed && !S.feedLoading && !S.feedErr) {
+    loadFeed(false);
+    return;
+  }
+  const sub = $("feed-sub");
+  const feed = S.feed || {};
+  const items = Array.isArray(feed.items) ? feed.items : [];
+  const myAvatars = Array.isArray(feed.my_avatars) ? feed.my_avatars : [];
+  if (sub) {
+    if (S.feedLoading && !S.feed) sub.textContent = "Đang tải…";
+    else if (S.feedErr && !S.feed) sub.textContent = "Không tải được";
+    else sub.textContent = items.length + " cập nhật · " + myAvatars.length + " ảnh đại diện" + (feed.cached ? " · đệm" : "");
+  }
+
+  const wrap = h("div", { class: "feed-wrap" });
+  const note = feed.note || "Thay đổi hồ sơ hiển thị cập nhật hồ sơ bạn bè (ảnh bìa, trạng thái, ảnh đại diện) và kho ảnh đại diện của bạn.";
+  wrap.append(h("div", { class: "feed-note" }, String(note)));
+
+  const filters = [
+    ["all", "Tất cả"],
+    ["friends", "Hoạt động bạn bè"],
+    ["my_album", "Kho ảnh của tôi"],
+  ];
+  wrap.append(h("div", { class: "feed-toolbar" },
+    h("div", { class: "chips", role: "group", "aria-label": "Lọc thay đổi hồ sơ" },
+      filters.map(([id, label]) => h("button", {
+        class: "chip",
+        type: "button",
+        "data-feed-filter": id,
+        "aria-pressed": String(S.feedFilter === id),
+        onclick: () => { S.feedFilter = id; renderFeed(); },
+      }, label))),
+    h("button", {
+      class: "btn sm",
+      type: "button",
+      id: "btn-feed-toolbar-refresh",
+      disabled: S.feedLoading,
+      onclick: () => loadFeed(true),
+    }, S.feedLoading ? "Đang tải…" : "Làm mới")));
+
+  if (S.feedLoading && !S.feed) {
+    wrap.append(h("div", { class: "card wide" }, h("p", { class: "inote" }, "Đang tải thay đổi hồ sơ…")));
+    box.replaceChildren(wrap);
+    return;
+  }
+  if (S.feedErr) {
+    wrap.append(h("div", { class: "card wide" },
+      h("p", { class: "notice bad", style: "margin:0" }, S.feedErr),
+      !S.feed ? h("button", { class: "btn sm", type: "button", style: "margin-top:.5rem", onclick: () => loadFeed(true) }, "Thử lại") : null));
+    if (!S.feed) {
+      box.replaceChildren(wrap);
+      return;
+    }
+  }
+
+  const albumUrls = myAvatars
+    .map((av) => (typeof av === "string" ? av : av && (av.url || av.avatar_url || av.thumb_url || av.src || av.photo)))
+    .map(feedImgUrl)
+    .filter(Boolean);
+  if (S.feedFilter === "my_album" || (S.feedFilter === "all" && albumUrls.length)) {
+    wrap.append(h("div", { class: "card wide" },
+      h("h3", {}, "Kho ảnh đại diện của tôi (" + albumUrls.length + ")"),
+      albumUrls.length
+        ? h("div", { class: "feed-album-grid" }, albumUrls.map((u, idx) => h("img", {
+            class: "feed-album-thumb",
+            src: u,
+            alt: "Ảnh đại diện " + (idx + 1),
+            loading: "lazy",
+            referrerpolicy: "no-referrer",
+          })))
+        : h("p", { class: "inote" }, "Chưa có ảnh đại diện nào trong kho.")));
+  }
+
+  const shown = items.filter((item) => {
+    const author = (item && item.author) || {};
+    const uid = String(author.uid || (item && (item.uid || item.user_id)) || "");
+    const isSelf = Boolean((item && item.is_self) || (uid && S.uid && uid === String(S.uid)));
+    if (S.feedFilter === "friends") return !isSelf;
+    if (S.feedFilter === "my_album") return isSelf;
+    return true;
+  });
+
+  if (!shown.length && S.feedFilter !== "my_album") {
+    wrap.append(h("div", { class: "card wide" }, h("p", { class: "inote" }, "Chưa có cập nhật nào.")));
+  }
+
+  for (const item of shown) {
+    const author = (item && item.author) || {};
+    const uid = String(author.uid || (item && (item.uid || item.user_id)) || "");
+    const isSelf = Boolean((item && item.is_self) || (uid && S.uid && uid === String(S.uid)));
+    const authorName = String(author.display_name || author.name || (item && (item.display_name || item.name)) || (isSelf ? (S.me && S.me.name) || "Tôi" : displayName({ id: uid }, { type: "user", id: uid })));
+    const avInfo = { uid, display_name: authorName, avatar_url: author.avatar_url || author.avatar || (item && (item.avatar_url || item.avatar)) || "" };
+    const rawTs = item && (item.timestamp_ms || item.ts || item.time || item.updated_at || item.created_at);
+    const tsSec = rawTs ? (Number(rawTs) > 1e12 ? Number(rawTs) / 1000 : Number(rawTs)) : 0;
+    const timeLabel = (item && item.date_str) || (tsSec ? fmtDT(tsSec) : "");
+    const kind = item && item.kind;
+    const badge = (item && (item.status_badge || item.badge || item.kind_label)) || (kind === "cover" ? "Đổi ảnh bìa" : kind === "avatar" ? "Đổi ảnh đại diện" : kind === "status" ? "Trạng thái" : kind === "profile" ? "Hồ sơ" : "");
+    const contentText = String((item && (item.text || item.content || item.status || item.caption)) || "");
+
+    const rawMedia = [
+      ...(Array.isArray(item && item.media_list) ? item.media_list : []),
+      ...(Array.isArray(item && item.media) ? item.media : []),
+      ...(Array.isArray(item && item.images) ? item.images : []),
+      ...(Array.isArray(item && item.photos) ? item.photos : []),
+      ...(item && item.cover_url ? [item.cover_url] : []),
+      ...(item && item.image_url ? [item.image_url] : []),
+      ...(item && item.photo_url ? [item.photo_url] : []),
+    ];
+    const mediaSeen = new Set();
+    const mediaUrls = [];
+    for (const m of rawMedia) {
+      const raw = typeof m === "string" ? m : m && (m.url || m.thumbnail || m.src || m.thumb_url || m.image_url);
+      const u = feedImgUrl(raw);
+      if (u && !mediaSeen.has(u)) {
+        mediaSeen.add(u);
+        mediaUrls.push(u);
+      }
+    }
+
+    const canAct = !isSelf && uid && uid !== String(S.uid || "");
+    const blocked = canAct && S.feedBlocked.has(uid);
+    const rowObj = canAct ? (rowOf("user", uid) || { id: uid, name: authorName, avatar: feedImgUrl(avInfo.avatar_url), type: "user" }) : null;
+
+    wrap.append(h("article", { class: "feed-card", "data-uid": uid || null },
+      h("div", { class: "feed-card-head" },
+        feedAvatar(avInfo),
+        h("div", { class: "feed-author" },
+          h("div", { class: "feed-author-name" }, authorName),
+          timeLabel ? h("div", { class: "feed-author-time" }, String(timeLabel)) : null),
+        badge ? h("span", { class: "feed-badge" }, String(badge)) : null),
+      contentText ? h("div", { class: "feed-content" }, contentText) : null,
+      mediaUrls.length
+        ? h("div", { class: "feed-media-grid" + (mediaUrls.length === 1 ? " single" : "") },
+            mediaUrls.map((u) => h("img", { class: "feed-media-img", src: u, alt: "", loading: "lazy", referrerpolicy: "no-referrer" })))
+        : null,
+      canAct
+        ? h("div", { class: "feed-actions" },
+            h("button", { class: "btn sm", type: "button", onclick: () => openThread(rowObj) }, "Nhắn tin"),
+            h("button", {
+              class: "btn sm" + (blocked ? " primary" : ""),
+              type: "button",
+              "aria-pressed": String(blocked),
+              onclick: () => toggleFeedBlock(uid),
+            }, blocked ? "Cho xem lại nhật ký của tôi" : "Ẩn nhật ký của tôi với người này"))
+        : null));
+  }
+
+  box.replaceChildren(wrap);
+}
 // ---- theo dõi người lạ ---------------------------------------------------------------------------------------------
 async function renderWatch() {
   const box = $("watch-page");
@@ -11915,7 +12140,7 @@ async function boot() {
   S.status = st;
   syncSessionUi(st);
   const uid = String(st.uid || "");
-  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
+  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
   S.uid = uid; if (st.send2me_id) S.send2meId = String(st.send2me_id); $("me-btn").replaceChildren(avatar(S.me));
   if (!st.login) return startQr();
   $("qr").hidden = true;
@@ -12018,6 +12243,7 @@ document.querySelectorAll("[data-back]").forEach((b) => b.addEventListener("clic
 $("chat-back").addEventListener("click", toList);
 $("q").addEventListener("input", (e) => { S.q = e.target.value; if (S.tab === "calls") { renderCallRows($("list")); renderCallsPage(); } else if (S.tab === "contacts") renderContactsPage(); else renderList(); });
 $("btn-reload").addEventListener("click", async () => { toast("Đang tải lại…"); await Promise.all([loadContacts(true), loadConversations()]); });
+if ($("btn-feed-refresh")) $("btn-feed-refresh").addEventListener("click", () => loadFeed(true));
 $("btn-font").addEventListener("mousedown", (e) => { e.preventDefault(); saveComposerSelection($("msg-in")); });
 $("btn-font").addEventListener("click", toggleFontPop);
 $("btn-call").addEventListener("click", () => startCall(false)); $("btn-video").addEventListener("click", () => startCall(true));
@@ -12164,6 +12390,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

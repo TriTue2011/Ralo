@@ -64,6 +64,8 @@ pub(super) struct AccountRuntime {
     pub(super) dir: std::path::PathBuf,
     pub(super) devices: Arc<crate::calls::devices::Devices>,
     pub(super) trace: Arc<crate::calls::trace::CallTrace>,
+    pub(super) feed_cache: Arc<super::feed::FeedCache>,
+    pub(super) feed_history: Arc<super::feed::FeedHistory>,
 }
 
 impl AccountRuntime {
@@ -149,6 +151,8 @@ impl AccountRuntime {
             dir: dir.into(),
             devices: Arc::new(crate::calls::devices::Devices::open_mode(dir, config.personal_mode)),
             trace: Arc::new(crate::calls::trace::CallTrace::new(dir)),
+            feed_cache: Arc::new(super::feed::FeedCache::new()),
+            feed_history: Arc::new(super::feed::FeedHistory::new(dir)),
         }
     }
 
@@ -235,6 +239,7 @@ impl AccountRuntime {
                             }
                         }
                         if recorded {
+                            runtime.feed_cache.clear();
                             runtime.health.record("session_end", reason);
                         }
                         return;
@@ -405,6 +410,7 @@ impl AccountRuntime {
             state.keepalive_state = "unknown";
             state.client.name()
         };
+        self.feed_cache.clear();
         self.health.record("login", client_name);
         Ok(())
     }
@@ -481,6 +487,7 @@ impl AccountRuntime {
             state.keepalive_state = "unknown";
             had
         };
+        self.feed_cache.clear();
         if had_session {
             self.health.record("session_end", health::REASON_LOCAL_LOGOUT);
         }
