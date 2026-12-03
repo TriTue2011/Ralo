@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -39,6 +39,8 @@ const FEED_HISTORY_MAX_EVENTS: usize = 500;
 /// Sự kiện biến động giữ 90 ngày; snapshot không thấy lại sau 180 ngày thì dọn.
 const FEED_HISTORY_RETENTION_MS: i64 = 90 * 24 * 3600 * 1000;
 const FEED_SNAPSHOT_RETENTION_MS: i64 = 180 * 24 * 3600 * 1000;
+/// Khoảng debounce ghi đĩa khi chỉ có `seen_ms` đổi (không có biến động/baseline mới).
+const FEED_SEEN_PERSIST_INTERVAL_MS: i64 = 5 * 60 * 1000;
 
 struct CachedFeed {
     at: Instant,
@@ -89,6 +91,8 @@ struct ProfileChange {
     old_value: String,
     new_value: String,
     at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_action_time_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,12 +103,43 @@ struct FeedHistoryData {
     changes: Vec<ProfileChange>,
 }
 
+struct FeedHistoryState {
+    data: FeedHistoryData,
+    last_saved_at_ms: i64,
+    latest_seen_ms: i64,
+    has_unsaved_changes: bool,
+    has_unsaved_seen: bool,
+    flush_scheduled: bool,
+    revision: u64,
+}
+
+struct FeedHistoryInner {
+    dir: PathBuf,
+    seen_persist_interval: Duration,
+    state: Mutex<FeedHistoryState>,
+    save_lock: Arc<tokio::sync::Mutex<()>>,
+    flush_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
 /// Lịch sử biến động hồ sơ bền theo tài khoản: một tệp JSON trong thư mục tài khoản.
 /// Không xoá khi đăng xuất/đăng nhập lại (lịch sử là dữ liệu của tài khoản đó);
 /// tài khoản khác dùng thư mục khác nên không lẫn nhau.
 pub(super) struct FeedHistory {
-    dir: PathBuf,
-    state: Mutex<FeedHistoryData>,
+    inner: Arc<FeedHistoryInner>,
+}
+
+impl Drop for FeedHistory {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .inner
+            .flush_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 fn change_kind_label(kind: &str) -> &'static str {
@@ -117,116 +152,270 @@ fn change_kind_label(kind: &str) -> &'static str {
     }
 }
 
+impl FeedHistoryInner {
+    /// Ghi bất đồng bộ (tokio::fs): `record` chạy trong đường async `fetch_feed`
+    /// nên không ghi tệp đồng bộ chặn executor. Chỉ gọi sau khi đã nhả khóa
+    /// `state` — không giữ `MutexGuard` đồng bộ qua điểm `.await`.
+    async fn save_bytes_async(&self, bytes: &[u8]) -> bool {
+        match write_private_atomic_async(&self.dir.join(FEED_HISTORY_FILE), bytes).await {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("[feed_history] khong luu duoc: {err}");
+                false
+            }
+        }
+    }
+
+    /// Ghi đĩa có kiểm tra `save_lock` (giữ `OwnedMutexGuard` qua `.await`);
+    /// nếu ghi thành công và `revision` chưa đổi thì xoá cờ dirty.
+    async fn flush_if_needed(&self, now_ms: Option<i64>, force_seen: bool) {
+        // Tuần tự hoá ghi đĩa qua save_lock để hai lượt ghi đồng thời không ghi đè ngược thứ tự.
+        let _save_guard = Arc::clone(&self.save_lock).lock_owned().await;
+        let pending_save = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let interval_ms =
+                i64::try_from(self.seen_persist_interval.as_millis()).unwrap_or(i64::MAX);
+            let effective_now = now_ms.unwrap_or(st.latest_seen_ms);
+            let seen_due = st.has_unsaved_seen
+                && (force_seen
+                    || st.last_saved_at_ms == 0
+                    || effective_now.saturating_sub(st.last_saved_at_ms).abs() >= interval_ms);
+            if st.has_unsaved_changes || seen_due {
+                serde_json::to_vec(&st.data)
+                    .ok()
+                    .map(|bytes| (bytes, st.revision, effective_now))
+            } else {
+                None
+            }
+        };
+        if let Some((bytes, saved_rev, saved_ts_ms)) = pending_save {
+            if self.save_bytes_async(&bytes).await {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_saved_at_ms = st.last_saved_at_ms.max(saved_ts_ms);
+                if st.revision == saved_rev {
+                    st.has_unsaved_changes = false;
+                    st.has_unsaved_seen = false;
+                }
+            }
+        }
+    }
+
+    /// Đặt lịch ghi nền sau khoảng `seen_persist_interval` khi chỉ có `seen_ms` dirty;
+    /// giữ `Weak` để không ngăn giải phóng khi tài khoản/ứng dụng đóng.
+    fn schedule_seen_flush(inner: &Arc<Self>) {
+        let weak: Weak<FeedHistoryInner> = Arc::downgrade(inner);
+        let delay = inner.seen_persist_interval;
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.flush_scheduled = false;
+            }
+            inner.flush_if_needed(None, true).await;
+            let reschedule = {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.has_unsaved_seen && !st.flush_scheduled {
+                    st.flush_scheduled = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if reschedule {
+                FeedHistoryInner::schedule_seen_flush(&inner);
+            }
+        });
+        *inner
+            .flush_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+}
+
 impl FeedHistory {
     pub(super) fn new(dir: &Path) -> Self {
+        Self::with_seen_debounce(
+            dir,
+            Duration::from_millis(FEED_SEEN_PERSIST_INTERVAL_MS as u64),
+        )
+    }
+
+    fn with_seen_debounce(dir: &Path, seen_persist_interval: Duration) -> Self {
         let _ = std::fs::create_dir_all(dir);
         let data = std::fs::read_to_string(dir.join(FEED_HISTORY_FILE))
             .ok()
             .and_then(|text| serde_json::from_str::<FeedHistoryData>(&text).ok())
             .unwrap_or_default();
+        let last_saved_at_ms = data.snapshots.values().map(|s| s.seen_ms).max().unwrap_or(0);
         Self {
-            dir: dir.into(),
-            state: Mutex::new(data),
+            inner: Arc::new(FeedHistoryInner {
+                dir: dir.into(),
+                seen_persist_interval,
+                state: Mutex::new(FeedHistoryState {
+                    data,
+                    last_saved_at_ms,
+                    latest_seen_ms: last_saved_at_ms,
+                    has_unsaved_changes: false,
+                    has_unsaved_seen: false,
+                    flush_scheduled: false,
+                    revision: 0,
+                }),
+                save_lock: Arc::new(tokio::sync::Mutex::new(())),
+                flush_task: Mutex::new(None),
+            }),
         }
     }
 
-    /// Ghi bất đồng bộ (tokio::fs): `record` chạy trong đường async `fetch_feed`
-    /// nên không ghi tệp đồng bộ chặn executor. Chỉ gọi sau khi đã nhả khóa
-    /// `state` — không giữ `MutexGuard` đồng bộ qua điểm `.await`.
-    async fn save_bytes_async(&self, bytes: &[u8]) {
-        let _ = write_private_atomic_async(&self.dir.join(FEED_HISTORY_FILE), bytes).await;
+    fn schedule_seen_flush(&self) {
+        FeedHistoryInner::schedule_seen_flush(&self.inner);
     }
 
     fn changes(&self) -> Vec<ProfileChange> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).changes.clone()
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .data
+            .changes
+            .clone()
     }
 
     /// So từng hồ sơ vừa tải với snapshot đã lưu, ghi sự kiện cho field thật sự đổi,
     /// rồi lưu snapshot mới. Trả về các sự kiện mới ghi trong lần này.
     /// Lần thấy đầu tiên chỉ lưu snapshot, không tạo sự kiện (chưa có «trước đó» để so).
     async fn record(&self, profiles: &[SocialUserProfile], now_ms: i64) -> Vec<ProfileChange> {
+        let interval_ms =
+            i64::try_from(self.inner.seen_persist_interval.as_millis()).unwrap_or(i64::MAX);
         // Khối khóa riêng: MutexGuard đồng bộ (`!Send`) chết ở cuối khối,
         // không bao giờ sống qua điểm `.await` ghi tệp bên dưới.
-        let (fresh, pending_bytes) = {
-            let mut data = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let changes_before = data.changes.len();
-            let snapshots_before = data.snapshots.len();
+        let (fresh, should_save, schedule_bg) = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let last_saved_at_ms = st.last_saved_at_ms;
+            let mut content_dirty = false;
+            let mut seen_dirty = false;
             let mut fresh = Vec::new();
-            for prof in profiles {
-                if prof.uid.is_empty() {
-                    continue;
-                }
-                let at_ms = prof
-                    .last_action_time
-                    .map(normalize_ts_ms_u64)
-                    .filter(|ts| *ts > 0 && *ts <= now_ms)
-                    .unwrap_or(now_ms);
-                let seen = data.snapshots.get(&prof.uid).cloned();
-                let fields: [(&str, &str, &str); 4] = [
-                    ("avatar", seen.as_ref().map(|s| s.avatar_url.as_str()).unwrap_or(""), &prof.avatar_url),
-                    ("cover", seen.as_ref().map(|s| s.cover_url.as_str()).unwrap_or(""), &prof.cover_url),
-                    ("status", seen.as_ref().map(|s| s.status.as_str()).unwrap_or(""), &prof.status),
-                    ("display_name", seen.as_ref().map(|s| s.display_name.as_str()).unwrap_or(""), &prof.display_name),
-                ];
-                if seen.is_some() {
-                    for (kind, old_value, new_value) in fields {
-                        let old_value = old_value.trim();
-                        let new_value = new_value.trim();
-                        if !old_value.is_empty() && !new_value.is_empty() && old_value != new_value {
-                            fresh.push(ProfileChange {
-                                uid: prof.uid.clone(),
-                                display_name: prof.display_name.clone(),
-                                kind: kind.to_owned(),
-                                old_value: old_value.to_owned(),
-                                new_value: new_value.to_owned(),
-                                at_ms,
-                            });
+            {
+                let data = &mut st.data;
+                let changes_before = data.changes.len();
+                let snapshots_before = data.snapshots.len();
+                for prof in profiles {
+                    if prof.uid.is_empty() {
+                        continue;
+                    }
+                    let last_action_time_ms = prof
+                        .last_action_time
+                        .map(normalize_ts_ms_u64)
+                        .filter(|ts| *ts > 0);
+                    let seen = data.snapshots.get(&prof.uid).cloned();
+                    let change_display_name = {
+                        let cur = prof.display_name.trim();
+                        if !cur.is_empty() {
+                            cur
+                        } else {
+                            seen.as_ref()
+                                .map(|s| s.display_name.trim())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(prof.uid.as_str())
                         }
+                    };
+                    let fields: [(&str, &str, &str); 4] = [
+                        ("avatar", seen.as_ref().map(|s| s.avatar_url.as_str()).unwrap_or(""), &prof.avatar_url),
+                        ("cover", seen.as_ref().map(|s| s.cover_url.as_str()).unwrap_or(""), &prof.cover_url),
+                        ("status", seen.as_ref().map(|s| s.status.as_str()).unwrap_or(""), &prof.status),
+                        ("display_name", seen.as_ref().map(|s| s.display_name.as_str()).unwrap_or(""), &prof.display_name),
+                    ];
+                    if seen.is_some() {
+                        for (kind, old_value, new_value) in fields {
+                            let old_value = old_value.trim();
+                            let new_value = new_value.trim();
+                            if !old_value.is_empty() && !new_value.is_empty() && old_value != new_value {
+                                fresh.push(ProfileChange {
+                                    uid: prof.uid.clone(),
+                                    display_name: change_display_name.to_owned(),
+                                    kind: kind.to_owned(),
+                                    old_value: old_value.to_owned(),
+                                    new_value: new_value.to_owned(),
+                                    at_ms: now_ms,
+                                    last_action_time_ms,
+                                });
+                            }
+                        }
+                    } else {
+                        content_dirty = true;
+                    }
+                    let snap = data.snapshots.entry(prof.uid.clone()).or_insert(ProfileSnapshot {
+                        avatar_url: String::new(),
+                        cover_url: String::new(),
+                        status: String::new(),
+                        display_name: String::new(),
+                        seen_ms: now_ms,
+                    });
+                    // Chỉ ghi đè bằng giá trị khác rỗng: field vắng lần này không xoá ký ức lần trước.
+                    if !prof.avatar_url.trim().is_empty() && snap.avatar_url != prof.avatar_url {
+                        snap.avatar_url = prof.avatar_url.clone();
+                        content_dirty = true;
+                    }
+                    if !prof.cover_url.trim().is_empty() && snap.cover_url != prof.cover_url {
+                        snap.cover_url = prof.cover_url.clone();
+                        content_dirty = true;
+                    }
+                    if !prof.status.trim().is_empty() && snap.status != prof.status {
+                        snap.status = prof.status.clone();
+                        content_dirty = true;
+                    }
+                    if !prof.display_name.trim().is_empty() && snap.display_name != prof.display_name {
+                        snap.display_name = prof.display_name.clone();
+                        content_dirty = true;
+                    }
+                    if snap.seen_ms != now_ms {
+                        snap.seen_ms = now_ms;
+                        seen_dirty = true;
                     }
                 }
-                let snap = data.snapshots.entry(prof.uid.clone()).or_insert(ProfileSnapshot {
-                    avatar_url: String::new(),
-                    cover_url: String::new(),
-                    status: String::new(),
-                    display_name: String::new(),
-                    seen_ms: now_ms,
-                });
-                // Chỉ ghi đè bằng giá trị khác rỗng: field vắng lần này không xoá ký ức lần trước.
-                if !prof.avatar_url.trim().is_empty() {
-                    snap.avatar_url = prof.avatar_url.clone();
+                if !fresh.is_empty() {
+                    data.changes.extend(fresh.iter().cloned());
                 }
-                if !prof.cover_url.trim().is_empty() {
-                    snap.cover_url = prof.cover_url.clone();
+                // Dọn theo retention: sự kiện quá 90 ngày bỏ; chỉ giữ 500 sự kiện mới nhất.
+                data.changes.retain(|c| now_ms - c.at_ms <= FEED_HISTORY_RETENTION_MS);
+                data.changes.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.uid.cmp(&b.uid)));
+                data.changes.truncate(FEED_HISTORY_MAX_EVENTS);
+                data.snapshots.retain(|_, s| now_ms - s.seen_ms <= FEED_SNAPSHOT_RETENTION_MS);
+                if !fresh.is_empty()
+                    || data.changes.len() != changes_before
+                    || data.snapshots.len() != snapshots_before
+                {
+                    content_dirty = true;
                 }
-                if !prof.status.trim().is_empty() {
-                    snap.status = prof.status.clone();
-                }
-                if !prof.display_name.trim().is_empty() {
-                    snap.display_name = prof.display_name.clone();
-                }
-                snap.seen_ms = now_ms;
             }
-            if !fresh.is_empty() {
-                data.changes.extend(fresh.iter().cloned());
+            if content_dirty {
+                st.has_unsaved_changes = true;
             }
-            // Dọn theo retention: sự kiện quá 90 ngày bỏ; chỉ giữ 500 sự kiện mới nhất.
-            data.changes.retain(|c| now_ms - c.at_ms <= FEED_HISTORY_RETENTION_MS);
-            data.changes.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.uid.cmp(&b.uid)));
-            data.changes.truncate(FEED_HISTORY_MAX_EVENTS);
-            data.snapshots.retain(|_, s| now_ms - s.seen_ms <= FEED_SNAPSHOT_RETENTION_MS);
-            // Tuần tự hoá trong lúc còn giữ khóa; chỉ bytes (Send) mang ra ngoài.
-            let pending_bytes = if !fresh.is_empty()
-                || data.changes.len() != changes_before
-                || data.snapshots.len() != snapshots_before
-            {
-                serde_json::to_vec(&*data).ok()
+            if seen_dirty {
+                st.has_unsaved_seen = true;
+                st.latest_seen_ms = st.latest_seen_ms.max(now_ms);
+            }
+            if content_dirty || seen_dirty {
+                st.revision = st.revision.wrapping_add(1);
+            }
+            let seen_due = st.has_unsaved_seen
+                && (last_saved_at_ms == 0
+                    || now_ms.saturating_sub(last_saved_at_ms).abs() >= interval_ms);
+            let should_save = st.has_unsaved_changes || seen_due;
+            let schedule_bg = if !should_save && st.has_unsaved_seen && !st.flush_scheduled {
+                st.flush_scheduled = true;
+                true
             } else {
-                None
+                false
             };
-            (fresh, pending_bytes)
+            (fresh, should_save, schedule_bg)
         };
-        if let Some(bytes) = pending_bytes {
-            self.save_bytes_async(&bytes).await;
+        if should_save {
+            self.inner.flush_if_needed(Some(now_ms), false).await;
+        } else if schedule_bg {
+            self.schedule_seen_flush();
         }
         fresh
     }
@@ -257,6 +446,14 @@ struct FeedItem {
     author: FeedAuthor,
     date_str: String,
     timestamp_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_action_time_ms: Option<i64>,
     content: String,
     status_badge: Option<String>,
     media_list: Vec<FeedMedia>,
@@ -301,14 +498,27 @@ fn first_non_empty_id(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Op
 }
 
 impl SocialUserProfile {
+    fn display_label(&self) -> &str {
+        let name = self.display_name.trim();
+        if name.is_empty() {
+            &self.uid
+        } else {
+            name
+        }
+    }
+
     fn from_json(uid: &str, val: &Value) -> Option<Self> {
         let obj = val.as_object()?;
         let resolved_uid = first_non_empty_id(obj, &["userId", "uid"]).unwrap_or_else(|| uid.trim().to_owned());
         let display_name = first_non_empty_str(obj, &["displayName", "dpn", "dName"])
-            .unwrap_or(&resolved_uid)
+            .unwrap_or("")
             .to_owned();
         let zalo_name = first_non_empty_str(obj, &["zaloName"])
-            .unwrap_or(&display_name)
+            .unwrap_or(if display_name.is_empty() {
+                resolved_uid.as_str()
+            } else {
+                display_name.as_str()
+            })
             .to_owned();
         let username = first_non_empty_str(obj, &["username"]).unwrap_or("").to_owned();
         let avatar_url = first_non_empty_str(obj, &["avatar", "avt", "fullAvt"])
@@ -393,6 +603,34 @@ fn format_vn_timestamp_ms(ts_ms: i64) -> String {
     let second = secs_of_day % 60;
     let (year, month, day) = civil_from_days(days);
     format!("{day:02}/{month:02}/{year:04} lúc {hour:02}:{minute:02}:{second:02}")
+}
+
+fn account_or_observed_time(
+    last_action_ms: Option<i64>,
+    now_ms: i64,
+) -> (Option<String>, Option<String>, Option<i64>, Option<i64>) {
+    if let Some(ts) = last_action_ms {
+        (
+            Some("account_last_action".to_owned()),
+            Some(format!(
+                "Hoạt động tài khoản gần nhất: {}",
+                format_vn_timestamp_ms(ts)
+            )),
+            Some(now_ms),
+            Some(ts),
+        )
+    } else {
+        (
+            Some("observed".to_owned()),
+            if now_ms > 0 {
+                Some(format!("Quan sát lúc: {}", format_vn_timestamp_ms(now_ms)))
+            } else {
+                None
+            },
+            Some(now_ms),
+            None,
+        )
+    }
 }
 
 fn normalize_social_media_url(raw: &str) -> String {
@@ -666,7 +904,7 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
 
     let my_name = my_profile
         .as_ref()
-        .map(|p| p.display_name.clone())
+        .map(|p| p.display_name.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Tôi".to_owned());
     let my_ava_proxy = my_profile
@@ -676,16 +914,19 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
 
     let mut items = Vec::new();
     if !my_avatars.is_empty() {
-        let my_ts_ms = my_profile
+        let my_last_action_ms = my_profile
             .as_ref()
             .and_then(|p| p.last_action_time)
             .map(normalize_ts_ms_u64)
-            .unwrap_or(now_ms);
+            .filter(|ts| *ts > 0);
+        let my_ts_ms = my_last_action_ms.unwrap_or(now_ms);
         let date_str = if my_ts_ms > 0 {
             format_vn_timestamp_ms(my_ts_ms)
         } else {
             "Kho ảnh cá nhân".to_owned()
         };
+        let (time_source, time_label, observed_at_ms, last_action_time_ms) =
+            account_or_observed_time(my_last_action_ms, now_ms);
         let content = my_profile
             .as_ref()
             .filter(|p| !p.status.trim().is_empty())
@@ -702,6 +943,10 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
             },
             date_str,
             timestamp_ms: my_ts_ms,
+            time_source,
+            time_label,
+            observed_at_ms,
+            last_action_time_ms,
             content,
             status_badge: Some("Album ảnh".to_owned()),
             media_list: my_avatars.clone(),
@@ -753,15 +998,18 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
             Some("Ảnh đại diện".to_owned())
         };
 
-        let ts_ms = prof
+        let last_action_ms = prof
             .last_action_time
             .map(normalize_ts_ms_u64)
-            .unwrap_or(0);
+            .filter(|ts| *ts > 0);
+        let ts_ms = last_action_ms.unwrap_or(0);
         let date_str = if ts_ms > 0 {
             format_vn_timestamp_ms(ts_ms)
         } else {
             "Hoạt động gần đây".to_owned()
         };
+        let (time_source, time_label, observed_at_ms, last_action_time_ms) =
+            account_or_observed_time(last_action_ms, now_ms);
 
         items.push(FeedItem {
             feed_id: format!("profile_activity_{}", prof.uid),
@@ -769,11 +1017,15 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
             is_self: false,
             author: FeedAuthor {
                 uid: prof.uid.clone(),
-                display_name: prof.display_name.clone(),
+                display_name: prof.display_label().to_owned(),
                 avatar_url: avatar_proxy,
             },
             date_str,
             timestamp_ms: ts_ms,
+            time_source,
+            time_label,
+            observed_at_ms,
+            last_action_time_ms,
             content: prof.status.clone(),
             status_badge,
             media_list,
@@ -845,11 +1097,22 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
             is_self: change.uid == my_uid,
             author: FeedAuthor {
                 uid: change.uid.clone(),
-                display_name: change.display_name.clone(),
+                display_name: if change.display_name.trim().is_empty() {
+                    change.uid.clone()
+                } else {
+                    change.display_name.clone()
+                },
                 avatar_url: proxy_image_url(&author_avatar),
             },
             date_str: format_vn_timestamp_ms(change.at_ms),
             timestamp_ms: change.at_ms,
+            time_source: Some("observed".to_owned()),
+            time_label: Some(format!(
+                "Quan sát thay đổi lúc: {}",
+                format_vn_timestamp_ms(change.at_ms)
+            )),
+            observed_at_ms: Some(change.at_ms),
+            last_action_time_ms: change.last_action_time_ms,
             content,
             status_badge: Some(change_kind_label(&change.kind).to_owned()),
             media_list,
@@ -1534,5 +1797,576 @@ mod tests {
         assert!(fresh_cached(&cache).is_none());
         assert!(stale_cached(&cache).is_none());
         cache.clear();
+    }
+
+    #[tokio::test]
+    async fn profile_history_uses_observed_time_even_when_last_action_time_is_older_than_retention() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let observed_t1: i64 = 1_796_000_000_000;
+        let old_last_action: u64 = (observed_t1 - 100_i64 * 24 * 3600 * 1000) as u64;
+        let make_prof = |status: &str| {
+            SocialUserProfile::from_json(
+                "111",
+                &json!({
+                    "userId": "111",
+                    "displayName": "An",
+                    "avatar": "https://x/a1.jpg",
+                    "cover": "https://x/c1.jpg",
+                    "status": status,
+                    "lastActionTime": old_last_action
+                }),
+            )
+            .unwrap()
+        };
+
+        assert!(history.record(&[make_prof("A")], observed_t1).await.is_empty());
+
+        let observed_t2 = observed_t1 + 1_000;
+        let fresh = history.record(&[make_prof("B")], observed_t2).await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].at_ms, observed_t2);
+        assert_eq!(history.changes().len(), 1);
+
+        let reopened = FeedHistory::new(&root.0);
+        assert_eq!(reopened.changes().len(), 1);
+        assert_eq!(reopened.changes()[0].at_ms, observed_t2);
+    }
+
+    #[tokio::test]
+    async fn profile_history_keeps_last_action_time_ms_as_separate_metadata() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let observed_t1: i64 = 1_796_000_000_000;
+        let old_last_action: u64 = (observed_t1 - 100_i64 * 24 * 3600 * 1000) as u64;
+        let make_prof = |status: &str| {
+            SocialUserProfile::from_json(
+                "111",
+                &json!({
+                    "userId": "111",
+                    "displayName": "An",
+                    "avatar": "https://x/a1.jpg",
+                    "cover": "https://x/c1.jpg",
+                    "status": status,
+                    "lastActionTime": old_last_action
+                }),
+            )
+            .unwrap()
+        };
+
+        assert!(history.record(&[make_prof("A")], observed_t1).await.is_empty());
+
+        let observed_t2 = observed_t1 + 1_000;
+        let fresh = history.record(&[make_prof("B")], observed_t2).await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].last_action_time_ms, Some(old_last_action as i64));
+
+        let reopened = FeedHistory::new(&root.0);
+        assert_eq!(reopened.changes().len(), 1);
+        assert_eq!(reopened.changes()[0].last_action_time_ms, Some(old_last_action as i64));
+    }
+
+    #[tokio::test]
+    async fn profile_history_persists_empty_to_filled_baseline_and_seen_ms_across_restart() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let t0 = 1_764_000_000_000i64;
+        let make_prof = |uid: &str, avatar: &str, cover: &str, status: &str, name: &str| {
+            SocialUserProfile::from_json(
+                uid,
+                &json!({
+                    "userId": uid,
+                    "displayName": name,
+                    "avatar": avatar,
+                    "cover": cover,
+                    "status": status
+                }),
+            )
+            .unwrap()
+        };
+
+        assert!(
+            history
+                .record(&[make_prof("222", "", "", "", "Binh")], t0)
+                .await
+                .is_empty()
+        );
+
+        let t1 = t0 + 1_000;
+        assert!(
+            history
+                .record(
+                    &[make_prof(
+                        "222",
+                        "https://x/b1.jpg",
+                        "https://x/c1.jpg",
+                        "Xin chao",
+                        "Binh",
+                    )],
+                    t1,
+                )
+                .await
+                .is_empty()
+        );
+
+        let raw = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk: FeedHistoryData = serde_json::from_str(&raw).unwrap();
+        assert_eq!(on_disk.snapshots["222"].avatar_url, "https://x/b1.jpg");
+        assert_eq!(on_disk.snapshots["222"].cover_url, "https://x/c1.jpg");
+        assert_eq!(on_disk.snapshots["222"].status, "Xin chao");
+
+        let history2 = FeedHistory::new(&root.0);
+        let t2 = t1 + 1_000;
+        let fresh = history2
+            .record(
+                &[make_prof(
+                    "222",
+                    "https://x/b2.jpg",
+                    "https://x/c1.jpg",
+                    "Xin chao",
+                    "Binh",
+                )],
+                t2,
+            )
+            .await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].kind, "avatar");
+        assert_eq!(fresh[0].old_value, "https://x/b1.jpg");
+        assert_eq!(fresh[0].new_value, "https://x/b2.jpg");
+
+        let t3 = t2 + 10_i64 * 24 * 3600 * 1000;
+        assert!(
+            history2
+                .record(
+                    &[make_prof(
+                        "222",
+                        "https://x/b2.jpg",
+                        "https://x/c1.jpg",
+                        "Xin chao",
+                        "Binh",
+                    )],
+                    t3,
+                )
+                .await
+                .is_empty()
+        );
+
+        let raw_t3 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t3: FeedHistoryData = serde_json::from_str(&raw_t3).unwrap();
+        assert_eq!(on_disk_t3.snapshots["222"].seen_ms, t3);
+
+        let history3 = FeedHistory::new(&root.0);
+        let t4 = t3 + 175_i64 * 24 * 3600 * 1000;
+        assert!(
+            history3
+                .record(
+                    &[make_prof(
+                        "333",
+                        "https://x/d1.jpg",
+                        "https://x/e1.jpg",
+                        "Chao",
+                        "Chi",
+                    )],
+                    t4,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t4 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t4: FeedHistoryData = serde_json::from_str(&raw_t4).unwrap();
+        assert!(on_disk_t4.snapshots.contains_key("222"));
+
+        let t5 = t4 + 1_000;
+        let fresh_t5 = history3
+            .record(
+                &[make_prof(
+                    "222",
+                    "https://x/b2.jpg",
+                    "https://x/c1.jpg",
+                    "Moi",
+                    "Binh",
+                )],
+                t5,
+            )
+            .await;
+        assert_eq!(fresh_t5.len(), 1);
+        assert_eq!(fresh_t5[0].kind, "status");
+    }
+
+    #[tokio::test]
+    async fn profile_history_flushes_deferred_seen_ms_after_5_min_without_expired_events() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let t0 = 1_764_000_000_000_i64;
+        let make_prof = |uid: &str, avatar: &str, cover: &str, status: &str, name: &str| {
+            SocialUserProfile::from_json(
+                uid,
+                &json!({
+                    "userId": uid,
+                    "displayName": name,
+                    "avatar": avatar,
+                    "cover": cover,
+                    "status": status
+                }),
+            )
+            .unwrap()
+        };
+
+        assert!(
+            history
+                .record(
+                    &[make_prof(
+                        "222",
+                        "https://x/b1.jpg",
+                        "https://x/c1.jpg",
+                        "Ban dau",
+                        "Binh",
+                    )],
+                    t0,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t0 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t0: FeedHistoryData = serde_json::from_str(&raw_t0).unwrap();
+        assert_eq!(on_disk_t0.snapshots["222"].seen_ms, t0);
+        assert!(on_disk_t0.changes.is_empty());
+
+        let t1 = t0 + 60_000;
+        assert!(
+            history
+                .record(
+                    &[make_prof(
+                        "222",
+                        "https://x/b1.jpg",
+                        "https://x/c1.jpg",
+                        "Ban dau",
+                        "Binh",
+                    )],
+                    t1,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t1 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t1: FeedHistoryData = serde_json::from_str(&raw_t1).unwrap();
+        assert_eq!(on_disk_t1.snapshots["222"].seen_ms, t0);
+
+        let t2 = t0 + 6 * 60_000;
+        assert!(history.record(&[], t2).await.is_empty());
+        let raw_t2 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t2: FeedHistoryData = serde_json::from_str(&raw_t2).unwrap();
+        assert_eq!(on_disk_t2.snapshots["222"].seen_ms, t1);
+        assert!(on_disk_t2.changes.is_empty());
+
+        let history2 = FeedHistory::new(&root.0);
+        let t3 = t0 + 180_i64 * 24 * 3600 * 1000 + 30_000;
+        assert!(
+            history2
+                .record(
+                    &[make_prof(
+                        "333",
+                        "https://x/d1.jpg",
+                        "https://x/e1.jpg",
+                        "Chao",
+                        "Chi",
+                    )],
+                    t3,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t3 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t3: FeedHistoryData = serde_json::from_str(&raw_t3).unwrap();
+        assert!(on_disk_t3.snapshots.contains_key("222"));
+
+        let t4 = t3 + 1_000;
+        let fresh = history2
+            .record(
+                &[make_prof(
+                    "222",
+                    "https://x/b1.jpg",
+                    "https://x/c1.jpg",
+                    "Moi",
+                    "Binh",
+                )],
+                t4,
+            )
+            .await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].kind, "status");
+    }
+
+    #[tokio::test]
+    async fn feed_items_label_last_action_time_as_account_activity_for_my_album_and_profile_activity() {
+        let old_last_action_ms = ((crate::auth::now() * 1000.0) as u64)
+            .saturating_sub(100_u64 * 24 * 3600 * 1000);
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/api/social/friend/getfriends",
+                    get(|| async {
+                        envelope(json!({
+                            "friends": [
+                                {"userId": "435550501", "displayName": "Nguyễn Thành"},
+                                {"userId": "435550502", "displayName": "Lê Hoa"}
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/group/getlg/v4",
+                    get(|| async { envelope(json!({"gridVerMap": {}})) }),
+                )
+                .route(
+                    "/api/social/profile/me-v2",
+                    get(move || async move {
+                        envelope(json!({
+                            "displayName": "Tài khoản của tôi",
+                            "avatar": "https://s120.ava.talk.zdn.vn/me.jpg",
+                            "lastActionTime": old_last_action_ms
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/social/avatar-list",
+                    get(|| async {
+                        envelope(json!({
+                            "photos": [
+                                {
+                                    "photoId": "p1",
+                                    "url": "https://s120.ava.talk.zdn.vn/album1.jpg",
+                                    "thumbnail": "https://s120.ava.talk.zdn.vn/album1_thumb.jpg",
+                                    "width": 640,
+                                    "height": 640
+                                }
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/social/friend/getprofiles/v2",
+                    post(move || async move {
+                        envelope(json!({
+                            "changed_profiles": {
+                                "435550501": {
+                                    "displayName": "Nguyễn Thành",
+                                    "avatar": "https://s120.ava.talk.zdn.vn/a.jpg",
+                                    "status": "Hoạt động cũ 100 ngày",
+                                    "isFr": 1,
+                                    "lastActionTime": old_last_action_ms
+                                },
+                                "435550502": {
+                                    "displayName": "Lê Hoa",
+                                    "avatar": "https://s120.ava.talk.zdn.vn/b.jpg",
+                                    "status": "Không có lastActionTime",
+                                    "isFr": 1
+                                }
+                            }
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        write_private_atomic(
+            &root.0.join("session.json"),
+            &serde_json::to_vec(&json!({
+                "zpw_sek": "fake-cookie",
+                "uid": "999999",
+                "client": "pc",
+                "device_id": "fake-device",
+                "zpw_enk": TEST_KEY
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let app = router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+            ZaloEndpoints::loopback(fake.addr),
+        );
+        let cookie = login_ok(&app).await;
+
+        let (code, _, body) = send(&app, "GET", "/api/feed", &cookie, "").await;
+        assert_eq!(code, 200);
+        let items = body["items"].as_array().unwrap();
+
+        let my_album = items
+            .iter()
+            .find(|it| it["feed_id"] == "my_album_999999")
+            .expect("phải có my_album_999999");
+        assert_eq!(my_album["time_source"], "account_last_action");
+        assert!(
+            my_album["time_label"]
+                .as_str()
+                .unwrap()
+                .starts_with("Hoạt động tài khoản gần nhất: ")
+        );
+        assert_eq!(my_album["last_action_time_ms"], old_last_action_ms as i64);
+        assert!(
+            my_album["observed_at_ms"].as_i64().unwrap()
+                > my_album["last_action_time_ms"].as_i64().unwrap()
+        );
+
+        let friend_with_ts = items
+            .iter()
+            .find(|it| it["feed_id"] == "profile_activity_435550501")
+            .expect("phải có profile_activity_435550501");
+        assert_eq!(friend_with_ts["time_source"], "account_last_action");
+        assert!(
+            friend_with_ts["time_label"]
+                .as_str()
+                .unwrap()
+                .starts_with("Hoạt động tài khoản gần nhất: ")
+        );
+        assert_eq!(friend_with_ts["last_action_time_ms"], old_last_action_ms as i64);
+        assert!(
+            friend_with_ts["observed_at_ms"].as_i64().unwrap()
+                > friend_with_ts["last_action_time_ms"].as_i64().unwrap()
+        );
+
+        let friend_observed = items
+            .iter()
+            .find(|it| it["feed_id"] == "profile_activity_435550502")
+            .expect("phải có profile_activity_435550502");
+        assert_eq!(friend_observed["time_source"], "observed");
+        assert!(
+            friend_observed["time_label"]
+                .as_str()
+                .unwrap()
+                .starts_with("Quan sát lúc: ")
+        );
+        assert!(friend_observed["observed_at_ms"].as_i64().unwrap() > 0);
+        assert!(friend_observed.get("last_action_time_ms").is_none());
+    }
+
+    #[tokio::test]
+    async fn profile_history_missing_name_then_fill_then_missing_does_not_emit_fake_rename() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let t0 = 1_764_000_000_000_i64;
+
+        let p_missing_1 = SocialUserProfile::from_json("222", &json!({"userId": "222"})).unwrap();
+        assert_eq!(p_missing_1.display_name, "");
+        assert_eq!(p_missing_1.display_label(), "222");
+        assert!(history.record(&[p_missing_1], t0).await.is_empty());
+
+        let t1 = t0 + 1_000;
+        let p_named = SocialUserProfile::from_json(
+            "222",
+            &json!({"userId": "222", "displayName": "Bình"}),
+        )
+        .unwrap();
+        assert!(history.record(&[p_named], t1).await.is_empty());
+
+        let t2 = t1 + 1_000;
+        let p_missing_2 = SocialUserProfile::from_json("222", &json!({"userId": "222"})).unwrap();
+        assert!(history.record(&[p_missing_2], t2).await.is_empty());
+        assert!(history.changes().is_empty());
+
+        let raw_t2 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t2: FeedHistoryData = serde_json::from_str(&raw_t2).unwrap();
+        assert_eq!(on_disk_t2.snapshots["222"].display_name, "Bình");
+
+        let reopened = FeedHistory::new(&root.0);
+        let t3 = t2 + 1_000;
+        let p_renamed = SocialUserProfile::from_json(
+            "222",
+            &json!({"userId": "222", "displayName": "Bình Mới"}),
+        )
+        .unwrap();
+        let fresh = reopened.record(&[p_renamed], t3).await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].kind, "display_name");
+        assert_eq!(fresh[0].old_value, "Bình");
+        assert_eq!(fresh[0].new_value, "Bình Mới");
+    }
+
+    #[tokio::test]
+    async fn profile_history_auto_flushes_dirty_seen_ms_after_debounce_without_new_record() {
+        let root = Fixture::new();
+        let history = FeedHistory::with_seen_debounce(&root.0, Duration::from_millis(50));
+        let t0 = 1_764_000_000_000_i64;
+        let make_prof = |uid: &str, avatar: &str, cover: &str, status: &str, name: &str| {
+            SocialUserProfile::from_json(
+                uid,
+                &json!({
+                    "userId": uid,
+                    "displayName": name,
+                    "avatar": avatar,
+                    "cover": cover,
+                    "status": status
+                }),
+            )
+            .unwrap()
+        };
+
+        assert!(
+            history
+                .record(
+                    &[make_prof(
+                        "222",
+                        "https://x/b1.jpg",
+                        "https://x/c1.jpg",
+                        "Ban dau",
+                        "Binh",
+                    )],
+                    t0,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t0 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t0: FeedHistoryData = serde_json::from_str(&raw_t0).unwrap();
+        assert_eq!(on_disk_t0.snapshots["222"].seen_ms, t0);
+
+        let t1 = t0 + 10;
+        assert!(
+            history
+                .record(
+                    &[make_prof(
+                        "222",
+                        "https://x/b1.jpg",
+                        "https://x/c1.jpg",
+                        "Ban dau",
+                        "Binh",
+                    )],
+                    t1,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t1 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t1: FeedHistoryData = serde_json::from_str(&raw_t1).unwrap();
+        assert_eq!(on_disk_t1.snapshots["222"].seen_ms, t0);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut flushed = false;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)) {
+                if let Ok(on_disk) = serde_json::from_str::<FeedHistoryData>(&raw) {
+                    if on_disk.snapshots.get("222").map(|s| s.seen_ms) == Some(t1) {
+                        flushed = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(flushed, "seen_ms phải tự ghi nền về đĩa sau debounce");
+
+        let reopened = FeedHistory::new(&root.0);
+        let reopened_seen_ms = reopened
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .data
+            .snapshots
+            .get("222")
+            .map(|s| s.seen_ms);
+        assert_eq!(reopened_seen_ms, Some(t1));
     }
 }

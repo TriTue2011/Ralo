@@ -652,3 +652,88 @@ test("RUST CONTRACT: khớp đúng định dạng JSON từ GET /api/feed (media
     assert.ok((img.getAttribute("src") || "").startsWith("/api/feed/image?url="));
   }
 });
+
+test("NHÃN THỜI GIAN RÕ RÀNG: hiển thị 'Hoạt động tài khoản gần nhất: ...' cho profile_activity/my_album và 'Quan sát lúc: ...' khi time_source=observed", async () => {
+  const payload = {
+    ok: true,
+    cached: false,
+    stale: false,
+    fetched_at: 1762958439,
+    age_seconds: 0,
+    cache_ttl_seconds: 300,
+    note: "Tổng hợp hoạt động hồ sơ mạng xã hội bạn bè.",
+    my_uid: "999999",
+    my_avatars: [],
+    items: [
+      {
+        feed_id: "profile_activity_1",
+        kind: "profile_activity",
+        is_self: false,
+        author: { uid: "2001", display_name: "Bạn Có LastAction", avatar_url: "" },
+        date_str: "12/11/2025 lúc 21:40:39",
+        timestamp_ms: 1762958439000,
+        time_source: "account_last_action",
+        time_label: "Hoạt động tài khoản gần nhất: 12/11/2025 lúc 21:40:39",
+        content: "Trạng thái từ backend",
+        status_badge: "Trạng thái",
+        media_list: [],
+      },
+      {
+        feed_id: "my_album_999999",
+        kind: "my_album",
+        is_self: true,
+        author: { uid: "999999", display_name: "Tôi", avatar_url: "" },
+        date_str: "12/11/2025 lúc 21:40:00",
+        timestamp_ms: 1762958400000,
+        content: "Album của tôi (fallback)",
+        status_badge: "Album ảnh",
+        media_list: [],
+      },
+      {
+        feed_id: "profile_activity_2",
+        kind: "profile_activity",
+        is_self: false,
+        author: { uid: "2002", display_name: "Bạn Observed Backend", avatar_url: "" },
+        date_str: "Hoạt động gần đây",
+        timestamp_ms: 0,
+        time_source: "observed",
+        time_label: "Quan sát lúc: 13/11/2025 lúc 08:00:00",
+        content: "Chỉ có trạng thái",
+        status_badge: "Trạng thái",
+        media_list: [],
+      },
+      {
+        feed_id: "my_album_observed_fallback",
+        kind: "my_album",
+        is_self: true,
+        author: { uid: "999999", display_name: "Tôi", avatar_url: "" },
+        date_str: "13/11/2025 lúc 09:30:00",
+        timestamp_ms: 1763001000000,
+        time_source: "observed",
+        content: "Album quan sát fallback",
+        status_badge: "Album ảnh",
+        media_list: [],
+      },
+    ],
+  };
+
+  const { hooks, byId } = createFeedVm(null, async (url) => {
+    if (url.startsWith("/api/feed")) {
+      return { ok: true, status: 200, json: async () => payload };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  hooks.S.uid = "999999";
+  hooks.setTab("feed");
+  await new Promise((r) => setTimeout(r, 20));
+
+  const feedPage = byId.get("feed-page");
+  const times = feedPage.querySelectorAll(".feed-author-time").map((el) => el.textContent);
+  assert.deepEqual(times, [
+    "Hoạt động tài khoản gần nhất: 12/11/2025 lúc 21:40:39",
+    "Hoạt động tài khoản gần nhất: 12/11/2025 lúc 21:40:00",
+    "Quan sát lúc: 13/11/2025 lúc 08:00:00",
+    "Quan sát lúc: 13/11/2025 lúc 09:30:00",
+  ]);
+});
