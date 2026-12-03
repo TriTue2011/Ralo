@@ -2285,3 +2285,88 @@ async fn dedup_corrupt_file_does_not_break_startup() {
     assert!(data.is_array(), "sau khi ghi khoa moi, tep dedup phai la JSON hop le");
     service.shutdown();
 }
+/// B4: event trùng vẫn có cơ hội được ACK trước khi dedup chặn tác động trạng thái.
+/// Mock sink đứng thay transport ACK (chưa mapping); production để None nên không gửi gì.
+fn event_with_flag(action: &str, id: u32, key: &str, value: Value) -> Value {
+    let mut batch = event(action, id);
+    let content = &mut batch["controls"][0]["content"];
+    let mut data: Value = serde_json::from_str(content["data"].as_str().unwrap()).unwrap();
+    data[key] = value;
+    content["data"] = json!(data.to_string());
+    batch
+}
+
+fn install_mock_ack_sink(service: &Arc<CallService>) -> Arc<Mutex<Vec<(String, u32, u64)>>> {
+    let acks = Arc::new(Mutex::new(Vec::<(String, u32, u64)>::new()));
+    let sink_acks = acks.clone();
+    service.set_ack_sink(Arc::new(move |event, command| {
+        sink_acks.lock().unwrap().push((event.action.clone(), event.call_id, command));
+    }));
+    acks
+}
+
+#[tokio::test]
+async fn b4_duplicate_event_with_need_ack_still_gets_ack_before_dedup_blocks_state() {
+    let (service, _media, wire, _root, _server) = setup(0, 0, false, false).await;
+    let acks = install_mock_ack_sink(&service);
+    // request + sFX=1 (dạng Android đã parse của needACK, LIM §6) → command 407, giao 3 lần qua WS/poll.
+    let incoming = event_with_flag("request", 71, "sFX", json!(1));
+    service.handle_batch_from(&incoming, "ws");
+    service.handle_batch_from(&incoming, "ctrl_poll");
+    service.handle_batch_from(&incoming, "ws");
+    assert_eq!(*acks.lock().unwrap(), vec![
+        ("request".to_string(), 71, 407),
+        ("request".to_string(), 71, 407),
+        ("request".to_string(), 71, 407),
+    ], "event trùng vẫn phải có cơ hội ACK mỗi lần giao");
+    assert_eq!(service.store.snapshot()["calls"].as_array().unwrap().len(), 1, "tác động trạng thái chỉ 1 lần");
+    flush().await;
+    assert_eq!(wire.hooks.lock().unwrap().iter().filter(|v| v["type"] == "call.incoming").count(), 1);
+    // Các command đã mapping còn lại trong bảng LIM §6: answerack→408, endcall→409, audiotovideo→412.
+    for (action, id, _command) in [("answerack", 81, 408), ("endcall", 82, 409), ("audiotovideo", 83, 412)] {
+        let batch = event_with_flag(action, id, "sFX", json!(1));
+        service.handle_batch_from(&batch, "ws");
+        service.handle_batch_from(&batch, "ctrl_poll");
+    }
+    let got = acks.lock().unwrap().clone();
+    for (action, id, command) in [("answerack", 81, 408), ("endcall", 82, 409), ("audiotovideo", 83, 412)] {
+        assert_eq!(got.iter().filter(|(a, i, c)| a == action && *i == id && *c == command).count(), 2, "{action} phải ACK 2 lần");
+    }
+    assert!(service.store.find(81).is_none() && service.store.find(82).is_none() && service.store.find(83).is_none());
+    // Ngoài whitelist: busy có sFX=1 cũng không ACK (LIM: không mở rộng whitelist sang cancel/hold khi chưa thấy nhánh gọi 423).
+    let busy = event_with_flag("busy", 84, "sFX", json!(1));
+    service.handle_batch_from(&busy, "ws");
+    assert!(!acks.lock().unwrap().iter().any(|(_, i, _)| *i == 84));
+    // Không có cờ needACK: không ACK, nhưng cuộc gọi vẫn tạo 1 lần.
+    let plain = event("request", 85);
+    service.handle_batch_from(&plain, "ws");
+    service.handle_batch_from(&plain, "ctrl_poll");
+    assert!(!acks.lock().unwrap().iter().any(|(_, i, _)| *i == 85));
+    assert_eq!(service.store.snapshot()["calls"].as_array().unwrap().len(), 2);
+    // Dạng cờ needACK tường minh + sFX=0: chỉ needACK=1 mới ACK.
+    service.handle_batch_from(&event_with_flag("request", 86, "needACK", json!(1)), "ws");
+    assert!(acks.lock().unwrap().iter().any(|(a, i, c)| a == "request" && *i == 86 && *c == 407));
+    service.handle_batch_from(&event_with_flag("request", 87, "sFX", json!(0)), "ws");
+    assert!(!acks.lock().unwrap().iter().any(|(_, i, _)| *i == 87));
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn b4_duplicate_event_still_gets_ack_after_restart_while_durable_dedup_blocks_state() {
+    let (service, _media, wire, root, server) = setup(0, 0, false, false).await;
+    let acks = install_mock_ack_sink(&service);
+    let incoming = event_with_flag("request", 71, "sFX", json!(1));
+    service.handle_batch(&incoming);
+    assert_eq!(acks.lock().unwrap().len(), 1);
+    assert_eq!(service.store.snapshot()["calls"].as_array().unwrap().len(), 1);
+    // Crash/restart: service mới, cùng dir (dedup bền P1-9 + cùng mock sink).
+    drop(service);
+    let service2 = restart_service(&root, &wire, server.addr);
+    let acks2 = install_mock_ack_sink(&service2);
+    // Sink mới ghi vào log mới; log cũ giữ 1 lần ACK trước restart.
+    service2.handle_batch_from(&incoming, "ctrl_poll");
+    assert_eq!(acks2.lock().unwrap().len(), 1, "sau restart event trùng vẫn có cơ hội ACK");
+    assert_eq!(acks2.lock().unwrap()[0], ("request".to_string(), 71, 407));
+    assert_eq!(service2.store.snapshot()["calls"].as_array().unwrap().len(), 0, "dedup bền vẫn chặn tác động trạng thái sau restart");
+    assert_eq!(acks.lock().unwrap().len(), 1);
+    service2.shutdown();}

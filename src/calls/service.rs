@@ -29,6 +29,10 @@ pub struct CallEvent {
     pub rtcp_address: String,
     pub timestamp: Option<f64>,
     pub raw: Value,
+    /// B4: cờ needACK của event (Android đọc vào sFX, LIM §6). Ralo trước đây giữ `raw` nhưng chưa trích cờ.
+    pub need_ack: bool,
+    /// B4: command ACK đã mapping theo bảng LIM §6 (chỉ khi `need_ack`); None = chưa mapping / ngoài whitelist.
+    pub ack_command: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,6 +124,28 @@ impl EventDedup {
 }
 
 
+
+/// B4: command ACK đã mapping theo bảng LIM §6 (codex-muse/ralo-thong-tin-apk-codex.md):
+/// Ringing→407, Answer ACK→408, End call→409, Switch-to-video→412; chỉ khi cờ needACK
+/// (Android đọc vào sFX) bật. Không mở rộng sang cancel/hold khi chưa thấy nhánh sFX==1 gọi 423.
+/// "request" Ralo = sự kiện làm máy đổ chuông (Ringing 407) — ánh xạ này chưa có capture
+/// PC/Ralo trực tiếp chứng minh, ghi rõ để kiểm bằng capture thật trước khi bật transport thật.
+/// 408/412 dùng "call ID hiện tại", không phải pkX của event (LIM §6) — chi tiết cho bên gửi ACK.
+fn ack_command_for(norm_action: &str, need_ack: bool) -> Option<u64> {
+    if !need_ack { return None; }
+    match norm_action {
+        "request" => Some(407),
+        "answerack" => Some(408),
+        "end" | "endcall" | "groupend" | "groupendcall" => Some(409),
+        "audiotovideo" | "requestaudio2video" => Some(412),
+        _ => None,
+    }
+}
+
+fn parse_bool_flag(value: &Value) -> bool {
+    value.as_i64() == Some(1) || value.as_u64() == Some(1) || value.as_str() == Some("1") || value.as_bool() == Some(true)
+}
+
 /// Ngủ `delay`; trả false nếu cuộc gọi kết thúc trước (bên gửi huỷ bị thả hoặc phát tín hiệu) ⇒ bộ hẹn phải thoát ngay.
 async fn sleep_or_cancelled(delay: Duration, mut cancel: tokio::sync::watch::Receiver<()>) -> bool {
     tokio::select! {
@@ -137,6 +163,9 @@ pub struct CallService {
     offers: Mutex<HashMap<u32, IncomingOffer>>,
     incoming_raw:Mutex<HashMap<u32,Value>>,
     event_dedup: Mutex<EventDedup>,
+    /// B4: sink nhận ACK (mock trong test / transport thật sau này). Mặc định None = transport
+    /// ACK chưa mapping — production không gửi gì, chỉ ghi trace ack_unmapped.
+    ack_sink: Mutex<Option<Arc<dyn Fn(&CallEvent, u64) + Send + Sync>>>,
     batch_gate:Mutex<()>,
     answer_gate: AsyncMutex<()>,
     answering: Mutex<HashSet<u32>>,
@@ -219,7 +248,7 @@ impl CallService {
 
     pub fn new_with_trace(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>, dir: &Path, trace: Arc<CallTrace>) -> Arc<Self> {
         Arc::new(Self { own: chat.own(), chat, hooks, events, store: Arc::new(CallStore::default()),
-            offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::load(dir)),batch_gate:Mutex::new(()),
+            offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::load(dir)),ack_sink:Mutex::new(None),batch_gate:Mutex::new(()),
             answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()), media,
             min_ring:env_seconds("ZALO_PC_INCOMING_MIN_RING_SECONDS",3.0,15.0),connect_wait:env_seconds("ZALO_PC_INCOMING_CONNECT_WAIT",3.0,30.0),
             select_timeout:env_seconds("ZALO_PC_RELAY_SELECT_TIMEOUT",5.0,30.0),ring_timeout:Duration::from_secs(super::RING_TIMEOUT_SECONDS),
@@ -280,7 +309,7 @@ impl CallService {
     pub fn with_min_ring(self: &Arc<Self>, duration: Duration) -> Arc<Self> {
         Arc::new(Self { own: self.own.clone(), chat: self.chat.clone(), hooks: self.hooks.clone(), events: self.events.clone(),
             store: self.store.clone(), offers: Mutex::new(self.offers.lock().unwrap().clone()),incoming_raw:Mutex::new(self.incoming_raw.lock().unwrap().clone()),
-            event_dedup: Mutex::new(EventDedup::default()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()),
+            event_dedup: Mutex::new(EventDedup::default()),ack_sink:Mutex::new(self.ack_sink.lock().unwrap().clone()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()),
             media: self.media.clone(), min_ring: duration,connect_wait:Duration::ZERO,select_timeout:self.select_timeout,ring_timeout:self.ring_timeout,
             incoming_ring_timeout:self.incoming_ring_timeout,
             answer_order:self.answer_order,answer_retry:self.answer_retry,early_p2p:self.early_p2p,
@@ -290,6 +319,22 @@ impl CallService {
             calls_seen: AtomicU64::new(self.calls_seen.load(Ordering::Acquire)),
             startup_probe: Mutex::new(self.startup_probe.lock().unwrap().clone()),
         })
+    }
+
+    pub fn set_ack_sink(&self, sink: Arc<dyn Fn(&CallEvent, u64) + Send + Sync>) {
+        *self.ack_sink.lock().unwrap() = Some(sink);
+    }
+
+    /// B4: cho event đã mapping ACK một cơ hội báo nhận TRƯỚC khi dedup/tuổi chặn tác động trạng thái.
+    /// Gọi ở đầu vòng xử lý mỗi event trong handle_batch_from — kể cả event trùng. Khi chưa có
+    /// sink (transport ACK chưa mapping) thì không gửi gì, chỉ ghi trace để nghiên cứu sau.
+    fn maybe_ack(&self, event: &CallEvent, via: &str) {
+        let Some(command) = event.ack_command else { return; };
+        if let Some(sink) = self.ack_sink.lock().unwrap().as_ref() {
+            sink(event, command);
+        } else {
+            self.trace.note(event.call_id, "ack_unmapped", &format!("via={via} command={command} need_ack=true transport=chua_mapping"));
+        }
     }
 
     pub fn set_contacts(&self, book: Arc<ContactBook>) {
@@ -372,11 +417,14 @@ impl CallService {
             let rtcp = event_address(&layers, false);
             let timestamp = field(&layers, &["ts"]).and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok()));
             let dedup_raw = root.clone();
+            // B4: trích cờ needACK (dạng tường minh needACK/needAck, hoặc sFX đã parse sẵn của Android).
+            let need_ack = field(&layers, &["needACK", "needAck", "sFX"]).is_some_and(|v| parse_bool_flag(&v));
+            let ack_command = ack_command_for(&action.replace('_', "").replace('-', "").to_ascii_lowercase(), need_ack);
             out.push(CallEvent { action, call_id, caller_id: caller,
                 caller_name: field(&layers, &["callerName", "caller_name", "name", "displayName"]).and_then(|value|value_text(&value)).unwrap_or_default(),
                 call_type, session_id,
                 codec: field(&layers, &["codec"]).and_then(|value|value_text(&value)).unwrap_or_default(),
-                rtp_address: rtp.clone(), rtcp_address: if rtcp.is_empty() { rtp } else { rtcp }, timestamp, raw: dedup_raw });
+                rtp_address: rtp.clone(), rtcp_address: if rtcp.is_empty() { rtp } else { rtcp }, timestamp, raw: dedup_raw, need_ack, ack_command });
         }
         out
     }
@@ -407,6 +455,7 @@ impl CallService {
             }
         }
         for event in parsed {
+            self.maybe_ack(&event, via);
             if let Some(first_via) = self.duplicate(&event, via) {
                 let norm_dup = event.action.replace('_', "").replace('-', "").to_ascii_lowercase();
                 if norm_dup == "request" && first_via != via {
