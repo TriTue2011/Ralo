@@ -1,7 +1,5 @@
 use std::sync::Arc;
 use axum::{Json, extract::{State, Request, Path}, http::{StatusCode, HeaderMap, header, Uri}, response::{IntoResponse, Response}};
-#[cfg(test)]
-use axum::body::to_bytes; // chỉ test (qua `use super::*`) còn dùng; mã chạy thật đọc thân bằng `read_body` có hạn giờ
 use serde_json::{Value, json};
 
 use super::{App, MAX_JSON, error, send};

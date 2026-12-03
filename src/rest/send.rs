@@ -1,7 +1,5 @@
 use std::sync::Arc;
 use axum::{Json,extract::{State,Path,Request},http::StatusCode,response::{IntoResponse,Response}};
-#[cfg(test)]
-use axum::body::to_bytes; // chỉ test (qua `use super::*`) còn dùng; mã chạy thật đọc thân bằng `read_body` có hạn giờ
 use serde_json::{Value,json};
 use super::{App,authenticated,error,MAX_JSON};
 use crate::{receive::Receive,zalo::{chat::{self,Sent},recall,rich_text}};

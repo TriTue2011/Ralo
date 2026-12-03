@@ -1,7 +1,5 @@
 use std::{collections::HashMap,convert::Infallible,sync::Arc,time::Duration};
 use axum::{Json,extract::{State,Path,Request},http::{HeaderMap,StatusCode,Uri},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}}};
-#[cfg(test)]
-use axum::body::to_bytes; // chỉ test (qua `use super::*`) còn dùng; mã chạy thật đọc thân bằng `read_body` có hạn giờ
 use serde_json::{Value,json};
 use super::{App,authenticated,error,MAX_JSON};
 use crate::{receive::Receive,store::Store,zalo::contacts::Error as ContactError};
