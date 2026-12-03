@@ -6,6 +6,7 @@ pub mod proxy;
 pub mod rest;
 mod tls_serve;
 mod storage;
+mod fd_path;
 mod bounded_cache;
 mod accounts;
 pub mod zalo;

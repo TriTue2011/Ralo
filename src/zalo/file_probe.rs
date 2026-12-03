@@ -1,14 +1,14 @@
-use std::{fs::File, process::Stdio, time::Duration};
+use std::{ffi::OsStr, fs::File, process::Stdio, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, process::Command};
 
-async fn run(binary: &str, file: File, args: &[&str], limit: usize) -> Option<Vec<u8>> {
+async fn run(binary: &OsStr, file: File, args: &[&str], limit: usize) -> Option<Vec<u8>> {
     run_within(binary, file, args, limit, Duration::from_secs(30)).await
 }
 
 /// Hết giờ phải kill + wait tiến trình (không chỉ để `kill_on_drop` lo): trước đây `.await.ok()?` bỏ child ra khỏi phạm vi mà không thu hồi.
-async fn run_within(binary: &str, file: File, args: &[&str], limit: usize, within: Duration) -> Option<Vec<u8>> {
+async fn run_within(binary: &OsStr, file: File, args: &[&str], limit: usize, within: Duration) -> Option<Vec<u8>> {
     let mut child = Command::new(binary).args(args).stdin(Stdio::from(file)).stdout(Stdio::piped())
         .stderr(Stdio::null()).kill_on_drop(true).spawn().ok()?;
     let stdout = child.stdout.take()?.take(limit as u64 + 1);
@@ -36,10 +36,10 @@ async fn run_within(binary: &str, file: File, args: &[&str], limit: usize, withi
 
 // An unlinked regular file is inherited as stdin; the input path and allowed
 // demuxers are fixed, so media playlists cannot open caller-supplied paths/URLs.
-pub(crate) async fn probe(file: File) -> (Value, Option<Vec<u8>>) {
+pub(crate) async fn probe(mut file: File) -> (Value, Option<Vec<u8>>) {
     let Some(probe_file) = file.try_clone().ok() else { return (json!({}), None); };
-    let data = run("ffprobe", probe_file, &["-v","error","-protocol_whitelist","file,pipe", "-format_whitelist","mov,matroska,webm",
-        "-select_streams","v:0","-show_streams","-show_format","-of","json","/proc/self/fd/0"],64*1024).await;
+    let data = run(&crate::calls::video::ffprobe_bin(), probe_file, &["-v","error","-protocol_whitelist","file,pipe", "-format_whitelist","mov,matroska,webm",
+        "-select_streams","v:0","-show_streams","-show_format","-of","json",crate::fd_path::STDIN_FILE],64*1024).await;
     let parsed = data.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).unwrap_or(json!({}));
     let stream = &parsed["streams"][0];
     let number = |value: &Value| value.as_f64().or_else(|| value.as_str()?.parse::<f64>().ok()).filter(|value| value.is_finite()).unwrap_or(0.0);
@@ -55,8 +55,10 @@ pub(crate) async fn probe(file: File) -> (Value, Option<Vec<u8>>) {
     if width > 0 && height > 0 { out["width"] = json!(width); out["height"] = json!(height); }
     if duration > 0.0 { out["duration"] = json!((duration * 1000.0).round() as u64); }
     let seek = if duration > 1.5 { "0.5" } else { "0" };
-    let thumb = run("ffmpeg", file, &["-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1",
-        "-protocol_whitelist","file,pipe","-format_whitelist","mov,matroska,webm","-ss",seek,"-i","/proc/self/fd/0",
+    // macOS: /dev/fd/0 là dup nên ffprobe đã đẩy offset chung đi xa — tua về đầu cho ffmpeg (Linux mở lại tệp, vô hại).
+    let _ = crate::fd_path::rewind(&mut file);
+    let thumb = run(&crate::calls::video::ffmpeg_bin(), file, &["-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1",
+        "-protocol_whitelist","file,pipe","-format_whitelist","mov,matroska,webm","-ss",seek,"-i",crate::fd_path::STDIN_FILE,
         "-frames:v","1","-vf","scale=min(640\\,iw):-2","-q:v","4","-f","image2pipe","-c:v","mjpeg","pipe:1"],2*1024*1024).await
         .filter(|bytes| bytes.len() > 100 && bytes.starts_with(b"\xff\xd8\xff"));
     (out,thumb)
@@ -92,7 +94,7 @@ mod tests {
         let file = File::open("/dev/null").unwrap();
         let res = tokio::time::timeout(
             Duration::from_secs(2),
-            run("sh", file, &["-c", "dd if=/dev/zero bs=4096 count=100 2>/dev/null"], 1024),
+            run(OsStr::new("sh"), file, &["-c", "dd if=/dev/zero bs=4096 count=100 2>/dev/null"], 1024),
         )
         .await;
         assert_eq!(res.unwrap(), None);
@@ -106,7 +108,7 @@ mod tests {
         let pidfile = std::env::temp_dir().join(format!("ralo-test-probe-run-{}-{nonce}.pid", std::process::id()));
         let script = format!("echo $$ > '{}'; exec sleep 30", pidfile.display());
         let started = std::time::Instant::now();
-        let res = run_within("sh", File::open("/dev/null").unwrap(), &["-c", script.as_str()], 1024, Duration::from_millis(1500)).await;
+        let res = run_within(OsStr::new("sh"), File::open("/dev/null").unwrap(), &["-c", script.as_str()], 1024, Duration::from_millis(1500)).await;
         let pid = std::fs::read_to_string(&pidfile).unwrap_or_default().trim().to_owned();
         let _ = std::fs::remove_file(&pidfile);
         assert_eq!(res, None);

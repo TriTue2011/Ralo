@@ -46,7 +46,7 @@ impl Source {
             let path = path.canonicalize().map_err(|_| ())?;
             if !path.starts_with(&root) || !path.is_file() { return Err(()); }
             let file = std::fs::File::open(path).map_err(|_| ())?;
-            let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| ())?;
+            let opened = crate::fd_path::of_fd(file.as_raw_fd()).map_err(|_| ())?;
             return if opened.starts_with(root) && file.metadata().is_ok_and(|m| m.is_file()) { Ok(Self::File(file)) } else { Err(()) };
         }
         if raw.chars().any(|c| c.is_whitespace() || c.is_control()) { return Err(()); }
@@ -585,7 +585,7 @@ impl Input {
             Source::Test => { input.test = true; &[] }
             Source::File(file) => {
                 input.file = Some(file);
-                &["-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS, "-i", "/proc/self/fd/0"]
+                &["-re", "-stream_loop", "-1", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS, "-i", crate::fd_path::STDIN_FILE]
             }
             Source::Browser(feed) => {
                 input.browser = Some(feed);
@@ -621,8 +621,11 @@ impl Input {
     }
 
     pub fn spawn_command(&mut self, binary: std::ffi::OsString, args: Vec<String>) -> Result<Child, std::io::Error> {
-        let stdin = if let Some(file) = self.file.take() { Stdio::from(file) }
-            else if self.http.is_some() || self.browser.is_some() { Stdio::piped() } else { Stdio::null() };
+        let stdin = if let Some(mut file) = self.file.take() {
+            // macOS: /dev/fd/0 là dup nên chia sẻ offset với các bản try_clone (replay) — luôn bắt đầu từ đầu tệp.
+            let _ = crate::fd_path::rewind(&mut file);
+            Stdio::from(file)
+        } else if self.http.is_some() || self.browser.is_some() { Stdio::piped() } else { Stdio::null() };
         Command::new(binary).args(args).env_remove("http_proxy").env_remove("https_proxy")
             .env_remove("HTTP_PROXY").env_remove("HTTPS_PROXY").stdin(stdin)
             .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()

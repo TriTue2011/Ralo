@@ -1,5 +1,5 @@
 //! AAC-LC 16 kHz mono ADTS; ffmpeg nhận mảng đối số, không qua shell.
-use std::{ffi::{OsStr,OsString},io::{Read,Write},process::{Command,Stdio},sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use std::{ffi::OsStr,io::{Read,Write},process::{Command,Stdio},sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 const MAX_OUTPUT:usize=4*1024*1024;
 const MAX_SECONDS:u64=300;
 
@@ -24,7 +24,7 @@ pub async fn ensure_aac(data:Vec<u8>,valid:Arc<AtomicBool>)->Result<(Vec<u8>,boo
         Ok(())=>{if data.len()>MAX_OUTPUT{return Err("aac_qua_lon");}return Ok((data,false));},
         Err("tin_thoai_qua_dai (>300s)")=>return Err("tin_thoai_qua_dai (>300s)"),_=>(),
     }
-    let binary=std::env::var_os("FFMPEG_BIN").unwrap_or_else(||OsString::from("ffmpeg"));
+    let binary=crate::calls::video::ffmpeg_bin();   // cùng cách tìm với cuộc gọi: FFMPEG_BIN, rồi ffmpeg đóng gói cạnh .app (macOS), rồi PATH
     tokio::task::spawn_blocking(move ||convert(&binary,data,Duration::from_secs(60),&valid).map(|bytes|(bytes,true))).await.map_err(|_|"loi_tien_trinh_chuyen_aac")?
 }
 
