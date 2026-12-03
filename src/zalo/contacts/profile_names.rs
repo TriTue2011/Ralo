@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     future::Future,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -29,6 +29,7 @@ const MAX_ENTRIES: usize = 10_000;
 /// lần này; uid sẽ được hỏi lại ở lần `ensure` sau (mỗi lần hiển thị tên thiếu).
 const MAX_PENDING: usize = 100;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LEGACY_MIGRATION_BYTES: u64 = 16 * 1024 * 1024;
 
 pub type LookupFn =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
@@ -116,9 +117,47 @@ pub fn find_name(data: &Value, uid: &str) -> String {
     String::new()
 }
 
+fn prune_entries_to_max_bytes(
+    entries: &mut HashMap<String, StoredName>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut bytes = serde_json::to_vec(entries)?;
+    if bytes.len() <= max_bytes {
+        return Ok(bytes);
+    }
+    let mut ranked: Vec<(f64, String, usize)> = entries
+        .iter()
+        .map(|(uid, entry)| {
+            let entry_bytes = serde_json::to_vec(entry)
+                .map(|v| v.len() + uid.len() + 6)
+                .unwrap_or(0);
+            (entry.at, uid.clone(), entry_bytes)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut est = bytes.len();
+    let mut idx = 0;
+    while est > max_bytes && idx < ranked.len() {
+        let (_, uid, entry_bytes) = &ranked[idx];
+        entries.remove(uid);
+        est = est.saturating_sub(*entry_bytes);
+        idx += 1;
+    }
+    bytes = serde_json::to_vec(entries)?;
+    while bytes.len() > max_bytes && idx < ranked.len() {
+        let (_, uid, _) = &ranked[idx];
+        entries.remove(uid);
+        idx += 1;
+        bytes = serde_json::to_vec(entries)?;
+    }
+    Ok(bytes)
+}
+
 pub struct ProfileNames {
     path: PathBuf,
     state: Mutex<State>,
+    save_lock: tokio::sync::Mutex<()>,
     book: Arc<ContactBook>,
     events: Arc<EventHub>,
     own: String,
@@ -140,42 +179,75 @@ impl ProfileNames {
     ) -> Arc<Self> {
         let path = dir.join(FILENAME);
         let mut entries = HashMap::new();
-        if let Ok(file) = File::open(&path) {
+        if let Ok(mut file) = File::open(&path) {
             let mut raw = Vec::new();
-            if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw).is_ok()
-                && raw.len() as u64 <= MAX_FILE_BYTES
-                && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&raw)
+            if file
+                .by_ref()
+                .take(MAX_FILE_BYTES + 1)
+                .read_to_end(&mut raw)
+                .is_ok()
             {
-                for (uid, val) in map {
-                    if entries.len() >= MAX_ENTRIES {
-                        break;
+                let oversized = raw.len() as u64 > MAX_FILE_BYTES;
+                let within_limit = if oversized {
+                    file.by_ref()
+                        .take(MAX_LEGACY_MIGRATION_BYTES - MAX_FILE_BYTES)
+                        .read_to_end(&mut raw)
+                        .is_ok()
+                        && raw.len() as u64 <= MAX_LEGACY_MIGRATION_BYTES
+                } else {
+                    true
+                };
+                if within_limit
+                    && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&raw)
+                {
+                    for (uid, val) in map {
+                        if entries.len() >= MAX_ENTRIES {
+                            break;
+                        }
+                        if !valid_id(&uid) || !val.is_object() {
+                            continue;
+                        }
+                        let raw_name: String = val
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect();
+                        let trimmed = raw_name.trim();
+                        let name = if is_valid_display_name(trimmed, &uid) {
+                            trimmed.to_owned()
+                        } else {
+                            String::new()
+                        };
+                        let at = val
+                            .get("at")
+                            .and_then(Value::as_f64)
+                            .filter(|n| n.is_finite())
+                            .unwrap_or(0.0);
+                        entries.insert(uid, StoredName { name, at });
                     }
-                    if !valid_id(&uid) || !val.is_object() {
-                        continue;
+                    if oversized {
+                        match prune_entries_to_max_bytes(&mut entries, MAX_FILE_BYTES as usize) {
+                            Ok(bytes) if bytes.len() <= MAX_FILE_BYTES as usize => {
+                                if let Err(err) = storage::write_private_atomic(&path, &bytes) {
+                                    eprintln!(
+                                        "[profile_names] khong luu duoc tep {} sau khi cat tia di tru: {err}",
+                                        path.display()
+                                    );
+                                }
+                            }
+                            _ => {
+                                entries.clear();
+                            }
+                        }
                     }
-                    let raw_name: String = val
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(256)
-                        .collect();
-                    let trimmed = raw_name.trim();
-                    let name = if is_valid_display_name(trimmed, &uid) {
-                        trimmed.to_owned()
-                    } else {
-                        String::new()
-                    };
-                    let at = val
-                        .get("at")
-                        .and_then(Value::as_f64)
-                        .filter(|n| n.is_finite())
-                        .unwrap_or(0.0);
-                    if !name.is_empty() {
-                        book.remember_profile(&uid, &name);
+                    for (uid, entry) in &entries {
+                        if !entry.name.is_empty() {
+                            book.remember_profile(uid, &entry.name);
+                        }
                     }
-                    entries.insert(uid, StoredName { name, at });
                 }
             }
         }
@@ -185,6 +257,7 @@ impl ProfileNames {
                 entries,
                 pending: HashSet::new(),
             }),
+            save_lock: tokio::sync::Mutex::new(()),
             book,
             events,
             own,
@@ -348,18 +421,55 @@ impl ProfileNames {
             }
         }
         if dirty && self.valid.load(Ordering::Acquire) {
-            let blob = {
-                let st = self.state.lock().unwrap();
-                serde_json::to_vec(&st.entries)
-            };
-            if let Ok(bytes) = blob {
-                let path = self.path.clone();
-                let _ = tokio::task::spawn_blocking(move || storage::write_private_atomic(&path, &bytes)).await;
-            }
+            let _ = self.save().await;
         }
         if changed && self.valid.load(Ordering::Acquire) {
             self.events
                 .publish_for(&self.own, json!({"type": "names", "at": auth::now()}));
+        }
+    }
+
+    async fn save(&self) -> io::Result<()> {
+        let _save_guard = self.save_lock.lock().await;
+        let blob = {
+            let mut st = self.state.lock().unwrap();
+            prune_entries_to_max_bytes(&mut st.entries, MAX_FILE_BYTES as usize)
+        };
+        let bytes = match blob {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!(
+                    "[profile_names] khong tuan tu hoa duoc tep {}: {err}",
+                    self.path.display()
+                );
+                return Err(io::Error::other(err));
+            }
+        };
+        if bytes.len() > MAX_FILE_BYTES as usize {
+            eprintln!(
+                "[profile_names] tep {} van vuot qua gioi han {} bytes sau khi cat tia ({} bytes)",
+                self.path.display(),
+                MAX_FILE_BYTES,
+                bytes.len()
+            );
+            return Err(io::Error::other("vuot_tran_dung_luong_profile_names"));
+        }
+        let path = self.path.clone();
+        match tokio::task::spawn_blocking(move || storage::write_private_atomic(&path, &bytes)).await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                eprintln!("[profile_names] khong luu duoc tep {}: {err}", self.path.display());
+                Err(err)
+            }
+            Err(join_err) => {
+                let err = io::Error::other(join_err);
+                eprintln!(
+                    "[profile_names] loi tac vu luu tep {}: {err}",
+                    self.path.display()
+                );
+                Err(err)
+            }
         }
     }
 }
@@ -561,5 +671,123 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(pn.name("stranger-err"), "Khach Sau Loi");
         assert_eq!(book.name("user", "stranger-err").as_deref(), Some("Khach Sau Loi"));
+    }
+
+    #[tokio::test]
+    async fn profile_names_writer_caps_file_size_at_2mib_and_reopens_consistently() {
+        let root = Fixture::new();
+        let book = Arc::new(ContactBook::default());
+        let events = Arc::new(EventHub::default());
+        let sub = events.subscribe(Some("fake-own".into())).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let lookup: LookupFn = Arc::new(|_uid: String| {
+            Box::pin(async move { Ok("Khach Moi".into()) })
+        });
+
+        let pn = ProfileNames::open(
+            &root.0,
+            "fake-own".into(),
+            book.clone(),
+            events.clone(),
+            valid.clone(),
+            lookup.clone(),
+            Duration::ZERO,
+        );
+        {
+            let mut st = pn.state.lock().unwrap();
+            let long_name = "A".repeat(256);
+            for i in 0..8_000 {
+                st.entries.insert(
+                    format!("{}", 100_000 + i),
+                    StoredName {
+                        name: long_name.clone(),
+                        at: 1000.0 + i as f64,
+                    },
+                );
+            }
+        }
+
+        pn.ensure(&["stranger-new".into()]);
+        let ev = tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .unwrap();
+        assert_eq!(ev["type"], "names");
+
+        let file_path = root.0.join(FILENAME);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !file_path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(std::fs::metadata(&file_path).unwrap().len() <= MAX_FILE_BYTES);
+
+        let book2 = Arc::new(ContactBook::default());
+        let pn2 = ProfileNames::open(
+            &root.0,
+            "fake-own".into(),
+            book2,
+            events,
+            valid,
+            lookup,
+            Duration::ZERO,
+        );
+        assert_eq!(pn2.name("stranger-new"), "Khach Moi");
+        assert!(!pn2.all_names().is_empty());
+        assert_eq!(pn2.all_names().len(), pn.all_names().len());
+    }
+
+    #[tokio::test]
+    async fn profile_names_migrates_legacy_oversized_file_on_open() {
+        let root = Fixture::new();
+        let file_path = root.0.join(FILENAME);
+        let mut legacy = HashMap::new();
+        let long_name = "B".repeat(256);
+        for i in 0..8_000 {
+            legacy.insert(
+                format!("{}", 100_000 + i),
+                StoredName {
+                    name: long_name.clone(),
+                    at: 1000.0 + i as f64,
+                },
+            );
+        }
+        let raw = serde_json::to_vec(&legacy).unwrap();
+        assert!(raw.len() as u64 > MAX_FILE_BYTES);
+        std::fs::write(&file_path, &raw).unwrap();
+
+        let book = Arc::new(ContactBook::default());
+        let events = Arc::new(EventHub::default());
+        let valid = Arc::new(AtomicBool::new(true));
+        let lookup: LookupFn = Arc::new(|_uid: String| Box::pin(async move { Ok(String::new()) }));
+
+        let pn = ProfileNames::open(
+            &root.0,
+            "fake-own".into(),
+            book.clone(),
+            events.clone(),
+            valid.clone(),
+            lookup.clone(),
+            Duration::ZERO,
+        );
+        assert!(!pn.all_names().is_empty());
+        assert!(std::fs::metadata(&file_path).unwrap().len() <= MAX_FILE_BYTES);
+        assert_eq!(book.name("user", "107999").as_deref(), Some(long_name.as_str()));
+        assert!(book.name("user", "100000").is_none());
+
+        let book2 = Arc::new(ContactBook::default());
+        let pn2 = ProfileNames::open(
+            &root.0,
+            "fake-own".into(),
+            book2.clone(),
+            events,
+            valid,
+            lookup,
+            Duration::ZERO,
+        );
+        assert_eq!(pn2.all_names().len(), pn.all_names().len());
+        assert_eq!(book2.name("user", "107999").as_deref(), Some(long_name.as_str()));
+        assert!(book2.name("user", "100000").is_none());
     }
 }

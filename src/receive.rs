@@ -172,6 +172,52 @@ fn ws_cursor_channel(data: &Value) -> Channel {
     if matches!(data["_ws_cmd"].as_u64(), Some(601 | 602 | 603)) { Channel::Ctrl } else { Channel::Msg }
 }
 
+struct QueuedWsFrame {
+    data: Value,
+    epoch: u64,
+}
+
+async fn run_ws_consumer(
+    mut receiver: mpsc::Receiver<QueuedWsFrame>,
+    ingress: Arc<Ingress>,
+    ws_err: Arc<Mutex<ws::Status>>,
+    cursors: Arc<CursorStore>,
+    uid: String,
+) {
+    let mut msg_cursor = cursors.load(Channel::Msg, &uid);
+    let mut ctrl_cursor = cursors.load(Channel::Ctrl, &uid);
+    while let Some(QueuedWsFrame { data, epoch: frame_epoch }) = receiver.recv().await {
+        if ingress.handle_from(data.clone(), "ws").await.is_err() {
+            ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
+            continue;
+        }
+        // B4: lưu cursor SAU ingress thành công (giống Poller::run); chỉ tăng khi batch mang
+        // trường cursor mới, lỗi lưu thì giữ con trỏ cũ — không tăng vượt event chưa xử lý.
+        // 2-15: sau khi lưu thành công, nạp lại từ store để bản sao cục bộ không tụt dưới
+        // giá trị poller vừa lưu (hai writer ghi cùng kênh).
+        let channel = ws_cursor_channel(&data);
+        let cursor = match channel {
+            Channel::Msg => &mut msg_cursor,
+            Channel::Ctrl => &mut ctrl_cursor,
+        };
+        cursor.sync_from(&cursors.load(channel, &uid));
+        if frame_epoch < cursor.epoch() {
+            continue;
+        }
+        let mut next = cursor.clone();
+        next.update(&data);
+        if next != *cursor {
+            let store = cursors.clone();
+            let saved = next.clone();
+            let own = uid.clone();
+            match tokio::task::spawn_blocking(move || store.save_with_base(channel, &own, frame_epoch, &saved)).await {
+                Ok(Ok(())) => *cursor = cursors.load(channel, &uid),
+                _ => ws_err.lock().unwrap().last_error = "khong_luu_duoc_cursor_ws".into(),
+            }
+        }
+    }
+}
+
 impl SyncCoordinator {
     fn revoke(&self, poll_state: &'static str, reason: &'static str, err_text: &str) {
         {
@@ -332,11 +378,16 @@ impl SyncCoordinator {
             self.ws.lock().unwrap().state = "disabled";
             return;
         }
+        // B4: consumer WS giữ con trỏ riêng từng kênh, nạp từ cùng CursorStore/cùng tài khoản như poll.
+        let (cursors, uid) = {
+            let cfg = self.msg_config.lock().unwrap();
+            (cfg.cursors.clone(), cfg.uid.clone())
+        };
         let mut worker = self.ws_worker.lock().unwrap();
         if worker.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let (sender, mut receiver) = mpsc::channel(200);
+        let (sender, receiver) = mpsc::channel::<QueuedWsFrame>(200);
         let mut options = ws::Options::new(
             urls,
             self.cookie_header.clone(),
@@ -351,12 +402,19 @@ impl SyncCoordinator {
         if !self.valid.load(Ordering::Acquire) {
             return;
         }
-        *worker = Some(tokio::spawn(ws::listen_with_outbound(
+        let tag_cursors = cursors.clone();
+        let tag_uid = uid.clone();
+        *worker = Some(tokio::spawn(ws::listen_with_outbound_mapped(
             self.endpoints.clone(),
             options,
             sender,
             ws_status,
             Some(self.ws_outbound.clone()),
+            move |data| {
+                let channel = ws_cursor_channel(&data);
+                let epoch = tag_cursors.epoch(channel, &tag_uid);
+                QueuedWsFrame { data, epoch }
+            },
             move |state, note| {
                 let Some(c) = coord.upgrade() else { return; };
                 let is_kicked_3003 = state == "disabled" && c.ws.lock().unwrap().kicked;
@@ -397,43 +455,13 @@ impl SyncCoordinator {
         }
         let ingress = self.ingress.clone();
         let ws_err = self.ws.clone();
-        // B4: consumer WS giữ con trỏ riêng từng kênh, nạp từ cùng CursorStore/cùng tài khoản như poll.
-        let (cursors, uid) = {
-            let cfg = self.msg_config.lock().unwrap();
-            (cfg.cursors.clone(), cfg.uid.clone())
-        };
-        let mut msg_cursor = cursors.load(Channel::Msg, &uid);
-        let mut ctrl_cursor = cursors.load(Channel::Ctrl, &uid);
-        *consumer = Some(tokio::spawn(async move {
-            while let Some(data) = receiver.recv().await {
-                if ingress.handle_from(data.clone(), "ws").await.is_err() {
-                    ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
-                    continue;
-                }
-                // B4: lưu cursor SAU ingress thành công (giống Poller::run); chỉ tăng khi batch mang
-                // trường cursor mới, lỗi lưu thì giữ con trỏ cũ — không tăng vượt event chưa xử lý.
-                // 2-15: sau khi lưu thành công, nạp lại từ store để bản sao cục bộ không tụt dưới
-                // giá trị poller vừa lưu (hai writer ghi cùng kênh).
-                let channel = ws_cursor_channel(&data);
-                let cursor = match channel { Channel::Msg => &mut msg_cursor, Channel::Ctrl => &mut ctrl_cursor };
-                let mut next = cursor.clone();
-                next.update(&data);
-                if next != *cursor {
-                    let store = cursors.clone();
-                    let saved = next.clone();
-                    let own = uid.clone();
-                    match tokio::task::spawn_blocking(move || store.save(channel, &own, &saved)).await {
-                        Ok(Ok(())) => *cursor = cursors.load(channel, &uid),
-                        _ => ws_err.lock().unwrap().last_error = "khong_luu_duoc_cursor_ws".into(),
-                    }
-                } else {
-                    let latest = cursors.load(channel, &uid);
-                    if latest.epoch() > cursor.epoch() {
-                        *cursor = latest;
-                    }
-                }
-            }
-        }));
+        *consumer = Some(tokio::spawn(run_ws_consumer(
+            receiver,
+            ingress,
+            ws_err,
+            cursors,
+            uid,
+        )));
     }
 
     async fn probe_session_after_3003(&self) -> SessionProbeOutcome {
@@ -3346,5 +3374,96 @@ mod tests {
         assert_eq!(std::fs::read(root.0.join("sync_cursor.json")).unwrap(), b"fake-broken-json");
 
         receive.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h2_ws_queued_frames_before_poll_reset_do_not_resurrect_old_cursor() {
+        let root = Fixture::new();
+        let cursors = Arc::new(CursorStore::open(&root.0));
+        let mut init = Cursor::default();
+        init.update(&json!({"lastActionId": "200"}));
+        cursors.save(Channel::Msg, "fake-own", &init).unwrap();
+        assert_eq!(cursors.epoch(Channel::Msg, "fake-own"), 0);
+
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(
+            store.clone(),
+            Arc::new(EventHub::default()),
+            Webhooks::open(&root.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let ws_err = Arc::new(Mutex::new(ws::Status::default()));
+        let (tx, rx) = mpsc::channel::<QueuedWsFrame>(16);
+
+        let pre_epoch = cursors.epoch(Channel::Msg, "fake-own");
+        assert_eq!(pre_epoch, 0);
+        tx.send(QueuedWsFrame {
+            data: json!({
+                "msgs": [{"msgId": "m-ws-q1", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-q1", "ts": 1700000100000i64}],
+                "lastActionId": "200"
+            }),
+            epoch: pre_epoch,
+        })
+        .await
+        .unwrap();
+        tx.send(QueuedWsFrame {
+            data: json!({
+                "msgs": [{"msgId": "m-ws-q2", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-q2", "ts": 1700000101000i64}],
+                "lastActionId": "250"
+            }),
+            epoch: pre_epoch,
+        })
+        .await
+        .unwrap();
+
+        let mut poll_reset = cursors.load(Channel::Msg, "fake-own");
+        poll_reset.update(&json!({"resetLastActionId": "81"}));
+        cursors.save(Channel::Msg, "fake-own", &poll_reset).unwrap();
+        assert_eq!(cursors.epoch(Channel::Msg, "fake-own"), 1);
+
+        let consumer = tokio::spawn(run_ws_consumer(
+            rx,
+            ingress,
+            ws_err,
+            cursors.clone(),
+            "fake-own".into(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (hist, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
+                if hist.iter().any(|m| m["id"] == "m-ws-q1") && hist.iter().any(|m| m["id"] == "m-ws-q2") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(cursors.load(Channel::Msg, "fake-own").param(), "81,1,e30%3D%2C1");
+        assert_eq!(
+            CursorStore::open(&root.0).load(Channel::Msg, "fake-own").param(),
+            "81,1,e30%3D%2C1"
+        );
+
+        let post_epoch = cursors.epoch(Channel::Msg, "fake-own");
+        assert_eq!(post_epoch, 1);
+        tx.send(QueuedWsFrame {
+            data: json!({
+                "msgs": [{"msgId": "m-ws-q3", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-q3", "ts": 1700000102000i64}],
+                "lastActionId": "95"
+            }),
+            epoch: post_epoch,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        consumer.await.unwrap();
+
+        assert_eq!(
+            CursorStore::open(&root.0).load(Channel::Msg, "fake-own").param(),
+            "95,1,e30%3D%2C1"
+        );
     }
 }

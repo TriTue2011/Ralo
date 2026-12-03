@@ -107,6 +107,8 @@ struct FeedHistoryState {
     data: FeedHistoryData,
     last_saved_at_ms: i64,
     has_unsaved_changes: bool,
+    has_unsaved_seen: bool,
+    revision: u64,
 }
 
 /// Lịch sử biến động hồ sơ bền theo tài khoản: một tệp JSON trong thư mục tài khoản.
@@ -115,6 +117,7 @@ struct FeedHistoryState {
 pub(super) struct FeedHistory {
     dir: PathBuf,
     state: Mutex<FeedHistoryState>,
+    save_lock: tokio::sync::Mutex<()>,
 }
 
 fn change_kind_label(kind: &str) -> &'static str {
@@ -141,7 +144,10 @@ impl FeedHistory {
                 data,
                 last_saved_at_ms,
                 has_unsaved_changes: false,
+                has_unsaved_seen: false,
+                revision: 0,
             }),
+            save_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -173,10 +179,9 @@ impl FeedHistory {
     async fn record(&self, profiles: &[SocialUserProfile], now_ms: i64) -> Vec<ProfileChange> {
         // Khối khóa riêng: MutexGuard đồng bộ (`!Send`) chết ở cuối khối,
         // không bao giờ sống qua điểm `.await` ghi tệp bên dưới.
-        let (fresh, pending_bytes) = {
+        let (fresh, should_save) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let last_saved_at_ms = st.last_saved_at_ms;
-            let prev_unsaved = st.has_unsaved_changes;
             let mut content_dirty = false;
             let mut seen_dirty = false;
             let mut fresh = Vec::new();
@@ -265,22 +270,41 @@ impl FeedHistory {
             if content_dirty {
                 st.has_unsaved_changes = true;
             }
-            let seen_due = seen_dirty
+            if seen_dirty {
+                st.has_unsaved_seen = true;
+            }
+            if content_dirty || seen_dirty {
+                st.revision = st.revision.wrapping_add(1);
+            }
+            let seen_due = st.has_unsaved_seen
                 && (last_saved_at_ms == 0
                     || now_ms.saturating_sub(last_saved_at_ms).abs() >= FEED_SEEN_PERSIST_INTERVAL_MS);
-            // Tuần tự hoá trong lúc còn giữ khóa; chỉ bytes (Send) mang ra ngoài.
-            let pending_bytes = if content_dirty || prev_unsaved || seen_due {
-                serde_json::to_vec(&st.data).ok()
-            } else {
-                None
-            };
-            (fresh, pending_bytes)
+            (fresh, st.has_unsaved_changes || seen_due)
         };
-        if let Some(bytes) = pending_bytes {
-            if self.save_bytes_async(&bytes).await {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.has_unsaved_changes = false;
-                st.last_saved_at_ms = now_ms;
+        if should_save {
+            // Tuần tự hoá ghi đĩa qua save_lock để hai lượt ghi đồng thời không ghi đè ngược thứ tự.
+            let _save_guard = self.save_lock.lock().await;
+            let pending_save = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let seen_due = st.has_unsaved_seen
+                    && (st.last_saved_at_ms == 0
+                        || now_ms.saturating_sub(st.last_saved_at_ms).abs()
+                            >= FEED_SEEN_PERSIST_INTERVAL_MS);
+                if st.has_unsaved_changes || seen_due {
+                    serde_json::to_vec(&st.data).ok().map(|bytes| (bytes, st.revision))
+                } else {
+                    None
+                }
+            };
+            if let Some((bytes, saved_rev)) = pending_save {
+                if self.save_bytes_async(&bytes).await {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_saved_at_ms = st.last_saved_at_ms.max(now_ms);
+                    if st.revision == saved_rev {
+                        st.has_unsaved_changes = false;
+                        st.has_unsaved_seen = false;
+                    }
+                }
             }
         }
         fresh
@@ -1618,12 +1642,44 @@ mod tests {
         let fresh = history.record(&[make_prof("B")], observed_t2).await;
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].at_ms, observed_t2);
-        assert_eq!(fresh[0].last_action_time_ms, Some(old_last_action as i64));
         assert_eq!(history.changes().len(), 1);
 
         let reopened = FeedHistory::new(&root.0);
         assert_eq!(reopened.changes().len(), 1);
         assert_eq!(reopened.changes()[0].at_ms, observed_t2);
+    }
+
+    #[tokio::test]
+    async fn profile_history_keeps_last_action_time_ms_as_separate_metadata() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let observed_t1: i64 = 1_796_000_000_000;
+        let old_last_action: u64 = (observed_t1 - 100_i64 * 24 * 3600 * 1000) as u64;
+        let make_prof = |status: &str| {
+            SocialUserProfile::from_json(
+                "111",
+                &json!({
+                    "userId": "111",
+                    "displayName": "An",
+                    "avatar": "https://x/a1.jpg",
+                    "cover": "https://x/c1.jpg",
+                    "status": status,
+                    "lastActionTime": old_last_action
+                }),
+            )
+            .unwrap()
+        };
+
+        assert!(history.record(&[make_prof("A")], observed_t1).await.is_empty());
+
+        let observed_t2 = observed_t1 + 1_000;
+        let fresh = history.record(&[make_prof("B")], observed_t2).await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].last_action_time_ms, Some(old_last_action as i64));
+
+        let reopened = FeedHistory::new(&root.0);
+        assert_eq!(reopened.changes().len(), 1);
+        assert_eq!(reopened.changes()[0].last_action_time_ms, Some(old_last_action as i64));
     }
 
     #[tokio::test]
@@ -1694,7 +1750,7 @@ mod tests {
         assert_eq!(fresh[0].old_value, "https://x/b1.jpg");
         assert_eq!(fresh[0].new_value, "https://x/b2.jpg");
 
-        let t3 = t2 + 100_i64 * 24 * 3600 * 1000;
+        let t3 = t2 + 10_i64 * 24 * 3600 * 1000;
         assert!(
             history2
                 .record(
@@ -1716,7 +1772,7 @@ mod tests {
         assert_eq!(on_disk_t3.snapshots["222"].seen_ms, t3);
 
         let history3 = FeedHistory::new(&root.0);
-        let t4 = t3 + 100_i64 * 24 * 3600 * 1000;
+        let t4 = t3 + 175_i64 * 24 * 3600 * 1000;
         assert!(
             history3
                 .record(
@@ -1732,15 +1788,9 @@ mod tests {
                 .await
                 .is_empty()
         );
-        assert!(
-            history3
-                .state
-                .lock()
-                .unwrap()
-                .data
-                .snapshots
-                .contains_key("222")
-        );
+        let raw_t4 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t4: FeedHistoryData = serde_json::from_str(&raw_t4).unwrap();
+        assert!(on_disk_t4.snapshots.contains_key("222"));
 
         let t5 = t4 + 1_000;
         let fresh_t5 = history3
@@ -1757,5 +1807,109 @@ mod tests {
             .await;
         assert_eq!(fresh_t5.len(), 1);
         assert_eq!(fresh_t5[0].kind, "status");
+    }
+
+    #[tokio::test]
+    async fn profile_history_flushes_deferred_seen_ms_after_5_min_without_expired_events() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let t0 = 1_764_000_000_000_i64;
+        let make_prof = |uid: &str, avatar: &str, cover: &str, status: &str, name: &str| {
+            SocialUserProfile::from_json(
+                uid,
+                &json!({
+                    "userId": uid,
+                    "displayName": name,
+                    "avatar": avatar,
+                    "cover": cover,
+                    "status": status
+                }),
+            )
+            .unwrap()
+        };
+
+        assert!(
+            history
+                .record(
+                    &[make_prof(
+                        "222",
+                        "https://x/b1.jpg",
+                        "https://x/c1.jpg",
+                        "Ban dau",
+                        "Binh",
+                    )],
+                    t0,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t0 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t0: FeedHistoryData = serde_json::from_str(&raw_t0).unwrap();
+        assert_eq!(on_disk_t0.snapshots["222"].seen_ms, t0);
+        assert!(on_disk_t0.changes.is_empty());
+
+        let t1 = t0 + 60_000;
+        assert!(
+            history
+                .record(
+                    &[make_prof(
+                        "222",
+                        "https://x/b1.jpg",
+                        "https://x/c1.jpg",
+                        "Ban dau",
+                        "Binh",
+                    )],
+                    t1,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t1 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t1: FeedHistoryData = serde_json::from_str(&raw_t1).unwrap();
+        assert_eq!(on_disk_t1.snapshots["222"].seen_ms, t0);
+
+        let t2 = t0 + 6 * 60_000;
+        assert!(history.record(&[], t2).await.is_empty());
+        let raw_t2 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t2: FeedHistoryData = serde_json::from_str(&raw_t2).unwrap();
+        assert_eq!(on_disk_t2.snapshots["222"].seen_ms, t1);
+        assert!(on_disk_t2.changes.is_empty());
+
+        let history2 = FeedHistory::new(&root.0);
+        let t3 = t0 + 180_i64 * 24 * 3600 * 1000 + 30_000;
+        assert!(
+            history2
+                .record(
+                    &[make_prof(
+                        "333",
+                        "https://x/d1.jpg",
+                        "https://x/e1.jpg",
+                        "Chao",
+                        "Chi",
+                    )],
+                    t3,
+                )
+                .await
+                .is_empty()
+        );
+        let raw_t3 = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk_t3: FeedHistoryData = serde_json::from_str(&raw_t3).unwrap();
+        assert!(on_disk_t3.snapshots.contains_key("222"));
+
+        let t4 = t3 + 1_000;
+        let fresh = history2
+            .record(
+                &[make_prof(
+                    "222",
+                    "https://x/b1.jpg",
+                    "https://x/c1.jpg",
+                    "Moi",
+                    "Binh",
+                )],
+                t4,
+            )
+            .await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].kind, "status");
     }
 }

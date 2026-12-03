@@ -167,6 +167,7 @@ impl Poller {
         }
         loop {
             self.cursor.sync_from(&cursors.load(channel, &uid));
+            let base_epoch = self.cursor.epoch();
             let mut result=self.once().await;
             if let Ok(Outcome::Batch(data))=&result {
                 let via = match channel { Channel::Msg => "msg_poll", Channel::Ctrl => "ctrl_poll" };
@@ -175,16 +176,13 @@ impl Poller {
                     let mut next=self.cursor.clone();next.update(data);
                     if next!=self.cursor {
                         let store=cursors.clone();let saved=next.clone();let own=uid.clone();
-                        match tokio::task::spawn_blocking(move ||store.save(channel,&own,&saved)).await {
+                        match tokio::task::spawn_blocking(move ||store.save_with_base(channel,&own,base_epoch,&saved)).await {
                             // 2-15: nạp lại từ store sau khi lưu để bản sao cục bộ không tụt dưới
                             // giá trị WS consumer vừa lưu (hai writer ghi cùng kênh).
                             Ok(Ok(()))=>self.cursor=cursors.load(channel,&uid),_=>result=Err(Error::Storage),
                         }
                     } else {
-                        let latest = cursors.load(channel, &uid);
-                        if latest.epoch() > self.cursor.epoch() {
-                            self.cursor = latest;
-                        }
+                        self.cursor.sync_from(&cursors.load(channel, &uid));
                     }
                 }
             }
@@ -902,5 +900,102 @@ mod tests {
         let persisted = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
         assert!(persisted.param().starts_with("40,1,"), "{}", persisted.param());
         assert_eq!(persisted.epoch(), 2);
+    }
+
+    #[tokio::test]
+    async fn poller_delayed_reset_does_not_overwrite_newer_ws_reset() {
+        use axum::http::Uri;
+
+        let root = crate::test_support::Fixture::new();
+        let cursors = Arc::new(CursorStore::open(&root.0));
+        let mut initial = Cursor::default();
+        initial.update(&json!({"lastActionId": 200, "lastActionIdOther": 40, "queueStatus": {"q": {"lastId": 7, "ids": [7]}}}));
+        cursors.save(Channel::Msg, "fake-own", &initial).unwrap();
+        let loaded_initial = cursors.load(Channel::Msg, "fake-own");
+
+        let seen_params = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hit1_flag = Arc::new(AtomicBool::new(false));
+        let sp = seen_params.clone();
+        let cs = cursors.clone();
+        let hf = hit1_flag.clone();
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/poll/",
+            get(move |uri: Uri| {
+                let sp = sp.clone();
+                let cs = cs.clone();
+                let hf = hf.clone();
+                async move {
+                    let params = uri
+                        .query()
+                        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("params=")))
+                        .unwrap_or("")
+                        .to_owned();
+                    let hit = {
+                        let mut log = sp.lock().unwrap();
+                        let idx = log.len();
+                        log.push(params);
+                        idx
+                    };
+                    if hit == 0 {
+                        let mut ws = cs.load(Channel::Msg, "fake-own");
+                        ws.update(&json!({"resetLastActionId": "81"}));
+                        cs.save(Channel::Msg, "fake-own", &ws).unwrap();
+                        Json(json!({"error_code": 0, "data": {"msgs": [], "resetLastActionId": "180"}}))
+                    } else {
+                        hf.store(true, Ordering::Release);
+                        Json(json!({"error_code": 0, "data": {"msgs": []}}))
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let store = Arc::new(crate::store::Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(
+            store,
+            Arc::new(crate::events::EventHub::default()),
+            crate::webhooks::Webhooks::open(&root.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let mut poller = Poller::new(
+            vec![format!("http://{}/poll", fake.addr)],
+            1,
+            endpoints,
+            http,
+            String::new(),
+            (30, 695),
+            loaded_initial,
+        );
+        poller.poll_pause = Duration::from_millis(2);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let valid = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(poller.run(
+            Channel::Msg,
+            "fake-own".into(),
+            cursors.clone(),
+            ingress,
+            status,
+            valid.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !hit1_flag.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        valid.store(false, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+
+        let recorded = seen_params.lock().unwrap();
+        assert!(recorded.len() >= 2);
+        assert!(recorded[0].starts_with("200,40,"), "{}", recorded[0]);
+        assert!(recorded[1].starts_with("81,1,"), "{}", recorded[1]);
+
+        let persisted = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
+        assert_eq!(persisted.param(), "81,1,e30%3D%2C1");
     }
 }

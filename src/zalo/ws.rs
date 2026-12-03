@@ -277,6 +277,22 @@ pub async fn listen_with_outbound<F>(
 ) where
     F: Fn(&'static str, &str) + Send + Sync + 'static,
 {
+    listen_with_outbound_mapped(endpoints, options, events, status, outbound_slot, |v| v, on_state).await;
+}
+
+pub async fn listen_with_outbound_mapped<T, M, F>(
+    endpoints: ZaloEndpoints,
+    options: Options,
+    events: mpsc::Sender<T>,
+    status: Arc<Mutex<Status>>,
+    outbound_slot: Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>,
+    map_event: M,
+    on_state: F,
+) where
+    T: Send + 'static,
+    M: Fn(Value) -> T + Send + Sync,
+    F: Fn(&'static str, &str) + Send + Sync + 'static,
+{
     status.lock().unwrap().ping_seconds = options.ping.as_secs_f64();
     let hook = StateHook { last: Mutex::new("idle"), callback: on_state };
     if options.urls.is_empty() {
@@ -304,6 +320,7 @@ pub async fn listen_with_outbound<F>(
             &status,
             &hook,
             outbound_slot.clone(),
+            &map_event,
         )
         .await;
         if events.is_closed() {
@@ -540,18 +557,24 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
     status: &Mutex<Status>,
     hook: &StateHook<F>,
 ) -> Result<(), Error> {
-    connection_with_outbound(endpoints, options, base, events, status, hook, None).await
+    connection_with_outbound(endpoints, options, base, events, status, hook, None, &|v| v).await
 }
 
-async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
+async fn connection_with_outbound<T, M, F>(
     endpoints: &ZaloEndpoints,
     options: &Options,
     base: &str,
-    events: &mpsc::Sender<Value>,
+    events: &mpsc::Sender<T>,
     status: &Mutex<Status>,
     hook: &StateHook<F>,
     outbound_slot: Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>,
-) -> Result<(), Error> {
+    map_event: &M,
+) -> Result<(), Error>
+where
+    T: Send + 'static,
+    M: Fn(Value) -> T + Send + Sync,
+    F: Fn(&'static str, &str) + Send + Sync,
+{
     let mut url = endpoints.ws_url(base).map_err(|_| Error::Target)?;
     let has_type = url.query_pairs().any(|(k, _)| k == "zpw_type");
     let has_ver = url.query_pairs().any(|(k, _)| k == "zpw_ver");
@@ -687,7 +710,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                             match decode(&body, key.as_deref()) {
                                 Ok(decoded) => {
                                     if let Some(payload) = ws_event_payload(cmd, sub, &decoded) {
-                                        events.send(payload).await.map_err(|_| Error::Network)?;
+                                        events.send(map_event(payload)).await.map_err(|_| Error::Network)?;
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
                                         state.last_event_at = Some(crate::auth::now());
@@ -720,7 +743,7 @@ async fn connection_with_outbound<F: Fn(&'static str, &str) + Send + Sync>(
                                         || route_media_sync
                                     {
                                         let is_msg = carries_messages(&payload) || route_media_sync;
-                                        events.send(payload).await.map_err(|_| Error::Network)?;
+                                        events.send(map_event(payload)).await.map_err(|_| Error::Network)?;
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
                                         state.last_event_at = Some(crate::auth::now());

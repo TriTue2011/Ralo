@@ -41,6 +41,7 @@ const MAX_CHANGES: usize = 1000;
 /// Trần số ảnh chụp hồ sơ giữ lại (như `MAX_ENTRIES` ở profile_names).
 const MAX_SNAPSHOTS: usize = 10_000;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LEGACY_MIGRATION_BYTES: u64 = 16 * 1024 * 1024;
 /// Trần độ dài chuỗi giữ trong ảnh chụp (như avatar ở profiles).
 const MAX_STRING_CHARS: usize = 4096;
 
@@ -322,11 +323,36 @@ fn prune_state_to_max_bytes(state: &mut State, max_bytes: usize) -> Result<Vec<u
     Ok(bytes)
 }
 
+fn sanitize_loaded_state(state: &mut State) {
+    state.versions.retain(|uid, _| valid_id(uid));
+    state.snapshots.retain(|uid, _| valid_id(uid));
+    state.changes.retain(|row| valid_id(&row.uid));
+    if state.snapshots.len() > MAX_SNAPSHOTS {
+        let mut uids: Vec<String> = state.snapshots.keys().cloned().collect();
+        uids.sort_by(|a, b| b.cmp(a));
+        let excess = state.snapshots.len() - MAX_SNAPSHOTS;
+        for uid in uids.into_iter().take(excess) {
+            state.snapshots.remove(&uid);
+            state.versions.remove(&uid);
+        }
+    }
+    if state.versions.len() > MAX_SNAPSHOTS {
+        let keep: std::collections::HashSet<String> = state.snapshots.keys().cloned().collect();
+        state.versions.retain(|uid, _| keep.contains(uid));
+    }
+    while state.changes.len() > MAX_CHANGES {
+        state.changes.pop_front();
+    }
+}
+
 pub struct ProfileSync {
     path: PathBuf,
     state: Mutex<State>,
+    save_lock: tokio::sync::Mutex<()>,
     corrupt: bool,
     last_save_error: Mutex<Option<String>>,
+    #[cfg(test)]
+    write_hook: Mutex<Option<Arc<dyn Fn(&Path, &[u8]) -> io::Result<()> + Send + Sync>>>,
 }
 
 impl ProfileSync {
@@ -342,46 +368,87 @@ impl ProfileSync {
                 load_error = Some(err.to_string());
                 eprintln!("[profile_sync] khong mo duoc tep {}: {err}", path.display());
             }
-            Ok(file) => {
+            Ok(mut file) => {
                 let mut raw = Vec::new();
-                if let Err(err) = file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw) {
+                if let Err(err) = file.by_ref().take(MAX_FILE_BYTES + 1).read_to_end(&mut raw) {
                     corrupt = true;
                     load_error = Some(err.to_string());
                     eprintln!("[profile_sync] khong doc duoc tep {}: {err}", path.display());
-                } else if raw.len() as u64 > MAX_FILE_BYTES {
-                    corrupt = true;
-                    load_error = Some("tep_profile_sync_qua_lon".to_owned());
-                    eprintln!(
-                        "[profile_sync] tep {} vuot qua gioi han {} bytes",
-                        path.display(),
-                        MAX_FILE_BYTES
-                    );
-                } else {
+                } else if raw.len() as u64 <= MAX_FILE_BYTES {
                     match serde_json::from_slice::<State>(&raw) {
-                        Ok(loaded) => {
+                        Ok(mut loaded) => {
+                            sanitize_loaded_state(&mut loaded);
                             state = loaded;
-                            state.versions.retain(|uid, _| valid_id(uid));
-                            state.snapshots.retain(|uid, _| valid_id(uid));
-                            state.changes.retain(|row| valid_id(&row.uid));
-                            while state.snapshots.len() > MAX_SNAPSHOTS {
-                                match state.snapshots.keys().next().cloned() {
-                                    Some(k) => {
-                                        state.snapshots.remove(&k);
-                                    }
-                                    None => break,
-                                }
-                            }
-                            if state.versions.len() > MAX_SNAPSHOTS {
-                                state.versions.retain(|uid, _| state.snapshots.contains_key(uid));
-                            }
-                            while state.changes.len() > MAX_CHANGES {
-                                state.changes.pop_front();
-                            }
                         }
                         Err(err) => {
                             corrupt = true;
                             load_error = Some("tep_profile_sync_hong".to_owned());
                             eprintln!("[profile_sync] tep {} bi hong: {err}", path.display());
+                        }
+                    }
+                } else if let Err(err) = file
+                    .by_ref()
+                    .take(MAX_LEGACY_MIGRATION_BYTES - MAX_FILE_BYTES)
+                    .read_to_end(&mut raw)
+                {
+                    corrupt = true;
+                    load_error = Some(err.to_string());
+                    eprintln!("[profile_sync] khong doc duoc tep {}: {err}", path.display());
+                } else if raw.len() as u64 > MAX_LEGACY_MIGRATION_BYTES {
+                    corrupt = true;
+                    load_error = Some("tep_profile_sync_qua_lon".to_owned());
+                    eprintln!(
+                        "[profile_sync] tep {} vuot qua gioi han di tru {} bytes",
+                        path.display(),
+                        MAX_LEGACY_MIGRATION_BYTES
+                    );
+                } else {
+                    match serde_json::from_slice::<State>(&raw) {
+                        Err(err) => {
+                            corrupt = true;
+                            load_error = Some("tep_profile_sync_hong".to_owned());
+                            eprintln!("[profile_sync] tep {} bi hong: {err}", path.display());
+                        }
+                        Ok(mut loaded) => {
+                            sanitize_loaded_state(&mut loaded);
+                            match prune_state_to_max_bytes(&mut loaded, MAX_FILE_BYTES as usize) {
+                                Ok(bytes) if bytes.len() <= MAX_FILE_BYTES as usize => {
+                                    match storage::write_private_atomic(&path, &bytes) {
+                                        Ok(()) => {
+                                            state = loaded;
+                                            corrupt = false;
+                                            load_error = None;
+                                        }
+                                        Err(err) => {
+                                            state = loaded;
+                                            corrupt = false;
+                                            load_error = Some(err.to_string());
+                                            eprintln!(
+                                                "[profile_sync] khong luu duoc tep {} sau khi cat tia di tru: {err}",
+                                                path.display()
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    corrupt = true;
+                                    load_error =
+                                        Some("vuot_tran_dung_luong_profile_sync".to_owned());
+                                    eprintln!(
+                                        "[profile_sync] tep {} van vuot qua gioi han {} bytes sau khi cat tia",
+                                        path.display(),
+                                        MAX_FILE_BYTES
+                                    );
+                                }
+                                Err(err) => {
+                                    corrupt = true;
+                                    load_error = Some(err.to_string());
+                                    eprintln!(
+                                        "[profile_sync] khong tuan tu hoa duoc tep {}: {err}",
+                                        path.display()
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -390,8 +457,11 @@ impl ProfileSync {
         Arc::new(Self {
             path,
             state: Mutex::new(state),
+            save_lock: tokio::sync::Mutex::new(()),
             corrupt,
             last_save_error: Mutex::new(load_error),
+            #[cfg(test)]
+            write_hook: Mutex::new(None),
         })
     }
 
@@ -523,7 +593,16 @@ impl ProfileSync {
         let _ = self.save().await;
     }
 
+    #[cfg(test)]
+    fn set_write_hook(
+        &self,
+        hook: Option<Arc<dyn Fn(&Path, &[u8]) -> io::Result<()> + Send + Sync>>,
+    ) {
+        *self.write_hook.lock().unwrap() = hook;
+    }
+
     pub async fn save(&self) -> io::Result<()> {
+        let _save_guard = self.save_lock.lock().await;
         if self.corrupt {
             self.set_save_error(Some("tep_profile_sync_hong".to_owned()));
             eprintln!(
@@ -557,9 +636,19 @@ impl ProfileSync {
             );
             return Err(io::Error::other("vuot_tran_dung_luong_profile_sync"));
         }
+        #[cfg(test)]
+        let hook = self.write_hook.lock().unwrap().clone();
         let path = self.path.clone();
-        match tokio::task::spawn_blocking(move || storage::write_private_atomic(&path, &bytes))
-            .await
+        match tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                if let Some(f) = hook {
+                    return f(&path, &bytes);
+                }
+            }
+            storage::write_private_atomic(&path, &bytes)
+        })
+        .await
         {
             Ok(Ok(())) => {
                 self.set_save_error(None);
@@ -749,13 +838,13 @@ mod tests {
             now,
         )
         .await;
-        assert!(ps.last_save_error().is_none());
+        assert!(ps.state_json().get("save_error").is_none());
         let file_path = root.0.join(FILENAME);
         assert!(std::fs::metadata(&file_path).unwrap().len() <= MAX_FILE_BYTES);
         assert_eq!(ps.state_json()["stored_profiles"], 400);
 
         let reopened_near = ProfileSync::open(&root.0);
-        assert!(reopened_near.last_save_error().is_none());
+        assert!(reopened_near.state_json().get("save_error").is_none());
         assert_eq!(reopened_near.state_json()["stored_profiles"], 400);
         assert_eq!(reopened_near.phonebook_version(), 7);
 
@@ -784,16 +873,142 @@ mod tests {
             now + 2.0,
         )
         .await;
-        assert!(ps2.last_save_error().is_none());
+        assert!(ps2.state_json().get("save_error").is_none());
         let file_path2 = root2.0.join(FILENAME);
         assert!(std::fs::metadata(&file_path2).unwrap().len() <= MAX_FILE_BYTES);
         let ram_count = ps2.state_json()["stored_profiles"].as_u64().unwrap();
         assert!(ram_count > 0 && ram_count < 600);
 
         let reopened = ProfileSync::open(&root2.0);
-        assert!(reopened.last_save_error().is_none());
+        assert!(reopened.state_json().get("save_error").is_none());
         assert_eq!(reopened.state_json()["stored_profiles"], ram_count);
         assert_eq!(reopened.phonebook_version(), 99);
+    }
+
+    #[tokio::test]
+    async fn legacy_oversized_valid_json_migrates_prunes_and_preserves_version_and_baseline() {
+        let root = Fixture::new();
+        let file_path = root.0.join(FILENAME);
+        let status = "s".repeat(MAX_STRING_CHARS);
+        let mut snapshots = Map::new();
+        let mut versions = Map::new();
+        for i in 0..600 {
+            let uid = format!("{}", 300_000 + i);
+            snapshots.insert(uid.clone(), json!({"status": status}));
+            versions.insert(uid.clone(), json!(format!("{uid}_3")));
+        }
+        let legacy = json!({
+            "phonebook_version": 42,
+            "last_sync_at": 1234.5,
+            "versions": versions,
+            "snapshots": snapshots,
+            "changes": [],
+            "last_changed": 0,
+            "last_unchanged": 0
+        });
+        let raw = serde_json::to_vec(&legacy).unwrap();
+        assert!(raw.len() as u64 > MAX_FILE_BYTES);
+        std::fs::write(&file_path, &raw).unwrap();
+
+        let ps = ProfileSync::open(&root.0);
+        assert!(ps.state_json().get("save_error").is_none());
+        assert_eq!(ps.phonebook_version(), 42);
+        let ram_count = ps.state_json()["stored_profiles"].as_u64().unwrap();
+        assert!(ram_count > 0 && ram_count < 600);
+        assert!(std::fs::metadata(&file_path).unwrap().len() <= MAX_FILE_BYTES);
+        assert_eq!(
+            ps.versions_for(&["300000".to_owned()]),
+            vec!["300000_3".to_owned()]
+        );
+
+        ps.apply(
+            &json!({"changed_profiles": {"999999_1": profile("Moi", "m.png", 1)}}),
+            auth::now(),
+        )
+        .await;
+        assert!(ps.state_json().get("save_error").is_none());
+
+        let reopened = ProfileSync::open(&root.0);
+        assert!(reopened.state_json().get("save_error").is_none());
+        assert_eq!(reopened.phonebook_version(), 42);
+        assert_eq!(
+            reopened.versions_for(&["300000".to_owned(), "999999".to_owned()]),
+            vec!["300000_3".to_owned(), "999999_1".to_owned()]
+        );
+        assert_eq!(
+            reopened.state_json()["stored_profiles"],
+            ps.state_json()["stored_profiles"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_saves_serialize_snapshot_to_rename_order() {
+        use std::{
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            time::{Duration, Instant},
+        };
+
+        let root = Fixture::new();
+        let ps = ProfileSync::open(&root.0);
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+
+        let hook_calls = write_calls.clone();
+        let hook_entered = entered.clone();
+        let hook_release = release.clone();
+        ps.set_write_hook(Some(Arc::new(move |path: &Path, bytes: &[u8]| {
+            let n = hook_calls.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                hook_entered.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !hook_release.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            storage::write_private_atomic(path, bytes)
+        })));
+
+        let ps_a = ps.clone();
+        let task_a = tokio::spawn(async move {
+            ps_a.mark_synced(100.0, 1, 0).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let ps_b = ps.clone();
+        let task_b = tokio::spawn(async move {
+            let _ = ps_b
+                .apply(
+                    &json!({"phonebook_version": 20, "changed_profiles": {"222_1": profile("Binh", "b.png", 1)}}),
+                    200.0,
+                )
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ps.phonebook_version() != 20 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(write_calls.load(Ordering::Acquire), 1);
+
+        release.store(true, Ordering::Release);
+        task_a.await.unwrap();
+        task_b.await.unwrap();
+
+        let reopened = ProfileSync::open(&root.0);
+        assert_eq!(reopened.phonebook_version(), 20);
+        assert_eq!(reopened.state_json()["stored_profiles"], 1);
+        assert!((reopened.last_sync_at() - 100.0).abs() < 0.001);
     }
 
     #[tokio::test]
