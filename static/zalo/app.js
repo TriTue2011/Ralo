@@ -9614,8 +9614,13 @@ function renderFeed() {
     const avInfo = { uid, display_name: authorName, avatar_url: author.avatar_url || author.avatar || (item && (item.avatar_url || item.avatar)) || "" };
     const rawTs = item && (item.timestamp_ms || item.ts || item.time || item.updated_at || item.created_at);
     const tsSec = rawTs ? (Number(rawTs) > 1e12 ? Number(rawTs) / 1000 : Number(rawTs)) : 0;
-    const timeLabel = (item && item.date_str) || (tsSec ? fmtDT(tsSec) : "");
+    const baseTimeLabel = (item && item.date_str) || (tsSec ? fmtDT(tsSec) : "");
     const kind = item && item.kind;
+    let timeLabel = (item && item.time_label) || baseTimeLabel;
+    if (!(item && item.time_label) && (kind === "profile_activity" || kind === "my_album") && baseTimeLabel) {
+      if (item && item.time_source === "observed") timeLabel = "Quan sát lúc: " + baseTimeLabel;
+      else if (tsSec > 0) timeLabel = "Hoạt động tài khoản gần nhất: " + baseTimeLabel;
+    }
     const badge = (item && (item.status_badge || item.badge || item.kind_label)) || (kind === "cover" ? "Đổi ảnh bìa" : kind === "avatar" ? "Đổi ảnh đại diện" : kind === "status" ? "Trạng thái" : kind === "profile" ? "Hồ sơ" : "");
     const contentText = String((item && (item.text || item.content || item.status || item.caption)) || "");
 

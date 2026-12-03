@@ -184,8 +184,24 @@ async fn run_ws_consumer(
     cursors: Arc<CursorStore>,
     uid: String,
 ) {
-    let mut msg_cursor = cursors.load(Channel::Msg, &uid);
-    let mut ctrl_cursor = cursors.load(Channel::Ctrl, &uid);
+    struct WsChannelState {
+        cursor: Cursor,
+        last_known_epoch: u64,
+        valid_min_epoch: u64,
+    }
+    impl WsChannelState {
+        fn from_cursor(cursor: Cursor) -> Self {
+            let epoch = cursor.epoch();
+            Self {
+                cursor,
+                last_known_epoch: epoch,
+                valid_min_epoch: epoch,
+            }
+        }
+    }
+
+    let mut msg = WsChannelState::from_cursor(cursors.load(Channel::Msg, &uid));
+    let mut ctrl = WsChannelState::from_cursor(cursors.load(Channel::Ctrl, &uid));
     while let Some(QueuedWsFrame { data, epoch: frame_epoch }) = receiver.recv().await {
         if ingress.handle_from(data.clone(), "ws").await.is_err() {
             ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
@@ -196,22 +212,40 @@ async fn run_ws_consumer(
         // 2-15: sau khi lưu thành công, nạp lại từ store để bản sao cục bộ không tụt dưới
         // giá trị poller vừa lưu (hai writer ghi cùng kênh).
         let channel = ws_cursor_channel(&data);
-        let cursor = match channel {
-            Channel::Msg => &mut msg_cursor,
-            Channel::Ctrl => &mut ctrl_cursor,
+        let ch_state = match channel {
+            Channel::Msg => &mut msg,
+            Channel::Ctrl => &mut ctrl,
         };
-        cursor.sync_from(&cursors.load(channel, &uid));
-        if frame_epoch < cursor.epoch() {
+        let latest = cursors.load(channel, &uid);
+        if latest.epoch() > ch_state.last_known_epoch {
+            ch_state.last_known_epoch = latest.epoch();
+            ch_state.valid_min_epoch = latest.epoch();
+        }
+        ch_state.cursor.sync_from(&latest);
+        if frame_epoch < ch_state.valid_min_epoch {
             continue;
         }
-        let mut next = cursor.clone();
+        let base_epoch = ch_state.cursor.epoch();
+        let mut next = ch_state.cursor.clone();
         next.update(&data);
-        if next != *cursor {
+        if next != ch_state.cursor {
             let store = cursors.clone();
-            let saved = next.clone();
+            let saved = next;
             let own = uid.clone();
-            match tokio::task::spawn_blocking(move || store.save_with_base(channel, &own, frame_epoch, &saved)).await {
-                Ok(Ok(())) => *cursor = cursors.load(channel, &uid),
+            match tokio::task::spawn_blocking(move || {
+                store.save_with_base_checked(channel, &own, base_epoch, &saved)
+            })
+            .await
+            {
+                Ok(Ok((saved_cursor, applied))) => {
+                    if applied {
+                        ch_state.last_known_epoch = saved_cursor.epoch();
+                    } else if saved_cursor.epoch() > ch_state.last_known_epoch {
+                        ch_state.last_known_epoch = saved_cursor.epoch();
+                        ch_state.valid_min_epoch = saved_cursor.epoch();
+                    }
+                    ch_state.cursor = saved_cursor;
+                }
                 _ => ws_err.lock().unwrap().last_error = "khong_luu_duoc_cursor_ws".into(),
             }
         }
@@ -3465,5 +3499,101 @@ mod tests {
             CursorStore::open(&root.0).load(Channel::Msg, "fake-own").param(),
             "95,1,e30%3D%2C1"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h2_ws_two_consecutive_resets_keep_second_reset_and_still_reject_frames_before_poll_reset() {
+        let root1 = Fixture::new();
+        let cursors1 = Arc::new(CursorStore::open(&root1.0));
+        let mut init1 = Cursor::default();
+        init1.update(&json!({"lastActionId": "200", "lastActionIdOther": "40"}));
+        cursors1.save(Channel::Msg, "fake-own", &init1).unwrap();
+        assert_eq!(cursors1.epoch(Channel::Msg, "fake-own"), 0);
+
+        let store1 = Arc::new(Store::open(&root1.0, "fake-own").unwrap());
+        let ingress1 = Arc::new(Ingress::new(
+            store1,
+            Arc::new(EventHub::default()),
+            Webhooks::open(&root1.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let ws_err1 = Arc::new(Mutex::new(ws::Status::default()));
+        let (tx1, rx1) = mpsc::channel::<QueuedWsFrame>(16);
+        let pre_epoch1 = cursors1.epoch(Channel::Msg, "fake-own");
+        assert_eq!(pre_epoch1, 0);
+        tx1.send(QueuedWsFrame {
+            data: json!({
+                "msgs": [{"msgId": "m-ws-r1", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-r1", "ts": 1700000200000i64}],
+                "resetLastActionId": "81"
+            }),
+            epoch: pre_epoch1,
+        })
+        .await
+        .unwrap();
+        tx1.send(QueuedWsFrame {
+            data: json!({
+                "msgs": [{"msgId": "m-ws-r2", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-r2", "ts": 1700000201000i64}],
+                "resetLastActionId": "40"
+            }),
+            epoch: pre_epoch1,
+        })
+        .await
+        .unwrap();
+        drop(tx1);
+
+        run_ws_consumer(rx1, ingress1, ws_err1, cursors1.clone(), "fake-own".into()).await;
+
+        let reopened1 = CursorStore::open(&root1.0).load(Channel::Msg, "fake-own");
+        assert_eq!(reopened1.param(), "40,1,e30%3D%2C1");
+        assert_eq!(reopened1.epoch(), 2);
+
+        let root2 = Fixture::new();
+        let cursors2 = Arc::new(CursorStore::open(&root2.0));
+        let mut init2 = Cursor::default();
+        init2.update(&json!({"lastActionId": "200", "lastActionIdOther": "40"}));
+        cursors2.save(Channel::Msg, "fake-own", &init2).unwrap();
+        assert_eq!(cursors2.epoch(Channel::Msg, "fake-own"), 0);
+
+        let store2 = Arc::new(Store::open(&root2.0, "fake-own").unwrap());
+        let ingress2 = Arc::new(Ingress::new(
+            store2,
+            Arc::new(EventHub::default()),
+            Webhooks::open(&root2.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let ws_err2 = Arc::new(Mutex::new(ws::Status::default()));
+        let (tx2, rx2) = mpsc::channel::<QueuedWsFrame>(16);
+        let pre_epoch2 = cursors2.epoch(Channel::Msg, "fake-own");
+        assert_eq!(pre_epoch2, 0);
+        tx2.send(QueuedWsFrame {
+            data: json!({
+                "msgs": [{"msgId": "m-ws-r3", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-r3", "ts": 1700000202000i64}],
+                "resetLastActionId": "81"
+            }),
+            epoch: pre_epoch2,
+        })
+        .await
+        .unwrap();
+        tx2.send(QueuedWsFrame {
+            data: json!({
+                "msgs": [{"msgId": "m-ws-r4", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-r4", "ts": 1700000203000i64}],
+                "resetLastActionId": "40"
+            }),
+            epoch: pre_epoch2,
+        })
+        .await
+        .unwrap();
+        drop(tx2);
+
+        let mut poll_reset = cursors2.load(Channel::Msg, "fake-own");
+        poll_reset.update(&json!({"resetLastActionId": "500"}));
+        cursors2.save(Channel::Msg, "fake-own", &poll_reset).unwrap();
+        assert_eq!(cursors2.epoch(Channel::Msg, "fake-own"), 1);
+
+        run_ws_consumer(rx2, ingress2, ws_err2, cursors2.clone(), "fake-own".into()).await;
+
+        let reopened2 = CursorStore::open(&root2.0).load(Channel::Msg, "fake-own");
+        assert_eq!(reopened2.param(), "500,1,e30%3D%2C1");
+        assert_eq!(reopened2.epoch(), 1);
     }
 }

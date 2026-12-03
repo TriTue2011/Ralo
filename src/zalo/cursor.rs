@@ -1,9 +1,37 @@
-use std::{collections::HashMap, fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, Weak}};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use crate::storage::write_private_atomic;
 
-static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+static PATH_STATES: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<Value>>>>> = OnceLock::new();
+
+fn next_reset_token() -> u64 {
+    static SALT: OnceLock<u64> = OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let salt = *SALT.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        if getrandom::fill(&mut bytes).is_ok() {
+            u64::from_le_bytes(bytes)
+        } else {
+            0x9e37_79b9_7f4a_7c15
+        }
+    });
+    loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = salt ^ seq;
+        if token != 0 {
+            return token;
+        }
+    }
+}
 
 fn path_lock_key(path: &Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
@@ -15,17 +43,17 @@ fn path_lock_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+fn path_state(path: &Path) -> Arc<Mutex<Value>> {
     let key = path_lock_key(path);
-    let table = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let table = PATH_STATES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
         return existing;
     }
     map.retain(|_, w| w.strong_count() > 0);
-    let lock = Arc::new(Mutex::new(()));
-    map.insert(key, Arc::downgrade(&lock));
-    lock
+    let state = Arc::new(Mutex::new(json!({})));
+    map.insert(key, Arc::downgrade(&state));
+    state
 }
 
 #[derive(Clone, Copy)]
@@ -36,8 +64,15 @@ pub fn text(value: &Value) -> String {
     match value { Value::String(v) => v.clone(), Value::Number(v) => v.to_string(), _ => String::new() }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ResetMeta {
+    base_epoch: Option<u64>,
+    token: Option<u64>,
+    prev_token: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
-pub struct Cursor(Value, u64, Option<u64>);
+pub struct Cursor(Value, u64, ResetMeta);
 
 impl PartialEq for Cursor {
     fn eq(&self, other: &Self) -> bool {
@@ -47,7 +82,11 @@ impl PartialEq for Cursor {
 
 impl Default for Cursor {
     fn default() -> Self {
-        Self(json!({"lastActionId":"1","lastActionIdOther":"1","queues":{}}), 0, None)
+        Self(
+            json!({"lastActionId":"1","lastActionIdOther":"1","queues":{}}),
+            0,
+            ResetMeta::default(),
+        )
     }
 }
 
@@ -63,35 +102,81 @@ fn moi_hon(cu: &Value, moi: &Value) -> bool {
 impl Cursor {
     pub fn epoch(&self) -> u64 { self.1 }
 
-    pub fn base_epoch(&self) -> u64 { self.2.unwrap_or(self.1) }
+    pub fn base_epoch(&self) -> u64 { self.2.base_epoch.unwrap_or(self.1) }
 
     fn to_stored_value(&self) -> Value {
         let mut val = self.0.clone();
         if self.1 > 0 { val["resetEpoch"] = json!(self.1); }
+        if let Some(tok) = self.2.token { val["resetToken"] = json!(tok); }
         val
     }
 
     pub fn sync_from(&mut self, other: &Cursor) {
         if other.1 > self.1 {
-            *self = Self(other.0.clone(), other.1, None);
+            *self = Self(
+                other.0.clone(),
+                other.1,
+                ResetMeta {
+                    base_epoch: None,
+                    token: other.2.token,
+                    prev_token: None,
+                },
+            );
         } else if other.1 == self.1 {
             self.merge_newer(other);
+            if self.2.token.is_none() {
+                self.2.token = other.2.token;
+            }
         }
     }
 
     fn apply_from_base(&mut self, base_epoch: u64, incoming: &Cursor) -> bool {
-        let effective_base = match incoming.2 {
+        if incoming.2.base_epoch.is_some()
+            && incoming.2.token.is_some()
+            && incoming.2.token == self.2.token
+            && incoming.1 == self.1
+        {
+            let before = self.0.clone();
+            self.merge_newer(incoming);
+            return self.0 != before;
+        }
+        if incoming.2.base_epoch.is_some()
+            && incoming.2.prev_token.is_some()
+            && incoming.2.prev_token == self.2.token
+            && incoming.1 > self.1
+        {
+            let next_epoch = self.1.saturating_add(1);
+            *self = Self(
+                incoming.0.clone(),
+                next_epoch,
+                ResetMeta {
+                    base_epoch: None,
+                    token: incoming.2.token,
+                    prev_token: None,
+                },
+            );
+            return true;
+        }
+        let effective_base = match incoming.2.base_epoch {
             Some(rb) => base_epoch.min(rb),
             None => base_epoch,
         };
-        let is_reset = incoming.2.is_some() || incoming.1 > effective_base;
+        let is_reset = incoming.2.base_epoch.is_some() || incoming.1 > effective_base;
         if effective_base < self.1 {
             return false;
         }
         if effective_base == self.1 {
             if is_reset {
                 let next_epoch = self.1.saturating_add(1);
-                *self = Self(incoming.0.clone(), next_epoch, None);
+                *self = Self(
+                    incoming.0.clone(),
+                    next_epoch,
+                    ResetMeta {
+                        base_epoch: None,
+                        token: incoming.2.token,
+                        prev_token: None,
+                    },
+                );
                 return true;
             }
             let before = self.0.clone();
@@ -103,7 +188,15 @@ impl Cursor {
         } else {
             incoming.1.max(effective_base)
         };
-        *self = Self(incoming.0.clone(), next_epoch, None);
+        *self = Self(
+            incoming.0.clone(),
+            next_epoch,
+            ResetMeta {
+                base_epoch: None,
+                token: incoming.2.token,
+                prev_token: None,
+            },
+        );
         true
     }
 
@@ -114,6 +207,13 @@ impl Cursor {
             .unwrap_or(0)
     }
 
+    fn token_from_value(value: &Value) -> Option<u64> {
+        value
+            .get("resetToken")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+            .filter(|t| *t > 0)
+    }
+
     pub fn from_value(value: &Value) -> Self {
         let mut out = Self::default();
         for key in ["lastActionId", "lastActionIdOther"] {
@@ -121,7 +221,11 @@ impl Cursor {
         }
         out.merge_queues(&value["queues"]);
         out.1 = Self::epoch_from_value(value);
-        out.2 = None;
+        out.2 = ResetMeta {
+            base_epoch: None,
+            token: Self::token_from_value(value),
+            prev_token: None,
+        };
         out
     }
 
@@ -155,12 +259,17 @@ impl Cursor {
     pub fn update(&mut self, data: &Value) {
         let reset = text(&data["resetLastActionId"]);
         if !matches!(reset.as_str(), "" | "0" | "NaN") {
-            let base = self.2.unwrap_or(self.1);
+            let base = self.2.base_epoch.unwrap_or(self.1);
+            let prev_token = self.2.token;
             let next_epoch = self.1.saturating_add(1);
             *self = Self::default();
             self.0["lastActionId"] = json!(reset);
             self.1 = next_epoch;
-            self.2 = Some(base);
+            self.2 = ResetMeta {
+                base_epoch: Some(base),
+                token: Some(next_reset_token()),
+                prev_token,
+            };
             return;
         }
         for key in ["lastActionId", "lastActionIdOther"] {
@@ -181,28 +290,37 @@ impl Cursor {
 
 pub struct CursorStore {
     path: PathBuf,
-    file_lock: Arc<Mutex<()>>,
-    data: Mutex<Value>,
+    data: Arc<Mutex<Value>>,
     corrupt: bool,
 }
 impl CursorStore {
     pub fn open(dir: &Path) -> Self {
         let path = dir.join("sync_cursor.json");
-        let file_lock = path_lock(&path);
-        let (data, corrupt) = {
-            let _io_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let data = path_state(&path);
+        let corrupt = {
+            let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
             match fs::read(&path) {
                 Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(v) if v.is_object() => (v, false),
-                    _ => (json!({}), true),
+                    Ok(v) if v.is_object() => {
+                        *guard = v;
+                        false
+                    }
+                    _ => true,
                 },
-                Err(error) => (json!({}), error.kind() != io::ErrorKind::NotFound),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    *guard = json!({});
+                    false
+                }
+                Err(_) => true,
             }
         };
-        Self { path, file_lock, data: Mutex::new(data), corrupt }
+        Self { path, data, corrupt }
     }
 
     pub fn load(&self, channel: Channel, uid: &str) -> Cursor {
+        if self.corrupt {
+            return Cursor::default();
+        }
         let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let saved = text(&data["uid"]);
         if !saved.is_empty() && saved != uid { return Cursor::default(); }
@@ -210,6 +328,9 @@ impl CursorStore {
     }
 
     pub fn epoch(&self, channel: Channel, uid: &str) -> u64 {
+        if self.corrupt {
+            return 0;
+        }
         let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let saved = text(&data["uid"]);
         if !saved.is_empty() && saved != uid {
@@ -219,13 +340,16 @@ impl CursorStore {
     }
 
     pub fn save(&self, channel: Channel, uid: &str, cursor: &Cursor) -> io::Result<()> {
-        self.save_with_base(channel, uid, cursor.base_epoch(), cursor)
+        self.save_with_base_checked(channel, uid, cursor.base_epoch(), cursor).map(|_| ())
     }
 
     pub fn save_with_base(&self, channel: Channel, uid: &str, base_epoch: u64, cursor: &Cursor) -> io::Result<()> {
+        self.save_with_base_checked(channel, uid, base_epoch, cursor).map(|_| ())
+    }
+
+    pub fn save_with_base_checked(&self, channel: Channel, uid: &str, base_epoch: u64, cursor: &Cursor) -> io::Result<(Cursor, bool)> {
         // Không ghi đè tệp hỏng: cần chủ kho giữ nguyên bytes để phục hồi.
         if self.corrupt { return Err(io::Error::other("tep_cursor_hong")); }
-        let _io_guard = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let disk_data = match fs::read(&self.path) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -247,19 +371,20 @@ impl CursorStore {
             }
             next
         };
-        // H2: đồng bộ theo (resetEpoch, monotonic) dưới khoá tệp + mutex của store — reset có epoch mới
+        // H2: đồng bộ theo (resetEpoch, monotonic) dưới khoá state dùng chung theo đường dẫn — reset có epoch mới
         // thắng bản sao cũ và xóa sạch lastActionIdOther/queues; cùng epoch vẫn giữ đơn điệu.
         let mut effective = Cursor::from_value(&next[channel.name()]);
-        if effective.apply_from_base(base_epoch, cursor) {
+        let applied = effective.apply_from_base(base_epoch, cursor);
+        if applied {
             next[channel.name()] = effective.to_stored_value();
         }
         if disk_data.as_ref() == Some(&next) {
             *data = next;
-            return Ok(());
+            return Ok((effective, applied));
         }
         write_private_atomic(&self.path, &serde_json::to_vec_pretty(&next)?)?;
         *data = next;
-        Ok(())
+        Ok((effective, applied))
     }
 }
 
@@ -586,5 +711,68 @@ mod tests {
         store.save_with_base(Channel::Msg, "fake-own", 1, &reset2).unwrap();
         assert_eq!(store.epoch(Channel::Msg, "fake-own"), 2);
         assert_eq!(store.load(Channel::Msg, "fake-own").param(), "40,1,e30%3D%2C1");
+    }
+
+    #[test]
+    fn consecutive_saves_on_same_reset_cursor_variable_advance_and_still_reject_stale_writer() {
+        let root = Fixture::new();
+        let store = CursorStore::open(&root.0);
+        let mut init = Cursor::default();
+        init.update(&json!({"lastActionId": 200, "lastActionIdOther": 40, "queueStatus": {"q": {"lastId": 7, "ids": [7]}}}));
+        store.save(Channel::Msg, "fake-own", &init).unwrap();
+
+        let mut c = store.load(Channel::Msg, "fake-own");
+        c.update(&json!({"resetLastActionId": "81"}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+
+        c.update(&json!({"lastActionId": 95}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+        let reopened1 = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
+        assert_eq!(reopened1.param(), "95,1,e30%3D%2C1");
+        assert_eq!(reopened1.epoch(), 1);
+
+        c.update(&json!({"lastActionId": 90}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+        assert_eq!(CursorStore::open(&root.0).load(Channel::Msg, "fake-own").param(), "95,1,e30%3D%2C1");
+
+        c.update(&json!({"resetLastActionId": "40"}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+        let reopened2 = CursorStore::open(&root.0);
+        let loaded2 = reopened2.load(Channel::Msg, "fake-own");
+        assert_eq!(loaded2.param(), "40,1,e30%3D%2C1");
+        assert_eq!(loaded2.epoch(), 2);
+
+        let mut other = reopened2.load(Channel::Msg, "fake-own");
+        other.update(&json!({"resetLastActionId": "77"}));
+        reopened2.save(Channel::Msg, "fake-own", &other).unwrap();
+        assert_eq!(CursorStore::open(&root.0).epoch(Channel::Msg, "fake-own"), 3);
+
+        c.update(&json!({"lastActionId": 50}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+        let final_loaded = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
+        assert_eq!(final_loaded.param(), "77,1,e30%3D%2C1");
+        assert_eq!(final_loaded.epoch(), 3);
+    }
+
+    #[test]
+    fn second_store_reads_reset_from_first_store_without_saving() {
+        let root = Fixture::new();
+        let store_a = CursorStore::open(&root.0);
+        let mut init = Cursor::default();
+        init.update(&json!({"lastActionId": 200, "lastActionIdOther": 40, "queueStatus": {"q": {"lastId": 7, "ids": [7]}}}));
+        store_a.save(Channel::Msg, "fake-own", &init).unwrap();
+
+        let store_b = CursorStore::open(&root.0);
+        assert_eq!(store_b.epoch(Channel::Msg, "fake-own"), 0);
+        assert!(store_b.load(Channel::Msg, "fake-own").param().starts_with("200,40,"));
+
+        let mut reset = store_a.load(Channel::Msg, "fake-own");
+        reset.update(&json!({"resetLastActionId": "81"}));
+        store_a.save(Channel::Msg, "fake-own", &reset).unwrap();
+
+        assert_eq!(store_b.epoch(Channel::Msg, "fake-own"), 1);
+        let seen_by_b = store_b.load(Channel::Msg, "fake-own");
+        assert_eq!(seen_by_b.param(), "81,1,e30%3D%2C1");
+        assert_eq!(seen_by_b.epoch(), 1);
     }
 }

@@ -998,4 +998,100 @@ mod tests {
         let persisted = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
         assert_eq!(persisted.param(), "81,1,e30%3D%2C1");
     }
+
+    #[tokio::test]
+    async fn poller_adopts_reset_from_another_cursor_store_after_empty_response() {
+        use axum::http::Uri;
+
+        let root = crate::test_support::Fixture::new();
+        let store_a = Arc::new(CursorStore::open(&root.0));
+        let mut initial = Cursor::default();
+        initial.update(&json!({"lastActionId": 200, "lastActionIdOther": 40, "queueStatus": {"q": {"lastId": 7, "ids": [7]}}}));
+        store_a.save(Channel::Msg, "fake-own", &initial).unwrap();
+
+        let store_b = Arc::new(CursorStore::open(&root.0));
+        let loaded_b = store_b.load(Channel::Msg, "fake-own");
+
+        let seen_params = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hit1_flag = Arc::new(AtomicBool::new(false));
+        let sp = seen_params.clone();
+        let sa = store_a.clone();
+        let hf = hit1_flag.clone();
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/poll/",
+            get(move |uri: Uri| {
+                let sp = sp.clone();
+                let sa = sa.clone();
+                let hf = hf.clone();
+                async move {
+                    let params = uri
+                        .query()
+                        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("params=")))
+                        .unwrap_or("")
+                        .to_owned();
+                    let hit = {
+                        let mut log = sp.lock().unwrap();
+                        let idx = log.len();
+                        log.push(params);
+                        idx
+                    };
+                    if hit == 0 {
+                        let mut reset = sa.load(Channel::Msg, "fake-own");
+                        reset.update(&json!({"resetLastActionId": "81"}));
+                        sa.save(Channel::Msg, "fake-own", &reset).unwrap();
+                        Json(json!({"error_code": 0, "data": ""}))
+                    } else {
+                        hf.store(true, Ordering::Release);
+                        Json(json!({"error_code": 0, "data": ""}))
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let store = Arc::new(crate::store::Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(
+            store,
+            Arc::new(crate::events::EventHub::default()),
+            crate::webhooks::Webhooks::open(&root.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let mut poller = Poller::new(
+            vec![format!("http://{}/poll", fake.addr)],
+            1,
+            endpoints,
+            http,
+            String::new(),
+            (30, 695),
+            loaded_b,
+        );
+        poller.poll_pause = Duration::from_millis(2);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let valid = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(poller.run(
+            Channel::Msg,
+            "fake-own".into(),
+            store_b.clone(),
+            ingress,
+            status,
+            valid.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !hit1_flag.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        valid.store(false, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+
+        let recorded = seen_params.lock().unwrap();
+        assert!(recorded.len() >= 2);
+        assert!(recorded[0].starts_with("200,40,"), "{}", recorded[0]);
+        assert!(recorded[1].starts_with("81,1,"), "{}", recorded[1]);
+    }
 }
