@@ -415,10 +415,10 @@ struct ZCloudState {
 
 async fn fake_zcloud(State(state): State<ZCloudState>, request: Request) -> Response {
     let (method, path, q, encoded) = extract_params(request).await;
-    if path == "/api/zcloud/get-viewer-key" {
+    if path == "/api/getCloudViewerKey" {
         assert_eq!(method, "GET");
         let req_body = crypto::postlogin(&json!({"data": encoded}), SESSION_KEY).unwrap();
-        assert!(req_body["imei"].is_string());
+        assert_eq!(req_body, json!({}));
         state.zcloud_key_calls.fetch_add(1, Ordering::SeqCst);
         return Json(json!({
             "error_code": 0,
@@ -430,10 +430,10 @@ async fn fake_zcloud(State(state): State<ZCloudState>, request: Request) -> Resp
         }))
         .into_response();
     }
-    if path == "/api/zfamily/get-viewer-key" {
+    if path == "/api/getFamilyViewerKey" {
         assert_eq!(method, "GET");
         let req_body = crypto::postlogin(&json!({"data": encoded}), SESSION_KEY).unwrap();
-        assert!(req_body["imei"].is_string());
+        assert_eq!(req_body, json!({}));
         state.zfamily_key_calls.fetch_add(1, Ordering::SeqCst);
         let b64_key = STANDARD.encode(ZFAMILY_RAW_KEY);
         return Json(json!({
@@ -521,13 +521,13 @@ async fn zcloud_and_zfamily_all_14_services_cache_refresh_and_override() {
         ("get_usage_z_cloud", json!({}), "GET", "/cloudmedia/info/pc/v2/usage", json!({"imei": dev})),
         ("get_family_usage", json!({}), "GET", "/cloudmedia/info/pc/v1/family-usage", json!({"imei": dev})),
         ("get_family_profile", json!({}), "GET", "/zfamily/pc/family-profile/v1/family", json!({"imei": dev})),
-        ("get_cloud_upload_url", json!({"numberOfFiles": 5}), "GET", "/zalocloud/migration/v1/getuploadurl", json!({"numberOfFiles": 5, "imei": dev})),
-        ("get_cloud_download_urls", json!({"listNoiseIds": ["n1", "n2"]}), "POST", "/cloudmedia/downloadurls/pc/v1", json!({"listNoiseIds": ["n1", "n2"], "imei": dev})),
-        ("verify_cloud_media", json!({"options": {"cursor": "c1"}}), "POST", "/cloudmedia/queue/pc/verify", json!({"cursor": "c1", "imei": dev})),
+        ("get_cloud_upload_url", json!({"numberOfFiles": 5}), "GET", "/zalocloud/migration/v1/getuploadurl", json!({"number_of_files": 5, "imei": dev})),
+        ("get_cloud_download_urls", json!({"listNoiseIds": ["n1", "n2"]}), "GET", "/cloudmedia/downloadurls/pc/v1", json!({"list_noise_ids": ["n1", "n2"], "imei": dev})),
+        ("verify_cloud_media", json!({"options": {"cursor": "c1"}}), "GET", "/cloudmedia/queue/pc/verify", json!({"cursor": "c1", "imei": dev})),
         ("ack_cloud_onboarding", json!({"payload": {"step": 1}}), "POST", "/cloudmedia/onboarding/pc/ack/v1", json!({"step": 1})),
         ("submit_cloud_verify_action", json!({"payload": {"action": "verify"}}), "POST", "/cloudmedia/onboarding/pc/ack/v2", json!({"action": "verify"})),
         ("migrate_cloud_recent", json!({"payload": {"limit": 10}}), "POST", "/zalocloud/migration/v1/migraterecent", json!({"limit": 10})),
-        ("reset_cloud_queue", json!({"confirm": true}), "POST", "/cloudmedia/queue/pc/reset", json!({"imei": dev})),
+        ("reset_cloud_queue", json!({"confirm": true}), "GET", "/cloudmedia/queue/pc/reset", json!({"imei": dev})),
         ("submit_cloud_media_ext_info", json!({"info": [{"id": "m1"}]}), "POST", "/cloudmedia/queue/pc/submitMediaExtInfo", json!({"info": [{"id": "m1"}], "imei": dev})),
     ];
 
@@ -586,8 +586,8 @@ async fn zcloud_and_zfamily_all_14_services_cache_refresh_and_override() {
     // Defaults and CSV edge cases (using cached viewer key)
     *state.override_enk.lock().unwrap() = None;
     for (action, input, expected_body) in [
-        ("get_cloud_upload_url", json!({}), json!({"numberOfFiles": 1, "imei": dev})),
-        ("get_cloud_download_urls", json!({"listNoiseIds": "n3, n4"}), json!({"listNoiseIds": ["n3", "n4"], "imei": dev})),
+        ("get_cloud_upload_url", json!({}), json!({"number_of_files": 1, "imei": dev})),
+        ("get_cloud_download_urls", json!({"listNoiseIds": "n3, n4"}), json!({"list_noise_ids": ["n3", "n4"], "imei": dev})),
         ("verify_cloud_media", json!({}), json!({"imei": dev})),
         ("ack_cloud_onboarding", json!({}), json!({})),
     ] {

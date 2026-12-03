@@ -1566,11 +1566,11 @@ async fn moi_lam_get_cloud_viewer_key_and_cache() {
         let hits = hits_clone.clone();
         async move {
             assert_eq!(request.method(), Method::GET);
-            assert_eq!(request.uri().path(), "/api/zcloud/get-viewer-key");
+            assert_eq!(request.uri().path(), "/api/getCloudViewerKey");
             let url = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
             let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
             let body = decode_request_params(&q, &[], true);
-            assert_eq!(body, json!({"imei": "fake-device"}));
+            assert_eq!(body, json!({}));
             let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
             Json(native_envelope(json!({"key": format!("cloud-v{n}")})))
         }
@@ -1628,11 +1628,11 @@ async fn moi_lam_get_family_viewer_key_and_cache() {
         let hits = hits_clone.clone();
         async move {
             assert_eq!(request.method(), Method::GET);
-            assert_eq!(request.uri().path(), "/api/zfamily/get-viewer-key");
+            assert_eq!(request.uri().path(), "/api/getFamilyViewerKey");
             let url = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
             let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
             let body = decode_request_params(&q, &[], true);
-            assert_eq!(body, json!({"imei": "fake-device"}));
+            assert_eq!(body, json!({}));
             let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
             Json(native_envelope(json!({"key": format!("family-v{n}")})))
         }
