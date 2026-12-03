@@ -246,6 +246,34 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
 
 fn error(status: StatusCode, code: &str) -> Response { (status, Json(json!({"error":code}))).into_response() }
 
+/// Hạn đọc trọn thân yêu cầu JSON/âm thanh nhỏ (≤ 64 KiB): client nhỏ giọt từng byte không được giữ task vô hạn.
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+enum BodyError { TooLarge, TimedOut }
+
+impl BodyError {
+    /// 413 với mã `too_large` do nơi gọi chọn (giữ nguyên mã cũ của từng đường), hoặc 408 khi hết giờ.
+    fn response(&self, too_large: &str) -> Response {
+        match self {
+            Self::TooLarge => error(StatusCode::PAYLOAD_TOO_LARGE, too_large),
+            Self::TimedOut => error(StatusCode::REQUEST_TIMEOUT, "het_gio_doc_than"),
+        }
+    }
+}
+
+/// `to_bytes` có hạn giờ: dùng cho MỌI chỗ đọc thân nhỏ vào RAM (JSON, âm thanh ≤ 64 KB). Tải lên lớn có hạn riêng ở `attachment.rs`.
+async fn read_body(body: axum::body::Body, limit: usize) -> Result<axum::body::Bytes, BodyError> {
+    read_body_within(body, limit, BODY_READ_TIMEOUT).await
+}
+
+async fn read_body_within(body: axum::body::Body, limit: usize, within: std::time::Duration) -> Result<axum::body::Bytes, BodyError> {
+    match tokio::time::timeout(within, to_bytes(body, limit)).await {
+        Ok(Ok(raw)) => Ok(raw),
+        Ok(Err(_)) => Err(BodyError::TooLarge),
+        Err(_) => Err(BodyError::TimedOut),
+    }
+}
+
 fn token(headers: &HeaderMap) -> &str {
     let cookie_tok = headers.get_all(header::COOKIE).iter().filter_map(|h| h.to_str().ok())
         .flat_map(|s| s.split(';')).filter_map(|part| part.trim().split_once('='))
@@ -302,8 +330,8 @@ async fn app_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Json<Val
 }
 
 async fn login(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
-    let raw = match to_bytes(request.into_body(), MAX_JSON).await {
-        Ok(raw) => raw, Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon"),
+    let raw = match read_body(request.into_body(), MAX_JSON).await {
+        Ok(raw) => raw, Err(e) => return e.response("json_qua_lon"),
     };
     let body: Value = match serde_json::from_slice(&raw) {
         Ok(body) => body, Err(_) => return error(StatusCode::BAD_REQUEST, "json_khong_hop_le"),
@@ -361,8 +389,8 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
 async fn qr_new(State(app): State<Arc<App>>, request: Request) -> Response {
     if !authenticated(&app, request.headers()) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
-    let Ok(raw) = to_bytes(request.into_body(), MAX_JSON).await else {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon");
+    let raw = match read_body(request.into_body(), MAX_JSON).await {
+        Ok(raw) => raw, Err(e) => return e.response("json_qua_lon"),
     };
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     if body.get("add").is_some_and(|value|!value.is_boolean()) {return error(StatusCode::BAD_REQUEST,"add_phai_la_bool");}
@@ -422,6 +450,7 @@ async fn zalo_stub(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
 mod tests {
     use super::*;
     use axum::{body::Body, http::Request as HttpRequest};
+    use futures_util::StreamExt;
     use tower::ServiceExt;
 
     fn app() -> (Router, crate::test_support::Fixture) {
@@ -444,6 +473,21 @@ mod tests {
         let cookie = headers[header::SET_COOKIE].to_str().unwrap();
         for flag in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=28800"] { assert!(cookie.contains(flag)); }
         cookie.split(';').next().unwrap().to_string()
+    }
+
+    /// Thân nhỏ giọt (gửi một khúc rồi im) bị cắt bằng 408 thay vì giữ task vô hạn; thân vượt trần vẫn 413; thân bình thường đọc đủ.
+    #[tokio::test]
+    async fn body_read_times_out_on_stalled_bodies_and_still_limits_size() {
+        use std::time::Duration;
+        let stalled = Body::from_stream(futures_util::stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"a\":")) })
+            .chain(futures_util::stream::pending()));
+        let began = std::time::Instant::now();
+        assert!(matches!(read_body_within(stalled, 1024, Duration::from_millis(300)).await, Err(BodyError::TimedOut)));
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert!(matches!(read_body_within(Body::from(vec![0u8; 2048]), 1024, Duration::from_secs(5)).await, Err(BodyError::TooLarge)));
+        assert_eq!(read_body_within(Body::from("{}"), 1024, Duration::from_secs(5)).await.ok().as_deref(), Some(b"{}".as_slice()));
+        assert_eq!(BodyError::TimedOut.response("x").status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(BodyError::TooLarge.response("x").status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

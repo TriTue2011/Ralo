@@ -1,5 +1,7 @@
 use std::sync::Arc;
-use axum::{Json, body::to_bytes, extract::{State, Request, Path}, http::{StatusCode, HeaderMap, header, Uri}, response::{IntoResponse, Response}};
+use axum::{Json, extract::{State, Request, Path}, http::{StatusCode, HeaderMap, header, Uri}, response::{IntoResponse, Response}};
+#[cfg(test)]
+use axum::body::to_bytes; // chỉ test (qua `use super::*`) còn dùng; mã chạy thật đọc thân bằng `read_body` có hạn giờ
 use serde_json::{Value, json};
 
 use super::{App, MAX_JSON, error, send};
@@ -109,11 +111,12 @@ pub(super) async fn body_traced(
     caller: &str,
     path: &str,
 ) -> Result<Value, Response> {
-    let raw = match to_bytes(request.into_body(), MAX_JSON).await {
+    let raw = match super::read_body(request.into_body(), MAX_JSON).await {
         Ok(raw) => raw,
-        Err(_) => {
-            trace_rest_call(trace, None, caller, path, StatusCode::PAYLOAD_TOO_LARGE, Some("json_qua_lon"), "");
-            return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "json_qua_lon"));
+        Err(e) => {
+            let response = e.response("json_qua_lon");
+            trace_rest_call(trace, None, caller, path, response.status(), Some("json_qua_lon"), "");
+            return Err(response);
         }
     };
     let value: Value = match serde_json::from_slice(&raw) {
@@ -277,11 +280,12 @@ pub(super) async fn audio_in(State(app): State<Arc<App>>, Path(id): Path<u32>, r
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::UNAUTHORIZED, Some("chua_dang_nhap_app"), &req_extra);
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
-    let bytes = match axum::body::to_bytes(request.into_body(), 64000).await {
+    let bytes = match super::read_body(request.into_body(), 64000).await {
         Ok(b) => b,
-        Err(_) => {
-            trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::PAYLOAD_TOO_LARGE, Some("am_thanh_qua_lon"), &req_extra);
-            return error(StatusCode::PAYLOAD_TOO_LARGE, "am_thanh_qua_lon");
+        Err(e) => {
+            let response = e.response("am_thanh_qua_lon");
+            trace_rest_call(&app.zalo.trace, None, caller, &path, response.status(), Some("am_thanh_qua_lon"), &req_extra);
+            return response;
         }
     };
     if bytes.is_empty() {
@@ -317,11 +321,12 @@ pub(super) async fn video_in(State(app): State<Arc<App>>, Path(id): Path<u32>, r
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::UNAUTHORIZED, Some("chua_dang_nhap_app"), &req_extra);
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
-    let bytes = match axum::body::to_bytes(request.into_body(), MAX_JPEG).await {
+    let bytes = match super::read_body(request.into_body(), MAX_JPEG).await {
         Ok(b) => b,
-        Err(_) => {
-            trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::PAYLOAD_TOO_LARGE, Some("khung_qua_lon"), &req_extra);
-            return error(StatusCode::PAYLOAD_TOO_LARGE, "khung_qua_lon");
+        Err(e) => {
+            let response = e.response("khung_qua_lon");
+            trace_rest_call(&app.zalo.trace, None, caller, &path, response.status(), Some("khung_qua_lon"), &req_extra);
+            return response;
         }
     };
     let Some(receive) = app.zalo.receive() else {
@@ -881,11 +886,13 @@ pub(super) async fn say(State(app): State<Arc<App>>, request: Request) -> Respon
         return error(StatusCode::PAYLOAD_TOO_LARGE, "am_thanh_qua_lon");
     }
     let ctype = request.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-    let raw = match axum::body::to_bytes(request.into_body(), 8 * 1024 * 1024 + 4096).await {
+    // Thân tới 8 MiB: hạn riêng 120 giây (đường chậm vẫn qua được, client nhỏ giọt thì bị cắt).
+    let raw = match super::read_body_within(request.into_body(), 8 * 1024 * 1024 + 4096, std::time::Duration::from_secs(120)).await {
         Ok(raw) => raw,
-        Err(_) => {
-            trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::PAYLOAD_TOO_LARGE, Some("am_thanh_qua_lon"), "");
-            return error(StatusCode::PAYLOAD_TOO_LARGE, "am_thanh_qua_lon");
+        Err(e) => {
+            let response = e.response("am_thanh_qua_lon");
+            trace_rest_call(&app.zalo.trace, None, caller, &path, response.status(), Some("am_thanh_qua_lon"), "");
+            return response;
         }
     };
     let attachment = match super::attachment::parse(&raw, &ctype) {
