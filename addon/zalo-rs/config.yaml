@@ -7,6 +7,10 @@ arch:
   - amd64
   - aarch64
 # Ảnh khởi động đa kiến trúc (amd64 + arm64) công khai, không chứa mã; lần đầu dùng github_token tải nhị phân từ kho riêng Ralo.
+# BẮT BUỘC CÔNG KHAI: image này PHẢI ở chế độ Public trên GHCR — Home Assistant kéo image không cần đăng nhập.
+# Package mới dưới personal account mặc định là private; nếu để private thì cài Add-on sạch sẽ không pull được image.
+# Làm công khai một lần trên github.com (Packages -> zalo-rs-loader -> Change visibility -> Public).
+# Workflow image.yml kiểm pull ẩn danh sau mỗi lần push; chưa công khai thì workflow đỏ.
 image: "ghcr.io/tritue2011/zalo-rs-loader"
 init: true
 startup: "application"

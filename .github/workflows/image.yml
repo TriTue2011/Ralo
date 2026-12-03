@@ -245,3 +245,14 @@ jobs:
             org.opencontainers.image.version=${{ needs.verify.outputs.app_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Kiểm pull ẨN DANH sau khi đẩy: chứng minh package loader đang Public trên GHCR.
+      # Home Assistant kéo image không cần đăng nhập; package mới mặc định private nên
+      # chưa công khai thì bước này đỏ đúng sự thật — KHÔNG được bỏ bước để cho xanh.
+      # Bước này đăng xuất GHCR trước khi pull nên phải đứng SAU bước đẩy, là bước cuối.
+      - name: Kiểm pull ẩn danh image loader (phải công khai)
+        if: needs.verify.outputs.tag != ''
+        env:
+          LOADER_IMAGE: ghcr.io/tritue2011/zalo-rs-loader
+          LOADER_TAGS: ${{ needs.verify.outputs.loader_tags }}
+        run: bash scripts/check-ghcr-anonymous-pull.sh
