@@ -14,6 +14,7 @@ use crate::storage::write_private_atomic;
 
 pub const KINDS: [&str; 4] = ["message", "group_event", "reaction", "call"];
 const MAX_LAST_DELIVERIES: usize = 20;
+const QUEUE_CAPACITY: usize = 200;
 const ERROR_LOG_FILENAME: &str = "webhook_errors.jsonl";
 const MAX_ERROR_LOG_LINES: usize = 200;
 const MAX_ERROR_LOG_BYTES: u64 = 256 * 1024;
@@ -119,7 +120,10 @@ pub struct Webhooks {
     error_log_path: PathBuf,
     config: Mutex<Value>,
     client: Client,
-    sender: mpsc::Sender<(String, Value)>,
+    /// Mỗi loại sự kiện (thứ tự như `KINDS`) một hàng đợi + một worker riêng: một đích treo chỉ làm chậm đúng loại của nó.
+    senders: Vec<mpsc::Sender<Value>>,
+    /// Số sự kiện bị bỏ vì đầy hàng đợi, theo từng loại (`dropped` là tổng, health đọc ở receive.rs/zalo_login.rs).
+    dropped_by_kind: [AtomicU64; KINDS.len()],
     last: Mutex<VecDeque<Value>>,
     error_log_lock: Mutex<()>,
     pub dropped: AtomicU64,
@@ -139,32 +143,35 @@ impl Webhooks {
         }
         let client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
             .dns_resolver(Arc::new(WebhookDns)).timeout(Duration::from_secs(5)).build().expect("HTTP webhook client");
-        let (sender, mut receiver) = mpsc::channel::<(String, Value)>(200);
+        let (senders, receivers): (Vec<_>, Vec<_>) = KINDS.iter().map(|_| mpsc::channel::<Value>(QUEUE_CAPACITY)).unzip();
         let hooks = Arc::new(Self {
             path,
             error_log_path,
             config: Mutex::new(config),
             client,
-            sender,
+            senders,
+            dropped_by_kind: std::array::from_fn(|_| AtomicU64::new(0)),
             last: Mutex::new(VecDeque::with_capacity(MAX_LAST_DELIVERIES)),
             error_log_lock: Mutex::new(()),
             dropped: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         });
-        let weak = Arc::downgrade(&hooks);
-        tokio::spawn(async move {
-            while let Some((kind, payload)) = receiver.recv().await {
-                let Some(hooks) = weak.upgrade() else { return; };
-                // Worker tách khỏi ingress; hàng đợi có trần và retry tối đa 3 lần.
-                let res = hooks.send(&kind, &payload, 3).await;
-                if res["ok"] == true {
-                    hooks.delivered.fetch_add(1, Ordering::Relaxed);
-                } else if !matches!(res["reason"].as_str(), Some("disabled" | "no_url")) {
-                    hooks.failed.fetch_add(1, Ordering::Relaxed);
+        for (kind, mut receiver) in KINDS.iter().copied().zip(receivers) {
+            let weak = Arc::downgrade(&hooks);
+            tokio::spawn(async move {
+                while let Some(payload) = receiver.recv().await {
+                    let Some(hooks) = weak.upgrade() else { return; };
+                    // Worker tách khỏi ingress; hàng đợi có trần và retry tối đa 3 lần.
+                    let res = hooks.send(kind, &payload, 3).await;
+                    if res["ok"] == true {
+                        hooks.delivered.fetch_add(1, Ordering::Relaxed);
+                    } else if !matches!(res["reason"].as_str(), Some("disabled" | "no_url")) {
+                        hooks.failed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-            }
-        });
+            });
+        }
         hooks
     }
 
@@ -254,9 +261,22 @@ impl Webhooks {
         if !enabled_and_configured {
             return;
         }
-        if self.sender.try_send((kind.into(), payload)).is_err() {
+        let Some(index) = KINDS.iter().position(|k| *k == kind) else { return; };
+        let type_name = payload["type"].as_str().unwrap_or(kind).to_owned();
+        if self.senders[index].try_send(payload).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            let dropped = self.dropped_by_kind[index].fetch_add(1, Ordering::Relaxed) + 1;
+            // Không bỏ im lặng: ghi dấu lần đầu rồi cứ mỗi 50 lần (tránh ngập nhật ký khi đích chết lâu).
+            if dropped == 1 || dropped % 50 == 0 {
+                let note = format!("hang_doi_day_da_bo_{dropped}_su_kien");
+                self.record_delivery(kind, &type_name, "", None, &note, "queue_full", 0, false);
+            }
         }
+    }
+
+    /// Số sự kiện đã bị bỏ vì đầy hàng đợi của một loại (0 nếu loại không hợp lệ).
+    pub fn dropped_of(&self, kind: &str) -> u64 {
+        KINDS.iter().position(|k| *k == kind).map_or(0, |i| self.dropped_by_kind[i].load(Ordering::Relaxed))
     }
 
     fn record_delivery(
