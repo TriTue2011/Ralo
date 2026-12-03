@@ -1048,6 +1048,16 @@ html[data-dev="touch"] .pop button { padding: .875rem 1rem; }
 .fwd-t { font-weight: 600; }
 .fwd-box input { padding: 0.5rem 0.75rem; border-radius: 0.5rem; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
 .fwd-list { overflow: auto; display: grid; align-content: start; }
+.report-dlg select, .report-dlg textarea { width: 100%; padding: .5rem .75rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+.report-dlg textarea { min-height: 4.5rem; resize: vertical; }
+.report-dlg .fld { display: grid; gap: .3rem; margin: .5rem 0; }
+.report-dlg .fld > span { font-size: .8438rem; color: var(--muted); }
+.report-dlg .fld-check { display: flex; gap: .5rem; align-items: flex-start; margin: .5rem 0; font-size: .9rem; }
+.report-dlg .fld-check input { margin-top: .2rem; }
+.report-err { color: var(--bad); min-height: 1.2em; font-size: .8438rem; }
+.report-warn { font-size: .8438rem; color: var(--bad); margin: .25rem 0; }
+.report-note { font-size: .8438rem; color: var(--muted); margin: .25rem 0; }
+.report-payload { background: var(--bg); border: 1px solid var(--line); border-radius: .5rem; padding: .5rem .75rem; overflow: auto; max-height: 12rem; white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0; }
 .fwd-row { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 0.25rem; border: 0; background: none; text-align: left; border-radius: 0.5rem; }
 .fwd-row:hover { background: var(--hover); }
 
