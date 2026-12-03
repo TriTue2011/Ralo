@@ -5,7 +5,9 @@ use super::{crypto,http::{ZaloEndpoints,ZaloHttp},session::Session,cursor::text}
 use crate::store::first;
 mod profiles;
 pub mod profile_names;
+pub mod profile_sync;
 pub use profile_names::{FILENAME as PROFILE_NAMES_FILE, ProfileNames, find_name as find_profile_name};
+pub use profile_sync::ProfileSync;
 
 pub const PLACEHOLDER_STRANGER: &str = "Người lạ";
 pub const PLACEHOLDER_USER: &str = "Người dùng Ralo";
@@ -659,11 +661,20 @@ impl Contacts {
         let uid = uid.trim();
         if !profiles::valid_id(uid) { return Ok(String::new()); }
         let ver = if uid.contains('_') { uid.to_owned() } else { format!("{uid}_0") };
+        let raw = self.fetch_profiles_v2_batch(&[ver], 0).await?;
+        Ok(profile_names::find_name(&raw, uid))
+    }
+    /// Gọi thô `/api/social/friend/getprofiles/v2` cho một loạt `<uid>_<pversion>`, trả JSON
+    /// gốc (`changed_profiles` / `unchanged_profiles` / `phonebook_version`) để
+    /// `ProfileSync` xử lý. Thân request giống hệt `get_user_info` trong catalog.
+    /// Lỗi: "rate_limited" (Zalo trả 429, chờ 60 giây như `RateLimited(60)`),
+    /// "timeout", "upstream".
+    pub async fn fetch_profiles_v2_batch(&self, versions: &[String], phonebook_version: u64) -> Result<Value, String> {
         let url = self.url("https://profile-wpa.zalo.me", "/api/social/friend/getprofiles/v2")
             .map_err(|_| "url_loi".to_owned())?;
         let body = json!({
-            "phonebook_version": 0,
-            "friend_pversion_map": [ver],
+            "phonebook_version": phonebook_version,
+            "friend_pversion_map": versions,
             "avatar_size": 160,
             "language": "vi",
             "show_online_status": 1,
@@ -671,9 +682,12 @@ impl Contacts {
         });
         let raw = tokio::time::timeout(Duration::from_secs(10), self.request(url, Some(body)))
             .await
-            .map_err(|_| "timeout".to_owned())?
-            .map_err(|_| "upstream".to_owned())?;
-        Ok(profile_names::find_name(&raw, uid))
+            .map_err(|_| "timeout".to_owned())?;
+        match raw {
+            Ok(value) => Ok(value),
+            Err(Error::RateLimited(_)) => Err("rate_limited".to_owned()),
+            Err(Error::Upstream) => Err("upstream".to_owned()),
+        }
     }
     pub fn profile_lookup_v2(self: &Arc<Self>) -> profile_names::LookupFn {
         let weak = Arc::downgrade(self);

@@ -10028,6 +10028,30 @@ const HS_STAGE = { idle: "Chưa chạy", requesting: "Đang gửi yêu cầu", w
 let hsTimer = null;
 async function setHistory() {
   const box = h("div", {}), note = h("p", { class: "inote", role: "status" });
+  // Đồng bộ hồ sơ bạn bè (RALO-TRIEN-KHAI-1-11, P1-12): nút tối thiểu gọi svc sync_profiles.
+  // Không force: server giữ tối đa 1 lần mỗi 5 phút, bấm sớm thì báo chờ.
+  const psNote = h("p", { class: "inote", role: "status" });
+  let psBusy = false;
+  const syncProfiles = async (ev) => {
+    const btn = (ev && ev.currentTarget) || document.getElementById("ps-sync");
+    if (psBusy) return;
+    psBusy = true;
+    if (btn) btn.disabled = true;
+    psNote.textContent = "Đang đồng bộ hồ sơ…";
+    try {
+      const d = await svcRead("sync_profiles", {});
+      if (!d) psNote.textContent = "Không đọc được kết quả.";
+      else if (d.throttled) psNote.textContent = "Đã đồng bộ gần đây; thử lại sau " + Math.ceil(d.retry_after_seconds || 0) + " giây.";
+      else if (d.partial) psNote.textContent = "Đồng bộ một phần: " + d.synced + " hồ sơ (" + d.changed + " đổi, " + d.unchanged + " không đổi)" + (d.error === "rate_limited" ? "; Zalo đang giới hạn, thử lại sau." : ".");
+      else psNote.textContent = "Đã đồng bộ " + d.synced + " hồ sơ: " + d.changed + " đổi, " + d.unchanged + " không đổi" + (d.changes && d.changes.length ? " (" + d.changes.length + " thay đổi mới)." : ".");
+    } catch (e) { psNote.textContent = "Không đồng bộ được: " + ((e && e.message) || e); }
+    finally { psBusy = false; if (btn) btn.disabled = false; }
+  };
+  const psSection = section("set-profile-sync", "Đồng bộ hồ sơ bạn bè",
+    h("p", { class: "inote" }, "Hỏi Zalo hồ sơ bạn bè qua getprofiles/v2 rồi lưu lại các thay đổi (tên, ảnh, ảnh bìa, trạng thái, sinh nhật, kết bạn mới). Tối đa một lần mỗi 5 phút. Chỉ thay đổi hồ sơ, không đọc Nhật ký."),
+    h("div", { class: "field-row", style: "margin:.5rem 0" },
+      h("button", { class: "btn primary", type: "button", id: "ps-sync", onclick: syncProfiles }, "Đồng bộ hồ sơ ngay")),
+    psNote);
   let inFlight = false;
   const draw = async () => {
     if (inFlight) return;
@@ -10075,7 +10099,7 @@ async function setHistory() {
         st.stage === "done" && st.import_state ? h("div", { class: "field-row", style: "margin:.5rem 0;align-items:center" },
           h("span", { class: "inote" }, st.import_state.detail)) : null,
         st.files && st.files.length ? h("div", {}, h("h4", {}, "Đã giải mã " + st.files.length + " tệp"), tables.map(([name, tbs]) => h("div", { class: "inote" }, name + ": " + Object.entries(tbs).map(([t, v]) => t + " (" + v.rows + " dòng)").join(", ")))) : null,
-        note));
+        note), psSection);
     } catch (e) {
       put(box, h("p", { class: "notice bad" }, "Không đọc được trạng thái: " + ((e && e.message) || String(e) || "lỗi kết nối")));
     } finally {
