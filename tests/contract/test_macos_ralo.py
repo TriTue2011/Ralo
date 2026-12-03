@@ -18,6 +18,8 @@ if str(CONTRACT_DIR) not in sys.path:
 import kiem_macos_ralo  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+CARGO_TOML = ROOT / "Cargo.toml"
+CARGO_LOCK = ROOT / "Cargo.lock"
 PLIST = ROOT / "deploy" / "macos" / "Info.plist"
 ICNS = ROOT / "deploy" / "macos" / "AppIcon.icns"
 PNG = ROOT / "deploy" / "macos" / "AppIcon.png"
@@ -243,6 +245,38 @@ def test_macos_signing_gate_bash_secrets_matrix():
     kiem_macos_ralo.run_signing_gate_matrix()
 
 
+def test_macos_packaging_simulation():
+    kiem_macos_ralo.run_packaging_simulation()
+
+
+def test_macos_p31_tao_wry_versions():
+    kiem_macos_ralo.check_cargo_versions()
+
+
+@pytest.mark.parametrize(
+    "target_file,pattern,replacement",
+    [
+        ("toml", r'(^\s*tao\s*=\s*\{[^}]*?\bversion\s*=\s*")0\.37\.3(")', r"\g<1>0.31.0\2"),
+        ("toml", r'(^\s*wry\s*=\s*\{[^}]*?\bversion\s*=\s*")0\.57\.4(")', r"\g<1>0.47.0\2"),
+        ("lock", r'(name = "tao"\s*\nversion = ")0\.37\.3(")', r"\g<1>0.31.0\2"),
+        ("lock", r'(name = "wry"\s*\nversion = ")0\.57\.4(")', r"\g<1>0.47.0\2"),
+    ],
+)
+def test_macos_p31_downgrade_mutation_fails(target_file, pattern, replacement):
+    toml_text = CARGO_TOML.read_text(encoding="utf-8")
+    lock_text = CARGO_LOCK.read_text(encoding="utf-8")
+    if target_file == "toml":
+        mut_toml = re.sub(pattern, replacement, toml_text, flags=re.M)
+        mut_lock = lock_text
+        assert mut_toml != toml_text, f"Đột biến không thay đổi Cargo.toml cho '{pattern}'"
+    else:
+        mut_toml = toml_text
+        mut_lock = re.sub(pattern, replacement, lock_text)
+        assert mut_lock != lock_text, f"Đột biến không thay đổi Cargo.lock cho '{pattern}'"
+    with pytest.raises(AssertionError):
+        kiem_macos_ralo.check_cargo_versions(toml_text=mut_toml, lock_text=mut_lock)
+
+
 def test_ralo_gatekeeper_doc_content():
     assert GATEKEEPER_DOC.is_file(), f"Thiếu {GATEKEEPER_DOC}"
     gk = GATEKEEPER_DOC.read_text(encoding="utf-8")
@@ -265,11 +299,34 @@ def test_ralo_gatekeeper_doc_content():
         ("Thiếu secrets ký số", "Bỏ qua secrets ký số"),
         ("Thiếu secrets công chứng", "Bỏ qua secrets công chứng"),
         ("-unsigned", ""),
+        ('if [ "$HAVE_NOTARY" = "1" ]; then', 'if [ "$HAVE_NOTARY" = "0" ]; then'),
+        (
+            'if [ "$HAVE_SIGNING" = "1" ] && [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi',
+            'if [ "$HAVE_SIGNING" = "1" ] || [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi',
+        ),
     ],
 )
 def test_macos_signing_gate_mutation_guards(old_str, new_str):
     wf_text = MACOS_WF.read_text(encoding="utf-8")
     mutated = wf_text.replace(old_str, new_str)
     assert mutated != wf_text, f"Đột biến không thay đổi workflow cho '{old_str}'"
+    with pytest.raises(AssertionError):
+        kiem_macos_ralo.check_signing_gate(wf_text=mutated)
+
+
+@pytest.mark.parametrize(
+    "pattern,replacement",
+    [
+        (r'xcrun notarytool submit "\$CLI_NOTARY_ZIP"[\s\S]*?--wait', "true"),
+        (
+            r'if \[ "\$IS_UNSIGNED" = "1" \]; then(\s*\n\s*NAME=)',
+            r'if [ "${ALLOW_UNSIGNED:-false}" = "true" ]; then\1',
+        ),
+    ],
+)
+def test_macos_packaging_regex_mutation_guards(pattern, replacement):
+    wf_text = MACOS_WF.read_text(encoding="utf-8")
+    mutated = re.sub(pattern, replacement, wf_text)
+    assert mutated != wf_text, f"Đột biến không thay đổi workflow cho '{pattern}'"
     with pytest.raises(AssertionError):
         kiem_macos_ralo.check_signing_gate(wf_text=mutated)

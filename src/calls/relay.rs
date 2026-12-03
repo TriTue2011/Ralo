@@ -235,21 +235,47 @@ pub fn parse_codec_tuple(entry: &Value) -> Option<CodecTuple> {
     Some(CodecTuple { payload: payload as u32, frm_ptime: frm_ptime as u32, dynamic_fptime: entry["dynamicFptime"].as_u64().unwrap_or(0) as u32 })
 }
 
+fn parse_supported_tuples(raw: &str) -> Result<Vec<CodecTuple>, &'static str> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|_| "unsupported_codec")?;
+    let entries = parsed.as_array().ok_or("unsupported_codec")?;
+    let tuples: Vec<CodecTuple> = entries.iter().filter_map(parse_codec_tuple).collect();
+    if tuples.is_empty() {
+        Err("unsupported_codec")
+    } else {
+        Ok(tuples)
+    }
+}
+
+fn format_codec_tuple(tuple: CodecTuple) -> String {
+    format!(
+        "[{{\"dynamicFptime\":{},\"frmPtime\":{},\"name\":\"opus/16000/1\",\"payload\":{}}}]",
+        tuple.dynamic_fptime, tuple.frm_ptime, tuple.payload
+    )
+}
+
+/// Chọn codec trả lời từ codec offered (và tùy chọn thu hẹp bởi codec trong yêu cầu trả lời):
+/// giữ entry offered khớp tuple worker hỗ trợ (Opus/16kHz/mono/PT112/20ms).
+/// Nếu peer chưa offer tuple hợp lệ, JSON hỏng, không phải mảng, hoặc giao tập rỗng
+/// thì trả `Err("unsupported_codec")` — không tự chèn codec ngoài offer.
+pub fn negotiate_codec_with(offered: &str, requested: Option<&str>) -> Result<String, &'static str> {
+    let offered_tuples = parse_supported_tuples(offered)?;
+    let chosen = if let Some(req) = requested {
+        let req_tuples = parse_supported_tuples(req)?;
+        offered_tuples
+            .into_iter()
+            .find(|t| req_tuples.contains(t))
+            .ok_or("unsupported_codec")?
+    } else {
+        offered_tuples[0]
+    };
+    Ok(format_codec_tuple(chosen))
+}
+
 /// Chọn codec trả lời từ codec offered: giữ entry offered khớp tuple worker hỗ trợ
 /// (Opus/16kHz/mono/PT112/20ms). Nếu JSON hỏng, không phải mảng, hoặc giao tập rỗng
 /// thì trả `Err("unsupported_codec")` — không tự chèn codec ngoài offer.
 pub fn negotiate_codec(offered: &str) -> Result<String, &'static str> {
-    let parsed: Value = serde_json::from_str(offered).map_err(|_| "unsupported_codec")?;
-    let entries = parsed.as_array().ok_or("unsupported_codec")?;
-    for entry in entries {
-        if let Some(tuple) = parse_codec_tuple(entry) {
-            return Ok(format!(
-                "[{{\"dynamicFptime\":{},\"frmPtime\":{},\"name\":\"opus/16000/1\",\"payload\":{}}}]",
-                tuple.dynamic_fptime, tuple.frm_ptime, tuple.payload
-            ));
-        }
-    }
-    Err("unsupported_codec")
+    negotiate_codec_with(offered, None)
 }
 
 /// Thương lượng `srtpMode` cho answer: offer 0 thì luôn 0 (worker và answer cùng 0);
@@ -552,5 +578,28 @@ mod tests {
         assert!(event.srtp_key.is_none());
         let ext:Value=serde_json::from_str(&native_extend(&event,false,true,&nested_offer)).unwrap();
         assert_eq!(ext["negoVidQual"],1);
+    }
+
+    #[test]
+    fn m10_negotiate_codec_with_cannot_override_offer_and_only_narrows() {
+        assert_eq!(
+            negotiate_codec_with(
+                r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/48000/2","payload":112}]"#,
+                Some(SUPPORTED_CODEC_JSON),
+            ),
+            Err("unsupported_codec")
+        );
+        assert_eq!(
+            negotiate_codec_with(
+                SUPPORTED_CODEC_JSON,
+                Some(r#"[{"name":"pcma/8000/1","payload":8}]"#),
+            ),
+            Err("unsupported_codec")
+        );
+        let two_tuples = r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":112},{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+        let dyn1 = r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+        let dyn0 = r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+        assert_eq!(negotiate_codec_with(two_tuples, Some(dyn1)), Ok(dyn1.to_string()));
+        assert_eq!(negotiate_codec_with(dyn1, Some(dyn0)), Err("unsupported_codec"));
     }
 }
