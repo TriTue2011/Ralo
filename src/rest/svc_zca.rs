@@ -29,7 +29,17 @@ struct Argument { name: String, #[serde(rename="type")] kind: String, required: 
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Builder { Translate, TranslateSuggest, UpdateTranslateSetting, DeleteAvatar, ScanUrl }
+enum Builder {
+    Translate,
+    TranslateSuggest,
+    UpdateTranslateSetting,
+    DeleteAvatar,
+    ScanUrl,
+    ReviewPendingMemberRequest,
+    AddConversationLabel,
+    CreateAutoReply,
+    CreateTodo,
+}
 
 fn thread_kind(value: &Value) -> Result<u8, Response> {
     match crate::zalo::cursor::text(value).trim().to_ascii_lowercase().as_str() {
@@ -119,6 +129,253 @@ fn translate(builder: Builder, input: &Value) -> Result<Value, Response> {
     Ok(params)
 }
 
+fn parse_string_list(value: &Value, err_msg: &str) -> Result<Vec<String>, Response> {
+    let parse_array = |arr: &[Value]| -> Result<Vec<String>, Response> {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            match item {
+                Value::String(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        return Err(bad(err_msg));
+                    }
+                    out.push(t.to_owned());
+                }
+                Value::Number(n) => out.push(n.to_string()),
+                _ => return Err(bad(err_msg)),
+            }
+        }
+        Ok(out)
+    };
+    let out = match value {
+        Value::Array(arr) => parse_array(arr)?,
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                Vec::new()
+            } else if s.starts_with('[') {
+                let arr: Vec<Value> = serde_json::from_str(s).map_err(|_| bad(err_msg))?;
+                parse_array(&arr)?
+            } else {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }
+        }
+        Value::Number(n) => vec![n.to_string()],
+        _ => return Err(bad(err_msg)),
+    };
+    if out.len() > 200 {
+        return Err(bad("qua_nhieu_id"));
+    }
+    Ok(out)
+}
+
+fn review_pending_member_request(input: &Value) -> Result<Value, Response> {
+    let grid = super::id(input, "groupId")?;
+    let payload_val = input
+        .get("payload")
+        .filter(|v| !v.is_null() && *v != "")
+        .ok_or_else(|| bad("thieu payload"))?;
+    let payload_owned: Value;
+    let payload = match payload_val {
+        Value::Object(_) => payload_val,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(bad("thieu payload"));
+            }
+            payload_owned = serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| bad("payload phai la object JSON"))?;
+            &payload_owned
+        }
+        _ => return Err(bad("payload phai la object JSON")),
+    };
+    let members_raw = payload
+        .get("members")
+        .filter(|v| !v.is_null() && *v != "")
+        .ok_or_else(|| bad("thieu members"))?;
+    let members_owned: Vec<Value>;
+    let members_arr = match members_raw {
+        Value::Array(arr) => arr,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(bad("thieu members"));
+            }
+            members_owned = serde_json::from_str::<Vec<Value>>(trimmed)
+                .map_err(|_| bad("members phai la danh sach"))?;
+            &members_owned
+        }
+        _ => return Err(bad("members phai la danh sach")),
+    };
+    let mut members = Vec::with_capacity(members_arr.len());
+    for item in members_arr {
+        match item {
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    return Err(bad("members khong hop le"));
+                }
+                members.push(t.to_owned());
+            }
+            Value::Number(n) => members.push(n.to_string()),
+            Value::Object(obj) => {
+                let uid = ["uid", "userId", "id"].iter().find_map(|k| match obj.get(*k) {
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        if t.is_empty() { None } else { Some(t.to_owned()) }
+                    }
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    _ => None,
+                });
+                match uid {
+                    Some(u) => members.push(u),
+                    None => return Err(bad("members khong hop le")),
+                }
+            }
+            _ => return Err(bad("members khong hop le")),
+        }
+    }
+    if members.is_empty() {
+        return Err(bad("thieu members"));
+    }
+    if members.len() > 200 {
+        return Err(bad("qua_nhieu_id"));
+    }
+    let approve_val = payload
+        .get("isApprove")
+        .filter(|v| !v.is_null() && *v != "")
+        .ok_or_else(|| bad("thieu isApprove"))?;
+    let approve = coerce(approve_val, "boolean")?
+        .as_bool()
+        .ok_or_else(|| bad("isApprove phai la boolean"))?;
+    Ok(json!({"grid": grid, "members": members, "isApprove": u8::from(approve)}))
+}
+
+fn add_conversation_label(input: &Value) -> Result<Value, Response> {
+    let text = send::text(input, "text")?.trim().to_owned();
+    if text.is_empty() {
+        return Err(bad("thieu text"));
+    }
+    let color_val = input
+        .get("color")
+        .filter(|v| !v.is_null() && *v != "")
+        .ok_or_else(|| bad("thieu color"))?;
+    let color = coerce(color_val, "number")?
+        .as_i64()
+        .ok_or_else(|| bad("color phai la so nguyen"))?;
+    let emoji = send::text(input, "emoji")?.trim().to_owned();
+    let add = match input.get("conversations").filter(|v| !v.is_null() && *v != "") {
+        Some(v) => parse_string_list(v, "conversations phai la danh sach chuoi")?,
+        None => Vec::new(),
+    };
+    let mut label_info = serde_json::Map::new();
+    label_info.insert("text".to_owned(), json!(text));
+    label_info.insert("color".to_owned(), json!(color));
+    if !emoji.is_empty() {
+        label_info.insert("emoji".to_owned(), json!(emoji));
+    }
+    Ok(json!({
+        "labelInfo": Value::Object(label_info).to_string(),
+        "add": add
+    }))
+}
+
+fn create_auto_reply(input: &Value) -> Result<Value, Response> {
+    let content = send::text(input, "content")?.trim().to_owned();
+    if content.is_empty() {
+        return Err(bad("thieu content"));
+    }
+    let is_enable_val = input
+        .get("isEnable")
+        .filter(|v| !v.is_null() && *v != "")
+        .ok_or_else(|| bad("thieu isEnable"))?;
+    let enable = coerce(is_enable_val, "boolean")?;
+    let start_time_val = input
+        .get("startTime")
+        .filter(|v| !v.is_null() && *v != "")
+        .ok_or_else(|| bad("thieu startTime"))?;
+    let start_time = coerce(start_time_val, "number")?;
+    let end_time_val = input
+        .get("endTime")
+        .filter(|v| !v.is_null() && *v != "")
+        .ok_or_else(|| bad("thieu endTime"))?;
+    let end_time = coerce(end_time_val, "number")?;
+    let scope = match input.get("scope") {
+        None | Some(Value::Null) => return Err(bad("thieu scope")),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err(bad("thieu scope"));
+            }
+            json!(t)
+        }
+        Some(Value::Number(n)) => Value::Number(n.clone()),
+        Some(_) => return Err(bad("scope khong hop le")),
+    };
+    let mut out = json!({
+        "cliLang": "vi",
+        "enable": enable,
+        "content": content,
+        "startTime": start_time,
+        "endTime": end_time,
+        "recurrence": ["RRULE:FREQ=DAILY;"],
+        "scope": scope
+    });
+    if let Some(v) = input.get("uids").filter(|v| !v.is_null() && *v != "") {
+        let uids = parse_string_list(v, "uids phai la chuoi hoac danh sach chuoi")?;
+        if !uids.is_empty() {
+            out["uids"] = json!(uids);
+        }
+    }
+    Ok(out)
+}
+
+fn create_todo(chat: &Chat, input: &Value) -> Result<Value, Response> {
+    let title = send::text(input, "title")?.trim().to_owned();
+    let has_content = input.get("content").is_some_and(|v| !v.is_null());
+    let content = send::text(input, "content")?.trim().to_owned();
+    if title.is_empty() && content.is_empty() {
+        return Err(bad("thieu title hoac content"));
+    }
+    let src = match input.get("src").filter(|v| !v.is_null() && *v != "") {
+        Some(v) => coerce(v, "number")?,
+        None => json!(-1),
+    };
+    let mut out = json!({
+        "src": src,
+        "imei": chat.device()
+    });
+    if !title.is_empty() {
+        out["title"] = json!(title);
+    }
+    if has_content {
+        out["content"] = json!(content);
+    }
+    for key in ["dueDate", "dateDefaultType", "status"] {
+        if let Some(v) = input.get(key).filter(|v| !v.is_null() && *v != "") {
+            out[key] = coerce(v, "number")?;
+        }
+    }
+    for key in ["assignees", "watchers"] {
+        if let Some(v) = input.get(key).filter(|v| !v.is_null() && *v != "") {
+            let list = parse_string_list(v, &format!("{key} phai la danh sach chuoi"))?;
+            if !list.is_empty() {
+                out[key] = json!(list);
+            }
+        }
+    }
+    if let Some(v) = input.get("schedule").filter(|v| !v.is_null() && *v != "") {
+        out["schedule"] = v.clone();
+    }
+    Ok(out)
+}
+
 fn build_custom(chat: &Chat, builder: Builder, input: &Value) -> Result<Value, Response> {
     match builder {
         Builder::DeleteAvatar => {
@@ -174,6 +431,10 @@ fn build_custom(chat: &Chat, builder: Builder, input: &Value) -> Result<Value, R
             }
             Ok(json!({"url": raw}))
         }
+        Builder::ReviewPendingMemberRequest => review_pending_member_request(input),
+        Builder::AddConversationLabel => add_conversation_label(input),
+        Builder::CreateAutoReply => create_auto_reply(input),
+        Builder::CreateTodo => create_todo(chat, input),
         _ => translate(builder, input),
     }
 }
@@ -236,7 +497,7 @@ fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
         if !raw.is_object(){return Err(bad("params phai la object JSON"));}
         if !raw.as_object().unwrap().is_empty(){return Ok(raw);}
     }
-    if let Some(builder) = spec.builder { return translate(builder, input); }
+    if let Some(builder) = spec.builder { return build_custom(chat, builder, input); }
     if spec.mode=="raw" {return Err(bad("can params JSON theo registry ZCA"));}
     for arg in &spec.args {
         if arg.required&&input.get(&arg.name).is_none_or(|v|v.is_null()||v==""){return Err(bad(&format!("thieu {}",arg.name)));}
