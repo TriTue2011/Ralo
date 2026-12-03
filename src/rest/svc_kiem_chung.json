@@ -408,6 +408,7 @@
   },
   "get_usage_my_cloud": "moi_lam",
   "get_usage_z_cloud": "moi_lam",
+  "get_user_by_phone": "chua_kiem_chung",
   "get_user_info": "chua_kiem_chung",
   "hold_voice_call": "moi_lam",
   "invite_user_to_groups": "co_tac_dung_chua_kiem",

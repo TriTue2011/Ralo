@@ -1,6 +1,6 @@
 // Kiểm thử tab Dịch vụ Ralo & trạng thái kiểm chứng:
 // 1. HTML (static/zalo/index.html): không còn chuỗi cứng "Dịch vụ (96)" hay "96 dịch vụ", có #svc-title.
-// 2. Dữ liệu (src/rest/svc_kiem_chung.json): đủ 325 khoá khớp svc_actions.txt và svc_catalog.json, đúng số lượng 8 nhóm trạng thái (40 da_kiem_chung, 24 noi_san, 53 moi_lam, 70 chua_kiem_chung, 124 co_tac_dung_chua_kiem, 3 manual, 6 zalo_404_bo, 5 loi_*), svc_catalog.json còn 3 manual.
+// 2. Dữ liệu (src/rest/svc_kiem_chung.json): đủ 326 khoá khớp svc_actions.txt và svc_catalog.json, đúng số lượng 8 nhóm trạng thái (40 da_kiem_chung, 24 noi_san, 53 moi_lam, 71 chua_kiem_chung, 124 co_tac_dung_chua_kiem, 3 manual, 6 zalo_404_bo, 5 loi_*), svc_catalog.json còn 3 manual.
 // 3. Rust (src/rest/info_api.rs): nạp svc_kiem_chung.json, giữ hợp đồng supported == 9, xuất kiem_chung, kiem_chung_meta, 8 bộ đếm kiem_chung_counts (manual == 3, moi_lam == 53), service_fields và 18 nhóm.
 // 4. app.js thật trong VM — Phân nhóm mục đích & ẩn/hiện dịch vụ 404 (#svc-show-dead), kiểm tra 24 noi_san, 53 moi_lam, 3 manual ("đang làm").
 // 5. app.js thật trong VM — Tiêu đề nhóm thu gọn được (.svc-grp-head), bộ đếm đã kiểm chứng & thứ tự xếp hạng trạng thái.
@@ -578,12 +578,12 @@ test("1. HTML: index.html bỏ số cứng 96 ở nút rail Dịch vụ & tiêu 
   assert.match(indexHtml, /<div class="head-name" id="svc-title">Dịch vụ Ralo<\/div>/);
 });
 
-test("2. JSON: svc_kiem_chung.json đủ 325 khoá khớp svc_actions.txt và svc_catalog.json, đúng số lượng 8 nhóm trạng thái & 3 manual", () => {
-  assert.equal(svcActions.length, 325);
-  assert.equal(new Set(svcActions).size, 325);
+test("2. JSON: svc_kiem_chung.json đủ 326 khoá khớp svc_actions.txt và svc_catalog.json, đúng số lượng 8 nhóm trạng thái & 3 manual", () => {
+  assert.equal(svcActions.length, 326);
+  assert.equal(new Set(svcActions).size, 326);
 
   const kcKeys = Object.keys(svcKiemChung);
-  assert.equal(kcKeys.length, 325);
+  assert.equal(kcKeys.length, 326);
   assert.deepEqual(kcKeys, [...svcActions].sort());
 
   const catalogKeys = Object.keys(svcCatalog).sort();
@@ -635,7 +635,7 @@ test("2. JSON: svc_kiem_chung.json đủ 325 khoá khớp svc_actions.txt và sv
   assert.deepEqual(loiStatuses.sort(), ["loi_-69", "loi_111", "loi_112", "loi_114", "loi_212"]);
   assert.equal(coTacDung, 124);
   assert.equal(manual, 3);
-  assert.equal(chua, 70);
+  assert.equal(chua, 71);
 
   let manualCount = 0;
   let remainingServiceMap = 0;
@@ -687,14 +687,14 @@ test("3. RUST: info_api.rs nạp svc_kiem_chung.json, giữ supported == 9, xu�
   assert.match(infoApiRs, /catalog\["counts"\]\["kiem_chung_counts"\]\["moi_lam"\]\.as_u64\(\),\s*Some\(53_u64\)/);
 });
 
-test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6 zalo_404_bo, đủ 8 trạng thái (24 noi_san, 53 moi_lam, 3 manual) và bật #svc-show-dead hiện đủ 325", async () => {
+test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6 zalo_404_bo, đủ 8 trạng thái (24 noi_san, 53 moi_lam, 3 manual) và bật #svc-show-dead hiện đủ 326", async () => {
   let overrides = {};
   const { hooks, byId, svcRailBtn } = createServicesAppVm(() => buildCatalogResponse(overrides));
 
   await hooks.renderServices();
 
   const validGroupIds = new Set(hooks.SVC_PURPOSE_GROUPS.map((g) => g.id));
-  assert.equal(hooks.S.catalog.items.length, 325);
+  assert.equal(hooks.S.catalog.items.length, 326);
   for (const item of hooks.S.catalog.items) {
     const pg = hooks.svcPurposeGroup(item);
     assert.ok(validGroupIds.has(pg), `${item.action} rơi vào nhóm không hợp lệ: ${pg}`);
@@ -702,17 +702,17 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
   }
   assert.equal(hooks.S.svcShowDead, false);
 
-  // Mặc định ẩn 6 zalo_404_bo -> 319 dịch vụ hoạt động
-  assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (319)");
-  assert.equal(svcRailBtn.getAttribute("title"), "319 / 325 dịch vụ");
-  assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (319/325)");
+  // Mặc định ẩn 6 zalo_404_bo -> 320 dịch vụ hoạt động
+  assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (320)");
+  assert.equal(svcRailBtn.getAttribute("title"), "320 / 326 dịch vụ");
+  assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (320/326)");
 
   const subText = byId.get("svc-sub").textContent;
-  assert.ok(subText.includes("319 dịch vụ"), subText);
+  assert.ok(subText.includes("320 dịch vụ"), subText);
   assert.ok(subText.includes("40 đã kiểm chứng"), subText);
   assert.ok(subText.includes("24 nối sẵn"), subText);
   assert.ok(subText.includes("53 mới làm"), subText);
-  assert.ok(subText.includes("70 chưa kiểm"), subText);
+  assert.ok(subText.includes("71 chưa kiểm"), subText);
   assert.ok(subText.includes("3 đang làm"), subText);
   assert.ok(subText.includes("124 có tác dụng – chưa kiểm"), subText);
   assert.ok(subText.includes("5 lỗi"), subText);
@@ -720,7 +720,7 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
 
   const svcPage = byId.get("svc-page");
   const cards = svcPage.querySelectorAll(".svc");
-  assert.equal(cards.length, 319, "Mặc định chỉ ẩn 6 zalo_404_bo, còn 319 thẻ .svc");
+  assert.equal(cards.length, 320, "Mặc định chỉ ẩn 6 zalo_404_bo, còn 320 thẻ .svc");
 
   let countDa = 0;
   let countChua = 0;
@@ -770,12 +770,12 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
   assert.equal(countDa, 40);
   assert.equal(countNoiSan, 24);
   assert.equal(countMoiLam, 53);
-  assert.equal(countChua, 70);
+  assert.equal(countChua, 71);
   assert.equal(countManual, 3);
   assert.equal(countSide, 124);
   assert.equal(countLoi, 5);
 
-  // Tích #svc-show-dead để hiện cả 325 dịch vụ (bao gồm 6 zalo_404_bo)
+  // Tích #svc-show-dead để hiện cả 326 dịch vụ (bao gồm 6 zalo_404_bo)
   const showDeadChk = byId.get("svc-show-dead");
   assert.ok(showDeadChk, "Phải có checkbox #svc-show-dead");
   showDeadChk.checked = true;
@@ -783,11 +783,11 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
   await flush();
 
   assert.equal(hooks.S.svcShowDead, true);
-  assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (325)");
-  assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (325)");
+  assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (326)");
+  assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (326)");
 
   const cardsAll = svcPage.querySelectorAll(".svc");
-  assert.equal(cardsAll.length, 325);
+  assert.equal(cardsAll.length, 326);
   const deadCards = cardsAll.filter((c) => c.querySelector(".pill").getAttribute("data-kc") === "zalo_404_bo");
   assert.equal(deadCards.length, 6);
   for (const dc of deadCards) {

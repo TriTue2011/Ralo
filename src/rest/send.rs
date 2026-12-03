@@ -15,7 +15,18 @@ pub(super) async fn body(request:Request)->Result<Value,Response> {
     if !value.is_object(){return Err(bad("json_phai_la_object"));}Ok(value)
 }
 pub(super) fn bad(code:&str)->Response {error(StatusCode::BAD_REQUEST,code)}
-pub(super) fn upstream(e:chat::Error)->Response {error(if matches!(e,chat::Error::LoggedOut){StatusCode::UNAUTHORIZED}else{StatusCode::BAD_GATEWAY},&e.to_string())}
+pub(super) fn upstream(e:chat::Error)->Response {
+    // Giới hạn tra cứu theo số điện thoại của Zalo (lỗi 312/313 — xem RALO-TRIEN-KHAI-1-12):
+    // trả 429 để webui/client lùi lại thay vì nhận 502 chung chung. 60 giây theo quy ước
+    // RateLimited(60) ở contacts.rs; expireTs trong thân lỗi đã bị crypto::postlogin bỏ
+    // nên chưa truyền được (chưa kiểm hình dạng thật của thân lỗi 312/313 trên tài khoản thật).
+    if let chat::Error::Crypto(crate::zalo::crypto::Error::Outer(Some(code)) | crate::zalo::crypto::Error::Inner(Some(code))) = &e {
+        if *code == 312 || *code == 313 {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"tim_kiem_sdt_bi_gioi_han","retry_after_seconds":60}))).into_response();
+        }
+    }
+    error(if matches!(e,chat::Error::LoggedOut){StatusCode::UNAUTHORIZED}else{StatusCode::BAD_GATEWAY},&e.to_string())
+}
 pub(super) fn kind(body:&Value)->Result<&str,Response> {
     match body.get("type").and_then(Value::as_str).unwrap_or(if body.get("type").is_none(){"user"}else{""}) {
         "user"=>Ok("user"),"group"=>Ok("group"),_=>Err(bad("type phai la user|group")),

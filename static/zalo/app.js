@@ -8530,6 +8530,69 @@ function contactMenu(anchor, r) {
     { label: "Dịch vụ khác…", icon: "grid", run: () => openServicesForContext(r) },
   ].filter(Boolean));
 }
+// ---- Tra cứu bạn bè theo số điện thoại (RALO-TRIEN-KHAI-1-12) -----------------------------------------------
+// GET /api/friend/profile/get (cmd 11420) qua /api/svc/get_user_by_phone. Máy chủ trả 429
+// tim_kiem_sdt_bi_gioi_han khi Zalo báo lỗi giới hạn 312/313; expireTs trong thân lỗi chưa kiểm
+// được hình dạng thật nên máy chủ hẹn lại 60 giây theo quy ước RateLimited(60) ở contacts.rs.
+function phoneLookupProfile(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const pick = (keys) => { for (const k of keys) { const v = data[k]; if (typeof v === "string" && v.trim() !== "") return v.trim(); if (typeof v === "number") return String(v); } return ""; };
+  const uid = pick(["userId", "uid", "user_id", "id"]);
+  const name = pick(["displayName", "zaloName", "username", "name"]);
+  const avatar = pick(["avatar", "avatarUrl", "bgavatar"]);
+  if (!uid && !name) return null;
+  return { uid, name, avatar };
+}
+async function lookupPhoneByNumber(phone) {
+  const raw = String(phone || "").trim().replace(/[\s.\-()]/g, "");
+  if (!raw) return { ok: false, error: "thieu_so_dien_thoai" };
+  const r = await api("/api/svc/get_user_by_phone", "POST", { phone: raw });
+  if (!r || r.error) return { ok: false, error: (r && r.error) || "loi_khong_xac_dinh", retryAfter: (r && r.retry_after_seconds) || 0 };
+  const data = r.data !== undefined ? r.data : r;
+  return { ok: true, profile: phoneLookupProfile(data), raw: data };
+}
+function renderPhoneLookupCard() {
+  const result = h("div", { style: "margin-top:.5rem" });
+  const input = h("input", { type: "tel", placeholder: "Số điện thoại, ví dụ 0901234567", "aria-label": "Số điện thoại cần tra cứu", autocomplete: "off", onkeydown: (e) => { if (e.key === "Enter") go(); } });
+  const go = async () => {
+    const phone = String(input.value || "").trim();
+    if (!phone) { result.replaceChildren(h("p", { class: "notice bad", style: "margin:0" }, "Nhập số điện thoại cần tra cứu.")); return; }
+    result.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Đang tra cứu…"));
+    let r;
+    try { r = await lookupPhoneByNumber(phone); }
+    catch (e) { result.replaceChildren(h("p", { class: "notice bad", style: "margin:0" }, "Không tra cứu được: " + ((e && e.message) || e))); return; }
+    if (!r.ok && r.error === "tim_kiem_sdt_bi_gioi_han") {
+      const retry = r.retryAfter ? " Thử lại sau khoảng " + Math.ceil(r.retryAfter / 60) + " phút." : " Thử lại sau ít phút.";
+      const offBtn = h("button", { class: "btn sm", type: "button", onclick: async () => {
+        if (!(await uiConfirm("Tắt thông báo nhắc giới hạn tìm kiếm số điện thoại? Chỉ tắt thông báo nhắc, giới hạn của Zalo vẫn còn."))) return;
+        const d = await api("/api/svc/disable_limit_search_phone_reminder", "POST", { confirm: true });
+        toast(d && d.error ? "Không tắt được nhắc giới hạn: " + d.error : "Đã tắt thông báo nhắc giới hạn tìm kiếm.");
+      } }, "Tắt nhắc giới hạn tìm kiếm");
+      result.replaceChildren(h("p", { class: "notice bad", style: "margin:0 0 .5rem" }, "Đã vượt giới hạn tra cứu theo số điện thoại (Zalo giới hạn 312/313)." + retry + " Chỉ tắt được thông báo nhắc, không tắt được giới hạn."), offBtn);
+      return;
+    }
+    if (!r.ok) { result.replaceChildren(h("p", { class: "notice bad", style: "margin:0" }, "Không tra cứu được: " + r.error)); return; }
+    if (!r.profile) { result.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Không tìm thấy tài khoản nào cho số này.")); return; }
+    const p = r.profile;
+    const pre = h("pre", { class: "out", hidden: true }, JSON.stringify(r.raw, null, 2));
+    const friend = p.uid ? S.friends.find((f) => String(f.id) === p.uid) : null;
+    const btnList = [];
+    if (friend) btnList.push(h("button", { class: "btn sm primary", type: "button", onclick: () => openThread(friend) }, "Nhắn tin"));
+    if (p.uid) btnList.push(h("button", { class: "btn sm", type: "button", onclick: () => copyText(p.uid, "UID") }, "Sao chép UID"));
+    btnList.push(h("button", { class: "btn sm", type: "button", onclick: () => { pre.hidden = !pre.hidden; } }, "Xem dữ liệu gốc"));
+    const btns = h("div", { style: "display:flex;gap:.5rem;margin-top:.5rem;flex-wrap:wrap" }, ...btnList);
+    result.replaceChildren(
+      h("div", { class: "crow" },
+        p.avatar ? h("img", { src: p.avatar, alt: "", style: "width:2.5rem;height:2.5rem;border-radius:50%;object-fit:cover" }) : null,
+        h("div", { class: "cname" }, p.name || "Người dùng Zalo", h("div", { class: "mono", style: "color:var(--muted);font-weight:400" }, p.uid || ""))),
+      btns, pre);
+  };
+  return h("div", { class: "card wide", id: "phone-lookup-card" },
+    h("h3", {}, "Tra cứu theo số điện thoại"),
+    h("p", { style: "color:var(--muted);margin:0 0 .5rem;font-size:.85rem" }, "Tra cứu tài khoản Zalo theo số điện thoại chính xác. Không tìm mờ theo tên (Zalo PC/web không có endpoint đó)."),
+    h("div", { class: "cbar" }, h("div", { class: "search" }, svg("search"), input), h("button", { class: "btn primary", type: "button", onclick: go }, "Tra cứu")),
+    result);
+}
 async function renderContactsPage() {
   const box = $("contacts-page");
   const prevSearch = box.querySelector('input[type="search"]');
@@ -8565,6 +8628,7 @@ async function renderContactsPage() {
       try { local.setSelectionRange(selStart, selEnd ?? selStart); } catch (e) {}
     }
   }
+  if (S.cmenu === "friends") box.append(renderPhoneLookupCard());
   if (!rows.length) return void box.append(h("p", { style: "color:var(--muted)" }, S.contactsErr || "Không có kết quả."));
   const card = h("div", { class: "card wide" });
   const appendContactRow = (r) => {
@@ -11168,6 +11232,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

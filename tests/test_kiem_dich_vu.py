@@ -38,7 +38,7 @@ def _load_script_module():
 def test_catalog_safety_gate_excludes_all_side_effects_and_manual_actions():
     mod = _load_script_module()
     catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-    assert len(catalog) == 325
+    assert len(catalog) == 326
 
     forbidden_actions = [
         "create_bank_account",
@@ -378,7 +378,7 @@ def test_cli_live_verification_safety_zero_leak_and_status_update(tmp_path: Path
 
         # Assert --update-status updated only ok -> da_kiem_chung and preserved existing da_kiem_chung
         updated_status = json.loads(status_text)
-        assert len(updated_status) == 325
+        assert len(updated_status) == 326
         assert updated_status["get_list_bank"] == "da_kiem_chung"
         assert updated_status["get_list_bank_account"] == "da_kiem_chung"
         assert updated_status["get_my_profile"] == "da_kiem_chung"

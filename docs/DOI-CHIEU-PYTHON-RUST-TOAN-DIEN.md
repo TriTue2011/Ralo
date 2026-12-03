@@ -9,7 +9,7 @@ Quy ước: ĐÃ KHỚP (đo được) · ĐÃ SỬA (phiên này, có test) · 
 | Service (tên) | 89/90 op có trong Rust | ĐÃ KHỚP (thiếu keepAlive dạng action) |
 | Service (cấp trường) | 77/90 op có ca golden từ Python (180 ca, test oracle); 13 chưa: delete/undo/forward/quote/add_reaction/mark_seen, parse_link, get_stickers, đổi avatar ×2, ghim ẩn ×2 | CÒN LỆCH |
 | Service để «manual» (409, không chạy) | 81 mục, 6 là của Python: get_stickers, parse_link, change_*_avatar, *_hidden_convers_pin | CÒN LỆCH (2 mục PIN cần chủ máy) |
-| Service chưa xác minh (tự dựng từ zca-js) | 236/325 | CÒN LỆCH (không có chuẩn Python để so) |
+| Service chưa xác minh (tự dựng từ zca-js) | 236/326 | CÒN LỆCH (không có chuẩn Python để so) |
 | extendData cuộc gọi | khớp từng trường với `native_extend_data` | ĐÃ KHỚP |
 | keepAlive phiên (300 s, hết phiên khi 600/401/403 ×2) | Rust KHÔNG có | ĐÃ SỬA |
 | Tự gửi «đã nhận» (deliveredv2, gộp 150 ms) | Rust KHÔNG có | ĐÃ SỬA |
