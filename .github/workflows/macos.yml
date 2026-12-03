@@ -97,11 +97,13 @@ jobs:
           NOTARY_SET="$(count_set "${APPLE_NOTARY_APPLE_ID:-}" "${APPLE_NOTARY_TEAM_ID:-}" "${APPLE_NOTARY_PASSWORD:-}")"
           SIGN_SUFFIX=""
           if [ "$SIGN_SET" != 0 ] && [ "$SIGN_SET" != 3 ]; then
-            echo "::error::Cấu hình ký số dở dang: có ${SIGN_SET}/3 secret (APPLE_SIGNING_IDENTITY, APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD). Đặt đủ 3 hoặc xoá hết."
+            echo "::error::Cấu hình ký số dở dang: có ${SIGN_SET}/3 secret" \
+              "(APPLE_SIGNING_IDENTITY, APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD). Đặt đủ 3 hoặc xoá hết."
             exit 1
           fi
           if [ "$NOTARY_SET" != 0 ] && [ "$NOTARY_SET" != 3 ]; then
-            echo "::error::Cấu hình công chứng dở dang: có ${NOTARY_SET}/3 secret (APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_TEAM_ID, APPLE_NOTARY_PASSWORD). Đặt đủ 3 hoặc xoá hết."
+            echo "::error::Cấu hình công chứng dở dang: có ${NOTARY_SET}/3 secret" \
+              "(APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_TEAM_ID, APPLE_NOTARY_PASSWORD). Đặt đủ 3 hoặc xoá hết."
             exit 1
           fi
           if [ "$SIGN_SET" = 0 ] && [ "$NOTARY_SET" != 0 ]; then
@@ -112,7 +114,8 @@ jobs:
             SIGN_SUFFIX="-unsigned"
             echo "::warning::Không có secret ký số Apple: dựng bản chưa ký (artifact -unsigned, ký ad-hoc)."
           elif [ "$NOTARY_SET" = 0 ]; then
-            echo "::warning::Đã ký số nhưng không có secret công chứng: bản dựng chưa được công chứng, Gatekeeper vẫn có thể cảnh báo."
+            echo "::warning::Đã ký số nhưng không có secret công chứng:" \
+              "bản dựng chưa được công chứng, Gatekeeper vẫn có thể cảnh báo."
           fi
           # MAC_SIGN_STATE_END
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
