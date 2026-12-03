@@ -11221,6 +11221,27 @@ async function setPrivacy() {
 // Đồng bộ lịch sử chat từ ĐIỆN THOẠI (cách Zalo PC lấy tin cũ): bấm bắt đầu → điện thoại hỏi xác nhận → app tải, giải mã, lưu các tệp SQLite.
 const HS_STAGE = { idle: "Chưa chạy", requesting: "Đang gửi yêu cầu", waiting_phone: "Chờ bạn xác nhận trên điện thoại", waiting_confirm: "Chờ bạn xác nhận trên điện thoại", receiving: "Đang nhận dữ liệu từ điện thoại", draining_queues: "Đang nhận hàng đợi máy chủ", syncing_previews: "Đang đồng bộ hội thoại", syncing_cloud: "Đang đồng bộ Cloud & nhóm", importing_local: "Đang nhập tệp cục bộ", downloading: "Đang tải", decrypting: "Đang giải mã", done: "Xong", error: "Lỗi", cancelled: "Đã huỷ" };
 let hsTimer = null;
+// Trạng thái tìm lịch sử local (B7): chỉ tìm trong dữ liệu đã đồng bộ về máy này.
+let hsSearch = { q: "", type: "", results: [], total: 0, scanned: 0, offset: 0, count: 20, hasMore: false, notice: "", busy: false };
+// Dòng ghi chú phạm vi cho kết quả tìm lịch sử local: luôn nói rõ chỉ tìm trong
+// dữ liệu đã lưu trên máy này, không phải toàn bộ lịch sử trên server/điện thoại.
+function historySearchScopeNote(d) {
+  if (!d || d.error) return "Không tìm được: " + ((d && d.error) || "lỗi kết nối");
+  return "Tìm thấy " + (Number(d.total) || 0) + " kết quả trong " + (Number(d.scanned) || 0) + " tin đã quét trên máy này — không phải toàn bộ lịch sử trên server/điện thoại; tin chưa đồng bộ sẽ không xuất hiện.";
+}
+function historySearchRowText(m) {
+  const when = m && m.time ? fmtTime(m.time) : "";
+  const name = m ? String(m.sender_name || "") : "";
+  const text = String((m && (m.text || m.file_name)) || "[Tin không có chữ]");
+  return (when ? when + " · " : "") + (name ? name + ": " : "") + text;
+}
+function historySearchThreadLabel(m) {
+  try {
+    const name = displayName(m);
+    if (name && name !== String((m && m.thread_id) || "")) return name;
+  } catch (e) { /* dùng id thô */ }
+  return (m && m.thread_type === "group" ? "Nhóm " : "") + String((m && m.thread_id) || "");
+}
 async function setHistory() {
   const box = h("div", {}), note = h("p", { class: "inote", role: "status" });
   // Đồng bộ hồ sơ bạn bè (RALO-TRIEN-KHAI-1-11, P1-12): nút tối thiểu gọi svc sync_profiles.
@@ -11248,8 +11269,68 @@ async function setHistory() {
       h("button", { class: "btn primary", type: "button", id: "ps-sync", onclick: syncProfiles }, "Đồng bộ hồ sơ ngay")),
     psNote);
   let inFlight = false;
+  const hsSearchMeta = h("p", { class: "inote", role: "status" });
+  const hsSearchResults = h("div", { id: "hs-search-results" });
+  const hsSearchMore = h("button", { class: "btn", type: "button", id: "hs-search-more", hidden: true, onclick: () => runHistorySearch(false) }, "Xem thêm");
+  const hsSearchPanel = h("div", { class: "card", id: "set-history-search" },
+    h("h3", {}, "Tìm trong lịch sử đã lưu"),
+    h("p", { class: "inote" }, "Chỉ tìm trong dữ liệu đã đồng bộ về máy này — không phải toàn bộ lịch sử trên server/điện thoại. Tin chưa đồng bộ sẽ không xuất hiện."),
+    h("div", { class: "field-row", style: "margin:.5rem 0" },
+      h("input", { type: "search", id: "hs-search-q", placeholder: "Tìm tin nhắn đã lưu…", "aria-label": "Tìm trong lịch sử đã lưu", value: hsSearch.q,
+        oninput: (e) => { hsSearch.q = e.target.value; },
+        onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); runHistorySearch(true); } } }),
+      h("select", { id: "hs-search-type", "aria-label": "Phạm vi tìm",
+        onchange: (e) => { hsSearch.type = e.target.value; if ((hsSearch.q || "").trim()) runHistorySearch(true); } },
+        h("option", { value: "", selected: hsSearch.type === "" }, "Tất cả"),
+        h("option", { value: "user", selected: hsSearch.type === "user" }, "Cá nhân"),
+        h("option", { value: "group", selected: hsSearch.type === "group" }, "Nhóm")),
+      h("button", { class: "btn primary", type: "button", id: "hs-search-go", onclick: () => runHistorySearch(true) }, "Tìm")),
+    hsSearchMeta, hsSearchResults, hsSearchMore);
+  async function runHistorySearch(reset) {
+    const q = (hsSearch.q || "").trim();
+    if (!q) { hsSearch.results = []; hsSearch.total = 0; hsSearch.scanned = 0; hsSearch.hasMore = false; hsSearch.notice = "Nhập từ khoá rồi bấm Tìm."; renderHistorySearch(); return; }
+    if (hsSearch.busy) return;
+    hsSearch.busy = true;
+    hsSearch.notice = "Đang tìm…";
+    renderHistorySearch();
+    try {
+      const off = reset ? 0 : hsSearch.offset;
+      const params = new URLSearchParams({ q, count: String(hsSearch.count), offset: String(off) });
+      if (hsSearch.type) params.set("type", hsSearch.type);
+      const d = await api("/api/history/search?" + params.toString());
+      if (!d || d.error) {
+        hsSearch.notice = historySearchScopeNote(d);
+      } else {
+        hsSearch.results = reset ? (d.messages || []) : hsSearch.results.concat(d.messages || []);
+        hsSearch.total = Number(d.total) || 0;
+        hsSearch.scanned = Number(d.scanned) || 0;
+        hsSearch.hasMore = !!d.has_more;
+        hsSearch.offset = Number(d.next_offset) || 0;
+        hsSearch.notice = historySearchScopeNote(d);
+      }
+    } catch (e) {
+      hsSearch.notice = "Không tìm được: " + ((e && e.message) || "lỗi kết nối");
+    } finally {
+      hsSearch.busy = false;
+      renderHistorySearch();
+    }
+  }
+  function renderHistorySearch() {
+    hsSearchMeta.textContent = hsSearch.notice || "";
+    hsSearchMore.hidden = !hsSearch.hasMore;
+    hsSearchMore.disabled = !!hsSearch.busy;
+    const go = document.getElementById("hs-search-go");
+    if (go) go.disabled = !!hsSearch.busy;
+    put(hsSearchResults, hsSearch.results.map((m) => h("button", { class: "link hs-hit", type: "button",
+      onclick: () => openThread({ type: m.thread_type === "group" ? "group" : "user", id: m.thread_id }) },
+      h("div", { class: "hs-hit-thread" }, historySearchThreadLabel(m)),
+      h("div", { class: "hs-hit-text" }, historySearchRowText(m)))));
+  }
   const draw = async () => {
     if (inFlight) return;
+    // Đang gõ/chọn trong ô tìm thì bỏ qua lượt làm mới 3 giây để khỏi mất con trỏ.
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (active && hsSearchPanel.contains(active)) return;
     inFlight = true;
     try {
       const st = await api("/api/history-sync/status");
@@ -11295,12 +11376,14 @@ async function setHistory() {
           h("span", { class: "inote" }, st.import_state.detail)) : null,
         st.files && st.files.length ? h("div", {}, h("h4", {}, "Đã giải mã " + st.files.length + " tệp"), tables.map(([name, tbs]) => h("div", { class: "inote" }, name + ": " + Object.entries(tbs).map(([t, v]) => t + " (" + v.rows + " dòng)").join(", ")))) : null,
         note), psSection);
+      box.appendChild(hsSearchPanel);
     } catch (e) {
       put(box, h("p", { class: "notice bad" }, "Không đọc được trạng thái: " + ((e && e.message) || String(e) || "lỗi kết nối")));
     } finally {
       inFlight = false;
     }
   };
+  renderHistorySearch();
   await draw();
   clearInterval(hsTimer); hsTimer = setInterval(() => { if (!document.getElementById("set-history")) { clearInterval(hsTimer); return; } draw(); }, 3000);
   return box;

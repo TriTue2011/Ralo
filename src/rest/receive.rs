@@ -634,3 +634,95 @@ pub(super) async fn history_sync_import(State(app): State<Arc<App>>, headers: He
         Err(code) => error(StatusCode::CONFLICT, code),
     }
 }
+/// Tìm trong lịch sử đã lưu trên máy này (B7, tách P2-7). Chỉ dữ liệu local của
+/// tài khoản đang xem — KHÔNG bao giờ gọi kết quả là toàn bộ lịch sử trên server:
+/// `scope` luôn là "local" và `notice` ghi rõ phạm vi + trạng thái đồng bộ.
+pub(super) async fn search_history(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
+    let receive = match receiving(&app, &headers) { Ok(r) => r, Err(e) => return e };
+    let params = query(&uri);
+    let q = params.get("q").map(|s| s.trim().to_owned()).unwrap_or_default();
+    if q.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "q_khong_duoc_trong");
+    }
+    if q.chars().count() > 200 {
+        return error(StatusCode::BAD_REQUEST, "q_toi_da_200_ky_tu");
+    }
+    let kind = match params.get("type").filter(|s| !s.is_empty()) {
+        None => None,
+        Some(k) if k == "user" || k == "group" => Some(k.clone()),
+        Some(_) => return error(StatusCode::BAD_REQUEST, "type phai la user|group"),
+    };
+    let thread_id = params.get("thread_id").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    // Có thread_id mà không ghi type thì mặc định "user", giống /api/thread/{id}/history.
+    let kind = match (&kind, &thread_id) {
+        (None, Some(_)) => Some("user".to_owned()),
+        (k, _) => k.clone(),
+    };
+    let count = match params.get("count").filter(|s| !s.is_empty()).map_or(Ok(20), |v| v.parse::<usize>()) {
+        Ok(n) if (1..=50).contains(&n) => n,
+        _ => return error(StatusCode::BAD_REQUEST, "count phai la so nguyen tu 1 den 50"),
+    };
+    let offset = match params.get("offset").map_or(Ok(0), |v| v.parse::<usize>()) {
+        Ok(n) if n <= 1_000_000 => n,
+        _ => return error(StatusCode::BAD_REQUEST, "offset_khong_hop_le"),
+    };
+    let sync = receive.phone_sync.status();
+    let book = receive.contacts.book();
+    let own = receive.chat.own();
+    let store = receive.ingress.store.clone();
+    database(store, move |store| {
+        let (mut messages, total, scanned) = store.search_history(&q, kind.as_deref(), thread_id.as_deref(), count, offset)?;
+        // enrich_messages nhận một kind cho cả loạt — tách theo thread_type để
+        // tên người gửi/placeholder nhóm đúng với từng tin.
+        let mut by_kind: Vec<(usize, Value)> = Vec::new();
+        let mut user_idx: Vec<usize> = Vec::new();
+        let mut group_idx: Vec<usize> = Vec::new();
+        for (i, m) in messages.iter().enumerate() {
+            if m["thread_type"].as_str() == Some("group") {
+                group_idx.push(i);
+            } else {
+                user_idx.push(i);
+            }
+        }
+        for (idxs, kind) in [(user_idx, "user"), (group_idx, "group")] {
+            let mut part: Vec<Value> = idxs.iter().map(|&i| messages[i].take()).collect();
+            enrich_messages(&book, &own, kind, &mut part);
+            for (j, &i) in idxs.iter().enumerate() {
+                by_kind.push((i, part[j].take()));
+            }
+        }
+        by_kind.sort_by_key(|(i, _)| *i);
+        messages = by_kind.into_iter().map(|(_, m)| m).collect();
+        let returned = messages.len();
+        let has_more = offset + returned < total;
+        let notice = format!(
+            "Chỉ tìm trong lịch sử đã lưu trên máy này — đã quét {scanned} tin, tìm thấy {total} kết quả. Đây KHÔNG phải toàn bộ lịch sử trên server/điện thoại; tin chưa đồng bộ hoặc đã bị xóa theo hạn lưu sẽ không xuất hiện."
+        );
+        Ok(json!({
+            "ok": true,
+            "source": "db",
+            "scope": "local",
+            "account_uid": own,
+            "query": q,
+            "thread_type": kind,
+            "thread_id": thread_id,
+            "returned": returned,
+            "total": total,
+            "scanned": scanned,
+            "has_more": has_more,
+            "next_offset": if has_more { Some(offset + returned) } else { None::<usize> },
+            "messages": messages,
+            "sync": {
+                "stage": sync["stage"],
+                "detail": sync["detail"],
+                "progress": sync["progress"],
+                "synced_threads": sync["synced_threads"],
+                "added_messages": sync["added_messages"],
+                "updated_at": sync["updated_at"],
+                "busy": sync["busy"],
+            },
+            "notice": notice,
+        }))
+    })
+    .await
+}

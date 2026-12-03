@@ -310,6 +310,82 @@ async fn history_sync_routes_return_real_status_start_cancel_retry_and_import() 
 }
 
 #[tokio::test]
+async fn history_search_returns_local_matches_with_scope_and_pagination() {
+    let upstream=FakeZalo::spawn(Router::new().fallback(||async{Json(envelope(&json!({})))})).await;
+    let root=Fixture::new();
+    let store=crate::store::Store::open(&root.0,"one").unwrap();
+    let seed=|kind:&str,thread:&str,id:&str,text:&str,at:f64|{
+        store.record(kind,thread,&json!({"id":id,"sender_id":"fake-peer","sender_name":"Nguoi Gui","text":text,"time":at,"is_self":false,"raw":{"msgId":id,"uidFrom":"fake-peer","idTo":"one","ts":(at*1000.0) as i64}})).unwrap();
+    };
+    seed("user","peer-a","m1","Hà Nội họp lúc 9h",1.0);
+    seed("user","peer-a","m2","đã xong báo cáo",2.0);
+    seed("user","peer-b","m3","hà nội mưa to",3.0);
+    seed("group","grp-1","m4","Hà Nội đi chơi",4.0);
+    drop(store);
+    let extra=crate::accounts::Accounts::open(&root.0,None).prepare_additional("two").unwrap();
+    let store2=crate::store::Store::open(&extra,"two").unwrap();
+    store2.record("user","peer-c",&json!({"id":"n1","sender_id":"fake-peer","text":"Hà Nội của tài khoản hai","time":1.0,"is_self":false,"raw":{"msgId":"n1"}})).unwrap();
+    drop(store2);
+    let s_one:Session=serde_json::from_value(json!({
+        "uid":"one","zpw_sek":"fake-cookie-one","zpw_enk":fake_key(),"device_id":"device-one","client":"pc",
+        "poll_msg_urls":[format!("http://{}/poll",upstream.addr)]
+    })).unwrap();
+    let s_two:Session=serde_json::from_value(json!({
+        "uid":"two","zpw_sek":"fake-cookie-two","zpw_enk":fake_key(),"device_id":"device-two","client":"pc"
+    })).unwrap();
+    SessionStore::new(&root.0).save(&s_one).unwrap();
+    SessionStore::new(&extra).save(&s_two).unwrap();
+    let app=router_with_endpoints(
+        root.config(&[("ZALO_PC_WS","0"),("ZALO_PC_CONTACTS_WARM_DELAY_MS","60000")]).unwrap(),
+        ZaloEndpoints::loopback(upstream.addr),
+    );
+    let (_, login_headers, _) = send(&app, "POST", "/api/app/login", "", r#"{"username":"nguoi-thu","password":"mat-khau-gia-de-thu"}"#).await;
+    let cookie = login_headers.get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+
+    assert_eq!(send(&app,"GET","/api/history/search","", "").await.0,401);
+    assert_eq!(send(&app,"GET","/api/history/search",&cookie,"").await.2["error"],"q_khong_duoc_trong");
+    assert_eq!(send(&app,"GET","/api/history/search?q=%20%20",&cookie,"").await.2["error"],"q_khong_duoc_trong");
+    assert_eq!(send(&app,"GET","/api/history/search?q=x&type=bad",&cookie,"").await.2["error"],"type phai la user|group");
+    assert_eq!(send(&app,"GET","/api/history/search?q=x&count=0",&cookie,"").await.2["error"],"count phai la so nguyen tu 1 den 50");
+
+    // Không dấu + không phân biệt hoa-thường, mới nhất trước, phạm vi local.
+    let (code,_,found)=send(&app,"GET","/api/history/search?q=ha%20noi",&cookie,"").await;
+    assert_eq!(code,200);
+    assert_eq!(found["ok"],true);
+    assert_eq!(found["scope"],"local");
+    assert_eq!(found["source"],"db");
+    assert_eq!(found["account_uid"],"one");
+    assert_eq!(found["total"],3);
+    assert_eq!(found["returned"],3);
+    assert_eq!(found["has_more"],false);
+    assert_eq!(found["messages"][0]["id"],"m4");
+    assert_eq!(found["messages"][0]["thread_type"],"group");
+    assert_eq!(found["messages"][0]["thread_id"],"grp-1");
+    assert!(found["notice"].as_str().unwrap().contains("KHÔNG phải toàn bộ"));
+    assert_eq!(found["sync"]["stage"],"idle");
+    assert_eq!(found["sync"]["busy"],false);
+
+    // Phạm vi theo hội thoại + phân trang.
+    let (_,_,f2)=send(&app,"GET","/api/history/search?q=ha%20noi&type=user&thread_id=peer-a",&cookie,"").await;
+    assert_eq!(f2["total"],1);
+    assert_eq!(f2["messages"][0]["id"],"m1");
+    let (_,_,p1)=send(&app,"GET","/api/history/search?q=ha%20noi&count=2&offset=0",&cookie,"").await;
+    assert_eq!((&p1["total"],&p1["returned"],&p1["has_more"],&p1["next_offset"]),(&json!(3),&json!(2),&json!(true),&json!(2)));
+    let (_,_,p2)=send(&app,"GET","/api/history/search?q=ha%20noi&count=2&offset=2",&cookie,"").await;
+    assert_eq!((&p2["total"],&p2["returned"],&p2["has_more"],&p2["next_offset"]),(&json!(3),&json!(1),&json!(false),&json!(null)));
+    assert_eq!(p2["messages"][0]["id"],"m1");
+
+    // Cô lập tài khoản: tài khoản hai chỉ thấy tin của nó.
+    let (_,_,f3)=send(&app,"GET","/api/history/search?q=ha%20noi&account=two",&cookie,"").await;
+    assert_eq!(f3["total"],1);
+    assert_eq!(f3["messages"][0]["id"],"n1");
+    assert_eq!(f3["account_uid"],"two");
+    let (_,_,f4)=send(&app,"GET","/api/history/search?q=khong%20co&account=two",&cookie,"").await;
+    assert_eq!(f4["total"],0);
+    assert_eq!(f4["returned"],0);
+}
+
+#[tokio::test]
 async fn absolute_form_uri_does_not_panic_in_receive_query() {
     let upstream=FakeZalo::spawn(Router::new()).await;
     let root=Fixture::new();

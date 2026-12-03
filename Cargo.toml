@@ -34,6 +34,7 @@ webpki-roots = "=1.0.12"
 futures-util = { version = "=0.3.31", default-features = false, features = ["sink", "std", "async-await"] }
 aes-gcm = "=0.10.3"
 flate2 = "=1.1.5"
+unicode-normalization = "=0.1.24"   # tìm lịch sử không dấu/không phân biệt hoa-thường, giống plain() ở webui
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 tower = { version = "=0.5.2", features = ["util"] }
 

@@ -194,7 +194,8 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/history-sync/start",post(receive::history_sync_start))
         .route("/api/history-sync/cancel",post(receive::history_sync_cancel))
         .route("/api/history-sync/retry",post(receive::history_sync_retry))
-        .route("/api/history-sync/import",post(receive::history_sync_import));
+        .route("/api/history-sync/import",post(receive::history_sync_import))
+        .route("/api/history/search",get(receive::search_history));
     for path in GET_STUBS { routes = routes.route(path, get(stub)); }
     for path in POST_STUBS { routes = routes.route(path, post(stub)); }
     for path in GET_ZALO_STUBS { routes = routes.route(path, get(zalo_stub)); }
@@ -644,6 +645,7 @@ mod tests {
             ("POST", "/api/history-sync/cancel"),
             ("POST", "/api/history-sync/retry"),
             ("POST", "/api/history-sync/import"),
+            ("GET", "/api/history/search?q=test"),
         ] {
             let (code, _, body) = send(&app, method, path, "", "{}").await;
             assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap_app"})), "{method} {path}");
