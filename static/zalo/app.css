@@ -1057,7 +1057,7 @@ html[data-dev="touch"] .pop button { padding: .875rem 1rem; }
 .report-err { color: var(--bad); min-height: 1.2em; font-size: .8438rem; }
 .report-warn { font-size: .8438rem; color: var(--bad); margin: .25rem 0; }
 .report-note { font-size: .8438rem; color: var(--muted); margin: .25rem 0; }
-.report-payload { background: var(--bg); border: 1px solid var(--line); border-radius: .5rem; padding: .5rem .75rem; overflow: auto; max-height: 12rem; white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0; }
+.report-payload { background: var(--bg); border: 1px solid var(--line); border-radius: .5rem; padding: .5rem .75rem; overflow: auto; max-height: 12rem; white-space: pre-wrap; overflow-wrap: break-word; overflow-wrap: anywhere; margin: .25rem 0; }
 .fwd-row { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 0.25rem; border: 0; background: none; text-align: left; border-radius: 0.5rem; }
 .fwd-row:hover { background: var(--hover); }
 
@@ -2435,13 +2435,14 @@ html[data-bp="phone"] .composer-svc-form {
   font-weight: 500;
   background: var(--accent-soft);
   color: var(--accent-fg);
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+  border: 1px solid var(--line);
 }
 .feed-content {
   color: var(--text);
   font-size: 0.9062rem;
   line-height: 1.5;
   white-space: pre-wrap;
+  overflow-wrap: break-word;
   overflow-wrap: anywhere;
 }
 .feed-media-grid {

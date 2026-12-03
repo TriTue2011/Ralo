@@ -199,7 +199,7 @@ function createMockDom() {
   };
   const getEl = (id) => findOne(body, "#" + String(id)) || elements.get(String(id)) || null;
 
-  for (const id of ["app", "mainpane", "pane-chat", "msgs", "msg-in", "q", "list", "list-foot", "chips", "info", "btn-info", "btn-font", "btn-rec", "btn-call", "btn-video", "btn-send", "btn-like", "btn-cog", "btn-attach", "btn-img", "btn-sticker", "btn-emoji", "btn-thread-svc", "btn-more", "btn-reload", "chat-back", "me-btn", "qr", "qr-choose", "qr-scan", "qr-status", "qr-slot", "qr-again", "qr-back", "qr-switch", "stickers", "emoji", "callcard", "vidwin", "dot-chats", "dot-watch", "dot-calls", "toast", "chat-notice", "chat-av", "chat-name", "chat-sub", "selbar", "file-in", "img-in", "contacts-page", "contacts-title", "set-page", "pane-settings", "calls-page", "calls-sub", "watch-page", "watch-sub", "svc-page", "svc-sub"]) {
+  for (const id of ["app", "mainpane", "pane-chat", "msgs", "msg-in", "q", "list", "list-foot", "chips", "info", "btn-info", "btn-report", "btn-font", "btn-rec", "btn-call", "btn-video", "btn-send", "btn-like", "btn-cog", "btn-attach", "btn-img", "btn-sticker", "btn-emoji", "btn-thread-svc", "btn-more", "btn-reload", "chat-back", "me-btn", "qr", "qr-choose", "qr-scan", "qr-status", "qr-slot", "qr-again", "qr-back", "qr-switch", "stickers", "emoji", "callcard", "vidwin", "dot-chats", "dot-watch", "dot-calls", "toast", "chat-notice", "chat-av", "chat-name", "chat-sub", "selbar", "file-in", "img-in", "contacts-page", "contacts-title", "set-page", "pane-settings", "calls-page", "calls-sub", "watch-page", "watch-sub", "svc-page", "svc-sub"]) {
     const el = ensureEl(id);
     if (id === "pane-chat") {
       const head = makeEl("", "div");

@@ -11612,7 +11612,7 @@ async function setHistory() {
           h("span", { class: "inote" }, st.import_state.detail)) : null,
         st.files && st.files.length ? h("div", {}, h("h4", {}, "Đã giải mã " + st.files.length + " tệp"), tables.map(([name, tbs]) => h("div", { class: "inote" }, name + ": " + Object.entries(tbs).map(([t, v]) => t + " (" + v.rows + " dòng)").join(", ")))) : null,
         note), psSection);
-      box.appendChild(hsSearchPanel);
+      box.append(hsSearchPanel);
     } catch (e) {
       put(box, h("p", { class: "notice bad" }, "Không đọc được trạng thái: " + ((e && e.message) || String(e) || "lỗi kết nối")));
     } finally {

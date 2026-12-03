@@ -175,7 +175,7 @@ function createRailAppVm(customSrc) {
     "app", "rail", "me-btn", "dot-chats", "dot-calls", "dot-watch", "btn-cog",
     "listcol", "q", "btn-reload", "chips", "list", "list-foot",
     "mainpane", "pane-empty", "pane-chat", "chat-back", "chat-av", "chat-name", "chat-sub",
-    "btn-call", "btn-video", "btn-info", "chat-notice", "msgs", "selbar", "composer",
+    "btn-call", "btn-video", "btn-info", "btn-report", "chat-notice", "msgs", "selbar", "composer",
     "file-in", "img-in", "btn-more", "btn-img", "btn-attach", "btn-sticker", "btn-rec",
     "btn-thread-svc", "btn-font", "msg-in", "btn-emoji", "btn-send", "btn-like", "emoji", "stickers",
     "pane-contacts", "contacts-title", "contacts-page", "pane-calls", "calls-sub", "calls-page",
