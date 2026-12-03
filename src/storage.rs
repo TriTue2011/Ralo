@@ -42,6 +42,34 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Bản bất đồng bộ của `write_private_atomic`: cùng tính chất (tệp tạm độc quyền
+/// 0600 cùng thư mục, ghi + sync + đổi tên nguyên tử), dùng cho đường async để
+/// không chặn executor bằng I/O đồng bộ.
+pub async fn write_private_atomic_async(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = auth::random_token().map_err(io::Error::other)?;
+    let temp = parent.join(format!(".zrs-{name}.tmp"));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    // `mode` là phương thức sẵn có của tokio::fs::OpenOptions trên Unix.
+    #[cfg(unix)] {
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).await?;
+    let result = async {
+        file.write_all(bytes).await?;
+        file.sync_all().await?;
+        tokio::fs::rename(&temp, path).await
+    }
+    .await;
+    drop(file);
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    result
+}
+
 /// Tệp tạm `.zrs-*.tmp` của `write_private_atomic` sót lại (tiến trình chết giữa ghi/đổi tên) quá hạn này thì dọn.
 pub const STALE_TMP: Duration = Duration::from_secs(3600);
 
@@ -126,5 +154,26 @@ mod tests {
                 assert!(bytes == first || bytes == second);
             }
         });
+    }
+
+    #[tokio::test]
+    async fn async_atomic_write_keeps_permissions_and_failed_replace() {
+        let root = Fixture::new();
+        let target = root.0.join("async_session");
+        write_private_atomic_async(&target, b"old fake session").await.unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"old fake session");
+        write_private_atomic_async(&target, b"new fake session").await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new fake session");
+        let blocked = root.0.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("old"), b"preserved").unwrap();
+        assert!(write_private_atomic_async(&blocked, b"new").await.is_err());
+        assert_eq!(fs::read(blocked.join("old")).unwrap(), b"preserved");
+        assert!(write_private_atomic_async(&root.0.join("missing/session"), b"new").await.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new fake session");
     }
 }

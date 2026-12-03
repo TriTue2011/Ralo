@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::{App, authenticated, error};
 use crate::{
     receive::Receive,
-    storage::write_private_atomic,
+    storage::write_private_atomic_async,
     zalo::{
         chat::Error as ChatError,
         cursor::text as json_text,
@@ -61,7 +61,11 @@ impl FeedCache {
     }
 
     pub(super) fn clear(&self) {
-        *self.entry.lock().unwrap() = None;
+        // Khóa poison (một lần panic khác đang giữ khóa) thì lấy lại dữ liệu cũ
+        // thay vì panic theo — mẫu `.lock().unwrap_or_else(|e| e.into_inner())`
+        // đã dùng ở src/calls/video.rs, source.rs. Cache chỉ mất nội dung,
+        // lần tải sau tải lại; đăng xuất/đổi tài khoản vẫn xoá được cache.
+        *self.entry.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -126,91 +130,103 @@ impl FeedHistory {
         }
     }
 
-    fn save_locked(&self, data: &FeedHistoryData) {
-        if let Ok(bytes) = serde_json::to_vec(data) {
-            let _ = write_private_atomic(&self.dir.join(FEED_HISTORY_FILE), &bytes);
-        }
+    /// Ghi bất đồng bộ (tokio::fs): `record` chạy trong đường async `fetch_feed`
+    /// nên không ghi tệp đồng bộ chặn executor. Chỉ gọi sau khi đã nhả khóa
+    /// `state` — không giữ `MutexGuard` đồng bộ qua điểm `.await`.
+    async fn save_bytes_async(&self, bytes: &[u8]) {
+        let _ = write_private_atomic_async(&self.dir.join(FEED_HISTORY_FILE), bytes).await;
     }
 
     fn changes(&self) -> Vec<ProfileChange> {
-        self.state.lock().unwrap().changes.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).changes.clone()
     }
 
     /// So từng hồ sơ vừa tải với snapshot đã lưu, ghi sự kiện cho field thật sự đổi,
     /// rồi lưu snapshot mới. Trả về các sự kiện mới ghi trong lần này.
     /// Lần thấy đầu tiên chỉ lưu snapshot, không tạo sự kiện (chưa có «trước đó» để so).
-    fn record(&self, profiles: &[SocialUserProfile], now_ms: i64) -> Vec<ProfileChange> {
-        let mut data = self.state.lock().unwrap();
-        let changes_before = data.changes.len();
-        let snapshots_before = data.snapshots.len();
-        let mut fresh = Vec::new();
-        for prof in profiles {
-            if prof.uid.is_empty() {
-                continue;
-            }
-            let at_ms = prof
-                .last_action_time
-                .map(normalize_ts_ms_u64)
-                .filter(|ts| *ts > 0 && *ts <= now_ms)
-                .unwrap_or(now_ms);
-            let seen = data.snapshots.get(&prof.uid).cloned();
-            let fields: [(&str, &str, &str); 4] = [
-                ("avatar", seen.as_ref().map(|s| s.avatar_url.as_str()).unwrap_or(""), &prof.avatar_url),
-                ("cover", seen.as_ref().map(|s| s.cover_url.as_str()).unwrap_or(""), &prof.cover_url),
-                ("status", seen.as_ref().map(|s| s.status.as_str()).unwrap_or(""), &prof.status),
-                ("display_name", seen.as_ref().map(|s| s.display_name.as_str()).unwrap_or(""), &prof.display_name),
-            ];
-            if seen.is_some() {
-                for (kind, old_value, new_value) in fields {
-                    let old_value = old_value.trim();
-                    let new_value = new_value.trim();
-                    if !old_value.is_empty() && !new_value.is_empty() && old_value != new_value {
-                        fresh.push(ProfileChange {
-                            uid: prof.uid.clone(),
-                            display_name: prof.display_name.clone(),
-                            kind: kind.to_owned(),
-                            old_value: old_value.to_owned(),
-                            new_value: new_value.to_owned(),
-                            at_ms,
-                        });
+    async fn record(&self, profiles: &[SocialUserProfile], now_ms: i64) -> Vec<ProfileChange> {
+        // Khối khóa riêng: MutexGuard đồng bộ (`!Send`) chết ở cuối khối,
+        // không bao giờ sống qua điểm `.await` ghi tệp bên dưới.
+        let (fresh, pending_bytes) = {
+            let mut data = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let changes_before = data.changes.len();
+            let snapshots_before = data.snapshots.len();
+            let mut fresh = Vec::new();
+            for prof in profiles {
+                if prof.uid.is_empty() {
+                    continue;
+                }
+                let at_ms = prof
+                    .last_action_time
+                    .map(normalize_ts_ms_u64)
+                    .filter(|ts| *ts > 0 && *ts <= now_ms)
+                    .unwrap_or(now_ms);
+                let seen = data.snapshots.get(&prof.uid).cloned();
+                let fields: [(&str, &str, &str); 4] = [
+                    ("avatar", seen.as_ref().map(|s| s.avatar_url.as_str()).unwrap_or(""), &prof.avatar_url),
+                    ("cover", seen.as_ref().map(|s| s.cover_url.as_str()).unwrap_or(""), &prof.cover_url),
+                    ("status", seen.as_ref().map(|s| s.status.as_str()).unwrap_or(""), &prof.status),
+                    ("display_name", seen.as_ref().map(|s| s.display_name.as_str()).unwrap_or(""), &prof.display_name),
+                ];
+                if seen.is_some() {
+                    for (kind, old_value, new_value) in fields {
+                        let old_value = old_value.trim();
+                        let new_value = new_value.trim();
+                        if !old_value.is_empty() && !new_value.is_empty() && old_value != new_value {
+                            fresh.push(ProfileChange {
+                                uid: prof.uid.clone(),
+                                display_name: prof.display_name.clone(),
+                                kind: kind.to_owned(),
+                                old_value: old_value.to_owned(),
+                                new_value: new_value.to_owned(),
+                                at_ms,
+                            });
+                        }
                     }
                 }
+                let snap = data.snapshots.entry(prof.uid.clone()).or_insert(ProfileSnapshot {
+                    avatar_url: String::new(),
+                    cover_url: String::new(),
+                    status: String::new(),
+                    display_name: String::new(),
+                    seen_ms: now_ms,
+                });
+                // Chỉ ghi đè bằng giá trị khác rỗng: field vắng lần này không xoá ký ức lần trước.
+                if !prof.avatar_url.trim().is_empty() {
+                    snap.avatar_url = prof.avatar_url.clone();
+                }
+                if !prof.cover_url.trim().is_empty() {
+                    snap.cover_url = prof.cover_url.clone();
+                }
+                if !prof.status.trim().is_empty() {
+                    snap.status = prof.status.clone();
+                }
+                if !prof.display_name.trim().is_empty() {
+                    snap.display_name = prof.display_name.clone();
+                }
+                snap.seen_ms = now_ms;
             }
-            let snap = data.snapshots.entry(prof.uid.clone()).or_insert(ProfileSnapshot {
-                avatar_url: String::new(),
-                cover_url: String::new(),
-                status: String::new(),
-                display_name: String::new(),
-                seen_ms: now_ms,
-            });
-            // Chỉ ghi đè bằng giá trị khác rỗng: field vắng lần này không xoá ký ức lần trước.
-            if !prof.avatar_url.trim().is_empty() {
-                snap.avatar_url = prof.avatar_url.clone();
+            if !fresh.is_empty() {
+                data.changes.extend(fresh.iter().cloned());
             }
-            if !prof.cover_url.trim().is_empty() {
-                snap.cover_url = prof.cover_url.clone();
-            }
-            if !prof.status.trim().is_empty() {
-                snap.status = prof.status.clone();
-            }
-            if !prof.display_name.trim().is_empty() {
-                snap.display_name = prof.display_name.clone();
-            }
-            snap.seen_ms = now_ms;
-        }
-        if !fresh.is_empty() {
-            data.changes.extend(fresh.iter().cloned());
-        }
-        // Dọn theo retention: sự kiện quá 90 ngày bỏ; chỉ giữ 500 sự kiện mới nhất.
-        data.changes.retain(|c| now_ms - c.at_ms <= FEED_HISTORY_RETENTION_MS);
-        data.changes.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.uid.cmp(&b.uid)));
-        data.changes.truncate(FEED_HISTORY_MAX_EVENTS);
-        data.snapshots.retain(|_, s| now_ms - s.seen_ms <= FEED_SNAPSHOT_RETENTION_MS);
-        if !fresh.is_empty()
-            || data.changes.len() != changes_before
-            || data.snapshots.len() != snapshots_before
-        {
-            self.save_locked(&data);
+            // Dọn theo retention: sự kiện quá 90 ngày bỏ; chỉ giữ 500 sự kiện mới nhất.
+            data.changes.retain(|c| now_ms - c.at_ms <= FEED_HISTORY_RETENTION_MS);
+            data.changes.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.uid.cmp(&b.uid)));
+            data.changes.truncate(FEED_HISTORY_MAX_EVENTS);
+            data.snapshots.retain(|_, s| now_ms - s.seen_ms <= FEED_SNAPSHOT_RETENTION_MS);
+            // Tuần tự hoá trong lúc còn giữ khóa; chỉ bytes (Send) mang ra ngoài.
+            let pending_bytes = if !fresh.is_empty()
+                || data.changes.len() != changes_before
+                || data.snapshots.len() != snapshots_before
+            {
+                serde_json::to_vec(&*data).ok()
+            } else {
+                None
+            };
+            (fresh, pending_bytes)
+        };
+        if let Some(bytes) = pending_bytes {
+            self.save_bytes_async(&bytes).await;
         }
         fresh
     }
@@ -410,7 +426,7 @@ fn query_param(uri: &Uri, key: &str) -> Option<String> {
 }
 
 fn fresh_cached(cache: &FeedCache) -> Option<Value> {
-    let guard = cache.entry.lock().unwrap();
+    let guard = cache.entry.lock().unwrap_or_else(|e| e.into_inner());
     let cached = guard.as_ref()?;
     let elapsed = cached.at.elapsed();
     if elapsed >= FEED_CACHE_TTL {
@@ -424,7 +440,7 @@ fn fresh_cached(cache: &FeedCache) -> Option<Value> {
 }
 
 fn stale_cached(cache: &FeedCache) -> Option<Value> {
-    let guard = cache.entry.lock().unwrap();
+    let guard = cache.entry.lock().unwrap_or_else(|e| e.into_inner());
     let cached = guard.as_ref()?;
     let mut payload = cached.payload.clone();
     payload["cached"] = json!(true);
@@ -772,7 +788,7 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
 
     // Ghi biến động từ snapshot local: lần thấy đầu chỉ lưu snapshot, field thật sự
     // đổi mới thành sự kiện; mất field/không đổi không tạo bài giả.
-    history.record(&profiles, now_ms);
+    history.record(&profiles, now_ms).await;
     let stored_changes = history.changes();
     let avatar_by_uid: HashMap<&str, &str> = profiles
         .iter()
@@ -900,7 +916,7 @@ pub(super) async fn get_feed(State(app): State<Arc<App>>, headers: HeaderMap, ur
     match fetch_feed(&receive, &app.zalo.feed_history).await {
         Ok((fetched_at, payload)) => {
             {
-                let mut entry = app.zalo.feed_cache.entry.lock().unwrap();
+                let mut entry = app.zalo.feed_cache.entry.lock().unwrap_or_else(|e| e.into_inner());
                 *entry = Some(CachedFeed {
                     at: Instant::now(),
                     fetched_at,
@@ -1418,8 +1434,8 @@ mod tests {
         assert_eq!(proxy_image_url(""), "");
     }
 
-    #[test]
-    fn profile_history_records_only_real_changes_and_persists() {
+    #[tokio::test]
+    async fn profile_history_records_only_real_changes_and_persists() {
         let root = Fixture::new();
         let history = FeedHistory::new(&root.0);
         let now_ms = 1_764_000_000_000i64;
@@ -1444,6 +1460,7 @@ mod tests {
                     &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào", "An")],
                     now_ms
                 )
+                .await
                 .is_empty()
         );
         assert!(history.changes().is_empty());
@@ -1454,16 +1471,19 @@ mod tests {
                     &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào", "An")],
                     now_ms
                 )
+                .await
                 .is_empty()
         );
         // Mất field (rỗng): không sự kiện, snapshot giữ giá trị cũ.
-        assert!(history.record(&[prof("", "", "", "An")], now_ms).is_empty());
+        assert!(history.record(&[prof("", "", "", "An")], now_ms).await.is_empty());
         assert!(history.changes().is_empty());
         // Đổi avatar + trạng thái: 2 sự kiện, ghi đúng cũ/mới.
-        let fresh = history.record(
-            &[prof("https://x/a2.jpg", "https://x/c1.jpg", "Chào buổi sáng", "An")],
-            now_ms,
-        );
+        let fresh = history
+            .record(
+                &[prof("https://x/a2.jpg", "https://x/c1.jpg", "Chào buổi sáng", "An")],
+                now_ms,
+            )
+            .await;
         assert_eq!(fresh.len(), 2);
         assert!(
             fresh
@@ -1476,10 +1496,12 @@ mod tests {
                 .any(|c| c.kind == "status" && c.new_value == "Chào buổi sáng")
         );
         // Đổi lại đúng giá trị cũ vẫn là biến động so với snapshot hiện tại.
-        let fresh = history.record(
-            &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào buổi sáng", "An")],
-            now_ms,
-        );
+        let fresh = history
+            .record(
+                &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào buổi sáng", "An")],
+                now_ms,
+            )
+            .await;
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].kind, "avatar");
         // Bền: mở lại cùng thư mục tài khoản vẫn thấy đủ 3 sự kiện.
@@ -1492,8 +1514,25 @@ mod tests {
                     &[prof("https://x/a1.jpg", "https://x/c1.jpg", "Chào buổi sáng", "An")],
                     later
                 )
+                .await
                 .is_empty()
         );
         assert!(history.changes().is_empty());
+    }
+
+    #[test]
+    fn feed_cache_clear_recovers_from_poisoned_lock() {
+        let cache = FeedCache::new();
+        // Làm poison khóa: một lần panic khác đang giữ khóa entry.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.entry.lock().unwrap();
+            panic!("giữ khóa rồi panic");
+        }));
+        assert!(poisoned.is_err());
+        // clear() không được panic theo, và cache vẫn dùng được sau đó.
+        cache.clear();
+        assert!(fresh_cached(&cache).is_none());
+        assert!(stale_cached(&cache).is_none());
+        cache.clear();
     }
 }
