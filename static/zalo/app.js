@@ -1427,28 +1427,75 @@ async function loadGroupPins(row, force) {
   }
 }
 // ---- Ghim/bỏ ghim từng mục bảng tin nhóm ----
+function normalizeBoardItem(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return { boardType: null, pollId: null, topicId: "", title: "", time: "", hasOptions: false, options: undefined, poll: null, data: null };
+  }
+  const nested = (item.data && typeof item.data === "object" && !Array.isArray(item.data)) ? item.data : null;
+  const d = nested || item;
+  const pickStr = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === "string") {
+        if (v.trim() !== "") return v;
+      } else if (typeof v === "number" && Number.isFinite(v)) {
+        return String(v);
+      }
+    }
+    return "";
+  };
+  let rawType;
+  for (const cand of [item.boardType, item.board_type, nested && nested.boardType, nested && nested.board_type]) {
+    if (cand !== undefined && cand !== null && cand !== "") { rawType = cand; break; }
+  }
+  const numType = rawType !== undefined ? Number(rawType) : NaN;
+  const boardType = Number.isFinite(numType) ? numType : null;
+  const pollId = pickStr(
+    d.poll_id, d.pollId, item.poll_id, item.pollId,
+    boardType === 3 ? d.id : undefined, boardType === 3 ? item.id : undefined
+  ) || null;
+  const topicId = pickStr(
+    d.poll_id, d.pollId, d.id, d.topicId, d.topic_id, d.todo_id, d.note_id,
+    item.poll_id, item.pollId, item.id, item.topicId, item.topic_id, item.todo_id, item.note_id
+  );
+  const title = pickStr(
+    d.question, d.title, d.text, d.content,
+    item.question, item.title, item.text, item.content
+  ).trim();
+  const options = d.options !== undefined ? d.options : item.options;
+  const hasOptions = options !== undefined && options !== null && options !== "";
+  const time = d.createdAt || d.createTime || d.time || d.timestamp || d.last_ts || d.expired_time
+    || item.createdAt || item.createTime || item.time || item.timestamp || item.last_ts || item.expired_time || "";
+  const poll = pollId ? {
+    poll_id: pollId,
+    question: pickStr(d.question, item.question, title) || "",
+    options,
+    closed: !!(d.closed ?? item.closed),
+    multi: !!(d.multi ?? item.multi),
+    anonymous: !!(d.anonymous ?? item.anonymous),
+    num_vote: d.num_vote ?? item.num_vote,
+  } : null;
+  return { boardType, pollId, topicId, title, time, hasOptions, options, poll, data: d };
+}
 function boardItemTopicId(item) {
-  const d = (item && item.data) || {};
-  return String(d.poll_id || d.id || d.topicId || d.topic_id || d.todo_id || d.note_id || "");
+  return normalizeBoardItem(item).topicId;
 }
 function boardItemTitle(item) {
-  const d = (item && item.data) || {};
-  return String(d.question || d.title || d.text || d.content || "").trim();
+  return normalizeBoardItem(item).title;
 }
 function boardItemTypeLabel(item) {
-  return Number(item && item.boardType) === 3 ? "Bình chọn" : "Bảng tin";
+  return normalizeBoardItem(item).boardType === 3 ? "Bình chọn" : "Bảng tin";
 }
 function isBoardItemPinned(item) {
-  const id = boardItemTopicId(item);
-  const type = Number(item && item.boardType);
-  if (!id || !Number.isFinite(type)) return false;
-  return (S.pinTopics || []).some((p) => String((p && p.id) || "") === id && Number(p.type) === type);
+  const norm = normalizeBoardItem(item);
+  if (!norm.topicId || norm.boardType === null) return false;
+  return (S.pinTopics || []).some((p) => String((p && p.id) || "") === norm.topicId && Number(p.type) === norm.boardType);
 }
 async function toggleBoardPin(row, item, btn) {
   if (!row || row.type !== "group") return false;
-  const topicId = boardItemTopicId(item);
-  const type = Number(item && item.boardType);
-  if (!topicId || !Number.isFinite(type)) { toast("Mục này chưa rõ ID hoặc loại chủ đề nên chưa ghim được.", 5000); return false; }
+  const norm = normalizeBoardItem(item);
+  const topicId = norm.topicId;
+  const type = norm.boardType;
+  if (!topicId || type === null) { toast("Mục này chưa rõ ID hoặc loại chủ đề nên chưa ghim được.", 5000); return false; }
   const pinned = isBoardItemPinned(item);
   if (btn) btn.disabled = true;
   try {
@@ -4710,11 +4757,35 @@ function touchConv(type, id, msg, opts) {   // cập nhật dòng hội thoại 
   if (opts && opts.stranger != null) c.stranger = !!opts.stranger;
   return c;
 }
-async function sendRaw(text, extra) {
+async function sendRaw(text, extra, opts) {
   const cur = S.cur; if (!text || !cur) return;
   const tt = cur.type === "group" ? "group" : "user";
   const r = await api("/api/thread/" + encodeURIComponent(cur.id) + "/send", "POST", Object.assign({ type: tt, message: text }, extra || {}));
-  if (r.error) { setNotice("Lỗi gửi tin: " + r.error, true); return false; }
+  if (r.error) {
+    if (r.partial) {
+      const sentMsgs = Array.isArray(r.sent) ? r.sent.filter(Boolean) : [];
+      for (const m of sentMsgs) touchConv(tt, cur.id, m, { open: S.cur === cur });
+      if (sentMsgs.length) {
+        if (S.cur === cur) { mergeMsgs(sentMsgs, cur); setStickBottom(true, { force: true }); if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); if (isActivelyViewingBottom($("msgs"))) flushPendingSeen(); }
+        renderList();
+      }
+      const sentParts = Number(r.sent_parts) || sentMsgs.length;
+      const totalParts = Number(r.parts) || 0;
+      const partLabel = totalParts > 0 ? ("Đã gửi " + sentParts + "/" + totalParts + " đoạn, phần còn lại bị lỗi: ") : "Đã gửi một phần, phần còn lại bị lỗi: ";
+      setNotice(partLabel + r.error, true);
+      if (opts && typeof opts === "object") {
+        opts.partial = {
+          remaining: typeof r.remaining === "string" ? r.remaining : "",
+          sent: sentMsgs,
+          sent_parts: sentParts,
+          parts: totalParts,
+          error: r.error,
+        };
+      }
+      return false;
+    }
+    setNotice("Lỗi gửi tin: " + r.error, true); return false;
+  }
   setNotice("");
   if (r.message) {
     touchConv(tt, cur.id, r.message, { open: S.cur === cur });
@@ -4741,8 +4812,100 @@ async function sendText() {
   clearComposer(); autosize(); S.mentions = []; $("mentions").hidden = true;
   const qm = $("quick-msgs"); if (qm) qm.hidden = true;
   const extra = Object.assign({}, ments.length ? { mentions: ments } : null, styles ? { styles } : null);
-  const ok = reply ? await sendReply(sendMsg, reply, ments) : await sendRaw(sendMsg, Object.keys(extra).length ? extra : null);
-  if (!ok && S.cur === cur) { input.replaceChildren(...saved.childNodes); input.classList.toggle("is-empty", !text.trim()); S.mentions = keep; autosize(); }
+  const rawResult = {};
+  const ok = reply ? await sendReply(sendMsg, reply, ments) : await sendRaw(sendMsg, Object.keys(extra).length ? extra : null, rawResult);
+  if (!ok && S.cur === cur) {
+    if (!reply && rawResult.partial) {
+      if (rawResult.partial.remaining) {
+        const rebased = rebasePartialComposerState(sendMsg, rawResult.partial.remaining, ments, entities);
+        restoreComposerFromRebased(input, rebased.text, rebased.mentions, rebased.entities);
+      } else {
+        S.mentions = []; autosize();
+      }
+    } else {
+      input.replaceChildren(...saved.childNodes); input.classList.toggle("is-empty", !text.trim()); S.mentions = keep; autosize();
+    }
+  }
+}
+function rebasePartialComposerState(sendMsg, remaining, mentions, entities) {
+  const msg = String(sendMsg || "");
+  const rem = String(remaining || "");
+  if (!rem) return { text: "", mentions: [], entities: [] };
+  const cut = msg.endsWith(rem) ? msg.length - rem.length : msg.lastIndexOf(rem);
+  if (cut < 0 || !isUtf16Boundary(msg, cut) || !isUtf16Boundary(msg, cut + rem.length)) {
+    return { text: rem, mentions: [], entities: [] };
+  }
+  const remEnd = cut + rem.length;
+  const nextMentions = [];
+  for (const m of mentions || []) {
+    if (!m || !m.uid) continue;
+    if (Number.isInteger(m.pos) && Number.isInteger(m.len)) {
+      if (m.pos >= cut && m.pos + m.len <= remEnd) {
+        const relPos = m.pos - cut;
+        if (isUtf16Boundary(rem, relPos) && isUtf16Boundary(rem, relPos + m.len)) {
+          nextMentions.push({ uid: String(m.uid), name: m.name, pos: relPos, len: m.len });
+        }
+      }
+    } else if (m.name && rem.includes("@" + m.name)) {
+      nextMentions.push({ uid: String(m.uid), name: m.name });
+    }
+  }
+  const nextEntities = [];
+  for (const e of entities || []) {
+    if (!e || !Number.isInteger(e.offset) || !Number.isInteger(e.length) || e.length <= 0) continue;
+    const start = Math.max(e.offset, cut);
+    const end = Math.min(e.offset + e.length, remEnd);
+    if (end <= start) continue;
+    const relOffset = start - cut;
+    const relLength = end - start;
+    if (!isUtf16Boundary(rem, relOffset) || !isUtf16Boundary(rem, relOffset + relLength)) continue;
+    const item = { type: e.type, offset: relOffset, length: relLength };
+    if (e.value) item.value = e.value;
+    nextEntities.push(item);
+  }
+  return { text: rem, mentions: nextMentions, entities: nextEntities };
+}
+function restoreComposerFromRebased(ed, text, mentions, entities) {
+  if (!ed) return;
+  const str = String(text || "");
+  const validMentions = (mentions || [])
+    .filter((m) => m && m.uid && Number.isInteger(m.pos) && Number.isInteger(m.len) && m.pos >= 0 && m.len > 0 && m.pos + m.len <= str.length)
+    .sort((a, b) => a.pos - b.pos);
+  const validEntities = (entities || [])
+    .filter((e) => e && Number.isInteger(e.offset) && Number.isInteger(e.length) && e.length > 0 && e.offset >= 0 && e.offset + e.length <= str.length);
+  const bounds = new Set([0, str.length]);
+  for (const m of validMentions) { bounds.add(m.pos); bounds.add(m.pos + m.len); }
+  const insideMention = (p) => validMentions.some((m) => p > m.pos && p < m.pos + m.len);
+  for (const e of validEntities) {
+    if (!insideMention(e.offset)) bounds.add(e.offset);
+    if (!insideMention(e.offset + e.length)) bounds.add(e.offset + e.length);
+  }
+  const points = Array.from(bounds).sort((a, b) => a - b);
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < points.length - 1; i++) {
+    const start = points[i], end = points[i + 1];
+    if (end <= start) continue;
+    const mention = validMentions.find((m) => m.pos === start && m.pos + m.len === end);
+    let node = mention ? createMentionTag(mention.uid, mention.name) : document.createTextNode(str.slice(start, end));
+    for (let j = validEntities.length - 1; j >= 0; j--) {
+      const ent = validEntities[j];
+      if (ent.offset > start || ent.offset + ent.length < end) continue;
+      const tag = ent.type === "color" ? "font" : COMPOSER_FORMATS[ent.type];
+      if (!tag) continue;
+      const el = document.createElement(tag);
+      if (tag === "font" && ent.value) {
+        el.color = ent.value;
+        el.setAttribute("color", ent.value);
+      }
+      el.appendChild(node);
+      node = el;
+    }
+    frag.appendChild(node);
+  }
+  ed.replaceChildren(frag);
+  ed.classList.toggle("is-empty", !str.trim());
+  syncMentionsFromEditor(ed);
+  autosize();
 }
 // ---- thao tác trên tin: trả lời, cảm xúc, thu hồi, sao chép (dùng dịch vụ có sẵn của app) ----
 const msgRaw = (m) => (m && m.raw && typeof m.raw === "object") ? m.raw : {};
@@ -8891,7 +9054,11 @@ function p2Kv(obj) {
   return h("dl", { class: "kv" }, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", { class: "mono" }, v)]));
 }
 const p2HexToInt = (hex) => { const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim()); return m ? parseInt(m[1], 16) : 0; };
-const p2IntToHex = (n) => "#" + String(Number(n || 0)).toString(16).padStart(6, "0").slice(-6);
+const p2IntToHex = (n) => {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return "#000000";
+  return "#" + ((Math.trunc(num) >>> 0) & 0xffffff).toString(16).padStart(6, "0");
+};
 // "HH:MM" -> ms epoch của hôm nay (giả định cho startTime/endTime của trả lời tự động; chưa kiểm chứng).
 const p2TimeInputToMs = (v) => {
   const m = /^(\d{1,2}):(\d{2})/.exec(String(v || "").trim());
@@ -9324,12 +9491,14 @@ async function p2LoadBoard(slot, gid) {
   slot.replaceChildren(h("p", { style: "margin:0 0 .5rem" }, topics.length + " mục trên bảng tin"), form, ...rows);
 }
 function p2BoardTopicRow(t, gid) {
-  const pollId = t.poll_id || t.pollId || null;
-  const title = p2ItemName(t);
+  const norm = normalizeBoardItem(t);
+  const pollId = norm.pollId;
+  const title = norm.title || p2ItemName(t) || "(không tên)";
+  const timeStr = p2ItemTime(norm.data) || p2ItemTime(t);
   const status = h("span", { class: "cmeta" }, "");
   const row = h("div", { class: "crow" },
     h("div", { class: "cname" }, title,
-      h("div", { class: "cmeta" }, [(t.board_type !== undefined ? "Loại: " + t.board_type : ""), p2ItemTime(t)].filter(Boolean).join(" · "))),
+      h("div", { class: "cmeta" }, [(norm.boardType !== null ? "Loại: " + norm.boardType : ""), timeStr].filter(Boolean).join(" · "))),
     pollId ? h("button", { class: "btn sm", type: "button", onclick: async () => {
       if (!(await uiConfirm("Đóng bình chọn \"" + title + "\"?"))) return;
       status.textContent = "Đang đóng…";
@@ -9340,9 +9509,9 @@ function p2BoardTopicRow(t, gid) {
       } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
     } }, "Đóng bình chọn") : null,
     status);
-  if (pollId && t.options) {
+  if (pollId && norm.hasOptions) {
     const card = h("div", { class: "poll-card" });
-    drawPollCard(card, gid, { poll_id: pollId, question: t.question || title, options: t.options, closed: !!t.closed, multi: !!t.multi, anonymous: !!t.anonymous, num_vote: t.num_vote });
+    drawPollCard(card, gid, norm.poll);
     return h("div", {}, row, card);
   }
   if (pollId) {
@@ -12715,6 +12884,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

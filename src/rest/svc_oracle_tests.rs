@@ -126,10 +126,37 @@ async fn zca_raw_confirmation_and_type_validation_do_not_send() {
                 assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,json!({"params":params,"confirm":true}).to_string()).await.0,400,"{action}");
             }
             if let Some(builder) = spec["builder"].as_str() {
-                let bad_cases = if builder == "update_translate_setting" {
-                    [("type", json!(true)), ("settings", json!([])), ("threadId", json!(true))]
-                } else {
-                    [("type", json!(true)), ("immutableItems", json!("{}")), ("text", json!([]))]
+                let bad_cases = match builder {
+                    "update_translate_setting" => [
+                        ("type", json!(true)),
+                        ("settings", json!([])),
+                        ("threadId", json!(true)),
+                    ],
+                    "review_pending_member_request" => [
+                        ("groupId", json!(true)),
+                        ("payload", json!([])),
+                        ("payload", json!({"members": [], "isApprove": true})),
+                    ],
+                    "add_conversation_label" => [
+                        ("text", json!("")),
+                        ("color", json!("abc")),
+                        ("conversations", json!(true)),
+                    ],
+                    "create_auto_reply" => [
+                        ("content", json!([])),
+                        ("isEnable", json!("maybe")),
+                        ("scope", json!(true)),
+                    ],
+                    "create_todo" => [
+                        ("title", json!("")),
+                        ("dueDate", json!("not-a-num")),
+                        ("assignees", json!(true)),
+                    ],
+                    _ => [
+                        ("type", json!(true)),
+                        ("immutableItems", json!("{}")),
+                        ("text", json!([])),
+                    ],
                 };
                 for (key, value) in bad_cases {
                     let mut input=entry["cases"][1]["input"].clone();

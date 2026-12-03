@@ -224,7 +224,11 @@ function createMockDom() {
         const prev = attrs.id;
         if (prev && byId.get(prev) === el) byId.delete(prev);
         const s = String(v ?? "");
-        if (s) { attrs.id = s; byId.set(s, el); }
+        if (s) {
+          attrs.id = s;
+          const existing = byId.get(s);
+          if (!existing || !existing.isConnected || el.isConnected) byId.set(s, el);
+        }
         else delete attrs.id;
       },
       get children() { return _kids.filter((k) => k.nodeType === 1); },
@@ -859,7 +863,7 @@ function createMockDom() {
   return { document, selection, makeEvent };
 }
 
-function createSandbox() {
+function createSandbox(options = {}) {
   const { document, selection, makeEvent } = createMockDom();
   let hookData = null;
   const fetchCalls = [];
@@ -928,6 +932,14 @@ function createSandbox() {
       const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
       if (method === "POST" && (/\/api\/thread\/[^/]+\/send(?:\?|$)/.test(sUrl) || /\/api\/svc\/quote_message(?:\?|$)/.test(sUrl))) {
         fetchCalls.push({ url: sUrl, method, body });
+        if (typeof options.onSend === "function") {
+          const custom = await options.onSend({ url: sUrl, method, body, callIndex: fetchCalls.length - 1 });
+          if (custom && typeof custom === "object") {
+            const payload = custom.body !== undefined ? custom.body : custom;
+            const status = custom.status || (payload && payload.error ? 502 : 200);
+            return { ok: status >= 200 && status < 300, status, json: async () => payload, text: async () => JSON.stringify(payload) };
+          }
+        }
       }
       if (sUrl.includes("/api/thread/") && method === "GET") {
         return { ok: true, status: 200, json: async () => ({ messages: [] }), text: async () => '{"messages":[]}' };
@@ -1764,4 +1776,215 @@ test("7. CSS contrast: .cinput .msg-in .mention-tag checks both Safari 15 fallba
       );
     }
   }
+});
+
+// =============================================================================
+// 8. Partial multi-part send recovery (M2)
+// =============================================================================
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const flushN = async (n) => { for (let i = 0; i < n; i++) await flush(); };
+
+test("8.1 M2: partial failure on 4000-char message merges sent part, keeps only remaining in #msg-in, and retry #btn-send sends only remaining", async () => {
+  const part1Text = "a".repeat(3000);
+  const part2Text = "b".repeat(1000);
+  const fullText = part1Text + part2Text;
+  const part1Msg = { id: "m-p1", msgId: "m-p1", sender_id: "me", sender_name: "Tôi", text: part1Text, ts: 1700000100, is_self: true };
+  const part2Msg = { id: "m-p2", msgId: "m-p2", sender_id: "me", sender_name: "Tôi", text: part2Text, ts: 1700000101, is_self: true };
+
+  let attempt = 0;
+  const env = createSandbox({
+    onSend: async () => {
+      attempt++;
+      if (attempt === 1) {
+        return {
+          status: 502,
+          body: {
+            error: "upstream timeout",
+            partial: true,
+            sent: [part1Msg],
+            sent_parts: 1,
+            parts: 2,
+            remaining: part2Text,
+          },
+        };
+      }
+      return { status: 200, body: { ok: true, message: part2Msg } };
+    },
+  });
+  const { hook, document, fetchCalls, makeEvent } = env;
+  hook.S.uid = "me";
+  hook.S.me = { id: "me", name: "Tôi", avatar: "" };
+  hook.S.cur = { id: "u10", type: "user", name: "An" };
+  hook.S.msgs = [];
+  hook.S.conv = {};
+  hook.S.replyTo = null;
+  hook.S.mentions = [];
+  hook.clearComposer();
+
+  const ed = document.getElementById("msg-in");
+  const btnSend = document.getElementById("btn-send");
+  const notice = document.getElementById("chat-notice");
+  ed.appendChild(document.createTextNode(fullText));
+  ed.classList.remove("is-empty");
+
+  btnSend.dispatchEvent(makeEvent("click"));
+  await flushN(8);
+
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].body.message, fullText);
+  assert.ok(hook.S.msgs.some((m) => m.id === "m-p1"), "part1Msg must be merged into S.msgs");
+  assert.equal(notice.hidden, false, "#chat-notice must show partial error");
+  assert.ok(notice.classList.contains("bad"), "#chat-notice must have .bad class");
+  assert.ok(notice.textContent.includes("1/2"), "#chat-notice must state 1/2 sent parts");
+
+  const extractedAfterPartial = hook.extractComposerContent(ed);
+  assert.equal(extractedAfterPartial.text, part2Text, "composer must retain ONLY remaining 1000-char tail");
+  assert.equal(ed.classList.contains("is-empty"), false);
+
+  // Retry via #btn-send
+  btnSend.dispatchEvent(makeEvent("click"));
+  await flushN(8);
+
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].body.message, part2Text, "retry must send ONLY remaining 1000 chars without 3000-char prefix");
+  assert.equal(hook.extractComposerContent(ed).text, "", "composer must clear after 200");
+  assert.equal(ed.classList.contains("is-empty"), true);
+  assert.equal(notice.hidden, true, "#chat-notice must clear after 200");
+  assert.ok(hook.S.msgs.some((m) => m.id === "m-p1"));
+  assert.ok(hook.S.msgs.some((m) => m.id === "m-p2"));
+});
+
+test("8.2 M2: group partial send with UTF-16 emoji, mentions, and bold/color styles rebases chips & styles cleanly on retry", async () => {
+  assert.equal(typeof hookTypeCheck(), "function");
+  function hookTypeCheck() {
+    const probe = createSandbox();
+    return probe.hook.rebasePartialComposerState;
+  }
+
+  let attempt = 0;
+  const env = createSandbox({
+    onSend: async () => {
+      attempt++;
+      if (attempt === 1) {
+        return {
+          status: 502,
+          body: {
+            error: "gateway reset",
+            partial: true,
+            sent: [{ id: "m-g1", msgId: "m-g1", sender_id: "me", sender_name: "Tôi", text: "😀 @Nguyễn Huy Văn ", ts: 1700000200, is_self: true }],
+            sent_parts: 1,
+            parts: 2,
+            remaining: "😀 @Lan nhé",
+          },
+        };
+      }
+      return { status: 200, body: { ok: true, message: { id: "m-g2", msgId: "m-g2", sender_id: "me", sender_name: "Tôi", text: "😀 @Lan nhé", ts: 1700000201, is_self: true } } };
+    },
+  });
+  const { hook, document, fetchCalls, makeEvent } = env;
+  const ed = setupGroup(env);
+  hook.S.msgs = [];
+  hook.S.conv = {};
+
+  // Build: <b>😀 <span data-uid="u1">@Nguyễn Huy Văn</span> <font color="#db342e">tiếp 😀 <span data-uid="u2">@Lan</span> nhé</font></b>
+  // Wait: put bold + color spanning across boundary ("😀 @Nguyễn Huy Văn " + "😀 @Lan nhé")
+  const b = document.createElement("b");
+  b.appendChild(document.createTextNode("😀 "));
+  b.appendChild(hook.createMentionTag("u1", "Nguyễn Huy Văn"));
+  b.appendChild(document.createTextNode(" "));
+  const font = document.createElement("font");
+  font.color = "#db342e";
+  font.appendChild(document.createTextNode("😀 "));
+  font.appendChild(hook.createMentionTag("u2", "Lan"));
+  font.appendChild(document.createTextNode(" nhé"));
+  b.appendChild(font);
+  ed.appendChild(b);
+  ed.classList.remove("is-empty");
+  hook.syncMentionsFromEditor(ed);
+
+  const btnSend = document.getElementById("btn-send");
+  btnSend.dispatchEvent(makeEvent("click"));
+  await flushN(8);
+
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].body.message, "😀 @Nguyễn Huy Văn 😀 @Lan nhé");
+  assert.equal(fetchCalls[0].body.mentions.length, 2);
+
+  // Verify rebased composer DOM
+  const chips = ed.querySelectorAll("span.mention-tag");
+  assert.equal(chips.length, 1, "only @Lan chip should remain in composer");
+  assertChip(chips[0], "u2", "@Lan");
+  assert.deepEqual(plainJson(hook.S.mentions), [{ uid: "u2", name: "Lan" }]);
+
+  const rebasedContent = hook.extractComposerContent(ed);
+  assert.equal(rebasedContent.text, "😀 @Lan nhé");
+  assert.deepEqual(plainJson(rebasedContent.mentions), [{ uid: "u2", name: "Lan", pos: 3, len: 4 }]);
+  assert.ok(rebasedContent.entities.some((e) => e.type === "bold" && e.offset === 0 && e.length === 11));
+  assert.ok(rebasedContent.entities.some((e) => e.type === "color" && e.value === "#db342e" && e.offset === 0 && e.length === 11));
+
+  // Retry click
+  btnSend.dispatchEvent(makeEvent("click"));
+  await flushN(8);
+
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].body.message, "😀 @Lan nhé");
+  assert.deepEqual(plainJson(fetchCalls[1].body.mentions), [{ uid: "u2", name: "Lan", pos: 3, len: 4 }]);
+  assert.deepEqual(plainJson(fetchCalls[1].body.styles), [{ start: 0, len: 11, st: "b,c_db342e" }]);
+});
+
+test("8.3 M2: non-partial failure restores full composer; thread switch during partial failure does not overwrite new thread composer", async () => {
+  // Part A: Non-partial failure restores full composer
+  const envA = createSandbox({
+    onSend: async () => ({ status: 500, body: { error: "network down" } }),
+  });
+  const edA = setupGroup(envA);
+  edA.appendChild(envA.document.createTextNode("xin chào "));
+  edA.appendChild(envA.hook.createMentionTag("u2", "Lan"));
+  edA.classList.remove("is-empty");
+  envA.hook.syncMentionsFromEditor(edA);
+  envA.document.getElementById("btn-send").dispatchEvent(envA.makeEvent("click"));
+  await flushN(8);
+
+  assert.equal(envA.hook.extractComposerContent(edA).text, "xin chào @Lan");
+  assert.equal(edA.querySelectorAll("span.mention-tag").length, 1);
+  assert.deepEqual(plainJson(envA.hook.S.mentions), [{ uid: "u2", name: "Lan" }]);
+
+  // Part B: Thread switch while partial send is in flight
+  let resolveSend;
+  const envB = createSandbox({
+    onSend: () => new Promise((r) => { resolveSend = r; }),
+  });
+  const edB = setupGroup(envB);
+  envB.hook.S.msgs = [];
+  envB.hook.S.conv = {};
+  edB.appendChild(envB.document.createTextNode("đoạn 1 đoạn 2"));
+  edB.classList.remove("is-empty");
+
+  const sendPromise = envB.hook.sendText();
+  await flushN(2);
+
+  // User switches to another thread and types "tin mới"
+  envB.hook.S.cur = { id: "u99", type: "user", name: "Khách" };
+  envB.hook.S.msgs = [{ id: "existing-99", text: "cũ" }];
+  envB.hook.clearComposer();
+  edB.appendChild(envB.document.createTextNode("tin mới"));
+  edB.classList.remove("is-empty");
+
+  resolveSend({
+    status: 502,
+    body: {
+      error: "timeout",
+      partial: true,
+      sent: [{ id: "m-old", msgId: "m-old", sender_id: "me", text: "đoạn 1 ", ts: 1700000300, is_self: true }],
+      sent_parts: 1,
+      parts: 2,
+      remaining: "đoạn 2",
+    },
+  });
+  await sendPromise;
+  await flushN(5);
+
+  assert.equal(envB.hook.extractComposerContent(edB).text, "tin mới", "switching thread must NOT overwrite the new thread composer");
+  assert.equal(envB.hook.S.msgs.some((m) => m.id === "m-old"), false, "sent part from old thread must NOT merge into new thread's S.msgs");
 });

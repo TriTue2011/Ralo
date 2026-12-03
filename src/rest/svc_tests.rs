@@ -1362,3 +1362,201 @@ async fn invite_members_v2_sends_exact_pc_params() {
         assert!(body.get("memberTypes").is_none());
     }
 }
+
+#[tokio::test]
+async fn p2_four_write_actions_ui_bodies_reach_fake_upstream_with_wire_params() {
+    const TEST_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    let calls: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    async fn fake_upstream(
+        State(calls): State<Arc<Mutex<Vec<(String, String, Value)>>>>,
+        request: axum::extract::Request,
+    ) -> Response {
+        let method = request.method().to_string();
+        let path = request.uri().path().to_owned();
+        let query = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
+        let encoded = if method == "GET" {
+            query.query_pairs().find(|(k, _)| k == "params").unwrap().1.into_owned()
+        } else {
+            let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+            let form = reqwest::Url::parse(&format!(
+                "http://fake.invalid/?{}",
+                String::from_utf8(bytes.to_vec()).unwrap()
+            ))
+            .unwrap();
+            form.query_pairs().find(|(k, _)| k == "params").unwrap().1.into_owned()
+        };
+        let body = crypto::postlogin(&json!({"data": encoded}), TEST_KEY).unwrap();
+        calls.lock().unwrap().push((method, path, body));
+        Json(json!({
+            "error_code": 0,
+            "data": crypto::session_encrypt(TEST_KEY, &json!({"error_code": 0, "data": {"ok": true}})).unwrap()
+        }))
+        .into_response()
+    }
+    let fake = FakeZalo::spawn(Router::new().fallback(fake_upstream).with_state(calls.clone())).await;
+
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "service_map": {
+                "auto_reply": [format!("http://{}", fake.addr)],
+                "boards": [format!("http://{}", fake.addr)]
+            },
+            "zpw_sek": "fake-cookie",
+            "uid": "fake-own",
+            "client": "pc",
+            "device_id": "fake-device",
+            "zpw_enk": TEST_KEY
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    for (action, input, expected_method, expected_path, expected_body) in [
+        (
+            "review_pending_member_request",
+            json!({
+                "groupId": "g1",
+                "payload": {"members": [{"uid": "u123", "name": "Nguoi thu"}], "isApprove": true},
+                "confirm": true
+            }),
+            "GET",
+            "/api/group/pending-mems/review",
+            json!({"grid": "g1", "members": ["u123"], "isApprove": 1}),
+        ),
+        (
+            "add_conversation_label",
+            json!({"text": "Doi tac", "color": 3900150, "conversations": []}),
+            "POST",
+            "/api/convlabel/manage/add",
+            json!({"labelInfo": "{\"color\":3900150,\"text\":\"Doi tac\"}", "add": []}),
+        ),
+        (
+            "create_auto_reply",
+            json!({
+                "content": "Xin chao",
+                "isEnable": true,
+                "startTime": 1796259600000_i64,
+                "endTime": 1796292000000_i64,
+                "scope": "all"
+            }),
+            "POST",
+            "/api/autoreply/create",
+            json!({
+                "cliLang": "vi",
+                "enable": true,
+                "content": "Xin chao",
+                "startTime": 1796259600000_i64,
+                "endTime": 1796292000000_i64,
+                "recurrence": ["RRULE:FREQ=DAILY;"],
+                "scope": "all"
+            }),
+        ),
+        (
+            "create_todo",
+            json!({"title": "Viec thu", "content": ""}),
+            "POST",
+            "/api/board/personal/todo/create",
+            json!({"title": "Viec thu", "content": "", "src": -1, "imei": "fake-device"}),
+        ),
+        (
+            "review_pending_member_request",
+            json!({
+                "groupId": "g2",
+                "payload": {"members": [{"userId": "u1"}, {"id": 42}, "u3"], "isApprove": false}
+            }),
+            "GET",
+            "/api/group/pending-mems/review",
+            json!({"grid": "g2", "members": ["u1", "42", "u3"], "isApprove": 0}),
+        ),
+        (
+            "add_conversation_label",
+            json!({"text": "VIP", "color": "16711680", "emoji": "⭐", "conversations": ["c1", "c2"]}),
+            "POST",
+            "/api/convlabel/manage/add",
+            json!({"labelInfo": "{\"color\":16711680,\"emoji\":\"⭐\",\"text\":\"VIP\"}", "add": ["c1", "c2"]}),
+        ),
+        (
+            "create_auto_reply",
+            json!({
+                "content": "Nghi trua",
+                "isEnable": false,
+                "startTime": 1000,
+                "endTime": 2000,
+                "scope": 1,
+                "uids": "u1, u2"
+            }),
+            "POST",
+            "/api/autoreply/create",
+            json!({
+                "cliLang": "vi",
+                "enable": false,
+                "content": "Nghi trua",
+                "startTime": 1000,
+                "endTime": 2000,
+                "recurrence": ["RRULE:FREQ=DAILY;"],
+                "scope": 1,
+                "uids": ["u1", "u2"]
+            }),
+        ),
+        (
+            "create_todo",
+            json!({
+                "title": "Hop nhom",
+                "dueDate": 1796300000000_i64,
+                "assignees": ["u1", "u2"]
+            }),
+            "POST",
+            "/api/board/personal/todo/create",
+            json!({
+                "title": "Hop nhom",
+                "dueDate": 1796300000000_i64,
+                "assignees": ["u1", "u2"],
+                "src": -1,
+                "imei": "fake-device"
+            }),
+        ),
+    ] {
+        let res = send(&app, "POST", &format!("/api/svc/{action}"), &cookie, input.to_string()).await;
+        assert_eq!(res.0, 200, "{action}: {}", res.2);
+        assert_eq!(res.2["ok"], true);
+        assert_eq!(res.2["source"], "zca");
+        assert_eq!(res.2["unverified"], true);
+        let recorded = calls.lock().unwrap();
+        let (method, path, body) = recorded.last().unwrap();
+        assert_eq!(method, expected_method, "{action}");
+        assert_eq!(path, expected_path, "{action}");
+        assert_eq!(body, &expected_body, "{action}");
+    }
+
+    let before = calls.lock().unwrap().len();
+    for (action, bad_input) in [
+        ("review_pending_member_request", json!({"payload": {"members": ["u1"], "isApprove": true}})),
+        ("review_pending_member_request", json!({"groupId": "g1", "payload": "not-json"})),
+        ("review_pending_member_request", json!({"groupId": "g1", "payload": {"members": [], "isApprove": true}})),
+        ("review_pending_member_request", json!({"groupId": "g1", "payload": {"members": ["u1"]}})),
+        ("add_conversation_label", json!({"text": "   ", "color": 3900150})),
+        ("add_conversation_label", json!({"text": "Tag", "color": "abc"})),
+        ("add_conversation_label", json!({"text": "Tag", "color": 12.5})),
+        ("add_conversation_label", json!({"text": "Tag", "color": 3900150, "conversations": true})),
+        ("create_auto_reply", json!({"content": "", "isEnable": true, "startTime": 100, "endTime": 200, "scope": "all"})),
+        ("create_auto_reply", json!({"content": "Hi", "isEnable": "maybe", "startTime": 100, "endTime": 200, "scope": "all"})),
+        ("create_auto_reply", json!({"content": "Hi", "isEnable": true, "endTime": 200, "scope": "all"})),
+        ("create_auto_reply", json!({"content": "Hi", "isEnable": true, "startTime": 100, "endTime": 200, "scope": true})),
+        ("create_todo", json!({"title": "", "content": ""})),
+        ("create_todo", json!({"title": 123})),
+        ("create_todo", json!({"title": "T", "dueDate": "bad"})),
+        ("create_todo", json!({"title": "T", "assignees": true})),
+    ] {
+        let res = send(&app, "POST", &format!("/api/svc/{action}"), &cookie, bad_input.to_string()).await;
+        assert_eq!(res.0, 400, "{action}: {bad_input}");
+    }
+    assert_eq!(calls.lock().unwrap().len(), before);
+}

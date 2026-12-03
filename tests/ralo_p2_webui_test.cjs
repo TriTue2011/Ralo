@@ -13,6 +13,7 @@ const vm = require("node:vm");
 const ROOT = path.resolve(__dirname, "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 const appJs = read("static/zalo/app.js");
+const svcCatalog = JSON.parse(read("src/rest/svc_catalog.json"));
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const flushN = async (n) => { for (let i = 0; i < n; i++) await flush(); };
 
@@ -349,6 +350,18 @@ function createServicesAppVm(catalogProvider, options = {}) {
           text: async () => JSON.stringify(body),
         };
       }
+      if (typeof options.fetchHandler === "function") {
+        const body = options.fetchHandler(urlStr, init, parsedBody);
+        if (body !== undefined) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => body,
+            text: async () => JSON.stringify(body),
+          };
+        }
+      }
       return {
         ok: true,
         status: 200,
@@ -424,6 +437,7 @@ function makeEnv(svcMap, options = {}) {
   });
   return createServicesAppVm(catalogProvider, {
     confirm: options.confirm,
+    fetchHandler: options.fetchHandler,
     svcHandler: (url, init, parsedBody) => {
       const m = String(url).match(/\/api\/svc\/([^?]+)/);
       const action = m ? m[1] : "";
@@ -932,4 +946,227 @@ test("P2-7. Hub Dịch vụ: có 5 màn hình P2, bấm Mở thì mở màn hìn
   await flushN(5);
   assert.equal(env.hooks.S.p2Screen, null, "quay lại thì đóng màn hình P2");
   assert.ok(box.textContent.includes("Màn hình P2"), "quay lại thì hub hiện trở lại");
+});
+
+test("L1a. p2IntToHex và p2HexToInt chuyển đổi đúng mã màu 24-bit và round-trip", () => {
+  const env = makeEnv({});
+  const { p2IntToHex, p2HexToInt } = env.hooks;
+  assert.equal(typeof p2IntToHex, "function", "p2IntToHex phải được export trong __ZALO_TEST_HOOK__");
+  assert.equal(typeof p2HexToInt, "function", "p2HexToInt phải được export trong __ZALO_TEST_HOOK__");
+  assert.equal(p2IntToHex(0x3b82f6), "#3b82f6");
+  assert.equal(p2IntToHex(0xff0000), "#ff0000");
+  assert.equal(p2IntToHex(0), "#000000");
+  assert.equal(p2IntToHex(0x00000f), "#00000f");
+  assert.equal(p2IntToHex(NaN), "#000000");
+  assert.equal(p2IntToHex(undefined), "#000000");
+  assert.equal(p2IntToHex(-1), "#ffffff");
+  assert.equal(p2IntToHex(0x12345678), "#345678");
+  assert.equal(p2HexToInt(p2IntToHex(0x3b82f6)), 0x3b82f6);
+  assert.equal(p2HexToInt("#ff0000"), 0xff0000);
+});
+
+test("L1b. renderP2Labels hiển thị đúng #3b82f6 trong input/badge và lưu giữ nguyên 0x3b82f6", async () => {
+  const env = makeEnv({ get_labels: LABELS });
+  const box = env.byId.get("svc-page");
+  await env.hooks.renderP2Labels(box);
+  await flushN(5);
+  const firstRow = box.querySelectorAll(".crow")[0];
+  assert.ok(firstRow, "có dòng nhãn đầu tiên");
+  const colorIn = firstRow.querySelector('input[type="color"]');
+  assert.ok(colorIn, "có input chọn màu");
+  assert.equal(colorIn.value, "#3b82f6", "input màu phải hiển thị đúng #3b82f6 thay vì #900150");
+  const badge = firstRow.querySelector(".vbadge");
+  assert.ok(badge, "có badge màu");
+  const badgeStyle = String((badge.style && badge.style.cssText) || badge.getAttribute("style") || "");
+  assert.ok(badgeStyle.includes("background:#3b82f6"), "badge phải tô màu #3b82f6");
+  buttonsNamed(firstRow, "Lưu tên/màu")[0].click();
+  await flushN(5);
+  const upd = svcCall(env, "update_conversation_label_item");
+  assert.ok(upd, "đã gọi update_conversation_label_item");
+  assert.equal(upd.body.color, 0x3b82f6, "lưu khi chưa đổi màu phải giữ nguyên 0x3b82f6");
+});
+
+test("M6a. normalizeBoardItem chuẩn hóa dạng lồng {boardType, data}, dạng phẳng, và dữ liệu hỏng", () => {
+  const env = makeEnv({});
+  const { normalizeBoardItem } = env.hooks;
+  assert.equal(typeof normalizeBoardItem, "function", "normalizeBoardItem phải được export trong __ZALO_TEST_HOOK__");
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+
+  const nestedPoll = normalizeBoardItem({
+    boardType: 3,
+    data: { poll_id: "42", question: "Họp mấy giờ?", options: [{ option_id: "a", content: "9h", votes: 1 }], closed: false, multi: true, num_vote: 1 },
+  });
+  assert.equal(nestedPoll.boardType, 3);
+  assert.equal(nestedPoll.pollId, "42");
+  assert.equal(nestedPoll.topicId, "42");
+  assert.equal(nestedPoll.title, "Họp mấy giờ?");
+  assert.equal(nestedPoll.hasOptions, true);
+  assert.equal(nestedPoll.poll.poll_id, "42");
+  assert.equal(nestedPoll.poll.multi, true);
+
+  const nestedById = normalizeBoardItem({ boardType: 3, data: { id: 99, title: "Khảo sát" } });
+  assert.equal(nestedById.boardType, 3);
+  assert.equal(nestedById.pollId, "99");
+  assert.equal(nestedById.topicId, "99");
+  assert.equal(nestedById.title, "Khảo sát");
+  assert.equal(nestedById.hasOptions, false);
+
+  const nestedNote = normalizeBoardItem({ boardType: 0, data: { id: "7", title: "Nội quy" } });
+  assert.equal(nestedNote.boardType, 0);
+  assert.equal(nestedNote.pollId, null);
+  assert.equal(nestedNote.topicId, "7");
+  assert.equal(nestedNote.title, "Nội quy");
+  assert.equal(nestedNote.poll, null);
+
+  const flatPoll = normalizeBoardItem({ poll_id: "7", question: "Ăn gì?", options: "Cơm,Phở" });
+  assert.equal(flatPoll.boardType, null);
+  assert.equal(flatPoll.pollId, "7");
+  assert.equal(flatPoll.title, "Ăn gì?");
+  assert.equal(flatPoll.hasOptions, true);
+
+  for (const bad of [null, undefined, 42, ["x"], "chuỗi"]) {
+    const res = plain(normalizeBoardItem(bad));
+    assert.equal(res.boardType, null);
+    assert.equal(res.pollId, null);
+    assert.equal(res.topicId, "");
+    assert.equal(res.title, "");
+    assert.equal(res.hasOptions, false);
+    assert.equal(res.poll, null);
+  }
+  const badDataNull = normalizeBoardItem({ boardType: 3, data: null });
+  assert.equal(badDataNull.boardType, 3);
+  assert.equal(badDataNull.pollId, null);
+  const badDataStr = normalizeBoardItem({ boardType: 3, data: "bad" });
+  assert.equal(badDataStr.boardType, 3);
+  assert.equal(badDataStr.pollId, null);
+  const badOpts = normalizeBoardItem({ boardType: 3, data: { poll_id: "9", options: 42 } });
+  assert.equal(badOpts.pollId, "9");
+  assert.equal(badOpts.hasOptions, true);
+});
+
+test("M6b. renderP2Board hỗ trợ {boardType: 3, data}, CSV lồng, thiếu options (renderPollCard), boardType: 0, dạng phẳng, và dòng hỏng", async () => {
+  const env = makeEnv({
+    get_list_board: {
+      data: [
+        { boardType: 3, data: { poll_id: "100", question: "Poll lồng mảng?", options: [{ option_id: "a", content: "Phương án A", votes: 2 }], closed: false, multi: false, num_vote: 2 } },
+        { boardType: 3, data: { poll_id: "101", question: "Poll lồng CSV?", options: "Bún,Miến", closed: false, multi: false, num_vote: 0 } },
+        { boardType: 3, data: { poll_id: "102", question: "Poll thiếu options?" } },
+        { boardType: 0, data: { id: "200", title: "Ghi chú lồng", createdAt: 1764520000 } },
+        { poll_id: "103", question: "Poll phẳng?", options: [{ option_id: "p", content: "Phẳng OK", votes: 1 }], closed: false, multi: false, num_vote: 1 },
+        null,
+        42,
+        { boardType: 3, data: null },
+        { boardType: 3, data: "bad" },
+        { boardType: 3, data: { poll_id: "9", options: 42 } },
+      ],
+    },
+    get_todo_list: TODOS,
+  }, {
+    fetchHandler: (url) => {
+      if (url.includes("/api/group/g1/polls")) {
+        return {
+          polls: [{
+            poll_id: "102",
+            question: "Poll tải thêm",
+            options: [{ option_id: "x", content: "Lựa chọn tải thêm", votes: 4 }],
+            closed: false,
+            multi: false,
+            num_vote: 4,
+          }],
+        };
+      }
+      return undefined;
+    },
+  });
+  env.hooks.S.groups = [{ id: "g1", name: "Nhóm Thử", type: "group" }];
+  env.hooks.S.p2Group = "g1";
+  const box = env.byId.get("svc-page");
+  await env.hooks.renderP2Board(box);
+  await flushN(10);
+
+  assert.ok(box.textContent.includes("Poll lồng mảng?"), "hiện câu hỏi poll dạng lồng");
+  assert.ok(box.textContent.includes("Phương án A"), "hiện lựa chọn poll dạng lồng");
+  assert.ok(box.textContent.includes("Poll lồng CSV?"), "hiện câu hỏi poll CSV dạng lồng");
+  assert.ok(box.textContent.includes("Bún"), "hiện lựa chọn Bún (CSV lồng)");
+  assert.ok(box.textContent.includes("Miến"), "hiện lựa chọn Miến (CSV lồng)");
+  assert.ok(env.fetchCalls.some((c) => c.url.includes("/api/group/g1/polls")), "poll thiếu options phải gọi renderPollCard (/api/group/g1/polls)");
+  assert.ok(box.textContent.includes("Poll tải thêm"), "renderPollCard điền nội dung poll thiếu options");
+  assert.ok(box.textContent.includes("Lựa chọn tải thêm"), "renderPollCard điền lựa chọn poll thiếu options");
+  assert.ok(box.textContent.includes("Ghi chú lồng"), "hiện mục boardType: 0 dạng lồng");
+  assert.ok(box.textContent.includes("Loại: 0"), "hiện đúng Loại: 0 từ boardType");
+  assert.ok(box.textContent.includes("Poll phẳng?"), "dạng phẳng vẫn hoạt động");
+  assert.ok(box.textContent.includes("Phẳng OK"), "lựa chọn dạng phẳng vẫn hoạt động");
+  assert.ok(box.textContent.includes("Mua vé"), "todo vẫn chạy khi bảng tin có dữ liệu lồng và dòng hỏng");
+});
+
+test("M1. Hợp đồng UI -> svc_catalog.json: 4 nút Duyệt, Tạo nhãn, Tạo kịch bản, Tạo công việc khớp zca.builder + cases[1]", async () => {
+  const captured = {};
+  const env = makeEnv({
+    get_pending_group_members: PENDING,
+    get_labels: LABELS,
+    get_auto_reply_list: AUTOREPLIES,
+    get_list_board: { data: [] },
+    get_todo_list: TODOS,
+    review_pending_member_request: (body) => { captured.review_pending_member_request = body; return { ok: true }; },
+    add_conversation_label: (body) => { captured.add_conversation_label = body; return { ok: true }; },
+    create_auto_reply: (body) => { captured.create_auto_reply = body; return { ok: true }; },
+    create_todo: (body) => { captured.create_todo = body; return { ok: true }; },
+  });
+  env.hooks.S.groups = [{ id: "g1", name: "Nhóm Thử", type: "group" }];
+  env.hooks.S.p2Group = "g1";
+  const box = env.byId.get("svc-page");
+
+  await env.hooks.renderP2Pending(box);
+  await flushN(5);
+  buttonsNamed(box, "Duyệt")[0].click();
+  await flushN(5);
+
+  await env.hooks.renderP2Labels(box);
+  await flushN(5);
+  const labelNameIn = box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Tên nhãn mới");
+  labelNameIn.value = "Đối tác";
+  buttonsNamed(box, "Tạo nhãn")[0].click();
+  await flushN(5);
+
+  await env.hooks.renderP2AutoReply(box);
+  await flushN(5);
+  box.querySelector("textarea").value = "Chào bạn!";
+  const timeIns = box.querySelectorAll('input[type="time"]');
+  timeIns[0].value = "09:00";
+  timeIns[1].value = "18:00";
+  box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Phạm vi (scope)").value = "all";
+  buttonsNamed(box, "Tạo kịch bản")[0].click();
+  await flushN(5);
+
+  await env.hooks.renderP2Board(box);
+  await flushN(5);
+  box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Tiêu đề công việc").value = "Đặt phòng";
+  box.querySelectorAll('input[type="datetime-local"]').find((i) => (i.getAttribute("aria-label") || "") === "Hạn hoàn thành").value = "2026-12-02T10:00";
+  buttonsNamed(box, "Tạo công việc")[0].click();
+  await flushN(5);
+
+  for (const action of ["review_pending_member_request", "add_conversation_label", "create_auto_reply", "create_todo"]) {
+    const body = captured[action];
+    assert.ok(body && typeof body === "object", `${action} phải được gọi từ UI`);
+    const meta = svcCatalog[action];
+    assert.ok(meta && meta.zca, `svc_catalog.json phải có zca cho ${action}`);
+    assert.equal(typeof meta.zca.builder, "string", `${action} phải có zca.builder trong svc_catalog.json`);
+    assert.ok(meta.zca.builder.length > 0, `${action} zca.builder không được rỗng`);
+    assert.ok(Array.isArray(meta.cases) && meta.cases.length >= 2, `${action} phải có cases[1] trong svc_catalog.json`);
+    const caseInput = meta.cases[1] && meta.cases[1].input;
+    assert.ok(caseInput && typeof caseInput === "object", `${action} cases[1].input phải là object`);
+    const argNames = new Set((meta.zca.args || []).map((a) => a.name).filter((n) => n && n !== "key"));
+    for (const reqArg of (meta.zca.args || []).filter((a) => a.required && a.name !== "key")) {
+      assert.ok(Object.prototype.hasOwnProperty.call(body, reqArg.name), `${action} body từ UI thiếu arg bắt buộc ${reqArg.name}`);
+      assert.ok(Object.prototype.hasOwnProperty.call(caseInput, reqArg.name), `${action} cases[1].input thiếu arg bắt buộc ${reqArg.name}`);
+    }
+    for (const key of Object.keys(body)) {
+      if (key === "confirm") continue;
+      assert.ok(argNames.has(key), `${action} body từ UI chứa khóa lạ ${key} không có trong zca.args`);
+    }
+    for (const key of Object.keys(caseInput)) {
+      if (key === "confirm") continue;
+      assert.ok(argNames.has(key), `${action} cases[1].input chứa khóa lạ ${key} không có trong zca.args`);
+    }
+  }
 });
