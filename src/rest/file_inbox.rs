@@ -913,7 +913,6 @@ mod tests {
     /// `Range: bytes=0-` là yêu cầu mở đầu thông thường của thẻ <video>.
     #[tokio::test]
     async fn local_media_is_streamed_in_chunks_with_content_length_for_any_range() {
-        use futures_util::StreamExt;
         const SIZE: usize = 1024 * 1024;
         let pattern: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
         let served = pattern.clone();
@@ -936,6 +935,7 @@ mod tests {
         assert_eq!((code, saved["size_bytes"].as_u64()), (200, Some(SIZE as u64)));
 
         async fn fetch(app: &Router, uri: &str, cookie: &str, range: Option<&str>) -> (StatusCode, HeaderMap, Vec<usize>, Vec<u8>) {
+            use futures_util::StreamExt;
             let mut builder = HttpRequest::builder().uri(uri).header(header::COOKIE, cookie);
             if let Some(range) = range { builder = builder.header(header::RANGE, range); }
             let (parts, body) = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap().into_parts();
