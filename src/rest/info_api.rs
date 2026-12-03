@@ -152,6 +152,125 @@ pub(super) async fn catalog(State(app): State<Arc<App>>, headers: HeaderMap) -> 
     Json(catalog_value()).into_response()
 }
 
+// B8: hop tinh trang dich vu / chan doan da che.
+// Chi xuat so dem, trang thai va nhan tai khoan; KHONG xuat uid, so dien
+// thoai, cookie, khoa, payload hay chuoi loi tu do (theo ky luat cua
+// `diagnostics`).
+fn account_rows(app: &App) -> Value {
+    let accounts = app.accounts.lock().unwrap();
+    let default_uid = accounts.selected_uid();
+    let root_uid = accounts.root_uid();
+    let mut rows: Vec<Value> = Vec::new();
+    for (uid, runtime) in std::iter::once((root_uid.as_str(), &accounts.root))
+        .chain(accounts.additional.iter().map(|(u, r)| (u.as_str(), r)))
+    {
+        let (login, _, _, client) = runtime.summary();
+        let status = runtime.receive_status();
+        let sync = status.get("sync").and_then(Value::as_str).unwrap_or("chua_biet");
+        let has_error = status.get("sync_error").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        rows.push(json!({
+            "nhan": accounts.metadata.label(uid),
+            "mac_dinh": uid == default_uid,
+            "da_dang_nhap": login,
+            "may_chu": if login { client } else { "" },
+            "dong_bo": sync,
+            "co_loi_dong_bo": has_error,
+        }));
+    }
+    Value::Array(rows)
+}
+
+fn history_sync_value(app: &App) -> Value {
+    let Some(receive) = app.zalo.receive() else { return json!({"co_phien": false}) };
+    let st = receive.phone_sync.status();
+    json!({
+        "co_phien": true,
+        "giai_doan": st.get("stage").and_then(Value::as_str).unwrap_or("chua_biet"),
+        "tien_do": st.get("progress"),
+        "da_dong_bo_tin": st.get("added_messages"),
+        "da_dong_bo_nhom": st.get("synced_threads"),
+        "cap_nhat": st.get("updated_at"),
+        "dang_chay": st.get("busy").and_then(Value::as_bool).unwrap_or(false),
+        "co_loi": st.get("last_error").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+    })
+}
+
+pub(super) fn service_status_value(app: &App) -> Value {
+    let catalog = catalog_value();
+    let kc_counts = catalog["counts"]["kiem_chung_counts"].clone();
+    let mut chua_kiem: Vec<String> = Vec::new();
+    if let Some(map) = catalog["counts"]["kiem_chung"].as_object() {
+        for (action, state) in map {
+            if matches!(state.as_str(), Some("chua_kiem_chung") | Some("co_tac_dung_chua_kiem") | Some("moi_lam")) {
+                chua_kiem.push(action.clone());
+            }
+        }
+    }
+    chua_kiem.sort();
+    json!({
+        "phien_ban_nhi_phan": env!("CARGO_PKG_VERSION"),
+        "he_dieu_hanh": std::env::consts::OS,
+        "webui": app.config.ui,
+        "da_dang_nhap_zalo": app.zalo.has_session(),
+        "handler": svc::handler_summary(),
+        "kiem_chung": kc_counts,
+        "chua_kiem_chung": chua_kiem,
+        "tai_khoan": account_rows(app),
+        "dong_bo_lich_su": history_sync_value(app),
+    })
+}
+
+pub(super) fn service_status_trace(app: &App) -> String {
+    let v = service_status_value(app);
+    let h = &v["handler"];
+    let kc = &v["kiem_chung"];
+    let mut out = String::new();
+    out.push_str("== Ralo — tinh trang dich vu (B8) ==\n");
+    out.push_str(&format!("phien ban nhi phan: {}\nhe dieu hanh: {}\nwebui: {}\nda dang nhap Zalo: {}\n",
+        v["phien_ban_nhi_phan"].as_str().unwrap_or("?"),
+        v["he_dieu_hanh"].as_str().unwrap_or("?"),
+        v["webui"].as_bool().unwrap_or(false),
+        v["da_dang_nhap_zalo"].as_bool().unwrap_or(false)));
+    out.push_str(&format!("handler (tong {}):\n", h["total"].as_u64().unwrap_or(0)));
+    for kind in ["wire", "zca", "native", "multistep", "legacy", "upload", "manual", "chua_trien_khai"] {
+        out.push_str(&format!("  {}: {}\n", kind, h["handler"][kind].as_u64().unwrap_or(0)));
+    }
+    out.push_str(&format!("unverified (zca hoac multistep): {}\n", h["unverified_count"].as_u64().unwrap_or(0)));
+    out.push_str("kiem chung (ledger):\n");
+    for kind in ["da_kiem_chung", "noi_san", "moi_lam", "chua_kiem_chung", "co_tac_dung_chua_kiem", "manual", "zalo_404_bo", "loi"] {
+        out.push_str(&format!("  {}: {}\n", kind, kc[kind].as_u64().unwrap_or(0)));
+    }
+    out.push_str(&format!("chua kiem chung (danh sach): {} dich vu\n", v["chua_kiem_chung"].as_array().map(|a| a.len()).unwrap_or(0)));
+    if let Some(rows) = v["tai_khoan"].as_array() {
+        out.push_str("tai khoan (chi nhan + trang thai, khong uid/so dien thoai):\n");
+        for row in rows {
+            out.push_str(&format!("  {}: dang nhap={}, may chu={}, dong bo={}, co loi={}\n",
+                row["nhan"].as_str().unwrap_or("?"),
+                row["da_dang_nhap"].as_bool().unwrap_or(false),
+                row["may_chu"].as_str().unwrap_or(""),
+                row["dong_bo"].as_str().unwrap_or("chua_biet"),
+                row["co_loi_dong_bo"].as_bool().unwrap_or(false)));
+        }
+    }
+    let hs = &v["dong_bo_lich_su"];
+    out.push_str(&format!("dong bo lich su: co phien={}, giai doan={}, co loi={}\n",
+        hs["co_phien"].as_bool().unwrap_or(false),
+        hs["giai_doan"].as_str().unwrap_or("chua_biet"),
+        hs["co_loi"].as_bool().unwrap_or(false)));
+    out.push_str("Ghi chu: bao cao da che uid, so dien thoai, cookie, khoa va noi dung rieng tu; chi co so dem va trang thai de bao loi.\n");
+    out
+}
+
+pub(super) async fn svc_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    Json(service_status_value(&app)).into_response()
+}
+
+pub(super) async fn svc_status_trace(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    Json(json!({"text": service_status_trace(&app)})).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +321,58 @@ mod tests {
         let app=router(root.config(&[]).unwrap()); let cookie=super::super::tests::login_ok(&app).await;
         let result=super::super::tests::send(&app,"GET","/api/diagnostics",&cookie,"").await;
         assert!(!result.2.to_string().contains("fake-log-secret"));
+    }
+
+    #[tokio::test]
+    async fn svc_status_box_matches_catalog_and_b1() {
+        let root = crate::test_support::Fixture::new();
+        let app = router(root.config(&[("ZALO_PC_VERSION", "fake-secret-version-must-not-be-exposed")]).unwrap());
+        let cookie = super::super::tests::login_ok(&app).await;
+        for path in ["/api/svc/status", "/api/svc/status/trace"] {
+            assert_eq!(super::super::tests::send(&app, "GET", path, "", "").await.0, 401);
+            let (code, _, body) = super::super::tests::send(&app, "GET", path, &cookie, "").await;
+            assert_eq!(code, 200);
+            assert!(!body.to_string().contains("fake-secret-version"));
+        }
+        let (_, _, st) = super::super::tests::send(&app, "GET", "/api/svc/status", &cookie, "").await;
+        let h = &st["handler"];
+        assert_eq!(h["total"].as_u64(), Some(325_u64));
+        assert_eq!(h["handler"]["wire"].as_u64(), Some(81_u64));
+        assert_eq!(h["handler"]["zca"].as_u64(), Some(168_u64));
+        assert_eq!(h["handler"]["native"].as_u64(), Some(47_u64));
+        assert_eq!(h["handler"]["multistep"].as_u64(), Some(15_u64));
+        assert_eq!(h["handler"]["legacy"].as_u64(), Some(6_u64));
+        assert_eq!(h["handler"]["upload"].as_u64(), Some(5_u64));
+        assert_eq!(h["handler"]["manual"].as_u64(), Some(3_u64));
+        assert_eq!(h["handler"]["chua_trien_khai"].as_u64(), Some(0_u64));
+        assert_eq!(h["unverified_count"].as_u64(), Some(183_u64));
+        assert_eq!(h["unverified"].as_array().unwrap().len(), 183_usize);
+        assert_eq!(st["kiem_chung"]["da_kiem_chung"].as_u64(), Some(40_u64));
+        assert_eq!(st["kiem_chung"]["noi_san"].as_u64(), Some(24_u64));
+        assert_eq!(st["kiem_chung"]["moi_lam"].as_u64(), Some(53_u64));
+        assert_eq!(st["kiem_chung"]["chua_kiem_chung"].as_u64(), Some(70_u64));
+        assert_eq!(st["kiem_chung"]["co_tac_dung_chua_kiem"].as_u64(), Some(124_u64));
+        assert_eq!(st["kiem_chung"]["manual"].as_u64(), Some(3_u64));
+        assert_eq!(st["kiem_chung"]["zalo_404_bo"].as_u64(), Some(6_u64));
+        assert_eq!(st["kiem_chung"]["loi"].as_u64(), Some(5_u64));
+        assert_eq!(st["chua_kiem_chung"].as_array().unwrap().len(), 247_usize);
+        // Khong lo uid / so dien thoai / cookie / khoa.
+        let raw = st.to_string();
+        assert!(!raw.contains("\"uid\""), "status phai che uid");
+        assert!(!raw.contains("phonenum"), "status phai che so dien thoai");
+        assert!(!raw.to_lowercase().contains("cookie"), "status phai che cookie");
+        let rows = st["tai_khoan"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert!(row.get("uid").is_none() && row.get("phonenum").is_none());
+            assert!(row.get("nhan").is_some() && row.get("dong_bo").is_some());
+        }
+        let (_, _, tr) = super::super::tests::send(&app, "GET", "/api/svc/status/trace", &cookie, "").await;
+        let text = tr["text"].as_str().unwrap();
+        assert!(text.contains("wire: 81"));
+        assert!(text.contains("zca: 168"));
+        assert!(text.contains("unverified (zca hoac multistep): 183"));
+        assert!(!text.contains("fake-secret-version"));
+        assert!(!text.contains("cookie=") && !text.contains("cookie:"), "trace khong duoc chua gia tri cookie");
     }
 }

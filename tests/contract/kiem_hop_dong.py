@@ -95,7 +95,7 @@ CALL_ROUTES = (("GET", "/api/calls"), ("GET", "/api/settings/devices"), ("GET", 
 CALLTRACE_ROUTES = (("GET", "/api/calltrace"), ("GET", "/api/calltrace/1"))
 
 APP_ROUTES = tuple(("GET", "/api/" + path) for path in (
-    "proxy", "security", "privacy/status", "diagnostics", "engine/status", "svc/catalog")) + tuple(
+    "proxy", "security", "privacy/status", "diagnostics", "engine/status", "svc/catalog", "svc/status", "svc/status/trace")) + tuple(
     ("POST", "/api/" + path) for path in ("proxy", "security", "app/password", "privacy/unlock", "privacy/lock", "logout"))
 
 M7_ROUTES = (
