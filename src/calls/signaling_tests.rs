@@ -790,6 +790,52 @@ async fn b6_answer_success_records_ordered_lifecycle_stages_without_secrets() {
 }
 
 #[tokio::test]
+async fn p0_answer_body_negotiates_codec_without_newline_and_records_payload_stages() {
+    // P0-0/P0-2/P0-4: answer 11303 dung codec Opus da thuong luong (khong "\n"),
+    // extendData spTcp=0, khong key IPv6 gia, giu platform:2; ghi vet 4 stage moi.
+    let (service, _media, wire, root, _server) = setup(0, 0, false, true).await;
+    service.handle_batch(&event("request", 601));
+    let res = service.answer(Some(601)).await.unwrap();
+    assert_eq!(res["ok"], true);
+    let requests = wire.requests.lock().unwrap().clone();
+    let answer = requests.iter().find(|(p, _)| p.ends_with("/answer")).expect("thieu request /answer");
+    assert_eq!(answer.1["codec"], CODEC, "codec phai la tuple Opus da thuong luong");
+    assert!(!answer.1["codec"].as_str().unwrap().ends_with('\n'), "codec khong duoc co '\\n' sau");
+    let extend_raw = answer.1["extendData"].as_str().unwrap();
+    assert!(!extend_raw.ends_with('\n'), "extendData khong duoc co '\\n' sau");
+    let extend: Value = serde_json::from_str(extend_raw).unwrap();
+    assert_eq!(extend["spTcp"], 0);
+    assert_eq!(extend["platform"], 2);
+    assert_eq!(extend["srtpMode"], 0, "offer srtpMode=0 thi answer cung 0");
+    assert_eq!(extend["packetMode"], 2);
+    let servers = extend["serverAddr"].as_array().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert!(servers[0].get("rtpIPv6").is_none() && servers[0].get("rtcpIPv6").is_none(), "khong quang cao IPv6 gia: {servers:?}");
+    let log = std::fs::read_to_string(root.0.join("calltrace/601.log")).unwrap();
+    for stage in ["stage=answer_payload", "stage=codec_negotiated", "stage=crypto_mode", "stage=relay_registration"] {
+        assert!(log.contains(stage), "thieu {stage} trong:\n{log}");
+    }
+    assert!(log.contains("codec_name=opus/16000/1"), "codec_negotiated phai ghi tuple:\n{log}");
+    assert!(log.contains("sp_tcp=0"), "answer_payload phai ghi spTcp:\n{log}");
+    // relay_selected va answer11303 cung tuple (sid8, role, selected RTP/RTCP); khong lo session/IP/khoa.
+    assert_stages_in_order(&log, &[
+        "stage=relay_registration",
+        "stage=relay_selected",
+        "stage=answer_payload",
+        "stage=codec_negotiated",
+        "stage=crypto_mode",
+        "stage=answer11303",
+    ]);
+    assert!(log.contains("sid8="), "tuple phai co sid8 (hash session):\n{log}");
+    assert!(log.contains("codec_len="), "answer11303 phai co codec_len:\n{log}");
+    assert!(log.contains("extend_keys="), "answer11303 phai co extend_keys:\n{log}");
+    for secret in [URL_SAFE_NO_PAD.encode([11u8; 115]).as_str(), "127.0.0.1:4400", "synthetic-phone-must-not-log"] {
+        assert!(!log.contains(secret), "secret `{secret}` leaked in:\n{log}");
+    }
+    service.shutdown();
+}
+
+#[tokio::test]
 async fn b6_answer_11303_minus101_records_code_and_error_and_marks_loi() {
     let (service, _media, _wire, root, _server) = setup(-101, 0, false, true).await;
     service.handle_batch(&event("request", 602));

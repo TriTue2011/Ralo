@@ -186,18 +186,94 @@ pub fn resolve_11301_addresses(allocation:&Value,selected:&RelayEndpoint)->Relay
     let Some(rtcp_address)=parse_side(rtcp_str,&selected.rtcp_address)else{return selected.clone();};
     RelayEndpoint {rtp_address,rtcp_address}
 }
-pub fn native_extend(relay:&RelayInfo,video:bool,early:bool,offer:&Value)->String {
-    let mut ext=json!({"callType":if video{1}else{0},"fecTP":0,"gccAudio":1,"gccEarlyCall":0,"gccMode":1,"gccSVLR":1,"maxFT":60,
-        "newZrtc":1,"p2p":[],"packetMode":2,"platform":2,"sP2P":0,
-        "serverAddr":[{"rtcp":relay.rtcp_address,"rtcpIPv6":format!("::FFFF:{}",relay.rtcp_address),"rtp":relay.rtp_address,"rtpIPv6":format!("::FFFF:{}",relay.rtp_address),"tpType":0}],
-        "spTcp":1,"srtcp":0,"srtpMode":if relay.srtp_key.is_some(){1}else{0},"supportCallBusy":1,"supportHevcDecode":0,"tpType":0,"video":{"codec":[{"name":"h264","payload":97}]}});
-    for layer in layers(offer) {if let Some(flag)=layer.get("negoVidQual"){ext["negoVidQual"]=flag.clone();}}
-    if early {ext["numServers"]=json!(0);ext["select2side"]=json!(1);ext["supportCallBusy"]=json!(0);}
-    format!("{}{}",ext,if early{"\n"}else{""})
+/// Công tắc A/B cho payload answer đến. Mặc định cả hai đều tắt (giữ hành vi cũ).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtendOptions {
+    /// Bỏ key `platform` khỏi extendData (parser mặc định 0). Chỉ bật khi thử A/B có kiểm soát.
+    pub omit_platform: bool,
+    /// Đặt `gccMode`/`gccAudio`/`gccSVLR` về 0 trên profile riêng khi log cho thấy congestion path bất tương thích.
+    pub gcc_off: bool,
 }
 
-pub fn extend(relay:&RelayInfo,profile:&str,video:bool,early:bool,offer:&Value,advertise_key:bool)->String {
-    let mut value:Value=serde_json::from_str(&native_extend(relay,video,early,offer)).unwrap();
+impl ExtendOptions {
+    pub fn from_env() -> Self {
+        Self {
+            omit_platform: std::env::var("ZALO_PC_INCOMING_NO_PLATFORM").as_deref() == Ok("1"),
+            gcc_off: std::env::var("ZALO_PC_INCOMING_GCC_OFF").as_deref() == Ok("1"),
+        }
+    }
+}
+
+/// Hash cục bộ rút gọn của session (8 ký tự hex đầu của SHA-256) để ghi vết mà không lộ session.
+pub fn session_hash8(session: &str) -> String {
+    if session.is_empty() { return "-".into(); }
+    crate::auth::digest(session).chars().take(8).collect()
+}
+
+/// Tuple codec worker hỗ trợ: Opus/16kHz/mono/PT112/20ms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodecTuple {
+    pub payload: u32,
+    pub frm_ptime: u32,
+    pub dynamic_fptime: u32,
+}
+
+pub const SUPPORTED_CODEC_JSON: &str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]";
+
+/// Đọc một entry codec dạng `{"name":"opus/16000/1","payload":112,"frmPtime":20,"dynamicFptime":0}`.
+/// Chỉ nhận đúng tuple worker hỗ trợ; mọi thứ khác trả `None`.
+pub fn parse_codec_tuple(entry: &Value) -> Option<CodecTuple> {
+    let name = entry["name"].as_str()?;
+    let mut parts = name.split('/');
+    if parts.next() != Some("opus") || parts.next() != Some("16000") || parts.next() != Some("1") || parts.next().is_some() {
+        return None;
+    }
+    let payload = entry["payload"].as_u64()?;
+    if payload != 112 { return None; }
+    let frm_ptime = entry["frmPtime"].as_u64()?;
+    if frm_ptime != 20 { return None; }
+    Some(CodecTuple { payload: payload as u32, frm_ptime: frm_ptime as u32, dynamic_fptime: entry["dynamicFptime"].as_u64().unwrap_or(0) as u32 })
+}
+
+/// Chọn codec trả lời từ codec offered: giữ entry offered khớp tuple worker hỗ trợ,
+/// còn lại (kể cả không parse được) trả về tuple chuẩn. Không bao giờ trả codec worker không hỗ trợ.
+pub fn negotiate_codec(offered: &str) -> String {
+    let parsed: Value = serde_json::from_str(offered).unwrap_or(Value::Null);
+    if let Some(entries) = parsed.as_array() {
+        for entry in entries {
+            if let Some(tuple) = parse_codec_tuple(entry) {
+                return format!("[{{\"dynamicFptime\":{},\"frmPtime\":{},\"name\":\"opus/16000/1\",\"payload\":{}}}]",
+                    tuple.dynamic_fptime, tuple.frm_ptime, tuple.payload);
+            }
+        }
+    }
+    SUPPORTED_CODEC_JSON.to_string()
+}
+
+/// Thương lượng `srtpMode` cho answer: offer 0 thì luôn 0 (worker và answer cùng 0);
+/// offer 1 (hoặc vắng) thì 1 chỉ khi có khóa local, còn không thì 0.
+pub fn negotiate_srtp_mode(offer: &Value, has_key: bool) -> i64 {
+    if srtp_mode(&layers(offer)) == Some(0) { return 0; }
+    i64::from(has_key)
+}
+
+pub fn native_extend_with(relay:&RelayInfo,video:bool,early:bool,offer:&Value,opts:&ExtendOptions)->String {
+    let mut ext=json!({"callType":if video{1}else{0},"fecTP":0,"gccAudio":if opts.gcc_off{0}else{1},"gccMode":if opts.gcc_off{0}else{1},"gccSVLR":if opts.gcc_off{0}else{1},"maxFT":60,
+        "newZrtc":1,"p2p":[],"packetMode":2,"sP2P":0,
+        "serverAddr":[{"rtcp":relay.rtcp_address,"rtp":relay.rtp_address}],
+        "spTcp":0,"srtcp":0,"srtpMode":negotiate_srtp_mode(offer,relay.srtp_key.is_some()),"supportCallBusy":1,"supportHevcDecode":0,"tpType":0,"video":{"codec":[{"name":"h264","payload":97}]}});
+    if !opts.omit_platform { ext["platform"]=json!(2); }
+    for layer in layers(offer) {if let Some(flag)=layer.get("negoVidQual"){ext["negoVidQual"]=flag.clone();}}
+    if early {ext["supportCallBusy"]=json!(0);}
+    serde_json::to_string(&ext).unwrap()
+}
+
+pub fn native_extend(relay:&RelayInfo,video:bool,early:bool,offer:&Value)->String {
+    native_extend_with(relay,video,early,offer,&ExtendOptions::default())
+}
+
+pub fn extend_with(relay:&RelayInfo,profile:&str,video:bool,early:bool,offer:&Value,advertise_key:bool,opts:&ExtendOptions)->String {
+    let mut value:Value=serde_json::from_str(&native_extend_with(relay,video,early,offer,opts)).unwrap();
     if profile=="zca" {
         for key in ["gccAudio","gccMode","gccSVLR","spTcp","supportCallBusy"] {value[key]=json!(0);}
         value["maxFT"]=json!(120);value["packetMode"]=json!(1);value.as_object_mut().unwrap().remove("p2p");
@@ -205,11 +281,19 @@ pub fn extend(relay:&RelayInfo,profile:&str,video:bool,early:bool,offer:&Value,a
         for key in ["newZrtc","gccAudio","gccMode","gccSVLR","spTcp","supportCallBusy"] {value[key]=json!(0);}
         value["platform"]=json!(3);value["p2p"]=json!("");value["extraInfo"]=json!({"type":0,"id":0});
         value["select2side"]=json!(0);value["serverResult"]=json!([]);
-        let mut servers=vec![relay.rtp_address.clone()];servers.extend(relay.backup_relays.iter().map(|r|r.rtp_address.clone()));
+        // P0-7: serverAddr la mang object [{rtp, rtcp}] cho moi relay (chinh + backup), khong IPv6/tpType.
+        let mut servers=vec![json!({"rtp":relay.rtp_address,"rtcp":relay.rtcp_address})];
+        servers.extend(relay.backup_relays.iter().map(|r|json!({"rtp":r.rtp_address,"rtcp":r.rtcp_address})));
         value["numServers"]=json!(servers.len());value["serverAddr"]=json!(servers);value["video"]=if video{json!({"codec":[{"name":"h264","payload":97}]})}else{json!({"codec":""})};
+        value.as_object_mut().unwrap().remove("tpType");
     }
     if advertise_key {if let Some(key)=&relay.srtp_key {value["srtpKey"]=json!(STANDARD.encode(key));}}
-    format!("{}{}",value,if early{"\n"}else{""})
+    // P0-4: khong them "\n" sau extendData (ke ca ban early).
+    value.to_string()
+}
+
+pub fn extend(relay:&RelayInfo,profile:&str,video:bool,early:bool,offer:&Value,advertise_key:bool)->String {
+    extend_with(relay,profile,video,early,offer,advertise_key,&ExtendOptions::default())
 }
 
 #[cfg(test)]
@@ -284,6 +368,135 @@ mod tests {
         assert_eq!(resolve_11301_addresses(&json!({}),&sel),sel);
         assert_eq!(resolve_11301_addresses(&json!({"rtpIP":"1.1.1.1","rtcpIP":"1.1.1.1"}),&sel),
             RelayEndpoint {rtp_address:"1.1.1.1:4200".into(),rtcp_address:"1.1.1.1:4201".into()});
+    }
+
+    fn p0_relay(_video: bool) -> RelayInfo {
+        RelayInfo {
+            rtp_address: "8.8.8.8:4200".into(),
+            rtcp_address: "8.8.8.8:4201".into(),
+            session_id: "synthetic-session".into(),
+            srtp_key: Some(vec![7u8; 30]),
+            backup_relays: vec![
+                RelayEndpoint { rtp_address: "8.8.4.4:4200".into(), rtcp_address: "8.8.4.4:4201".into() },
+                RelayEndpoint { rtp_address: "1.1.1.1:4200".into(), rtcp_address: "1.1.1.1:4201".into() },
+            ],
+            local_session: Some(11),
+            peer_session: Some(12),
+            token: "synthetic-token".into(),
+            codec: String::new(),
+        }
+    }
+
+    #[test]
+    fn p0_answer_advertises_udp_only_without_fake_ipv6_or_trailing_newline() {
+        // P0-2/P0-3/P0-4: spTcp=0, khong key IPv6 gia, serverAddr la object, khong "\n",
+        // khong key du numServers/select2side/gccEarlyCall, giu platform:2 + packetMode=2.
+        let relay = p0_relay(false);
+        for early in [false, true] {
+            let raw = native_extend(&relay, false, early, &json!({}));
+            assert!(!raw.ends_with('\n'), "early={early} raw={raw}");
+            let ext: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(ext["spTcp"], 0, "early={early}");
+            assert_eq!(ext["tpType"], 0, "early={early}");
+            assert_eq!(ext["platform"], 2, "early={early}");
+            assert_eq!(ext["packetMode"], 2, "early={early}");
+            let servers = ext["serverAddr"].as_array().unwrap();
+            assert_eq!(servers.len(), 1, "early={early}");
+            assert_eq!(servers[0]["rtp"], "8.8.8.8:4200");
+            assert_eq!(servers[0]["rtcp"], "8.8.8.8:4201");
+            assert!(servers[0].get("rtpIPv6").is_none(), "early={early}");
+            assert!(servers[0].get("rtcpIPv6").is_none(), "early={early}");
+            for key in ["numServers", "select2side", "gccEarlyCall"] {
+                assert!(ext.get(key).is_none(), "early={early} key={key} phai vang mat");
+            }
+        }
+    }
+
+    #[test]
+    fn p0_srtp_mode_zero_offer_beats_present_key_and_one_without_key_is_zero() {
+        // P0-4: offer 0 thi answer cung 0 du relay co khoa; offer 1 ma khong co khoa thi 0.
+        let relay = p0_relay(false);
+        let zero: Value = serde_json::from_str(&native_extend(&relay, false, false, &json!({"srtpMode": 0}))).unwrap();
+        assert_eq!(zero["srtpMode"], 0);
+        let mut no_key = p0_relay(false);
+        no_key.srtp_key = None;
+        let one_no_key: Value = serde_json::from_str(&native_extend(&no_key, false, false, &json!({"srtpMode": 1}))).unwrap();
+        assert_eq!(one_no_key["srtpMode"], 0);
+        let one_key: Value = serde_json::from_str(&native_extend(&relay, false, false, &json!({"srtpMode": 1}))).unwrap();
+        assert_eq!(one_key["srtpMode"], 1);
+    }
+
+    #[test]
+    fn p0_extend_options_omit_platform_and_gcc_off_are_opt_in_only() {
+        // P0-3/P0-4: mac dinh giu platform:2 + gcc bat; chi A/B khi bat cong tac.
+        let relay = p0_relay(false);
+        let base: Value = serde_json::from_str(&native_extend(&relay, false, false, &json!({}))).unwrap();
+        assert_eq!(base["platform"], 2);
+        assert_eq!(base["gccMode"], 1);
+        assert_eq!(base["gccAudio"], 1);
+        assert_eq!(base["gccSVLR"], 1);
+        let ab: Value = serde_json::from_str(&native_extend_with(&relay, false, false, &json!({}), &ExtendOptions { omit_platform: true, gcc_off: true })).unwrap();
+        assert!(ab.get("platform").is_none(), "ban A/B phai khong co key platform");
+        assert_eq!(ab["gccMode"], 0);
+        assert_eq!(ab["gccAudio"], 0);
+        assert_eq!(ab["gccSVLR"], 0);
+        assert_eq!(ab["spTcp"], 0);
+    }
+
+    #[test]
+    fn p0_negotiate_codec_keeps_supported_offered_tuple_and_falls_back_otherwise() {
+        // P0-4: chi nhan tuple offered ma worker ho tro (Opus/16k/mono/PT112/20ms).
+        let offered = r#"[{"dynamicFptime":1,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#;
+        let kept: Value = serde_json::from_str(&negotiate_codec(offered)).unwrap();
+        let entry = kept.as_array().unwrap().first().unwrap();
+        assert_eq!(entry["name"], "opus/16000/1");
+        assert_eq!(entry["payload"], 112);
+        assert_eq!(entry["frmPtime"], 20);
+        assert_eq!(entry["dynamicFptime"], 1);
+        for bad in ["", "[]", r#"[{"name":"pcma/8000/1","payload":8}]"#,
+            r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/48000/2","payload":112}]"#,
+            r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":113}]"#] {
+            let fallback: Value = serde_json::from_str(&negotiate_codec(bad)).unwrap();
+            let entry = fallback.as_array().unwrap().first().unwrap();
+            assert_eq!(entry["name"], "opus/16000/1", "offered={bad}");
+            assert_eq!(entry["payload"], 112, "offered={bad}");
+            assert_eq!(entry["frmPtime"], 20, "offered={bad}");
+            assert_eq!(entry["dynamicFptime"], 0, "offered={bad}");
+        }
+    }
+
+    #[test]
+    fn p0_session_hash8_is_short_hex_and_never_contains_the_session() {
+        assert_eq!(session_hash8(""), "-");
+        let hash = session_hash8("synthetic-session");
+        assert_eq!(hash.len(), 8);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(hash, session_hash8("synthetic-session-khac"));
+        assert_eq!(hash, session_hash8("synthetic-session"));
+    }
+
+    #[test]
+    fn p0_extend_pc_profile_server_addr_is_object_array_without_ipv6_or_tptype() {
+        // P0-7: serverAddr la mang object [{rtp, rtcp}] cho moi relay (chinh + backup).
+        let relay = p0_relay(false);
+        let raw = extend(&relay, "pc", false, false, &json!({}), false);
+        assert!(!raw.ends_with('\n'));
+        let ext: Value = serde_json::from_str(&raw).unwrap();
+        let servers = ext["serverAddr"].as_array().unwrap();
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers[0]["rtp"], "8.8.8.8:4200");
+        assert_eq!(servers[0]["rtcp"], "8.8.8.8:4201");
+        assert_eq!(servers[1]["rtp"], "8.8.4.4:4200");
+        assert_eq!(servers[1]["rtcp"], "8.8.4.4:4201");
+        assert_eq!(servers[2]["rtp"], "1.1.1.1:4200");
+        assert_eq!(servers[2]["rtcp"], "1.1.1.1:4201");
+        for server in servers {
+            assert!(server.is_object());
+            assert!(server.get("rtpIPv6").is_none());
+            assert!(server.get("rtcpIPv6").is_none());
+        }
+        assert!(ext.get("tpType").is_none());
+        assert_eq!(ext["platform"], 3);
     }
 
     #[test]

@@ -441,6 +441,10 @@ fn safe_stage(stage: &str) -> &'static str {
         "ringring" => "ringring",
         "req11300" => "req11300",
         "relay_info" => "relay_info",
+        "answer_payload" => "answer_payload",
+        "codec_negotiated" => "codec_negotiated",
+        "crypto_mode" => "crypto_mode",
+        "relay_registration" => "relay_registration",
         "media_start" => "media_start",
         "relay_selected" => "relay_selected",
         "relay_timeout" => "relay_timeout",
@@ -750,6 +754,21 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "video_bad"
                     | "alt_join_tx"
                     | "relay_selected_idx"
+                    | "selected_idx"
+                    | "joined"
+                    | "platform"
+                    | "packet_mode"
+                    | "gcc_mode"
+                    | "gcc_audio"
+                    | "gcc_svlr"
+                    | "sp_tcp"
+                    | "tp_type"
+                    | "codec_pt"
+                    | "codec_rate"
+                    | "codec_ch"
+                    | "codec_ptime"
+                    | "extend_servers"
+                    | "codec_len"
                     | "relay_switched"
                     | "uptime_s"
                     | "calls_seen"
@@ -781,10 +800,10 @@ pub fn sanitize_detail(detail: &str) -> String {
                     && v.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'>'));
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
-            } else if matches!(low.as_str(), "raw_keys" | "ext_keys") {
+            } else if matches!(low.as_str(), "raw_keys" | "ext_keys" | "extend_keys") {
                 let valid = v == "-"
                     || (!v.is_empty()
-                        && v.len() <= 120
+                        && v.len() <= if low == "extend_keys" { 512 } else { 120 }
                         && v.split(',').all(|part| {
                             !part.is_empty()
                                 && part.len() <= 24
@@ -793,9 +812,18 @@ pub fn sanitize_detail(detail: &str) -> String {
                                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                         }));
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "sid8" {
+                // Hash rut gon cua session (8 hex) — du de doi chieu, khong phai session that.
+                let valid = v.len() == 8 && v.bytes().all(|b| b.is_ascii_hexdigit());
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "codec_name" {
+                let valid = !v.is_empty()
+                    && v.len() <= 24
+                    && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/');
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if matches!(
                 low.as_str(),
-                "cam_stage" | "secure_ctx" | "desktop" | "encode_mode"
+                "cam_stage" | "secure_ctx" | "desktop" | "encode_mode" | "platform_type"
             ) {
                 let valid = !v.is_empty()
                     && v.len() <= 40
@@ -998,6 +1026,29 @@ mod tests {
     #[test]
     fn relay_detail_tokens_survive_sanitize() {
         assert_eq!(sanitize_detail("r0=4j34/21/591 r9=6-2/0/0 r1=4j1.2.3.4/1/1"), "r0=4j34/21/591 r9=6-2/0/0 r1=<an>");
+    }
+
+    #[test]
+    fn p0_answer_payload_stages_and_tokens_survive_sanitize_without_secrets() {
+        let detail = "platform=2 platform_type=number packet_mode=2 srtp_mode=1 gcc_mode=1 gcc_audio=1 gcc_svlr=1 sp_tcp=0 tp_type=0 relays=1 rtp=8.8.8.8:4200 codec_name=opus/16000/1 codec_pt=112 codec_rate=16000 codec_ch=1 codec_ptime=20 sid8=abcdef12 extend_keys=callType,gccMode,serverAddr selected_idx=0 joined=1 extend_servers=1 codec_len=79";
+        assert_eq!(sanitize_detail(detail), detail);
+        assert_eq!(sanitize_detail("platform=- platform_type=absent"), "platform=- platform_type=absent");
+        assert_eq!(
+            sanitize_detail("session=synthetic-session-value sid8=abcdef12 rtp=127.0.0.1:4400"),
+            "session=<an> sid8=abcdef12 rtp=<local>"
+        );
+        assert_eq!(sanitize_detail("sid8=not-hex!"), "sid8=<an>");
+        assert_eq!(sanitize_detail("codec_name=opus/16000/1;rm"), "codec_name=<an>");
+        let root = Fixture::new();
+        let trace = CallTrace::new(&root.0);
+        for stage in ["answer_payload", "codec_negotiated", "crypto_mode", "relay_registration"] {
+            trace.note(2911, stage, "platform=2 sid8=abcdef12");
+        }
+        let body = trace.read("2911").unwrap();
+        for stage in ["answer_payload", "codec_negotiated", "crypto_mode", "relay_registration"] {
+            assert!(body.contains(&format!("stage={stage}")), "thieu stage {stage} trong:\n{body}");
+        }
+        assert!(!body.contains("stage=update"), "stage moi phai duoc nhan dien, khong roi ve update:\n{body}");
     }
 
     #[test]

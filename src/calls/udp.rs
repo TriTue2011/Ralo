@@ -9,6 +9,8 @@ pub struct UdpConfig {
     pub port:u16,
     pub dead_media:Duration,
     pub setup_retries:usize,
+    /// Số backup relay tối đa được init sớm cho cuộc gọi đến (P0-1/P0-5, port từ nhánh cứu; mặc định 3, chặn ≤3).
+    pub incoming_init_backups:usize,
     pub mic_agc:bool,
     pub mic_agc_max_db:f64,
     pub echo_delay:(u64,u64),
@@ -22,9 +24,15 @@ pub struct UdpConfig {
     #[cfg(test)] pub voice_hold:Duration,
 }
 impl Default for UdpConfig {
-    fn default()->Self {Self {port:0,dead_media:Duration::from_secs(8),setup_retries:3,mic_agc:true,mic_agc_max_db:18.0,echo_delay:(300,750),echo_ratio:2.0,source_root:None,
+    fn default()->Self {Self {port:0,dead_media:Duration::from_secs(8),setup_retries:3,incoming_init_backups:std::env::var("ZALO_PC_INCOMING_INIT_BACKUPS").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(3).min(3),mic_agc:true,mic_agc_max_db:18.0,echo_delay:(300,750),echo_ratio:2.0,source_root:None,
         allow_loopback:false,#[cfg(test)] allow_loopback_relays:false,#[cfg(test)] ping_interval:Duration::from_millis(100),#[cfg(test)] connected_ping_interval:Duration::from_secs(1),#[cfg(test)] probe_delay:Duration::from_millis(200),#[cfg(test)] voice_hold:Duration::from_millis(250)}}
 }
+/// Số relay được init sớm cho cuộc gọi đến: chính + tối đa `incoming_init_backups` backup (P0-1/P0-5, port từ nhánh cứu).
+/// Caller hoặc `init_all_relays` thì init hết. Chặn trên theo số relay thực có.
+fn incoming_init_count(relays:usize,init_all_relays:bool,caller:bool,incoming_init_backups:usize)->usize {
+    if init_all_relays || caller { relays } else { (1+incoming_init_backups).min(relays) }
+}
+
 impl UdpConfig {
     fn allow_source_loopback(&self)->bool {self.allow_loopback}
     fn allow_relay_loopback(&self)->bool {#[cfg(test)] {self.allow_loopback || self.allow_loopback_relays} #[cfg(not(test))] {false}}
@@ -634,8 +642,11 @@ impl Worker {
     }
     fn follow(&mut self,i:usize) {
         // Như Python `_maybe_follow_phone`: chỉ MỘT lần mỗi cuộc, chỉ khi relay chính CHƯA có media của điện thoại và relay phụ đã Join (có phiên riêng).
+        // P0-1: chi follow relay co media peer hop le (follow chi duoc goi sau khi giai ma/RTCP hop le); dong bo lua chon ve service qua relay_selected
+        // de answer dong bang cung tuple (session, role, selected RTP/RTCP).
         if i==self.selected || self.first || self.media_seen || self.role==CallRole::Caller || self.relays[i].session.is_none() || self.shared.stats.lock().unwrap().switched{return;}
         let old=self.selected;self.selected=i;let mut stats=self.shared.stats.lock().unwrap();stats.selected=i;stats.switched=true;drop(stats);
+        self.shared.relay_selected.send_replace(Some(RelayEndpoint {rtp_address:self.relays[i].rtp.to_string(),rtcp_address:self.relays[i].rtcp.to_string()}));
         if !self.relays[old].dropped {let _=self.events.send(MediaEvent::RelayDropped {index:old});}
     }
     fn peer(&self,id:u32)->bool {id!=0 && id!=self.own && self.peer.is_none_or(|peer|peer==id)}
@@ -716,7 +727,10 @@ impl Worker {
                     .or_else(||self.relays[i].join_sent.then(||wire::reply(p,self.own,self.call,13)).flatten());
                 if let Some(session)=session {
                     // Save at Init, not only Join. The patched Python regression.
+                    // P0-1 (port tu nhanh cuu): ACK cua backup KHONG tu thay relay chinh — chi chon khi
+                    // chinh no la relay nay, hoac role Caller, hoac relay chinh da dropped.
                     let select=!self.first
+                        &&(i==self.selected||self.role==CallRole::Caller||self.relays[self.selected].dropped)
                         &&(self.relays[self.selected].session.is_none()
                             ||self.relays[self.selected].dropped
                             ||(self.role==CallRole::Caller&&i==0));
@@ -1193,7 +1207,7 @@ impl Worker {
             if self.shared.flush.swap(false,Ordering::AcqRel){while self.pcm.try_recv().is_ok(){}voice_until=None;}
             if init_at.is_none() && self.shared.init.load(Ordering::Acquire) {
                 init_at=Some(now);
-                let count=if self.options.init_all_relays || self.role==CallRole::Caller{self.relays.len()}else{1};
+                let count=incoming_init_count(self.relays.len(),self.options.init_all_relays,self.role==CallRole::Caller,self.config.incoming_init_backups);
                 for i in 0..count {
                     for seq in 0..20 {
                         if self.send(&wire::probe(seq,start.elapsed().as_millis() as u32),self.relays[i].rtp) {
@@ -1207,7 +1221,7 @@ impl Worker {
                 }
             }
             if !setup && init_at.is_some_and(|at|at.elapsed()>=self.config.probe_delay()) {
-                setup=true;let count=if self.options.init_all_relays || self.role==CallRole::Caller{self.relays.len()}else{1};
+                setup=true;let count=incoming_init_count(self.relays.len(),self.options.init_all_relays,self.role==CallRole::Caller,self.config.incoming_init_backups);
                 for i in 0..count {self.init_relay(i,wire::role_command(self.role));}
                 self.shared.initial_init.send_replace(true);
             }

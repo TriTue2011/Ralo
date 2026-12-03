@@ -1452,11 +1452,13 @@ impl CallService {
         let use_event=event_relay.is_some()&&std::env::var("ZALO_PC_INCOMING_RELAY").as_deref()!=Ok("alloc");
         let mut relay=if use_event{event_relay.clone().unwrap()}else{allocated.clone()};
         if relay.rtp_address.is_empty(){if let Some(event)=event_relay.clone(){relay=event;}}
+        let raw_ls = super::relay::layers(&raw);
+        let ev_srtp_mode = super::relay::srtp_mode(&raw_ls);
         let force=std::env::var("ZALO_PC_INCOMING_SRTP").unwrap_or_default();
-        let forced_key=match force.as_str(){"off"=>Some(None),"event"=>Some(super::relay::key_from_session(&offer.session_id)),"alloc"=>Some(super::relay::key_from_session(&allocated.session_id)),_=>None};
+        // P0-4: offer srtpMode=0 thi chan ep khoa (worker va answer cung 0).
+        let forced_key=forced_srtp_key(&force, ev_srtp_mode == Some(0), &offer.session_id, &allocated.session_id);
         if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
         let mut role=if has_event_relay&&relay.session_id==offer.session_id{CallRole::Callee}else{CallRole::Caller};
-        let raw_ls = super::relay::layers(&raw);
         let ev_local = field(&raw_ls, &["uidTo"]).and_then(|v| super::relay::u32_id(&v));
         let ev_peer = field(&raw_ls, &["uidFrom"]).and_then(|v| super::relay::u32_id(&v));
         let is_event_src = has_event_relay && relay.session_id == offer.session_id;
@@ -1480,7 +1482,6 @@ impl CallService {
         let peer_match = ev_peer
             .zip(allocated.peer_session)
             .map_or("-", |(a, b)| if a == b { "true" } else { "false" });
-        let ev_srtp_mode = super::relay::srtp_mode(&raw_ls);
         let key_src = if forced_key.is_some() {
             "forced"
         } else if ev_srtp_mode == Some(0) {
@@ -1521,14 +1522,14 @@ impl CallService {
             "codec":codec,"rtcpAddress":relay.rtcp_address,"rtpAddress":relay.rtp_address,
             "session_id":relay.session_id,"extendData":extend,"subCommand":3});
         let experimental_body=|relay:&RelayInfo| {
-            let codec=if offer.codec.contains("opus"){format!("{CODEC}\n")}else{offer.codec.clone()};
-            let mut extend=super::relay::native_extend(relay,target.call_type=="video",true,&raw);
+            let codec=super::relay::negotiate_codec(&offer.codec);
+            let mut extend=super::relay::native_extend_with(relay,target.call_type=="video",true,&raw,&super::relay::ExtendOptions::from_env());
             if self.early_p2p {
                 let hosts=super::p2p::hosts();
                 if let Some(port)=self.media.as_ref().and_then(|m|m.configure_p2p(call_id,&raw,&hosts)) {
                     let mut data:Value=serde_json::from_str(&extend).unwrap();
                     super::p2p::advertise(&mut data,&hosts,port);
-                    extend=format!("{data}\n");
+                    extend=data.to_string();
                 }
             }
             make_body(relay,&codec,extend)
@@ -1551,15 +1552,16 @@ impl CallService {
                                 call_id,
                                 "relay_selected",
                                 &format!(
-                                    "ok=true rtp={} rtcp={} wait_ms={wait_ms}",
+                                    "ok=true rtp={} rtcp={} sid8={} wait_ms={wait_ms}",
                                     trace::safe_relay_addr(&ep.rtp_address),
                                     trace::safe_relay_addr(&ep.rtcp_address),
+                                    super::relay::session_hash8(&relay.session_id),
                                 ),
                             ),
                             Ok(None) => self.trace.note(
                                 call_id,
                                 "relay_selected",
-                                &format!("ok=true mode=immediate rtp={} wait_ms={wait_ms}", trace::safe_relay_addr(&relay.rtp_address)),
+                                &format!("ok=true mode=immediate rtp={} sid8={} wait_ms={wait_ms}", trace::safe_relay_addr(&relay.rtp_address), super::relay::session_hash8(&relay.session_id)),
                             ),
                             Err(()) => {
                                 let diag = self.build_relay_diag(call_id, &relay, role, None);
@@ -1662,15 +1664,16 @@ impl CallService {
                                     call_id,
                                     "relay_selected",
                                     &format!(
-                                        "fallback=true ok=true rtp={} rtcp={} wait_ms={wait_ms}",
+                                        "fallback=true ok=true rtp={} rtcp={} sid8={} wait_ms={wait_ms}",
                                         trace::safe_relay_addr(&ep.rtp_address),
                                         trace::safe_relay_addr(&ep.rtcp_address),
+                                        super::relay::session_hash8(&relay.session_id),
                                     ),
                                 ),
                                 Ok(None) => self.trace.note(
                                     call_id,
                                     "relay_selected",
-                                    &format!("fallback=true ok=true mode=immediate rtp={} wait_ms={wait_ms}", trace::safe_relay_addr(&relay.rtp_address)),
+                                    &format!("fallback=true ok=true mode=immediate rtp={} sid8={} wait_ms={wait_ms}", trace::safe_relay_addr(&relay.rtp_address), super::relay::session_hash8(&relay.session_id)),
                                 ),
                                 Err(()) => {
                                     let diag = self.build_relay_diag(call_id, &relay, role, None);
@@ -1782,15 +1785,16 @@ impl CallService {
                 _=>start_transport(&mut relay,&mut role)?,
             }
         }
-        let codec=if mode.early&&has_event_relay&&offer.codec.contains("opus") {format!("{CODEC}\n")}else{offer.codec.clone()};
+        let codec=super::relay::negotiate_codec(&offer.codec);
         let early=mode.early&&has_event_relay;
-        let mut extend=super::relay::native_extend(&relay,target.call_type=="video",early,&raw);
+        // P0-3: cong tac A/B doc tu bien moi truong, chi o lop bien (answer_with); mac dinh tat.
+        let mut extend=super::relay::native_extend_with(&relay,target.call_type=="video",early,&raw,&super::relay::ExtendOptions::from_env());
         if role==CallRole::Callee&&early_response.is_none() {
             let hosts=super::p2p::hosts();
             if let Some(port)=self.media.as_ref().and_then(|media|media.configure_p2p(call_id,&raw,&hosts)) {
                 let mut data:Value=serde_json::from_str(&extend).unwrap();
                 super::p2p::advertise(&mut data,&hosts,port);
-                extend=format!("{}{}",data,if early{"\n"}else{""});
+                extend=data.to_string();
             }
         }
         if _answering_guard.is_none() {
@@ -1908,11 +1912,40 @@ impl CallService {
         session_len: usize,
         body: Value,
     ) -> Result<Value, chat::Error> {
+        // P0-0: ghi vết payload 11303 đã gửi (platform/packetMode/srtpMode/gcc/spTcp/tpType,
+        // codec tuple, số relay, sid8) — session/key chỉ hash rút gọn, không ghi IP thô.
+        let extend:Value=body.get("extendData").and_then(Value::as_str).and_then(|v|serde_json::from_str(v).ok()).unwrap_or(Value::Null);
+        let extend_keys=extend.as_object().map(|m|m.keys().cloned().collect::<Vec<_>>().join(",")).filter(|v|!v.is_empty()).unwrap_or_else(||"-".into());
+        let codec_raw=body.get("codec").and_then(Value::as_str).unwrap_or("");
+        let codec_len=codec_raw.len();
+        let extend_p2p=u8::from(extend["sP2P"]==1);
+        let extend_servers=extend["serverAddr"].as_array().map_or(0,Vec::len);
+        let sid8=super::relay::session_hash8(body.get("session_id").and_then(Value::as_str).unwrap_or(""));
+        let num=|v:&Value|v.as_u64().map_or_else(||"-".into(),|n|n.to_string());
+        let (codec_pt,codec_ptime)=serde_json::from_str::<Value>(codec_raw).ok().and_then(|v|v.as_array().and_then(|a|a.first().cloned())).and_then(|e|super::relay::parse_codec_tuple(&e)).map_or((112,20),|t|(t.payload,t.frm_ptime));
+        self.trace.note(
+            call_id,
+            "answer_payload",
+            &format!(
+                "platform={} packet_mode={} srtp_mode={} gcc_mode={} gcc_audio={} gcc_svlr={} sp_tcp={} tp_type={} relays={extend_servers} sid8={sid8} codec_pt={codec_pt} codec_rate=16000 codec_ch=1 codec_ptime={codec_ptime} extend_keys={extend_keys} codec_len={codec_len}",
+                num(&extend["platform"]),num(&extend["packetMode"]),num(&extend["srtpMode"]),num(&extend["gccMode"]),num(&extend["gccAudio"]),num(&extend["gccSVLR"]),num(&extend["spTcp"]),num(&extend["tpType"]),
+            ),
+        );
+        self.trace.note(
+            call_id,
+            "codec_negotiated",
+            &format!("codec_name=opus/16000/1 codec_pt={codec_pt} codec_rate=16000 codec_ch=1 codec_ptime={codec_ptime}"),
+        );
+        self.trace.note(
+            call_id,
+            "crypto_mode",
+            &format!("srtp_mode={} sid8={sid8} session_len={session_len}", num(&extend["srtpMode"])),
+        );
         self.trace.note(
             call_id,
             "answer11303",
             &format!(
-                "role={} early={early} order={order} rtp={} rtcp={} session_len={session_len}",
+                "role={} early={early} order={order} rtp={} rtcp={} session_len={session_len} sid8={sid8} codec_len={codec_len} extend_keys={extend_keys} extend_p2p={extend_p2p} extend_servers={extend_servers}",
                 role_str(role),
                 trace::safe_relay_addr(rtp),
                 trace::safe_relay_addr(rtcp),
@@ -2207,6 +2240,20 @@ impl CallService {
             self.trace.note(call_id, "media_error", "from=media_init reason=media_init_failed");
             return Err(CallServiceError::BadGateway("media_init_failed"));
         }
+        // P0-0: relay đã đăng ký với worker — ghi vết tuple đã đóng băng (sid8, role, RTP/RTCP), không ghi session/IP/khóa thô.
+        self.trace.note(
+            call_id,
+            "relay_registration",
+            &format!(
+                "role={} rtp={} rtcp={} sid8={} backups={} has_srtp={}",
+                role_str(role),
+                trace::safe_relay_addr(&relay.rtp_address),
+                trace::safe_relay_addr(&relay.rtcp_address),
+                super::relay::session_hash8(&relay.session_id),
+                relay.backup_relays.len(),
+                relay.srtp_key.is_some(),
+            ),
+        );
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
@@ -2515,6 +2562,18 @@ fn role_str(role: CallRole) -> &'static str {
     }
 }
 
+/// Ép nguồn khóa SRTP theo `ZALO_PC_INCOMING_SRTP` (P0-4): offer `srtpMode=0` thì chặn mọi
+/// ép khóa từ session (worker và answer cùng 0); chỉ "off" vẫn được phép vì nó chỉ xóa khóa.
+fn forced_srtp_key(force: &str, offer_srtp_off: bool, offer_session: &str, alloc_session: &str) -> Option<Option<Vec<u8>>> {
+    if offer_srtp_off && force != "off" { return None; }
+    match force {
+        "off" => Some(None),
+        "event" => Some(super::relay::key_from_session(offer_session)),
+        "alloc" => Some(super::relay::key_from_session(alloc_session)),
+        _ => None,
+    }
+}
+
 fn safe_act(raw: &str) -> String {
     let clean: String = raw
         .chars()
@@ -2752,6 +2811,21 @@ mod tests {
         assert!(CallService::parse_events(&json!({"controls":[{"content":{"act_type":"voip","data":"{\"act\":\"request\",\"callId\":0,\"callerId\":\"fake\"}"}}]})).is_empty());
         let relay=super::super::relay::allocation(&json!({"servers":[{"rtpaddr":"127.0.0.1:4200","rtcpaddr":"127.0.0.1:4201"}],"sessId":"synthetic-session"})).unwrap();
         assert_eq!(relay.rtcp_address,"127.0.0.1:4201");
+    }
+
+    #[test]
+    fn p0_forced_srtp_key_blocked_when_offer_says_srtp_off() {
+        // P0-4: offer srtpMode=0 thi worker va answer cung 0 — khong ep khoa tu session.
+        let offer = "offer-session-0123456789abcdefghij";
+        let alloc = "alloc-session-0123456789abcdefghij";
+        assert_eq!(forced_srtp_key("event", true, offer, alloc), None);
+        assert_eq!(forced_srtp_key("alloc", true, offer, alloc), None);
+        // "off" van duoc phep vi no chi xoa khoa (da la None).
+        assert_eq!(forced_srtp_key("off", true, offer, alloc), Some(None));
+        // Offer khong tat SRTP: ep khoa nhu cu.
+        assert_eq!(forced_srtp_key("event", false, offer, alloc), Some(Some(b"offer-session-0123456789abcdef".to_vec())));
+        assert_eq!(forced_srtp_key("alloc", false, offer, alloc), Some(Some(b"alloc-session-0123456789abcdef".to_vec())));
+        assert_eq!(forced_srtp_key("", false, offer, alloc), None);
     }
 
     #[tokio::test]

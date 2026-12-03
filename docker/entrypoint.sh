@@ -52,6 +52,9 @@ if [ -f "$OPTIONS_FILE" ] && [ -r "$OPTIONS_FILE" ] && command -v jq >/dev/null 
   set_str_opt "computer_name" "ZALO_PC_COMPUTER_NAME"
   set_bool_opt "save_photos" "ZALO_PC_SAVE_PHOTOS"
   set_str_opt "p2p_hosts" "ZALO_PC_P2P_HOSTS"
+  set_str_opt "incoming_init_backups" "ZALO_PC_INCOMING_INIT_BACKUPS"
+  set_bool_opt "incoming_no_platform" "ZALO_PC_INCOMING_NO_PLATFORM"
+  set_bool_opt "incoming_gcc_off" "ZALO_PC_INCOMING_GCC_OFF"
 
   if [ -z "${ZALO_PC_P2P:-}" ]; then
     p2p_val="$(jq -r 'if has("p2p") and .p2p != null then (.p2p | tostring) else "" end' "$OPTIONS_FILE")"

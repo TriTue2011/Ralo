@@ -1,7 +1,7 @@
 use super::*;
 use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD};
 
-fn config()->UdpConfig {UdpConfig {allow_loopback:true,ping_interval:Duration::from_millis(25),connected_ping_interval:Duration::from_millis(100),probe_delay:Duration::from_millis(5),..Default::default()}}
+fn config()->UdpConfig {UdpConfig {incoming_init_backups:0,allow_loopback:true,ping_interval:Duration::from_millis(25),connected_ping_interval:Duration::from_millis(100),probe_delay:Duration::from_millis(5),..Default::default()}}
 fn fake()->UdpSocket {let s=UdpSocket::bind("127.0.0.1:0").unwrap();s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();s}
 fn info(a:&UdpSocket,b:Option<&UdpSocket>)->RelayInfo {RelayInfo {rtp_address:a.local_addr().unwrap().to_string(),rtcp_address:a.local_addr().unwrap().to_string(),
     session_id:URL_SAFE_NO_PAD.encode([42;115]),token:URL_SAFE_NO_PAD.encode([42;115]),local_session:Some(0x11111111),peer_session:Some(0x22222222),codec:"opus".into(),
@@ -1294,4 +1294,43 @@ fn peer_video_skips_ffmpeg_without_viewers_and_toggles_on_subscribe_drop() {
         saw_off
     });
     media.stop(call_id).unwrap();
+}
+
+#[test]
+fn incoming_init_backups_three_initializes_four_but_keeps_event_relay_selected() {
+    // P0-1/P0-5 (port tu nhanh cuu, khong kem vong cuu): init som chinh + toi da 3 backup;
+    // ACK cua backup den truoc chinh van khong gianh relay_selected cua event.
+    let sockets:Vec<_>=(0..5).map(|_|fake()).collect();
+    let mut relay=info(&sockets[0],None);
+    relay.backup_relays=sockets.iter().skip(1).map(|s|RelayEndpoint {
+        rtp_address:s.local_addr().unwrap().to_string(),rtcp_address:s.local_addr().unwrap().to_string()
+    }).collect();
+    let media=UdpMedia::new(UdpConfig {incoming_init_backups:3,..config()});let (tx,_)=mpsc::unbounded_channel();
+    media.start(2911,&relay,CallRole::Callee,options(true,false),tx).unwrap();media.send_init(2911).unwrap();
+    let mut initial=Vec::new();
+    for s in sockets.iter().take(4) {initial.push(next(s,|p|p.len()>31&&p[..2]==[1,0x7e]));}
+    // ACK backup trước chính vẫn không thay relay_selected của event.
+    for i in (0..4).rev(){accept(&sockets[i],&initial[i].0,initial[i].1,[i as u8+1;4]);}
+    wait_until(||media.diagnostics(2911).unwrap()["relays"][0]["joined"]==true);
+    let diag=media.diagnostics(2911).unwrap();assert_eq!(diag["setup_init_tx"],4);assert_eq!(diag["relay_selected"],0);
+    assert_eq!(diag["relays"][4]["probe_tx"],0);media.stop(2911).unwrap();
+}
+
+#[test]
+fn incoming_init_backups_zero_keeps_single_init() {
+    let a=fake();let b=fake();let relay=info(&a,Some(&b));let media=UdpMedia::new(config());let (tx,_)=mpsc::unbounded_channel();
+    media.start(2912,&relay,CallRole::Callee,options(true,false),tx).unwrap();media.send_init(2912).unwrap();
+    next(&a,|p|p.len()>31&&p[..2]==[1,0x7e]);
+    let diag=media.diagnostics(2912).unwrap();assert_eq!(diag["setup_init_tx"],1);assert_eq!(diag["relays"][1]["probe_tx"],0);
+    media.stop(2912).unwrap();
+}
+
+#[test]
+fn incoming_init_count_caps_early_backups_at_three() {
+    // P0-1/P0-5: cuoc goi den init som chinh + toi da 3 backup; caller hoac init_all thi init het.
+    assert_eq!(incoming_init_count(5, false, false, 3), 4);
+    assert_eq!(incoming_init_count(5, false, false, 0), 1);
+    assert_eq!(incoming_init_count(2, false, false, 3), 2);
+    assert_eq!(incoming_init_count(5, true, false, 0), 5);
+    assert_eq!(incoming_init_count(5, false, true, 0), 5);
 }

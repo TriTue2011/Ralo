@@ -33,6 +33,10 @@ services:
       ZALO_PC_TLS_NAMES: "${ZALO_PC_TLS_NAMES:-}"
       # Danh tính cuộc gọi theo kiểu đăng nhập (như bản Python chạy thật); bỏ dòng này sẽ mặc định kiểu PC.
       ZALO_PC_CALL_CLIENT: "auto"
+      # Cuộc gọi đến: init sớm tối đa 3 backup relay; A/B bỏ platform / tắt GCC (mặc định tắt).
+      ZALO_PC_INCOMING_INIT_BACKUPS: "${ZALO_PC_INCOMING_INIT_BACKUPS:-3}"
+      ZALO_PC_INCOMING_NO_PLATFORM: "${ZALO_PC_INCOMING_NO_PLATFORM:-0}"
+      ZALO_PC_INCOMING_GCC_OFF: "${ZALO_PC_INCOMING_GCC_OFF:-0}"
     # Cuộc gọi dùng cổng UDP tạm thời đi RA tới relay Zalo: KHÔNG ánh xạ cổng UDP cố định (cổng cố định làm hỏng chọn relay).
     restart: unless-stopped
     init: true                # dọn ffmpeg mồ côi
