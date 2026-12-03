@@ -61,3 +61,6 @@ jobs:
 
       - name: "Kiểm loader add-on (máy chủ GitHub giả — tải, token hỏng chạy bản lưu, không lộ token)"
         run: python3 tests/contract/kiem_loader.py
+
+      - name: "Kiểm pull ẩn danh image loader (docker giả)"
+        run: bash tests/contract/kiem_pull_an_danh.sh

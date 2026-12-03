@@ -7,8 +7,15 @@
 #
 # Cách dùng (trong workflow image.yml, sau bước đẩy loader):
 #   LOADER_IMAGE=ghcr.io/tritue2011/zalo-rs-loader \
-#   LOADER_TAGS=$'0.2.17\nlatest' \
+#   LOADER_TAGS=$'ghcr.io/tritue2011/zalo-rs-loader:0.2.17\nghcr.io/tritue2011/zalo-rs-loader:latest' \
 #   bash scripts/check-ghcr-anonymous-pull.sh
+#
+# LOADER_TAGS là danh sách mỗi dòng một giá trị, chấp nhận cả hai dạng:
+#   - tên image đầy đủ (đúng giá trị workflow truyền qua needs.verify.outputs.loader_tags),
+#     ví dụ: ghcr.io/tritue2011/zalo-rs-loader:0.2.17
+#   - tên thẻ trần (tương thích cũ), ví dụ: 0.2.17 — script tự ghép với LOADER_IMAGE.
+#   (Sửa H1 REVIEW FAIL 2-1: trước đây script chỉ nhận tên thẻ trần nên khi workflow
+#   truyền tên đầy đủ, script ghép ra tên sai và docker pull luôn lỗi.)
 #
 # Thoát 1 nếu pull ẩn danh thất bại (package chưa công khai) — KHÔNG được
 # bỏ check để cho xanh. Làm công khai một lần trên github.com:
@@ -29,7 +36,11 @@ docker logout ghcr.io >/dev/null 2>&1 || true
 FAILED=0
 while IFS= read -r TAG; do
   [ -n "$TAG" ] || continue
-  REF="${IMAGE}:${TAG}"
+  # Hợp đồng LOADER_TAGS: tên đầy đủ dùng nguyên; tên thẻ trần ghép với LOADER_IMAGE.
+  case "$TAG" in
+    */*) REF="$TAG" ;;
+    *) REF="${IMAGE}:${TAG}" ;;
+  esac
   echo "Kiểm pull ẩn danh: ${REF}"
   # Xoá bản local (nếu có) để lần pull này thực sự tải từ registry.
   docker rmi "${REF}" >/dev/null 2>&1 || true

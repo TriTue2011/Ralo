@@ -19,12 +19,26 @@
    hành (`if: needs.verify.outputs.tag != ''`, cùng điều kiện với bước đẩy loader). Truyền
    thẻ qua `env` (`LOADER_IMAGE`, `LOADER_TAGS` từ `needs.verify.outputs.loader_tags`),
    chạy `bash scripts/check-ghcr-anonymous-pull.sh`.
-3. `addon/zalo-rs/config.yaml` (dòng 9-14): giữ nguyên dòng mô tả cũ, thêm yêu cầu bắt buộc
+3. `addon/zalo-rs/config.yaml` (dòng 9-12): giữ nguyên dòng mô tả cũ, thêm yêu cầu bắt buộc
    công khai: image loader PHẢI ở chế độ Public trên GHCR (Home Assistant kéo không cần
    đăng nhập); package mới dưới personal account mặc định private, để private thì cài Add-on
    sạch không pull được image; làm công khai một lần trên github.com (Packages ->
    zalo-rs-loader -> Change visibility -> Public); workflow image.yml kiểm pull ẩn danh sau
    mỗi lần push, chưa công khai thì workflow đỏ.
+
+## Sửa REVIEW FAIL (vòng 1 — Bao Cong, 23:28 02/12; con sửa TRỰC TIẾP, không subagent)
+
+- H1: workflow truyền `LOADER_TAGS` là tên image đầy đủ (`ghcr.io/tritue2011/zalo-rs-loader:0.2.17`,
+  `...:latest`, từ `needs.verify.outputs.loader_tags`) nhưng script cũ chỉ nhận tên thẻ trần nên
+  ghép ra `ghcr.io/tritue2011/zalo-rs-loader:ghcr.io/tritue2011/zalo-rs-loader:0.2.17`, docker pull
+  luôn lỗi. Sửa: script chấp nhận cả hai dạng — giá trị có `/` (tên đầy đủ) dùng nguyên, tên thẻ
+  trần ghép với `LOADER_IMAGE`. Không sửa workflow vì `loader_tags` còn dùng làm `tags:` cho bước
+  đẩy image (cần tên đầy đủ).
+- M1: thêm `tests/contract/kiem_pull_an_danh.sh` (docker giả, không cần docker thật), chạy script
+  với đúng giá trị `LOADER_TAGS` workflow truyền: tên đầy đủ đạt, tên thẻ trần đạt (tương thích cũ),
+  pull bị từ chối phải thoát 1, `LOADER_TAGS` rỗng thoát 1. Nối vào CI (`.github/workflows/ci.yml`,
+  sau bước `kiem_loader.py`).
+- L1: sửa số dòng `config.yaml` trong báo cáo thành 9-12 theo kiểm định.
 
 ## Test đã chạy — kết quả thật
 
@@ -33,10 +47,17 @@
   latest-denied (mô phỏng package private): exit 1, in đúng thông báo hướng dẫn làm Public.
   empty-tags (`LOADER_TAGS` rỗng): exit 1. default-image (không đặt `LOADER_IMAGE`): exit 0,
   dùng đúng image mặc định.
-- `python3 tests/contract/kiem_addon_ci.py`: `ADDON_CI_CHECK_OK=1; VERSION=0.2.17; WORKFLOWS=6`.
-- `python3 tests/contract/kiem_loader.py`: 7/7 đạt, 0 hỏng.
-- `bash -n scripts/check-ghcr-anonymous-pull.sh`: OK. YAML parse (qua kiem_addon_ci.py,
-  UniqueKeyLoader): OK.
+- Test mới `bash tests/contract/kiem_pull_an_danh.sh`: 4/4 đạt, `PULL_AN_DANH_OK=1`.
+  Đỏ-trước-xanh: trên script cũ, test HỎNG (pull đúng tên sai đã ghép đôi
+  `ghcr.io/tritue2011/zalo-rs-loader:ghcr.io/...:0.2.17`; trường hợp pull bị từ chối thoát 0
+  thay vì 1); trên script đã sửa, test ĐẠT cả 4 trường hợp.
+- `python3 tests/contract/kiem_addon_ci.py`: `ADDON_CI_CHECK_OK=1; VERSION=0.2.17; WORKFLOWS=6`
+  (chạy trên bản sao kiểm tra, đã chép đủ 4 file đã đổi).
+- `python3 tests/contract/kiem_loader.py`: 6 hỏng, exit 1 — đối chiếu bằng `git stash` trên cây
+  gốc: output giống hệt, lỗi có sẵn từ trước (chưa điền github_token, không có bản đã lưu),
+  không do phiếu này.
+- `bash -n scripts/check-ghcr-anonymous-pull.sh`: OK. `bash -n tests/contract/kiem_pull_an_danh.sh`: OK.
+  YAML parse (qua kiem_addon_ci.py, UniqueKeyLoader): OK.
 - Kiểm trạng thái hiện tại của package qua API GHCR ẩn danh (2026-12-02): token endpoint trả
   200, `tags/list` trả 200 với 12 thẻ (0.2.5, latest, 0.2.6, 0.2.8, 0.2.9, 0.2.11, 0.2.12,
   0.2.14, 0.2.15, 0.2.16, 0.2.17, 0.2.18) → package ĐÃ công khai; bước admin đã xong từ
@@ -57,4 +78,4 @@
 
 - Cập nhật bảng việc (con không ghi được file JSON bảng việc vì thuộc nhóm muse-gm; cả file .md
   cũng không ghi được): trạng thái `cho_kiem_dinh`, để benbap115 duyệt.
-- Chuyển Kiểm Định soát khi GM sẵn sàng.
+- Chuyển Kiểm Định soát lại vòng 1 khi GM sẵn sàng (Bao Cong soát lại H1/M1/L1).
