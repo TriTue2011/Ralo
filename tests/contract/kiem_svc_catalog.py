@@ -398,7 +398,7 @@ def main():
             "- Các lệnh gọi upstream được kiểm bằng Zalo giả. Chưa kiểm trên Zalo thật.",
             "", "### Cách kiểm", "",
             "- Test Rust giải mã yêu cầu gửi đến Zalo giả và đối chiếu phương thức, đường dẫn và tham số với Python. Ca kiểm gồm JSON lồng, cả user và group, thao tác đọc trước khi ghi, mã lỗi và hai lớp xác thực.",
-            "- Checker catalog bắt buộc đủ 326 khai báo và đúng một chế độ cho mỗi mục. Số ca đối chiếu lấy từ bảng.",
+            "- Checker catalog bắt buộc đủ 327 khai báo và đúng một chế độ cho mỗi mục. Số ca đối chiếu lấy từ bảng.",
             "- Chạy ba lệnh `./build.sh check`, `test` và `build`, rồi chạy kiểm hợp đồng trong cây dự án trên nhị phân thử cổng 8099.",
         ])
         path.write_text(plan+"\n".join(lines)+"\n")

@@ -12,7 +12,7 @@ async fn catalog_auth_unknown_deferred_validation_and_wire_methods(){
         assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,400,"{action}");
     }
     assert!(state.calls.lock().unwrap().is_empty());
-    let all:Vec<_>=include_str!("svc_actions.txt").split_whitespace().collect();assert_eq!(all.len(),326);
+    let all:Vec<_>=include_str!("svc_actions.txt").split_whitespace().collect();assert_eq!(all.len(),327);
     for (action,input,path) in [("get_auto_delete_chat",json!({}),"/api/conv/autodelete/getConvers")]{
         // Máy chủ giả (send_tests::fake) tự trả getConvers mà KHÔNG ghi vào calls — vì mọi lượt gửi giờ tra ttl «tin tự xoá» của hội thoại
         // qua đường này. Kiểm bằng kết quả: lấy đúng dữ liệu máy giả trả cho `path` ({"convers":[]}).
