@@ -227,7 +227,7 @@ const S = {
   stickerUrls: new Map(), stickerSpriteMeta: new Map(), stickerCatLoaded: new Set(), stickerCatInflight: new Map(), stickerDetailInflight: new Map(), stickerDetailFetched: new Set(),
   calls: { active: null, calls: [] },
   macVideoWin: { open: false, callId: "", title: "", dockedCallId: "", ready: false, lastStateSig: "" },
-  catalog: null, svcGroup: "all", svcQ: "", svcOpen: null, svcShowDead: false, svcAdvanced: false, svcCollapsed: {}, svcContext: null,
+  catalog: null, svcGroup: "all", svcQ: "", svcOpen: null, svcShowDead: false, svcAdvanced: false, svcCollapsed: {}, svcContext: null, p2Screen: null, p2Group: "",
   chatSvcOpen: false, chatSvcMode: "thread", chatSvcAction: null, chatSvcMsg: null, chatSvcQ: "", composerSvcAction: null,
   setSec: "account", pending: [], replyTo: null, mentions: [], recalled: new Set(), deleted: new Set(), removedThreads: new Set(), reacts: {}, sel: null, ringId: "",
   watchOpen: null, watchMsgs: {}, rec: null, qrT: null, qrClient: null, qrGen: 0, sound: true, me: { avatar: "" }, people: new Map(), profileUntil: new Map(),
@@ -3179,8 +3179,32 @@ async function redownload(m) {
   setTimeout(async () => { if (S.cur !== cur) return; await loadFiles(); if (S.cur === cur) { if (typeof syncMsgsIncremental === "function") syncMsgsIncremental(); else renderMsgs(); } }, 2500);
 }
 // ---- Thẻ bình chọn nhóm (đúng Python: pollCardModel / renderPollCard / drawPollCard) -----------------------------------------------------
+// Chuẩn hoá options của poll về mảng object {option_id, content, votes}.
+// get_list_board chưa kiểm chứng nên options có thể là: mảng object (đúng dạng),
+// mảng chuỗi, chuỗi CSV ("Cơm,Phở"), chuỗi JSON, hoặc dạng lạ khác.
+// Mảng chuỗi/CSV không có id thật nên dùng chỉ số vị trí làm option_id để vote
+// không gửi "undefined" (máy chủ có thể từ chối id vị trí — cần kiểm sống trên nhóm thử).
+function normalizePollOptions(options) {
+  if (typeof options === "string") {
+    const s = options.trim();
+    if (!s) return [];
+    if (s[0] === "[") {
+      try { return normalizePollOptions(JSON.parse(s)); } catch (e) { /* rơi xuống tách CSV */ }
+    }
+    return s.split(",").map((c) => c.trim()).filter(Boolean).map((content, i) => ({ option_id: String(i), content, votes: 0 }));
+  }
+  if (!Array.isArray(options)) return [];
+  return options.map((o, i) => {
+    if (typeof o === "string") return { option_id: String(i), content: o, votes: 0 };
+    if (o && typeof o === "object") {
+      const id = o.option_id !== undefined && o.option_id !== null && o.option_id !== "" ? o.option_id : (o.id !== undefined && o.id !== null && o.id !== "" ? o.id : i);
+      return { option_id: String(id), content: String(o.content ?? o.text ?? o.name ?? ""), votes: Number(o.votes ?? o.vote_count ?? o.count ?? 0) || 0 };
+    }
+    return { option_id: String(i), content: "", votes: 0 };
+  });
+}
 function pollCardModel(poll) {
-  const opts = (poll && poll.options) || [], total = opts.reduce((n, o) => n + (Number(o.votes) || 0), 0), top = opts.reduce((n, o) => Math.max(n, Number(o.votes) || 0), 0), flags = [];
+  const opts = normalizePollOptions(poll && poll.options), total = opts.reduce((n, o) => n + (Number(o.votes) || 0), 0), top = opts.reduce((n, o) => Math.max(n, Number(o.votes) || 0), 0), flags = [];
   if (poll && poll.closed) flags.push("Đã đóng");
   if (poll && poll.anonymous) flags.push("Ẩn danh");
   if (poll && poll.multi) flags.push("Chọn nhiều phương án");
@@ -8630,7 +8654,7 @@ async function renderContactsPage() {
     else body.textContent = "Không có lời mời nào đang chờ.";
     return;
   }
-  if (S.cmenu === "ginvites") return void box.append(h("div", { class: "card wide" }, h("h3", {}, title), h("p", { style: "color:var(--muted);margin:0" }, "Ralo PC chưa cho app đọc danh sách lời mời vào nhóm. Khi có người mời, tin báo sẽ hiện trong mục Tin nhắn.")));
+  if (S.cmenu === "ginvites") return void renderP2Invites(box);
   let rows = S.cmenu === "groups" ? S.groups : S.friends;
   const q = plain(S.q);
   rows = rows.filter((r) => matchesQuery(r, q));
@@ -8667,6 +8691,596 @@ async function renderContactsPage() {
     appendContactRow(r);
   }
   box.append(card);
+}
+
+// ---- Màn hình P2 (RALO-TRIEN-KHAI-1-5: P2-1/2/3/5/6) -----------------------------------------
+// API các mục này phần lớn còn "chua_kiem_chung" nên hình dạng dữ liệu trả về chưa chắc chắn:
+// trích danh sách và hiển thị phòng thủ (nhận nhiều hình dạng), không đoán mò trường bắt buộc.
+// GHI chỉ trên nhóm/tài khoản thử; mọi thao tác GHI đều hỏi uiConfirm trước (theo phiếu).
+function p2ListItems(d) {
+  if (Array.isArray(d)) return d;
+  if (!d || typeof d !== "object") return [];
+  const data = d.data !== undefined ? d.data : d;
+  if (Array.isArray(data)) return data;
+  if (data && typeof data === "object") {
+    for (const k of ["items", "list", "invites", "requests", "members", "labels", "topics", "todos", "polls", "catalogs", "autoReplies", "auto_replies", "products", "boards", "conversations"]) {
+      if (Array.isArray(data[k])) return data[k];
+    }
+  }
+  return [];
+}
+function p2ItemId(x) {
+  if (!x || typeof x !== "object") return "";
+  return String(x.id || x.uid || x.userId || x.groupId || x.grid || x.poll_id || x.todoId || x.catalogId || x.labelId || x.threadId || "");
+}
+function p2ItemName(x) {
+  if (!x || typeof x !== "object") return "";
+  return String(x.name || x.title || x.question || x.text || x.content || x.catalogName || x.groupName || x.zaloName || x.displayName || p2ItemId(x) || "(không tên)");
+}
+function p2ItemTime(x) {
+  if (!x || typeof x !== "object") return "";
+  const t = x.createdAt || x.createTime || x.time || x.timestamp || x.last_ts || x.expired_time || 0;
+  if (!t) return "";
+  const sec = Number(t) > 1e12 ? Math.floor(Number(t) / 1000) : Number(t);
+  return fmtDT(sec);
+}
+// Hiển thị các trường vô hướng của một mục (dùng cho chi tiết khi hình dạng API chưa rõ).
+function p2Kv(obj) {
+  if (!obj || typeof obj !== "object") return h("p", { style: "color:var(--muted);margin:0" }, "Không có chi tiết.");
+  const rows = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (v == null) continue;
+    if (typeof v === "object") {
+      if (Array.isArray(v)) rows.push([k, v.length + " mục"]);
+      continue;
+    }
+    rows.push([k, String(v)]);
+  }
+  if (!rows.length) return h("p", { style: "color:var(--muted);margin:0" }, "Không có chi tiết.");
+  return h("dl", { class: "kv" }, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", { class: "mono" }, v)]));
+}
+const p2HexToInt = (hex) => { const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim()); return m ? parseInt(m[1], 16) : 0; };
+const p2IntToHex = (n) => "#" + String(Number(n || 0)).toString(16).padStart(6, "0").slice(-6);
+// "HH:MM" -> ms epoch của hôm nay (giả định cho startTime/endTime của trả lời tự động; chưa kiểm chứng).
+const p2TimeInputToMs = (v) => {
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(v || "").trim());
+  if (!m) return 0;
+  const d = new Date(); d.setHours(Number(m[1]), Number(m[2]), 0, 0);
+  return d.getTime();
+};
+const p2MsToTimeInput = (ms) => {
+  const n = Number(ms || 0);
+  if (!n) return "";
+  if (n < 86400000) { // ms kể từ nửa đêm (dạng startTime/endTime có thể gặp)
+    return String(Math.floor(n / 3600000)).padStart(2, "0") + ":" + String(Math.floor(n / 60000) % 60).padStart(2, "0");
+  }
+  const d = new Date(n > 1e12 ? n : n * 1000);
+  return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+};
+function p2GroupSelect(currentId, onchange) {
+  const sel = h("select", { "aria-label": "Chọn nhóm", onchange: (e) => onchange(e.target.value) },
+    h("option", { value: "" }, S.groups.length ? "— Chọn nhóm —" : "— Chưa tải được danh sách nhóm —"),
+    ...S.groups.map((g) => h("option", { value: String(g.id), selected: String(g.id) === String(currentId || "") }, displayName(g, { type: "group", id: String(g.id) }) + " (" + g.id + ")")));
+  sel.value = String(currentId || "");
+  return sel;
+}
+function p2BackBtn() {
+  return h("button", { class: "btn sm", type: "button", onclick: () => { S.p2Screen = null; renderServices(); } }, "← Quay lại Dịch vụ");
+}
+
+// P2-1: hộp thư lời mời vào nhóm — CHỈ XEM trong lần đầu, không nhận/từ chối.
+async function renderP2Invites(box) {
+  const card = h("div", { class: "card wide" }, h("h3", {}, "Lời mời vào nhóm và cộng đồng"),
+    h("p", { style: "color:var(--muted);margin:0 0 .75rem" }, "Chỉ xem trong lần đầu — màn hình này chưa có nút nhận/từ chối lời mời."),
+    h("div", { id: "p2-invites" }, h("p", { style: "color:var(--muted);margin:0" }, "Đang tải…")));
+  box.replaceChildren(card);
+  const slot = card.querySelector("#p2-invites");
+  let d;
+  try { d = await svcRead("get_group_invite_box_list", {}); }
+  catch (e) { slot.replaceChildren(h("p", { class: "notice bad" }, "Không tải được: " + (e.message || e))); return; }
+  const list = p2ListItems(d);
+  if (!list.length) { slot.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Không có lời mời nào đang chờ.")); return; }
+  const detail = h("div", { id: "p2-invite-detail" });
+  slot.replaceChildren(
+    h("p", { style: "margin:0 0 .5rem" }, list.length + " lời mời đang chờ"),
+    ...list.map((it) => {
+      const gid = p2ItemId(it);
+      const inviter = it.inviterName || it.inviter || it.fromName || it.senderName || "";
+      return h("div", { class: "crow", style: "cursor:pointer", role: "button", tabindex: "0",
+        onclick: async () => { await p2ShowInviteDetail(detail, it, gid); },
+        onkeydown: (e) => { if (e.key === "Enter") p2ShowInviteDetail(detail, it, gid); } },
+        h("div", { class: "cname" }, p2ItemName(it),
+          inviter ? h("div", { class: "cmeta" }, "Người mời: " + inviter) : null,
+          h("div", { class: "mono", style: "color:var(--muted);font-weight:400" }, gid)),
+        h("div", { class: "cmeta" }, p2ItemTime(it)));
+    }),
+    detail);
+}
+async function p2ShowInviteDetail(detail, it, gid) {
+  detail.replaceChildren(h("p", { style: "color:var(--muted);margin:.75rem 0 0" }, "Đang tải chi tiết…"));
+  let info = null, err = "";
+  try { info = await svcRead("get_group_invite_box_info", { groupId: gid }); }
+  catch (e) { err = e.message || String(e); }
+  const data = info && (info.data !== undefined ? info.data : info);
+  const obj = (data && typeof data === "object" && !Array.isArray(data)) ? data : it;
+  detail.replaceChildren(h("div", { class: "card", style: "margin-top:.75rem" },
+    h("h3", {}, "Chi tiết lời mời"),
+    err ? h("p", { class: "notice bad" }, "Không tải được chi tiết (" + err + ") — hiện dữ liệu trong danh sách.") : null,
+    p2Kv(obj)));
+}
+
+// P2-2: duyệt yêu cầu xin vào nhóm — GHI chỉ trên nhóm thử, xác nhận rõ từng UID.
+async function renderP2Pending(box) {
+  const gid = S.p2Group || "";
+  const card = h("div", { class: "card wide" }, h("h3", {}, "Duyệt yêu cầu xin vào nhóm"),
+    h("p", { style: "color:var(--muted);margin:0 0 .75rem" }, "Chỉ duyệt/từ chối trên nhóm thử. Mỗi yêu cầu hiện rõ UID để xác nhận trước khi bấm."),
+    h("div", { class: "cbar" }, h("div", { class: "search" }, p2GroupSelect(gid, (v) => { S.p2Group = v; renderP2Pending(box); }))),
+    h("div", { id: "p2-pending" }, h("p", { style: "color:var(--muted);margin:0" }, gid ? "Đang tải…" : "Chọn một nhóm để xem yêu cầu đang chờ.")));
+  box.replaceChildren(card);
+  if (!gid) return;
+  const slot = card.querySelector("#p2-pending");
+  let d;
+  try { d = await svcRead("get_pending_group_members", { groupId: gid }); }
+  catch (e) { slot.replaceChildren(h("p", { class: "notice bad" }, "Không tải được: " + (e.message || e))); return; }
+  const list = p2ListItems(d);
+  if (!list.length) { slot.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Không có yêu cầu nào đang chờ.")); return; }
+  slot.replaceChildren(h("p", { style: "margin:0 0 .5rem" }, list.length + " yêu cầu đang chờ"),
+    ...list.map((it) => {
+      const uid = p2ItemId(it);
+      const status = h("span", { class: "cmeta" }, "");
+      const row = h("div", { class: "crow" }, avatar({ type: "user", id: uid, name: p2ItemName(it) }),
+        h("div", { class: "cname" }, p2ItemName(it),
+          h("div", { class: "mono", style: "color:var(--muted);font-weight:400" }, "UID: " + (uid || "(không rõ)")),
+          h("div", { class: "cmeta" }, p2ItemTime(it))),
+        h("button", { class: "btn sm primary", type: "button", onclick: async () => { await p2ReviewPending(gid, it, true, status, row); } }, "Duyệt"),
+        h("button", { class: "btn sm", type: "button", onclick: async () => { await p2ReviewPending(gid, it, false, status, row); } }, "Từ chối"),
+        status);
+      return row;
+    }));
+}
+async function p2ReviewPending(gid, it, approve, statusEl, row) {
+  const uid = p2ItemId(it);
+  const who = p2ItemName(it) + (uid ? " (UID " + uid + ")" : "");
+  if (!(await uiConfirm((approve ? "Duyệt " : "Từ chối ") + who + " vào nhóm " + gid + "? Chỉ làm trên nhóm thử."))) return;
+  statusEl.textContent = "Đang gửi…";
+  try {
+    const r = await api("/api/svc/review_pending_member_request", "POST", { groupId: gid, payload: { members: [it], isApprove: approve }, confirm: true });
+    if (r && r.error) { statusEl.textContent = "Lỗi: " + r.error; return; }
+    statusEl.textContent = approve ? "Đã duyệt" : "Đã từ chối";
+    for (const b of row.querySelectorAll("button")) b.disabled = true;
+  } catch (e) { statusEl.textContent = "Lỗi: " + (e.message || e); }
+}
+
+// P2-3: quản lý nhãn + bộ lọc nhãn.
+async function renderP2Labels(box) {
+  const card = h("div", { class: "card wide" }, h("h3", {}, "Quản lý nhãn"),
+    h("p", { style: "color:var(--muted);margin:0 0 .75rem" }, "Tạo / đổi tên / xóa nhãn, gắn hoặc gỡ hội thoại khỏi nhãn, và lọc hội thoại theo nhãn."),
+    h("div", { id: "p2-labels" }, h("p", { style: "color:var(--muted);margin:0" }, "Đang tải…")));
+  box.replaceChildren(card);
+  await p2ReloadLabels(card.querySelector("#p2-labels"));
+}
+async function p2ReloadLabels(slot) {
+  if (!slot) return;
+  slot.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Đang tải…"));
+  let d;
+  try { d = await svcRead("get_labels", {}); }
+  catch (e) { slot.replaceChildren(h("p", { class: "notice bad" }, "Không tải được nhãn: " + (e.message || e))); return; }
+  const list = p2ListItems(d);
+  const nameIn = h("input", { type: "text", placeholder: "Tên nhãn mới", "aria-label": "Tên nhãn mới", autocomplete: "off" });
+  const colorIn = h("input", { type: "color", value: "#3b82f6", "aria-label": "Màu nhãn" });
+  const emojiIn = h("input", { type: "text", placeholder: "Emoji (không bắt buộc)", "aria-label": "Emoji", autocomplete: "off", style: "width:9rem" });
+  const msg = h("p", { class: "inote", style: "margin:.5rem 0 0" }, "");
+  const createBtn = h("button", { class: "btn sm primary", type: "button", onclick: async () => {
+    const text = nameIn.value.trim();
+    if (!text) { msg.textContent = "Nhập tên nhãn trước."; return; }
+    createBtn.disabled = true; msg.textContent = "Đang tạo…";
+    try {
+      const r = await api("/api/svc/add_conversation_label", "POST", { text, color: p2HexToInt(colorIn.value), emoji: emojiIn.value.trim() || undefined, conversations: [] });
+      if (r && r.error) { msg.textContent = "Lỗi: " + r.error; createBtn.disabled = false; return; }
+      msg.textContent = "Đã tạo nhãn \"" + text + "\".";
+      await p2ReloadLabels(slot);
+    } catch (e) { msg.textContent = "Lỗi: " + (e.message || e); createBtn.disabled = false; }
+  } }, "Tạo nhãn");
+  const form = h("div", { class: "cbar", style: "margin-bottom:.75rem" }, nameIn, colorIn, emojiIn, createBtn);
+  const filterSel = h("select", { "aria-label": "Lọc hội thoại theo nhãn", onchange: (e) => { p2ShowLabelFilter(slot, list, e.target.value); } },
+    h("option", { value: "" }, "— Lọc hội thoại theo nhãn —"),
+    ...list.map((l) => h("option", { value: String(l.id ?? l.labelId ?? "") }, p2ItemName(l))));
+  const filterSlot = h("div", { id: "p2-label-filter" });
+  const rows = list.length ? list.map((l, idx) => p2LabelRow(l, idx, slot)) : [h("p", { style: "color:var(--muted);margin:0" }, "Chưa có nhãn nào.")];
+  slot.replaceChildren(
+    h("p", { style: "margin:0 0 .5rem" }, list.length + " nhãn"),
+    form, msg, filterSel, filterSlot,
+    ...rows);
+}
+function p2LabelRow(l, idx, slot) {
+  const id = Number(l.id ?? l.labelId ?? NaN);
+  const color = Number(l.color ?? 0);
+  const offset = Number(l.offset ?? idx);
+  const nameIn = h("input", { type: "text", value: p2ItemName(l), "aria-label": "Tên nhãn", autocomplete: "off" });
+  const colorIn = h("input", { type: "color", value: p2IntToHex(color), "aria-label": "Màu nhãn" });
+  const status = h("span", { class: "cmeta" }, "");
+  const convIn = h("input", { type: "text", placeholder: "threadId hội thoại", "aria-label": "threadId hội thoại", autocomplete: "off" });
+  const row = h("div", { class: "crow" },
+    h("span", { class: "vbadge", style: "background:" + p2IntToHex(color) + ";width:.9rem;height:.9rem;border-radius:50%;display:inline-block", title: "Màu nhãn" }),
+    h("div", { class: "cname" }, nameIn,
+      h("div", { class: "cmeta" }, "ID: " + (Number.isFinite(id) ? id : "(không rõ)") + (Array.isArray(l.conversations) ? " · " + l.conversations.length + " hội thoại" : ""))),
+    colorIn,
+    h("button", { class: "btn sm", type: "button", onclick: async () => {
+      if (!Number.isFinite(id)) { status.textContent = "Không rõ ID nhãn."; return; }
+      status.textContent = "Đang lưu…";
+      try {
+        const r = await api("/api/svc/update_conversation_label_item", "POST", { id, text: nameIn.value.trim(), color: p2HexToInt(colorIn.value), offset });
+        if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+        status.textContent = "Đã lưu.";
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "Lưu tên/màu"),
+    h("button", { class: "btn sm", type: "button", onclick: async () => {
+      if (!Number.isFinite(id)) { status.textContent = "Không rõ ID nhãn."; return; }
+      if (!(await uiConfirm("Xóa nhãn \"" + p2ItemName(l) + "\"?"))) return;
+      status.textContent = "Đang xóa…";
+      try {
+        const r = await api("/api/svc/delete_conversation_label", "POST", { labelIds: [id], confirm: true });
+        if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+        await p2ReloadLabels(slot);
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "Xóa"),
+    status);
+  const attach = h("div", { class: "cbar", style: "margin:.25rem 0 .75rem 2rem" }, convIn,
+    h("button", { class: "btn sm", type: "button", onclick: async () => { await p2LabelAttach(l, id, offset, convIn.value.trim(), true, status); } }, "Gắn hội thoại"),
+    h("button", { class: "btn sm", type: "button", onclick: async () => { await p2LabelAttach(l, id, offset, convIn.value.trim(), false, status); } }, "Gỡ hội thoại"));
+  return h("div", {}, row, attach);
+}
+async function p2LabelAttach(l, id, offset, tid, attach, statusEl) {
+  if (!Number.isFinite(id)) { statusEl.textContent = "Không rõ ID nhãn."; return; }
+  if (!tid) { statusEl.textContent = "Nhập threadId hội thoại trước."; return; }
+  statusEl.textContent = attach ? "Đang gắn…" : "Đang gỡ…";
+  try {
+    const body = { id, text: p2ItemName(l), color: Number(l.color || 0), offset };
+    if (attach) body.add = [tid]; else body.remove = [tid];
+    const r = await api("/api/svc/update_conversation_label_item", "POST", body);
+    if (r && r.error) { statusEl.textContent = "Lỗi: " + r.error; return; }
+    statusEl.textContent = attach ? "Đã gắn." : "Đã gỡ.";
+  } catch (e) { statusEl.textContent = "Lỗi: " + (e.message || e); }
+}
+function p2ShowLabelFilter(slot, list, labelId) {
+  const box = slot.querySelector("#p2-label-filter");
+  if (!box) return;
+  if (!labelId) { box.replaceChildren(); return; }
+  const l = list.find((x) => String(x.id ?? x.labelId ?? "") === String(labelId));
+  if (!l) { box.replaceChildren(h("p", { class: "notice bad" }, "Không tìm thấy nhãn.")); return; }
+  const convs = Array.isArray(l.conversations) ? l.conversations : (Array.isArray(l.convIds) ? l.convIds : (Array.isArray(l.threads) ? l.threads : null));
+  box.replaceChildren(h("div", { class: "card", style: "margin-top:.5rem" }, h("h3", {}, "Hội thoại gắn nhãn \"" + p2ItemName(l) + "\""),
+    convs === null ? h("p", { style: "color:var(--muted);margin:0" }, "API nhãn không trả danh sách hội thoại gắn nhãn — dùng ô \"Gắn hội thoại\" ở từng nhãn để quản lý.") :
+    !convs.length ? h("p", { style: "color:var(--muted);margin:0" }, "Chưa có hội thoại nào gắn nhãn này.") :
+    h("ul", { class: "plain" }, convs.map((c) => h("li", {}, typeof c === "object" ? (p2ItemName(c) + " · " + p2ItemId(c)) : String(c))))));
+}
+
+// P2-5: trả lời tự động + catalog/sản phẩm Business/OA.
+async function renderP2AutoReply(box) {
+  const card = h("div", { class: "card wide" }, h("h3", {}, "Trả lời tự động"),
+    h("p", { style: "color:var(--muted);margin:0 0 .75rem" }, "Kịch bản trả lời tự động theo khung giờ cho tài khoản Business/OA."),
+    h("div", { id: "p2-autoreply" }, h("p", { style: "color:var(--muted);margin:0" }, "Đang tải…")));
+  box.replaceChildren(card);
+  await p2ReloadAutoReply(card.querySelector("#p2-autoreply"));
+}
+async function p2ReloadAutoReply(slot) {
+  if (!slot) return;
+  slot.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Đang tải…"));
+  let d;
+  try { d = await svcRead("get_auto_reply_list", {}); }
+  catch (e) { slot.replaceChildren(h("p", { class: "notice bad" }, "Không tải được: " + (e.message || e))); return; }
+  const list = p2ListItems(d);
+  const contentIn = h("textarea", { placeholder: "Nội dung trả lời tự động", "aria-label": "Nội dung trả lời tự động", rows: "2", style: "width:100%" });
+  const enableIn = h("input", { type: "checkbox", checked: true, "aria-label": "Bật kịch bản" });
+  const startIn = h("input", { type: "time", value: "08:00", "aria-label": "Giờ bắt đầu" });
+  const endIn = h("input", { type: "time", value: "17:00", "aria-label": "Giờ kết thúc" });
+  const scopeIn = h("input", { type: "text", placeholder: "Phạm vi (scope)", "aria-label": "Phạm vi", autocomplete: "off" });
+  const uidsIn = h("input", { type: "text", placeholder: "UID áp dụng (cách nhau bằng dấu phẩy, không bắt buộc)", "aria-label": "UID áp dụng", autocomplete: "off" });
+  const msg = h("p", { class: "inote", style: "margin:.5rem 0 0" }, "");
+  const createBtn = h("button", { class: "btn sm primary", type: "button", onclick: async () => {
+    const content = contentIn.value.trim();
+    if (!content) { msg.textContent = "Nhập nội dung trả lời trước."; return; }
+    if (!scopeIn.value.trim()) { msg.textContent = "Nhập phạm vi (scope) trước."; return; }
+    createBtn.disabled = true; msg.textContent = "Đang tạo…";
+    try {
+      const body = { content, isEnable: !!enableIn.checked, startTime: p2TimeInputToMs(startIn.value), endTime: p2TimeInputToMs(endIn.value), scope: scopeIn.value.trim() };
+      const uids = uidsIn.value.split(",").map((s) => s.trim()).filter(Boolean);
+      if (uids.length) body.uids = uids;
+      const r = await api("/api/svc/create_auto_reply", "POST", body);
+      if (r && r.error) { msg.textContent = "Lỗi: " + r.error; createBtn.disabled = false; return; }
+      msg.textContent = "Đã tạo kịch bản.";
+      await p2ReloadAutoReply(slot);
+    } catch (e) { msg.textContent = "Lỗi: " + (e.message || e); createBtn.disabled = false; }
+  } }, "Tạo kịch bản");
+  const form = h("div", { class: "card", style: "margin-bottom:.75rem" }, h("h3", {}, "Kịch bản mới"),
+    h("div", { class: "field" }, h("label", {}, "Nội dung"), contentIn),
+    h("div", { class: "cbar" },
+      h("label", {}, enableIn, " Bật"),
+      h("label", {}, "Bắt đầu ", startIn),
+      h("label", {}, "Kết thúc ", endIn)),
+    h("div", { class: "cbar" }, scopeIn, uidsIn),
+    createBtn, msg);
+  const rows = list.length ? list.map((it) => p2AutoReplyRow(it, slot)) : [h("p", { style: "color:var(--muted);margin:0" }, "Chưa có kịch bản nào.")];
+  slot.replaceChildren(h("p", { style: "margin:0 0 .5rem" }, list.length + " kịch bản"), form, ...rows);
+}
+function p2AutoReplyRow(it, slot) {
+  const id = Number(it.id ?? NaN);
+  const status = h("span", { class: "cmeta" }, "");
+  const enableBtn = h("button", { class: "btn sm", type: "button", onclick: async () => {
+    if (!Number.isFinite(id)) { status.textContent = "Không rõ ID kịch bản."; return; }
+    status.textContent = "Đang lưu…";
+    try {
+      const r = await api("/api/svc/update_auto_reply", "POST", { id, content: String(it.content || ""), isEnable: !(it.isEnable ?? it.enable ?? false), startTime: Number(it.startTime || 0), endTime: Number(it.endTime || 0), scope: it.scope || "" });
+      if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+      await p2ReloadAutoReply(slot);
+    } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+  } }, (it.isEnable ?? it.enable) ? "Tắt" : "Bật");
+  const delBtn = h("button", { class: "btn sm", type: "button", onclick: async () => {
+    if (!Number.isFinite(id)) { status.textContent = "Không rõ ID kịch bản."; return; }
+    if (!(await uiConfirm("Xóa kịch bản trả lời tự động này?"))) return;
+    status.textContent = "Đang xóa…";
+    try {
+      const r = await api("/api/svc/delete_auto_reply", "POST", { id, confirm: true });
+      if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+      await p2ReloadAutoReply(slot);
+    } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+  } }, "Xóa");
+  return h("div", { class: "crow" },
+    h("div", { class: "cname" }, String(it.content || "(không có nội dung)"),
+      h("div", { class: "cmeta" }, [(it.isEnable ?? it.enable) ? "Đang bật" : "Đang tắt", p2MsToTimeInput(it.startTime) && ("Khung giờ: " + p2MsToTimeInput(it.startTime) + "–" + p2MsToTimeInput(it.endTime)), it.scope ? ("Phạm vi: " + it.scope) : ""].filter(Boolean).join(" · "))),
+    enableBtn, delBtn, status);
+}
+async function renderP2Catalog(box) {
+  const card = h("div", { class: "card wide" }, h("h3", {}, "Danh mục sản phẩm (Catalog)"),
+    h("p", { style: "color:var(--muted);margin:0 0 .75rem" }, "Danh mục sản phẩm cho tài khoản Business/OA — xem sản phẩm trong từng danh mục."),
+    h("div", { id: "p2-catalog" }, h("p", { style: "color:var(--muted);margin:0" }, "Đang tải…")));
+  box.replaceChildren(card);
+  await p2ReloadCatalog(card.querySelector("#p2-catalog"));
+}
+async function p2ReloadCatalog(slot) {
+  if (!slot) return;
+  slot.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Đang tải…"));
+  let d;
+  try { d = await svcRead("get_catalog_list", {}); }
+  catch (e) { slot.replaceChildren(h("p", { class: "notice bad" }, "Không tải được: " + (e.message || e))); return; }
+  const list = p2ListItems(d);
+  const nameIn = h("input", { type: "text", placeholder: "Tên danh mục mới", "aria-label": "Tên danh mục mới", autocomplete: "off" });
+  const msg = h("p", { class: "inote", style: "margin:.5rem 0 0" }, "");
+  const createBtn = h("button", { class: "btn sm primary", type: "button", onclick: async () => {
+    const catalogName = nameIn.value.trim();
+    if (!catalogName) { msg.textContent = "Nhập tên danh mục trước."; return; }
+    createBtn.disabled = true; msg.textContent = "Đang tạo…";
+    try {
+      const r = await api("/api/svc/create_catalog", "POST", { catalogName });
+      if (r && r.error) { msg.textContent = "Lỗi: " + r.error; createBtn.disabled = false; return; }
+      msg.textContent = "Đã tạo danh mục \"" + catalogName + "\".";
+      await p2ReloadCatalog(slot);
+    } catch (e) { msg.textContent = "Lỗi: " + (e.message || e); createBtn.disabled = false; }
+  } }, "Tạo danh mục");
+  const rows = list.length ? list.map((c) => p2CatalogRow(c, slot)) : [h("p", { style: "color:var(--muted);margin:0" }, "Chưa có danh mục nào.")];
+  slot.replaceChildren(h("p", { style: "margin:0 0 .5rem" }, list.length + " danh mục"),
+    h("div", { class: "cbar", style: "margin-bottom:.75rem" }, nameIn, createBtn), msg, ...rows);
+}
+function p2CatalogRow(c, slot) {
+  const cid = p2ItemId(c);
+  const nameIn = h("input", { type: "text", value: p2ItemName(c), "aria-label": "Tên danh mục", autocomplete: "off" });
+  const status = h("span", { class: "cmeta" }, "");
+  const prodSlot = h("div", {});
+  const row = h("div", { class: "crow" },
+    h("div", { class: "cname" }, nameIn,
+      h("div", { class: "mono", style: "color:var(--muted);font-weight:400" }, "ID: " + (cid || "(không rõ)"))),
+    h("button", { class: "btn sm", type: "button", onclick: async () => {
+      status.textContent = "Đang tải sản phẩm…";
+      try {
+        const d = await svcRead("get_product_catalog_list", { catalogId: cid, limit: 100 });
+        const prods = p2ListItems(d);
+        prodSlot.replaceChildren(prods.length ?
+          h("ul", { class: "plain" }, prods.map((p) => h("li", {}, p2ItemName(p) + (p.price !== undefined ? " · " + p.price : "") + (p.description ? " — " + p.description : "")))) :
+          h("p", { style: "color:var(--muted);margin:0" }, "Danh mục này chưa có sản phẩm."));
+        status.textContent = "";
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "Xem sản phẩm"),
+    h("button", { class: "btn sm", type: "button", onclick: async () => {
+      const catalogName = nameIn.value.trim();
+      if (!catalogName) { status.textContent = "Nhập tên danh mục trước."; return; }
+      status.textContent = "Đang lưu…";
+      try {
+        const r = await api("/api/svc/update_catalog", "POST", { catalogId: cid, catalogName });
+        if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+        status.textContent = "Đã lưu.";
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "Đổi tên"),
+    h("button", { class: "btn sm", type: "button", onclick: async () => {
+      if (!(await uiConfirm("Xóa danh mục \"" + p2ItemName(c) + "\"?"))) return;
+      status.textContent = "Đang xóa…";
+      try {
+        const r = await api("/api/svc/delete_catalog", "POST", { catalogId: cid, confirm: true });
+        if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+        await p2ReloadCatalog(slot);
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "Xóa"),
+    status);
+  return h("div", {}, row, prodSlot);
+}
+
+// P2-6: poll / nhắc hẹn / todo — trường mảng/JSON là ô nhập riêng, không còn ô chữ JSON chung.
+async function renderP2Board(box) {
+  const gid = S.p2Group || "";
+  const card = h("div", { class: "card wide" }, h("h3", {}, "Poll / Nhắc hẹn / Todo"),
+    h("p", { style: "color:var(--muted);margin:0 0 .75rem" }, "Bình chọn và bảng tin của nhóm thử + công việc To-Do cá nhân. Tạo/vote/đóng poll và Ding/xóa việc chỉ trên nhóm thử."),
+    h("div", { class: "cbar" }, h("div", { class: "search" }, p2GroupSelect(gid, (v) => { S.p2Group = v; renderP2Board(box); }))),
+    h("div", { id: "p2-board" }, h("p", { style: "color:var(--muted);margin:0" }, gid ? "Đang tải…" : "Chọn một nhóm để xem bảng tin và tạo bình chọn.")),
+    h("div", { id: "p2-todo" }, h("p", { style: "color:var(--muted);margin:0" }, "Đang tải To-Do…")));
+  box.replaceChildren(card);
+  if (gid) await p2LoadBoard(card.querySelector("#p2-board"), gid);
+  else card.querySelector("#p2-board").replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Chọn một nhóm để xem bảng tin và tạo bình chọn."));
+  await p2LoadTodo(card.querySelector("#p2-todo"));
+}
+async function p2LoadBoard(slot, gid) {
+  if (!slot) return;
+  let d;
+  try { d = await svcRead("get_list_board", { thread_id: gid, type: "group" }); }
+  catch (e) { slot.replaceChildren(h("p", { class: "notice bad" }, "Không tải được bảng tin: " + (e.message || e))); return; }
+  const topics = p2ListItems(d);
+  const qIn = h("input", { type: "text", placeholder: "Câu hỏi bình chọn", "aria-label": "Câu hỏi bình chọn", autocomplete: "off", style: "width:100%" });
+  const optBox = h("div", { id: "p2-poll-opts" });
+  const addOpt = () => optBox.append(h("input", { type: "text", class: "p2-poll-opt", placeholder: "Lựa chọn", "aria-label": "Lựa chọn", autocomplete: "off", style: "width:100%;margin-top:.25rem" }));
+  addOpt(); addOpt();
+  const multiIn = h("input", { type: "checkbox", "aria-label": "Cho chọn nhiều" });
+  const anonIn = h("input", { type: "checkbox", "aria-label": "Bình chọn ẩn danh" });
+  const addNewIn = h("input", { type: "checkbox", checked: true, "aria-label": "Cho thêm lựa chọn mới" });
+  const expIn = h("input", { type: "datetime-local", "aria-label": "Hạn chót (để trống = không hết hạn)" });
+  const msg = h("p", { class: "inote", style: "margin:.5rem 0 0" }, "");
+  const createBtn = h("button", { class: "btn sm primary", type: "button", onclick: async () => {
+    const question = qIn.value.trim();
+    const options = [...optBox.querySelectorAll("input")].map((i) => i.value.trim()).filter(Boolean);
+    if (!question) { msg.textContent = "Nhập câu hỏi trước."; return; }
+    if (options.length < 2) { msg.textContent = "Cần ít nhất 2 lựa chọn."; return; }
+    createBtn.disabled = true; msg.textContent = "Đang tạo…";
+    try {
+      const expired = expIn.value ? new Date(expIn.value).getTime() : 0;
+      const r = await api("/api/svc/create_poll", "POST", { thread_id: gid, type: "group", question, options: options.join(","), allow_multi_choices: !!multiIn.checked, allow_add_new_option: !!addNewIn.checked, is_anonymous: !!anonIn.checked, hide_vote_preview: false, expired_time: expired });
+      if (r && r.error) { msg.textContent = "Lỗi: " + r.error; createBtn.disabled = false; return; }
+      msg.textContent = "Đã tạo bình chọn.";
+      await p2LoadBoard(slot, gid);
+    } catch (e) { msg.textContent = "Lỗi: " + (e.message || e); createBtn.disabled = false; }
+  } }, "Tạo bình chọn");
+  const form = h("div", { class: "card", style: "margin-bottom:.75rem" }, h("h3", {}, "Tạo bình chọn mới"),
+    h("div", { class: "field" }, h("label", {}, "Câu hỏi"), qIn),
+    h("div", { class: "field" }, h("label", {}, "Các lựa chọn (mỗi lựa chọn một ô — tránh dùng dấu phẩy trong lựa chọn)"), optBox,
+      h("button", { class: "btn sm", type: "button", style: "margin-top:.25rem", onclick: addOpt }, "＋ Thêm lựa chọn")),
+    h("div", { class: "cbar" }, h("label", {}, multiIn, " Cho chọn nhiều"), h("label", {}, anonIn, " Ẩn danh"), h("label", {}, addNewIn, " Cho thêm lựa chọn mới")),
+    h("div", { class: "field" }, h("label", {}, "Hạn chót (để trống = không hết hạn)"), expIn),
+    createBtn, msg);
+  const rows = topics.length ? topics.map((t) => {
+    try { return p2BoardTopicRow(t, gid); }
+    catch (e) { return h("p", { class: "notice bad" }, "Không hiển thị được một mục trên bảng tin: " + (e.message || e)); }
+  }) : [h("p", { style: "color:var(--muted);margin:0" }, "Bảng tin nhóm chưa có mục nào.")];
+  slot.replaceChildren(h("p", { style: "margin:0 0 .5rem" }, topics.length + " mục trên bảng tin"), form, ...rows);
+}
+function p2BoardTopicRow(t, gid) {
+  const pollId = t.poll_id || t.pollId || null;
+  const title = p2ItemName(t);
+  const status = h("span", { class: "cmeta" }, "");
+  const row = h("div", { class: "crow" },
+    h("div", { class: "cname" }, title,
+      h("div", { class: "cmeta" }, [(t.board_type !== undefined ? "Loại: " + t.board_type : ""), p2ItemTime(t)].filter(Boolean).join(" · "))),
+    pollId ? h("button", { class: "btn sm", type: "button", onclick: async () => {
+      if (!(await uiConfirm("Đóng bình chọn \"" + title + "\"?"))) return;
+      status.textContent = "Đang đóng…";
+      try {
+        const r = await api("/api/svc/lock_poll", "POST", { poll_id: String(pollId) });
+        if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+        status.textContent = "Đã đóng.";
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "Đóng bình chọn") : null,
+    status);
+  if (pollId && t.options) {
+    const card = h("div", { class: "poll-card" });
+    drawPollCard(card, gid, { poll_id: pollId, question: t.question || title, options: t.options, closed: !!t.closed, multi: !!t.multi, anonymous: !!t.anonymous, num_vote: t.num_vote });
+    return h("div", {}, row, card);
+  }
+  if (pollId) {
+    const card = h("div", { class: "poll-card" });
+    renderPollCard(card, gid, pollId);
+    return h("div", {}, row, card);
+  }
+  return row;
+}
+async function p2LoadTodo(slot) {
+  if (!slot) return;
+  let d;
+  try { d = await svcRead("get_todo_list", {}); }
+  catch (e) { slot.replaceChildren(h("p", { class: "notice bad" }, "Không tải được To-Do: " + (e.message || e))); return; }
+  const list = p2ListItems(d);
+  const titleIn = h("input", { type: "text", placeholder: "Tiêu đề công việc", "aria-label": "Tiêu đề công việc", autocomplete: "off", style: "width:100%" });
+  const contentIn = h("textarea", { placeholder: "Nội dung", "aria-label": "Nội dung công việc", rows: "2", style: "width:100%" });
+  const dueIn = h("input", { type: "datetime-local", "aria-label": "Hạn hoàn thành" });
+  const assignBox = h("div", { id: "p2-todo-assignees" });
+  const addAssign = () => assignBox.append(h("input", { type: "text", class: "p2-todo-uid", placeholder: "UID người được giao", "aria-label": "UID người được giao", autocomplete: "off", style: "width:100%;margin-top:.25rem" }));
+  addAssign();
+  const msg = h("p", { class: "inote", style: "margin:.5rem 0 0" }, "");
+  const createBtn = h("button", { class: "btn sm primary", type: "button", onclick: async () => {
+    const title = titleIn.value.trim();
+    if (!title) { msg.textContent = "Nhập tiêu đề công việc trước."; return; }
+    createBtn.disabled = true; msg.textContent = "Đang tạo…";
+    try {
+      const assignees = [...assignBox.querySelectorAll("input")].map((i) => i.value.trim()).filter(Boolean);
+      const body = { title, content: contentIn.value.trim() };
+      if (dueIn.value) body.dueDate = new Date(dueIn.value).getTime();
+      if (assignees.length) body.assignees = assignees;
+      const r = await api("/api/svc/create_todo", "POST", body);
+      if (r && r.error) { msg.textContent = "Lỗi: " + r.error; createBtn.disabled = false; return; }
+      msg.textContent = "Đã tạo công việc.";
+      await p2LoadTodo(slot);
+    } catch (e) { msg.textContent = "Lỗi: " + (e.message || e); createBtn.disabled = false; }
+  } }, "Tạo công việc");
+  const form = h("div", { class: "card", style: "margin:.75rem 0" }, h("h3", {}, "Công việc To-Do mới"),
+    h("div", { class: "field" }, h("label", {}, "Tiêu đề"), titleIn),
+    h("div", { class: "field" }, h("label", {}, "Nội dung"), contentIn),
+    h("div", { class: "field" }, h("label", {}, "Hạn hoàn thành"), dueIn),
+    h("div", { class: "field" }, h("label", {}, "Người được giao (mỗi UID một ô)"), assignBox,
+      h("button", { class: "btn sm", type: "button", style: "margin-top:.25rem", onclick: addAssign }, "＋ Thêm người được giao")),
+    createBtn, msg);
+  const rows = list.length ? list.map((t) => p2TodoRow(t, slot)) : [h("p", { style: "color:var(--muted);margin:0" }, "Chưa có công việc nào.")];
+  slot.replaceChildren(h("h3", { style: "margin-top:.75rem" }, "To-Do cá nhân"), h("p", { style: "margin:0 0 .5rem" }, list.length + " công việc"), form, ...rows);
+}
+function p2TodoRow(t, slot) {
+  const tid = p2ItemId(t);
+  const status = h("span", { class: "cmeta" }, "");
+  const due = t.dueDate ? fmtDT(Math.floor(Number(t.dueDate) / 1000)) : "";
+  const row = h("div", { class: "crow" },
+    h("div", { class: "cname" }, p2ItemName(t),
+      h("div", { class: "cmeta" }, [t.content || "", due ? ("Hạn: " + due) : "", (t.status !== undefined ? "Trạng thái: " + t.status : "")].filter(Boolean).join(" · "))),
+    h("button", { class: "btn sm", type: "button", onclick: async () => {
+      status.textContent = "Đang Ding…";
+      try {
+        const r = await api("/api/svc/ding_todo", "POST", { taskIds: [tid] });
+        if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+        status.textContent = "Đã Ding.";
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "Ding"),
+    h("button", { class: "btn sm", type: "button", onclick: async () => {
+      status.textContent = "Đang ACK…";
+      try {
+        const r = await api("/api/svc/ack_ding_todo", "POST", { taskIds: [tid] });
+        if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+        status.textContent = "Đã ACK.";
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "ACK"),
+    h("button", { class: "btn sm", type: "button", onclick: async () => {
+      if (!(await uiConfirm("Xóa công việc \"" + p2ItemName(t) + "\"?"))) return;
+      status.textContent = "Đang xóa…";
+      try {
+        const r = await api("/api/svc/delete_todo", "POST", { todoId: tid, confirm: true });
+        if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
+        await p2LoadTodo(slot);
+      } catch (e) { status.textContent = "Lỗi: " + (e.message || e); }
+    } }, "Xóa"),
+    status);
+  return row;
+}
+const P2_SCREENS = [
+  { id: "pending", label: "Duyệt vào nhóm", desc: "Yêu cầu xin vào nhóm đang chờ — duyệt/từ chối có trạng thái." },
+  { id: "labels", label: "Quản lý nhãn", desc: "Tạo / đổi tên / xóa nhãn, gắn hội thoại, lọc theo nhãn." },
+  { id: "autoreply", label: "Trả lời tự động", desc: "Kịch bản trả lời tự động theo khung giờ (Business/OA)." },
+  { id: "catalog", label: "Danh mục sản phẩm", desc: "Catalog và sản phẩm Business/OA." },
+  { id: "board", label: "Poll / Nhắc hẹn / Todo", desc: "Bình chọn, bảng tin nhóm và công việc To-Do." },
+];
+async function renderP2Screen(key, box) {
+  if (key === "pending") return renderP2Pending(box);
+  if (key === "labels") return renderP2Labels(box);
+  if (key === "autoreply") return renderP2AutoReply(box);
+  if (key === "catalog") return renderP2Catalog(box);
+  if (key === "board") return renderP2Board(box);
+  return renderP2Pending(box);
+}
+function p2Hub() {
+  return h("div", { class: "card wide", style: "margin-bottom:.75rem" }, h("h3", {}, "Màn hình P2 — lời mời, duyệt nhóm, nhãn, trả lời tự động, poll/todo"),
+    h("p", { style: "color:var(--muted);margin:0 0 .75rem" }, "Màn hình riêng thay cho form dịch vụ chung. Màn hình lời mời vào nhóm nằm ở tab Danh bạ → Lời mời vào nhóm và cộng đồng."),
+    ...P2_SCREENS.map((s) => h("div", { class: "crow" },
+      h("div", { class: "cname" }, s.label, h("div", { class: "cmeta" }, s.desc)),
+      h("button", { class: "btn sm primary", type: "button", onclick: () => { S.p2Screen = s.id; renderServices(); } }, "Mở"))));
 }
 
 // ---- theo dõi người lạ ---------------------------------------------------------------------------------------------
@@ -9344,6 +9958,11 @@ function openServicesForContext(row) {
 async function renderServices() {
   const box = $("svc-page");
   const reqId = ++_svcRenderReq;
+  if (S.p2Screen) {
+    box.replaceChildren(p2BackBtn(), h("div", { id: "p2-screen" }, h("p", { style: "color:var(--muted)" }, "Đang tải…")));
+    await renderP2Screen(S.p2Screen, box.querySelector("#p2-screen"));
+    return;
+  }
   if (!S.catalog) box.replaceChildren(h("p", { style: "color:var(--muted)" }, "Đang tải danh mục…"));
   const cat = await ensureCatalog();
   if (reqId !== _svcRenderReq) return;
@@ -9464,6 +10083,7 @@ async function renderServices() {
   ) : null;
   box.replaceChildren(
     ctxBanner,
+    p2Hub(),
     h("div", { class: "svc-toolbar" },
       h("div", { class: "search", style: "flex:1;min-width:14rem" }, svg("search"), h("input", { type: "search", "data-svcq": "1", placeholder: "Tìm theo tên tiếng Việt hoặc khóa…", value: S.svcQ, "aria-label": "Tìm dịch vụ", oninput: (e) => { S.svcQ = e.target.value; renderServices(); } })),
       h("label", { class: "svc-switch", for: "svc-show-dead" }, deadToggle, h("span", {}, "Hiện cả dịch vụ chưa dùng được" + (n404 ? " (" + n404 + ")" : ""))),
@@ -11544,6 +12164,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();
