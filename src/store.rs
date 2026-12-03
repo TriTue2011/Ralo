@@ -2162,6 +2162,59 @@ mod tests {
         assert_eq!(store.search_history("   ", None, None, 10, 0).unwrap(), (Vec::new(), 0, 0));
         assert_eq!(store.search_history("ha noi", None, None, 0, 0).unwrap(), (Vec::new(), 0, 0));
     }
+    /// Bảo vệ tương đương: kho lớn hơn một lô quét, ts KHÔNG đơn điệu theo rowid, có tin hệ thống và nhiều hội thoại.
+    /// Thứ tự (mới nhất trước, hoà thì rowid lớn trước), `total`, `scanned` và các trang phải đúng bất kể cách quét nội bộ.
+    #[test]
+    fn search_history_order_total_and_pages_hold_on_a_store_larger_than_one_scan_batch() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let n = 2500usize;
+        // (rowid, ts, id) của các tin phải khớp; dựng song song với dữ liệu để đối chiếu độc lập.
+        let mut expected: Vec<(i64, f64, String)> = Vec::new();
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..n {
+                let kind = if i % 3 == 0 { "group" } else { "user" };
+                let thread = format!("t{}", i % 7);
+                // ts hoán vị + nhiều tin trùng ts để kiểm tra phép hoà.
+                let ts = ((i * 7919) % 1000) as f64;
+                let text = if i % 2 == 0 { format!("Hà Nội tin {i}") } else { format!("mưa to tin {i}") };
+                let system = i % 11 == 0;
+                let raw = json!({"id": format!("m{i}"), "sender_id": "fake-peer", "text": text, "time": ts, "raw": {"msgId": format!("m{i}")}}).to_string();
+                tx.execute(
+                    "INSERT INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                    params![kind, thread, format!("id:m{i}"), "fake-peer", format!("m{i}"), if system { "system" } else { "" }, text, ts, raw],
+                ).unwrap();
+                let rowid = tx.last_insert_rowid();
+                if !system && i % 2 == 0 { expected.push((rowid, ts, format!("m{i}"))); }
+            }
+            tx.commit().unwrap();
+        }
+        let sorted = |mut v: Vec<(i64, f64, String)>| { v.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0))); v };
+        let all = sorted(expected.clone());
+        let ids = |hits: &[Value]| hits.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let non_system = (0..n).filter(|i| i % 11 != 0).count();
+
+        let (hits, total, scanned) = store.search_history("ha noi", None, None, 50, 0).unwrap();
+        assert_eq!((total, scanned), (all.len(), non_system));
+        assert_eq!(ids(&hits), all.iter().take(50).map(|e| e.2.clone()).collect::<Vec<_>>());
+        // Trang giữa, đi qua ranh giới lô quét, và trang cuối ngắn hơn count.
+        for offset in [37usize, 999, 1000, 1001, all.len() - 7] {
+            let (page, total, _) = store.search_history("ha noi", None, None, 50, offset).unwrap();
+            assert_eq!(total, all.len(), "offset {offset}");
+            assert_eq!(ids(&page), all.iter().skip(offset).take(50).map(|e| e.2.clone()).collect::<Vec<_>>(), "offset {offset}");
+        }
+        assert!(store.search_history("ha noi", None, None, 50, all.len()).unwrap().0.is_empty());
+        // Phạm vi loại + hội thoại.
+        let scoped = sorted(expected.iter().filter(|e| {
+            let i: usize = e.2[1..].parse().unwrap();
+            i % 3 != 0 && i % 7 == 2
+        }).cloned().collect());
+        let (hits, total, _) = store.search_history("ha noi", Some("user"), Some("t2"), 50, 0).unwrap();
+        assert_eq!(total, scoped.len());
+        assert_eq!(ids(&hits), scoped.iter().take(50).map(|e| e.2.clone()).collect::<Vec<_>>());
+    }
     #[test]
     fn corrupt_database_and_oversized_message_preserve_old_bytes_and_rows() {
         let root = Fixture::new(); let store = Store::open(&root.0,"fake-own").unwrap();

@@ -226,4 +226,18 @@ mod tests {
         assert_eq!(canonical_image_mime("png"), "image/png");
         assert_eq!(canonical_image_mime("webp"), "image/webp");
     }
+
+    /// Windows bỏ dấu chấm và khoảng trắng cuối khi lưu tên tệp: `a.exe.` thành `a.exe`. Đuôi phải lấy sau khi chuẩn hoá như vậy.
+    #[test]
+    fn trailing_dots_and_spaces_do_not_hide_an_executable_extension() {
+        for name in ["a.exe.", "a.exe..", "a.exe. .", "a.EXE ", "a.bat. ", "a.txt.exe."] {
+            assert_eq!(validate_file_part(name, ""), Err("dinh_dang_tep_bi_chan"), "{name:?}");
+        }
+        assert_eq!(extension_of("a.exe."), "exe");
+        assert_eq!(extension_of("anh.png."), "png");
+        for name in ["a.txt.", "readme", "a.", "...", ""] {
+            assert_eq!(validate_file_part(name, ""), Ok(()), "{name:?}");
+        }
+        assert_eq!(extension_of("a."), "");
+    }
 }

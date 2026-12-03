@@ -388,5 +388,28 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
+    /// Một kết nối gửi dở header rồi im lặng (slowloris) không được giữ chỗ vô hạn: máy chủ phải tự đóng sau hạn đọc header.
+    #[tokio::test]
+    async fn a_connection_that_stalls_mid_header_is_closed_by_the_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = crate::test_support::Fixture::new();
+        let app = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = acceptor(&root.0.join("tls"), addr).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_dual(listener, app, acceptor, async move { let _ = stopped.await; }));
+        let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stalled.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\nX-Dang-Do: ").await.unwrap();
+        let mut buf = [0u8; 256];
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(40), stalled.read(&mut buf)).await;
+        assert!(closed.is_ok(), "kết nối gửi dở header rồi im lặng vẫn còn mở sau 40 giây");
+        // Máy chủ vẫn phục vụ bình thường.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(client.get(format!("http://{addr}/ping")).send().await.unwrap().text().await.unwrap(), "pong");
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
     fn acceptor_ok(dir: &Path, addr: SocketAddr) -> bool { acceptor(dir, addr).is_ok() }
 }
