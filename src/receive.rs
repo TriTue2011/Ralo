@@ -426,6 +426,11 @@ impl SyncCoordinator {
                         Ok(Ok(())) => *cursor = cursors.load(channel, &uid),
                         _ => ws_err.lock().unwrap().last_error = "khong_luu_duoc_cursor_ws".into(),
                     }
+                } else {
+                    let latest = cursors.load(channel, &uid);
+                    if latest.epoch() > cursor.epoch() {
+                        *cursor = latest;
+                    }
                 }
             }
         }));

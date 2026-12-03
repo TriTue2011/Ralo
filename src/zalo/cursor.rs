@@ -12,10 +12,10 @@ pub fn text(value: &Value) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Cursor(Value);
+pub struct Cursor(Value, u64);
 
 impl Default for Cursor {
-    fn default() -> Self { Self(json!({"lastActionId":"1","lastActionIdOther":"1","queues":{}})) }
+    fn default() -> Self { Self(json!({"lastActionId":"1","lastActionIdOther":"1","queues":{}}), 0) }
 }
 
 /// Con trỏ đơn điệu: giá trị mới chỉ thay giá trị cũ khi lớn hơn (so dạng số khi parse được).
@@ -28,12 +28,33 @@ fn moi_hon(cu: &Value, moi: &Value) -> bool {
 }
 
 impl Cursor {
+    pub fn epoch(&self) -> u64 { self.1 }
+
+    fn to_stored_value(&self) -> Value {
+        let mut val = self.0.clone();
+        if self.1 > 0 { val["resetEpoch"] = json!(self.1); }
+        val
+    }
+
+    pub fn sync_from(&mut self, other: &Cursor) {
+        if other.1 > self.1 {
+            *self = other.clone();
+        } else if other.1 == self.1 {
+            self.merge_newer(other);
+        }
+    }
+
     pub fn from_value(value: &Value) -> Self {
         let mut out = Self::default();
         for key in ["lastActionId", "lastActionIdOther"] {
             let val = text(&value[key]); if !val.is_empty() { out.0[key] = json!(val); }
         }
-        out.merge_queues(&value["queues"]); out
+        out.merge_queues(&value["queues"]);
+        out.1 = value
+            .get("resetEpoch")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+            .unwrap_or(0);
+        out
     }
 
     fn merge_queues(&mut self, queues: &Value) {
@@ -66,7 +87,11 @@ impl Cursor {
     pub fn update(&mut self, data: &Value) {
         let reset = text(&data["resetLastActionId"]);
         if !matches!(reset.as_str(), "" | "0" | "NaN") {
-            *self = Self::default(); self.0["lastActionId"] = json!(reset); return;
+            let next_epoch = self.1.saturating_add(1);
+            *self = Self::default();
+            self.0["lastActionId"] = json!(reset);
+            self.1 = next_epoch;
+            return;
         }
         for key in ["lastActionId", "lastActionIdOther"] {
             let val = text(&data[key]);
@@ -109,11 +134,12 @@ impl CursorStore {
         let mut next = if !saved.is_empty() && saved != uid { json!({}) } else { data.clone() };
         next["uid"] = json!(uid);
         for name in ["msg", "ctrl"] { if !next[name].is_object() { next[name] = Cursor::default().0; } }
-        // 2-15: lưu max(đã lưu, mới) từng trường, nguyên tử dưới mutex của store — writer
-        // đến sau mang giá trị cũ hơn (WS/poll lệch nhau) không được lùi con trỏ đã lưu.
+        // H2: đồng bộ theo (resetEpoch, monotonic) dưới mutex của store — reset có epoch mới
+        // thắng bản sao cũ và xóa sạch lastActionIdOther/queues; cùng epoch vẫn giữ đơn điệu.
         let mut effective = Cursor::from_value(&next[channel.name()]);
-        effective.merge_newer(cursor);
-        next[channel.name()] = effective.0.clone();
+        effective.sync_from(cursor);
+        next[channel.name()] = effective.to_stored_value();
+        if next == *data { return Ok(()); }
         write_private_atomic(&self.path, &serde_json::to_vec_pretty(&next)?)?;
         *data = next;
         Ok(())
@@ -224,5 +250,107 @@ mod tests {
             }
         });
         assert_eq!(shared.load(Channel::Msg, "fake-own").0["lastActionId"], "130");
+    }
+
+    #[test]
+    fn reset_cursor_duoc_luu_va_nap_lai_cho_ca_msg_ctrl_va_xoa_queue() {
+        let root = Fixture::new();
+        let store = CursorStore::open(&root.0);
+        let mut msg = Cursor::default();
+        msg.update(&json!({"lastActionId": 200, "lastActionIdOther": 40, "queueStatus": {"q": {"lastId": 7, "ids": [7]}}}));
+        store.save(Channel::Msg, "fake-own", &msg).unwrap();
+        let mut ctrl = Cursor::default();
+        ctrl.update(&json!({"lastActionId": 300, "lastActionIdOther": 60, "queueStatus": {"cq": {"lastId": 9, "ids": [9]}}}));
+        store.save(Channel::Ctrl, "fake-own", &ctrl).unwrap();
+
+        msg.update(&json!({"resetLastActionId": "81"}));
+        store.save(Channel::Msg, "fake-own", &msg).unwrap();
+        let loaded_msg = store.load(Channel::Msg, "fake-own");
+        assert_eq!(loaded_msg.param(), "81,1,e30%3D%2C1");
+        assert_eq!(loaded_msg.epoch(), 1);
+
+        let reopened = CursorStore::open(&root.0);
+        let reopened_msg = reopened.load(Channel::Msg, "fake-own");
+        assert_eq!(reopened_msg.param(), "81,1,e30%3D%2C1");
+        assert_eq!(reopened_msg.epoch(), 1);
+        assert_eq!(reopened_msg.0["queues"], json!({}));
+        let reopened_ctrl = reopened.load(Channel::Ctrl, "fake-own");
+        assert_eq!(reopened_ctrl.0["lastActionId"], "300");
+        assert_eq!(reopened_ctrl.0["lastActionIdOther"], "60");
+        assert_eq!(reopened_ctrl.0["queues"]["cq"]["lastId"], "9");
+        assert_eq!(reopened_ctrl.epoch(), 0);
+
+        ctrl.update(&json!({"resetLastActionId": 55}));
+        reopened.save(Channel::Ctrl, "fake-own", &ctrl).unwrap();
+        let reopened2 = CursorStore::open(&root.0);
+        let reopened_ctrl2 = reopened2.load(Channel::Ctrl, "fake-own");
+        assert_eq!(reopened_ctrl2.param(), "55,1,e30%3D%2C1");
+        assert_eq!(reopened_ctrl2.epoch(), 1);
+        assert_eq!(reopened_ctrl2.0["queues"], json!({}));
+
+        msg.update(&json!({"lastActionId": 95, "queueStatus": {"q2": {"lastId": 2, "ids": [2]}}}));
+        reopened2.save(Channel::Msg, "fake-own", &msg).unwrap();
+        let reopened3 = CursorStore::open(&root.0);
+        let mut msg2 = reopened3.load(Channel::Msg, "fake-own");
+        assert_eq!(msg2.0["lastActionId"], "95");
+        assert_eq!(msg2.0["queues"]["q2"]["lastId"], "2");
+        assert_eq!(msg2.epoch(), 1);
+
+        msg2.update(&json!({"resetLastActionId": "40"}));
+        reopened3.save(Channel::Msg, "fake-own", &msg2).unwrap();
+        let reopened4 = CursorStore::open(&root.0);
+        let msg3 = reopened4.load(Channel::Msg, "fake-own");
+        assert_eq!(msg3.param(), "40,1,e30%3D%2C1");
+        assert_eq!(msg3.epoch(), 2);
+        assert_eq!(msg3.0["queues"], json!({}));
+    }
+
+    #[test]
+    fn hai_writer_ws_va_poll_khong_hoi_sinh_cursor_cu_sau_reset_nhung_van_chong_lui_cung_epoch() {
+        let root = Fixture::new();
+        let store = CursorStore::open(&root.0);
+        let mut init = Cursor::default();
+        init.update(&json!({"lastActionId": 200, "lastActionIdOther": 40, "queueStatus": {"q": {"lastId": 7, "ids": [7]}}}));
+        store.save(Channel::Msg, "fake-own", &init).unwrap();
+
+        let mut poll_cursor = store.load(Channel::Msg, "fake-own");
+        let mut ws_cursor = store.load(Channel::Msg, "fake-own");
+
+        poll_cursor.update(&json!({"resetLastActionId": "81"}));
+        store.save(Channel::Msg, "fake-own", &poll_cursor).unwrap();
+        poll_cursor = store.load(Channel::Msg, "fake-own");
+        assert_eq!(poll_cursor.param(), "81,1,e30%3D%2C1");
+        assert_eq!(poll_cursor.epoch(), 1);
+
+        ws_cursor.update(&json!({"lastActionId": 250, "lastActionIdOther": 50, "queueStatus": {"q": {"lastId": 8, "ids": [8]}}}));
+        assert_eq!(ws_cursor.epoch(), 0);
+        store.save(Channel::Msg, "fake-own", &ws_cursor).unwrap();
+        let after_stale = store.load(Channel::Msg, "fake-own");
+        assert_eq!(after_stale.param(), "81,1,e30%3D%2C1");
+        assert_eq!(after_stale.epoch(), 1);
+
+        ws_cursor = store.load(Channel::Msg, "fake-own");
+        assert_eq!(ws_cursor.param(), "81,1,e30%3D%2C1");
+        assert_eq!(ws_cursor.epoch(), 1);
+
+        poll_cursor.update(&json!({"lastActionId": 120}));
+        store.save(Channel::Msg, "fake-own", &poll_cursor).unwrap();
+        ws_cursor.update(&json!({"lastActionId": 110}));
+        store.save(Channel::Msg, "fake-own", &ws_cursor).unwrap();
+        let mid = store.load(Channel::Msg, "fake-own");
+        assert_eq!(mid.0["lastActionId"], "120");
+        assert_eq!(mid.epoch(), 1);
+
+        ws_cursor.update(&json!({"lastActionId": 130}));
+        store.save(Channel::Msg, "fake-own", &ws_cursor).unwrap();
+        let reopened = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
+        assert_eq!(reopened.param(), "130,1,e30%3D%2C1");
+        assert_eq!(reopened.epoch(), 1);
+
+        let mut stale = init.clone();
+        assert_eq!(stale.epoch(), 0);
+        stale.sync_from(&store.load(Channel::Msg, "fake-own"));
+        assert_eq!(stale.param(), "130,1,e30%3D%2C1");
+        assert_eq!(stale.epoch(), 1);
     }
 }
