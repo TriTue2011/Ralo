@@ -543,6 +543,8 @@ def _run_packaging_case(
     (work_dir / "dist" / "universal" / "zalo-rs-macos").chmod(0o755)
     (work_dir / "dist" / "universal" / "ffmpeg").write_bytes(b"#!/bin/sh\necho ffmpeg\n")
     (work_dir / "dist" / "universal" / "ffmpeg").chmod(0o755)
+    (work_dir / "dist" / "universal" / "ffprobe").write_bytes(b"#!/bin/sh\necho ffprobe\n")   # B3: bundle có ffprobe (nhánh ralo-dem-macos)
+    (work_dir / "dist" / "universal" / "ffprobe").chmod(0o755)
 
     _write_executable(
         mock_bin / "security",
