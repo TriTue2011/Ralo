@@ -24,13 +24,24 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         match tls_serve::acceptor(&data_dir.join("tls"), addr) {
             Ok(acceptor) => {
                 eprintln!("zalo-rs: nghe http://{addr} và https://{addr} (cùng cổng, chứng chỉ tự ký)");
-                return tls_serve::serve_dual(listener, app, acceptor, std::future::pending::<()>()).await.map_err(std::io::Error::other).map_err(Into::into);
+                return tls_serve::serve_dual(listener, app, acceptor, shutdown_signal()).await.map_err(std::io::Error::other).map_err(Into::into);
             }
             Err(e) => eprintln!("zalo-rs: HTTPS tắt vì không dựng được chứng chỉ ({e}); vẫn nghe HTTP"),
         }
     }
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    tls_serve::serve_plain(listener, app, shutdown_signal()).await.map_err(std::io::Error::other)?;
     Ok(())
+}
+
+/// Hoàn tất khi nhận SIGTERM (`docker stop`, systemd) hoặc SIGINT (Ctrl-C). Không cài được bộ lắng nghe tín hiệu thì không bao giờ hoàn tất
+/// (giữ hành vi cũ: tín hiệu giết thẳng tiến trình) thay vì dừng máy chủ ngay.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
+        return std::future::pending().await;
+    };
+    tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+    eprintln!("zalo-rs: nhận tín hiệu dừng, đóng kết nối êm rồi thoát");
 }
 pub mod store;
 pub mod wallpaper;

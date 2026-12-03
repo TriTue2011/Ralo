@@ -1,10 +1,10 @@
 //! HTTPS tự ký TRÊN CÙNG CỔNG với HTTP (chủ máy 23/11: mic/webcam USB của trình duyệt chỉ chạy ở ngữ cảnh an toàn — HTTPS hoặc localhost).
 //! Byte đầu của kết nối là 0x16 (TLS ClientHello) ⇒ bắt tay TLS; còn lại ⇒ HTTP thường như trước. Chứng chỉ tự sinh một lần, lưu ở
 //! `<data>/tls/` (DER, quyền 0600); trình duyệt hỏi tin cậy MỘT lần rồi `getUserMedia` dùng được. Tắt bằng `ZALO_PC_HTTPS=0`.
-use std::{future::Future, net::SocketAddr, path::{Path, PathBuf}, sync::Arc};
+use std::{future::Future, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use axum::{extract::{ConnectInfo, Request}, http::{header, uri::Authority, Method}, middleware::{self, Next}, response::{IntoResponse, Redirect}, Extension, Router};
-use hyper_util::{rt::{TokioExecutor, TokioIo}, server::conn::auto::Builder, service::TowerToHyperService};
+use hyper_util::{rt::{TokioExecutor, TokioIo, TokioTimer}, server::conn::auto::Builder, service::TowerToHyperService};
 use rustls::{pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer}, ServerConfig};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -128,41 +128,88 @@ fn connection_app(app: Router, peer: SocketAddr, tls: bool, redirect: bool) -> R
     })).layer(Extension(ConnectInfo(peer)))
 }
 
+/// Hạn đọc header của một yêu cầu HTTP/1: client gửi dở header rồi im lặng (slowloris) bị đóng sau chừng này. Chỉ tính lúc ĐỢI header
+/// (kể cả lúc kết nối rảnh giữa hai yêu cầu); phản hồi đang phát (SSE, MJPEG, video), WebSocket đã nâng cấp và tải lên đang đọc thân KHÔNG bị tính.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// Sau khi nhận lệnh dừng: chờ các kết nối đang xử lý xong tối đa chừng này rồi thoát (nhỏ hơn 10 giây mặc định của `docker stop`).
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Vòng nhận kết nối: HTTP thường hoặc TLS tuỳ byte đầu. Dừng khi `shutdown` xong.
 pub(crate) async fn serve_dual<F>(listener: TcpListener, app: Router, acceptor: TlsAcceptor, shutdown: F) -> Result<(), String>
 where F: Future<Output = ()> + Send + 'static {
-    serve_dual_limited(listener, app, acceptor, shutdown, MAX_CONNECTIONS).await
+    serve_limited(listener, app, Some(acceptor), shutdown, MAX_CONNECTIONS, HEADER_READ_TIMEOUT, SHUTDOWN_GRACE).await
 }
 
+/// Chỉ HTTP (khi HTTPS tắt hoặc không dựng được chứng chỉ): cùng vòng nhận, cùng trần kết nối và hạn đọc header như `serve_dual`.
+pub(crate) async fn serve_plain<F>(listener: TcpListener, app: Router, shutdown: F) -> Result<(), String>
+where F: Future<Output = ()> + Send + 'static {
+    serve_limited(listener, app, None, shutdown, MAX_CONNECTIONS, HEADER_READ_TIMEOUT, SHUTDOWN_GRACE).await
+}
+
+#[cfg(test)]
 async fn serve_dual_limited<F>(listener: TcpListener, app: Router, acceptor: TlsAcceptor, shutdown: F, max_connections: usize) -> Result<(), String>
 where F: Future<Output = ()> + Send + 'static {
+    serve_limited(listener, app, Some(acceptor), shutdown, max_connections, HEADER_READ_TIMEOUT, SHUTDOWN_GRACE).await
+}
+
+/// Chạy một kết nối tới khi xong; nhận lệnh dừng thì báo hyper đóng êm (xong yêu cầu đang chạy, không nhận yêu cầu mới) rồi chờ nó xong.
+macro_rules! drive {
+    ($conn:expr, $stop:expr) => {{
+        let conn = $conn;
+        tokio::pin!(conn);
+        tokio::select! {
+            _ = conn.as_mut() => {}
+            // `Ref` của watch không Send: bỏ ngay trong khối async, không giữ qua điểm await phía dưới.
+            _ = async { let _ = $stop.wait_for(|stopping| *stopping).await; } => {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.as_mut().await;
+            }
+        }
+    }};
+}
+
+async fn serve_limited<F>(listener: TcpListener, app: Router, acceptor: Option<TlsAcceptor>, shutdown: F, max_connections: usize,
+    header_timeout: Duration, grace: Duration) -> Result<(), String>
+where F: Future<Output = ()> + Send + 'static {
     let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
-    let redirect = redirect_enabled(true, &std::env::var("ZALO_PC_HTTPS_REDIRECT").unwrap_or_default());
+    // Chuyển hướng sang HTTPS chỉ có nghĩa khi đang phục vụ HTTPS.
+    let redirect = acceptor.is_some() && redirect_enabled(true, &std::env::var("ZALO_PC_HTTPS_REDIRECT").unwrap_or_default());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::pin!(shutdown);
     loop {
         let (stream, peer) = tokio::select! {
-            _ = &mut shutdown => return Ok(()),
+            _ = &mut shutdown => break,
             accepted = listener.accept() => match accepted { Ok(v) => v, Err(e) => { eprintln!("zalo-rs: accept lỗi: {e}"); continue; } },
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else { drop(stream); continue; };
         let app = app.clone();
         let acceptor = acceptor.clone();
+        let mut stop = stop_rx.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let mut first = [0u8; 1];
-            match tokio::time::timeout(std::time::Duration::from_secs(10), stream.peek(&mut first)).await {
+            match tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await {
                 Ok(Ok(1)) => {}
                 _ => return,
             }
-            let builder = Builder::new(TokioExecutor::new());
-            let service = TowerToHyperService::new(connection_app(app, peer, first[0] == TLS_HELLO, redirect));
-            if first[0] == TLS_HELLO {
-                if let Ok(Ok(tls)) = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await { let _ = builder.serve_connection_with_upgrades(TokioIo::new(tls), service).await; }
+            let mut builder = Builder::new(TokioExecutor::new());
+            // Hẹn giờ phải đặt TRƯỚC header_read_timeout (hyper panic nếu có hạn mà không có timer).
+            builder.http1().timer(TokioTimer::new()).header_read_timeout(header_timeout);
+            let tls_acceptor = acceptor.filter(|_| first[0] == TLS_HELLO);
+            let service = TowerToHyperService::new(connection_app(app, peer, tls_acceptor.is_some(), redirect));
+            if let Some(acceptor) = tls_acceptor {
+                if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                    drive!(builder.serve_connection_with_upgrades(TokioIo::new(tls), service), stop);
+                }
             } else {
-                let _ = builder.serve_connection_with_upgrades(TokioIo::new(stream), service).await;
+                drive!(builder.serve_connection_with_upgrades(TokioIo::new(stream), service), stop);
             }
         });
     }
+    // Dừng êm: không nhận thêm, báo mọi kết nối đóng êm, chờ tối đa `grace` cho tới khi trả đủ chỗ.
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(grace, slots.acquire_many(max_connections as u32)).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -409,6 +456,99 @@ mod tests {
         assert_eq!(client.get(format!("http://{addr}/ping")).send().await.unwrap().text().await.unwrap(), "pong");
         let _ = stop.send(());
         server.await.unwrap().unwrap();
+    }
+
+    async fn spawn_plain(app: Router, max: usize, header: Duration, grace: Duration) -> (SocketAddr, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<(), String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_limited(listener, app, None, async move { let _ = stopped.await; }, max, header, grace));
+        (addr, stop, server)
+    }
+
+    /// Hạn đọc header chỉ áp lúc ĐỢI header: slowloris bị đóng nhanh, còn phản hồi phát luồng dài hơn hạn vẫn tới đủ.
+    #[tokio::test]
+    async fn header_timeout_closes_stalled_requests_but_not_long_streams_or_websockets() {
+        use axum::{body::Body, extract::ws::{Message as AxumMessage, WebSocketUpgrade}, routing::get};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = Router::new()
+            .route("/ping", get(|| async { "pong" }))
+            .route("/stream", get(|| async {
+                let chunks = futures_util::stream::unfold(0u8, |i| async move {
+                    if i == 6 { return None; }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Some((Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"chunk;")), i + 1))
+                });
+                Body::from_stream(chunks)
+            }))
+            .route("/ws", get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if let AxumMessage::Text(text) = message { if socket.send(AxumMessage::Text(text)).await.is_err() { break; } }
+                    }
+                })
+            }));
+        let (addr, stop, server) = spawn_plain(app, 100, Duration::from_secs(1), Duration::from_secs(5)).await;
+        // WebSocket mở trước, nằm im lâu hơn hạn header (1 giây) mà vẫn sống.
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        // Slowloris: gửi dở header rồi im.
+        let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stalled.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\nX-Dang-Do: ").await.unwrap();
+        let mut buf = [0u8; 256];
+        let closed = tokio::time::timeout(Duration::from_secs(6), stalled.read(&mut buf)).await;
+        assert!(closed.is_ok(), "header gửi dở phải bị đóng sau hạn đọc header (1 giây trong test này)");
+        // Phản hồi phát luồng 3 giây (> hạn 1 giây) vẫn tới đủ.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = client.get(format!("http://{addr}/stream")).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "chunk;".repeat(6));
+        // WebSocket vẫn sống sau khi đã im > 3 giây.
+        socket.send(tokio_tungstenite::tungstenite::Message::Text("xin chao".into())).await.unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(3), socket.next()).await.expect("WS phải còn sống").unwrap().unwrap();
+        assert_eq!(echoed.into_text().unwrap(), "xin chao");
+        assert_eq!(client.get(format!("http://{addr}/ping")).send().await.unwrap().text().await.unwrap(), "pong");
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), server).await.expect("dừng êm trong hạn").unwrap().unwrap();
+    }
+
+    /// Nhánh chỉ-HTTP (HTTPS tắt) cũng có trần kết nối như nhánh kép.
+    #[tokio::test]
+    async fn plain_http_branch_has_the_connection_cap() {
+        use tokio::io::AsyncReadExt;
+        let app = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let (addr, stop, server) = spawn_plain(app, 2, Duration::from_secs(20), Duration::from_secs(5)).await;
+        let first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(3), third.read(&mut byte)).await.expect("kết nối vượt trần phải bị đóng ngay");
+        assert!(matches!(read, Ok(0) | Err(_)));
+        drop((first, second));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut body = String::new();
+        for _ in 0..40 {
+            if let Ok(response) = client.get(format!("http://{addr}/ping")).send().await { if let Ok(text) = response.text().await { body = text; break; } }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(body, "pong");
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), server).await.unwrap().unwrap().unwrap();
+    }
+
+    /// Lệnh dừng: yêu cầu đang xử lý được chạy nốt (không bị cắt), kết nối mới không còn được nhận, và hàm trả về trong hạn chờ.
+    #[tokio::test]
+    async fn shutdown_lets_in_flight_requests_finish_and_then_returns() {
+        let app = Router::new().route("/slow", axum::routing::get(|| async { tokio::time::sleep(Duration::from_millis(1500)).await; "xong" }));
+        let (addr, stop, server) = spawn_plain(app, 100, Duration::from_secs(20), Duration::from_secs(5)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = tokio::spawn({ let client = client.clone(); async move { client.get(format!("http://{addr}/slow")).send().await.unwrap().text().await.unwrap() } });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let began = std::time::Instant::now();
+        let _ = stop.send(());
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), request).await.unwrap().unwrap(), "xong", "yêu cầu đang chạy không được bị cắt khi dừng");
+        tokio::time::timeout(Duration::from_secs(8), server).await.expect("máy chủ phải thoát trong hạn chờ").unwrap().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5), "thoát ngay khi kết nối cuối xong, không chờ hết hạn");
     }
 
     fn acceptor_ok(dir: &Path, addr: SocketAddr) -> bool { acceptor(dir, addr).is_ok() }
