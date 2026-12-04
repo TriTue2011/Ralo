@@ -66,7 +66,7 @@ function createMockDom() {
       remove() {},
       focus() {},
       blur() {},
-      click() { for (const fn of this.listeners.click || []) fn({ currentTarget: this, target: this, preventDefault() {} }); },
+      click() { for (const fn of this.listeners.click || []) fn({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} }); },
       scrollIntoView() {},
       setAttribute(k, v) { this[k] = v; },
       getAttribute(k) { return this[k] ?? null; },
@@ -439,4 +439,324 @@ test("5. Gặp 429 thì hiện thông báo giới hạn + nút tắt nhắc gi�
   const offCall = router.calls.find((c) => c.url.includes("/api/svc/disable_limit_search_phone_reminder"));
   assert.ok(offCall, "bấm nút phải gọi disable_limit_search_phone_reminder");
   assert.equal(JSON.parse(offCall.body).confirm, true);
+});
+
+test("6. phoneLookupProfile hỗ trợ khóa snake_case, lọc bizPkg rỗng và chặn URL ảnh không phải http(s)", async () => {
+  const { hook } = loadApp();
+  assert.deepEqual(
+    plain(hook.phoneLookupProfile({
+      uid: "987",
+      display_name: "Tên Snake",
+      avatar: "https://example.invalid/a.jpg",
+      cover: "https://example.invalid/c.jpg",
+      isEnterpriseAccount: true,
+    })),
+    {
+      uid: "987",
+      name: "Tên Snake",
+      avatar: "https://example.invalid/a.jpg",
+      cover: "https://example.invalid/c.jpg",
+      isBusiness: true,
+    }
+  );
+  assert.deepEqual(
+    plain(hook.phoneLookupProfile({
+      uid: "654",
+      zalo_name: "Zalo Snake",
+      bizPkg: { label: "Business", pkgId: 2 },
+    })),
+    { uid: "654", name: "Zalo Snake", avatar: "", isBusiness: true }
+  );
+  assert.deepEqual(
+    plain(hook.phoneLookupProfile({
+      uid: "321",
+      display_name: "Không Biz",
+      isEnterpriseAccount: false,
+      bizPkg: { label: null, pkgId: 0 },
+    })),
+    { uid: "321", name: "Không Biz", avatar: "" }
+  );
+
+  for (const [badAvatar, badCover] of [
+    ["javascript:alert(1)", "/local.png"],
+    ["/local.png", "javascript:alert(1)"],
+  ]) {
+    const router = makeFetchRouter([
+      ["/api/svc/get_user_by_phone", {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            uid: "777",
+            display_name: "Ảnh Không Hợp Lệ",
+            avatar: badAvatar,
+            cover: badCover,
+          },
+        },
+      }],
+    ]);
+    const { getEl } = await renderFriendsPage(router.fetchImpl);
+    const card = findIn(getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+    const input = findIn(card, (n) => n.tagName === "INPUT");
+    input.value = "0901234567";
+    findButton(card, "Tra cứu").click();
+    await flushAll();
+    const toggle = findIn(card, (n) => n.role === "button" && String(n.className || "").includes("cname"));
+    assert.ok(toggle, "phải có dòng kết quả để mở rộng");
+    toggle.click();
+    await flushAll();
+    const profileCard = findIn(card, (n) => n.id === "phone-lookup-profile");
+    assert.ok(profileCard, "phải mở thẻ hồ sơ");
+    const imgWithSrc = findIn(card, (n) => n.tagName === "IMG" && Boolean(n.src));
+    assert.equal(imgWithSrc, null, `không được render <img> có src với ${badAvatar} / ${badCover}`);
+  }
+});
+
+test("7. Kết quả tra cứu và ô SĐT giữ nguyên qua renderContactsPage/refreshPeople, chỉ xóa khi xóa input hoặc tra số khác", async () => {
+  let reqIdx = 0;
+  const router = makeFetchRouter([
+    ["/api/svc/get_user_by_phone", () => {
+      reqIdx += 1;
+      if (reqIdx === 1) {
+        return { status: 200, body: PROFILE_BODY };
+      }
+      return {
+        status: 200,
+        body: { ok: true, data: { uid: "999", display_name: "Người Khác", avatar: "" } },
+      };
+    }],
+  ]);
+  const env = await renderFriendsPage(router.fetchImpl);
+  env.hook.S.tab = "contacts";
+
+  let card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+  let input = findIn(card, (n) => n.tagName === "INPUT");
+  input.value = "0901234567";
+  findButton(card, "Tra cứu").click();
+  await flushAll();
+  assert.ok(collectText(card).includes("Bạn Mẫu"));
+
+  await env.hook.renderContactsPage();
+  await env.hook.renderContactsPage();
+  env.hook.refreshPeople();
+  env.hook.refreshPeople();
+  await flushAll();
+
+  card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+  input = findIn(card, (n) => n.tagName === "INPUT");
+  assert.equal(input.value, "0901234567", "ô nhập SĐT không được bị xóa khi render lại");
+  assert.ok(collectText(card).includes("Bạn Mẫu"), "kết quả tra cứu không được biến mất khi render lại");
+
+  // Tra số khác -> thay thế kết quả cũ
+  input.value = "0912345678";
+  findButton(card, "Tra cứu").click();
+  await flushAll();
+  assert.ok(collectText(card).includes("Người Khác"));
+  assert.equal(collectText(card).includes("Bạn Mẫu"), false);
+
+  // Người dùng xóa rỗng ô input -> xóa kết quả
+  input.value = "";
+  for (const fn of input.listeners.input || []) fn({ target: input });
+  await flushAll();
+  assert.equal(env.hook.S.phoneLookup.profile, null);
+  assert.equal(collectText(card).includes("Người Khác"), false);
+  assert.equal(findIn(card, (n) => n.id === "phone-lookup-profile"), null);
+});
+
+test("8. Bấm dòng kết quả mở thẻ hồ sơ trong trang, hỗ trợ Kết bạn (hủy/xác nhận) và Nhắn tin", async () => {
+  const router = makeFetchRouter([
+    ["/api/svc/get_user_by_phone", {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          uid: "555",
+          display_name: "Người Lạ Biz",
+          avatar: "https://example.invalid/av555.jpg",
+          cover: "https://example.invalid/cov555.jpg",
+          isEnterpriseAccount: true,
+          bizPkg: { label: "Biz", pkgId: 1 },
+        },
+      },
+    }],
+    ["/api/svc/send_friend_request", { status: 200, body: { ok: true, action: "send_friend_request", data: {} } }],
+  ]);
+  const env = await renderFriendsPage(router.fetchImpl);
+  env.hook.S.tab = "contacts";
+
+  let card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+  const input = findIn(card, (n) => n.tagName === "INPUT");
+  input.value = "0900000001";
+  findButton(card, "Tra cứu").click();
+  await flushAll();
+
+  assert.equal(findIn(card, (n) => n.id === "phone-lookup-profile"), null, "chưa bấm dòng thì chưa mở thẻ hồ sơ");
+  const rowToggle = findIn(card, (n) => n.role === "button" && String(n.className || "").includes("cname"));
+  assert.ok(rowToggle, "phải có vùng bấm mở rộng trên dòng kết quả");
+  rowToggle.click();
+  await flushAll();
+
+  assert.equal(env.hook.S.tab, "contacts", "mở thẻ hồ sơ vẫn ở nguyên trang Danh bạ");
+  let profileCard = findIn(card, (n) => n.id === "phone-lookup-profile");
+  assert.ok(profileCard, "phải hiện #phone-lookup-profile");
+
+  const coverImg = findIn(profileCard, (n) => n.tagName === "IMG" && String(n.className || "").includes("phone-profile-cover-img"));
+  assert.ok(coverImg, "phải có ảnh bìa <img>");
+  assert.equal(coverImg.src, "https://example.invalid/cov555.jpg");
+
+  const avWrap = findIn(profileCard, (n) => String(n.className || "").includes("phone-profile-av"));
+  assert.ok(avWrap, "phải có vùng ảnh đại diện lớn");
+  const avLarge = findIn(avWrap, (n) => String(n.className || "").includes("xl"));
+  assert.ok(avLarge, "ảnh đại diện phải có kích thước lớn (xl)");
+  const avImg = findIn(avLarge, (n) => n.tagName === "IMG");
+  assert.ok(avImg && avImg.src === "https://example.invalid/av555.jpg");
+
+  assert.ok(collectText(profileCard).includes("Người Lạ Biz"));
+  const bizBadge = findIn(profileCard, (n) => String(n.className || "").includes("phone-biz-badge"));
+  assert.ok(bizBadge && collectText(bizBadge).includes("Business"), "phải có nhãn Business");
+
+  assert.ok(findButton(profileCard, "Nhắn tin"), "thẻ hồ sơ phải có nút Nhắn tin");
+  const addBtn = findButton(profileCard, "Kết bạn");
+  assert.ok(addBtn, "thẻ hồ sơ phải có nút Kết bạn");
+
+  // Hủy confirm -> không gọi send_friend_request
+  env.sandbox.confirm = () => false;
+  addBtn.click();
+  await flushAll();
+  assert.equal(router.calls.filter((c) => c.url.includes("/api/svc/send_friend_request")).length, 0);
+  assert.ok(findButton(profileCard, "Kết bạn"), "khi hủy xác nhận nút vẫn là Kết bạn");
+
+  // Đồng ý confirm -> gọi send_friend_request, toast thành công, đổi thành Đã gửi lời mời và giữ qua renderContactsPage
+  env.sandbox.confirm = () => true;
+  findButton(profileCard, "Kết bạn").click();
+  await flushAll();
+  const reqCalls = router.calls.filter((c) => c.url.includes("/api/svc/send_friend_request"));
+  assert.equal(reqCalls.length, 1);
+  assert.deepEqual(JSON.parse(reqCalls[0].body), { user_id: "555" });
+  const toastEl = env.getEl("toast");
+  assert.equal(toastEl.hidden, false);
+  assert.ok(toastEl.textContent.includes("Đã gửi lời mời kết bạn"), toastEl.textContent);
+  profileCard = findIn(card, (n) => n.id === "phone-lookup-profile");
+  assert.ok(profileCard, "thẻ hồ sơ vẫn hiển thị sau khi gửi lời mời");
+  assert.ok(findButton(profileCard, "Đã gửi lời mời"), "nút phải đổi thành Đã gửi lời mời");
+
+  await env.hook.renderContactsPage();
+  await flushAll();
+  card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+  profileCard = findIn(card, (n) => n.id === "phone-lookup-profile");
+  assert.ok(profileCard, "thẻ hồ sơ vẫn mở sau renderContactsPage");
+  assert.ok(findButton(profileCard, "Đã gửi lời mời"), "trạng thái Đã gửi lời mời phải giữ sau renderContactsPage");
+
+  // Bấm Nhắn tin -> mở cuộc trò chuyện với uid và chuyển sang tab chats
+  findButton(profileCard, "Nhắn tin").click();
+  await flushAll();
+  assert.equal(env.hook.S.cur && env.hook.S.cur.id, "555");
+  assert.equal(env.hook.S.tab, "chats");
+});
+
+test("9. formatPhoneDisplay và giao diện hiển thị +84 900 000 001 cho các biến thể số VN", async () => {
+  const variants = ["0900000001", "+84900000001", "84900000001", "090 000 0001"];
+  const { hook } = loadApp();
+  for (const v of variants) {
+    assert.equal(hook.formatPhoneDisplay(v), "+84 900 000 001", `formatPhoneDisplay(${v})`);
+  }
+
+  for (const v of variants) {
+    const router = makeFetchRouter([
+      ["/api/svc/get_user_by_phone", { status: 200, body: PROFILE_BODY }],
+    ]);
+    const { getEl } = await renderFriendsPage(router.fetchImpl);
+    const card = findIn(getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+    const input = findIn(card, (n) => n.tagName === "INPUT");
+    input.value = v;
+    findButton(card, "Tra cứu").click();
+    await flushAll();
+
+    const row = findIn(card, (n) => String(n.className || "").includes("phone-lookup-row"));
+    assert.ok(row && collectText(row).includes("+84 900 000 001"), `dòng kết quả cho ${v}`);
+    const rowToggle = findIn(row, (n) => n.role === "button" && String(n.className || "").includes("cname"));
+    rowToggle.click();
+    await flushAll();
+    const profileCard = findIn(card, (n) => n.id === "phone-lookup-profile");
+    assert.ok(profileCard && collectText(profileCard).includes("+84 900 000 001"), `thẻ hồ sơ cho ${v}`);
+  }
+});
+
+test("10. Gõ số mới nhưng chưa bấm Tra cứu rồi vẽ lại không gắn nhầm SĐT mới vào hồ sơ cũ", async () => {
+  let reqIdx = 0;
+  const router = makeFetchRouter([
+    ["/api/svc/get_user_by_phone", () => {
+      reqIdx += 1;
+      if (reqIdx === 1) {
+        return { status: 200, body: PROFILE_BODY };
+      }
+      return {
+        status: 200,
+        body: { ok: true, data: { uid: "999", display_name: "Chủ Số Mới", avatar: "" } },
+      };
+    }],
+  ]);
+  const env = await renderFriendsPage(router.fetchImpl);
+  env.hook.S.tab = "contacts";
+
+  let card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+  let input = findIn(card, (n) => n.tagName === "INPUT");
+  input.value = "0901234567";
+  findButton(card, "Tra cứu").click();
+  await flushAll();
+
+  const rowToggle = findIn(card, (n) => n.role === "button" && String(n.className || "").includes("cname"));
+  assert.ok(rowToggle, "phải có vùng bấm mở rộng trên dòng kết quả");
+  rowToggle.click();
+  await flushAll();
+
+  let row = findIn(card, (n) => String(n.className || "").includes("phone-lookup-row"));
+  let profileCard = findIn(card, (n) => n.id === "phone-lookup-profile");
+  assert.ok(row && collectText(row).includes("+84 901 234 567"));
+  assert.ok(profileCard && collectText(profileCard).includes("+84 901 234 567"));
+
+  // Gõ số mới nhưng chưa bấm Tra cứu
+  input.value = "0900000001";
+  for (const fn of input.listeners.input || []) fn({ target: input });
+
+  // Vẽ lại trang danh bạ trước khi tra số mới
+  env.hook.refreshPeople();
+  await env.hook.renderContactsPage();
+  await flushAll();
+
+  card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+  input = findIn(card, (n) => n.tagName === "INPUT");
+  row = findIn(card, (n) => String(n.className || "").includes("phone-lookup-row"));
+  profileCard = findIn(card, (n) => n.id === "phone-lookup-profile");
+
+  assert.equal(input.value, "0900000001", "ô nhập SĐT phải giữ số đang gõ");
+  assert.equal(router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone")).length, 1, "chưa bấm Tra cứu thì không gọi mạng lại");
+  assert.equal(env.hook.S.phoneLookup.phone, "0900000001");
+  assert.equal(env.hook.S.phoneLookup.resultPhone, "0901234567");
+  assert.ok(row && collectText(row).includes("Bạn Mẫu"));
+  assert.ok(collectText(row).includes("+84 901 234 567"));
+  assert.equal(collectText(row).includes("+84 900 000 001"), false, "dòng kết quả cũ không được hiện SĐT mới");
+  assert.ok(profileCard && collectText(profileCard).includes("Bạn Mẫu"));
+  assert.ok(collectText(profileCard).includes("+84 901 234 567"));
+  assert.equal(collectText(profileCard).includes("+84 900 000 001"), false, "thẻ hồ sơ cũ không được hiện SĐT mới");
+
+  // Bấm Tra cứu cho số mới
+  findButton(card, "Tra cứu").click();
+  await flushAll();
+
+  const phoneCalls = router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone"));
+  assert.equal(phoneCalls.length, 2);
+  assert.equal(JSON.parse(phoneCalls[1].body).phone, "0900000001");
+  assert.equal(env.hook.S.phoneLookup.resultPhone, "0900000001");
+  assert.ok(collectText(card).includes("Chủ Số Mới"));
+  assert.ok(collectText(card).includes("+84 900 000 001"));
+  assert.equal(collectText(card).includes("+84 901 234 567"), false);
+
+  // Xóa rỗng ô nhập -> xóa cả phone và resultPhone
+  input = findIn(card, (n) => n.tagName === "INPUT");
+  input.value = "";
+  for (const fn of input.listeners.input || []) fn({ target: input });
+  await flushAll();
+  assert.equal(env.hook.S.phoneLookup.phone, "");
+  assert.equal(env.hook.S.phoneLookup.resultPhone, "");
 });

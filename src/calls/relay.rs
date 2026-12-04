@@ -43,14 +43,24 @@ pub fn object(value:&Value)->Option<Value> {
 }
 pub fn layers(root:&Value)->Vec<Value> {
     let mut out=vec![root.clone()];
-    for holder in ["params","data","zrtc_config","extendData","callSetting"] {
+    for holder in ["params","data","zrtc_config","zrtcConfig","extendData","callSetting"] {
         if let Some(value)=object(&root[holder]){out.push(value);}
     }
-    for holder in ["params","zrtc_config","extendData","callSetting"] {
-        if let Some(value)=object(&root["data"]).and_then(|v|object(&v[holder])){out.push(value);}
+    if let Some(data)=object(&root["data"]) {
+        for holder in ["params","zrtc_config","zrtcConfig","extendData","callSetting"] {
+            if let Some(value)=object(&data[holder]){out.push(value);}
+        }
     }
-    if let Some(value)=object(&root["params"]).and_then(|v|object(&v["extendData"])) {out.push(value);}
-    if let Some(value)=object(&root["data"]).and_then(|v|object(&v["params"])).and_then(|v|object(&v["extendData"])) {out.push(value);}
+    if let Some(params)=object(&root["params"]) {
+        for holder in ["extendData","callSetting","zrtc_config","zrtcConfig"] {
+            if let Some(value)=object(&params[holder]){out.push(value);}
+        }
+    }
+    if let Some(data_params)=object(&root["data"]).and_then(|v|object(&v["params"])) {
+        for holder in ["extendData","callSetting","zrtc_config","zrtcConfig"] {
+            if let Some(value)=object(&data_params[holder]){out.push(value);}
+        }
+    }
     out
 }
 pub fn text(value:&Value)->String {crate::zalo::cursor::text(value)}
@@ -103,9 +113,47 @@ fn decode(raw:&str)->Option<Vec<u8>> {
 pub fn key_from_session(session:&str)->Option<Vec<u8>> {
     if session.is_ascii()&&session.len()>=30 {Some(session.as_bytes()[..30].to_vec())}else{None}
 }
+fn decode_key_material(raw:&str)->Option<Vec<u8>> {
+    decode(raw).filter(|v|v.len()==30).or_else(|| if raw.len()==30 {Some(raw.as_bytes().to_vec())} else {None})
+}
+fn find_explicit_key(value:&Value, depth:usize)->Option<Vec<u8>> {
+    if depth>6 {return None;}
+    match value {
+        Value::String(s)=>{
+            let trimmed=s.trim();
+            if trimmed.starts_with('{')||trimmed.starts_with('[') {
+                serde_json::from_str::<Value>(trimmed).ok().and_then(|parsed|find_explicit_key(&parsed,depth+1))
+            }else{None}
+        }
+        Value::Array(items)=>items.iter().take(32).find_map(|item|find_explicit_key(item,depth+1)),
+        Value::Object(map)=>{
+            for k in ["srtpKey","srtp_key","masterKey","encKey"] {
+                if let Some(key)=map.get(k).and_then(Value::as_str).and_then(decode_key_material) {return Some(key);}
+            }
+            for holder in ["enc","srtp","encryption"] {
+                if let Some(sub)=map.get(holder).and_then(object) {
+                    for k in ["key","srtpKey","srtp_key"] {
+                        if let Some(key)=sub.get(k).and_then(Value::as_str).and_then(decode_key_material) {return Some(key);}
+                    }
+                }
+            }
+            for v in map.values() {
+                let recurse=match v {
+                    Value::Object(_)|Value::Array(_)=>true,
+                    Value::String(s)=>{let t=s.trim();t.starts_with('{')||t.starts_with('[')}
+                    _=>false,
+                };
+                if recurse {
+                    if let Some(key)=find_explicit_key(v,depth+1) {return Some(key);}
+                }
+            }
+            None
+        }
+        _=>None,
+    }
+}
 fn explicit_key(ls:&[Value])->Option<Vec<u8>> {
-    let raw=get(ls,&["srtpKey","srtp_key"]);let raw=raw.as_str()?;
-    decode(raw).filter(|v|v.len()==30)
+    ls.iter().find_map(|v|find_explicit_key(v,0))
 }
 pub fn has_explicit_key(ls:&[Value])->bool {explicit_key(ls).is_some()}
 pub fn srtp_mode(ls:&[Value])->Option<i64> {
@@ -113,9 +161,9 @@ pub fn srtp_mode(ls:&[Value])->Option<i64> {
     val.as_i64().or_else(||val.as_str().and_then(|s|s.trim().parse::<i64>().ok()))
 }
 pub fn allocation(value:&Value)->Option<RelayInfo> {
-    let ls=layers(value);let mut relays=relay_list(&get(&ls,&["servers"]));
-    let rtp_val=get(&ls,&["rtpAddress","rtpIP"]);
-    let rtcp_val=get(&ls,&["rtcpAddress","rtcpIP"]);
+    let ls=layers(value);let mut relays=relay_list(&get(&ls,&["servers","serverAddr"]));
+    let rtp_val=get(&ls,&["rtpAddress","rtpIP","rtpServer"]);
+    let rtcp_val=get(&ls,&["rtcpAddress","rtcpIP","rtcpServer"]);
     let rtcp_missing=rtcp_val.is_null()||rtcp_val.as_str().is_some_and(|s|s.trim().is_empty());
     let direct=match (address(&rtp_val),rtcp_missing) {
         (Some(rtp),true)=>Some(RelayEndpoint {rtp_address:rtp.clone(),rtcp_address:rtp}),
@@ -622,5 +670,81 @@ mod tests {
             ),
             Ok(SUPPORTED_CODEC_JSON.to_string())
         );
+    }
+
+    #[test]
+    fn zrtc_config_and_params_call_setting_srtp_mode_zero_disable_srtp_key() {
+        let tok_alloc = URL_SAFE_NO_PAD.encode([21u8; 115]);
+        let tok_offer = URL_SAFE_NO_PAD.encode([33u8; 115]);
+        let alloc = allocation(&json!({"rtpAddress": "8.8.8.8:4200", "sessId": tok_alloc})).unwrap();
+
+        let zrtc_zero = json!({
+            "rtpAddress": "9.9.9.9:4200",
+            "session": tok_offer,
+            "zrtcConfig": json!({"srtpMode": 0}).to_string(),
+        });
+        assert!(incoming(&zrtc_zero, &alloc).srtp_key.is_none());
+
+        let nested_call_setting_zero = json!({
+            "rtpAddress": "9.9.9.9:4200",
+            "session": tok_offer,
+            "params": {"callSetting": {"srtpMode": 0}},
+        });
+        assert!(incoming(&nested_call_setting_zero, &alloc).srtp_key.is_none());
+    }
+
+    #[test]
+    fn incoming_extracts_nested_and_raw_explicit_srtp_keys() {
+        let tok_alloc = URL_SAFE_NO_PAD.encode([21u8; 115]);
+        let tok_offer = URL_SAFE_NO_PAD.encode([33u8; 115]);
+        let alloc = allocation(&json!({"rtpAddress": "8.8.8.8:4200", "sessId": tok_alloc})).unwrap();
+        let raw_key = "ExplicitMasterKey16Salt14Bytes";
+        let b64_key = STANDARD.encode(raw_key.as_bytes());
+
+        let offers = [
+            json!({"rtpAddress": "9.9.9.9:4200", "session": tok_offer, "masterKey": b64_key}),
+            json!({"rtpAddress": "9.9.9.9:4200", "session": tok_offer, "encKey": b64_key}),
+            json!({"rtpAddress": "9.9.9.9:4200", "session": tok_offer, "enc": {"key": b64_key}}),
+            json!({"rtpAddress": "9.9.9.9:4200", "session": tok_offer, "srtp": {"key": b64_key}}),
+            json!({"rtpAddress": "9.9.9.9:4200", "session": tok_offer, "encryption": {"key": b64_key}}),
+            json!({"rtpAddress": "9.9.9.9:4200", "session": tok_offer, "zrtcConfig": json!({"srtpKey": b64_key}).to_string()}),
+            json!({"rtpAddress": "9.9.9.9:4200", "session": tok_offer, "zrtcConfig": {"srtpKey": raw_key}}),
+        ];
+        for offer in offers {
+            assert!(has_explicit_key(&layers(&offer)));
+            let relay = incoming(&offer, &alloc);
+            assert_eq!(relay.srtp_key.as_deref(), Some(raw_key.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn incoming_accepts_server_addr_and_rtp_server_without_falling_back_to_allocated() {
+        let tok_alloc = URL_SAFE_NO_PAD.encode([21u8; 115]);
+        let tok_offer = URL_SAFE_NO_PAD.encode([33u8; 115]);
+        let alloc = allocation(&json!({"rtpAddress": "8.8.8.8:4200", "sessId": tok_alloc})).unwrap();
+
+        let offer_server_addr = json!({
+            "serverAddr": [{"rtp": "9.9.9.9:4200", "rtcp": "9.9.9.9:4201"}],
+            "session": tok_offer,
+            "extendData": {"srtpMode": 1},
+        });
+        let ev_sa = incoming(&offer_server_addr, &alloc);
+        assert_eq!(ev_sa.rtp_address, "9.9.9.9:4200");
+        assert_eq!(ev_sa.rtcp_address, "9.9.9.9:4201");
+        assert_eq!(ev_sa.session_id, tok_offer);
+        assert_eq!(ev_sa.srtp_key, key_from_session(&tok_offer));
+        assert_ne!(ev_sa.srtp_key, key_from_session(&tok_alloc));
+
+        let offer_rtp_server = json!({
+            "rtpServer": "1.1.1.1:5200",
+            "rtcpServer": "1.1.1.1:5201",
+            "session": tok_offer,
+            "extendData": {"srtpMode": 1},
+        });
+        let ev_rs = incoming(&offer_rtp_server, &alloc);
+        assert_eq!(ev_rs.rtp_address, "1.1.1.1:5200");
+        assert_eq!(ev_rs.rtcp_address, "1.1.1.1:5201");
+        assert_eq!(ev_rs.session_id, tok_offer);
+        assert_eq!(ev_rs.srtp_key, key_from_session(&tok_offer));
     }
 }

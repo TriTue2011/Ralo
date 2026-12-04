@@ -131,7 +131,8 @@ pub(crate) async fn request_empty_aes(
     chat.decode(status, payload)
 }
 
-/// Gọi dịch vụ Cloud bằng khoá riêng (enk của viewer key): mã hoá `params` và giải mã trả lời
+/// Gọi dịch vụ Cloud bằng khoá riêng (enk của viewer key) theo định dạng PC `98yS`
+/// (IV 16 byte ngẫu nhiên gắn đầu bản mã AES-CBC-PKCS7): mã hoá `params` và giải mã trả lời
 /// bằng `raw_key`; `headers` mang viewer key như PC (`cloud-viewer-key` / `zfamily-viewer-key`).
 /// `params = None` ⇒ không gửi `params` (PC gọi các lệnh đọc Cloud chỉ với zpw_ver/zpw_type).
 pub(crate) async fn request_with_key(
@@ -150,13 +151,13 @@ pub(crate) async fn request_with_key(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| chat.session.encryption_key());
     let encoded = params
-        .map(|p| crypto::encrypt_json_with_key(key, p))
+        .map(|p| crypto::encrypt_cloud_with_key(key, p))
         .transpose()?;
     let (status, payload) = send_wire(chat, method, url, encoded, headers).await?;
     if status != reqwest::StatusCode::OK {
         return Err(Error::Status(status.as_u16()));
     }
-    Ok(crypto::decrypt_postlogin_with_key(&payload, key)?)
+    Ok(crypto::decrypt_cloud_with_key(&payload, key)?)
 }
 
 // urllib.urlencode renders booleans as Python's True/False.

@@ -2385,11 +2385,26 @@ impl CallService {
                                 // Từng relay: chỉ số:họ:đã-join(j/-):init gửi/type02 nhận/tổng nhận — để biết điện thoại có gửi tới relay nào không (30/11: 3 cuộc rx=0).
                                 // Mỗi relay một mục NGẮN «rN=<họ 4|6><j|-><init>/<type02>/<nhận>» — chuỗi gộp dài bị sanitize_bare_value che thành <an> (đo 30/11 cuộc 724406693).
                                 let relay_detail = relay_detail(&counters);
+                                let srtp_diag = counters["srtp_fail_reason"]
+                                    .as_str()
+                                    .filter(|r| !r.is_empty() && *r != "-")
+                                    .map(|reason| {
+                                        format!(
+                                            " srtp_fail_reason={reason} srtp_fail_len={} srtp_fail_b0={} srtp_fail_pt={} srtp_fail_hdr={} srtp_fail_tag32={} srtp_fail_plain_opus={}",
+                                            cnt("srtp_fail_len"),
+                                            cnt("srtp_fail_b0"),
+                                            cnt("srtp_fail_pt"),
+                                            cnt("srtp_fail_hdr"),
+                                            counters["srtp_fail_tag32"].as_bool().unwrap_or(false),
+                                            counters["srtp_fail_plain_opus"].as_bool().unwrap_or(false),
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 service.trace.note(
                                     call_id,
                                     "dead_media",
                                     &format!(
-                                        "direction=in reason=dead_media rx_total={} rtp_rx={} rtp_tx={} rtp_rx_dropped={} rtp_rx_ssrc_mismatch={} rtp_rx_srtp_fail={} rtcp_rx={} rtcp_tx={} video_rx={} video_bad={} type02_rx={} ping_reply_rx={} unknown_rx={} setup_init_tx={} alt_join_tx={} relay_selected_idx={} relay_switched={} send_errors={} recv_errors={} {relay_detail} {startup_detail}",
+                                        "direction=in reason=dead_media rx_total={} rtp_rx={} rtp_tx={} rtp_rx_dropped={} rtp_rx_ssrc_mismatch={} rtp_rx_srtp_fail={} rtcp_rx={} rtcp_tx={} video_rx={} video_bad={} type02_rx={} ping_reply_rx={} unknown_rx={} setup_init_tx={} alt_join_tx={} relay_selected_idx={} relay_switched={} send_errors={} recv_errors={} {relay_detail} {startup_detail}{srtp_diag}",
                                         cnt("rx_total"),
                                         cnt("rtp_rx"),
                                         cnt("rtp_tx"),

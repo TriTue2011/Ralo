@@ -216,6 +216,7 @@ function addCapped(set, val, max) { set.delete(val); set.add(val); while (set.si
 const CAP_STICKERS = 2000, CAP_SPRITE_META = 500, CAP_STICKER_KEYS = 2000, CAP_MSG_FLAGS = 5000, CAP_PEOPLE = 5000, CAP_WATCH_THREADS = 20, CAP_WATCH_MSGS = 50;
 const MAX_VOICE_REC_MS = 10 * 60 * 1000;      // ghi âm tin thoại tự dừng + gửi sau 10 phút (khối ghi nằm trong RAM)
 // ---- trạng thái ----------------------------------------------------------
+const emptyPhoneLookup = () => ({ phone: "", resultPhone: "", loading: false, error: "", retryAfter: 0, notFound: false, profile: null, raw: null, expanded: false, reqSent: false, reqBusy: false, showRaw: false, seq: 0 });
 const S = {
   tab: "chats", status: null, uid: "", q: "",
   friends: [], groups: [], contactsErr: "", contactsMeta: null,
@@ -237,6 +238,7 @@ const S = {
   quickMsgs: null, quickMsgsUid: "", quickMsgsErr: "", qmIdx: 0,
   desktop: "", desktopDevs: null,
   send2meId: "", unpinnedLocal: new Set(), syncingCloud: false,
+  phoneLookup: emptyPhoneLookup(),
 };
 const isMacDesktop = () => S.desktop === "macos";
 const WEB_CALL_TOOLTIP = "Gọi điện cần đăng nhập kiểu PC";
@@ -8914,14 +8916,53 @@ function contactMenu(anchor, r) {
 // GET /api/friend/profile/get (cmd 11420) qua /api/svc/get_user_by_phone. Máy chủ trả 429
 // tim_kiem_sdt_bi_gioi_han khi Zalo báo lỗi giới hạn 312/313; expireTs trong thân lỗi chưa kiểm
 // được hình dạng thật nên máy chủ hẹn lại 60 giây theo quy ước RateLimited(60) ở contacts.rs.
+function httpUrl(u) {
+  const s = String(u || "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+function formatPhoneDisplay(phone) {
+  const raw = String(phone || "").trim();
+  if (!raw) return "";
+  const cleaned = raw.replace(/[\s.\-()]/g, "");
+  let rest = "";
+  if (/^\+84/.test(cleaned)) rest = cleaned.slice(3).replace(/\D/g, "");
+  else if (/^84\d{9,}$/.test(cleaned)) rest = cleaned.slice(2).replace(/\D/g, "");
+  else if (/^0\d{8,}$/.test(cleaned)) rest = cleaned.slice(1).replace(/\D/g, "");
+  else if (/^\d{9}$/.test(cleaned)) rest = cleaned;
+  else return raw;
+  if (rest.startsWith("0") && rest.length >= 10) rest = rest.slice(1);
+  if (/^\d{9}$/.test(rest)) return "+84 " + rest.slice(0, 3) + " " + rest.slice(3, 6) + " " + rest.slice(6, 9);
+  return "+84 " + rest.replace(/(\d{3})(?=\d)/g, "$1 ").trim();
+}
+function isBizProfile(data) {
+  if (!data || typeof data !== "object") return false;
+  const ent = data.isEnterpriseAccount !== undefined ? data.isEnterpriseAccount : data.is_enterprise_account;
+  if (ent === true || ent === 1 || ent === "1" || String(ent).toLowerCase() === "true") return true;
+  const pkg = data.bizPkg !== undefined ? data.bizPkg : data.biz_pkg;
+  if (!pkg) return false;
+  if (typeof pkg === "number") return pkg > 0;
+  if (typeof pkg === "boolean") return pkg;
+  if (typeof pkg === "string") { const s = pkg.trim().toLowerCase(); return !!s && s !== "0" && s !== "false"; }
+  if (typeof pkg === "object" && !Array.isArray(pkg)) {
+    if (Number(pkg.pkgId || pkg.pkg_id || pkg.id || 0) > 0) return true;
+    if (typeof pkg.label === "string" && pkg.label.trim() !== "") return true;
+    if (pkg.isEnterprise || pkg.isBiz || pkg.active) return true;
+  }
+  return false;
+}
 function phoneLookupProfile(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const pick = (keys) => { for (const k of keys) { const v = data[k]; if (typeof v === "string" && v.trim() !== "") return v.trim(); if (typeof v === "number") return String(v); } return ""; };
   const uid = pick(["userId", "uid", "user_id", "id"]);
-  const name = pick(["displayName", "zaloName", "username", "name"]);
-  const avatar = pick(["avatar", "avatarUrl", "bgavatar"]);
+  const name = pick(["displayName", "display_name", "zaloName", "zalo_name", "dName", "username", "name"]);
+  const avatar = pick(["avatar", "avatarUrl", "avatar_url", "bgavatar"]);
+  const cover = pick(["cover", "coverUrl", "cover_url", "bgCover", "bg_cover"]);
+  const biz = isBizProfile(data);
   if (!uid && !name) return null;
-  return { uid, name, avatar };
+  const out = { uid, name, avatar };
+  if (cover) out.cover = cover;
+  if (biz) out.isBusiness = true;
+  return out;
 }
 async function lookupPhoneByNumber(phone) {
   const raw = String(phone || "").trim().replace(/[\s.\-()]/g, "");
@@ -8931,42 +8972,185 @@ async function lookupPhoneByNumber(phone) {
   const data = r.data !== undefined ? r.data : r;
   return { ok: true, profile: phoneLookupProfile(data), raw: data };
 }
+let phoneLookupResultEl = null;
+function phoneLookupUserRow(p, friend) {
+  if (friend) return friend;
+  const conv = p && p.uid ? S.conv["user|" + p.uid] : null;
+  if (conv) {
+    const row = convRow(conv);
+    if (!isRealName(row.name, p.uid) && p.name) row.name = p.name;
+    if (!row.avatar && httpUrl(p.avatar)) row.avatar = httpUrl(p.avatar);
+    return row;
+  }
+  return {
+    id: (p && p.uid) || "",
+    type: "user",
+    name: (p && p.name) || "",
+    avatar: httpUrl(p && p.avatar),
+    stranger: true,
+  };
+}
+async function phoneLookupSendFriendRequest(p, fallbackResult) {
+  if (!p || !p.uid) { toast("Thiếu UID để gửi lời mời kết bạn.", 4000); return; }
+  const st = S.phoneLookup;
+  if (st.reqBusy || st.reqSent) return;
+  const who = p.name ? (p.name + " (" + p.uid + ")") : p.uid;
+  if (!(await uiConfirm("Gửi lời mời kết bạn tới " + who + "?"))) return;
+  st.reqBusy = true;
+  renderPhoneLookupResult(phoneLookupResultEl || fallbackResult);
+  try {
+    const d = await api("/api/svc/send_friend_request", "POST", { user_id: p.uid });
+    if (d && !d.error) {
+      st.reqSent = true;
+      toast("Đã gửi lời mời kết bạn tới " + (p.name || "Người dùng Zalo") + ".");
+    } else {
+      toast("Không gửi được lời mời kết bạn: " + ((d && (d.detail || d.error)) || "lỗi không xác định"), 4500);
+    }
+  } catch (e) {
+    toast("Không gửi được lời mời kết bạn: " + ((e && e.message) || e), 4500);
+  } finally {
+    st.reqBusy = false;
+    renderPhoneLookupResult(phoneLookupResultEl || fallbackResult);
+  }
+}
+function phoneLookupAddBtn(p, st, result, cls) {
+  let label = "Kết bạn";
+  if (st.reqSent) label = "Đã gửi lời mời";
+  else if (st.reqBusy) label = "Đang gửi…";
+  return h("button", {
+    class: cls,
+    type: "button",
+    disabled: st.reqBusy || st.reqSent || !p.uid,
+    onclick: (e) => { e.stopPropagation(); phoneLookupSendFriendRequest(p, result); },
+  }, label);
+}
+function renderPhoneLookupResult(result) {
+  if (!result) return;
+  const st = S.phoneLookup;
+  if (st.loading) {
+    put(result, h("p", { style: "color:var(--muted);margin:0" }, "Đang tra cứu…"));
+    return;
+  }
+  if (st.error === "tim_kiem_sdt_bi_gioi_han") {
+    const retry = st.retryAfter ? " Thử lại sau khoảng " + Math.ceil(st.retryAfter / 60) + " phút." : " Thử lại sau ít phút.";
+    const offBtn = h("button", { class: "btn sm", type: "button", onclick: async () => {
+      if (!(await uiConfirm("Tắt thông báo nhắc giới hạn tìm kiếm số điện thoại? Chỉ tắt thông báo nhắc, giới hạn của Zalo vẫn còn."))) return;
+      const d = await api("/api/svc/disable_limit_search_phone_reminder", "POST", { confirm: true });
+      toast(d && d.error ? "Không tắt được nhắc giới hạn: " + d.error : "Đã tắt thông báo nhắc giới hạn tìm kiếm.");
+    } }, "Tắt nhắc giới hạn tìm kiếm");
+    put(result, h("p", { class: "notice bad", style: "margin:0 0 .5rem" }, "Đã vượt giới hạn tra cứu theo số điện thoại (Zalo giới hạn 312/313)." + retry + " Chỉ tắt được thông báo nhắc, không tắt được giới hạn."), offBtn);
+    return;
+  }
+  if (st.error) {
+    put(result, h("p", { class: "notice bad", style: "margin:0" }, st.error));
+    return;
+  }
+  if (st.notFound) {
+    put(result, h("p", { style: "color:var(--muted);margin:0" }, "Không tìm thấy tài khoản nào cho số này."));
+    return;
+  }
+  if (!st.profile) {
+    result.replaceChildren();
+    return;
+  }
+  const p = st.profile;
+  const friend = p.uid ? S.friends.find((f) => String(f.id) === p.uid) : null;
+  const fmtPhone = formatPhoneDisplay(st.resultPhone);
+  const avSrc = httpUrl(p.avatar);
+  const covSrc = httpUrl(p.cover);
+  const avUser = { id: p.uid, name: p.name || "Người dùng Zalo", avatar: avSrc, type: "user" };
+  const rowActionBtn = friend
+    ? h("button", { class: "btn sm primary", type: "button", onclick: (e) => { e.stopPropagation(); openThread(friend); } }, "Nhắn tin")
+    : phoneLookupAddBtn(p, st, result, "btn sm primary");
+  const toggleProfile = () => {
+    S.phoneLookup.expanded = !S.phoneLookup.expanded;
+    renderPhoneLookupResult(phoneLookupResultEl || result);
+  };
+  const row = h("div", { class: "crow phone-lookup-row" },
+    avatar(avUser),
+    h("div", { class: "cname", role: "button", tabindex: "0", "aria-expanded": st.expanded ? "true" : "false", onclick: toggleProfile, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleProfile(); } } },
+      h("div", { class: "phone-lookup-name" }, p.name || "Người dùng Zalo", p.isBusiness ? h("span", { class: "phone-biz-badge" }, "Business") : null),
+      fmtPhone ? h("div", { class: "cmeta phone-lookup-sub" }, fmtPhone) : (p.uid ? h("div", { class: "cmeta mono" }, p.uid) : null)),
+    rowActionBtn);
+  const profileCard = st.expanded ? h("div", { class: "phone-profile-card", id: "phone-lookup-profile" },
+    h("div", { class: "phone-profile-cover" },
+      covSrc ? h("img", { class: "phone-profile-cover-img", src: covSrc, alt: "" }) : null),
+    h("div", { class: "phone-profile-body" },
+      h("div", { class: "phone-profile-av" }, avatar(avUser, "xl")),
+      h("div", { class: "phone-profile-name-row" },
+        h("div", { class: "phone-profile-name" }, p.name || "Người dùng Zalo"),
+        p.isBusiness ? h("span", { class: "phone-biz-badge" }, "Business") : null),
+      fmtPhone ? h("div", { class: "phone-profile-meta" }, fmtPhone) : null,
+      h("div", { class: "phone-profile-actions" },
+        h("button", { class: "btn sm primary", type: "button", disabled: !p.uid && !friend, onclick: () => openThread(phoneLookupUserRow(p, friend)) }, "Nhắn tin"),
+        !friend ? phoneLookupAddBtn(p, st, result, "btn sm") : null))) : null;
+  const foot = h("div", { class: "phone-lookup-foot" },
+    p.uid ? h("span", { class: "mono phone-lookup-uid" }, p.uid) : null,
+    p.uid ? h("button", { class: "btn sm", type: "button", onclick: () => copyText(p.uid, "UID") }, "Sao chép UID") : null,
+    h("button", { class: "btn sm", type: "button", onclick: () => { S.phoneLookup.showRaw = !S.phoneLookup.showRaw; renderPhoneLookupResult(phoneLookupResultEl || result); } }, st.showRaw ? "Ẩn dữ liệu gốc" : "Xem dữ liệu gốc"));
+  const pre = h("pre", { class: "out", hidden: !st.showRaw }, JSON.stringify(st.raw, null, 2));
+  put(result, row, profileCard, foot, pre);
+}
 function renderPhoneLookupCard() {
-  const result = h("div", { style: "margin-top:.5rem" });
-  const input = h("input", { type: "tel", placeholder: "Số điện thoại, ví dụ 09xx xxx xxx", "aria-label": "Số điện thoại cần tra cứu", autocomplete: "off", onkeydown: (e) => { if (e.key === "Enter") go(); } });
+  const st = S.phoneLookup;
+  const result = h("div", { id: "phone-lookup-result", style: "margin-top:.5rem" });
+  phoneLookupResultEl = result;
+  const input = h("input", {
+    id: "phone-lookup-input",
+    type: "tel",
+    value: st.phone || "",
+    placeholder: "Số điện thoại, ví dụ 09xx xxx xxx",
+    "aria-label": "Số điện thoại cần tra cứu",
+    autocomplete: "off",
+    oninput: (e) => {
+      S.phoneLookup.phone = e.target.value;
+      if (!String(S.phoneLookup.phone || "").trim()) {
+        const seq = (S.phoneLookup.seq || 0) + 1;
+        S.phoneLookup = Object.assign(emptyPhoneLookup(), { seq });
+        renderPhoneLookupResult(phoneLookupResultEl || result);
+      }
+    },
+    onkeydown: (e) => { if (e.key === "Enter") go(); },
+  });
+  input.value = st.phone || "";
   const go = async () => {
     const phone = String(input.value || "").trim();
-    if (!phone) { result.replaceChildren(h("p", { class: "notice bad", style: "margin:0" }, "Nhập số điện thoại cần tra cứu.")); return; }
-    result.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Đang tra cứu…"));
-    let r;
-    try { r = await lookupPhoneByNumber(phone); }
-    catch (e) { result.replaceChildren(h("p", { class: "notice bad", style: "margin:0" }, "Không tra cứu được: " + ((e && e.message) || e))); return; }
-    if (!r.ok && r.error === "tim_kiem_sdt_bi_gioi_han") {
-      const retry = r.retryAfter ? " Thử lại sau khoảng " + Math.ceil(r.retryAfter / 60) + " phút." : " Thử lại sau ít phút.";
-      const offBtn = h("button", { class: "btn sm", type: "button", onclick: async () => {
-        if (!(await uiConfirm("Tắt thông báo nhắc giới hạn tìm kiếm số điện thoại? Chỉ tắt thông báo nhắc, giới hạn của Zalo vẫn còn."))) return;
-        const d = await api("/api/svc/disable_limit_search_phone_reminder", "POST", { confirm: true });
-        toast(d && d.error ? "Không tắt được nhắc giới hạn: " + d.error : "Đã tắt thông báo nhắc giới hạn tìm kiếm.");
-      } }, "Tắt nhắc giới hạn tìm kiếm");
-      result.replaceChildren(h("p", { class: "notice bad", style: "margin:0 0 .5rem" }, "Đã vượt giới hạn tra cứu theo số điện thoại (Zalo giới hạn 312/313)." + retry + " Chỉ tắt được thông báo nhắc, không tắt được giới hạn."), offBtn);
+    const seq = (S.phoneLookup.seq || 0) + 1;
+    if (!phone) {
+      S.phoneLookup = Object.assign(emptyPhoneLookup(), { seq, error: "Nhập số điện thoại cần tra cứu." });
+      renderPhoneLookupResult(phoneLookupResultEl || result);
       return;
     }
-    if (!r.ok) { result.replaceChildren(h("p", { class: "notice bad", style: "margin:0" }, "Không tra cứu được: " + r.error)); return; }
-    if (!r.profile) { result.replaceChildren(h("p", { style: "color:var(--muted);margin:0" }, "Không tìm thấy tài khoản nào cho số này.")); return; }
-    const p = r.profile;
-    const pre = h("pre", { class: "out", hidden: true }, JSON.stringify(r.raw, null, 2));
-    const friend = p.uid ? S.friends.find((f) => String(f.id) === p.uid) : null;
-    const btnList = [];
-    if (friend) btnList.push(h("button", { class: "btn sm primary", type: "button", onclick: () => openThread(friend) }, "Nhắn tin"));
-    if (p.uid) btnList.push(h("button", { class: "btn sm", type: "button", onclick: () => copyText(p.uid, "UID") }, "Sao chép UID"));
-    btnList.push(h("button", { class: "btn sm", type: "button", onclick: () => { pre.hidden = !pre.hidden; } }, "Xem dữ liệu gốc"));
-    const btns = h("div", { style: "display:flex;gap:.5rem;margin-top:.5rem;flex-wrap:wrap" }, ...btnList);
-    result.replaceChildren(
-      h("div", { class: "crow" },
-        p.avatar ? h("img", { src: p.avatar, alt: "", style: "width:2.5rem;height:2.5rem;border-radius:50%;object-fit:cover" }) : null,
-        h("div", { class: "cname" }, p.name || "Người dùng Zalo", h("div", { class: "mono", style: "color:var(--muted);font-weight:400" }, p.uid || ""))),
-      btns, pre);
+    S.phoneLookup = Object.assign(emptyPhoneLookup(), { phone, loading: true, seq });
+    renderPhoneLookupResult(phoneLookupResultEl || result);
+    let r;
+    try { r = await lookupPhoneByNumber(phone); }
+    catch (e) {
+      if (S.phoneLookup.seq !== seq) return;
+      S.phoneLookup = Object.assign(emptyPhoneLookup(), { phone: S.phoneLookup.phone, seq, error: "Không tra cứu được: " + ((e && e.message) || e) });
+      renderPhoneLookupResult(phoneLookupResultEl || result);
+      return;
+    }
+    if (S.phoneLookup.seq !== seq) return;
+    if (!r.ok && r.error === "tim_kiem_sdt_bi_gioi_han") {
+      S.phoneLookup = Object.assign(emptyPhoneLookup(), { phone: S.phoneLookup.phone, seq, error: "tim_kiem_sdt_bi_gioi_han", retryAfter: r.retryAfter || 0 });
+      renderPhoneLookupResult(phoneLookupResultEl || result);
+      return;
+    }
+    if (!r.ok) {
+      S.phoneLookup = Object.assign(emptyPhoneLookup(), { phone: S.phoneLookup.phone, seq, error: "Không tra cứu được: " + r.error });
+      renderPhoneLookupResult(phoneLookupResultEl || result);
+      return;
+    }
+    if (!r.profile) {
+      S.phoneLookup = Object.assign(emptyPhoneLookup(), { phone: S.phoneLookup.phone, seq, notFound: true });
+      renderPhoneLookupResult(phoneLookupResultEl || result);
+      return;
+    }
+    S.phoneLookup = Object.assign(emptyPhoneLookup(), { phone: S.phoneLookup.phone, resultPhone: phone, seq, profile: r.profile, raw: r.raw });
+    renderPhoneLookupResult(phoneLookupResultEl || result);
   };
+  renderPhoneLookupResult(result);
   return h("div", { class: "card wide", id: "phone-lookup-card" },
     h("h3", {}, "Tra cứu theo số điện thoại"),
     h("p", { style: "color:var(--muted);margin:0 0 .5rem;font-size:.85rem" }, "Tra cứu tài khoản Zalo theo số điện thoại chính xác. Không tìm mờ theo tên (Zalo PC/web không có endpoint đó)."),
@@ -8979,6 +9163,10 @@ async function renderContactsPage() {
   const hadFocus = !!(prevSearch && prevSearch.tagName === "INPUT" && document.activeElement === prevSearch);
   const selStart = hadFocus && typeof prevSearch.selectionStart === "number" ? prevSearch.selectionStart : null;
   const selEnd = hadFocus && typeof prevSearch.selectionEnd === "number" ? prevSearch.selectionEnd : null;
+  const prevPhone = box.querySelector ? box.querySelector("#phone-lookup-input") : null;
+  const hadPhoneFocus = !!(prevPhone && prevPhone.tagName === "INPUT" && prevPhone.type === "tel" && document.activeElement === prevPhone);
+  const phoneSelStart = hadPhoneFocus && typeof prevPhone.selectionStart === "number" ? prevPhone.selectionStart : null;
+  const phoneSelEnd = hadPhoneFocus && typeof prevPhone.selectionEnd === "number" ? prevPhone.selectionEnd : null;
   box.replaceChildren();
   const title = CMENU.find((m) => m[0] === S.cmenu)[1]; $("contacts-title").textContent = title;
   if (S.cmenu === "invites") {
@@ -9008,7 +9196,19 @@ async function renderContactsPage() {
       try { local.setSelectionRange(selStart, selEnd ?? selStart); } catch (e) {}
     }
   }
-  if (S.cmenu === "friends") box.append(renderPhoneLookupCard());
+  if (S.cmenu === "friends") {
+    const lookupCard = renderPhoneLookupCard();
+    box.append(lookupCard);
+    if (hadPhoneFocus) {
+      const newPhone = lookupCard.querySelector ? lookupCard.querySelector("#phone-lookup-input") : null;
+      if (newPhone && newPhone.tagName === "INPUT") {
+        newPhone.focus();
+        if (typeof newPhone.setSelectionRange === "function" && phoneSelStart !== null) {
+          try { newPhone.setSelectionRange(phoneSelStart, phoneSelEnd ?? phoneSelStart); } catch (e) {}
+        }
+      }
+    }
+  }
   if (!rows.length) return void box.append(h("p", { style: "color:var(--muted)" }, S.contactsErr || "Không có kết quả."));
   const card = h("div", { class: "card wide" });
   const appendContactRow = (r) => {
@@ -12655,7 +12855,7 @@ async function boot() {
   S.status = st;
   syncSessionUi(st);
   const uid = String(st.uid || "");
-  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
+  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; S.phoneLookup = emptyPhoneLookup(); if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
   S.uid = uid; if (st.send2me_id) S.send2meId = String(st.send2me_id); $("me-btn").replaceChildren(avatar(S.me));
   if (!st.login) return startQr();
   $("qr").hidden = true;
@@ -12906,6 +13106,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, formatPhoneDisplay, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

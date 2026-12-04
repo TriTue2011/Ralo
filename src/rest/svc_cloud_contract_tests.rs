@@ -26,9 +26,36 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crate::zalo::crypto;
 
 const B2_SESSION_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
-const B2_ZCLOUD_ASCII_KEY: &str = "0123456789abcdef0123456789abcdef";
+const B2_ZCLOUD_RAW_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
+const B2_PC_CLOUD_IV: [u8; 16] = *b"zalo-pc-98yS-iv1";
 const B2_ZFAMILY_RAW_KEY: &[u8; 32] = b"fedcba9876543210fedcba9876543210";
 const B2_DEV: &str = "fake-dev-b2";
+
+fn b2_pc_encrypt(b64_key: &str, value: &Value) -> String {
+    let key = STANDARD.decode(b64_key).unwrap();
+    let plain = serde_json::to_vec(value).unwrap();
+    let cipher = crypto::encrypt_with_iv(&key, &B2_PC_CLOUD_IV, &plain).unwrap();
+    let mut out = Vec::with_capacity(16 + cipher.len());
+    out.extend_from_slice(&B2_PC_CLOUD_IV);
+    out.extend_from_slice(&cipher);
+    STANDARD.encode(&out)
+}
+
+fn b2_pc_decrypt_params(b64_key: &str, encoded: &str) -> Value {
+    if encoded.is_empty() {
+        return Value::Null;
+    }
+    let key = STANDARD.decode(b64_key).unwrap();
+    let mut raw = STANDARD.decode(encoded).unwrap();
+    assert!(
+        raw.len() >= 32,
+        "PC 98yS params phai ghep 16 byte IV dau + ciphertext (>=32 byte), co {}",
+        raw.len()
+    );
+    let (iv, ct) = raw.split_at_mut(16);
+    let plain = crypto::decrypt_with_iv(&key, iv, ct).unwrap();
+    serde_json::from_slice(plain).unwrap()
+}
 
 /// Toàn bộ fixture PC (6 sai lệch I:79-86, 7 ca wire).
 fn b2_fixture() -> Value {
@@ -135,7 +162,7 @@ async fn fake_b2_cloud(State(state): State<B2State>, request: Request) -> Respon
         let (vk, enk) = if path.contains("Family") || path.contains("zfamily") {
             ("vk-zfamily-1", STANDARD.encode(B2_ZFAMILY_RAW_KEY))
         } else {
-            ("vk-zcloud-1", B2_ZCLOUD_ASCII_KEY.to_owned())
+            ("vk-zcloud-1", STANDARD.encode(B2_ZCLOUD_RAW_KEY))
         };
         let reply = crypto::session_encrypt(
             B2_SESSION_KEY,
@@ -160,11 +187,10 @@ async fn fake_b2_cloud(State(state): State<B2State>, request: Request) -> Respon
     let expected_enk = if path.starts_with("/zfamily/") {
         STANDARD.encode(B2_ZFAMILY_RAW_KEY)
     } else {
-        B2_ZCLOUD_ASCII_KEY.to_owned()
+        STANDARD.encode(B2_ZCLOUD_RAW_KEY)
     };
     assert_eq!(viewer_key, if path.starts_with("/zfamily/") { "vk-zfamily-1" } else { "vk-zcloud-1" });
-    let req_body =
-        crypto::decrypt_postlogin_with_key(&json!({"data": encoded}), &expected_enk).unwrap();
+    let req_body = b2_pc_decrypt_params(&expected_enk, &encoded);
     state
         .calls
         .lock()
@@ -173,9 +199,9 @@ async fn fake_b2_cloud(State(state): State<B2State>, request: Request) -> Respon
     let inner = if let Some(code) = *state.business_error.lock().unwrap() {
         json!({"error_code": code, "data": {}})
     } else {
-        json!({"error_code": 0, "data": {"ok_path": path}})
+        json!({"ok_path": path})
     };
-    let reply = crypto::encrypt_json_with_key(&expected_enk, &inner).unwrap();
+    let reply = b2_pc_encrypt(&expected_enk, &inner);
     Json(json!({"error_code": 0, "data": reply})).into_response()
 }
 
@@ -549,4 +575,36 @@ async fn cloud_pc_data_business_error_surfaces() {
         r2.2["error"], "inner error_code=40001",
         "loi business phai hien ra, khong duoc nuot"
     );
+}
+
+#[tokio::test]
+async fn cloud_pc_read_endpoints_decrypt_98ys_iv_prepended_response() {
+    let state = B2State::default();
+    let fake = FakeZalo::spawn(Router::new().fallback(any(fake_b2_cloud)).with_state(state.clone())).await;
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&b2_session(
+            "fake-own-b2-98ys-read",
+            json!({"zcloud": [format!("http://{}", fake.addr)], "zfamily": [format!("http://{}", fake.addr)]}),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = b2_login(&app).await;
+
+    for (action, expected_path) in [
+        ("get_cloud_settings", "/cloudmedia/info/pc/v1/cloud-settings"),
+        ("get_cloud_info", "/zalocloud/cloudinfopcweb/v1/info"),
+        ("get_usage_my_cloud", "/cloudmedia/info/pc/v1/usage-mycloud"),
+    ] {
+        let res = send(&app, "POST", &format!("/api/svc/{action}"), &cookie, "{}").await;
+        assert_eq!(res.0, 200, "{action}: {}", res.2);
+        assert_eq!(res.2["ok"], true, "{action}: {}", res.2);
+        assert_eq!(res.2["data"]["ok_path"], expected_path, "{action}");
+    }
 }

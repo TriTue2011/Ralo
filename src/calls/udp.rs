@@ -68,6 +68,13 @@ struct Stats {
     type02_rx:u32,unknown_rx:u32,ping_reply_rx:u32,recv_errors:u32,last_recv_error:Option<String>,
     rx_total:u32,mic_skipped:u32,mic_level_db:f64,echo_blocked:u32,relay_addr_family:Vec<&'static str>,local_bind:Option<String>,bind_error:Option<String>,
     per_relay:Vec<RelayStats>,
+    srtp_fail_reason: Option<&'static str>,
+    srtp_fail_len: u16,
+    srtp_fail_b0: u8,
+    srtp_fail_pt: u8,
+    srtp_fail_hdr: u16,
+    srtp_fail_tag32: bool,
+    srtp_fail_plain_opus: bool,
 }
 
 fn clean_io_error(err: &std::io::Error) -> String {
@@ -160,6 +167,15 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
         if let Some(kbps) = src.kbps {
             counters["video_kbps"] = json!(kbps);
         }
+    }
+    if let Some(reason) = stats.srtp_fail_reason {
+        counters["srtp_fail_reason"] = json!(reason);
+        counters["srtp_fail_len"] = json!(stats.srtp_fail_len);
+        counters["srtp_fail_b0"] = json!(stats.srtp_fail_b0);
+        counters["srtp_fail_pt"] = json!(stats.srtp_fail_pt);
+        counters["srtp_fail_hdr"] = json!(stats.srtp_fail_hdr);
+        counters["srtp_fail_tag32"] = json!(stats.srtp_fail_tag32);
+        counters["srtp_fail_plain_opus"] = json!(stats.srtp_fail_plain_opus);
     }
     counters
 }
@@ -825,7 +841,37 @@ impl Worker {
             }
             return;
         }
-        let plain=if let Some(crypto)=&mut self.crypto_rx {crypto.unprotect(rtp)}else{Some(rtp.to_vec())};
+        let plain = if let Some(crypto) = &mut self.crypto_rx {
+            let out = crypto.unprotect(rtp);
+            if out.is_none() {
+                let need_diag = self.shared.stats.lock().unwrap().srtp_fail_reason.is_none();
+                if need_diag {
+                    let reason = crypto.diagnose_fail(rtp).as_str();
+                    let tag32 = crypto.matches_tag_len(rtp, 4);
+                    let hdr = wire::rtp_header(rtp).unwrap_or(0);
+                    let plain_opus = wire::rtp_payload(rtp).is_some_and(|pl| {
+                        let mut probe = [0i16; 1920];
+                        opus::Decoder::new(16000, opus::Channels::Mono)
+                            .ok()
+                            .and_then(|mut dec| dec.decode(pl, &mut probe, false).ok())
+                            .is_some_and(|n| n > 0)
+                    });
+                    let mut stats = self.shared.stats.lock().unwrap();
+                    if stats.srtp_fail_reason.is_none() {
+                        stats.srtp_fail_reason = Some(reason);
+                        stats.srtp_fail_len = u16::try_from(rtp.len()).unwrap_or(u16::MAX);
+                        stats.srtp_fail_b0 = rtp[0];
+                        stats.srtp_fail_pt = rtp[1] & 127;
+                        stats.srtp_fail_hdr = u16::try_from(hdr).unwrap_or(u16::MAX);
+                        stats.srtp_fail_tag32 = tag32;
+                        stats.srtp_fail_plain_opus = plain_opus;
+                    }
+                }
+            }
+            out
+        } else {
+            Some(rtp.to_vec())
+        };
         let Some(plain)=plain else {
             let mut stats=self.shared.stats.lock().unwrap();
             stats.dropped=stats.dropped.saturating_add(1);

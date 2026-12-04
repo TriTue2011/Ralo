@@ -13,15 +13,39 @@ fn stream(key:&[u8], iv:[u8;16], n:usize)->Vec<u8> {
 fn derive(material:&[u8], label:u8,n:usize)->Vec<u8>{
     let mut iv=[0;16];iv[..14].copy_from_slice(&material[16..]);iv[7]^=label;stream(&material[..16],iv,n)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SrtpFailKind {
+    Short,
+    Header,
+    RocUnderflow,
+    AuthTag,
+    Replay,
+}
+
+impl SrtpFailKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::Header => "hdr",
+            Self::RocUnderflow => "roc",
+            Self::AuthTag => "tag",
+            Self::Replay => "replay",
+        }
+    }
+}
+
 pub struct Srtp {
-    key:Vec<u8>, auth:Vec<u8>, salt:Vec<u8>, send_roc:u32, send_last:Option<u16>,
+    key:Vec<u8>, auth:Vec<u8>, salt:Vec<u8>, tag_len:usize, send_roc:u32, send_last:Option<u16>,
     highest:Option<u64>, replay:u64,
 }
 impl Srtp {
-    pub fn new(material:&[u8])->Option<Self> {
-        if material.len()!=30{return None;}
+    pub fn with_tag_len(material:&[u8], tag_len:usize)->Option<Self> {
+        if material.len()!=30 || !matches!(tag_len, 4 | 10) {return None;}
         Some(Self {key:derive(material,0,16),auth:derive(material,1,20),salt:derive(material,2,14),
-            send_roc:0,send_last:None,highest:None,replay:0})
+            tag_len,send_roc:0,send_last:None,highest:None,replay:0})
+    }
+    pub fn new(material:&[u8])->Option<Self> {
+        Self::with_tag_len(material, 10)
     }
     fn iv(&self,ssrc:u32,roc:u32,seq:u16)->[u8;16] {
         let mut iv=[0;16];iv[..14].copy_from_slice(&self.salt);
@@ -29,13 +53,31 @@ impl Srtp {
         for (i,b) in roc.to_be_bytes().iter().enumerate(){iv[8+i]^=b;}
         iv[12]^=(seq>>8) as u8;iv[13]^=seq as u8;iv
     }
+    fn tag_with_len(&self,p:&[u8],roc:u32,tag_len:usize)->Vec<u8>{
+        let mut mac=<Hmac<Sha1> as Mac>::new_from_slice(&self.auth).unwrap();mac.update(p);mac.update(&roc.to_be_bytes());mac.finalize().into_bytes()[..tag_len].to_vec()
+    }
     fn tag(&self,p:&[u8],roc:u32)->Vec<u8>{
-        let mut mac=<Hmac<Sha1> as Mac>::new_from_slice(&self.auth).unwrap();mac.update(p);mac.update(&roc.to_be_bytes());mac.finalize().into_bytes()[..10].to_vec()
+        self.tag_with_len(p, roc, self.tag_len)
     }
     fn crypt(&self,p:&[u8],n:usize,roc:u32)->Vec<u8>{
         let seq=u16::from_be_bytes([p[2],p[3]]);let ssrc=u32::from_be_bytes(p[8..12].try_into().unwrap());
         let k=stream(&self.key,self.iv(ssrc,roc,seq),p.len()-n);let mut out=p[..n].to_vec();
         out.extend(p[n..].iter().zip(k).map(|(a,b)|a^b));out
+    }
+    fn guess_roc(&self, seq: u16) -> Option<u32> {
+        let mut roc = self.highest.map(|h| (h >> 16) as u32).unwrap_or(0);
+        if let Some(high) = self.highest {
+            let last = high as u16;
+            if last < 0x8000 && i32::from(seq) - i32::from(last) > 0x8000 {
+                if roc == 0 {
+                    return None;
+                }
+                roc -= 1;
+            } else if last >= 0x8000 && i32::from(last) - 0x8000 > i32::from(seq) {
+                roc = roc.wrapping_add(1);
+            }
+        }
+        Some(roc)
     }
     pub fn protect(&mut self,p:&[u8])->Option<Vec<u8>> {
         let n=rtp_header(p)?;let seq=u16::from_be_bytes([p[2],p[3]]);
@@ -43,13 +85,10 @@ impl Srtp {
         self.send_last=Some(seq);let mut out=self.crypt(p,n,self.send_roc);out.extend(self.tag(&out,self.send_roc));Some(out)
     }
     pub fn unprotect(&mut self,p:&[u8])->Option<Vec<u8>> {
-        if p.len()<22{return None;}
-        let (body,tag)=p.split_at(p.len()-10);let n=rtp_header(body)?;
-        let seq=u16::from_be_bytes([p[2],p[3]]);let mut roc=self.highest.map(|h|(h>>16) as u32).unwrap_or(0);
-        if let Some(high)=self.highest {let last=high as u16;
-            if last<0x8000 && i32::from(seq)-i32::from(last)>0x8000 {roc=roc.wrapping_sub(1);}
-            else if last>=0x8000 && i32::from(last)-0x8000>i32::from(seq){roc=roc.wrapping_add(1);}
-        }
+        if p.len()<12+self.tag_len{return None;}
+        let (body,tag)=p.split_at(p.len()-self.tag_len);let n=rtp_header(body)?;
+        let seq=u16::from_be_bytes([p[2],p[3]]);
+        let roc=self.guess_roc(seq)?;
         if !bool::from(self.tag(body,roc).ct_eq(tag)){return None;}
         let index=(u64::from(roc)<<16)|u64::from(seq);
         if let Some(high)=self.highest {
@@ -58,11 +97,55 @@ impl Srtp {
         }else{self.highest=Some(index);self.replay=1;}
         Some(self.crypt(body,n,roc))
     }
+    pub(crate) fn diagnose_fail(&self, p: &[u8]) -> SrtpFailKind {
+        if p.len() < 12 + self.tag_len {
+            return SrtpFailKind::Short;
+        }
+        let (body, tag) = p.split_at(p.len() - self.tag_len);
+        if rtp_header(body).is_none() {
+            return SrtpFailKind::Header;
+        }
+        let seq = u16::from_be_bytes([p[2], p[3]]);
+        let Some(roc) = self.guess_roc(seq) else {
+            return SrtpFailKind::RocUnderflow;
+        };
+        if !bool::from(self.tag(body, roc).ct_eq(tag)) {
+            return SrtpFailKind::AuthTag;
+        }
+        SrtpFailKind::Replay
+    }
+    pub(crate) fn matches_tag_len(&self, p: &[u8], tag_len: usize) -> bool {
+        if !matches!(tag_len, 4 | 10) || p.len() < 12 + tag_len {
+            return false;
+        }
+        let (body, tag) = p.split_at(p.len() - tag_len);
+        if rtp_header(body).is_none() {
+            return false;
+        }
+        let seq = u16::from_be_bytes([p[2], p[3]]);
+        let Some(roc) = self.guess_roc(seq) else {
+            return false;
+        };
+        bool::from(self.tag_with_len(body, roc, tag_len).ct_eq(tag))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const SESS_EVENT: &str = "ZaloCallerSessionKey0123456789AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const KEY_EXPLICIT_RAW: &str = "ExplicitMasterKey16Salt14Bytes";
+    const KEY_EXPLICIT_B64: &str = "RXhwbGljaXRNYXN0ZXJLZXkxNlNhbHQxNEJ5dGVz";
+    const AUDIO_112_PLAIN: &str = "9070000a00000c8022334455bede000151000700480102030405060708090a0b0c0d0e0f";
+    const AUDIO_112_ENC: &str = "9070000a00000c8022334455bede0001510007008df1e657f38c60116b8adb46b89ca290084cf8f4707b52a59748";
+    const AUDIO_113_PLAIN: &str = "8071000b00000dc022334455f8fffe";
+    const AUDIO_113_ENC: &str = "8071000b00000dc022334455fd162cc5dbe776264b76700d40";
+    const VIDEO_98_PLAIN: &str = "90e201f400015f9022334455bede000151000800000000016742e01e";
+    const VIDEO_98_ENC: &str = "90e201f400015f9022334455bede000151000800e60d0582b5c2742a8eab393502509db69052";
+    const EXP_ENC: &str = "9070000a00000c8022334455bede000151000700927675c056bc5f73e970fcd16526e8578d8c396b89b0a4c7c359";
+    const AUDIO_32_ENC: &str = "9070000a00000c8022334455bede0001510007008df1e657f38c60116b8adb46b89ca290084cf8f4";
+    const UNDERFLOW_ENC: &str = "8070ffdc0000270f223344555f78150d93d535b880c4f3c217";
+
     fn unhex(s:&str)->Vec<u8>{s.as_bytes().chunks_exact(2).map(|x|u8::from_str_radix(std::str::from_utf8(x).unwrap(),16).unwrap()).collect()}
     #[test]
     fn python_independent_crypto_rollover_reorder_tamper_and_replay(){
@@ -75,5 +158,87 @@ mod tests {
             assert!(rx.unprotect(&bad).is_none());assert_eq!(rx.unprotect(enc).unwrap(),*plain);assert!(rx.unprotect(enc).is_none());}
         for n in 0..22{assert!(rx.unprotect(&vec![0;n]).is_none());}
         assert!(Srtp::new(&[0;29]).is_none());
+    }
+
+    #[test]
+    fn callee_unprotects_python_caller_vectors_from_incoming_session_and_explicit_keys() {
+        let alloc_sess = format!("AllocSessionKey012345678901234{}", "B".repeat(124));
+        assert_eq!(alloc_sess.len(), 154);
+        assert_ne!(alloc_sess, SESS_EVENT);
+        let alloc = super::super::relay::allocation(&serde_json::json!({
+            "rtpAddress": "8.8.8.8:4200",
+            "sessId": alloc_sess,
+        })).unwrap();
+
+        let offer = serde_json::json!({
+            "serverAddr": [{"rtp": "9.9.9.9:4200", "rtcp": "9.9.9.9:4201"}],
+            "session": SESS_EVENT,
+            "extendData": {"srtpMode": 1},
+        });
+        let relay = super::super::relay::incoming(&offer, &alloc);
+        let key = relay.srtp_key.unwrap();
+        let mut audio_rx = Srtp::new(&key).unwrap();
+        assert_eq!(audio_rx.unprotect(&unhex(AUDIO_112_ENC)).unwrap(), unhex(AUDIO_112_PLAIN));
+        assert_eq!(audio_rx.unprotect(&unhex(AUDIO_113_ENC)).unwrap(), unhex(AUDIO_113_PLAIN));
+        let mut video_rx = Srtp::new(&key).unwrap();
+        assert_eq!(video_rx.unprotect(&unhex(VIDEO_98_ENC)).unwrap(), unhex(VIDEO_98_PLAIN));
+
+        let explicit_offers = [
+            serde_json::json!({
+                "serverAddr": [{"rtp": "9.9.9.9:4200", "rtcp": "9.9.9.9:4201"}],
+                "session": SESS_EVENT,
+                "zrtcConfig": {"srtpKey": KEY_EXPLICIT_B64},
+            }),
+            serde_json::json!({
+                "serverAddr": [{"rtp": "9.9.9.9:4200", "rtcp": "9.9.9.9:4201"}],
+                "session": SESS_EVENT,
+                "masterKey": KEY_EXPLICIT_B64,
+            }),
+            serde_json::json!({
+                "serverAddr": [{"rtp": "9.9.9.9:4200", "rtcp": "9.9.9.9:4201"}],
+                "session": SESS_EVENT,
+                "enc": {"key": KEY_EXPLICIT_B64},
+            }),
+            serde_json::json!({
+                "serverAddr": [{"rtp": "9.9.9.9:4200", "rtcp": "9.9.9.9:4201"}],
+                "session": SESS_EVENT,
+                "srtpKey": KEY_EXPLICIT_RAW,
+            }),
+        ];
+        for exp_offer in explicit_offers {
+            let exp_relay = super::super::relay::incoming(&exp_offer, &alloc);
+            let exp_key = exp_relay.srtp_key.unwrap();
+            assert_eq!(exp_key.as_slice(), KEY_EXPLICIT_RAW.as_bytes());
+            let mut exp_rx = Srtp::new(&exp_key).unwrap();
+            assert_eq!(exp_rx.unprotect(&unhex(EXP_ENC)).unwrap(), unhex(AUDIO_112_PLAIN));
+        }
+    }
+
+    #[test]
+    fn hmac_sha1_32_vector_and_tag_len_diagnostics() {
+        let key = &SESS_EVENT.as_bytes()[..30];
+        let plain = unhex(AUDIO_112_PLAIN);
+        let enc32 = unhex(AUDIO_32_ENC);
+        let mut rx32 = Srtp::with_tag_len(key, 4).unwrap();
+        assert_eq!(rx32.unprotect(&enc32).unwrap(), plain);
+        let mut tx32 = Srtp::with_tag_len(key, 4).unwrap();
+        assert_eq!(tx32.protect(&plain).unwrap(), enc32);
+
+        let mut rx80 = Srtp::new(key).unwrap();
+        assert!(rx80.unprotect(&enc32).is_none());
+        assert_eq!(rx80.diagnose_fail(&enc32), SrtpFailKind::AuthTag);
+        assert!(rx80.matches_tag_len(&enc32, 4));
+        assert!(!rx80.matches_tag_len(&enc32, 10));
+    }
+
+    #[test]
+    fn roc_underflow_at_zero_is_rejected_without_corrupting_receiver_state() {
+        let key = &SESS_EVENT.as_bytes()[..30];
+        let mut rx = Srtp::new(key).unwrap();
+        assert_eq!(rx.unprotect(&unhex(AUDIO_112_ENC)).unwrap(), unhex(AUDIO_112_PLAIN));
+        let underflow = unhex(UNDERFLOW_ENC);
+        assert!(rx.unprotect(&underflow).is_none());
+        assert_eq!(rx.diagnose_fail(&underflow), SrtpFailKind::RocUnderflow);
+        assert_eq!(rx.unprotect(&unhex(AUDIO_113_ENC)).unwrap(), unhex(AUDIO_113_PLAIN));
     }
 }

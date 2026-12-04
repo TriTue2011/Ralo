@@ -13,7 +13,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crate::zalo::crypto;
 
 const SESSION_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
-const ZCLOUD_ASCII_KEY: &str = "0123456789abcdef0123456789abcdef";
+const ZCLOUD_RAW_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
+const ZCLOUD_PC_IV: [u8; 16] = *b"zalo-pc-98yS-iv2";
 const ZFAMILY_RAW_KEY: &[u8; 32] = b"fedcba9876543210fedcba9876543210";
 
 const ALL_18_ACTIONS: [&str; 18] = [
@@ -413,6 +414,32 @@ struct ZCloudState {
     calls: Arc<Mutex<Vec<(String, String, String, Value)>>>,
 }
 
+fn pc_zcloud_encrypt(b64_key: &str, value: &Value) -> String {
+    let key = STANDARD.decode(b64_key).unwrap();
+    let plain = serde_json::to_vec(value).unwrap();
+    let cipher = crypto::encrypt_with_iv(&key, &ZCLOUD_PC_IV, &plain).unwrap();
+    let mut out = Vec::with_capacity(16 + cipher.len());
+    out.extend_from_slice(&ZCLOUD_PC_IV);
+    out.extend_from_slice(&cipher);
+    STANDARD.encode(&out)
+}
+
+fn pc_zcloud_decrypt_params(b64_key: &str, encoded: &str) -> Value {
+    if encoded.is_empty() {
+        return Value::Null;
+    }
+    let key = STANDARD.decode(b64_key).unwrap();
+    let mut raw = STANDARD.decode(encoded).unwrap();
+    assert!(
+        raw.len() >= 32,
+        "PC 98yS params phai ghep 16 byte IV dau + ciphertext (>=32 byte), co {}",
+        raw.len()
+    );
+    let (iv, ct) = raw.split_at_mut(16);
+    let plain = crypto::decrypt_with_iv(&key, iv, ct).unwrap();
+    serde_json::from_slice(plain).unwrap()
+}
+
 async fn fake_zcloud(State(state): State<ZCloudState>, request: Request) -> Response {
     let (cloud_hdr, family_hdr, origin) = {
         let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -428,7 +455,7 @@ async fn fake_zcloud(State(state): State<ZCloudState>, request: Request) -> Resp
             "error_code": 0,
             "data": crypto::session_encrypt(SESSION_KEY, &json!({
                 "error_code": 0,
-                "data": {"viewer_key": "vk-zcloud-1", "enk": ZCLOUD_ASCII_KEY}
+                "data": {"viewer_key": "vk-zcloud-1", "enk": STANDARD.encode(ZCLOUD_RAW_KEY)}
             }))
             .unwrap()
         }))
@@ -470,20 +497,16 @@ async fn fake_zcloud(State(state): State<ZCloudState>, request: Request) -> Resp
         STANDARD.encode(ZFAMILY_RAW_KEY)
     } else {
         assert_eq!(viewer_key, "vk-zcloud-1");
-        ZCLOUD_ASCII_KEY.to_owned()
+        STANDARD.encode(ZCLOUD_RAW_KEY)
     };
 
-    let req_body = crypto::decrypt_postlogin_with_key(&json!({"data": encoded}), &expected_key).unwrap();
+    let req_body = pc_zcloud_decrypt_params(&expected_key, &encoded);
     state
         .calls
         .lock()
         .unwrap()
         .push((method, path.clone(), viewer_key, req_body));
-    let encrypted_reply = crypto::encrypt_json_with_key(
-        &expected_key,
-        &json!({"error_code": 0, "data": {"ok_path": path}}),
-    )
-    .unwrap();
+    let encrypted_reply = pc_zcloud_encrypt(&expected_key, &json!({"ok_path": path}));
     Json(json!({"error_code": 0, "data": encrypted_reply})).into_response()
 }
 
@@ -584,14 +607,14 @@ async fn zcloud_and_zfamily_all_14_services_cache_refresh_and_override() {
     assert_eq!(state.zcloud_key_calls.load(Ordering::SeqCst), 2);
 
     // viewerKeyInfo bypasses step 1 completely
-    let override_key = "abcdef0123456789abcdef0123456789";
-    *state.override_enk.lock().unwrap() = Some(("vk-override".to_owned(), override_key.to_owned()));
+    let override_key = STANDARD.encode(b"abcdef0123456789abcdef0123456789");
+    *state.override_enk.lock().unwrap() = Some(("vk-override".to_owned(), override_key.clone()));
     let override_res = send(
         &app,
         "POST",
         "/api/svc/get_cloud_settings",
         &cookie,
-        json!({"viewerKeyInfo": {"viewer_key": "vk-override", "enk": override_key}}).to_string(),
+        json!({"viewerKeyInfo": {"viewer_key": "vk-override", "enk": &override_key}}).to_string(),
     )
     .await;
     assert_eq!(override_res.0, 200, "{}", override_res.2);

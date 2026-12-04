@@ -2497,3 +2497,25 @@ html[data-bp="phone"] .feed-card {
 .svc-status-unv { margin-top: 0.5rem; font-size: 0.8125rem; }
 .svc-status-unv-list { columns: 2; margin: 0.375rem 0 0; padding-left: 1.25rem; }
 .svc-status-note { margin: 0.5rem 0 0; font-size: 0.7812rem; color: var(--muted); }
+
+/* ---- tra cuu SDT & the ho so ---- */
+.phone-lookup-row { border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); transition: background .15s ease; }
+.phone-lookup-row:hover { background: var(--hover); }
+.phone-lookup-row .cname:focus-visible { outline: 2px solid var(--accent-fg); outline-offset: 2px; border-radius: var(--r-sm); }
+.phone-lookup-name { display: flex; align-items: center; flex-wrap: wrap; gap: 0.375rem; font-weight: 600; }
+.phone-lookup-sub { margin-top: 0.125rem; }
+.phone-biz-badge { display: inline-flex; align-items: center; padding: 1px 0.45rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600; line-height: 1.35; background: var(--accent-soft); color: var(--accent-fg); border: 1px solid rgba(var(--accent-rgb), .24); }
+.phone-profile-card { margin-top: 0.5rem; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; background: var(--surface); }
+.phone-profile-cover { height: 8.5rem; background: linear-gradient(135deg, rgba(var(--accent-rgb), .24), rgba(var(--accent-rgb), .08)); position: relative; overflow: hidden; }
+.phone-profile-cover-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.phone-profile-body { padding: 0 1rem 1rem; display: flex; flex-direction: column; align-items: center; text-align: center; }
+.phone-profile-av { margin-top: -2.5rem; position: relative; z-index: 1; }
+.phone-profile-av .av.xl { border: 3px solid var(--surface); box-shadow: var(--elev-1); }
+.phone-profile-name-row { margin-top: 0.5rem; display: flex; align-items: center; justify-content: center; gap: 0.4rem; flex-wrap: wrap; }
+.phone-profile-name { font-size: 1.0625rem; font-weight: 700; overflow-wrap: break-word; overflow-wrap: anywhere; }
+.phone-profile-meta { color: var(--muted); font-size: 0.8438rem; margin-top: 0.1875rem; }
+.phone-profile-actions { display: flex; gap: 0.5rem; justify-content: center; flex-wrap: wrap; margin-top: 0.75rem; }
+.phone-lookup-foot { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.5rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
+.phone-lookup-uid { color: var(--muted); font-size: 0.78rem; margin-right: auto; overflow-wrap: break-word; overflow-wrap: anywhere; }
+html[data-bp="phone"] .phone-profile-cover { height: 7rem; }
+

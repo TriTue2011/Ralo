@@ -749,6 +749,10 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "rtp_rx_dropped"
                     | "rtp_rx_ssrc_mismatch"
                     | "rtp_rx_srtp_fail"
+                    | "srtp_fail_len"
+                    | "srtp_fail_b0"
+                    | "srtp_fail_pt"
+                    | "srtp_fail_hdr"
                     | "rtcp_rx"
                     | "rtcp_tx"
                     | "video_rx"
@@ -880,6 +884,9 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "has_srtp"
                     | "srtp_mode"
                     | "srtp_wired"
+                    | "srtp_fail_reason"
+                    | "srtp_fail_tag32"
+                    | "srtp_fail_plain_opus"
                     | "key_src"
                     | "has_session"
                     | "has_token"
@@ -1599,5 +1606,14 @@ mod tests {
             body.contains("stage=error from=codec_negotiate reason=unsupported_codec"),
             "missing error line in:\n{body}"
         );
+    }
+
+    #[test]
+    fn sanitize_keeps_srtp_fail_diagnostics_while_masking_secrets() {
+        let diag = "srtp_fail_reason=tag srtp_fail_len=46 srtp_fail_b0=144 srtp_fail_pt=112 srtp_fail_hdr=20 srtp_fail_tag32=true srtp_fail_plain_opus=false";
+        let sanitized = sanitize_detail(&format!("{diag} srtpKey=FAKE_SECRET"));
+        assert!(sanitized.contains(diag), "missing `{diag}` in `{sanitized}`");
+        assert!(sanitized.contains("srtpKey=<an>"), "missing `srtpKey=<an>` in `{sanitized}`");
+        assert!(!sanitized.contains("FAKE_SECRET"), "leaked secret in `{sanitized}`");
     }
 }
