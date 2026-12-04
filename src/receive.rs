@@ -73,6 +73,7 @@ impl Settings {
 }
 
 const WS_3003_PROBE_MAX_RETRIES: usize = 2;
+const BUSINESS_CATEGORIES_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionProbeOutcome {
@@ -160,6 +161,7 @@ struct SyncCoordinator {
     refresh_lock: tokio::sync::Mutex<()>,
     refresh_error: Mutex<String>,
     refresh_auth_fails: Mutex<usize>,
+    business_categories_refresh_last: Mutex<Option<Instant>>,
     sync_retry_last: Mutex<Option<Instant>>,
     sync_retry_interval: Duration,
     login_refreshes: Arc<AtomicU64>,
@@ -757,11 +759,7 @@ impl SyncCoordinator {
         true
     }
 
-    pub async fn refresh_poll_endpoints(self: &Arc<Self>) -> Result<bool, &'static str> {
-        let _guard = self.refresh_lock.lock().await;
-        if !self.valid.load(Ordering::Acquire) {
-            return Ok(false);
-        }
+    async fn fetch_login_info(&self) -> Result<serde_json::Map<String, Value>, qr_login::Error> {
         let (device_id, computer) = {
             let s = self.session.lock().unwrap();
             let comp = s
@@ -771,7 +769,7 @@ impl SyncCoordinator {
                 .to_owned();
             (s.device_id.clone(), comp)
         };
-        let result = qr_login::fetch_login_info(
+        qr_login::fetch_login_info(
             &self.endpoints,
             &self.http,
             self.identity,
@@ -779,7 +777,70 @@ impl SyncCoordinator {
             &computer,
             self.cipher_key.as_deref(),
         )
+        .await
+    }
+
+    async fn save_session(&self, saved: Session) {
+        let dir = self.dir.clone();
+        let valid = self.valid.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if valid.load(Ordering::Acquire) {
+                let _ = SessionStore::new(&dir).save(&saved);
+            }
+        })
         .await;
+    }
+
+    async fn refresh_business_categories_if_due(self: &Arc<Self>) {
+        if !self.valid.load(Ordering::Acquire)
+            || !self.session.lock().unwrap().business_categories().is_empty()
+        {
+            return;
+        }
+        {
+            let mut last = self.business_categories_refresh_last.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < BUSINESS_CATEGORIES_REFRESH_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+
+        let _guard = self.refresh_lock.lock().await;
+        if !self.valid.load(Ordering::Acquire)
+            || !self.session.lock().unwrap().business_categories().is_empty()
+        {
+            return;
+        }
+
+        // Tách riêng khỏi `refresh_poll_endpoints`: lỗi ở đây không đụng `refresh_auth_fails`/revoke,
+        // và thành công chỉ nạp danh mục ngành để giữ nguyên URL/khóa mà các poller đang dùng.
+        let outcome = match self.fetch_login_info().await {
+            Err(_) => "failed",
+            Ok(config) => {
+                if !self.valid.load(Ordering::Acquire) {
+                    return;
+                }
+                let saved = {
+                    let mut sess = self.session.lock().unwrap();
+                    sess.apply_business_categories(&config).then(|| sess.clone())
+                };
+                if let Some(saved) = saved {
+                    self.save_session(saved).await;
+                    "loaded"
+                } else {
+                    "empty_response"
+                }
+            }
+        };
+        self.health.record("business_categories_refresh", outcome);
+    }
+
+    pub async fn refresh_poll_endpoints(self: &Arc<Self>) -> Result<bool, &'static str> {
+        let _guard = self.refresh_lock.lock().await;
+        if !self.valid.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let result = self.fetch_login_info().await;
         match result {
             Err(err) => {
                 let text = err.to_string();
@@ -843,14 +904,7 @@ impl SyncCoordinator {
                     }
                     return Ok(false);
                 }
-                let dir = self.dir.clone();
-                let valid = self.valid.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if valid.load(Ordering::Acquire) {
-                        let _ = SessionStore::new(&dir).save(&saved);
-                    }
-                })
-                .await;
+                self.save_session(saved).await;
                 if !self.valid.load(Ordering::Acquire) {
                     return Ok(false);
                 }
@@ -1238,6 +1292,7 @@ impl Receive {
             refresh_lock: tokio::sync::Mutex::new(()),
             refresh_error: Mutex::new(String::new()),
             refresh_auth_fails: Mutex::new(0),
+            business_categories_refresh_last: Mutex::new(None),
             sync_retry_last: Mutex::new(None),
             sync_retry_interval: settings.sync_retry_interval,
             login_refreshes: login_refreshes.clone(),
@@ -1402,6 +1457,19 @@ impl Receive {
                         break;
                     }
                     coord.spawn_read_backfill(false);
+                }
+            }));
+        }
+
+        {
+            let coord = coordinator.clone();
+            workers.push(tokio::spawn(async move {
+                loop {
+                    if !coord.valid.load(Ordering::Acquire) {
+                        break;
+                    }
+                    coord.refresh_business_categories_if_due().await;
+                    tokio::time::sleep(BUSINESS_CATEGORIES_REFRESH_INTERVAL).await;
                 }
             }));
         }
@@ -1620,7 +1688,7 @@ async fn execute_recall_undo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+    use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
     use crate::{
@@ -1634,6 +1702,219 @@ mod tests {
         assert_eq!(headers[axum::http::header::COOKIE], "zpw_sek=fake-cookie");
         hits.fetch_add(1, Ordering::Relaxed);
         Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":{"lastActionId":"2"}})).unwrap()}))
+    }
+
+    #[derive(Clone, Copy)]
+    enum CategoryRefreshReply {
+        CategoriesWithNewEndpoints,
+        ServerError,
+        Unauthorized,
+    }
+
+    async fn category_refresh_receive(
+        reply: CategoryRefreshReply,
+        saved_categories: Vec<Value>,
+    ) -> (Receive, FakeZalo, Fixture, Arc<AtomicUsize>) {
+        let login_hits = Arc::new(AtomicUsize::new(0));
+        let route_hits = login_hits.clone();
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/api/login/getLoginInfo",
+                    get(move || {
+                        let hits = route_hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            match reply {
+                                CategoryRefreshReply::CategoriesWithNewEndpoints => (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "error_code": 0,
+                                        "data": {
+                                            "zpw_enk": "b3RoZXItMTYtYnl0ZS1rZXk=",
+                                            "zpw_chts_new": ["http://127.0.0.1:9/other-msg"],
+                                            "zpw_ctrs_new": ["http://127.0.0.1:9/other-ctrl"],
+                                            "zpw_ws": ["ws://127.0.0.1:9/other-ws"],
+                                            "send2me_id": "other-s2m",
+                                            "features": {"ba_config": {"extra": {"cate_shop": [
+                                                {"id": 45, "vi": "Ngành thử"}
+                                            ]}}}
+                                        }
+                                    })),
+                                )
+                                    .into_response(),
+                                CategoryRefreshReply::ServerError => {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                }
+                                CategoryRefreshReply::Unauthorized => {
+                                    StatusCode::UNAUTHORIZED.into_response()
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route("/msg/", get(|| async {
+                    Json(json!({"error_code": 0, "data": crypto::session_encrypt(
+                        KEY, &json!({"error_code": 0, "data": {"lastActionId": "m1"}})
+                    ).unwrap()}))
+                }))
+                .route("/ctrl/", get(|| async {
+                    Json(json!({"error_code": 0, "data": crypto::session_encrypt(
+                        KEY, &json!({"error_code": 0, "data": {"lastActionId": "c1"}})
+                    ).unwrap()}))
+                })),
+        )
+        .await;
+        let root = Fixture::new();
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "0"),
+                ("ZALO_PC_SYNC_RETRY_CHECK_MS", "20"),
+                ("ZALO_PC_SYNC_RETRY_INTERVAL_MS", "20"),
+            ])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "poll_msg_urls": [format!("http://{}/msg", fake.addr)],
+            "poll_ctl_urls": [format!("http://{}/ctrl", fake.addr)],
+            "business_categories": saved_categories,
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+        (receive, fake, root, login_hits)
+    }
+
+    #[tokio::test]
+    async fn restored_session_backfills_missing_business_categories_once() {
+        let (receive, _fake, _root, login_hits) =
+            category_refresh_receive(CategoryRefreshReply::CategoriesWithNewEndpoints, vec![]).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while receive.business_categories().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(receive.business_categories(), vec![json!({"id": 45, "vi": "Ngành thử"})]);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(login_hits.load(Ordering::Relaxed), 1);
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn restored_session_with_business_categories_does_not_refresh() {
+        let saved = vec![json!({"id": 46, "vi": "Đã có"})];
+        let (receive, _fake, _root, login_hits) =
+            category_refresh_receive(CategoryRefreshReply::CategoriesWithNewEndpoints, saved.clone()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(receive.business_categories(), saved);
+        assert_eq!(login_hits.load(Ordering::Relaxed), 0);
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn failed_business_category_refresh_waits_six_hours_before_retry() {
+        let (receive, _fake, _root, login_hits) =
+            category_refresh_receive(CategoryRefreshReply::ServerError, vec![]).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while login_hits.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = receive.coordinator.refresh_lock.lock().await;
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(login_hits.load(Ordering::Relaxed), 1);
+
+        *receive.coordinator.business_categories_refresh_last.lock().unwrap() =
+            Some(Instant::now() - Duration::from_secs(5 * 60 * 60));
+        receive.coordinator.refresh_business_categories_if_due().await;
+        assert_eq!(login_hits.load(Ordering::Relaxed), 1);
+
+        *receive.coordinator.business_categories_refresh_last.lock().unwrap() =
+            Some(Instant::now() - BUSINESS_CATEGORIES_REFRESH_INTERVAL - Duration::from_secs(1));
+        receive.coordinator.refresh_business_categories_if_due().await;
+        assert_eq!(login_hits.load(Ordering::Relaxed), 2);
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn business_category_refresh_auth_error_does_not_revoke_session() {
+        let (receive, _fake, _root, login_hits) =
+            category_refresh_receive(CategoryRefreshReply::Unauthorized, vec![]).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while login_hits.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = receive.coordinator.refresh_lock.lock().await;
+        })
+        .await
+        .unwrap();
+
+        *receive.coordinator.refresh_auth_fails.lock().unwrap() = 1;
+        *receive.coordinator.business_categories_refresh_last.lock().unwrap() =
+            Some(Instant::now() - BUSINESS_CATEGORIES_REFRESH_INTERVAL - Duration::from_secs(1));
+        receive.coordinator.refresh_business_categories_if_due().await;
+
+        assert_eq!(login_hits.load(Ordering::Relaxed), 2);
+        assert!(receive.valid.load(Ordering::Acquire));
+        assert_eq!(receive.end_reason(), None);
+        assert_eq!(*receive.coordinator.refresh_auth_fails.lock().unwrap(), 1);
+        assert!(receive.business_categories().is_empty());
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn business_category_refresh_keeps_existing_poll_urls_and_keys() {
+        let (receive, fake, root, login_hits) =
+            category_refresh_receive(CategoryRefreshReply::CategoriesWithNewEndpoints, vec![]).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while receive.business_categories().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = receive.coordinator.refresh_lock.lock().await;
+        })
+        .await
+        .unwrap();
+
+        let expected_msg_url = format!("http://{}/msg", fake.addr);
+        let expected_ctrl_url = format!("http://{}/ctrl", fake.addr);
+        assert_eq!(login_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(receive.business_categories(), vec![json!({"id": 45, "vi": "Ngành thử"})]);
+        assert_eq!(receive.coordinator.login_refreshes.load(Ordering::Acquire), 0);
+        assert_eq!(receive.coordinator.msg_config.lock().unwrap().urls, vec![expected_msg_url.clone()]);
+        assert_eq!(receive.coordinator.msg_config.lock().unwrap().key, KEY);
+        assert_eq!(receive.coordinator.ctrl_config.lock().unwrap().urls, vec![expected_ctrl_url.clone()]);
+        assert_eq!(receive.coordinator.ctrl_config.lock().unwrap().key, KEY);
+        assert!(receive.coordinator.ws_urls.lock().unwrap().is_empty());
+        {
+            let sess = receive.coordinator.session.lock().unwrap();
+            assert_eq!(sess.poll(Channel::Msg).0, &[expected_msg_url.clone()]);
+            assert_eq!(sess.poll(Channel::Ctrl).0, &[expected_ctrl_url.clone()]);
+            assert_eq!(sess.encryption_key(), KEY);
+            assert!(sess.ws_urls().is_empty());
+            assert!(sess.send2me_id().is_empty());
+        }
+        let persisted = SessionStore::new(&root.0).load().unwrap();
+        assert_eq!(persisted.business_categories(), &[json!({"id": 45, "vi": "Ngành thử"})]);
+        assert_eq!(persisted.poll(Channel::Msg).0, &[expected_msg_url]);
+        assert_eq!(persisted.poll(Channel::Ctrl).0, &[expected_ctrl_url]);
+        assert_eq!(persisted.encryption_key(), KEY);
+        receive.stop();
     }
 
     #[tokio::test]

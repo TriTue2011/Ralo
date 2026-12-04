@@ -263,6 +263,15 @@ impl Session {
         }
         !self.poll_msg_urls.is_empty() || !self.poll_ctl_urls.is_empty()
     }
+
+    /// Chỉ cập nhật danh mục ngành từ phản hồi `getLoginInfo`, giữ nguyên URL và khóa phiên.
+    pub fn apply_business_categories(&mut self, config: &serde_json::Map<String, Value>) -> bool {
+        let Some(categories) = extract_business_categories(config) else {
+            return false;
+        };
+        self.business_categories = categories;
+        !self.business_categories.is_empty()
+    }
     pub(crate) fn service(&self,name:&str)->Option<&str>{
         self.service_map[name].as_str().or_else(||self.service_map[name].as_array()?.first()?.as_str())
     }
@@ -353,6 +362,15 @@ mod tests {
         let clear = json!({"features":{"ba_config":{"extra":{"cate_shop":[]}}}});
         restored.apply_login_info(clear.as_object().unwrap());
         assert!(restored.business_categories().is_empty());
+        let with_urls = json!({
+            "zpw_enk": "other-key",
+            "zpw_chts_new": ["https://other.invalid/msg"],
+            "features": {"ba_config": {"extra": {"cate_shop": [{"id": 46, "vi": "Ngành riêng"}]}}}
+        });
+        assert!(restored.apply_business_categories(with_urls.as_object().unwrap()));
+        assert_eq!(restored.business_categories(), &[json!({"id": 46, "vi": "Ngành riêng"})]);
+        assert!(restored.encryption_key().is_empty());
+        assert!(restored.poll(crate::zalo::cursor::Channel::Msg).0.is_empty());
         assert!(Session::default().business_categories().is_empty());
     }
 
