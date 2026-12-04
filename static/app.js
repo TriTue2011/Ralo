@@ -1111,19 +1111,48 @@ function svcSpecialForm(s, cat) {
       add("zalo_emoji", "Emoji Ralo (mã /-heart…)", svcSelect(ui.reactions || [], "(không)"));
       add("auto_emoji", "Tự thêm emoji", svcSelect([["true", "Bật"], ["false", "Tắt"]], "(mặc định)"));
       add("auto_emphasis", "Tự nhấn mạnh số (màu)", svcSelect(["red", "orange", "yellow", "green"], "(không)"));
+      const styleKeys = ["size", "color", "bold", "italic", "underline", "heading", "auto_color"];
+      const resetFields = styleKeys.concat(["emoji", "zalo_emoji", "auto_emoji", "auto_emphasis"]);
+      let partialRetryPending = false;
       btn("Gửi", async () => {
         const t = thread(); if (!t) return;
         if (!val("message")) { svcResult("Thiếu: Nội dung.", false); return; }
         const body = { type: t.type, message: inputs.message.value, format: val("format") || "plain" };
         const style = {};
-        ["size", "color", "bold", "italic", "underline", "heading", "auto_color"].forEach((k) => { if (val(k)) style[k] = val(k); });
+        styleKeys.forEach((k) => { if (val(k)) style[k] = val(k); });
         if (Object.keys(style).length) body.style = style;
         if (val("emoji")) body.emoji = val("emoji");
         if (val("zalo_emoji")) body.zalo_emoji = val("zalo_emoji");
         if (val("auto_emoji")) body.auto_emoji = val("auto_emoji") === "true";
         if (val("auto_emphasis")) body.auto_emphasis = val("auto_emphasis");
         const r = await api("/api/thread/" + encodeURIComponent(t.id) + "/send", "POST", body);
-        if (r.error) svcResult("Lỗi: " + r.error, false); else showJson("Đã gửi", r.data || r);
+        if (r && r.error) {
+          if (r.partial) {
+            const sentMsgs = Array.isArray(r.sent) ? r.sent.filter(Boolean) : [];
+            const sentParts = Number(r.sent_parts) || sentMsgs.length;
+            const totalParts = Number(r.parts) || 0;
+            const remaining = typeof r.remaining === "string" ? r.remaining : "";
+            inputs.message.value = remaining;
+            if (inputs.format) inputs.format.value = "plain";
+            resetFields.forEach((k) => { if (inputs[k]) inputs[k].value = ""; });
+            partialRetryPending = Boolean(remaining);
+            const partLabel = totalParts > 0
+              ? ("Đã gửi " + sentParts + "/" + totalParts + " đoạn, phần còn lại bị lỗi: ")
+              : "Đã gửi một phần, phần còn lại bị lỗi: ";
+            svcResult(
+              partLabel + r.error + (remaining ? " (đã giữ phần chưa gửi trong ô Nội dung; bấm Gửi để gửi tiếp)" : ""),
+              false
+            );
+            return;
+          }
+          svcResult("Lỗi: " + r.error, false);
+          return;
+        }
+        if (partialRetryPending) {
+          inputs.message.value = "";
+          partialRetryPending = false;
+        }
+        showJson("Đã gửi", (r && r.data) || r);
       });
       return { form, ui: "form" };
     }
@@ -2317,6 +2346,28 @@ async function sendChatText() {
       "POST", { type: target.type === "group" ? "group" : "user", message: text });
     const sameThread = Boolean(currentThread && String(currentThread.id) === String(target.id));
     if (r && r.error) {
+      if (r.partial) {
+        const sentMsgs = Array.isArray(r.sent) ? r.sent.filter(Boolean) : [];
+        if (sameThread && sentMsgs.length) {
+          const box = $("chat-history");
+          const cur = Array.from(box.querySelectorAll(".bubble")).length;
+          if (cur === 0) $("chat-empty").hidden = true;
+          renderMessages([...chatRenderedMessages(), ...sentMsgs]);
+        }
+        const sentParts = Number(r.sent_parts) || sentMsgs.length;
+        const totalParts = Number(r.parts) || 0;
+        const partLabel = totalParts > 0
+          ? ("Đã gửi " + sentParts + "/" + totalParts + " đoạn, phần còn lại bị lỗi: ")
+          : "Đã gửi một phần, phần còn lại bị lỗi: ";
+        const errMsg = partLabel + r.error;
+        if (sameThread) {
+          $("chat-notice").hidden = false;
+          $("chat-notice").textContent = errMsg;
+          input.value = typeof r.remaining === "string" ? r.remaining : "";
+        }
+        _setSendError(errMsg, target.id);
+        return;
+      }
       if (sameThread) {
         $("chat-notice").hidden = false;
         $("chat-notice").textContent = "Lỗi gửi tin: " + r.error;
@@ -2329,6 +2380,7 @@ async function sendChatText() {
     if (r && r.message) {
       _setSendError(null, target.id);
       if (sameThread) {
+        $("chat-notice").hidden = true;
         const box = $("chat-history");
         const cur = Array.from(box.querySelectorAll(".bubble")).length;
         if (cur === 0) $("chat-empty").hidden = true;

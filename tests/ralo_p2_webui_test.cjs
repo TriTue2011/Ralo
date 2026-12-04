@@ -405,13 +405,13 @@ function createServicesAppVm(catalogProvider, options = {}) {
     },
     addEventListener() {},
     console,
-    Map, Set, Date, Math, Number, String, Array, Object, JSON, Promise, Error, RegExp,
+    Map, Set, Date: options.Date || Date, Math, Number, String, Array, Object, JSON, Promise, Error, RegExp,
     encodeURIComponent, decodeURIComponent,
   };
   ctx.window = ctx;
   ctx.self = ctx;
   vm.createContext(ctx);
-  vm.runInContext(appJs, ctx, { filename: "static/zalo/app.js" });
+  vm.runInContext(options.appJs || appJs, ctx, { filename: "static/zalo/app.js" });
   return {
     hooks,
     byId,
@@ -438,6 +438,8 @@ function makeEnv(svcMap, options = {}) {
   return createServicesAppVm(catalogProvider, {
     confirm: options.confirm,
     fetchHandler: options.fetchHandler,
+    Date: options.Date,
+    appJs: options.appJs,
     svcHandler: (url, init, parsedBody) => {
       const m = String(url).match(/\/api\/svc\/([^?]+)/);
       const action = m ? m[1] : "";
@@ -1169,4 +1171,148 @@ test("M1. Hợp đồng UI -> svc_catalog.json: 4 nút Duyệt, Tạo nhãn, T�
       assert.ok(argNames.has(key), `${action} cases[1].input chứa khóa lạ ${key} không có trong zca.args`);
     }
   }
+
+  const fixture = JSON.parse(read("tests/contract/p2-write-ui-requests.json"));
+  const actual = await captureP2WriteUiRequests();
+  assert.equal(actual.length, fixture.length, "Số ca UI phải khớp p2-write-ui-requests.json");
+  for (let i = 0; i < fixture.length; i++) {
+    assert.equal(actual[i].name, fixture[i].name, `case[${i}].name`);
+    assert.equal(actual[i].action, fixture[i].action, `${fixture[i].name}.action`);
+    assert.equal(actual[i].method, fixture[i].method, `${fixture[i].name}.method`);
+    assert.equal(actual[i].path, fixture[i].path, `${fixture[i].name}.path`);
+    assert.deepStrictEqual(actual[i].ui_body, fixture[i].ui_body, `${fixture[i].name}.ui_body`);
+  }
+});
+
+function createFixedUtcDate(baseUtcMs) {
+  const RealDate = Date;
+  function FixedDate(...args) {
+    if (!(this instanceof FixedDate)) {
+      return new RealDate(baseUtcMs).toUTCString();
+    }
+    const ctorArgs = args.length === 0
+      ? [baseUtcMs]
+      : (args.length === 1 && typeof args[0] === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(args[0]))
+        ? [args[0] + ":00.000Z"]
+        : args;
+    return Reflect.construct(RealDate, ctorArgs, FixedDate);
+  }
+  Object.setPrototypeOf(FixedDate.prototype, RealDate.prototype);
+  Object.setPrototypeOf(FixedDate, RealDate);
+  FixedDate.prototype.setHours = function setHours(...args) {
+    return RealDate.prototype.setUTCHours.apply(this, args);
+  };
+  FixedDate.now = () => baseUtcMs;
+  FixedDate.UTC = RealDate.UTC;
+  FixedDate.parse = RealDate.parse;
+  return FixedDate;
+}
+
+async function captureP2WriteUiRequests(sourceOverride) {
+  const env = makeEnv({
+    get_pending_group_members: PENDING,
+    get_labels: LABELS,
+    get_auto_reply_list: AUTOREPLIES,
+    get_list_board: { data: [] },
+    get_todo_list: TODOS,
+  }, {
+    Date: createFixedUtcDate(Date.UTC(2026, 11, 2, 0, 0, 0)),
+    appJs: sourceOverride,
+  });
+  env.hooks.S.groups = [{ id: "g1", name: "Nhóm Thử", type: "group" }];
+  env.hooks.S.p2Group = "g1";
+  const box = env.byId.get("svc-page");
+  const captured = [];
+
+  const recordNext = async (name, action, fn) => {
+    const startIdx = env.fetchCalls.length;
+    await fn();
+    await flushN(5);
+    const call = env.fetchCalls.slice(startIdx).find((c) => c.url.includes("/api/svc/" + action));
+    assert.ok(call, `${name}: phải phát request tới /api/svc/${action}`);
+    const parsedUrl = new URL(call.url, "http://localhost");
+    captured.push({
+      name,
+      action,
+      method: call.method,
+      path: parsedUrl.pathname,
+      ui_body: call.body,
+    });
+  };
+
+  await env.hooks.renderP2Pending(box);
+  await flushN(5);
+  await recordNext("review_pending_approve", "review_pending_member_request", () => {
+    buttonsNamed(box, "Duyệt")[0].click();
+  });
+
+  await env.hooks.renderP2Pending(box);
+  await flushN(5);
+  await recordNext("review_pending_reject", "review_pending_member_request", () => {
+    buttonsNamed(box, "Từ chối")[0].click();
+  });
+
+  await env.hooks.renderP2Labels(box);
+  await flushN(5);
+  await recordNext("add_label_default_color", "add_conversation_label", () => {
+    box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Tên nhãn mới").value = "Đối tác";
+    buttonsNamed(box, "Tạo nhãn")[0].click();
+  });
+
+  await recordNext("add_label_custom_color_and_emoji", "add_conversation_label", () => {
+    box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Tên nhãn mới").value = "VIP";
+    box.querySelectorAll('input[type="color"]').find((i) => (i.getAttribute("aria-label") || "") === "Màu nhãn").value = "#ff0000";
+    box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Emoji (không bắt buộc)").value = "⭐";
+    buttonsNamed(box, "Tạo nhãn")[0].click();
+  });
+
+  await env.hooks.renderP2AutoReply(box);
+  await flushN(5);
+  await recordNext("create_auto_reply_basic", "create_auto_reply", () => {
+    box.querySelector("textarea").value = "Chào bạn!";
+    const timeIns = box.querySelectorAll('input[type="time"]');
+    timeIns[0].value = "09:00";
+    timeIns[1].value = "18:00";
+    box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Phạm vi (scope)").value = "all";
+    buttonsNamed(box, "Tạo kịch bản")[0].click();
+  });
+
+  await recordNext("create_auto_reply_with_uids", "create_auto_reply", () => {
+    box.querySelector("textarea").value = "Nghỉ trưa";
+    box.querySelectorAll('input[type="checkbox"]').find((i) => (i.getAttribute("aria-label") || "") === "Bật kịch bản").checked = false;
+    const timeIns = box.querySelectorAll('input[type="time"]');
+    timeIns[0].value = "12:00";
+    timeIns[1].value = "13:30";
+    box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Phạm vi (scope)").value = "1";
+    box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "UID áp dụng (cách nhau bằng dấu phẩy, không bắt buộc)").value = "u1, u2";
+    buttonsNamed(box, "Tạo kịch bản")[0].click();
+  });
+
+  await env.hooks.renderP2Board(box);
+  await flushN(5);
+  await recordNext("create_todo_minimal", "create_todo", () => {
+    box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Tiêu đề công việc").value = "Việc thử";
+    buttonsNamed(box, "Tạo công việc")[0].click();
+  });
+
+  await recordNext("create_todo_full", "create_todo", () => {
+    box.querySelectorAll('input[type="text"]').find((i) => (i.getAttribute("placeholder") || "") === "Tiêu đề công việc").value = "Đặt phòng";
+    box.querySelector("#p2-todo textarea").value = "Phòng họp A";
+    box.querySelectorAll('input[type="datetime-local"]').find((i) => (i.getAttribute("aria-label") || "") === "Hạn hoàn thành").value = "2026-12-02T10:00";
+    const assignBox = box.querySelector("#p2-todo-assignees");
+    assignBox.querySelectorAll("input")[0].value = "u10";
+    buttonsNamed(box, "＋ Thêm người được giao")[0].click();
+    assignBox.querySelectorAll("input")[1].value = "u20";
+    buttonsNamed(box, "Tạo công việc")[0].click();
+  });
+
+  return captured;
+}
+
+test("M1b. Đột biến body UI (members: [it] -> members: []) phải làm đỏ kiểm tra hợp đồng", async () => {
+  assert.ok(appJs.includes("members: [it]"), "static/zalo/app.js phải chứa 'members: [it]'");
+  const fixture = JSON.parse(read("tests/contract/p2-write-ui-requests.json"));
+  const mutated = await captureP2WriteUiRequests(appJs.replace("members: [it]", "members: []"));
+  assert.deepStrictEqual(mutated[0].ui_body.payload.members, []);
+  assert.throws(() => assert.deepStrictEqual(mutated[0].ui_body, fixture[0].ui_body));
 });

@@ -1,0 +1,197 @@
+[
+  {
+    "name": "review_pending_approve",
+    "action": "review_pending_member_request",
+    "method": "POST",
+    "path": "/api/svc/review_pending_member_request",
+    "ui_body": {
+      "groupId": "g1",
+      "payload": {
+        "members": [
+          {
+            "uid": "u123",
+            "name": "Bình",
+            "createdAt": 1764520000
+          }
+        ],
+        "isApprove": true
+      },
+      "confirm": true
+    },
+    "expected_upstream": {
+      "method": "GET",
+      "path": "/api/group/pending-mems/review",
+      "body": {
+        "grid": "g1",
+        "members": ["u123"],
+        "isApprove": 1
+      }
+    }
+  },
+  {
+    "name": "review_pending_reject",
+    "action": "review_pending_member_request",
+    "method": "POST",
+    "path": "/api/svc/review_pending_member_request",
+    "ui_body": {
+      "groupId": "g1",
+      "payload": {
+        "members": [
+          {
+            "uid": "u123",
+            "name": "Bình",
+            "createdAt": 1764520000
+          }
+        ],
+        "isApprove": false
+      },
+      "confirm": true
+    },
+    "expected_upstream": {
+      "method": "GET",
+      "path": "/api/group/pending-mems/review",
+      "body": {
+        "grid": "g1",
+        "members": ["u123"],
+        "isApprove": 0
+      }
+    }
+  },
+  {
+    "name": "add_label_default_color",
+    "action": "add_conversation_label",
+    "method": "POST",
+    "path": "/api/svc/add_conversation_label",
+    "ui_body": {
+      "text": "Đối tác",
+      "color": 3900150,
+      "conversations": []
+    },
+    "expected_upstream": {
+      "method": "POST",
+      "path": "/api/convlabel/manage/add",
+      "body": {
+        "labelInfo": "{\"color\":3900150,\"text\":\"Đối tác\"}",
+        "add": []
+      }
+    }
+  },
+  {
+    "name": "add_label_custom_color_and_emoji",
+    "action": "add_conversation_label",
+    "method": "POST",
+    "path": "/api/svc/add_conversation_label",
+    "ui_body": {
+      "text": "VIP",
+      "color": 16711680,
+      "emoji": "⭐",
+      "conversations": []
+    },
+    "expected_upstream": {
+      "method": "POST",
+      "path": "/api/convlabel/manage/add",
+      "body": {
+        "labelInfo": "{\"color\":16711680,\"emoji\":\"⭐\",\"text\":\"VIP\"}",
+        "add": []
+      }
+    }
+  },
+  {
+    "name": "create_auto_reply_basic",
+    "action": "create_auto_reply",
+    "method": "POST",
+    "path": "/api/svc/create_auto_reply",
+    "ui_body": {
+      "content": "Chào bạn!",
+      "isEnable": true,
+      "startTime": 1796202000000,
+      "endTime": 1796234400000,
+      "scope": "all"
+    },
+    "expected_upstream": {
+      "method": "POST",
+      "path": "/api/autoreply/create",
+      "body": {
+        "cliLang": "vi",
+        "enable": true,
+        "content": "Chào bạn!",
+        "startTime": 1796202000000,
+        "endTime": 1796234400000,
+        "recurrence": ["RRULE:FREQ=DAILY;"],
+        "scope": "all"
+      }
+    }
+  },
+  {
+    "name": "create_auto_reply_with_uids",
+    "action": "create_auto_reply",
+    "method": "POST",
+    "path": "/api/svc/create_auto_reply",
+    "ui_body": {
+      "content": "Nghỉ trưa",
+      "isEnable": false,
+      "startTime": 1796212800000,
+      "endTime": 1796218200000,
+      "scope": "1",
+      "uids": ["u1", "u2"]
+    },
+    "expected_upstream": {
+      "method": "POST",
+      "path": "/api/autoreply/create",
+      "body": {
+        "cliLang": "vi",
+        "enable": false,
+        "content": "Nghỉ trưa",
+        "startTime": 1796212800000,
+        "endTime": 1796218200000,
+        "recurrence": ["RRULE:FREQ=DAILY;"],
+        "scope": "1",
+        "uids": ["u1", "u2"]
+      }
+    }
+  },
+  {
+    "name": "create_todo_minimal",
+    "action": "create_todo",
+    "method": "POST",
+    "path": "/api/svc/create_todo",
+    "ui_body": {
+      "title": "Việc thử",
+      "content": ""
+    },
+    "expected_upstream": {
+      "method": "POST",
+      "path": "/api/board/personal/todo/create",
+      "body": {
+        "title": "Việc thử",
+        "content": "",
+        "src": -1,
+        "imei": "fake-device"
+      }
+    }
+  },
+  {
+    "name": "create_todo_full",
+    "action": "create_todo",
+    "method": "POST",
+    "path": "/api/svc/create_todo",
+    "ui_body": {
+      "title": "Đặt phòng",
+      "content": "Phòng họp A",
+      "dueDate": 1796205600000,
+      "assignees": ["u10", "u20"]
+    },
+    "expected_upstream": {
+      "method": "POST",
+      "path": "/api/board/personal/todo/create",
+      "body": {
+        "title": "Đặt phòng",
+        "content": "Phòng họp A",
+        "dueDate": 1796205600000,
+        "assignees": ["u10", "u20"],
+        "src": -1,
+        "imei": "fake-device"
+      }
+    }
+  }
+]

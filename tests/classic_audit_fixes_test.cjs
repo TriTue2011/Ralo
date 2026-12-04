@@ -884,4 +884,427 @@ describe("Classic WebUI audit fixes", () => {
     api.show("view-login");
     assert.ok(clearedIntervals.includes(888), "session loss / view-login must stop inboxTimer");
   });
+
+  it("(j) sendChatText handles partial response: renders sent parts, restores only remaining, retries without resending delivered prefix", async () => {
+    // Case 1: send -> partial -> retry via #btn-chat-send
+    const sendCalls = [];
+    const { api, getEl, sandbox } = loadLegacyApp({
+      fetch: async (url, init) => {
+        const u = String(url);
+        if (u === "/api/thread/t1/send") {
+          const payload = JSON.parse(init.body);
+          sendCalls.push({ url: u, body: payload });
+          if (sendCalls.length === 1) {
+            return {
+              ok: false,
+              status: 502,
+              json: async () => ({
+                error: "upstream_timeout",
+                partial: true,
+                sent: [{
+                  id: "m-p1",
+                  client_id: "c1",
+                  sender_id: "me",
+                  direction: "out",
+                  kind: "text",
+                  text: "a".repeat(3000),
+                  time: 1700000001,
+                }],
+                sent_parts: 1,
+                parts: 2,
+                remaining: "b".repeat(1000),
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              message: {
+                id: "m-p2",
+                client_id: "c2",
+                sender_id: "me",
+                direction: "out",
+                kind: "text",
+                text: "b".repeat(1000),
+                time: 1700000002,
+              },
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    api.setCurrentThread({ id: "t1", type: "user", name: "Peer" });
+    getEl("chat-empty").hidden = false;
+    getEl("chat-input").value = "a".repeat(3000) + "b".repeat(1000);
+
+    getEl("btn-chat-send").click();
+    await flushMicrotasks();
+
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0].body.message.length, 4000);
+    assert.equal(api.chatRenderedMessages().length, 1);
+    assert.equal(api.chatRenderedMessages()[0].id, "m-p1");
+    assert.equal(api.chatRenderedMessages()[0].text, "a".repeat(3000));
+    assert.equal(getEl("chat-empty").hidden, true);
+    assert.equal(getEl("chat-notice").hidden, false);
+    assert.ok(getEl("chat-notice").textContent.includes("1/2"));
+    assert.ok(getEl("chat-notice").textContent.includes("upstream_timeout"));
+    assert.equal(getEl("chat-input").value, "b".repeat(1000));
+
+    getEl("btn-chat-send").click();
+    await flushMicrotasks();
+
+    assert.equal(sendCalls.length, 2);
+    assert.equal(sendCalls[1].body.message, "b".repeat(1000));
+    assert.equal(sendCalls[1].body.message.length, 1000);
+    assert.ok(!sendCalls[1].body.message.startsWith("a"));
+    assert.deepEqual(Array.from(api.chatRenderedMessages(), (m) => m.id), ["m-p1", "m-p2"]);
+    assert.equal(getEl("chat-input").value, "");
+    assert.equal(getEl("chat-notice").hidden, true);
+
+    // Case 2: partial with empty remaining: "" does NOT restore original text
+    sandbox._fetch = async (url) => {
+      if (String(url) === "/api/thread/t1/send") {
+        return {
+          ok: false,
+          status: 502,
+          json: async () => ({
+            error: "upstream_timeout",
+            partial: true,
+            sent: [{
+              id: "m-p3",
+              client_id: "c3",
+              sender_id: "me",
+              direction: "out",
+              kind: "text",
+              text: "x".repeat(3000),
+              time: 1700000003,
+            }],
+            sent_parts: 1,
+            parts: 1,
+            remaining: "",
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    getEl("chat-input").value = "x".repeat(3000);
+    await api.sendChatText();
+    assert.equal(getEl("chat-input").value, "");
+
+    // Case 3: partial after switching thread while in flight (sameThread === false)
+    let resolveDeferredSend;
+    const deferredSendP = new Promise((r) => { resolveDeferredSend = r; });
+    const case3 = loadLegacyApp({
+      fetch: async (url) => {
+        const u = String(url);
+        if (u === "/api/thread/t1/send") return deferredSendP;
+        if (u.startsWith("/api/thread/t1/history")) return { ok: true, status: 200, json: async () => ({ messages: [] }) };
+        if (u.startsWith("/api/thread/t1/files")) return { ok: true, status: 200, json: async () => ({ files: [] }) };
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    case3.api.setCurrentThread({ id: "t1", type: "user", name: "Peer 1" });
+    case3.getEl("chat-input").value = "a".repeat(3000) + "b".repeat(1000);
+    const inFlightP = case3.api.sendChatText();
+    await flushMicrotasks();
+
+    // Switch to t2 while t1's send is in flight
+    case3.api.setCurrentThread({ id: "t2", type: "user", name: "Peer 2" });
+    case3.api.renderMessages([]);
+    case3.getEl("chat-input").value = "draft-t2";
+    case3.getEl("chat-notice").hidden = true;
+    case3.getEl("chat-notice").textContent = "";
+
+    resolveDeferredSend({
+      ok: false,
+      status: 502,
+      json: async () => ({
+        error: "upstream_timeout",
+        partial: true,
+        sent: [{
+          id: "m-p1",
+          client_id: "c1",
+          sender_id: "me",
+          direction: "out",
+          kind: "text",
+          text: "a".repeat(3000),
+          time: 1700000001,
+        }],
+        sent_parts: 1,
+        parts: 2,
+        remaining: "b".repeat(1000),
+      }),
+    });
+    await inFlightP;
+
+    assert.equal(case3.getEl("chat-input").value, "draft-t2");
+    assert.equal(case3.getEl("chat-notice").hidden, true);
+    assert.ok(!case3.api.chatRenderedMessages().some((m) => m.id === "m-p1"));
+
+    // Switch back to t1 and load history: _setSendError banner must appear
+    case3.api.setCurrentThread({ id: "t1", type: "user", name: "Peer 1" });
+    await case3.api.loadThreadHistory();
+    assert.equal(case3.getEl("chat-notice").hidden, false);
+    assert.ok(case3.getEl("chat-notice").textContent.includes("upstream_timeout"));
+
+    // Case 4: non-partial error without partial: true restores full original text
+    case3.sandbox._fetch = async (url) => {
+      if (String(url) === "/api/thread/t1/send") {
+        return { ok: false, status: 500, json: async () => ({ error: "send_failed" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    case3.api.setCurrentThread({ id: "t1", type: "user", name: "Peer 1" });
+    case3.getEl("chat-input").value = "hello world";
+    await case3.api.sendChatText();
+    assert.equal(case3.getEl("chat-input").value, "hello world");
+    assert.equal(case3.getEl("chat-notice").hidden, false);
+    assert.equal(case3.getEl("chat-notice").textContent, "Lỗi gửi tin: send_failed");
+  });
+
+  it("(k) svcSpecialForm send_message handles partial response: keeps only remaining, resets formatting/emoji on retry, avoids resending delivered prefix", async () => {
+    const catalog = {
+      ui: {
+        emoji: { ok: "✅" },
+        reactions: ["heart"],
+        style: {
+          size: ["off", "small", "big", "auto"],
+          color: ["off", "auto", "red"],
+          toggle: ["off", "on", "auto"],
+          auto_color: ["red", "green"],
+        },
+      },
+    };
+    const sendCalls = [];
+    let nextHandlers = [];
+    const { api, getEl } = loadLegacyApp({
+      fetch: async (url, opts) => {
+        if (String(url) === "/api/thread/t1/send") {
+          const body = opts && opts.body ? JSON.parse(opts.body) : {};
+          sendCalls.push({ url: String(url), body });
+          const fn = nextHandlers.shift();
+          return fn ? fn(body) : { ok: true, status: 200, json: async () => ({ ok: true, data: { msgId: "m-default" } }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    getEl("svc-thread-id").value = "t1";
+    getEl("svc-thread-type").value = "user";
+
+    const built = api.svcSpecialForm({ status: "chat", addon: "send_message" }, catalog);
+    assert.equal(built.ui, "form");
+    const form = built.form;
+    const fieldsByLabel = {};
+    for (const lab of form.children) {
+      if (lab.tagName === "LABEL" && lab.children.length >= 2) {
+        fieldsByLabel[lab.children[0].textContent] = lab.children[1];
+      }
+    }
+    const textarea = fieldsByLabel["Nội dung *"];
+    const sendBtn = form.querySelector("button");
+    assert.ok(textarea, "textarea must exist");
+    assert.ok(sendBtn, "send button must exist");
+
+    const resetLabels = [
+      "Cỡ chữ",
+      "Màu chữ",
+      "In đậm",
+      "In nghiêng",
+      "Gạch chân",
+      "Tiêu đề",
+      "Màu cho chế độ auto",
+      "Emoji (chèn đầu tin)",
+      "Emoji Ralo (mã /-heart…)",
+      "Tự thêm emoji",
+      "Tự nhấn mạnh số (màu)",
+    ];
+    for (const lbl of ["Định dạng chữ", ...resetLabels]) {
+      assert.ok(fieldsByLabel[lbl], "missing field: " + lbl);
+    }
+
+    // Sub-case 1: Codex 2 exact repro + rich formatting/emoji options
+    const setAllFormatting = () => {
+      fieldsByLabel["Định dạng chữ"].value = "markdown";
+      fieldsByLabel["Cỡ chữ"].value = "big";
+      fieldsByLabel["Màu chữ"].value = "red";
+      fieldsByLabel["In đậm"].value = "on";
+      fieldsByLabel["In nghiêng"].value = "on";
+      fieldsByLabel["Gạch chân"].value = "on";
+      fieldsByLabel["Tiêu đề"].value = "on";
+      fieldsByLabel["Màu cho chế độ auto"].value = "green";
+      fieldsByLabel["Emoji (chèn đầu tin)"].value = "ok";
+      fieldsByLabel["Emoji Ralo (mã /-heart…)"].value = "heart";
+      fieldsByLabel["Tự thêm emoji"].value = "true";
+      fieldsByLabel["Tự nhấn mạnh số (màu)"].value = "red";
+    };
+
+    textarea.value = "a".repeat(3000) + "b".repeat(1000);
+    setAllFormatting();
+    nextHandlers.push(
+      async () => ({
+        ok: false,
+        status: 502,
+        json: async () => ({
+          error: "upstream_timeout",
+          partial: true,
+          sent: [{ id: "m-s1", text: "a".repeat(3000) }],
+          sent_parts: 1,
+          parts: 2,
+          remaining: "b".repeat(1000),
+        }),
+      }),
+      async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          data: { msgId: "m-s2" },
+          message: { id: "m-s2", text: "b".repeat(1000) },
+        }),
+      })
+    );
+
+    sendBtn.click();
+    await flushMicrotasks();
+
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0].body.message.length, 4000);
+    assert.equal(sendCalls[0].body.format, "markdown");
+    assert.deepEqual(sendCalls[0].body.style, {
+      size: "big",
+      color: "red",
+      bold: "on",
+      italic: "on",
+      underline: "on",
+      heading: "on",
+      auto_color: "green",
+    });
+    assert.equal(sendCalls[0].body.emoji, "ok");
+    assert.equal(sendCalls[0].body.zalo_emoji, "heart");
+    assert.equal(sendCalls[0].body.auto_emoji, true);
+    assert.equal(sendCalls[0].body.auto_emphasis, "red");
+
+    assert.equal(textarea.value, "b".repeat(1000));
+    assert.equal(textarea.value.length, 1000);
+    assert.equal(fieldsByLabel["Định dạng chữ"].value, "plain");
+    for (const lbl of resetLabels) {
+      assert.equal(fieldsByLabel[lbl].value, "", "expected reset for " + lbl);
+    }
+    assert.ok(getEl("svc-result").className.includes("svc-err"));
+    assert.ok(getEl("svc-result").textContent.includes("1/2"));
+    assert.ok(getEl("svc-result").textContent.includes("upstream_timeout"));
+
+    // Retry: click Gửi again -> must send only remaining 1000 chars without re-applying format/style/emoji
+    sendBtn.click();
+    await flushMicrotasks();
+
+    assert.equal(sendCalls.length, 2);
+    assert.equal(sendCalls[1].body.message, "b".repeat(1000));
+    assert.equal(sendCalls[1].body.message.length, 1000);
+    assert.ok(!sendCalls[1].body.message.startsWith("a"));
+    assert.equal(sendCalls[1].body.format, "plain");
+    assert.equal(sendCalls[1].body.style, undefined);
+    assert.equal(sendCalls[1].body.emoji, undefined);
+    assert.equal(sendCalls[1].body.zalo_emoji, undefined);
+    assert.equal(sendCalls[1].body.auto_emoji, undefined);
+    assert.equal(sendCalls[1].body.auto_emphasis, undefined);
+    assert.equal(textarea.value, "");
+    assert.ok(getEl("svc-result").className.includes("svc-ok"));
+    assert.ok(getEl("svc-result").textContent.includes("Đã gửi"));
+
+    // Sub-case 2: partial followed by non-partial failure on retry, then final retry success
+    textarea.value = "head-part|tail-part";
+    fieldsByLabel["Định dạng chữ"].value = "markdown";
+    nextHandlers.push(
+      async () => ({
+        ok: false,
+        status: 502,
+        json: async () => ({
+          error: "partial_err",
+          partial: true,
+          sent: [{ id: "m-s2a", text: "head-part|" }],
+          sent_parts: 1,
+          parts: 2,
+          remaining: "tail-part",
+        }),
+      }),
+      async () => ({
+        ok: false,
+        status: 502,
+        json: async () => ({ error: "temp_down" }),
+      }),
+      async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, data: { msgId: "m-s3" } }),
+      })
+    );
+
+    sendBtn.click();
+    await flushMicrotasks();
+    assert.equal(textarea.value, "tail-part");
+
+    sendBtn.click();
+    await flushMicrotasks();
+    assert.equal(sendCalls.length, 4);
+    assert.equal(sendCalls[3].body.message, "tail-part");
+    assert.equal(textarea.value, "tail-part");
+    assert.ok(getEl("svc-result").className.includes("svc-err"));
+    assert.ok(getEl("svc-result").textContent.includes("temp_down"));
+
+    sendBtn.click();
+    await flushMicrotasks();
+    assert.equal(sendCalls.length, 5);
+    assert.equal(sendCalls[4].body.message, "tail-part");
+    assert.equal(sendCalls[4].body.format, "plain");
+    assert.equal(sendCalls[4].body.style, undefined);
+    assert.equal(sendCalls[4].body.emoji, undefined);
+    assert.equal(textarea.value, "");
+
+    // Sub-case 3: partial with empty remaining: ""
+    textarea.value = "only-part";
+    nextHandlers.push(async () => ({
+      ok: false,
+      status: 502,
+      json: async () => ({
+        error: "post_send_err",
+        partial: true,
+        sent: [{ id: "m-s4", text: "only-part" }],
+        sent_parts: 1,
+        parts: 1,
+        remaining: "",
+      }),
+    }));
+    sendBtn.click();
+    await flushMicrotasks();
+    assert.equal(sendCalls.length, 6);
+    assert.equal(textarea.value, "");
+
+    sendBtn.click();
+    await flushMicrotasks();
+    assert.equal(sendCalls.length, 6);
+    assert.equal(getEl("svc-result").textContent, "Thiếu: Nội dung.");
+
+    // Sub-case 4: normal non-partial error on initial send preserves textarea and formatting/emoji
+    textarea.value = "hello *world*";
+    fieldsByLabel["Định dạng chữ"].value = "markdown";
+    fieldsByLabel["Emoji (chèn đầu tin)"].value = "ok";
+    nextHandlers.push(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: "send_failed" }),
+    }));
+    sendBtn.click();
+    await flushMicrotasks();
+    assert.equal(sendCalls.length, 7);
+    assert.equal(textarea.value, "hello *world*");
+    assert.equal(fieldsByLabel["Định dạng chữ"].value, "markdown");
+    assert.equal(fieldsByLabel["Emoji (chèn đầu tin)"].value, "ok");
+    assert.equal(getEl("svc-result").textContent, "Lỗi: send_failed");
+  });
 });
