@@ -1472,7 +1472,7 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
     // MenuItem thường mới phát MenuEvent (Find, item của tray); Quit/Close
     // là PredefinedMenuItem nên AppKit tự xử lý, không qua kênh này.
     let menu_proxy = main_proxy.clone();
-    muda::MenuEvent::set_event_handler(Some(move |event| {
+    muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
         if let Some(action) = menu_action_for(event.id().as_ref()) {
             let _ = menu_proxy.send_event(AppEvent::MenuAction(action));
         }
@@ -1480,7 +1480,7 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
     // P3-4: bấm trái vào icon tray (chỉ tính lúc nhấn xuống, tránh đếm 2 lần
     // Down/Up) -> hiện cửa sổ chính. Menu của tray vẫn mở khi bấm phải.
     let tray_proxy = main_proxy.clone();
-    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event: tray_icon::TrayIconEvent| {
         if let tray_icon::TrayIconEvent::Click {
             button: tray_icon::MouseButton::Left,
             button_state: tray_icon::MouseButtonState::Down,

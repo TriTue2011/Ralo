@@ -414,8 +414,10 @@ struct ZCloudState {
 }
 
 async fn fake_zcloud(State(state): State<ZCloudState>, request: Request) -> Response {
-    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let (cloud_hdr, family_hdr, origin) = (header("cloud-viewer-key"), header("zfamily-viewer-key"), header("origin"));
+    let (cloud_hdr, family_hdr, origin) = {
+        let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        (header("cloud-viewer-key"), header("zfamily-viewer-key"), header("origin"))
+    };
     let (method, path, q, encoded) = extract_params(request).await;
     if path == "/api/getCloudViewerKey" {
         assert_eq!(method, "GET");

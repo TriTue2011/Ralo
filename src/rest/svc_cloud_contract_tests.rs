@@ -101,8 +101,10 @@ struct B2State {
 }
 
 async fn fake_b2_cloud(State(state): State<B2State>, request: Request) -> Response {
-    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let (cloud_hdr, family_hdr) = (header("cloud-viewer-key"), header("zfamily-viewer-key"));
+    let (cloud_hdr, family_hdr) = {
+        let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        (header("cloud-viewer-key"), header("zfamily-viewer-key"))
+    };
     let (method, path, q, encoded) = b2_extract(request).await;
     // Chấp nhận CẢ đường viewer key cũ (service map + imei) lẫn mới
     // (authDomain + params rỗng) để test ĐỎ rơi đúng vào assert fixture
