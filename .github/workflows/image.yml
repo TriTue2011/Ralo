@@ -238,8 +238,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Bộ đệm gha tách theo kiến trúc; đọc thêm phạm vi mặc định (job verify dựng amd64 vào đó với cùng build-args,
-      # bản dựng QEMU cũ để lại cả lớp arm64) để lượt đầu không nguội hẳn.
+      # Bộ đệm gha tách theo kiến trúc (ghi cùng scope thì ghi đè nhau); đọc thêm scope mặc định vì job verify vừa dựng amd64
+      # vào đó với cùng build-args ⇒ chân amd64 trúng bộ đệm. Chân arm64 lượt đầu sẽ nguội (verify đã ghi đè scope mặc định).
       - name: Đẩy ảnh zalo-rs linux/${{ matrix.arch }} theo digest
         id: image
         uses: docker/build-push-action@v6
