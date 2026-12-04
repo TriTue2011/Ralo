@@ -2107,12 +2107,26 @@ impl CallService {
         self.finish(call_id,"user_rejected").ok_or(CallServiceError::Business("no_incoming_call"))?;
         let answer = self.chat.voicecall("answer", json!({"callerId":offer.caller_id,"callId":call_id,"status":3,"codec":"[]\n",
             "rtcpAddress":"","rtpAddress":"","session_id":offer.session_id,"extendData":"{}\n","subCommand":3})).await;
-        let (zalo_ok, zalo_error) = Self::signal_step_ok(&answer);
-        let mut detail = format!("signal=11303_status3 zalo_ok={zalo_ok}");
-        if !zalo_error.is_empty() {
-            detail.push_str(&format!(" reason={}", trace::safe_reason(zalo_error)));
+        let (mut zalo_ok, mut zalo_error) = Self::signal_step_ok(&answer);
+        if zalo_ok {
+            self.trace.note(call_id, "reject_request", "signal=11303_status3 zalo_ok=true");
+        } else {
+            self.trace.note(call_id, "fallback", "from=reject_11303 action=cancel_and_endcall");
+            let cancelled = self.chat.voicecall("cancel", json!({"callerId":offer.caller_id,"callId":call_id,"callType":if target.call_type == "video" { 3 } else { 1 },"status":0,"imei":self.chat.device()})).await;
+            let ended_peer = self.chat.voicecall("endcall", json!({"uidTo":offer.caller_id,"callId":call_id,"status":3,"imei":self.chat.device()})).await;
+            let (cancel_ok, cancel_err) = Self::signal_step_ok(&cancelled);
+            let (end_ok, end_err) = Self::signal_step_ok(&ended_peer);
+            zalo_ok = cancel_ok && end_ok;
+            if !zalo_ok { zalo_error = if !cancel_ok { cancel_err } else { end_err }; }
+            self.trace.note(
+                call_id,
+                "reject_request",
+                &format!(
+                    "signal=cancel_endcall zalo_ok={zalo_ok}{}",
+                    if zalo_error.is_empty() { String::new() } else { format!(" reason={}", trace::safe_reason(zalo_error)) }
+                ),
+            );
         }
-        self.trace.note(call_id, "reject_request", &detail);
         Ok(json!({"ok":true,"ended_call_id":call_id,"zalo_ok":zalo_ok,"zalo_error":zalo_error}))
     }
 
