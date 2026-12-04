@@ -2202,3 +2202,84 @@ async fn moi_lam_all_14_group_call_services() {
         assert_eq!(body["isShareScreen"], 1);
     }
 }
+
+#[tokio::test]
+async fn m10_svc_answer_voice_call_rejects_non_string_codec_without_sending_11303() {
+    let (app, _root, _server, vc, cookie) = setup_voicecall().await;
+    vc.incoming_batches.lock().unwrap().push_back(json!({
+        "controls": [{
+            "content": {
+                "act_type": "voip",
+                "data": json!({
+                    "act": "request",
+                    "callId": 777,
+                    "callerId": "synthetic-peer",
+                    "callerName": "Synthetic caller",
+                    "session": "012345678901234567890123456789ab",
+                    "codec": r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#,
+                    "rtpAddress": "127.0.0.1:4400",
+                    "rtcpAddress": "127.0.0.1:4401",
+                    "params": {"ts": crate::auth::now() * 1000.0}
+                }).to_string()
+            }
+        }]
+    }));
+    until_cond(|| {
+        vc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p, _)| p == "/api/voicecall/ringring")
+    })
+    .await;
+
+    for bad in [
+        json!([]),
+        json!([{"name": "opus/16000/1", "payload": 112, "frmPtime": 20}]),
+        json!(123),
+        json!({}),
+        json!(true),
+    ] {
+        let res = send(
+            &app,
+            "POST",
+            "/api/svc/answer_voice_call",
+            &cookie,
+            json!({"call_id": 777, "codec": bad}).to_string(),
+        )
+        .await;
+        assert_eq!((res.0, res.2), (400, json!({"error": "codec phai la chuoi"})));
+        assert!(
+            !vc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p, _)| p == "/api/voicecall/answer" || p == "/api/voicecall/requestcall")
+        );
+    }
+
+    let ctrl = send(&app, "POST", "/api/svc/create_controller", &cookie, "{}").await;
+    assert_eq!(ctrl.0, 200);
+    assert_eq!(ctrl.2["data"]["snapshot"]["active"]["call_id"], "777");
+    assert_eq!(ctrl.2["data"]["snapshot"]["active"]["status"], "incoming");
+
+    let empty_arr = send(
+        &app,
+        "POST",
+        "/api/svc/answer_voice_call",
+        &cookie,
+        json!({"call_id": 777, "codec": "[]"}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        (empty_arr.0, empty_arr.2),
+        (400, json!({"error": "unsupported_codec"}))
+    );
+    assert!(
+        !vc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p, _)| p == "/api/voicecall/answer" || p == "/api/voicecall/requestcall")
+    );
+}
