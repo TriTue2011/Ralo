@@ -795,11 +795,11 @@ function createMockDom() {
     "me-btn", "btn-cog", "chat-back", "q", "btn-reload", "btn-font", "btn-call", "btn-video",
     "btn-info", "btn-thread-svc", "btn-attach", "btn-img", "file-in", "img-in", "btn-sticker",
     "btn-rec", "btn-emoji", "qr-again", "qr-back", "btn-more", "list", "info", "qr",
-    "emoji", "stickers",
+    "emoji", "stickers", "attach-tray", "toast",
   ]) {
     const el = createElement(id === "file-in" || id === "img-in" || id === "q" ? "input" : "div");
     el.id = id;
-    if (id === "emoji" || id === "stickers" || id === "qr") el.hidden = true;
+    if (id === "emoji" || id === "stickers" || id === "qr" || id === "attach-tray" || id === "toast") el.hidden = true;
     appEl.appendChild(el);
   }
 
@@ -867,6 +867,7 @@ function createSandbox(options = {}) {
   const { document, selection, makeEvent } = createMockDom();
   let hookData = null;
   const fetchCalls = [];
+  const sendfileCalls = [];
 
   class FakeImage {
     constructor() { this.naturalWidth = 640; this.naturalHeight = 480; }
@@ -919,7 +920,11 @@ function createSandbox(options = {}) {
     IntersectionObserver: class { observe() {} disconnect() {} unobserve() {} },
     Audio: class { play() { return Promise.resolve(); } pause() {} },
     EventSource: class { addEventListener() {} removeEventListener() {} close() {} },
-    FormData: class { append() {} },
+    FormData: class {
+      constructor() { this._entries = []; }
+      append(k, v, n) { this._entries.push([String(k), v, n]); }
+      get(k) { const f = this._entries.find(([key]) => key === String(k)); return f ? f[1] : null; }
+    },
     File: class {},
     Blob: class {},
     URL: Object.assign(function FakeURL(u, b) { return new URL(u, b || "http://localhost:8095"); }, {
@@ -930,6 +935,18 @@ function createSandbox(options = {}) {
       const sUrl = String(url);
       const method = String(init.method || "GET").toUpperCase();
       const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
+      if (method === "POST" && /\/api\/thread\/[^/]+\/sendfile(?:\?|$)/.test(sUrl)) {
+        sendfileCalls.push({ url: sUrl, method, form: init.body });
+        if (typeof options.onSendFile === "function") {
+          const custom = await options.onSendFile({ url: sUrl, method, form: init.body, callIndex: sendfileCalls.length - 1 });
+          if (custom && typeof custom === "object") {
+            const payload = custom.body !== undefined ? custom.body : custom;
+            const status = custom.status || (payload && payload.error ? 502 : 200);
+            return { ok: status >= 200 && status < 300, status, json: async () => payload, text: async () => JSON.stringify(payload) };
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{"ok":true}' };
+      }
       if (method === "POST" && (/\/api\/thread\/[^/]+\/send(?:\?|$)/.test(sUrl) || /\/api\/svc\/quote_message(?:\?|$)/.test(sUrl))) {
         fetchCalls.push({ url: sUrl, method, body });
         if (typeof options.onSend === "function") {
@@ -965,7 +982,7 @@ function createSandbox(options = {}) {
   vm.createContext(sandbox);
   vm.runInContext(appSrc, sandbox, { filename: appJsPath });
 
-  return { sandbox, hook: hookData, document, selection, makeEvent, fetchCalls };
+  return { sandbox, hook: hookData, document, selection, makeEvent, fetchCalls, sendfileCalls };
 }
 
 function setupGroup(env) {
@@ -1987,4 +2004,239 @@ test("8.3 M2: non-partial failure restores full composer; thread switch during p
 
   assert.equal(envB.hook.extractComposerContent(edB).text, "tin mới", "switching thread must NOT overwrite the new thread composer");
   assert.equal(envB.hook.S.msgs.some((m) => m.id === "m-old"), false, "sent part from old thread must NOT merge into new thread's S.msgs");
+});
+
+test("8.4 M2: file (PDF) + 4000-char caption partial failure merges sent part, keeps only 1000-char remaining in #msg-in without re-queuing file, and retry #btn-send sends only remaining", async () => {
+  const part1Text = "a".repeat(3000);
+  const part2Text = "b".repeat(1000);
+  const fullText = part1Text + part2Text;
+  const pdfMsg = { id: "m-pdf", msgId: "m-pdf", sender_id: "me", sender_name: "Tôi", kind: "file", file_name: "bao-cao.pdf", ts: 1700000400, is_self: true };
+  const part1Msg = { id: "m-cap1", msgId: "m-cap1", sender_id: "me", sender_name: "Tôi", text: part1Text, ts: 1700000401, is_self: true };
+  const part2Msg = { id: "m-cap2", msgId: "m-cap2", sender_id: "me", sender_name: "Tôi", text: part2Text, ts: 1700000402, is_self: true };
+
+  let sendAttempt = 0;
+  const env = createSandbox({
+    onSendFile: async () => ({ status: 200, body: { ok: true, message: pdfMsg } }),
+    onSend: async () => {
+      sendAttempt++;
+      if (sendAttempt === 1) {
+        return {
+          status: 502,
+          body: {
+            error: "upstream timeout",
+            partial: true,
+            sent: [part1Msg],
+            sent_parts: 1,
+            parts: 2,
+            remaining: part2Text,
+          },
+        };
+      }
+      return { status: 200, body: { ok: true, message: part2Msg } };
+    },
+  });
+  const { hook, document, fetchCalls, sendfileCalls, makeEvent } = env;
+  hook.S.uid = "me";
+  hook.S.me = { id: "me", name: "Tôi", avatar: "" };
+  hook.S.cur = { id: "u10", type: "user", name: "An" };
+  hook.S.msgs = [];
+  hook.S.conv = {};
+  hook.S.replyTo = null;
+  hook.S.mentions = [];
+  hook.S.pending = [{ name: "bao-cao.pdf", type: "application/pdf", size: 1234 }];
+  hook.renderTray();
+  hook.clearComposer();
+
+  const ed = document.getElementById("msg-in");
+  const btnSend = document.getElementById("btn-send");
+  const notice = document.getElementById("chat-notice");
+  const tray = document.getElementById("attach-tray");
+  ed.appendChild(document.createTextNode(fullText));
+  ed.classList.remove("is-empty");
+
+  btnSend.dispatchEvent(makeEvent("click"));
+  await flushN(10);
+
+  assert.equal(sendfileCalls.length, 1, "PDF must be uploaded once");
+  assert.equal(sendfileCalls[0].form.get("kind"), "file");
+  assert.equal(fetchCalls.length, 1, "caption must be sent once on first attempt");
+  assert.equal(fetchCalls[0].body.message, fullText);
+  assert.ok(hook.S.msgs.some((m) => m.id === "m-pdf"), "uploaded PDF must be merged into S.msgs");
+  assert.ok(hook.S.msgs.some((m) => m.id === "m-cap1"), "first sent caption part must be merged into S.msgs");
+  assert.equal(hook.S.pending.length, 0, "sent file must NOT be re-queued into S.pending");
+  assert.equal(tray.hidden, true, "#attach-tray must stay hidden");
+  assert.equal(notice.hidden, false, "#chat-notice must show partial error");
+  assert.ok(notice.classList.contains("bad"), "#chat-notice must have .bad class");
+  assert.ok(notice.textContent.includes("1/2"), "#chat-notice must state 1/2 sent parts");
+
+  const afterPartial = hook.extractComposerContent(ed);
+  assert.equal(afterPartial.text, part2Text, "composer must retain ONLY remaining 1000-char caption tail");
+  assert.equal(afterPartial.text.length, 1000);
+  assert.equal(ed.classList.contains("is-empty"), false);
+  assert.equal(btnSend.hidden, false);
+
+  // Retry via #btn-send
+  btnSend.dispatchEvent(makeEvent("click"));
+  await flushN(10);
+
+  assert.equal(sendfileCalls.length, 1, "retry must NOT re-upload the PDF");
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].body.message, part2Text, "retry must send ONLY remaining 1000-char tail");
+  assert.equal(hook.extractComposerContent(ed).text, "", "composer must clear after 200");
+  assert.equal(ed.classList.contains("is-empty"), true);
+  assert.equal(notice.hidden, true, "#chat-notice must clear after 200");
+  assert.ok(hook.S.msgs.some((m) => m.id === "m-pdf"));
+  assert.ok(hook.S.msgs.some((m) => m.id === "m-cap1"));
+  assert.ok(hook.S.msgs.some((m) => m.id === "m-cap2"));
+});
+
+test("8.5 M2: group file (PDF) + long caption with UTF-16 emoji and @mentions partial failure rebases only tail mentions and retries without re-uploading file", async () => {
+  const prefixFiller = "a".repeat(2900);
+  const part1Text = "😀 @Nguyễn Huy Văn " + prefixFiller + " ";
+  const part2Text = "😀 @Lan nhé";
+  const pdfMsg = { id: "m-gpdf", msgId: "m-gpdf", sender_id: "me", sender_name: "Tôi", kind: "file", file_name: "tai-lieu.pdf", ts: 1700000500, is_self: true };
+  const part1Msg = { id: "m-gcap1", msgId: "m-gcap1", sender_id: "me", sender_name: "Tôi", text: part1Text, ts: 1700000501, is_self: true };
+  const part2Msg = { id: "m-gcap2", msgId: "m-gcap2", sender_id: "me", sender_name: "Tôi", text: part2Text, ts: 1700000502, is_self: true };
+
+  let sendAttempt = 0;
+  const env = createSandbox({
+    onSendFile: async () => ({ status: 200, body: { ok: true, message: pdfMsg } }),
+    onSend: async () => {
+      sendAttempt++;
+      if (sendAttempt === 1) {
+        return {
+          status: 502,
+          body: {
+            error: "gateway reset",
+            partial: true,
+            sent: [part1Msg],
+            sent_parts: 1,
+            parts: 2,
+            remaining: part2Text,
+          },
+        };
+      }
+      return { status: 200, body: { ok: true, message: part2Msg } };
+    },
+  });
+  const { hook, document, fetchCalls, sendfileCalls, makeEvent } = env;
+  const ed = setupGroup(env);
+  hook.S.msgs = [];
+  hook.S.conv = {};
+  hook.S.pending = [{ name: "tai-lieu.pdf", type: "application/pdf", size: 2048 }];
+  hook.renderTray();
+
+  ed.appendChild(document.createTextNode("😀 "));
+  ed.appendChild(hook.createMentionTag("u1", "Nguyễn Huy Văn"));
+  ed.appendChild(document.createTextNode(" " + prefixFiller + " 😀 "));
+  ed.appendChild(hook.createMentionTag("u2", "Lan"));
+  ed.appendChild(document.createTextNode(" nhé"));
+  ed.classList.remove("is-empty");
+  hook.syncMentionsFromEditor(ed);
+
+  const btnSend = document.getElementById("btn-send");
+  btnSend.dispatchEvent(makeEvent("click"));
+  await flushN(10);
+
+  assert.equal(sendfileCalls.length, 1);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].body.message, part1Text + part2Text);
+  assert.equal(fetchCalls[0].body.mentions.length, 2);
+  assert.equal(hook.S.pending.length, 0, "sent file must NOT be re-queued");
+
+  const chips = ed.querySelectorAll("span.mention-tag");
+  assert.equal(chips.length, 1, "only @Lan chip should remain in composer");
+  assertChip(chips[0], "u2", "@Lan");
+  assert.deepEqual(plainJson(hook.S.mentions), [{ uid: "u2", name: "Lan" }]);
+
+  const rebased = hook.extractComposerContent(ed);
+  assert.equal(rebased.text, part2Text);
+  assert.deepEqual(plainJson(rebased.mentions), [{ uid: "u2", name: "Lan", pos: 3, len: 4 }]);
+
+  btnSend.dispatchEvent(makeEvent("click"));
+  await flushN(10);
+
+  assert.equal(sendfileCalls.length, 1, "retry must NOT re-upload file");
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].body.message, part2Text);
+  assert.deepEqual(plainJson(fetchCalls[1].body.mentions), [{ uid: "u2", name: "Lan", pos: 3, len: 4 }]);
+});
+
+test("8.6 M2: file + caption non-partial failure restores full caption without re-queuing file; thread switch during partial caption failure does not overwrite new thread composer", async () => {
+  // Part A: non-partial failure (HTTP 500) on /send after /sendfile 200
+  let attemptA = 0;
+  const envA = createSandbox({
+    onSendFile: async () => ({ status: 200, body: { ok: true, message: { id: "m-pdf-a", kind: "file", file_name: "a.pdf", ts: 1700000600, is_self: true } } }),
+    onSend: async () => {
+      attemptA++;
+      if (attemptA === 1) return { status: 500, body: { error: "network down" } };
+      return { status: 200, body: { ok: true, message: { id: "m-cap-a", text: "xin chào @Lan", ts: 1700000601, is_self: true } } };
+    },
+  });
+  const edA = setupGroup(envA);
+  envA.hook.S.msgs = [];
+  envA.hook.S.conv = {};
+  envA.hook.S.pending = [{ name: "a.pdf", type: "application/pdf", size: 512 }];
+  envA.hook.renderTray();
+  edA.appendChild(envA.document.createTextNode("xin chào "));
+  edA.appendChild(envA.hook.createMentionTag("u2", "Lan"));
+  edA.classList.remove("is-empty");
+  envA.hook.syncMentionsFromEditor(edA);
+
+  const btnSendA = envA.document.getElementById("btn-send");
+  btnSendA.dispatchEvent(envA.makeEvent("click"));
+  await flushN(10);
+
+  assert.equal(envA.sendfileCalls.length, 1);
+  assert.equal(envA.hook.S.pending.length, 0, "uploaded file must NOT be re-queued on caption failure");
+  assert.equal(envA.hook.extractComposerContent(edA).text, "xin chào @Lan");
+  assert.equal(edA.querySelectorAll("span.mention-tag").length, 1);
+  assert.deepEqual(plainJson(envA.hook.S.mentions), [{ uid: "u2", name: "Lan" }]);
+
+  btnSendA.dispatchEvent(envA.makeEvent("click"));
+  await flushN(10);
+  assert.equal(envA.sendfileCalls.length, 1, "retry must send only caption, not re-upload file");
+  assert.equal(envA.fetchCalls.length, 2);
+  assert.equal(envA.fetchCalls[1].body.message, "xin chào @Lan");
+  assert.deepEqual(plainJson(envA.fetchCalls[1].body.mentions), [{ uid: "u2", name: "Lan", pos: 9, len: 4 }]);
+
+  // Part B: thread switch while caption /send is in flight after /sendfile
+  let resolveSend;
+  const envB = createSandbox({
+    onSendFile: async () => ({ status: 200, body: { ok: true, message: { id: "m-pdf-b", kind: "file", file_name: "b.pdf", ts: 1700000700, is_self: true } } }),
+    onSend: () => new Promise((r) => { resolveSend = r; }),
+  });
+  const edB = setupGroup(envB);
+  envB.hook.S.msgs = [];
+  envB.hook.S.conv = {};
+  envB.hook.S.pending = [{ name: "b.pdf", type: "application/pdf", size: 512 }];
+  envB.hook.renderTray();
+  edB.appendChild(envB.document.createTextNode("đoạn 1 đoạn 2"));
+  edB.classList.remove("is-empty");
+
+  const sendPromise = envB.hook.sendText();
+  await flushN(5);
+
+  envB.hook.S.cur = { id: "u99", type: "user", name: "Khách" };
+  envB.hook.S.msgs = [{ id: "existing-99", text: "cũ" }];
+  envB.hook.clearComposer();
+  edB.appendChild(envB.document.createTextNode("tin mới"));
+  edB.classList.remove("is-empty");
+
+  resolveSend({
+    status: 502,
+    body: {
+      error: "timeout",
+      partial: true,
+      sent: [{ id: "m-old-cap", msgId: "m-old-cap", sender_id: "me", text: "đoạn 1 ", ts: 1700000701, is_self: true }],
+      sent_parts: 1,
+      parts: 2,
+      remaining: "đoạn 2",
+    },
+  });
+  await sendPromise;
+  await flushN(5);
+
+  assert.equal(envB.hook.extractComposerContent(edB).text, "tin mới", "switching thread must NOT overwrite the new thread composer");
+  assert.equal(envB.hook.S.msgs.some((m) => m.id === "m-old-cap"), false, "sent caption part from old thread must NOT merge into new thread's S.msgs");
 });

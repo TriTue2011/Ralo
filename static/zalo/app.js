@@ -6415,8 +6415,30 @@ async function sendFiles(files, caption, mentions) {
     }
   }
   if (caption && !inlineCaption && ok && S.cur === cur) {
-    const sent = await sendRaw(caption, wireMentions.length ? { mentions: wireMentions } : null);
-    if (!sent) { toast("Đã gửi " + ok + " tệp, chưa gửi được chú thích.", 5000); return; }
+    const rawResult = {};
+    const sent = await sendRaw(caption, wireMentions.length ? { mentions: wireMentions } : null, rawResult);
+    if (!sent) {
+      if (S.cur === cur) {
+        const mentionMeta = mentions.map((m) => (m && m.uid && !m.name && Number.isInteger(m.pos) && Number.isInteger(m.len) && m.pos >= 0 && m.len > 0 && m.pos + m.len <= caption.length
+          ? Object.assign({}, m, { name: caption.slice(m.pos, m.pos + m.len).replace(/^@+/, "") })
+          : m));
+        if (rawResult.partial) {
+          if (rawResult.partial.remaining) {
+            if (typeof rebasePartialComposerState === "function" && typeof restoreComposerFromRebased === "function") {
+              const rebased = rebasePartialComposerState(caption, rawResult.partial.remaining, mentionMeta, []);
+              restoreComposerFromRebased($("msg-in"), rebased.text, rebased.mentions, rebased.entities);
+            }
+          } else {
+            S.mentions = [];
+            if (typeof autosize === "function") autosize();
+          }
+        } else if (typeof restoreComposerFromRebased === "function") {
+          restoreComposerFromRebased($("msg-in"), caption, mentionMeta, []);
+        }
+      }
+      toast("Đã gửi " + ok + " tệp, chưa gửi được chú thích.", 5000);
+      return;
+    }
   }
   if (ok) { setNotice(""); toast("Đã gửi " + ok + " tệp."); } else $("toast").hidden = true;
 }
