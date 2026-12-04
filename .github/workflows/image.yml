@@ -198,7 +198,7 @@ jobs:
             echo "::error::Nhánh add-on: /data/state không thuộc uid 10001 (không có thư mục, hoặc chown không chạy)"
             exit 1
           fi
-          ENV_DUMP="$(docker exec zalo-rs-smoke-addon cat /proc/1/environ | tr '\0' '\n')"
+          ENV_DUMP="$(docker exec -u 0 zalo-rs-smoke-addon cat /proc/1/environ | tr '\0' '\n')"
           if ! grep -qx 'ZALO_PC_INGRESS=1' <<< "$ENV_DUMP"; then
             echo "::error::Nhánh add-on: ZALO_PC_INGRESS=1 chưa được bật khi có options.json"
             exit 1
