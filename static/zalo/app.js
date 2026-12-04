@@ -9619,7 +9619,7 @@ function renderFeed() {
     let timeLabel = (item && item.time_label) || baseTimeLabel;
     if (!(item && item.time_label) && (kind === "profile_activity" || kind === "my_album") && baseTimeLabel) {
       if (item && item.time_source === "observed") timeLabel = "Quan sát lúc: " + baseTimeLabel;
-      else if (tsSec > 0) timeLabel = "Hoạt động tài khoản gần nhất: " + baseTimeLabel;
+      else if (item && item.time_source === "account_last_action") timeLabel = "Hoạt động tài khoản gần nhất: " + baseTimeLabel;
     }
     const badge = (item && (item.status_badge || item.badge || item.kind_label)) || (kind === "cover" ? "Đổi ảnh bìa" : kind === "avatar" ? "Đổi ảnh đại diện" : kind === "status" ? "Trạng thái" : kind === "profile" ? "Hồ sơ" : "");
     const contentText = String((item && (item.text || item.content || item.status || item.caption)) || "");

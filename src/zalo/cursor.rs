@@ -68,7 +68,7 @@ pub fn text(value: &Value) -> String {
 struct ResetMeta {
     base_epoch: Option<u64>,
     token: Option<u64>,
-    prev_token: Option<u64>,
+    ancestor_tokens: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,7 +119,7 @@ impl Cursor {
                 ResetMeta {
                     base_epoch: None,
                     token: other.2.token,
-                    prev_token: None,
+                    ancestor_tokens: Vec::new(),
                 },
             );
         } else if other.1 == self.1 {
@@ -141,18 +141,17 @@ impl Cursor {
             return self.0 != before;
         }
         if incoming.2.base_epoch.is_some()
-            && incoming.2.prev_token.is_some()
-            && incoming.2.prev_token == self.2.token
+            && self.2.token.is_some_and(|tok| incoming.2.ancestor_tokens.contains(&tok))
             && incoming.1 > self.1
         {
-            let next_epoch = self.1.saturating_add(1);
+            let next_epoch = self.1.saturating_add(1).max(incoming.1);
             *self = Self(
                 incoming.0.clone(),
                 next_epoch,
                 ResetMeta {
                     base_epoch: None,
                     token: incoming.2.token,
-                    prev_token: None,
+                    ancestor_tokens: Vec::new(),
                 },
             );
             return true;
@@ -167,14 +166,14 @@ impl Cursor {
         }
         if effective_base == self.1 {
             if is_reset {
-                let next_epoch = self.1.saturating_add(1);
+                let next_epoch = self.1.saturating_add(1).max(incoming.1);
                 *self = Self(
                     incoming.0.clone(),
                     next_epoch,
                     ResetMeta {
                         base_epoch: None,
                         token: incoming.2.token,
-                        prev_token: None,
+                        ancestor_tokens: Vec::new(),
                     },
                 );
                 return true;
@@ -194,7 +193,7 @@ impl Cursor {
             ResetMeta {
                 base_epoch: None,
                 token: incoming.2.token,
-                prev_token: None,
+                ancestor_tokens: Vec::new(),
             },
         );
         true
@@ -224,7 +223,7 @@ impl Cursor {
         out.2 = ResetMeta {
             base_epoch: None,
             token: Self::token_from_value(value),
-            prev_token: None,
+            ancestor_tokens: Vec::new(),
         };
         out
     }
@@ -260,7 +259,15 @@ impl Cursor {
         let reset = text(&data["resetLastActionId"]);
         if !matches!(reset.as_str(), "" | "0" | "NaN") {
             let base = self.2.base_epoch.unwrap_or(self.1);
-            let prev_token = self.2.token;
+            let mut ancestors = std::mem::take(&mut self.2.ancestor_tokens);
+            if let Some(prev) = self.2.token
+                && !ancestors.contains(&prev)
+            {
+                if ancestors.len() >= 64 {
+                    ancestors.remove(1);
+                }
+                ancestors.push(prev);
+            }
             let next_epoch = self.1.saturating_add(1);
             *self = Self::default();
             self.0["lastActionId"] = json!(reset);
@@ -268,7 +275,7 @@ impl Cursor {
             self.2 = ResetMeta {
                 base_epoch: Some(base),
                 token: Some(next_reset_token()),
-                prev_token,
+                ancestor_tokens: ancestors,
             };
             return;
         }
@@ -774,5 +781,63 @@ mod tests {
         let seen_by_b = store_b.load(Channel::Msg, "fake-own");
         assert_eq!(seen_by_b.param(), "81,1,e30%3D%2C1");
         assert_eq!(seen_by_b.epoch(), 1);
+    }
+
+    #[test]
+    fn two_resets_before_save_then_advance_persists_via_save_api() {
+        let root = Fixture::new();
+        let store = CursorStore::open(&root.0);
+        let mut init = Cursor::default();
+        init.update(&json!({"lastActionId": 200, "lastActionIdOther": 40, "queueStatus": {"q": {"lastId": 7, "ids": [7]}}}));
+        store.save(Channel::Msg, "fake-own", &init).unwrap();
+        assert_eq!(store.epoch(Channel::Msg, "fake-own"), 0);
+
+        let mut c = store.load(Channel::Msg, "fake-own");
+        c.update(&json!({"resetLastActionId": "81"}));
+        c.update(&json!({"resetLastActionId": "40"}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+
+        let reopened1 = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
+        assert_eq!(reopened1.param(), "40,1,e30%3D%2C1");
+        assert_eq!(reopened1.epoch(), 2);
+
+        c.update(&json!({"lastActionId": 95}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+
+        let reopened2 = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
+        assert_eq!(reopened2.param(), "95,1,e30%3D%2C1");
+        assert_eq!(reopened2.epoch(), 2);
+
+        let mut stale_reset = init.clone();
+        stale_reset.update(&json!({"resetLastActionId": "180"}));
+        store.save(Channel::Msg, "fake-own", &stale_reset).unwrap();
+        assert_eq!(CursorStore::open(&root.0).load(Channel::Msg, "fake-own").param(), "95,1,e30%3D%2C1");
+
+        let mut stale_250 = init.clone();
+        stale_250.update(&json!({"lastActionId": 250}));
+        store.save(Channel::Msg, "fake-own", &stale_250).unwrap();
+        assert_eq!(CursorStore::open(&root.0).load(Channel::Msg, "fake-own").param(), "95,1,e30%3D%2C1");
+
+        c.update(&json!({"resetLastActionId": "30"}));
+        c.update(&json!({"resetLastActionId": "20"}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+        c.update(&json!({"lastActionId": 25}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+
+        let reopened3 = CursorStore::open(&root.0);
+        let loaded3 = reopened3.load(Channel::Msg, "fake-own");
+        assert_eq!(loaded3.param(), "25,1,e30%3D%2C1");
+        assert_eq!(loaded3.epoch(), 4);
+
+        let mut other = reopened3.load(Channel::Msg, "fake-own");
+        other.update(&json!({"resetLastActionId": "77"}));
+        reopened3.save(Channel::Msg, "fake-own", &other).unwrap();
+        assert_eq!(CursorStore::open(&root.0).epoch(Channel::Msg, "fake-own"), 5);
+
+        c.update(&json!({"lastActionId": 35}));
+        store.save(Channel::Msg, "fake-own", &c).unwrap();
+        let final_loaded = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
+        assert_eq!(final_loaded.param(), "77,1,e30%3D%2C1");
+        assert_eq!(final_loaded.epoch(), 5);
     }
 }

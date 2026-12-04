@@ -93,6 +93,8 @@ struct ProfileChange {
     at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_action_time_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -245,10 +247,15 @@ impl FeedHistory {
 
     fn with_seen_debounce(dir: &Path, seen_persist_interval: Duration) -> Self {
         let _ = std::fs::create_dir_all(dir);
-        let data = std::fs::read_to_string(dir.join(FEED_HISTORY_FILE))
+        let mut data = std::fs::read_to_string(dir.join(FEED_HISTORY_FILE))
             .ok()
             .and_then(|text| serde_json::from_str::<FeedHistoryData>(&text).ok())
             .unwrap_or_default();
+        for (uid, snap) in &mut data.snapshots {
+            if snap.display_name.trim() == uid.trim() {
+                snap.display_name.clear();
+            }
+        }
         let last_saved_at_ms = data.snapshots.values().map(|s| s.seen_ms).max().unwrap_or(0);
         Self {
             inner: Arc::new(FeedHistoryInner {
@@ -331,6 +338,11 @@ impl FeedHistory {
                         for (kind, old_value, new_value) in fields {
                             let old_value = old_value.trim();
                             let new_value = new_value.trim();
+                            if kind == "display_name"
+                                && (old_value == prof.uid.trim() || new_value == prof.uid.trim())
+                            {
+                                continue;
+                            }
                             if !old_value.is_empty() && !new_value.is_empty() && old_value != new_value {
                                 fresh.push(ProfileChange {
                                     uid: prof.uid.clone(),
@@ -340,6 +352,7 @@ impl FeedHistory {
                                     new_value: new_value.to_owned(),
                                     at_ms: now_ms,
                                     last_action_time_ms,
+                                    time_source: Some("observed".to_owned()),
                                 });
                             }
                         }
@@ -366,7 +379,10 @@ impl FeedHistory {
                         snap.status = prof.status.clone();
                         content_dirty = true;
                     }
-                    if !prof.display_name.trim().is_empty() && snap.display_name != prof.display_name {
+                    if !prof.display_name.trim().is_empty()
+                        && prof.display_name.trim() != prof.uid.trim()
+                        && snap.display_name != prof.display_name
+                    {
                         snap.display_name = prof.display_name.clone();
                         content_dirty = true;
                     }
@@ -509,7 +525,8 @@ impl SocialUserProfile {
 
     fn from_json(uid: &str, val: &Value) -> Option<Self> {
         let obj = val.as_object()?;
-        let resolved_uid = first_non_empty_id(obj, &["userId", "uid"]).unwrap_or_else(|| uid.trim().to_owned());
+        let fallback_uid = crate::zalo::contacts::profile_sync::split_version_key(uid.trim()).0;
+        let resolved_uid = first_non_empty_id(obj, &["userId", "uid"]).unwrap_or(fallback_uid);
         let display_name = first_non_empty_str(obj, &["displayName", "dpn", "dName"])
             .unwrap_or("")
             .to_owned();
@@ -748,34 +765,95 @@ fn parse_avatar_list(val: &Value) -> Vec<FeedMedia> {
     out
 }
 
-fn parse_profiles_response(val: &Value, seen_uids: &mut HashSet<String>, out: &mut Vec<SocialUserProfile>) {
-    let container = val
-        .get("changed_profiles")
-        .or_else(|| val.get("profiles"))
-        .or_else(|| {
-            val.get("data")
-                .and_then(|d| d.get("changed_profiles").or_else(|| d.get("profiles")))
-        })
-        .or_else(|| val.get("data"))
-        .filter(|v| v.is_object() || v.is_array())
-        .unwrap_or(val);
+fn merge_non_empty(dst: &mut String, src: &str) {
+    if dst.trim().is_empty() && !src.trim().is_empty() {
+        *dst = src.to_owned();
+    }
+}
 
+fn push_or_merge_profile(
+    p: SocialUserProfile,
+    seen_uids: &mut HashSet<String>,
+    out: &mut Vec<SocialUserProfile>,
+) {
+    if p.uid.is_empty() {
+        return;
+    }
+    if seen_uids.insert(p.uid.clone()) {
+        out.push(p);
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|item| item.uid == p.uid) {
+        merge_non_empty(&mut existing.avatar_url, &p.avatar_url);
+        merge_non_empty(&mut existing.cover_url, &p.cover_url);
+        merge_non_empty(&mut existing.status, &p.status);
+        merge_non_empty(&mut existing.display_name, &p.display_name);
+        if (existing.zalo_name.trim().is_empty() || existing.zalo_name.trim() == existing.uid.trim())
+            && !p.zalo_name.trim().is_empty()
+            && p.zalo_name.trim() != p.uid.trim()
+        {
+            existing.zalo_name = p.zalo_name;
+        }
+        merge_non_empty(&mut existing.username, &p.username);
+        merge_non_empty(&mut existing.sdob, &p.sdob);
+        if existing.last_action_time.is_none() && p.last_action_time.is_some() {
+            existing.last_action_time = p.last_action_time;
+        }
+    }
+}
+
+fn collect_profiles_container(
+    container: &Value,
+    seen_uids: &mut HashSet<String>,
+    out: &mut Vec<SocialUserProfile>,
+) {
     if let Some(arr) = container.as_array() {
         for item in arr {
             if let Some(p) = SocialUserProfile::from_json("", item) {
-                if !p.uid.is_empty() && seen_uids.insert(p.uid.clone()) {
-                    out.push(p);
-                }
+                push_or_merge_profile(p, seen_uids, out);
             }
         }
     } else if let Some(map) = container.as_object() {
         for (uid, item) in map {
             if let Some(p) = SocialUserProfile::from_json(uid, item) {
-                if !p.uid.is_empty() && seen_uids.insert(p.uid.clone()) {
-                    out.push(p);
-                }
+                push_or_merge_profile(p, seen_uids, out);
             }
         }
+    }
+}
+
+fn parse_profiles_response(val: &Value, seen_uids: &mut HashSet<String>, out: &mut Vec<SocialUserProfile>) {
+    let has_top_pair = val.get("changed_profiles").is_some() || val.get("unchanged_profiles").is_some();
+    let data_obj = val.get("data").filter(|v| v.is_object());
+    let has_data_pair = !has_top_pair
+        && data_obj.is_some_and(|d| {
+            d.get("changed_profiles").is_some() || d.get("unchanged_profiles").is_some()
+        });
+
+    if has_top_pair {
+        if let Some(c) = val.get("changed_profiles") {
+            collect_profiles_container(c, seen_uids, out);
+        }
+        if let Some(u) = val.get("unchanged_profiles") {
+            collect_profiles_container(u, seen_uids, out);
+        }
+    } else if has_data_pair {
+        if let Some(d) = data_obj {
+            if let Some(c) = d.get("changed_profiles") {
+                collect_profiles_container(c, seen_uids, out);
+            }
+            if let Some(u) = d.get("unchanged_profiles") {
+                collect_profiles_container(u, seen_uids, out);
+            }
+        }
+    } else {
+        let container = val
+            .get("profiles")
+            .or_else(|| val.get("data").and_then(|d| d.get("profiles")))
+            .or_else(|| val.get("data"))
+            .filter(|v| v.is_object() || v.is_array())
+            .unwrap_or(val);
+        collect_profiles_container(container, seen_uids, out);
     }
 }
 
@@ -1091,6 +1169,21 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
             }
             _ => (change.new_value.clone(), Vec::new()),
         };
+        let date_str = format_vn_timestamp_ms(change.at_ms);
+        let (time_source, time_label, observed_at_ms) =
+            if change.time_source.as_deref() == Some("observed") {
+                (
+                    Some("observed".to_owned()),
+                    (!date_str.is_empty()).then(|| format!("Quan sát thay đổi lúc: {date_str}")),
+                    Some(change.at_ms),
+                )
+            } else {
+                (
+                    None,
+                    (!date_str.is_empty()).then(|| format!("Mốc thời gian đã lưu: {date_str}")),
+                    None,
+                )
+            };
         items.push(FeedItem {
             feed_id: format!("change_{}_{}_{}", change.uid, change.kind, change.at_ms),
             kind: "profile_change".to_owned(),
@@ -1104,14 +1197,11 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
                 },
                 avatar_url: proxy_image_url(&author_avatar),
             },
-            date_str: format_vn_timestamp_ms(change.at_ms),
+            date_str,
             timestamp_ms: change.at_ms,
-            time_source: Some("observed".to_owned()),
-            time_label: Some(format!(
-                "Quan sát thay đổi lúc: {}",
-                format_vn_timestamp_ms(change.at_ms)
-            )),
-            observed_at_ms: Some(change.at_ms),
+            time_source,
+            time_label,
+            observed_at_ms,
             last_action_time_ms: change.last_action_time_ms,
             content,
             status_badge: Some(change_kind_label(&change.kind).to_owned()),
@@ -2368,5 +2458,354 @@ mod tests {
             .get("222")
             .map(|s| s.seen_ms);
         assert_eq!(reopened_seen_ms, Some(t1));
+    }
+
+    #[tokio::test]
+    async fn legacy_feed_history_change_without_time_source_uses_neutral_label_not_observed() {
+        let now_ms = (crate::auth::now() * 1000.0) as i64;
+        let legacy_at_ms = now_ms - 30_i64 * 24 * 3600 * 1000;
+        let last_action_ms = legacy_at_ms as u64;
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/api/social/friend/getfriends",
+                    get(|| async {
+                        envelope(json!({
+                            "friends": [
+                                {"userId": "435550501", "displayName": "Nguyễn Thành"}
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/group/getlg/v4",
+                    get(|| async { envelope(json!({"gridVerMap": {}})) }),
+                )
+                .route(
+                    "/api/social/profile/me-v2",
+                    get(|| async { envelope(json!({"displayName": "Tôi"})) }),
+                )
+                .route(
+                    "/api/social/avatar-list",
+                    get(|| async { envelope(json!({"photos": []})) }),
+                )
+                .route(
+                    "/api/social/friend/getprofiles/v2",
+                    post(move || async move {
+                        envelope(json!({
+                            "changed_profiles": {
+                                "435550501": {
+                                    "userId": "435550501",
+                                    "displayName": "Nguyễn Thành",
+                                    "status": "Moi",
+                                    "isFr": 1,
+                                    "lastActionTime": last_action_ms
+                                }
+                            }
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        write_private_atomic(
+            &root.0.join("session.json"),
+            &serde_json::to_vec(&json!({
+                "zpw_sek": "fake-cookie",
+                "uid": "999999",
+                "client": "pc",
+                "device_id": "fake-device",
+                "zpw_enk": TEST_KEY
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        write_private_atomic(
+            &root.0.join(FEED_HISTORY_FILE),
+            &serde_json::to_vec(&json!({
+                "snapshots": {
+                    "435550501": {
+                        "avatar_url": "",
+                        "cover_url": "",
+                        "status": "Cu",
+                        "display_name": "Nguyễn Thành",
+                        "seen_ms": legacy_at_ms
+                    }
+                },
+                "changes": [
+                    {
+                        "uid": "435550501",
+                        "display_name": "Nguyễn Thành",
+                        "kind": "status",
+                        "old_value": "Rat cu",
+                        "new_value": "Cu",
+                        "at_ms": legacy_at_ms
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let app = router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+            ZaloEndpoints::loopback(fake.addr),
+        );
+        let cookie = login_ok(&app).await;
+
+        let (code, _, body) = send(&app, "GET", "/api/feed", &cookie, "").await;
+        assert_eq!(code, 200);
+        let items = body["items"].as_array().unwrap();
+
+        let legacy_item = items
+            .iter()
+            .find(|it| it["kind"] == "profile_change" && it["content"] == "Cu")
+            .expect("phải có profile_change cũ");
+        assert!(legacy_item.get("time_source").is_none());
+        assert!(legacy_item.get("observed_at_ms").is_none());
+        let legacy_label = legacy_item["time_label"].as_str().unwrap();
+        assert!(legacy_label.starts_with("Mốc thời gian đã lưu: "));
+        assert!(!legacy_label.contains("Quan sát"));
+
+        let new_item = items
+            .iter()
+            .find(|it| it["kind"] == "profile_change" && it["content"] == "Moi")
+            .expect("phải có profile_change mới");
+        let new_at_ms = new_item["timestamp_ms"].as_i64().unwrap();
+        assert_eq!(new_item["time_source"], "observed");
+        assert_eq!(new_item["observed_at_ms"], new_at_ms);
+        assert!(
+            new_item["time_label"]
+                .as_str()
+                .unwrap()
+                .starts_with("Quan sát thay đổi lúc: ")
+        );
+    }
+
+    #[tokio::test]
+    async fn feed_api_persists_avatar_from_unchanged_profiles_and_detects_next_change_after_restart() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/api/social/friend/getfriends",
+                    get(|| async {
+                        envelope(json!({
+                            "friends": [
+                                {"userId": "222", "displayName": "Binh"}
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/group/getlg/v4",
+                    get(|| async { envelope(json!({"gridVerMap": {}})) }),
+                )
+                .route(
+                    "/api/social/profile/me-v2",
+                    get(|| async { envelope(json!({"displayName": "Tôi"})) }),
+                )
+                .route(
+                    "/api/social/avatar-list",
+                    get(|| async { envelope(json!({"photos": []})) }),
+                )
+                .route(
+                    "/api/social/friend/getprofiles/v2",
+                    post({
+                        let step = step.clone();
+                        move || {
+                            let step = step.clone();
+                            async move {
+                                match step.fetch_add(1, Ordering::SeqCst) {
+                                    0 => envelope(json!({
+                                        "changed_profiles": {
+                                            "222": {
+                                                "userId": "222",
+                                                "displayName": "Binh"
+                                            }
+                                        }
+                                    })),
+                                    1 => envelope(json!({
+                                        "changed_profiles": {},
+                                        "unchanged_profiles": {
+                                            "222": {
+                                                "avatar": "https://s120.ava.talk.zdn.vn/a.jpg"
+                                            }
+                                        }
+                                    })),
+                                    _ => envelope(json!({
+                                        "changed_profiles": {},
+                                        "unchanged_profiles": {
+                                            "222": {
+                                                "avatar": "https://s120.ava.talk.zdn.vn/b.jpg"
+                                            }
+                                        }
+                                    })),
+                                }
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        write_private_atomic(
+            &root.0.join("session.json"),
+            &serde_json::to_vec(&json!({
+                "zpw_sek": "fake-cookie",
+                "uid": "999999",
+                "client": "pc",
+                "device_id": "fake-device",
+                "zpw_enk": TEST_KEY
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let app1 = router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+            ZaloEndpoints::loopback(fake.addr),
+        );
+        let cookie1 = login_ok(&app1).await;
+
+        let (code1, _, _) = send(&app1, "GET", "/api/feed", &cookie1, "").await;
+        assert_eq!(code1, 200);
+
+        let (code2, _, _) = send(&app1, "GET", "/api/feed?force=1", &cookie1, "").await;
+        assert_eq!(code2, 200);
+
+        let raw = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk: FeedHistoryData = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            on_disk.snapshots["222"].avatar_url,
+            "https://s120.ava.talk.zdn.vn/a.jpg"
+        );
+        assert!(on_disk.changes.is_empty());
+
+        drop(app1);
+
+        let app2 = router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+            ZaloEndpoints::loopback(fake.addr),
+        );
+        let cookie2 = login_ok(&app2).await;
+
+        let (code3, _, body3) = send(&app2, "GET", "/api/feed", &cookie2, "").await;
+        assert_eq!(code3, 200);
+
+        let changes = body3["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["uid"], "222");
+        assert_eq!(changes[0]["kind"], "avatar");
+        assert_eq!(changes[0]["old_value"], "https://s120.ava.talk.zdn.vn/a.jpg");
+        assert_eq!(changes[0]["new_value"], "https://s120.ava.talk.zdn.vn/b.jpg");
+
+        let change_items: Vec<&Value> = body3["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|it| it["kind"] == "profile_change")
+            .collect();
+        assert_eq!(change_items.len(), 1);
+        assert_eq!(
+            change_items[0]["media_list"][0]["url"],
+            proxy_image_url("https://s120.ava.talk.zdn.vn/b.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn versioned_profile_keys_without_user_id_share_single_snapshot_and_emit_change() {
+        let root = Fixture::new();
+        let history = FeedHistory::new(&root.0);
+        let t0 = 1_764_000_000_000_i64;
+        let t1 = t0 + 1_000;
+
+        let mut p1 = Vec::new();
+        let mut seen1 = HashSet::new();
+        parse_profiles_response(
+            &json!({"changed_profiles": {"222_4": {"avatar": "https://x/a.jpg"}}}),
+            &mut seen1,
+            &mut p1,
+        );
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].uid, "222");
+        assert!(history.record(&p1, t0).await.is_empty());
+
+        let mut p2 = Vec::new();
+        let mut seen2 = HashSet::new();
+        parse_profiles_response(
+            &json!({"changed_profiles": {"222_5": {"avatar": "https://x/b.jpg"}}}),
+            &mut seen2,
+            &mut p2,
+        );
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].uid, "222");
+        let fresh = history.record(&p2, t1).await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].uid, "222");
+        assert_eq!(fresh[0].kind, "avatar");
+        assert_eq!(fresh[0].old_value, "https://x/a.jpg");
+        assert_eq!(fresh[0].new_value, "https://x/b.jpg");
+
+        let raw = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk: FeedHistoryData = serde_json::from_str(&raw).unwrap();
+        assert_eq!(on_disk.snapshots.len(), 1);
+        assert!(on_disk.snapshots.contains_key("222"));
+        assert!(!on_disk.snapshots.contains_key("222_4"));
+        assert!(!on_disk.snapshots.contains_key("222_5"));
+        assert_eq!(on_disk.snapshots["222"].avatar_url, "https://x/b.jpg");
+    }
+
+    #[tokio::test]
+    async fn legacy_snapshot_with_uid_fallback_display_name_does_not_emit_fake_rename_on_upgrade() {
+        let root = Fixture::new();
+        let t0 = 1_764_000_000_000_i64;
+        write_private_atomic(
+            &root.0.join(FEED_HISTORY_FILE),
+            &serde_json::to_vec(&json!({
+                "snapshots": {
+                    "222": {
+                        "avatar_url": "https://x/a.jpg",
+                        "cover_url": "",
+                        "status": "",
+                        "display_name": "222",
+                        "seen_ms": t0
+                    }
+                },
+                "changes": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let history = FeedHistory::new(&root.0);
+        let t1 = t0 + 1_000;
+        let p_named = SocialUserProfile::from_json(
+            "222",
+            &json!({"userId": "222", "displayName": "Bình", "avatar": "https://x/a.jpg"}),
+        )
+        .unwrap();
+        let fresh1 = history.record(&[p_named], t1).await;
+        assert!(fresh1.is_empty());
+        assert!(history.changes().is_empty());
+
+        let raw = std::fs::read_to_string(root.0.join(FEED_HISTORY_FILE)).unwrap();
+        let on_disk: FeedHistoryData = serde_json::from_str(&raw).unwrap();
+        assert_eq!(on_disk.snapshots["222"].display_name, "Bình");
+
+        let t2 = t1 + 1_000;
+        let p_renamed = SocialUserProfile::from_json(
+            "222",
+            &json!({"userId": "222", "displayName": "Bình Mới", "avatar": "https://x/a.jpg"}),
+        )
+        .unwrap();
+        let fresh2 = history.record(&[p_renamed], t2).await;
+        assert_eq!(fresh2.len(), 1);
+        assert_eq!(fresh2[0].kind, "display_name");
+        assert_eq!(fresh2[0].old_value, "Bình");
+        assert_eq!(fresh2[0].new_value, "Bình Mới");
     }
 }
