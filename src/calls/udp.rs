@@ -329,7 +329,7 @@ impl MediaTransport for UdpMedia {
             shared:shared.clone(),events,pcm:pcm_rx,encoder,decoder,seq:u16::from_be_bytes([random[24],random[25]]),timestamp:u32::from_be_bytes(random[26..30].try_into().unwrap()),
             selected:0,first:false,media_seen:false,valid_audio:false,plain:false,tw:0,alt_probed:false,first_packet:false,agc:audio::MicAgc::new(self.config.mic_agc_max_db),p2p:p2p::Bind::default(),twcc:twcc::Recorder::default(),rtp_clock:Instant::now(),
             rx_audio:wire::RxStats::new(16000),jitter:wire::JitterBuffer::new(8),last_sr_mid:0,last_sr_at:None,highest_rx_seq:0,
-            video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,last_video_source_reported:None,last_video_stats_at:None};
+            video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,last_video_source_reported:None,last_video_stats_at:None,video_rx_report:None};
         let handle=thread::Builder::new().name("zrs-media".into()).spawn(move||worker.run()).map_err(|err|{
             self.record_failed_start(id,&families,Some(local_socket.to_string()),Some(clean_io_error(&err)));
             MediaError::Start
@@ -560,7 +560,7 @@ impl MediaTransport for UdpMedia {
             Ok(s.cam_feed.lock().unwrap().as_ref().and_then(|feed|feed.latest_preview()))
         }).ok()
     }
-    fn subscribe_self_video(&self,id:u32)->Option<tokio::sync::watch::Receiver<Option<VideoPicture>>>{
+    fn subscribe_self_video(&self,id:u32)->Option<VideoViewer>{
         self.with(id,|s|{
             if !s.video_active.load(Ordering::Acquire)||s.stop.load(Ordering::Acquire){return Ok(None);}
             Ok(s.cam_feed.lock().unwrap().as_ref().and_then(|feed|feed.subscribe_preview()))
@@ -613,7 +613,7 @@ struct Worker {
     encoder:opus::Encoder,decoder:opus::Decoder,seq:u16,timestamp:u32,selected:usize,first:bool,media_seen:bool,valid_audio:bool,plain:bool,tw:u16,alt_probed:bool,first_packet:bool,agc:audio::MicAgc,
     video_tx_crypto:Option<Srtp>,video_crypto:Option<Srtp>,video:h264::Receiver,video_decoder:video::Decoder,video_peer:Option<u32>,video_relay:Option<usize>,video_on:bool,last_pli:Option<Instant>,last_video_report:Instant,
     video_frames:mpsc::Receiver<video::VideoFrame>,video_seq:u16,video_timestamp:u32,video_tx_started:Option<Instant>,video_generation:u64,video_key_sent:bool,ffmpeg_missing_sent:bool,
-    video_pacer:Option<PendingVideoFrame>,last_video_source_reported:Option<(u64, VideoSourceInfo)>,last_video_stats_at:Option<Instant>,
+    video_pacer:Option<PendingVideoFrame>,last_video_source_reported:Option<(u64, VideoSourceInfo)>,last_video_stats_at:Option<Instant>,video_rx_report:Option<(Instant,u64)>,
     p2p:p2p::Bind,twcc:twcc::Recorder,rtp_clock:Instant,
     rx_audio:wire::RxStats,jitter:wire::JitterBuffer<Vec<i16>>,last_sr_mid:u32,last_sr_at:Option<Instant>,highest_rx_seq:u16,
 }
@@ -982,11 +982,29 @@ impl Worker {
                     let requested = self.shared.keyframe.swap(false, Ordering::AcqRel)
                         | self.shared.pictures.want_pli.swap(false, Ordering::AcqRel);
                     if requested || self.video.need_key {
-                        self.send(&wire::video_pli(self.own,peer,session),relay.rtcp);self.last_pli=Some(now);self.shared.stats.lock().unwrap().video_pli+=1;
+                        self.last_pli=Some(now); // Rate-limit attempts too, including socket errors.
+                        if self.send(&wire::video_pli(self.own,peer,session),relay.rtcp) {
+                            self.shared.stats.lock().unwrap().video_pli+=1;
+                        } else {self.shared.pictures.want_pli.store(true,Ordering::Release);}
                     }
                 }
                 if now.duration_since(self.last_video_report)>=Duration::from_secs(1){self.last_video_report=now;self.send(&wire::video_rr(self.own,peer,session,self.video.highest,self.video.lost),relay.rtcp);}
             }
+        }
+        let (at, previous)=*self.video_rx_report.get_or_insert((now,0));
+        if now.duration_since(at)>=Duration::from_secs(1) {
+            let decoded=self.shared.pictures.decoded.load(Ordering::Relaxed);
+            let fps=(decoded.saturating_sub(previous) as f64/now.duration_since(at).as_secs_f64()*1000.0) as u32;
+            let stats=self.shared.stats.lock().unwrap();
+            if stats.video_rx>0 || stats.video_bad>0 || self.video_on || self.shared.video_active.load(Ordering::Acquire) {
+                let _=self.events.send(MediaEvent::VideoReceive {
+                    packets:stats.video_rx,assembled:self.video.assembled,frames:self.video.frames,keys:self.video.keys,
+                    dropped:self.video.dropped,damaged:self.video.damaged,bad:self.video.bad,lost:self.video.lost,reordered:self.video.reordered,
+                    late:self.video.late,pli:stats.video_pli,decoded,decode_fps_milli:fps,
+                    decode_errors:self.shared.pictures.errors.load(Ordering::Relaxed),
+                });
+            }
+            self.video_rx_report=Some((now,decoded));
         }
         if self.shared.video_active.load(Ordering::Acquire) {
             let active_gen = self.shared.video_generation.load(Ordering::Acquire);

@@ -14,6 +14,7 @@ pub enum FeedError { TooLarge, BadFrame, TooFast, NoSource }
 pub struct BrowserFeed {
     frame: watch::Sender<Arc<Vec<u8>>>,
     preview: watch::Sender<Option<super::media::VideoPicture>>,
+    preview_closed: Mutex<watch::Sender<bool>>,
     pushes: Mutex<VecDeque<Instant>>,
 }
 
@@ -22,6 +23,7 @@ impl BrowserFeed {
         Arc::new(Self {
             frame: watch::Sender::new(Arc::new(BLACK.to_vec())),
             preview: watch::Sender::new(None),
+            preview_closed: Mutex::new(watch::Sender::new(false)),
             pushes: Mutex::new(VecDeque::new()),
         })
     }
@@ -31,25 +33,34 @@ impl BrowserFeed {
         if jpeg.len() > MAX_JPEG { return Err(FeedError::TooLarge); }
         if jpeg.len() < 4 || jpeg[..2] != [0xFF, 0xD8] || jpeg[jpeg.len() - 2..] != [0xFF, 0xD9] { return Err(FeedError::BadFrame); }
         let now = Instant::now();
-        let mut pushes = self.pushes.lock().unwrap();
-        while pushes.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1)) { pushes.pop_front(); }
-        if pushes.len() >= MAX_FRAMES_PER_SECOND { return Err(FeedError::TooFast); }
-        pushes.push_back(now);
+        {
+            let mut pushes = self.pushes.lock().unwrap();
+            while pushes.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1)) { pushes.pop_front(); }
+            if pushes.len() >= MAX_FRAMES_PER_SECOND { return Err(FeedError::TooFast); }
+            pushes.push_back(now);
+        }
         let buf = Arc::new(jpeg.to_vec());
         self.frame.send_replace(Arc::clone(&buf));
+        let _closed = self.preview_closed.lock().unwrap();
         self.preview.send_replace(Some(super::media::VideoPicture { jpeg: buf, at: now }));
         Ok(())
     }
 
-    pub fn clear_preview(&self) { self.preview.send_replace(None); }
+    pub fn clear_preview(&self) {
+        let mut closed = self.preview_closed.lock().unwrap();
+        let prev = std::mem::replace(&mut *closed, watch::Sender::new(false));
+        prev.send_replace(true);
+        self.preview.send_replace(None);
+    }
 
     pub fn latest_preview(&self) -> Option<Vec<u8>> {
         self.preview.borrow().as_ref().filter(|p| p.at.elapsed() <= super::video::FRESH).map(|p| (*p.jpeg).clone())
     }
 
-    pub fn subscribe_preview(&self) -> Option<watch::Receiver<Option<super::media::VideoPicture>>> {
+    pub fn subscribe_preview(&self) -> Option<super::media::VideoViewer> {
+        let closed = self.preview_closed.lock().unwrap();
         if self.preview.receiver_count() >= 8 { return None; }
-        Some(self.preview.subscribe())
+        Some(super::media::VideoViewer::new(self.preview.subscribe(), None).with_closed(closed.subscribe()))
     }
 
     /// Ghi khung mới nhất vào ffmpeg mỗi 1/15 s cho tới khi ffmpeg đóng ống (lỗi ghi ⇒ dừng, không phải lỗi cuộc gọi).
@@ -108,7 +119,15 @@ mod tests {
 
         feed.clear_preview();
         assert!(feed.latest_preview().is_none());
-        rx.changed().await.unwrap();
-        assert!(rx.borrow_and_update().is_none());
+        assert!(rx.changed().await.is_err());
+        assert!(rx.is_closed());
+
+        feed.push(&jpeg(8)).unwrap();
+        assert!(rx.changed().await.is_err());
+        assert!(rx.is_closed());
+
+        let rx2 = feed.subscribe_preview().unwrap();
+        assert!(!rx2.is_closed());
+        assert_eq!(rx2.borrow().as_ref().map(|p| (*p.jpeg).clone()), Some(jpeg(8)));
     }
 }

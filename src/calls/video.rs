@@ -1078,6 +1078,7 @@ pub struct Pictures {
     closed: AtomicBool,
     closed_tx: tokio::sync::watch::Sender<bool>,
     pub errors: AtomicU64,
+    pub decoded: AtomicU64,
     pub need_key: AtomicBool,
     pub ffmpeg_missing: AtomicBool,
     pub want_pli: AtomicBool,
@@ -1089,6 +1090,8 @@ pub struct Pictures {
     pub(crate) active_runners: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) total_spawns: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) gop_pushed: std::sync::atomic::AtomicU64,
 }
 
 impl Pictures {
@@ -1105,6 +1108,7 @@ impl Pictures {
             closed: AtomicBool::new(false),
             closed_tx: tokio::sync::watch::channel(false).0,
             errors: AtomicU64::new(0),
+            decoded: AtomicU64::new(0),
             need_key: AtomicBool::new(false),
             ffmpeg_missing: AtomicBool::new(false),
             want_pli: AtomicBool::new(false),
@@ -1116,6 +1120,8 @@ impl Pictures {
             active_runners: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             total_spawns: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            gop_pushed: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1371,7 +1377,6 @@ impl GopBuffer {
 /// (trước đây mỗi ảnh gọi một ffmpeg phát lại cả GOP, trần 5 ảnh/giây). Khung nào không kịp (hàng đợi đầy) ⇒ bỏ, đòi khung khoá mới.
 struct Msg {bytes:Vec<u8>,key:bool,generation:u64,codec:h264::Codec}
 const QUEUE:usize=8;
-const MIN_PICTURE_GAP:Duration=Duration::from_millis(40);
 pub struct Decoder {tx:mpsc::SyncSender<Msg>,stop:Arc<AtomicBool>,worker:Option<thread::JoinHandle<()>>,started:bool,pictures:Arc<Pictures>}
 struct Running {
     child:tokio::process::Child,stdin:tokio::process::ChildStdin,codec:h264::Codec,generation:u64,reader:tokio::task::JoinHandle<()>,
@@ -1411,14 +1416,15 @@ fn spawn_decoder(codec:h264::Codec,generation:u64,pictures:Arc<Pictures>)->Resul
     #[cfg(not(test))]
     let reader_pictures=pictures;
     let reader=tokio::spawn(async move {
-        let mut buffer=Vec::with_capacity(65536);let mut chunk=[0u8;32768];let mut last:Option<Instant>=None;
+        let mut buffer=Vec::with_capacity(65536);let mut chunk=[0u8;32768];
         loop {
             let n=match output.read(&mut chunk).await {Ok(0)|Err(_)=>break,Ok(n)=>n};
             buffer.extend_from_slice(&chunk[..n]);
             for jpeg in split_jpegs(&mut buffer) {
                 if jpeg.len()>MAX_JPEG {reader_pictures.errors.fetch_add(1,Ordering::Relaxed);continue;}
-                if last.is_some_and(|at|at.elapsed()<MIN_PICTURE_GAP){continue;}   // trần ~25 ảnh/giây: không bơm ảnh dư cho trình duyệt
-                last=Some(Instant::now());reader_pictures.publish(jpeg,generation);
+                // ffmpeg may emit several JPEGs in one read; wall-clock throttling loses them.
+                reader_pictures.decoded.fetch_add(1,Ordering::Relaxed);
+                reader_pictures.publish(jpeg,generation);
             }
             if buffer.len()>MAX_JPEG*2 {buffer.clear();reader_pictures.errors.fetch_add(1,Ordering::Relaxed);}
         }
@@ -1512,6 +1518,8 @@ impl Decoder {
                             if !active_decoding {
                                 active_decoding = true;
                                 shared.decoding.store(true, Ordering::Release);
+                                // Cached GOP gives an immediate preview; request a fresh live keyframe too.
+                                shared.want_pli.store(true, Ordering::Release);
                                 if let Some(tx) = &events {
                                     let event = match trigger {
                                         DecodeTrigger::Viewers(n) => MediaEvent::VideoDecode {
@@ -1613,7 +1621,10 @@ impl Decoder {
                                 if msg.generation != cur_gen {
                                     continue;
                                 }
-                                gop.push(&msg, Instant::now());
+                                if gop.push(&msg, Instant::now()) {
+                                    #[cfg(test)]
+                                    shared.gop_pushed.fetch_add(1, Ordering::Release);
+                                }
                                 if !active_decoding {
                                     continue;
                                 }

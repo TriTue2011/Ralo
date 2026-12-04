@@ -471,6 +471,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "video_signal" => "video_signal",
         "video_ffmpeg_missing" => "video_ffmpeg_missing",
         "video_source" => "video_source",
+        "video_receive" => "video_receive",
         "video_decode" => "video_decode",
         "auto_rule_eval" => "auto_rule_eval",
         "auto_answer_decision" => "auto_answer_decision",
@@ -965,6 +966,25 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "contacts_ready"
                     | "ws_state"
                     | "backfill_done"
+            ) {
+                out.push(format!("{k}={}", sanitize_bare_value(v)));
+            } else if matches!(
+                low.as_str(),
+                "video_rx"
+                    | "video_assembled_rx"
+                    | "video_frames_rx"
+                    | "video_keyframes_rx"
+                    | "video_dropped_rx"
+                    | "video_damaged_rx"
+                    | "video_bad_rx"
+                    | "video_seq_lost"
+                    | "video_reordered_rx"
+                    | "video_late_rx"
+                    | "video_pli_tx"
+                    | "video_nack_tx"
+                    | "video_decoded"
+                    | "decode_fps_milli"
+                    | "decode_errors"
             ) {
                 out.push(format!("{k}={}", sanitize_bare_value(v)));
             } else if matches!(
@@ -1556,6 +1576,27 @@ mod tests {
         for secret in ["rtsp://", "user:pass", "10.0.0.1", "/cam"] {
             assert!(!body.contains(secret), "leaked `{secret}` in:\n{body}");
         }
+    }
+
+    #[test]
+    fn video_receive_stage_and_numeric_metrics_are_whitelisted() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+        trace.note(
+            804,
+            "video_receive",
+            "video_rx=100 video_assembled_rx=20 video_frames_rx=18 video_keyframes_rx=2 \
+             video_dropped_rx=3 video_damaged_rx=1 video_bad_rx=1 video_seq_lost=4 \
+             video_reordered_rx=5 video_late_rx=6 video_pli_tx=2 video_nack_tx=0 \
+             video_decoded=16 decode_fps_milli=15500 decode_errors=1",
+        );
+        let body = trace.read("804").unwrap();
+        assert!(
+            body.contains(
+                "stage=video_receive video_rx=100 video_assembled_rx=20 video_frames_rx=18 video_keyframes_rx=2 video_dropped_rx=3 video_damaged_rx=1 video_bad_rx=1 video_seq_lost=4 video_reordered_rx=5 video_late_rx=6 video_pli_tx=2 video_nack_tx=0 video_decoded=16 decode_fps_milli=15500 decode_errors=1"
+            ),
+            "missing video receive metrics in:\n{body}"
+        );
     }
 
     #[test]

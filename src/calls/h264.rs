@@ -3,6 +3,8 @@ use std::time::{Duration,Instant};
 
 pub const MAX_FRAME:usize=1024*1024;
 const MAX_NALS:usize=128;
+// Bound memory (~1 MiB) without expiring normal HD bursts before HOLD.
+const MAX_PENDING:usize=256;
 const HOLD:Duration=Duration::from_millis(80);
 #[derive(Clone)]
 struct Packet {seq:u16,ts:u32,marker:bool,payload:Vec<u8>,at:Instant}
@@ -19,15 +21,15 @@ pub struct Receiver {
     expected:Option<u16>,pending:Vec<Packet>,timestamp:Option<u32>,started:Instant,last:Option<u16>,
     nals:Vec<Vec<u8>>,fu:Option<Vec<u8>>,raw:bool,broken:bool,bytes:usize,
     sps:Option<Vec<u8>>,pps:Option<Vec<u8>>,vps:Option<Vec<u8>>,codec:Option<Codec>,pub need_key:bool,
-    pub frames:u64,pub keys:u64,pub dropped:u64,pub bad:u64,pub lost:u32,pub highest:u32,pub size:usize,
+    pub reordered:u64,pub late:u64,pub assembled:u64,pub frames:u64,pub keys:u64,pub dropped:u64,pub damaged:u64,pub bad:u64,pub lost:u32,pub highest:u32,pub size:usize,
     rate_at:Instant,rate:u32,frame_at:Instant,frame_rate:u32,
 }
 impl Default for Receiver {fn default()->Self {let now=Instant::now();Self {
     expected:None,pending:Vec::new(),timestamp:None,started:now,last:None,nals:Vec::new(),fu:None,raw:false,broken:false,bytes:0,
-    sps:None,pps:None,vps:None,codec:None,need_key:true,frames:0,keys:0,dropped:0,bad:0,lost:0,highest:0,size:0,rate_at:now,rate:0,frame_at:now,frame_rate:0}}}
+    sps:None,pps:None,vps:None,codec:None,need_key:true,reordered:0,late:0,assembled:0,frames:0,keys:0,dropped:0,damaged:0,bad:0,lost:0,highest:0,size:0,rate_at:now,rate:0,frame_at:now,frame_rate:0}}}
 impl Receiver {
     fn reset(&mut self){self.timestamp=None;self.nals.clear();self.fu=None;self.bytes=0;self.broken=false;self.raw=false;}
-    pub fn invalidate(&mut self){self.bad+=1;self.dropped+=1;self.need_key=true;self.reset();}
+    pub fn invalidate(&mut self){self.bad+=1;self.dropped+=1;self.damaged+=1;self.need_key=true;self.reset();}
     pub fn restart(&mut self){self.need_key=true;self.reset();self.pending.clear();self.expected=None;self.last=None;self.codec=None;self.vps=None;self.sps=None;self.pps=None;}
     fn nal(&mut self,nal:Vec<u8>)->bool {
         if nal.is_empty()||nal[0]&0x80!=0||self.nals.len()>=MAX_NALS{return false;}
@@ -40,7 +42,8 @@ impl Receiver {
         self.rate+=1;
         if payload.is_empty()||payload.len()>4096||self.rate>4000 {self.invalidate();return Vec::new();}
         let expected=*self.expected.get_or_insert(seq);
-        if seq.wrapping_sub(expected)>=0x8000||self.pending.iter().any(|p|p.seq==seq){return Vec::new();}
+        if seq.wrapping_sub(expected)>=0x8000||self.pending.iter().any(|p|p.seq==seq){self.late+=1;return Vec::new();}
+        if seq!=expected{self.reordered+=1;}
         self.pending.push(Packet {seq,ts,marker,payload:payload.to_vec(),at:now});
         self.drain(now)
     }
@@ -50,12 +53,12 @@ impl Receiver {
             if let Some(i)=self.pending.iter().position(|p|p.seq==expected) {
                 let p=self.pending.swap_remove(i);self.expected=Some(expected.wrapping_add(1));
                 if let Some(frame)=self.consume(p,now){frames.push(frame);}
-            }else if self.pending.len()>24||self.pending.iter().any(|p|now.duration_since(p.at)>=HOLD) {
+            }else if self.pending.len()>MAX_PENDING||self.pending.iter().any(|p|now.duration_since(p.at)>=HOLD) {
                 let seq=self.pending.iter().min_by_key(|p|p.seq.wrapping_sub(expected)).unwrap().seq;
                 self.lost=self.lost.saturating_add(u32::from(seq.wrapping_sub(expected)));self.expected=Some(seq);
             }else{break;}
         }
-        if self.timestamp.is_some()&&now.duration_since(self.started)>Duration::from_millis(500){self.dropped+=1;self.need_key=true;self.reset();}
+        if self.timestamp.is_some()&&now.duration_since(self.started)>Duration::from_millis(500){self.dropped+=1;self.damaged+=1;self.need_key=true;self.reset();}
         frames
     }
     fn consume(&mut self,p:Packet,now:Instant)->Option<Frame> {
@@ -64,8 +67,10 @@ impl Receiver {
         self.highest=(self.highest&0xffff0000)|u32::from(p.seq);self.last=Some(p.seq);
         if gap {self.need_key=true;if self.timestamp==Some(p.ts){self.broken=true;self.fu=None;}}
         if self.timestamp!=Some(p.ts) {
-            if self.timestamp.is_some(){self.dropped+=1;self.need_key=true;}
+            if self.timestamp.is_some(){self.dropped+=1;self.damaged+=1;self.need_key=true;}
             self.reset();self.timestamp=Some(p.ts);self.started=now;
+            // A gap may hide the first slice of this access unit, even across timestamps.
+            self.broken=gap;
         }
         self.bytes=self.bytes.saturating_add(p.payload.len()+4);
         if self.bytes>MAX_FRAME {self.broken=true;self.fu=None;self.nals.clear();}
@@ -95,7 +100,7 @@ impl Receiver {
         if !p.marker{return None;}
         if now.duration_since(self.frame_at)>=Duration::from_secs(1){self.frame_at=now;self.frame_rate=0;}
         self.frame_rate+=1;if self.frame_rate>60{self.invalidate();return None;}
-        if self.broken||self.fu.is_some(){self.dropped+=1;self.need_key=true;self.reset();return None;}
+        if self.broken||self.fu.is_some(){self.dropped+=1;self.damaged+=1;self.need_key=true;self.reset();return None;}
         let Some(first)=self.nals.first() else{self.reset();return None;};
         let codec=*self.codec.get_or_insert_with(||Codec::detect(first));
         let nal_type=|nal:&[u8]|match codec{Codec::H264=>nal[0]&31,Codec::Hevc=>nal[0]>>1};
@@ -110,6 +115,7 @@ impl Receiver {
                 Codec::Hevc=>{key|=(16..=21).contains(&kind);vcl|=kind<32;}}
         }
         if !vcl {self.reset();return None;}
+        self.assembled+=1;
         if self.need_key&&!key||key&&(self.sps.is_none()||self.pps.is_none()||codec==Codec::Hevc&&self.vps.is_none()) {self.dropped+=1;self.need_key=true;self.reset();return None;}
         let mut bytes=Vec::new();
         if key {for param in [&self.vps,&self.sps,&self.pps].into_iter().flatten(){bytes.extend([0,0,0,1]);bytes.extend(param);}}
@@ -132,6 +138,32 @@ impl Receiver {
 mod tests {
     use super::*;
     fn params(rx:&mut Receiver,seq:u16,ts:u32,now:Instant){assert!(rx.push(seq,ts,false,&[0x78,0,2,0x67,1,0,2,0x68,2],now).is_empty());}
+    #[test]
+    fn pending_memory_is_bounded_when_a_fragment_never_arrives() {
+        let now=Instant::now();let mut rx=Receiver::default();params(&mut rx,1,1,now);
+        rx.push(2,1,false,&[0x7c,0x85,1],now);
+        for seq in 4..400 {rx.push(seq,1,false,&[0x7c,0x05,1],now);assert!(rx.pending.len()<=MAX_PENDING);}
+        assert_eq!(rx.lost,1);
+        assert!(rx.drain(now+Duration::from_secs(1)).is_empty());
+        assert!(rx.need_key);assert!(rx.damaged>0);
+    }
+    #[test]
+    fn delayed_fragment_survives_a_large_burst_before_hold_expires() {
+        let now=Instant::now();let mut rx=Receiver::default();params(&mut rx,1,1,now);
+        rx.push(2,1,false,&[0x7c,0x85,1],now);
+        for seq in 4..40 {assert!(rx.push(seq,1,seq==39,&[0x7c,if seq==39 {0x45}else{0x05},seq as u8],now).is_empty());}
+        let frames=rx.push(3,1,false,&[0x7c,0x05,3],now+Duration::from_millis(30));
+        assert_eq!(frames.len(),1);assert!(frames[0].key);assert_eq!(rx.lost,0);
+    }
+    #[test]
+    fn gap_before_new_timestamp_cannot_emit_partial_idr() {
+        let now=Instant::now();let mut rx=Receiver::default();params(&mut rx,1,1,now);
+        rx.push(2,1,true,&[0x65,1],now);
+        // Packet 3 (first slice of the next IDR) is missing; packet 4 is its last slice.
+        rx.push(4,2,true,&[0x65,2],now);
+        assert!(rx.drain(now+HOLD).is_empty());assert!(rx.need_key);assert_eq!(rx.lost,1);assert_eq!(rx.damaged,1);
+        assert_eq!(rx.push(5,3,true,&[0x65,3],now+HOLD).len(),1);
+    }
     #[test]
     fn stap_fu_reorder_wrap_and_timestamp_access_units(){
         let now=Instant::now();let mut rx=Receiver::default();params(&mut rx,65534,9000,now);

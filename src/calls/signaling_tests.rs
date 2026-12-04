@@ -2148,6 +2148,23 @@ async fn video_source_event_records_calltrace_with_mode_resolution_and_rtcp_stat
 }
 
 #[tokio::test]
+async fn video_receive_event_records_loss_recovery_and_decode_fps() {
+    let (service, media, _wire, root, _server) = setup(0, 0, false, true).await;
+    let id = 974;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+    media.emit(id, MediaEvent::VideoReceive {
+        packets: 100, assembled: 20, frames: 18, keys: 2, dropped: 3, damaged: 1,
+        bad: 1, lost: 4, reordered: 5, late: 6, pli: 2,
+        decoded: 16, decode_fps_milli: 15500, decode_errors: 1,
+    });
+    flush().await;
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(log.contains("stage=video_receive video_rx=100 video_assembled_rx=20 video_frames_rx=18 video_keyframes_rx=2 video_dropped_rx=3 video_damaged_rx=1 video_bad_rx=1 video_seq_lost=4 video_reordered_rx=5 video_late_rx=6 video_pli_tx=2 video_nack_tx=0 nack_supported=unknown video_decoded=16 decode_fps_milli=15500 decode_errors=1"), "{log}");
+    service.shutdown();
+}
+
+#[tokio::test]
 async fn video_decode_events_record_calltrace_and_media_status_exposes_video_viewers() {
     let (service, media, _wire, _root, _server) = setup(0, 0, false, true).await;
     let id: u32 = 973;

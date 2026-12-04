@@ -2480,6 +2480,12 @@ impl CallService {
                             ),
                         );
                     }
+                    MediaEvent::VideoReceive { packets, assembled, frames, keys, dropped, damaged, bad, lost,
+                        reordered, late, pli, decoded, decode_fps_milli, decode_errors } => {
+                        // Python reference sends PLI only; peer NACK retransmission is unconfirmed.
+                        service.trace.note(call_id, "video_receive", &format!(
+                            "video_rx={packets} video_assembled_rx={assembled} video_frames_rx={frames} video_keyframes_rx={keys} video_dropped_rx={dropped} video_damaged_rx={damaged} video_bad_rx={bad} video_seq_lost={lost} video_reordered_rx={reordered} video_late_rx={late} video_pli_tx={pli} video_nack_tx=0 nack_supported=unknown video_decoded={decoded} decode_fps_milli={decode_fps_milli} decode_errors={decode_errors}"));
+                    }
                     MediaEvent::VideoDecode { on, viewers, reason } => {
                         let mode = if on { "on" } else { "off" };
                         service.trace.note(
@@ -2549,7 +2555,7 @@ impl CallService {
         self.active_call(Some(id))?;
         Some(jpeg)
     }
-    pub fn subscribe_self_video_for_call(&self, requested: Option<u32>) -> Result<tokio::sync::watch::Receiver<Option<super::media::VideoPicture>>, VideoViewError> {
+    pub fn subscribe_self_video_for_call(&self, requested: Option<u32>) -> Result<super::media::VideoViewer, VideoViewError> {
         let call = self.active_call(requested).ok_or(VideoViewError::NoLiveCall)?;
         let id: u32 = call.call_id.parse().map_err(|_| VideoViewError::NoLiveCall)?;
         let media = self.media.as_ref().ok_or(VideoViewError::NoVideo)?;

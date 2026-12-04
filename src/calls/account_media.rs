@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 
-use super::media::{CallRole, MediaCommand, MediaError, MediaEvent, MediaOptions, MediaState, MediaTransport, RelayEndpoint, RelayInfo, VideoPicture, VideoViewer};
+use super::media::{CallRole, MediaCommand, MediaError, MediaEvent, MediaOptions, MediaState, MediaTransport, RelayEndpoint, RelayInfo, VideoViewer};
 
 /// Each receive generation gets its own view of the process-wide UDP transport.
 /// An upstream call ID is scoped to its account and may collide with another one.
@@ -115,7 +115,7 @@ impl MediaTransport for AccountMedia {
         self.with(call, |media| media.self_video_snapshot(call)).flatten()
     }
 
-    fn subscribe_self_video(&self, call: u32) -> Option<watch::Receiver<Option<VideoPicture>>> {
+    fn subscribe_self_video(&self, call: u32) -> Option<VideoViewer> {
         self.with(call, |media| media.subscribe_self_video(call)).flatten()
     }
 
@@ -174,7 +174,7 @@ mod tests {
         fn configure_p2p(&self, _: u32, _: &serde_json::Value, _: &[std::net::Ipv4Addr]) -> Option<u16> { Some(4242) }
         fn video_snapshot(&self, _: u32) -> Option<Option<Vec<u8>>> { Some(Some(vec![1])) }
         fn self_video_snapshot(&self, _: u32) -> Option<Option<Vec<u8>>> { Some(Some(vec![2])) }
-        fn subscribe_self_video(&self, _: u32) -> Option<watch::Receiver<Option<VideoPicture>>> { Some(watch::channel(None).1) }
+        fn subscribe_self_video(&self, _: u32) -> Option<VideoViewer> { Some(VideoViewer::standalone(watch::channel(None).1)) }
     }
 
     #[test]

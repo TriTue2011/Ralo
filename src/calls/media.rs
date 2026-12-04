@@ -64,6 +64,11 @@ pub enum MediaEvent {
         rtcp_pli: u64,
         rtcp_jitter: u32,
     },
+    VideoReceive {
+        packets: u32, assembled: u64, frames: u64, keys: u64, dropped: u64, damaged: u64,
+        bad: u64, lost: u32, reordered: u64, late: u64, pli: u32,
+        decoded: u64, decode_fps_milli: u32, decode_errors: u64,
+    },
     VideoDecode { on: bool, viewers: usize, reason: &'static str },
 }
 
@@ -126,13 +131,18 @@ impl VideoViewer {
         if self.is_closed() {
             return Err(ViewerClosed);
         }
-        match self.closed.as_mut() {
+        let res = match self.closed.as_mut() {
             Some(closed) => tokio::select! {
-                r = self.rx.changed() => r.map_err(|_| ViewerClosed),
+                biased;
                 _ = closed.changed() => Err(ViewerClosed),
+                r = self.rx.changed() => r.map_err(|_| ViewerClosed),
             },
             None => self.rx.changed().await.map_err(|_| ViewerClosed),
+        };
+        if self.is_closed() {
+            return Err(ViewerClosed);
         }
+        res
     }
 }
 impl Drop for VideoViewer {
@@ -166,7 +176,7 @@ pub trait MediaTransport: Send + Sync {
     fn video_snapshot(&self,_call_id:u32)->Option<Option<Vec<u8>>>{None}
     fn subscribe_video(&self, _token: &str) -> Option<VideoViewer> { None }
     fn self_video_snapshot(&self, _call_id: u32) -> Option<Option<Vec<u8>>> { None }
-    fn subscribe_self_video(&self, _call_id: u32) -> Option<tokio::sync::watch::Receiver<Option<VideoPicture>>> { None }
+    fn subscribe_self_video(&self, _call_id: u32) -> Option<VideoViewer> { None }
     fn peer_video_state(&self,_call_id:u32,_enabled:bool){}
 }
 

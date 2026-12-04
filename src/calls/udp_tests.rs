@@ -1207,35 +1207,43 @@ fn peer_video_skips_ffmpeg_without_viewers_and_toggles_on_subscribe_drop() {
 
     let mut crypto = info.srtp_key.as_deref().and_then(Srtp::new);
     let mut seq = 1u16;
-    for (idx, frame) in video::synthetic_frames().into_iter().enumerate() {
-        let ts = (idx as u32 + 1) * 9000;
-        if frame.len() <= 1200 {
-            relay
-                .send_to(&video_packet(seq, ts, &frame, true, 0x22222222, &mut crypto), client)
-                .unwrap();
-            seq = seq.wrapping_add(1);
-        } else {
-            let parts: Vec<_> = frame.chunks(500).collect();
-            for (i, part) in parts.iter().enumerate() {
-                let flag = if i == 0 {
-                    0x80
-                } else if i + 1 == parts.len() {
-                    0x40
-                } else {
-                    0
-                };
-                let mut payload = vec![0x1c, flag];
-                payload.extend_from_slice(part);
+    let mut next_ts_idx = 1u32;
+    let mut send_synthetic = || -> usize {
+        let frames = video::synthetic_frames();
+        let count = frames.len();
+        for frame in frames {
+            let ts = next_ts_idx * 9000;
+            next_ts_idx += 1;
+            if frame.len() <= 1200 {
                 relay
-                    .send_to(
-                        &video_packet(seq, ts, &payload, i + 1 == parts.len(), 0x22222222, &mut crypto),
-                        client,
-                    )
+                    .send_to(&video_packet(seq, ts, &frame, true, 0x22222222, &mut crypto), client)
                     .unwrap();
                 seq = seq.wrapping_add(1);
+            } else {
+                let parts: Vec<_> = frame.chunks(500).collect();
+                for (i, part) in parts.iter().enumerate() {
+                    let flag = if i == 0 {
+                        0x80
+                    } else if i + 1 == parts.len() {
+                        0x40
+                    } else {
+                        0
+                    };
+                    let mut payload = vec![0x1c, flag];
+                    payload.extend_from_slice(part);
+                    relay
+                        .send_to(
+                            &video_packet(seq, ts, &payload, i + 1 == parts.len(), 0x22222222, &mut crypto),
+                            client,
+                        )
+                        .unwrap();
+                    seq = seq.wrapping_add(1);
+                }
             }
         }
-    }
+        count
+    };
+    send_synthetic();
 
     wait_until(|| {
         media
@@ -1273,6 +1281,8 @@ fn peer_video_skips_ffmpeg_without_viewers_and_toggles_on_subscribe_drop() {
         }
     }
     assert!(saw_on);
+    let (initial_pli, _) = next(&relay, |p| p[0] == 15 && p.windows(2).any(|b| b == [0x81, 206]));
+    assert_eq!(initial_pli, wire::video_pli(0x11111111, 0x22222222, [7; 4]));
 
     drop(viewer);
     assert_eq!(media.snapshot(call_id).unwrap().video_viewers, 0);
@@ -1293,6 +1303,128 @@ fn peer_video_skips_ffmpeg_without_viewers_and_toggles_on_subscribe_drop() {
         }
         saw_off
     });
+    wait_until(|| media.video_decoder_stats(call_id).is_some_and(|(active, _)| active == 0));
+    while events.try_recv().is_ok() {}
+    let shared = media.session.lock().unwrap().as_ref().unwrap().shared.clone();
+    let gop_before = shared.pictures.gop_pushed.load(Ordering::Acquire);
+    let fresh_count = send_synthetic();
+    wait_until(|| {
+        shared.pictures.gop_pushed.load(Ordering::Acquire) >= gop_before + fresh_count as u64
+    });
+    let before_spawns = media.video_decoder_stats(call_id).unwrap().1;
+    // Bỏ các cờ PLI cũ và bật decoder trực tiếp: không đi qua subscribe_video (vốn tự đặt keyframe).
+    shared.keyframe.store(false, Ordering::Release);
+    shared.pictures.want_pli.store(false, Ordering::Release);
+    let before = media.snapshot(call_id).unwrap().counters["video_pli_tx"].as_u64().unwrap();
+    let resumed = shared.pictures.subscribe().unwrap();
+    assert!(!shared.keyframe.load(Ordering::Acquire));
+    let mut saw_resumed_on = false;
+    let resume_start = Instant::now();
+    loop {
+        while let Ok(ev) = events.try_recv() {
+            if ev == (MediaEvent::VideoDecode { on: true, viewers: 1, reason: "nguoi_xem" }) {
+                saw_resumed_on = true;
+            }
+        }
+        if saw_resumed_on
+            && media
+                .video_decoder_stats(call_id)
+                .is_some_and(|(active, spawns)| active == 1 && spawns > before_spawns)
+        {
+            break;
+        }
+        assert!(
+            resume_start.elapsed() < Duration::from_secs(5),
+            "decoder did not resume from cached GOP"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Bộ đếm chỉ tăng sau khi gửi PLI thành công; không lấy mẫu cờ want_pli
+    // vì worker có thể swap cờ về false giữa hai lần đọc của test.
+    let start = Instant::now();
+    while media.snapshot(call_id).unwrap().counters["video_pli_tx"].as_u64().unwrap() <= before {
+        assert!(start.elapsed() < Duration::from_secs(3), "resume must send PLI even with cached GOP");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (pli, _) = next(&relay, |p| p[0] == 15 && p.windows(2).any(|b| b == [0x81, 206]));
+    assert_eq!(pli, wire::video_pli(0x11111111, 0x22222222, [7; 4]));
+    drop(resumed);
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn video_bad_packets_are_reported_without_any_valid_video_rx() {
+    let call_id = 2913;
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[1] == 0x7e);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let mut rtp = wire::rtp(1, 9000, 0x22222222, &[0xf8, 0xff, 0xfe], true, 0);
+    rtp[1] = 0x80 | 96; // Hợp lệ về RTP/SRTP nhưng payload type không phải video đã thương lượng.
+    let mut crypto = Srtp::new(info.srtp_key.as_ref().unwrap()).unwrap();
+    let mut packet = vec![14];
+    packet.extend(crypto.protect(&rtp).unwrap());
+    relay.send_to(&packet, client).unwrap();
+
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_bad"] == 1);
+    let report_start = Instant::now();
+    loop {
+        if let Ok(MediaEvent::VideoReceive { packets, bad, .. }) = events.try_recv() {
+            assert_eq!(packets, 0);
+            assert_eq!(bad, 1);
+            break;
+        }
+        assert!(report_start.elapsed() < Duration::from_secs(2), "missing receive report for rejected video packet");
+        thread::sleep(Duration::from_millis(10));
+    }
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn peer_camera_on_reports_video_receive_with_zero_packets_and_bad() {
+    let call_id = 2914;
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[1] == 0x7e);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    assert!(!media.session.lock().unwrap().as_ref().unwrap().shared.video_active.load(Ordering::Acquire));
+
+    let mut peer = wire::camera(0x22222222, [7; 4], true);
+    peer[0] = 2;
+    relay.send_to(&peer, client).unwrap();
+
+    let mut saw_peer_video = false;
+    let mut saw_video_receive = false;
+    let report_start = Instant::now();
+    while !(saw_peer_video && saw_video_receive) {
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                MediaEvent::PeerVideo { enabled: true } => saw_peer_video = true,
+                MediaEvent::VideoReceive { packets, bad, .. } => {
+                    assert_eq!(packets, 0);
+                    assert_eq!(bad, 0);
+                    saw_video_receive = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            report_start.elapsed() < Duration::from_secs(2),
+            "missing PeerVideo or VideoReceive report (peer_video={saw_peer_video}, video_receive={saw_video_receive})"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     media.stop(call_id).unwrap();
 }
 

@@ -53,38 +53,56 @@ fn subscribe_for_runtime<R>(
     }
 }
 
-fn mjpeg_response(rx: crate::calls::media::VideoViewer, period: Duration) -> Response {
-    let mut tick = tokio::time::interval(period);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let stream = futures_util::stream::unfold((rx, true, tick), |(mut rx, first, mut tick)| async move {
-        tick.tick().await;
-        // Cuộc gọi đã kết thúc (Pictures đóng): kết thúc luồng ngay, không chờ khung mới.
-        if rx.is_closed() {
-            return None;
-        }
-        let current = if first {
-            rx.borrow_and_update().clone().filter(|p| p.at.elapsed() <= crate::calls::video::FRESH)
-        } else {
-            None
-        };
-        let picture = match current {
-            Some(picture) => picture,
-            None => {
-                if !tokio::time::timeout(crate::calls::video::FRESH, rx.changed()).await.is_ok_and(|result| result.is_ok()) {
+fn mjpeg_response(rx: crate::calls::media::VideoViewer) -> Response {
+    mjpeg_response_with(rx, false, None)
+}
+
+fn mjpeg_response_with(
+    rx: crate::calls::media::VideoViewer,
+    end_on_stale: bool,
+    idle_timeout: Option<Duration>,
+) -> Response {
+    let stream = futures_util::stream::unfold(
+        (rx, true, end_on_stale, idle_timeout),
+        |(mut rx, mut first, end_on_stale, idle_timeout)| async move {
+            loop {
+                // Cuộc gọi đã kết thúc (Pictures đóng) hoặc phiên preview đã đóng: kết thúc luồng ngay, không chờ khung mới.
+                if rx.is_closed() {
                     return None;
                 }
-                let picture = rx.borrow_and_update().clone();
-                picture?
+                let picture = if first {
+                    first = false;
+                    rx.borrow_and_update().clone()
+                } else {
+                    let changed = match idle_timeout {
+                        Some(timeout) => match tokio::time::timeout(timeout, rx.changed()).await {
+                            Ok(result) => result,
+                            Err(_) => return None,
+                        },
+                        None => rx.changed().await,
+                    };
+                    if changed.is_err() {
+                        return None;
+                    }
+                    rx.borrow_and_update().clone()
+                };
+                if rx.is_closed() {
+                    return None;
+                }
+                let Some(picture) = picture else { continue };
+                if picture.at.elapsed() > crate::calls::video::FRESH {
+                    if end_on_stale {
+                        return None;
+                    }
+                    continue;
+                }
+                let mut part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", picture.jpeg.len()).into_bytes();
+                part.extend_from_slice(&picture.jpeg);
+                part.extend_from_slice(b"\r\n");
+                return Some((Ok::<_, std::io::Error>(part), (rx, first, end_on_stale, idle_timeout)));
             }
-        };
-        if picture.at.elapsed() > crate::calls::video::FRESH {
-            return None;
-        }
-        let mut part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", picture.jpeg.len()).into_bytes();
-        part.extend_from_slice(&picture.jpeg);
-        part.extend_from_slice(b"\r\n");
-        Some((Ok::<_, std::io::Error>(part), (rx, false, tick)))
-    });
+        },
+    );
     (
         [
             (header::CONTENT_TYPE, "multipart/x-mixed-replace;boundary=frame"),
@@ -190,7 +208,7 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
             Err(resp) => return resp,
         }
     };
-    mjpeg_response(rx, Duration::from_millis(200))
+    mjpeg_response(rx)
 }
 
 pub(super) async fn self_view(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -208,7 +226,7 @@ pub(super) async fn self_view(State(app): State<Arc<App>>, request: Request) -> 
         Ok(rx) => rx,
         Err(resp) => return resp,
     };
-    mjpeg_response(crate::calls::media::VideoViewer::standalone(rx), Duration::from_millis(100))
+    mjpeg_response_with(rx, true, Some(Duration::from_millis(900)))
 }
 
 #[cfg(test)]
@@ -252,7 +270,7 @@ mod tests {
             if !*self.active.lock().unwrap() { return Some(None); }
             Some(self.feed.latest_preview())
         }
-        fn subscribe_self_video(&self, _: u32) -> Option<tokio::sync::watch::Receiver<Option<VideoPicture>>> {
+        fn subscribe_self_video(&self, _: u32) -> Option<crate::calls::media::VideoViewer> {
             if !*self.active.lock().unwrap() { return None; }
             self.feed.subscribe_preview()
         }
@@ -341,7 +359,7 @@ mod tests {
         let pictures = crate::calls::video::Pictures::new();
         let viewer = pictures.subscribe().unwrap();
         assert_eq!(pictures.viewer_count(), 1);
-        let response = super::mjpeg_response(viewer, Duration::from_millis(20));
+        let response = super::mjpeg_response(viewer);
         let mut stream = response.into_body().into_data_stream();
         // Chưa có khung: luồng đang chờ khung mới. Đóng Pictures (như khi cuộc gọi end) phải kết thúc luồng ngay.
         let pending = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
@@ -350,5 +368,188 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
         drop(stream);
         assert_eq!(pictures.viewer_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn mjpeg_viewer_survives_picture_gap_and_delivers_25fps_over_same_http_stream() {
+        let pictures = crate::calls::video::Pictures::new();
+        let viewer = pictures.subscribe().unwrap();
+        let response = super::mjpeg_response(viewer);
+        let mut stream = response.into_body().into_data_stream();
+
+        let publish = |byte| {
+            pictures.output.send_replace(Some(VideoPicture {
+                jpeg: Arc::new(vec![0xff, 0xd8, byte, 0xff, 0xd9]),
+                at: std::time::Instant::now(),
+            }));
+        };
+        publish(1);
+        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().unwrap().unwrap().ends_with(&[0xff, 0xd9, b'\r', b'\n']));
+
+        assert_eq!(pictures.viewer_count(), 1);
+        pictures.output.send_replace(None);
+        let gap = tokio::time::timeout(crate::calls::video::FRESH + Duration::from_millis(200), stream.next()).await;
+        assert!(gap.is_err(), "stream should remain open through a long image gap");
+        assert_eq!(pictures.viewer_count(), 1, "the HTTP viewer must remain registered during the gap");
+
+        publish(2);
+        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().unwrap().unwrap().ends_with(&[0xff, 0xd9, b'\r', b'\n']));
+        let start = tokio::time::Instant::now();
+        for i in 0..6 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            publish(3 + i);
+            let frame = tokio::time::timeout(Duration::from_millis(150), stream.next()).await.unwrap().unwrap().unwrap();
+            assert!(frame.ends_with(&[0xff, 0xd9, b'\r', b'\n']));
+        }
+        assert!(start.elapsed() < Duration::from_millis(700), "expected six fresh HTTP frames near 25 fps");
+        pictures.close();
+        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
+        assert_eq!(pictures.viewer_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn self_view_ends_if_cleared_or_stale_before_first_body_poll() {
+        for stale in [false, true] {
+            let (tx, rx) = tokio::sync::watch::channel(Some(VideoPicture {
+                jpeg: Arc::new(vec![0xff, 0xd8, 0xff, 0xd9]),
+                at: std::time::Instant::now() - crate::calls::video::FRESH - Duration::from_secs(1),
+            }));
+            let response = super::mjpeg_response_with(
+                crate::calls::media::VideoViewer::standalone(rx),
+                true,
+                Some(Duration::from_millis(900)),
+            );
+            if !stale { tx.send_replace(None); }
+            let mut stream = response.into_body().into_data_stream();
+            assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
+            assert_eq!(tx.receiver_count(), 0, "EOF must release preview slot");
+        }
+    }
+
+    #[tokio::test]
+    async fn self_view_ends_within_one_second_on_clear_and_idle() {
+        let allocated = json!({"sessId": "synthetic-session", "fromId": 11u32, "toId": 22u32,
+            "servers": [{"rtpaddr": "127.0.0.1:4200", "rtcpaddr": "127.0.0.1:4201"}]});
+        let server = FakeZalo::spawn(
+            Router::new()
+                .route("/api/voicecall/requestcall", get(move || {
+                    let allocated = allocated.clone();
+                    async move { Json(call_envelope(allocated)) }
+                }))
+                .route("/api/voicecall/{*path}", get(|| async { Json(call_envelope(json!({"ok": true}))) })),
+        ).await;
+        let root = Fixture::new();
+        write_private_atomic(
+            &root.0.join("session.json"),
+            br#"{"zpw_sek":"fake-cookie","zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg==","uid":"fake-own","client":"pc","device_id":"synthetic-device"}"#,
+        ).unwrap();
+        let media = Arc::new(FakeSelfMedia::default());
+        let app = router_with_call_transport(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(server.addr), Some(media.clone()));
+
+        let cookie = login_ok(&app).await;
+        let (code, _, requested) = send(&app, "POST", "/api/call/request", &cookie, r#"{"callee_id":"synthetic-peer","srtp":"off"}"#).await;
+        assert_eq!(code, 200);
+        let id = requested["call_id"].as_u64().unwrap() as u32;
+        let view_uri = format!("/api/call/video/self/view?call_id={id}");
+
+        *media.active.lock().unwrap() = true;
+        let frame = vec![0xFF, 0xD8, 0x42, 0xFF, 0xD9];
+        media.feed.push(&frame).unwrap();
+
+        let cleared_view = app.clone().oneshot(HttpRequest::builder().uri(&view_uri).header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(cleared_view.status(), StatusCode::OK);
+        let mut cleared_stream = cleared_view.into_body().into_data_stream();
+        assert!(tokio::time::timeout(Duration::from_secs(1), cleared_stream.next()).await.unwrap().unwrap().unwrap().ends_with(&[0xFF, 0xD8, 0x42, 0xFF, 0xD9, b'\r', b'\n']));
+        media.feed.clear_preview();
+        assert!(tokio::time::timeout(Duration::from_secs(1), cleared_stream.next()).await.unwrap().is_none());
+        drop(cleared_stream);
+
+        media.feed.push(&frame).unwrap();
+        let idle_view = app.clone().oneshot(HttpRequest::builder().uri(&view_uri).header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(idle_view.status(), StatusCode::OK);
+        let mut idle_stream = idle_view.into_body().into_data_stream();
+        assert!(tokio::time::timeout(Duration::from_secs(1), idle_stream.next()).await.unwrap().unwrap().unwrap().ends_with(&[0xFF, 0xD8, 0x42, 0xFF, 0xD9, b'\r', b'\n']));
+        assert!(tokio::time::timeout(Duration::from_secs(1), idle_stream.next()).await.unwrap().is_none());
+    }
+
+    async fn setup_self_view_test() -> (FakeZalo, Fixture, Router, Arc<FakeSelfMedia>, String, String) {
+        let allocated = json!({"sessId": "synthetic-session", "fromId": 11u32, "toId": 22u32,
+            "servers": [{"rtpaddr": "127.0.0.1:4200", "rtcpaddr": "127.0.0.1:4201"}]});
+        let server = FakeZalo::spawn(
+            Router::new()
+                .route("/api/voicecall/requestcall", get(move || {
+                    let allocated = allocated.clone();
+                    async move { Json(call_envelope(allocated)) }
+                }))
+                .route("/api/voicecall/{*path}", get(|| async { Json(call_envelope(json!({"ok": true}))) })),
+        ).await;
+        let root = Fixture::new();
+        write_private_atomic(
+            &root.0.join("session.json"),
+            br#"{"zpw_sek":"fake-cookie","zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg==","uid":"fake-own","client":"pc","device_id":"synthetic-device"}"#,
+        ).unwrap();
+        let media = Arc::new(FakeSelfMedia::default());
+        let app = router_with_call_transport(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(server.addr), Some(media.clone()));
+        let cookie = login_ok(&app).await;
+        let (code, _, requested) = send(&app, "POST", "/api/call/request", &cookie, r#"{"callee_id":"synthetic-peer","srtp":"off"}"#).await;
+        assert_eq!(code, 200);
+        let id = requested["call_id"].as_u64().unwrap() as u32;
+        let view_uri = format!("/api/call/video/self/view?call_id={id}");
+        (server, root, app, media, cookie, view_uri)
+    }
+
+    #[tokio::test]
+    async fn self_view_ends_after_clear_even_if_frame_pushed_before_poll() {
+        let (_server, _root, app, media, cookie, view_uri) = setup_self_view_test().await;
+        *media.active.lock().unwrap() = true;
+        let frame1 = vec![0xFF, 0xD8, 0x11, 0xFF, 0xD9];
+        let frame2 = vec![0xFF, 0xD8, 0x22, 0xFF, 0xD9];
+        media.feed.push(&frame1).unwrap();
+
+        let started_view = app.clone().oneshot(HttpRequest::builder().uri(&view_uri).header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(started_view.status(), StatusCode::OK);
+        let mut started_stream = started_view.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(1), started_stream.next()).await.unwrap().unwrap().unwrap();
+        assert!(first.ends_with(&[0xFF, 0xD8, 0x11, 0xFF, 0xD9, b'\r', b'\n']));
+
+        let unpolled_view = app.clone().oneshot(HttpRequest::builder().uri(&view_uri).header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(unpolled_view.status(), StatusCode::OK);
+        let mut unpolled_stream = unpolled_view.into_body().into_data_stream();
+
+        let _fillers: Vec<_> = (0..6).map(|_| media.feed.subscribe_preview().unwrap()).collect();
+        assert_eq!(send(&app, "GET", &view_uri, &cookie, "").await.0, 409);
+
+        media.feed.clear_preview();
+        media.feed.push(&frame2).unwrap();
+
+        assert!(tokio::time::timeout(Duration::from_secs(1), started_stream.next()).await.unwrap().is_none());
+        assert!(tokio::time::timeout(Duration::from_secs(1), unpolled_stream.next()).await.unwrap().is_none());
+
+        let fresh_view = app.clone().oneshot(HttpRequest::builder().uri(&view_uri).header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(fresh_view.status(), StatusCode::OK);
+        let mut fresh_stream = fresh_view.into_body().into_data_stream();
+        let fresh_first = tokio::time::timeout(Duration::from_secs(1), fresh_stream.next()).await.unwrap().unwrap().unwrap();
+        assert!(fresh_first.ends_with(&[0xFF, 0xD8, 0x22, 0xFF, 0xD9, b'\r', b'\n']));
+    }
+
+    #[tokio::test]
+    async fn self_view_waits_for_first_frame_arriving_within_900ms() {
+        let (_server, _root, app, media, cookie, view_uri) = setup_self_view_test().await;
+        *media.active.lock().unwrap() = true;
+
+        let view = app.clone().oneshot(HttpRequest::builder().uri(&view_uri).header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(view.status(), StatusCode::OK);
+        let mut stream = view.into_body().into_data_stream();
+
+        let mut next = Box::pin(stream.next());
+        assert!(tokio::time::timeout(Duration::from_millis(80), &mut next).await.is_err());
+
+        let frame = vec![0xFF, 0xD8, 0x77, 0xFF, 0xD9];
+        media.feed.push(&frame).unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(800), next).await.unwrap().unwrap().unwrap();
+        assert!(first.starts_with(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 5\r\n\r\n"));
+        assert!(first.ends_with(&[0xFF, 0xD8, 0x77, 0xFF, 0xD9, b'\r', b'\n']));
+
+        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
     }
 }
