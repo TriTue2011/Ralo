@@ -144,6 +144,7 @@ struct SyncCoordinator {
     ws_3003_repeat_window: Duration,
     ws_3003_probe_retry_delay: Duration,
     ws_outbound: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    ws_resync: ws::ResyncSignal,
     ws_urls: Mutex<Vec<String>>,
     ws_enabled: bool,
     ws_ping: Duration,
@@ -172,9 +173,16 @@ fn ws_cursor_channel(data: &Value) -> Channel {
     if matches!(data["_ws_cmd"].as_u64(), Some(601 | 602 | 603)) { Channel::Ctrl } else { Channel::Msg }
 }
 
+struct WsConnEpoch {
+    conn_gen: u64,
+    msg_epoch: u64,
+    ctrl_epoch: u64,
+}
+
 struct QueuedWsFrame {
     data: Value,
     epoch: u64,
+    conn_gen: u64,
 }
 
 async fn run_ws_consumer(
@@ -183,11 +191,13 @@ async fn run_ws_consumer(
     ws_err: Arc<Mutex<ws::Status>>,
     cursors: Arc<CursorStore>,
     uid: String,
+    ws_resync: ws::ResyncSignal,
 ) {
     struct WsChannelState {
         cursor: Cursor,
         last_known_epoch: u64,
         valid_min_epoch: u64,
+        valid_min_conn_gen: u64,
     }
     impl WsChannelState {
         fn from_cursor(cursor: Cursor) -> Self {
@@ -196,13 +206,14 @@ async fn run_ws_consumer(
                 cursor,
                 last_known_epoch: epoch,
                 valid_min_epoch: epoch,
+                valid_min_conn_gen: 0,
             }
         }
     }
 
     let mut msg = WsChannelState::from_cursor(cursors.load(Channel::Msg, &uid));
     let mut ctrl = WsChannelState::from_cursor(cursors.load(Channel::Ctrl, &uid));
-    while let Some(QueuedWsFrame { data, epoch: frame_epoch }) = receiver.recv().await {
+    while let Some(QueuedWsFrame { data, epoch: frame_epoch, conn_gen: frame_conn_gen }) = receiver.recv().await {
         if ingress.handle_from(data.clone(), "ws").await.is_err() {
             ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
             continue;
@@ -222,7 +233,12 @@ async fn run_ws_consumer(
             ch_state.valid_min_epoch = latest.epoch();
         }
         ch_state.cursor.sync_from(&latest);
-        if frame_epoch < ch_state.valid_min_epoch {
+        if frame_epoch < ch_state.valid_min_epoch || frame_conn_gen < ch_state.valid_min_conn_gen {
+            if frame_epoch < ch_state.valid_min_epoch {
+                ch_state.valid_min_conn_gen =
+                    ch_state.valid_min_conn_gen.max(frame_conn_gen.saturating_add(1));
+                ws_resync.request_through(frame_conn_gen);
+            }
             continue;
         }
         let base_epoch = ch_state.cursor.epoch();
@@ -243,6 +259,8 @@ async fn run_ws_consumer(
                     } else if saved_cursor.epoch() > ch_state.last_known_epoch {
                         ch_state.last_known_epoch = saved_cursor.epoch();
                         ch_state.valid_min_epoch = saved_cursor.epoch();
+                        ch_state.valid_min_conn_gen = ch_state.valid_min_conn_gen.max(frame_conn_gen.saturating_add(1));
+                        ws_resync.request_through(frame_conn_gen);
                     }
                     ch_state.cursor = saved_cursor;
                 }
@@ -312,6 +330,7 @@ impl SyncCoordinator {
             return None;
         }
         let coord = Arc::downgrade(self);
+        let resync = self.ws_resync.clone();
         let poller = Poller::new(
             config.urls,
             config.seconds,
@@ -331,7 +350,8 @@ impl SyncCoordinator {
                 };
                 c.revoke(state, reason, "");
             }
-        }));
+        }))
+        .with_on_reset(Arc::new(move || resync.request_current()));
         self.health.record(
             "channel_open",
             match channel {
@@ -438,16 +458,28 @@ impl SyncCoordinator {
         }
         let tag_cursors = cursors.clone();
         let tag_uid = uid.clone();
-        *worker = Some(tokio::spawn(ws::listen_with_outbound_mapped(
+        *worker = Some(tokio::spawn(ws::listen_with_outbound_resync(
             self.endpoints.clone(),
             options,
             sender,
             ws_status,
             Some(self.ws_outbound.clone()),
-            move |data| {
-                let channel = ws_cursor_channel(&data);
-                let epoch = tag_cursors.epoch(channel, &tag_uid);
-                QueuedWsFrame { data, epoch }
+            Some(self.ws_resync.clone()),
+            move |conn_gen| WsConnEpoch {
+                conn_gen,
+                msg_epoch: tag_cursors.epoch(Channel::Msg, &tag_uid),
+                ctrl_epoch: tag_cursors.epoch(Channel::Ctrl, &tag_uid),
+            },
+            |ctx, data| {
+                let epoch = match ws_cursor_channel(&data) {
+                    Channel::Msg => ctx.msg_epoch,
+                    Channel::Ctrl => ctx.ctrl_epoch,
+                };
+                QueuedWsFrame {
+                    data,
+                    epoch,
+                    conn_gen: ctx.conn_gen,
+                }
             },
             move |state, note| {
                 let Some(c) = coord.upgrade() else { return; };
@@ -495,6 +527,7 @@ impl SyncCoordinator {
             ws_err,
             cursors,
             uid,
+            self.ws_resync.clone(),
         )));
     }
 
@@ -1189,6 +1222,7 @@ impl Receive {
             ws_3003_repeat_window: settings.ws_3003_repeat_window,
             ws_3003_probe_retry_delay: settings.ws_3003_probe_retry_delay,
             ws_outbound,
+            ws_resync: ws::ResyncSignal::new(),
             ws_urls: Mutex::new(session.ws_urls()),
             ws_enabled: settings.ws_enabled,
             ws_ping: settings.ping,
@@ -3437,6 +3471,7 @@ mod tests {
                 "lastActionId": "200"
             }),
             epoch: pre_epoch,
+            conn_gen: 1,
         })
         .await
         .unwrap();
@@ -3446,6 +3481,7 @@ mod tests {
                 "lastActionId": "250"
             }),
             epoch: pre_epoch,
+            conn_gen: 1,
         })
         .await
         .unwrap();
@@ -3461,6 +3497,7 @@ mod tests {
             ws_err,
             cursors.clone(),
             "fake-own".into(),
+            ws::ResyncSignal::new(),
         ));
 
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -3489,6 +3526,7 @@ mod tests {
                 "lastActionId": "95"
             }),
             epoch: post_epoch,
+            conn_gen: 2,
         })
         .await
         .unwrap();
@@ -3527,6 +3565,7 @@ mod tests {
                 "resetLastActionId": "81"
             }),
             epoch: pre_epoch1,
+            conn_gen: 1,
         })
         .await
         .unwrap();
@@ -3536,12 +3575,13 @@ mod tests {
                 "resetLastActionId": "40"
             }),
             epoch: pre_epoch1,
+            conn_gen: 1,
         })
         .await
         .unwrap();
         drop(tx1);
 
-        run_ws_consumer(rx1, ingress1, ws_err1, cursors1.clone(), "fake-own".into()).await;
+        run_ws_consumer(rx1, ingress1, ws_err1, cursors1.clone(), "fake-own".into(), ws::ResyncSignal::new()).await;
 
         let reopened1 = CursorStore::open(&root1.0).load(Channel::Msg, "fake-own");
         assert_eq!(reopened1.param(), "40,1,e30%3D%2C1");
@@ -3571,6 +3611,7 @@ mod tests {
                 "resetLastActionId": "81"
             }),
             epoch: pre_epoch2,
+            conn_gen: 1,
         })
         .await
         .unwrap();
@@ -3580,6 +3621,7 @@ mod tests {
                 "resetLastActionId": "40"
             }),
             epoch: pre_epoch2,
+            conn_gen: 1,
         })
         .await
         .unwrap();
@@ -3590,10 +3632,210 @@ mod tests {
         cursors2.save(Channel::Msg, "fake-own", &poll_reset).unwrap();
         assert_eq!(cursors2.epoch(Channel::Msg, "fake-own"), 1);
 
-        run_ws_consumer(rx2, ingress2, ws_err2, cursors2.clone(), "fake-own".into()).await;
+        run_ws_consumer(rx2, ingress2, ws_err2, cursors2.clone(), "fake-own".into(), ws::ResyncSignal::new()).await;
 
         let reopened2 = CursorStore::open(&root2.0).load(Channel::Msg, "fake-own");
         assert_eq!(reopened2.param(), "500,1,e30%3D%2C1");
         assert_eq!(reopened2.epoch(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h2_ws_socket_backpressure_before_poll_reset_resyncs_and_never_writes_250() {
+        use axum::extract::ws::{Message as AxumWsMessage, WebSocketUpgrade};
+
+        let root = Fixture::new();
+        let cursors = Arc::new(CursorStore::open(&root.0));
+        let mut init = Cursor::default();
+        init.update(&json!({"lastActionId": "200"}));
+        cursors.save(Channel::Msg, "fake-own", &init).unwrap();
+        assert_eq!(cursors.epoch(Channel::Msg, "fake-own"), 0);
+
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(
+            store.clone(),
+            Arc::new(EventHub::default()),
+            Webhooks::open(&root.0, &json!({})),
+            "fake-own".into(),
+        ));
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let conn1_all_sent = Arc::new(Notify::new());
+        let conn2_go = Arc::new(Notify::new());
+
+        let srv_accepts = accepts.clone();
+        let srv_conn1_sent = conn1_all_sent.clone();
+        let srv_conn2_go = conn2_go.clone();
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/ws",
+            get(move |upgrade: WebSocketUpgrade| {
+                let srv_accepts = srv_accepts.clone();
+                let srv_conn1_sent = srv_conn1_sent.clone();
+                let srv_conn2_go = srv_conn2_go.clone();
+                async move {
+                    upgrade.on_upgrade(move |mut socket| async move {
+                        let conn_num = srv_accepts.fetch_add(1, Ordering::AcqRel) + 1;
+                        if conn_num == 1 {
+                            let _ = socket
+                                .send(AxumWsMessage::Binary(ws::encode(1, 1, &json!({"key": KEY})).into()))
+                                .await;
+                            for i in 1..=205usize {
+                                let _ = socket
+                                    .send(AxumWsMessage::Binary(
+                                        ws_plain_frame(
+                                            501,
+                                            json!({
+                                                "msgs": [{"msgId": format!("m-back-{i}"), "uidFrom": "peer-1", "idTo": "fake-own", "content": format!("tin-{i}"), "ts": 1700000300000i64 + i as i64}],
+                                                "lastActionId": "200"
+                                            }),
+                                        )
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                            let _ = socket
+                                .send(AxumWsMessage::Binary(
+                                    ws_plain_frame(
+                                        501,
+                                        json!({
+                                            "msgs": [{"msgId": "m-socket-250", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-250", "ts": 1700000300500i64}],
+                                            "lastActionId": "250"
+                                        }),
+                                    )
+                                    .into(),
+                                ))
+                                .await;
+                            srv_conn1_sent.notify_one();
+                            while let Some(Ok(frame)) = socket.recv().await {
+                                if let AxumWsMessage::Ping(p) = frame {
+                                    let _ = socket.send(AxumWsMessage::Pong(p)).await;
+                                }
+                            }
+                        } else {
+                            srv_conn2_go.notified().await;
+                            let _ = socket
+                                .send(AxumWsMessage::Binary(ws::encode(1, 1, &json!({"key": KEY})).into()))
+                                .await;
+                            let _ = socket
+                                .send(AxumWsMessage::Binary(
+                                    ws_plain_frame(
+                                        501,
+                                        json!({
+                                            "msgs": [{"msgId": "m-resync-95", "uidFrom": "peer-1", "idTo": "fake-own", "content": "tin-95", "ts": 1700000300900i64}],
+                                            "lastActionId": "95"
+                                        }),
+                                    )
+                                    .into(),
+                                ))
+                                .await;
+                            let _ = socket
+                                .send(AxumWsMessage::Binary(ws::encode(3003, 1, &json!({})).into()))
+                                .await;
+                            while let Some(Ok(frame)) = socket.recv().await {
+                                if let AxumWsMessage::Ping(p) = frame {
+                                    let _ = socket.send(AxumWsMessage::Pong(p)).await;
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        ))
+        .await;
+
+        let (sender, receiver) = mpsc::channel::<QueuedWsFrame>(200);
+        let probe_tx = sender.clone();
+        let ws_status = Arc::new(Mutex::new(ws::Status::default()));
+        let ws_resync = ws::ResyncSignal::new();
+        let mut options = ws::Options::new(
+            vec![format!("ws://{}/ws", fake.addr)],
+            "zpw_sek=fake-cookie".into(),
+            "fake-agent".into(),
+            (24, 697),
+            Duration::from_secs(30),
+        );
+        options.backoff = Duration::from_millis(20);
+        options.max_backoff = Duration::from_millis(40);
+
+        let tag_cursors = cursors.clone();
+        let ws_task = tokio::spawn(ws::listen_with_outbound_resync(
+            ZaloEndpoints::loopback(fake.addr),
+            options,
+            sender,
+            ws_status.clone(),
+            None,
+            Some(ws_resync.clone()),
+            move |conn_gen| WsConnEpoch {
+                conn_gen,
+                msg_epoch: tag_cursors.epoch(Channel::Msg, "fake-own"),
+                ctrl_epoch: tag_cursors.epoch(Channel::Ctrl, "fake-own"),
+            },
+            |ctx, data| {
+                let epoch = match ws_cursor_channel(&data) {
+                    Channel::Msg => ctx.msg_epoch,
+                    Channel::Ctrl => ctx.ctrl_epoch,
+                };
+                QueuedWsFrame {
+                    data,
+                    epoch,
+                    conn_gen: ctx.conn_gen,
+                }
+            },
+            |_, _| {},
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            conn1_all_sent.notified().await;
+            while probe_tx.capacity() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(probe_tx);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut poll_reset = cursors.load(Channel::Msg, "fake-own");
+        poll_reset.update(&json!({"resetLastActionId": "81"}));
+        cursors.save(Channel::Msg, "fake-own", &poll_reset).unwrap();
+        assert_eq!(cursors.epoch(Channel::Msg, "fake-own"), 1);
+
+        let consumer = tokio::spawn(run_ws_consumer(
+            receiver,
+            ingress,
+            ws_status,
+            cursors.clone(),
+            "fake-own".into(),
+            ws_resync,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while accepts.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            CursorStore::open(&root.0).load(Channel::Msg, "fake-own").param(),
+            "81,1,e30%3D%2C1"
+        );
+
+        conn2_go.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (hist, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
+                let has_95 = hist.iter().any(|m| m["id"] == "m-resync-95");
+                let cur = CursorStore::open(&root.0).load(Channel::Msg, "fake-own");
+                if has_95 && cur.param() == "95,1,e30%3D%2C1" && cur.epoch() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), consumer).await;
     }
 }

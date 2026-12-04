@@ -39,21 +39,27 @@ fn batch_has_more(data: &Value) -> bool {
 }
 
 type RevokeCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
+type ResetCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Poller {
     pub cursor:Cursor, pub index:usize, urls:Vec<String>, timeout:Duration, endpoints:ZaloEndpoints,
     http:Arc<ZaloHttp>, key:String, identity:(i64,i64),
     base_backoff:Duration, max_backoff:Duration, poll_pause:Duration,
     on_revoke: Option<RevokeCallback>,
+    on_reset: Option<ResetCallback>,
 }
 impl Poller {
     pub fn new(urls:Vec<String>,seconds:u64,endpoints:ZaloEndpoints,http:Arc<ZaloHttp>,key:String,identity:(i64,i64),cursor:Cursor)->Self {
         Self {cursor,index:0,urls,timeout:Duration::from_secs(seconds.clamp(1,3600)+5),endpoints,http,key,identity,
             base_backoff:Duration::from_secs(3),max_backoff:Duration::from_secs(60),poll_pause:Duration::from_secs(1),
-            on_revoke:None}
+            on_revoke:None,on_reset:None}
     }
     pub fn with_on_revoke(mut self, callback: RevokeCallback) -> Self {
         self.on_revoke = Some(callback);
+        self
+    }
+    pub fn with_on_reset(mut self, callback: ResetCallback) -> Self {
+        self.on_reset = Some(callback);
         self
     }
     pub fn with_backoff(mut self, base: Duration, max: Duration) -> Self {
@@ -175,11 +181,20 @@ impl Poller {
                 else {
                     let mut next=self.cursor.clone();next.update(data);
                     if next!=self.cursor {
+                        let did_reset=next.epoch()>base_epoch;
                         let store=cursors.clone();let saved=next.clone();let own=uid.clone();
                         match tokio::task::spawn_blocking(move ||store.save_with_base(channel,&own,base_epoch,&saved)).await {
                             // 2-15: nạp lại từ store sau khi lưu để bản sao cục bộ không tụt dưới
                             // giá trị WS consumer vừa lưu (hai writer ghi cùng kênh).
-                            Ok(Ok(()))=>self.cursor=cursors.load(channel,&uid),_=>result=Err(Error::Storage),
+                            Ok(Ok(()))=>{
+                                let reloaded=cursors.load(channel,&uid);
+                                let epoch_advanced=reloaded.epoch()>base_epoch;
+                                self.cursor=reloaded;
+                                if did_reset && epoch_advanced {
+                                    if let Some(cb)=&self.on_reset { cb(); }
+                                }
+                            }
+                            _=>result=Err(Error::Storage),
                         }
                     } else {
                         self.cursor.sync_from(&cursors.load(channel, &uid));

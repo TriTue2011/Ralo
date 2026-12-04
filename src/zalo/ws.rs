@@ -2,7 +2,7 @@
 use std::{
     collections::BTreeMap,
     io::Read,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -12,7 +12,7 @@ use base64::{Engine as _, engine::general_purpose::{STANDARD, STANDARD_NO_PAD}};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::mpsc, time::{Instant, timeout}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::{mpsc, watch}, time::{Instant, timeout}};
 use tokio_tungstenite::{client_async_tls_with_config, tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig}};
 
 use super::http::{Error as HttpError, ZaloEndpoints};
@@ -24,7 +24,7 @@ pub const OUTBOUND_CAPACITY: usize = 64;
 const MAX_COUNTED_CMDS: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error { Frame, Encoding, Key, Decrypt, Inflate, TooLarge, Network, HelloTimeout, PongTimeout, Duplicate, Kicked, Target }
+pub enum Error { Frame, Encoding, Key, Decrypt, Inflate, TooLarge, Network, HelloTimeout, PongTimeout, Duplicate, Kicked, Target, Resync }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,7 +36,66 @@ impl std::fmt::Display for Error {
             Self::Network => "loi_ket_noi_ws", Self::HelloTimeout => "ws_thieu_hello",
             Self::PongTimeout => "ws_thieu_pong", Self::Duplicate => "ws_trung_ket_noi",
             Self::Kicked => "ws_bi_da", Self::Target => "url_zalo_bi_chan",
+            Self::Resync => "ws_dong_bo_lai",
         })
+    }
+}
+
+#[derive(Clone)]
+pub struct ResyncSignal {
+    next_seq: Arc<AtomicU64>,
+    active_gen: Arc<AtomicU64>,
+    stale_tx: Arc<watch::Sender<u64>>,
+    _keep_rx: Arc<watch::Receiver<u64>>,
+}
+
+impl Default for ResyncSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResyncSignal {
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(0u64);
+        Self {
+            next_seq: Arc::new(AtomicU64::new(0)),
+            active_gen: Arc::new(AtomicU64::new(0)),
+            stale_tx: Arc::new(tx),
+            _keep_rx: Arc::new(rx),
+        }
+    }
+
+    pub fn request_through(&self, conn_gen: u64) {
+        self.stale_tx.send_if_modified(|cur| {
+            if conn_gen > *cur {
+                *cur = conn_gen;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn request_current(&self) {
+        let current = self.active_gen.load(Ordering::Acquire);
+        if current > 0 {
+            self.request_through(current);
+        }
+    }
+
+    pub fn next_connection(&self) -> u64 {
+        let next = self.next_seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        self.active_gen.store(next, Ordering::Release);
+        next
+    }
+
+    pub fn is_stale(&self, conn_gen: u64) -> bool {
+        *self.stale_tx.borrow() >= conn_gen
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.stale_tx.subscribe()
     }
 }
 
@@ -293,6 +352,37 @@ pub async fn listen_with_outbound_mapped<T, M, F>(
     M: Fn(Value) -> T + Send + Sync,
     F: Fn(&'static str, &str) + Send + Sync + 'static,
 {
+    listen_with_outbound_resync(
+        endpoints,
+        options,
+        events,
+        status,
+        outbound_slot,
+        None,
+        |_| (),
+        move |_, v| map_event(v),
+        on_state,
+    )
+    .await;
+}
+
+pub async fn listen_with_outbound_resync<T, S, Init, M, F>(
+    endpoints: ZaloEndpoints,
+    options: Options,
+    events: mpsc::Sender<T>,
+    status: Arc<Mutex<Status>>,
+    outbound_slot: Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>,
+    resync: Option<ResyncSignal>,
+    init_session: Init,
+    map_event: M,
+    on_state: F,
+) where
+    T: Send + 'static,
+    S: Send + Sync,
+    Init: Fn(u64) -> S + Send + Sync,
+    M: Fn(&S, Value) -> T + Send + Sync,
+    F: Fn(&'static str, &str) + Send + Sync + 'static,
+{
     status.lock().unwrap().ping_seconds = options.ping.as_secs_f64();
     let hook = StateHook { last: Mutex::new("idle"), callback: on_state };
     if options.urls.is_empty() {
@@ -303,12 +393,19 @@ pub async fn listen_with_outbound_mapped<T, M, F>(
     let mut attempt = 0;
     let mut index = 0;
     let mut duplicates = 0;
+    let mut conn_gen: u64 = 0;
     loop {
         if events.is_closed() {
             status.lock().unwrap().state = "disabled";
             hook.notify("disabled", "kenh_nhan_da_dong");
             return;
         }
+        conn_gen = if let Some(sig) = &resync {
+            sig.next_connection()
+        } else {
+            conn_gen.saturating_add(1)
+        };
+        let session_ctx = init_session(conn_gen);
         status.lock().unwrap().state = "connecting";
         hook.notify("connecting", "");
         let began = Instant::now();
@@ -320,6 +417,9 @@ pub async fn listen_with_outbound_mapped<T, M, F>(
             &status,
             &hook,
             outbound_slot.clone(),
+            conn_gen,
+            resync.as_ref(),
+            &session_ctx,
             &map_event,
         )
         .await;
@@ -327,6 +427,10 @@ pub async fn listen_with_outbound_mapped<T, M, F>(
             status.lock().unwrap().state = "disabled";
             hook.notify("disabled", "kenh_nhan_da_dong");
             return;
+        }
+        if matches!(result, Err(Error::Resync)) {
+            duplicates = 0;
+            continue;
         }
         let error = result.err().unwrap_or(Error::Network);
         let err_text = error.to_string();
@@ -557,10 +661,10 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
     status: &Mutex<Status>,
     hook: &StateHook<F>,
 ) -> Result<(), Error> {
-    connection_with_outbound(endpoints, options, base, events, status, hook, None, &|v| v).await
+    connection_with_outbound(endpoints, options, base, events, status, hook, None, 0, None, &(), &|_, v| v).await
 }
 
-async fn connection_with_outbound<T, M, F>(
+async fn connection_with_outbound<T, S, M, F>(
     endpoints: &ZaloEndpoints,
     options: &Options,
     base: &str,
@@ -568,11 +672,15 @@ async fn connection_with_outbound<T, M, F>(
     status: &Mutex<Status>,
     hook: &StateHook<F>,
     outbound_slot: Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>,
+    conn_gen: u64,
+    resync: Option<&ResyncSignal>,
+    session_ctx: &S,
     map_event: &M,
 ) -> Result<(), Error>
 where
     T: Send + 'static,
-    M: Fn(Value) -> T + Send + Sync,
+    S: Send + Sync,
+    M: Fn(&S, Value) -> T + Send + Sync,
     F: Fn(&'static str, &str) + Send + Sync,
 {
     let mut url = endpoints.ws_url(base).map_err(|_| Error::Target)?;
@@ -613,6 +721,9 @@ where
         client_async_tls_with_config(request, stream, Some(config), None).await.map_err(|_| Error::Network)
     };
     let (mut socket, _) = timeout(Duration::from_secs(10), connect).await.map_err(|_| Error::Network)??;
+    if resync.is_some_and(|r| r.is_stale(conn_gen)) {
+        return Err(Error::Resync);
+    }
     {
         let now = crate::auth::now();
         let mut state = status.lock().unwrap();
@@ -626,8 +737,17 @@ where
     let mut last_pong = Instant::now();
     let mut heartbeat = tokio::time::interval(options.ping);
     heartbeat.tick().await;
+    let mut resync_rx = resync.map(ResyncSignal::subscribe);
     loop {
         tokio::select! {
+            biased;
+            _ = async {
+                if let Some(rx) = resync_rx.as_mut() {
+                    let _ = rx.wait_for(|v| *v >= conn_gen).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => return Err(Error::Resync),
             _ = tokio::time::sleep_until(hello_deadline), if key.is_none() => return Err(Error::HelloTimeout),
             Some(frame) = out_rx.recv(), if key.is_some() => {
                 socket.send(Message::Binary(frame)).await.map_err(|_| Error::Network)?;
@@ -710,7 +830,7 @@ where
                             match decode(&body, key.as_deref()) {
                                 Ok(decoded) => {
                                     if let Some(payload) = ws_event_payload(cmd, sub, &decoded) {
-                                        events.send(map_event(payload)).await.map_err(|_| Error::Network)?;
+                                        events.send(map_event(session_ctx, payload)).await.map_err(|_| Error::Network)?;
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
                                         state.last_event_at = Some(crate::auth::now());
@@ -743,7 +863,7 @@ where
                                         || route_media_sync
                                     {
                                         let is_msg = carries_messages(&payload) || route_media_sync;
-                                        events.send(map_event(payload)).await.map_err(|_| Error::Network)?;
+                                        events.send(map_event(session_ctx, payload)).await.map_err(|_| Error::Network)?;
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
                                         state.last_event_at = Some(crate::auth::now());

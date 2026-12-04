@@ -653,7 +653,7 @@ test("RUST CONTRACT: khớp đúng định dạng JSON từ GET /api/feed (media
   }
 });
 
-test("NHÃN THỜI GIAN RÕ RÀNG: hiển thị 'Hoạt động tài khoản gần nhất: ...' cho profile_activity/my_album và 'Quan sát lúc: ...' khi time_source=observed", async () => {
+test("NHÃN THỜI GIAN RÕ RÀNG: phân biệt time_source account_last_action/observed và giữ nhãn trung tính cho payload legacy", async () => {
   const payload = {
     ok: true,
     cached: false,
@@ -685,7 +685,19 @@ test("NHÃN THỜI GIAN RÕ RÀNG: hiển thị 'Hoạt động tài khoản g�
         author: { uid: "999999", display_name: "Tôi", avatar_url: "" },
         date_str: "12/11/2025 lúc 21:40:00",
         timestamp_ms: 1762958400000,
-        content: "Album của tôi (fallback)",
+        content: "Album của tôi (legacy không time_source)",
+        status_badge: "Album ảnh",
+        media_list: [],
+      },
+      {
+        feed_id: "my_album_last_action_fallback",
+        kind: "my_album",
+        is_self: true,
+        author: { uid: "999999", display_name: "Tôi", avatar_url: "" },
+        date_str: "12/11/2025 lúc 21:45:00",
+        timestamp_ms: 1762958700000,
+        time_source: "account_last_action",
+        content: "Album của tôi (fallback account_last_action)",
         status_badge: "Album ảnh",
         media_list: [],
       },
@@ -714,6 +726,29 @@ test("NHÃN THỜI GIAN RÕ RÀNG: hiển thị 'Hoạt động tài khoản g�
         status_badge: "Album ảnh",
         media_list: [],
       },
+      {
+        feed_id: "profile_activity_legacy",
+        kind: "profile_activity",
+        is_self: false,
+        author: { uid: "2003", display_name: "Bạn Legacy Không Source", avatar_url: "" },
+        date_str: "13/11/2025 lúc 10:00:00",
+        timestamp_ms: 1763002800000,
+        content: "Hoạt động legacy không time_source",
+        status_badge: "Trạng thái",
+        media_list: [],
+      },
+      {
+        feed_id: "profile_change_legacy",
+        kind: "profile_change",
+        is_self: false,
+        author: { uid: "2004", display_name: "Bạn Legacy Change", avatar_url: "" },
+        date_str: "13/11/2025 lúc 11:00:00",
+        timestamp_ms: 1763006400000,
+        time_label: "Mốc thời gian đã lưu: 13/11/2025 lúc 11:00:00",
+        content: "Đổi tiểu sử legacy",
+        status_badge: "Hồ sơ",
+        media_list: [],
+      },
     ],
   };
 
@@ -732,8 +767,11 @@ test("NHÃN THỜI GIAN RÕ RÀNG: hiển thị 'Hoạt động tài khoản g�
   const times = feedPage.querySelectorAll(".feed-author-time").map((el) => el.textContent);
   assert.deepEqual(times, [
     "Hoạt động tài khoản gần nhất: 12/11/2025 lúc 21:40:39",
-    "Hoạt động tài khoản gần nhất: 12/11/2025 lúc 21:40:00",
+    "12/11/2025 lúc 21:40:00",
+    "Hoạt động tài khoản gần nhất: 12/11/2025 lúc 21:45:00",
     "Quan sát lúc: 13/11/2025 lúc 08:00:00",
     "Quan sát lúc: 13/11/2025 lúc 09:30:00",
+    "13/11/2025 lúc 10:00:00",
+    "Mốc thời gian đã lưu: 13/11/2025 lúc 11:00:00",
   ]);
 });
