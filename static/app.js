@@ -2317,6 +2317,28 @@ async function sendChatText() {
       "POST", { type: target.type === "group" ? "group" : "user", message: text });
     const sameThread = Boolean(currentThread && String(currentThread.id) === String(target.id));
     if (r && r.error) {
+      if (r.partial) {
+        const sentMsgs = Array.isArray(r.sent) ? r.sent.filter(Boolean) : [];
+        if (sameThread && sentMsgs.length) {
+          const box = $("chat-history");
+          const cur = Array.from(box.querySelectorAll(".bubble")).length;
+          if (cur === 0) $("chat-empty").hidden = true;
+          renderMessages([...chatRenderedMessages(), ...sentMsgs]);
+        }
+        const sentParts = Number(r.sent_parts) || sentMsgs.length;
+        const totalParts = Number(r.parts) || 0;
+        const partLabel = totalParts > 0
+          ? ("Đã gửi " + sentParts + "/" + totalParts + " đoạn, phần còn lại bị lỗi: ")
+          : "Đã gửi một phần, phần còn lại bị lỗi: ";
+        const errMsg = partLabel + r.error;
+        if (sameThread) {
+          $("chat-notice").hidden = false;
+          $("chat-notice").textContent = errMsg;
+          input.value = typeof r.remaining === "string" ? r.remaining : "";
+        }
+        _setSendError(errMsg, target.id);
+        return;
+      }
       if (sameThread) {
         $("chat-notice").hidden = false;
         $("chat-notice").textContent = "Lỗi gửi tin: " + r.error;
@@ -2329,6 +2351,7 @@ async function sendChatText() {
     if (r && r.message) {
       _setSendError(null, target.id);
       if (sameThread) {
+        $("chat-notice").hidden = true;
         const box = $("chat-history");
         const cur = Array.from(box.querySelectorAll(".bubble")).length;
         if (cur === 0) $("chat-empty").hidden = true;

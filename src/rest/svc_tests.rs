@@ -1419,6 +1419,67 @@ async fn p2_four_write_actions_ui_bodies_reach_fake_upstream_with_wire_params() 
     );
     let cookie = login_ok(&app).await;
 
+    let ui_cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../tests/contract/p2-write-ui-requests.json"
+    ))
+    .unwrap();
+    assert!(ui_cases.len() >= 4);
+    let mut covered_actions: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for case in &ui_cases {
+        let name = case["name"].as_str().unwrap();
+        let action = case["action"].as_str().unwrap();
+        let http_method = case["method"].as_str().unwrap();
+        let http_path = case["path"].as_str().unwrap();
+        assert_eq!(
+            http_path,
+            format!("/api/svc/{action}").as_str(),
+            "{name}"
+        );
+        let ui_body = &case["ui_body"];
+        let expected = &case["expected_upstream"];
+        let expected_method = expected["method"].as_str().unwrap();
+        let expected_path = expected["path"].as_str().unwrap();
+        let expected_body = &expected["body"];
+
+        let before = calls.lock().unwrap().len();
+        let res = send(&app, http_method, http_path, &cookie, ui_body.to_string()).await;
+        assert_eq!(res.0, 200, "{name}: {}", res.2);
+        assert_eq!(res.2["ok"], true, "{name}");
+        assert_eq!(res.2["source"], "zca", "{name}");
+        assert_eq!(res.2["unverified"], true, "{name}");
+
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), before + 1, "{name}");
+            let (method, path, body) = recorded.last().unwrap();
+            assert_eq!(method.as_str(), expected_method, "{name}");
+            assert_eq!(path.as_str(), expected_path, "{name}");
+            if let Some(expected_label) = expected_body.get("labelInfo").and_then(Value::as_str) {
+                let actual_label = body
+                    .get("labelInfo")
+                    .and_then(Value::as_str)
+                    .expect("labelInfo phai la chuoi JSON");
+                let actual_json: Value = serde_json::from_str(actual_label).unwrap();
+                let expected_json: Value = serde_json::from_str(expected_label).unwrap();
+                assert_eq!(actual_json, expected_json, "{name} labelInfo");
+            }
+            assert_eq!(body, expected_body, "{name}");
+        }
+        covered_actions.insert(action.to_owned());
+    }
+    for action in [
+        "review_pending_member_request",
+        "add_conversation_label",
+        "create_auto_reply",
+        "create_todo",
+    ] {
+        assert!(
+            covered_actions.contains(action),
+            "thieu action {action} trong p2-write-ui-requests.json"
+        );
+    }
+
     for (action, input, expected_method, expected_path, expected_body) in [
         (
             "review_pending_member_request",

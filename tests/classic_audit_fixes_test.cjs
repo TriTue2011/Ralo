@@ -884,4 +884,185 @@ describe("Classic WebUI audit fixes", () => {
     api.show("view-login");
     assert.ok(clearedIntervals.includes(888), "session loss / view-login must stop inboxTimer");
   });
+
+  it("(j) sendChatText handles partial response: renders sent parts, restores only remaining, retries without resending delivered prefix", async () => {
+    // Case 1: send -> partial -> retry via #btn-chat-send
+    const sendCalls = [];
+    const { api, getEl, sandbox } = loadLegacyApp({
+      fetch: async (url, init) => {
+        const u = String(url);
+        if (u === "/api/thread/t1/send") {
+          const payload = JSON.parse(init.body);
+          sendCalls.push({ url: u, body: payload });
+          if (sendCalls.length === 1) {
+            return {
+              ok: false,
+              status: 502,
+              json: async () => ({
+                error: "upstream_timeout",
+                partial: true,
+                sent: [{
+                  id: "m-p1",
+                  client_id: "c1",
+                  sender_id: "me",
+                  direction: "out",
+                  kind: "text",
+                  text: "a".repeat(3000),
+                  time: 1700000001,
+                }],
+                sent_parts: 1,
+                parts: 2,
+                remaining: "b".repeat(1000),
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              message: {
+                id: "m-p2",
+                client_id: "c2",
+                sender_id: "me",
+                direction: "out",
+                kind: "text",
+                text: "b".repeat(1000),
+                time: 1700000002,
+              },
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    api.setCurrentThread({ id: "t1", type: "user", name: "Peer" });
+    getEl("chat-empty").hidden = false;
+    getEl("chat-input").value = "a".repeat(3000) + "b".repeat(1000);
+
+    getEl("btn-chat-send").click();
+    await flushMicrotasks();
+
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0].body.message.length, 4000);
+    assert.equal(api.chatRenderedMessages().length, 1);
+    assert.equal(api.chatRenderedMessages()[0].id, "m-p1");
+    assert.equal(api.chatRenderedMessages()[0].text, "a".repeat(3000));
+    assert.equal(getEl("chat-empty").hidden, true);
+    assert.equal(getEl("chat-notice").hidden, false);
+    assert.ok(getEl("chat-notice").textContent.includes("1/2"));
+    assert.ok(getEl("chat-notice").textContent.includes("upstream_timeout"));
+    assert.equal(getEl("chat-input").value, "b".repeat(1000));
+
+    getEl("btn-chat-send").click();
+    await flushMicrotasks();
+
+    assert.equal(sendCalls.length, 2);
+    assert.equal(sendCalls[1].body.message, "b".repeat(1000));
+    assert.equal(sendCalls[1].body.message.length, 1000);
+    assert.ok(!sendCalls[1].body.message.startsWith("a"));
+    assert.deepEqual(Array.from(api.chatRenderedMessages(), (m) => m.id), ["m-p1", "m-p2"]);
+    assert.equal(getEl("chat-input").value, "");
+    assert.equal(getEl("chat-notice").hidden, true);
+
+    // Case 2: partial with empty remaining: "" does NOT restore original text
+    sandbox._fetch = async (url) => {
+      if (String(url) === "/api/thread/t1/send") {
+        return {
+          ok: false,
+          status: 502,
+          json: async () => ({
+            error: "upstream_timeout",
+            partial: true,
+            sent: [{
+              id: "m-p3",
+              client_id: "c3",
+              sender_id: "me",
+              direction: "out",
+              kind: "text",
+              text: "x".repeat(3000),
+              time: 1700000003,
+            }],
+            sent_parts: 1,
+            parts: 1,
+            remaining: "",
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    getEl("chat-input").value = "x".repeat(3000);
+    await api.sendChatText();
+    assert.equal(getEl("chat-input").value, "");
+
+    // Case 3: partial after switching thread while in flight (sameThread === false)
+    let resolveDeferredSend;
+    const deferredSendP = new Promise((r) => { resolveDeferredSend = r; });
+    const case3 = loadLegacyApp({
+      fetch: async (url) => {
+        const u = String(url);
+        if (u === "/api/thread/t1/send") return deferredSendP;
+        if (u.startsWith("/api/thread/t1/history")) return { ok: true, status: 200, json: async () => ({ messages: [] }) };
+        if (u.startsWith("/api/thread/t1/files")) return { ok: true, status: 200, json: async () => ({ files: [] }) };
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    case3.api.setCurrentThread({ id: "t1", type: "user", name: "Peer 1" });
+    case3.getEl("chat-input").value = "a".repeat(3000) + "b".repeat(1000);
+    const inFlightP = case3.api.sendChatText();
+    await flushMicrotasks();
+
+    // Switch to t2 while t1's send is in flight
+    case3.api.setCurrentThread({ id: "t2", type: "user", name: "Peer 2" });
+    case3.api.renderMessages([]);
+    case3.getEl("chat-input").value = "draft-t2";
+    case3.getEl("chat-notice").hidden = true;
+    case3.getEl("chat-notice").textContent = "";
+
+    resolveDeferredSend({
+      ok: false,
+      status: 502,
+      json: async () => ({
+        error: "upstream_timeout",
+        partial: true,
+        sent: [{
+          id: "m-p1",
+          client_id: "c1",
+          sender_id: "me",
+          direction: "out",
+          kind: "text",
+          text: "a".repeat(3000),
+          time: 1700000001,
+        }],
+        sent_parts: 1,
+        parts: 2,
+        remaining: "b".repeat(1000),
+      }),
+    });
+    await inFlightP;
+
+    assert.equal(case3.getEl("chat-input").value, "draft-t2");
+    assert.equal(case3.getEl("chat-notice").hidden, true);
+    assert.ok(!case3.api.chatRenderedMessages().some((m) => m.id === "m-p1"));
+
+    // Switch back to t1 and load history: _setSendError banner must appear
+    case3.api.setCurrentThread({ id: "t1", type: "user", name: "Peer 1" });
+    await case3.api.loadThreadHistory();
+    assert.equal(case3.getEl("chat-notice").hidden, false);
+    assert.ok(case3.getEl("chat-notice").textContent.includes("upstream_timeout"));
+
+    // Case 4: non-partial error without partial: true restores full original text
+    case3.sandbox._fetch = async (url) => {
+      if (String(url) === "/api/thread/t1/send") {
+        return { ok: false, status: 500, json: async () => ({ error: "send_failed" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    case3.api.setCurrentThread({ id: "t1", type: "user", name: "Peer 1" });
+    case3.getEl("chat-input").value = "hello world";
+    await case3.api.sendChatText();
+    assert.equal(case3.getEl("chat-input").value, "hello world");
+    assert.equal(case3.getEl("chat-notice").hidden, false);
+    assert.equal(case3.getEl("chat-notice").textContent, "Lỗi gửi tin: send_failed");
+  });
 });
