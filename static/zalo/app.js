@@ -2821,22 +2821,58 @@ function openMentionThread(uid, name) {
 // không cần đổi đơn vị như bên Rust) ⇒ tô màu + bấm vào ra hội thoại người đó, theo đúng ảnh Ralo thật chủ máy gửi.
 function linkify(text, mentions) {
   const frag = document.createDocumentFragment(), str = text || "";
-  const appendPlain = (segment) => { segment.split(URL_RE).forEach((part, i) => {
-    if (i % 2) frag.appendChild(h("a", { href: part, target: "_blank", rel: "noopener" }, part));
-    else if (part) frag.appendChild(document.createTextNode(part));
-  }); };
+  const data = typeof window !== "undefined" && window.EmojiData;
+  if (data && (!linkify.pcEmoji || linkify.pcEmoji.data !== data)) {
+    const values = new Map();
+    for (const [code, value] of Object.entries(data.pcShortcodes || {})) {
+      if (/^\d+-\d+$/.test(value)) {
+        const [row, column] = value.split("-");
+        values.set(code, { url: "/ui/zalo-pc/emoji-64/row-" + row + "-column-" + column + ".png" });
+      } else if (typeof value === "string") {
+        // PC có mã chỉ ánh xạ Unicode, không có ô ảnh trong sprite.
+        values.set(code, { text: value });
+      }
+    }
+    const codes = [...values.keys()].sort((a, b) => b.length - a.length);
+    const alternatives = codes.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    // Hai mã PC liền nhau (:D:D) được tách trước; shortcode có tên vẫn nguyên khối.
+    const pcCode = "(?:" + alternatives + ")";
+    linkify.pcEmoji = { data, values, pattern: codes.length ? new RegExp("(" + pcCode + "(?=" + pcCode + ")|:[A-Za-z0-9_+\\-]+:|" + alternatives + ")", "g") : null };
+  }
+  const emoji = data && linkify.pcEmoji;
+  const appendText = (part) => {
+    const chunks = emoji && emoji.pattern ? part.split(emoji.pattern) : [part];
+    chunks.forEach((chunk, i) => {
+      const value = i % 2 && emoji.values.get(chunk);
+      if (value && value.url) frag.appendChild(h("img", { class: "msg-emoji", src: value.url, alt: chunk, title: chunk, draggable: "false" }));
+      else if (chunk) frag.appendChild(document.createTextNode(value ? value.text : chunk));
+    });
+  };
+  // Xác định URL/code trên toàn tin trước khi cắt theo metadata @tag.
+  const protectedRanges = [...str.matchAll(/```[\s\S]*?(?:```|$)|`[^`]*(?:`|$)|(?:https?:\/\/|www\.)[^\s<>"'`]+/gi)]
+    .map((m) => ({ pos: m.index, len: m[0].length, protected: true, url: /^(?:https?:\/\/|www\.)/i.test(m[0]) }));
   const ranges = (Array.isArray(mentions) ? mentions : [])
     .filter((m) => m && m.uid !== undefined && Number.isInteger(m.pos) && Number.isInteger(m.len) && m.pos >= 0 && m.len > 0 && m.pos + m.len <= str.length)
+    // URL bắt đầu bên trong tag thuộc tag theo biên metadata, kể cả khi regex ăn dấu câu sau tên.
+    // Code hoặc URL bắt đầu trước/đúng đầu tag vẫn được bảo vệ.
+    .filter((m) => !protectedRanges.some((r) => m.pos < r.pos + r.len && r.pos < m.pos + m.len &&
+      !(r.url && m.pos < r.pos)))
+    .concat(protectedRanges)
     .sort((a, b) => a.pos - b.pos);
   let cursor = 0;
   for (const men of ranges) {
     if (men.pos < cursor) continue;   // chồng lấn do dữ liệu lỗi: bỏ qua, không vẽ đè lên đoạn đã vẽ
-    if (men.pos > cursor) appendPlain(str.slice(cursor, men.pos));
+    if (men.pos > cursor) appendText(str.slice(cursor, men.pos));
     const label = str.slice(men.pos, men.pos + men.len), uid = String(men.uid);
-    frag.appendChild(h("button", { type: "button", class: "mention", onclick: () => openMentionThread(uid, label.replace(/^@/, "")) }, label));
+    if (men.protected) {
+      if (men.url) frag.appendChild(h("a", { href: /^www\./i.test(label) ? "https://" + label : label, target: "_blank", rel: "noopener" }, label));
+      else frag.appendChild(document.createTextNode(label));
+    } else {
+      frag.appendChild(h("button", { type: "button", class: "mention", onclick: () => openMentionThread(uid, label.replace(/^@/, "")) }, label));
+    }
     cursor = men.pos + men.len;
   }
-  if (cursor < str.length) appendPlain(str.slice(cursor));
+  if (cursor < str.length) appendText(str.slice(cursor));
   return frag;
 }
 // ---- Lightbox xem ảnh trong app ---------------------------------------------------------------
@@ -8938,15 +8974,11 @@ function isBizProfile(data) {
   if (!data || typeof data !== "object") return false;
   const ent = data.isEnterpriseAccount !== undefined ? data.isEnterpriseAccount : data.is_enterprise_account;
   if (ent === true || ent === 1 || ent === "1" || String(ent).toLowerCase() === "true") return true;
-  const pkg = data.bizPkg !== undefined ? data.bizPkg : data.biz_pkg;
+  const pkg = data.bizInfo || (data.bizPkg !== undefined ? data.bizPkg : data.biz_pkg);
   if (!pkg) return false;
-  if (typeof pkg === "number") return pkg > 0;
-  if (typeof pkg === "boolean") return pkg;
-  if (typeof pkg === "string") { const s = pkg.trim().toLowerCase(); return !!s && s !== "0" && s !== "false"; }
   if (typeof pkg === "object" && !Array.isArray(pkg)) {
-    if (Number(pkg.pkgId || pkg.pkg_id || pkg.id || 0) > 0) return true;
-    if (typeof pkg.label === "string" && pkg.label.trim() !== "") return true;
-    if (pkg.isEnterprise || pkg.isBiz || pkg.active) return true;
+    // PC cần đồng thời gói đang có hiệu lực và nhãn của gói.
+    return Number(pkg.pkgId || pkg.pkg_id || pkg.id || 0) > 0 && !!pkg.label;
   }
   return false;
 }
@@ -8970,7 +9002,31 @@ async function lookupPhoneByNumber(phone) {
   const r = await api("/api/svc/get_user_by_phone", "POST", { phone: raw });
   if (!r || r.error) return { ok: false, error: (r && r.error) || "loi_khong_xac_dinh", retryAfter: (r && r.retry_after_seconds) || 0 };
   const data = r.data !== undefined ? r.data : r;
-  return { ok: true, profile: phoneLookupProfile(data), raw: data };
+  let profile = phoneLookupProfile(data);
+  // Tra số có thể thiếu bizPkg: lấy hồ sơ chuẩn rồi chi tiết get-bizacc (cmd 12074).
+  // Lỗi nguồn phụ không làm mất kết quả tra số.
+  if (profile && profile.uid) {
+    try {
+      const info = await api("/api/svc/get_user_info", "POST", { user_id: profile.uid });
+      const body = info && !info.error && (info.data || info);
+      const full = body && ((body.changed_profiles && body.changed_profiles[profile.uid]) || (body.unchanged_profiles && body.unchanged_profiles[profile.uid]));
+      if (full) profile = phoneLookupProfile({ ...data, ...full }) || profile;
+      const account = await api("/api/svc/get_biz_account", "POST", { friendId: profile.uid });
+      const bizInfo = account && !account.error && (account.data || account);
+      if (bizInfo && typeof bizInfo === "object") {
+        if (isBizProfile({ bizInfo })) profile.isBusiness = true;
+        const cate = bizInfo.biz && bizInfo.biz.cate;
+        if (profile.isBusiness && cate) {
+          // Gateway chỉ trả {id, vi} từ features.ba_config.extra.cate_shop lúc đăng nhập.
+          const status = await api("/api/status");
+          const categories = status && !status.error && status.business_categories;
+          const category = Array.isArray(categories) && categories.find(c => c && String(c.id) === String(cate));
+          if (category && typeof category.vi === "string" && category.vi.trim() && !/^STR_/.test(category.vi.trim())) profile.businessCategory = category.vi.trim();
+        }
+      }
+    } catch (_) { /* Nguồn bổ sung có thể không khả dụng cho phiên Web. */ }
+  }
+  return { ok: true, profile, raw: data };
 }
 let phoneLookupResultEl = null;
 function phoneLookupUserRow(p, friend) {
@@ -9069,7 +9125,7 @@ function renderPhoneLookupResult(result) {
   const row = h("div", { class: "crow phone-lookup-row" },
     avatar(avUser),
     h("div", { class: "cname", role: "button", tabindex: "0", "aria-expanded": st.expanded ? "true" : "false", onclick: toggleProfile, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleProfile(); } } },
-      h("div", { class: "phone-lookup-name" }, p.name || "Người dùng Zalo", p.isBusiness ? h("span", { class: "phone-biz-badge" }, "Business") : null),
+      h("div", { class: "phone-lookup-name" }, p.name || "Người dùng Zalo", p.isBusiness ? h("span", { class: "phone-biz-badge" }, "Business" + (p.businessCategory ? " · " + p.businessCategory : "")) : null),
       fmtPhone ? h("div", { class: "cmeta phone-lookup-sub" }, fmtPhone) : (p.uid ? h("div", { class: "cmeta mono" }, p.uid) : null)),
     rowActionBtn);
   const profileCard = st.expanded ? h("div", { class: "phone-profile-card", id: "phone-lookup-profile" },
@@ -9079,7 +9135,7 @@ function renderPhoneLookupResult(result) {
       h("div", { class: "phone-profile-av" }, avatar(avUser, "xl")),
       h("div", { class: "phone-profile-name-row" },
         h("div", { class: "phone-profile-name" }, p.name || "Người dùng Zalo"),
-        p.isBusiness ? h("span", { class: "phone-biz-badge" }, "Business") : null),
+        p.isBusiness ? h("span", { class: "phone-biz-badge" }, "Business" + (p.businessCategory ? " · " + p.businessCategory : "")) : null),
       fmtPhone ? h("div", { class: "phone-profile-meta" }, fmtPhone) : null,
       h("div", { class: "phone-profile-actions" },
         h("button", { class: "btn sm primary", type: "button", disabled: !p.uid && !friend, onclick: () => openThread(phoneLookupUserRow(p, friend)) }, "Nhắn tin"),

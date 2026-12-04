@@ -29,6 +29,8 @@ pub struct Session {
     client: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     send2me_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    business_categories: Vec<Value>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     uin: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -46,7 +48,7 @@ impl Default for Session {
             poll_msg_timeout: 30, poll_ctl_timeout: 30,
             trusted_device: json!({"self_g":false,"qr_format_trust_device":false,"logo_qr":true}),
             login_type: "qr".into(), status: "chua_dang_nhap".into(), client: String::new(),
-            send2me_id: String::new(), uin: String::new(), web_cookies: BTreeMap::new(),
+            business_categories: Vec::new(), send2me_id: String::new(), uin: String::new(), web_cookies: BTreeMap::new(),
             user_agent: String::new(),
         }
     }
@@ -126,6 +128,18 @@ fn extract_service_map(config: &serde_json::Map<String, Value>) -> Option<Value>
     (!merged.is_empty()).then_some(Value::Object(merged))
 }
 
+// Chỉ giữ danh mục ngành công khai, không đưa cấu hình/khóa phiên ra WebUI.
+fn extract_business_categories(config: &serde_json::Map<String, Value>) -> Option<Vec<Value>> {
+    let categories = config.get("features")?.get("ba_config")?.get("extra")?.get("cate_shop")?.as_array()?;
+    Some(categories.iter().filter_map(|category| {
+        let id = category.get("id").filter(|id| id.is_number()
+            || id.as_str().is_some_and(|id| !id.trim().is_empty()))?;
+        let vi = category.get("vi")?.as_str()?.trim();
+        if vi.is_empty() || vi.starts_with("STR_") { return None; }
+        Some(json!({"id": id, "vi": vi}))
+    }).collect())
+}
+
 impl Session {
     pub fn from_login(result: LoginResult, flags: Option<&ServerFlags>) -> Self {
         let saved_ua = match result.options.client {
@@ -151,6 +165,7 @@ impl Session {
             poll_msg_urls: urls(config.get("zpw_chts_new")), poll_ctl_urls: urls(config.get("zpw_ctrs_new")),
             poll_msg_timeout: poll_timeout(conf, "lp_msg_timeout"), poll_ctl_timeout: poll_timeout(conf, "lp_ctl_timeout"),
             status: "da_dang_nhap".into(), client: options.client.name().into(),
+            business_categories: extract_business_categories(&config).unwrap_or_default(),
             send2me_id: config.get("send2me_id").map(string).unwrap_or_default(), uin,
             web_cookies: filtered_web_cookies, user_agent: saved_ua, ..Self::default()
         };
@@ -193,6 +208,7 @@ impl Session {
     }
     pub fn encryption_key(&self) -> &str { &self.zpw_enk }
     pub fn computer_name(&self) -> &str { &self.computer }
+    pub fn business_categories(&self) -> &[Value] { &self.business_categories }
     pub fn send2me_id(&self) -> &str { &self.send2me_id }
     pub fn saved_user_agent(&self) -> Option<&str> {
         (!self.user_agent.is_empty()).then_some(self.user_agent.as_str())
@@ -205,6 +221,9 @@ impl Session {
         client.resolve_user_agent(identity, self.saved_user_agent())
     }
     pub fn apply_login_info(&mut self, config: &serde_json::Map<String, Value>) -> bool {
+        if let Some(categories) = extract_business_categories(config) {
+            self.business_categories = categories;
+        }
         let conf = config.get("zpw_conf");
         let msg_urls = urls(config.get("zpw_chts_new"));
         if !msg_urls.is_empty() {
@@ -304,6 +323,38 @@ impl SessionStore {
 mod tests {
     use super::*;
     use crate::{test_support::Fixture, zalo::qr_login::LoginOptions};
+
+    #[test]
+    fn business_categories_follow_login_refresh_and_private_round_trip() {
+        let result = LoginResult {
+            options: LoginOptions { client: ClientKind::Pc, identity: (24, 697), device_id: "fake-device".into(),
+                computer: "fake-computer".into(), logged_uid: None, cookie_name: "zpw_sek".into(), cipher_key: None,
+                user_agent: String::new() },
+            grant: json!({"uid":"fake-owner", "zpw_sek":"fake-cookie"}),
+            config: json!({"features":{"secret":"fake-secret", "ba_config":{"extra":{"cate_shop":[
+                {"id":42,"vi":"Mua sắm & Bán lẻ","secret":"fake-hidden"},
+                {"id":43,"vi":"STR_UNKNOWN"}, {"id":44,"vi":" "}, {"vi":"Thiếu mã"}
+            ]}}}}).as_object().unwrap().clone(),
+            web_cookies: BTreeMap::new(),
+        };
+        let session = Session::from_login(result, None);
+        let expected = vec![json!({"id":42,"vi":"Mua sắm & Bán lẻ"})];
+        assert_eq!(session.business_categories(), expected.as_slice());
+        let dir = Fixture::new();
+        let store = SessionStore::new(&dir.0);
+        store.save(&session).unwrap();
+        let mut restored = store.load().unwrap();
+        assert_eq!(restored.business_categories(), expected.as_slice());
+        restored.apply_login_info(&serde_json::Map::new());
+        assert_eq!(restored.business_categories(), expected.as_slice());
+        let update = json!({"features":{"ba_config":{"extra":{"cate_shop":[{"id":"45","vi":"Ngành mới"}]}}}});
+        restored.apply_login_info(update.as_object().unwrap());
+        assert_eq!(restored.business_categories(), &[json!({"id":"45","vi":"Ngành mới"})]);
+        let clear = json!({"features":{"ba_config":{"extra":{"cate_shop":[]}}}});
+        restored.apply_login_info(clear.as_object().unwrap());
+        assert!(restored.business_categories().is_empty());
+        assert!(Session::default().business_categories().is_empty());
+    }
 
     #[test]
     fn matches_python_schema_and_round_trips_private_file() {

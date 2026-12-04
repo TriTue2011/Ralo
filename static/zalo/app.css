@@ -446,9 +446,9 @@ input.tog:checked { background: var(--accent); } input.tog:checked::after { left
 .chk input { margin-top: 0.2rem; }
 .inote { color: var(--muted); font-size: 0.8125rem; margin: 0.375rem 0; }
 .msg { position: relative; }
-.macts { position: absolute; top: -1.15rem; z-index: 3; display: none; gap: 0.125rem; padding: 0.125rem; border-radius: var(--r-sm); background: var(--surface); border: 1px solid var(--line); box-shadow: var(--elev-2); }
-.msg.out .macts { right: 0; } .msg.in .macts { left: 2.75rem; }
-.msg:hover .macts, .msg.acts .macts, .macts:focus-within { display: flex; }
+.macts { position: absolute; top: calc(100% - 2.75rem); z-index: 3; width: max-content; max-width: calc(100vw - 5rem); flex-wrap: wrap; display: none; gap: 0.125rem; padding: 0.125rem; border-radius: var(--r-sm); background: var(--surface); border: 1px solid var(--line); box-shadow: var(--elev-2); }
+.msg.out .macts { right: 0; } .msg.in .macts { left: 0; }
+.msg:hover .macts, .msg.acts .macts, .mcol:focus-within .macts { display: flex; }
 .mact { border: 0; background: none; color: var(--text); font-size: 0.75rem; padding: 0.1875rem 0.5rem; border-radius: 0.375rem; white-space: nowrap; }
 .mact:hover { background: var(--accent-soft); color: var(--accent-fg); } .mact.red { color: var(--bad); }
 .quote { display: flex; align-items: center; gap: 0.5rem; border-left: 3px solid var(--accent); padding: 0.125rem 0.5rem; margin: 0 0 0.375rem; border-radius: 0.25rem; background: rgba(var(--accent-rgb), .08); font-size: 0.8125rem; cursor: pointer; }
@@ -479,8 +479,9 @@ input.tog:checked { background: var(--accent); } input.tog:checked::after { left
 .msg.out { align-self: flex-end; flex-direction: row-reverse; }
 .msg.in { align-self: flex-start; }
 .msg .av { align-self: flex-end; }
+.msg > .av { margin-bottom: 2.75rem; }
 .msg .gap { width: 2.25rem; flex: none; }
-.mcol { display: flex; flex-direction: column; min-width: 0; }
+.mcol { position: relative; padding-bottom: 2.75rem; display: flex; flex-direction: column; min-width: 0; }
 .msg.out .mcol { align-items: flex-end; }
 .who { font-size: 0.75rem; color: var(--muted); margin: 0.375rem 0 2px 2px; }
 .bub { padding: 0.5625rem 0.8125rem 0.4375rem; border-radius: var(--r); background: var(--bubble-in); border: 1px solid var(--line); box-shadow: var(--elev-1); white-space: pre-wrap; overflow-wrap: break-word; overflow-wrap: anywhere; font-size: var(--chat-fs, 0.9375rem); line-height: var(--chat-lh, 1.4); }
@@ -516,16 +517,16 @@ input.tog:checked { background: var(--accent); } input.tog:checked::after { left
 .filecard.sticker-unavail { min-width: 10.5rem; }
 .link { color: var(--accent-fg); text-decoration: none; font-size: 0.8125rem; background: none; border: 0; padding: 0; }
 .link:hover { text-decoration: underline; }
-/* @Tên trong tin nhắn: tô màu + gạch chân, bấm mở hội thoại người đó. Tin đi (.msg.out .bub .mention) pha
-   --accent-fg với --bubble-out-ink qua --mention-out-mix để giữ sắc nhấn mà vẫn đạt độ tương phản >= 4.5:1 ở mọi chủ đề & màu nhấn. */
+/* Chữ tag tương phản với cả nền chip lẫn bong bóng; nền chip che hình nền. */
 .mention { color: var(--accent-fg); font: inherit; font-weight: 600; text-decoration: underline; background: none; border: 0; padding: 0; cursor: pointer; }
 .msg.out .bub .mention {
-  color: var(--mention-out-fg, var(--bubble-out-ink));
+  color: var(--mention-out-fg);
+  background: var(--surface);
+  border-radius: var(--r-sm);
+  padding: 0 .25em;
   text-underline-offset: 2px;
 }
-@supports (color: color-mix(in srgb, red 50%, blue)) {
-  .msg.out .bub .mention { color: color-mix(in srgb, var(--accent-fg) var(--mention-out-mix, 38%), var(--bubble-out-ink)); }
-}
+.msg-emoji { width: 1.4em; height: 1.4em; object-fit: contain; vertical-align: -.3em; }
 
 .composer { background: var(--surface); border-top: 1px solid var(--line); display: flex; flex-direction: column; }
 .ctools { display: flex; align-items: center; gap: 2px; padding: 0.375rem 0.75rem 0; }
@@ -2505,8 +2506,8 @@ html[data-bp="phone"] .feed-card {
 .phone-lookup-name { display: flex; align-items: center; flex-wrap: wrap; gap: 0.375rem; font-weight: 600; }
 .phone-lookup-sub { margin-top: 0.125rem; }
 .phone-biz-badge { display: inline-flex; align-items: center; padding: 1px 0.45rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600; line-height: 1.35; background: var(--accent-soft); color: var(--accent-fg); border: 1px solid rgba(var(--accent-rgb), .24); }
-.phone-profile-card { margin-top: 0.5rem; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; background: var(--surface); }
-.phone-profile-cover { height: 8.5rem; background: linear-gradient(135deg, rgba(var(--accent-rgb), .24), rgba(var(--accent-rgb), .08)); position: relative; overflow: hidden; }
+.phone-profile-card { width: 100%; max-width: 28rem; box-sizing: border-box; margin: 0.5rem auto 0; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; background: var(--surface); }
+.phone-profile-cover { aspect-ratio: 16 / 9; background: linear-gradient(135deg, rgba(var(--accent-rgb), .24), rgba(var(--accent-rgb), .08)); position: relative; overflow: hidden; }
 .phone-profile-cover-img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .phone-profile-body { padding: 0 1rem 1rem; display: flex; flex-direction: column; align-items: center; text-align: center; }
 .phone-profile-av { margin-top: -2.5rem; position: relative; z-index: 1; }
@@ -2517,5 +2518,9 @@ html[data-bp="phone"] .feed-card {
 .phone-profile-actions { display: flex; gap: 0.5rem; justify-content: center; flex-wrap: wrap; margin-top: 0.75rem; }
 .phone-lookup-foot { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.5rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
 .phone-lookup-uid { color: var(--muted); font-size: 0.78rem; margin-right: auto; overflow-wrap: break-word; overflow-wrap: anywhere; }
-html[data-bp="phone"] .phone-profile-cover { height: 7rem; }
 
+@media (max-width: 30rem) {
+  .mcol { padding-bottom: 4.5rem; }
+  .msg > .av { margin-bottom: 4.5rem; }
+  .macts { top: calc(100% - 4.5rem); }
+}

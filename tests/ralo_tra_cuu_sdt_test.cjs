@@ -760,3 +760,94 @@ test("10. Gõ số mới nhưng chưa bấm Tra cứu rồi vẽ lại không g�
   assert.equal(env.hook.S.phoneLookup.phone, "");
   assert.equal(env.hook.S.phoneLookup.resultPhone, "");
 });
+
+
+test("11. Business phải hiện tên ngành từ cấu hình đăng nhập, không lấy API riêng tư", async () => {
+  const router = makeFetchRouter([
+    ["/api/svc/get_user_by_phone", { status: 200, body: { data: { userId: "biz-fake", displayName: "Cửa hàng giả", bizPkg: { pkgId: 0 }, isEnterpriseAccount: 0 } } }],
+    ["/api/svc/get_user_info", { status: 200, body: { data: { changed_profiles: { "biz-fake": { bizPkg: { pkgId: 2, label: { vi: "Business" } } } } } } }],
+    ["/api/svc/get_biz_account", { status: 200, body: { data: { biz: { cate: 42 } } } }],
+    // Gateway chỉ công bố cate_shop đã chọn từ features.ba_config.extra của getLoginInfo.
+    ["/api/status", { status: 200, body: { login: true, uid: "owner-fake", business_categories: [{ id: 42, vi: "Mua sắm & Bán lẻ" }] } }],
+    ["/api/svc/get_settings", { status: 200, body: { data: { show_online_status: 1, display_seen_status: 1 } } }],
+  ]);
+  const env = await renderFriendsPage(router.fetchImpl);
+  const card = findIn(env.getEl("contacts-page"), n => n.id === "phone-lookup-card");
+  findIn(card, n => n.tagName === "INPUT").value = "0900000001";
+  findButton(card, "Tra cứu").click(); await flushAll(20);
+  assert.equal(router.calls.some(c => c.url.includes("/api/svc/get_settings")), false, "get_settings chỉ trả cài đặt riêng tư");
+  assert.ok(router.calls.some(c => c.url === "/api/status"), "lấy danh mục từ cấu hình đăng nhập đã lọc của gateway");
+  assert.ok(collectText(card).includes("Business · Mua sắm & Bán lẻ"));
+  const calls = router.calls.filter(c => /get_user_info|get_biz_account/.test(c.url));
+  assert.equal(JSON.parse(calls[0].body).user_id, "biz-fake");
+  assert.equal(JSON.parse(calls[1].body).friendId, "biz-fake");
+});
+
+test("12. Thiếu dữ liệu Business hoặc lỗi bổ sung không mất hồ sơ, không đoán ngành", async () => {
+  const router = makeFetchRouter([
+    ["/api/svc/get_user_by_phone", { status: 200, body: PROFILE_BODY }],
+    ["/api/svc/get_user_info", { status: 502, body: { error: "unavailable" } }],
+    ["/api/svc/get_biz_account", { status: 502, body: { error: "unavailable" } }],
+  ]);
+  const { hook } = loadApp(router.fetchImpl);
+  const r = await hook.lookupPhoneByNumber("0900000001");
+  assert.equal(r.ok, true); assert.equal(r.profile.name, "Bạn Mẫu");
+  assert.equal(r.profile.isBusiness, undefined); assert.equal(r.profile.businessCategory, undefined);
+});
+
+test("13. Thẻ hồ sơ giới hạn 28rem, canh giữa, bìa 16/9 trên mọi bề rộng", () => {
+  const css = read("static/zalo/app.css");
+  assert.match(css, /\.phone-profile-card\s*\{[^}]*max-width:\s*28rem/);
+  assert.match(css, /\.phone-profile-card\s*\{[^}]*margin:\s*0\.5rem auto 0/);
+  assert.match(css, /\.phone-profile-cover\s*\{[^}]*aspect-ratio:\s*16\s*\/\s*9/);
+  assert.doesNotMatch(css, /\.phone-profile-cover\s*\{[^}]*height:\s*7rem/);
+});
+
+
+test("14. cate chưa có tên không đoán ngành; biz rỗng không thành Business", async () => {
+  for (const [cate, pkgId] of [[0, 0], [42, 0], [42, 2]]) {
+    const router = makeFetchRouter([
+      ["/api/svc/get_user_by_phone", { status: 200, body: PROFILE_BODY }],
+      ["/api/svc/get_biz_account", { status: 200, body: { data: { pkgId, biz: { cate, desc: "" } } } }],
+    ]);
+    const { hook } = loadApp(router.fetchImpl);
+    const r = await hook.lookupPhoneByNumber("0900000001");
+    assert.equal(r.profile.isBusiness, undefined, "pkgId thiếu label không đủ bằng chứng Business");
+    assert.equal(r.profile.businessCategory, undefined);
+  }
+});
+
+
+test("15. Gói Business cần cả pkgId dương và label; nhãn rỗng không đủ", async () => {
+  for (const [pkg, expected] of [[{ pkgId: 2 }, undefined], [{ pkgId: 0, label: "Business" }, undefined], [{ pkgId: 2, label: "" }, undefined], [{ pkgId: 2, label: "Business" }, true], [{ pkgId: 2, label: { vi: "Business" } }, true]]) {
+    const router = makeFetchRouter([
+      ["/api/svc/get_user_by_phone", { status: 200, body: { data: { userId: "biz-fake", displayName: "Cửa hàng giả", bizPkg: pkg } } }],
+      ["/api/svc/get_biz_account", { status: 200, body: { data: {} } }],
+    ]);
+    const r = await loadApp(router.fetchImpl).hook.lookupPhoneByNumber("0900000001");
+    assert.equal(r.profile.isBusiness, expected, JSON.stringify(pkg));
+  }
+});
+
+
+test("16. Danh mục đăng nhập thiếu/lỗi/lạ không đoán ngành; mã chuỗi khớp mã số", async () => {
+  for (const [reply, expected] of [
+    [{ status: 502, body: { error: "unavailable" } }, undefined],
+    [{ status: 200, body: {} }, undefined],
+    [{ status: 200, body: { business_categories: {} } }, undefined],
+    [{ status: 200, body: { business_categories: [{ id: 99, vi: "Sai ngành" }] } }, undefined],
+    [{ status: 200, body: { business_categories: [{ id: 42, vi: " STR_UNKNOWN " }] } }, undefined],
+    [{ status: 200, body: { business_categories: [{ id: 42, vi: " " }] } }, undefined],
+    [{ status: 200, body: { business_categories: [{ id: "42", vi: " Mua sắm & Bán lẻ " }] } }, "Mua sắm & Bán lẻ"],
+  ]) {
+    const router = makeFetchRouter([
+      ["/api/svc/get_user_by_phone", { status: 200, body: { data: { userId: "biz-fake", displayName: "Cửa hàng giả", bizPkg: { pkgId: 2, label: "Business" } } } }],
+      ["/api/svc/get_biz_account", { status: 200, body: { data: { biz: { cate: 42 } } } }],
+      ["/api/status", reply],
+    ]);
+    const r = await loadApp(router.fetchImpl).hook.lookupPhoneByNumber("0900000001");
+    assert.equal(r.ok, true);
+    assert.equal(r.profile.isBusiness, true);
+    assert.equal(r.profile.businessCategory, expected);
+  }
+});

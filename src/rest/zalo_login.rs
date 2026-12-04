@@ -439,6 +439,15 @@ impl AccountRuntime {
         }
     }
 
+    pub(super) fn business_categories(&self) -> Vec<Value> {
+        let state = self.state.lock().unwrap();
+        match &state.receive {
+            Some(receive) if receive.valid.load(std::sync::atomic::Ordering::Acquire) => receive.business_categories(),
+            Some(_) => Vec::new(),
+            None => state.session.as_ref().map(|s| s.business_categories().to_vec()).unwrap_or_default(),
+        }
+    }
+
     pub(super) fn send2me_id(&self) -> String {
         let state = self.state.lock().unwrap();
         match &state.session {

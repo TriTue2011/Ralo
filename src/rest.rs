@@ -380,6 +380,12 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         "client":client,"sync":receive["sync"],"sync_error":receive["sync_error"],"ctrl":receive["ctrl"],"ctrl_error":receive["ctrl_error"],"native_app":app.config.native_app,"ui":app.config.ui,
         "deps":{},"engine":info_api::engine(&app),"health":receive["health"],"ws":receive["ws"],"keepalive":{"opened":0,"state":app.zalo.keepalive_state()},"sync_lag_ms":{},"receipts":{}
     });
+    if logged_in {
+        let categories = app.zalo.business_categories();
+        if !categories.is_empty() {
+            body["business_categories"] = json!(categories);
+        }
+    }
     let s2m = app.zalo.send2me_id();
     if !s2m.is_empty() {
         body["send2me_id"] = json!(s2m);

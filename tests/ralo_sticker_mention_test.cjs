@@ -711,47 +711,16 @@ function loadLookModule({ isDark = false } = {}) {
   };
 }
 
-test("Bug 3.1: .mention keeps var(--accent-fg), .msg.out .bub .mention has Safari 15 fallback (not inherit) and @supports color-mix with --mention-out-mix", () => {
-  const mentionBody = extractCssBlock(cssSrc, /(?:^|\n)\.mention\s*\{/);
-  const mentionDecls = declMap(mentionBody);
-  assert.equal(mentionDecls.get("color"), "var(--accent-fg)", "incoming .mention must keep color: var(--accent-fg)");
-
-  const outMentionBaseBody = extractCssBlock(cssSrc, /(?:^|\n)\.msg\.out\s+\.bub\s+\.mention\s*\{/);
-  const baseColorDecls = parseCssDecls(outMentionBaseBody).filter(([k]) => k === "color").map(([, v]) => v);
-  assert.ok(baseColorDecls.length >= 1, ".msg.out .bub .mention base rule must declare color");
-  assert.ok(
-    !baseColorDecls.some((v) => v === "inherit"),
-    `.msg.out .bub .mention base rule must NOT use bare color: inherit (found: ${baseColorDecls.join(", ")})`
-  );
-  const baseColor = baseColorDecls[baseColorDecls.length - 1];
-  assert.equal(
-    baseColor,
-    "var(--mention-out-fg, var(--bubble-out-ink))",
-    `unexpected Safari 15 base .msg.out .bub .mention color: ${baseColor}`
-  );
-
-  const supportsBody = extractAllCssBlocks(
-    cssSrc,
-    /@supports\s*\(\s*color:\s*color-mix\(in srgb,\s*red 50%,\s*blue\)\s*\)\s*\{/
-  ).join("\n");
-  assert.ok(supportsBody.length > 0, "app.css must contain @supports (color: color-mix(in srgb, red 50%, blue))");
-
-  const outMentionSupBody = extractCssBlock(supportsBody, /\.msg\.out\s+\.bub\s+\.mention\s*\{/);
-  const supColorDecls = parseCssDecls(outMentionSupBody).filter(([k]) => k === "color").map(([, v]) => v);
-  assert.ok(supColorDecls.length >= 1, "@supports .msg.out .bub .mention must declare color");
-  assert.ok(
-    !supColorDecls.some((v) => v === "inherit"),
-    `@supports .msg.out .bub .mention must NOT use bare color: inherit (found: ${supColorDecls.join(", ")})`
-  );
-  const modernColor = supColorDecls[supColorDecls.length - 1];
-  assert.match(
-    modernColor,
-    /^color-mix\(\s*in srgb\s*,\s*var\(--accent-fg\)\s+var\(--mention-out-mix,\s*\d+%\)\s*,\s*var\(--bubble-out-ink\)\s*\)$/,
-    `unexpected @supports .msg.out .bub .mention color: ${modernColor}`
-  );
+test("Bug 3.1: mention tin đi dùng chip màu tag trên surface, không cần color-mix", () => {
+  const incoming = declMap(extractCssBlock(cssSrc, /(?:^|\n)\.mention\s*\{/));
+  assert.equal(incoming.get("color"), "var(--accent-fg)");
+  const chip = declMap(extractCssBlock(cssSrc, /(?:^|\n)\.msg\.out\s+\.bub\s+\.mention\s*\{/));
+  assert.equal(chip.get("color"), "var(--mention-out-fg)");
+  assert.equal(chip.get("background"), "var(--surface)");
+  assert.ok(chip.get("border-radius"));
 });
 
-test("Bug 3.2: --mention-out-mix & --mention-out-fg are defined, and WCAG AA >= 4.5:1 holds in both Safari 15 & @supports color-mix across all 10 themes x 7 accents (dynamic & fixed)", () => {
+test("Bug 3.2: chip mention đạt WCAG AA >= 4.5:1 trên 10 chủ đề x 7 màu nhấn (dynamic & fixed)", () => {
   const rootBlock = extractCssBlock(cssSrc, /(?:^|\n):root\s*\{/);
   const darkBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="dark"\]\s*\{/);
   const autoDarkOuter = extractCssBlock(cssSrc, /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{/);
@@ -773,29 +742,12 @@ test("Bug 3.2: --mention-out-mix & --mention-out-fg are defined, and WCAG AA >= 
 
   const rootVars = declMap(rootBlock);
   const rootSupportsVars = declMap(rootSupportsBlock);
-  assert.ok(rootVars.get("--mention-out-mix"), ":root must define --mention-out-mix");
-  assert.ok(rootVars.get("--mention-out-fg"), ":root must define --mention-out-fg");
-
-  const darkThemes = [
-    ["dark", darkBlock],
-    ["auto-dark", autoDarkBlock],
-    ["midnight", midnightBlock],
-    ["forest", forestBlock],
-    ["amoled", amoledBlock],
-  ];
-  for (const [name, blk] of darkThemes) {
-    const vars = declMap(blk);
-    assert.ok(vars.get("--mention-out-mix"), `${name} dark theme block must define --mention-out-mix`);
-    assert.ok(vars.get("--mention-out-fg"), `${name} dark theme block must define --mention-out-fg`);
-  }
-
   const outMentionBaseBody = extractCssBlock(cssSrc, /(?:^|\n)\.msg\.out\s+\.bub\s+\.mention\s*\{/);
   const baseColorDecls = parseCssDecls(outMentionBaseBody).filter(([k]) => k === "color").map(([, v]) => v);
   const baseMentionColorExpr = baseColorDecls[baseColorDecls.length - 1];
 
-  const outMentionSupBody = extractCssBlock(supportsBody, /\.msg\.out\s+\.bub\s+\.mention\s*\{/);
-  const supColorDecls = parseCssDecls(outMentionSupBody).filter(([k]) => k === "color").map(([, v]) => v);
-  const modernMentionColorExpr = supColorDecls[supColorDecls.length - 1];
+  const modernMentionColorExpr = baseMentionColorExpr;
+  const mentionBackgroundExpr = declMap(outMentionBaseBody).get("background");
 
   // Parse ACCENTS from static/zalo/look.js and verify Look.apply()
   const accentsMatch = lookSrc.match(/var\s+ACCENTS\s*=\s*\{([^}]*)\}/);
@@ -820,6 +772,14 @@ test("Bug 3.2: --mention-out-mix & --mention-out-fg are defined, and WCAG AA >= 
   ];
 
   const { Look, props, setDark } = loadLookModule();
+  const checkBubble = (expr, vars, label) => {
+    const fg = evalCssColor(expr, vars);
+    const ratio = contrastRatio(fg, evalCssColor("var(--bubble-out)", vars));
+    assert.ok(ratio >= 4.5, `${label}: chữ/bong bóng ${ratio.toFixed(2)}:1`);
+    if ((label === "light/ralo/modern-fixed") || (label === "dark/ralo/modern-fixed")) {
+      console.log(`${label}: chữ/bong bóng=${ratio.toFixed(2)}:1; chữ/chip=${contrastRatio(fg, evalCssColor(mentionBackgroundExpr, vars)).toFixed(2)}:1`);
+    }
+  };
 
   for (const [themeName, themeBlock, themeSupportsBlock] of themes) {
     const themeVars = declMap(themeBlock);
@@ -833,7 +793,7 @@ test("Bug 3.2: --mention-out-mix & --mention-out-fg are defined, and WCAG AA >= 
       const safariDynVars = new Map([...rootVars, ...themeVars, ...props]);
       const safariDynRatio = contrastRatio(
         evalCssColor(baseMentionColorExpr, safariDynVars),
-        evalCssColor(safariDynVars.get("--bubble-out"), safariDynVars)
+        evalCssColor(mentionBackgroundExpr, safariDynVars)
       );
       assert.ok(
         safariDynRatio >= 4.5,
@@ -845,7 +805,7 @@ test("Bug 3.2: --mention-out-mix & --mention-out-fg are defined, and WCAG AA >= 
       safariFixedVars.set("--accent", acc.hex);
       const safariFixedRatio = contrastRatio(
         evalCssColor(baseMentionColorExpr, safariFixedVars),
-        evalCssColor(safariFixedVars.get("--bubble-out"), safariFixedVars)
+        evalCssColor(mentionBackgroundExpr, safariFixedVars)
       );
       assert.ok(
         safariFixedRatio >= 4.5,
@@ -856,19 +816,24 @@ test("Bug 3.2: --mention-out-mix & --mention-out-fg are defined, and WCAG AA >= 
       const modernDynVars = new Map([...rootVars, ...rootSupportsVars, ...themeVars, ...themeSupportsVars, ...props]);
       const modernDynRatio = contrastRatio(
         evalCssColor(modernMentionColorExpr, modernDynVars),
-        evalCssColor(modernDynVars.get("--bubble-out"), modernDynVars)
+        evalCssColor(mentionBackgroundExpr, modernDynVars)
       );
       assert.ok(
         modernDynRatio >= 4.5,
         `Modern @supports Dynamic look.js contrast < 4.5 for theme=${themeName}, accent=${acc.key} (${acc.hex}): ${modernDynRatio.toFixed(2)}:1`
       );
 
+      checkBubble(baseMentionColorExpr, safariDynVars, `${themeName}/${acc.key}/fallback-dynamic`);
+      checkBubble(baseMentionColorExpr, safariFixedVars, `${themeName}/${acc.key}/fallback-fixed`);
+      checkBubble(modernMentionColorExpr, modernDynVars, `${themeName}/${acc.key}/modern-dynamic`);
+
       // 4) Modern @supports (color: color-mix(...)) — Fixed theme CSS
       const modernFixedVars = new Map([...rootVars, ...rootSupportsVars, ...themeVars, ...themeSupportsVars]);
       modernFixedVars.set("--accent", acc.hex);
+      checkBubble(modernMentionColorExpr, modernFixedVars, `${themeName}/${acc.key}/modern-fixed`);
       const modernFixedRatio = contrastRatio(
         evalCssColor(modernMentionColorExpr, modernFixedVars),
-        evalCssColor(modernFixedVars.get("--bubble-out"), modernFixedVars)
+        evalCssColor(mentionBackgroundExpr, modernFixedVars)
       );
       assert.ok(
         modernFixedRatio >= 4.5,

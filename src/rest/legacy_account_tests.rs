@@ -83,3 +83,27 @@ async fn legacy_root_uid_survives_upstream_revocation_and_restart() {
         json!({"error":"chua_dang_nhap"}));
     assert!(root.0.join("messages.db").exists());
 }
+
+
+#[tokio::test]
+async fn status_exposes_only_business_categories_for_selected_account() {
+    let root = Fixture::new();
+    write_private_atomic(&root.0.join("session.json"), &serde_json::to_vec(&json!({
+        "uid":"one", "client":"pc", "zpw_sek":"fake-secret-cookie",
+        "business_categories":[{"id":42,"vi":"Mua sắm & Bán lẻ"}]
+    })).unwrap()).unwrap();
+    let dir = crate::accounts::Accounts::open(&root.0, None).prepare_additional("two").unwrap();
+    write_private_atomic(&dir.join("session.json"), br#"{"uid":"two","client":"pc","zpw_sek":"fake-two"}"#).unwrap();
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+    assert_eq!(send(&app,"GET","/api/status?account=one","","").await.0, 401);
+    let (code, _, status) = send(&app,"GET","/api/status?account=one",&cookie,"").await;
+    assert_eq!(code, 200);
+    assert_eq!(status["business_categories"], json!([{"id":42,"vi":"Mua sắm & Bán lẻ"}]));
+    let encoded = status.to_string();
+    assert!(!encoded.contains("fake-secret"));
+    assert!(status.get("features").is_none());
+    assert!(send(&app,"GET","/api/status?account=two",&cookie,"").await.2.get("business_categories").is_none());
+    send(&app,"POST","/api/zalo/logout?account=one",&cookie,"{}").await;
+    assert!(send(&app,"GET","/api/status?account=one",&cookie,"").await.2.get("business_categories").is_none());
+}

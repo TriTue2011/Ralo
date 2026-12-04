@@ -1513,6 +1513,10 @@ impl Receive {
         *self.coordinator.end_reason.lock().unwrap()
     }
 
+    pub fn business_categories(&self) -> Vec<Value> {
+        self.coordinator.session.lock().unwrap().business_categories().to_vec()
+    }
+
     pub fn send2me_id(&self) -> String {
         self.contacts.book().send2me_id()
     }
