@@ -12,7 +12,7 @@ on:
         required: false
         type: string
       allow_unsigned:
-        description: 'Cho phép dựng bản không ký số/công chứng (mặc định false; bật sẽ gắn -unsigned và kèm GATEKEEPER.md)'
+        description: 'Giữ để tương thích, KHÔNG còn tác dụng: thiếu secrets Apple thì tự dựng bản -unsigned kèm GATEKEEPER.md'
         required: false
         type: boolean
         default: false
@@ -43,7 +43,7 @@ on:
         required: false
         type: string
       allow_unsigned:
-        description: 'Cho phép dựng bản không ký số/công chứng (mặc định false; bật sẽ gắn -unsigned và kèm GATEKEEPER.md)'
+        description: 'Giữ để tương thích, KHÔNG còn tác dụng: thiếu secrets Apple thì tự dựng bản -unsigned kèm GATEKEEPER.md'
         required: false
         type: boolean
         default: false
@@ -101,7 +101,7 @@ jobs:
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Kiểm cổng ký số và công chứng macOS (fail-fast)
+      - name: Kiểm cổng ký số và công chứng macOS (chặn cấu hình dở dang)
         id: gate
         env:
           VER: ${{ steps.meta.outputs.version }}
@@ -115,22 +115,45 @@ jobs:
         run: |
           set -euo pipefail
           # BEGIN_MACOS_SIGNING_GATE
-          HAVE_SIGNING=0
-          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ -n "${APPLE_CERTIFICATE_P12:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then HAVE_SIGNING=1; fi
-          HAVE_NOTARY=0
-          if [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ] && [ -n "${APPLE_NOTARY_PASSWORD:-}" ]; then HAVE_NOTARY=1; fi
-          if [ "$HAVE_SIGNING" = "0" ] && [ "${ALLOW_UNSIGNED:-false}" != "true" ]; then
-            echo "::error::Thiếu secrets ký số Apple (APPLE_SIGNING_IDENTITY/P12/PASSWORD)." \
-              "Bổ sung secrets hoặc dispatch allow_unsigned=true (-unsigned + GATEKEEPER.md)."
+          # Chính sách 04/12 (chủ máy: «dựng dmg không cần Apple Developer»). allow_unsigned KHÔNG còn quyết định gì.
+          #   0 secret nào        => bản chưa ký (ký ad-hoc), hậu tố -unsigned + GATEKEEPER.md, chỉ ::warning::.
+          #   đủ 3 ký + 3 công chứng => bản chính thức (không hậu tố).
+          #   đủ 3 ký, 0 công chứng  => vẫn -unsigned: Gatekeeper chặn bản chưa công chứng y như bản chưa ký.
+          #   dở dang (1-2/3 ký, 1-2/3 công chứng, hoặc công chứng mà không ký) => FAIL, vì đó là cấu hình gõ thiếu.
+          SIGN_N=0
+          for V in "${APPLE_SIGNING_IDENTITY:-}" "${APPLE_CERTIFICATE_P12:-}" "${APPLE_CERTIFICATE_PASSWORD:-}"; do
+            if [ -n "$V" ]; then SIGN_N=$((SIGN_N + 1)); fi
+          done
+          NOTARY_N=0
+          for V in "${APPLE_NOTARY_APPLE_ID:-}" "${APPLE_NOTARY_TEAM_ID:-}" "${APPLE_NOTARY_PASSWORD:-}"; do
+            if [ -n "$V" ]; then NOTARY_N=$((NOTARY_N + 1)); fi
+          done
+          if [ "$SIGN_N" != "0" ] && [ "$SIGN_N" != "3" ]; then
+            echo "::error::Secrets ký số Apple dở dang: có ${SIGN_N}/3 (APPLE_SIGNING_IDENTITY/P12/PASSWORD)." \
+              "Điền đủ cả 3, hoặc xoá hết để dựng bản -unsigned."
             exit 1
           fi
-          if [ "$HAVE_NOTARY" = "0" ] && [ "${ALLOW_UNSIGNED:-false}" != "true" ]; then
-            echo "::error::Thiếu secrets công chứng Apple (APPLE_NOTARY_APPLE_ID/TEAM_ID/PASSWORD)." \
-              "Bổ sung secrets hoặc dispatch allow_unsigned=true (-unsigned + GATEKEEPER.md)."
+          if [ "$NOTARY_N" != "0" ] && [ "$NOTARY_N" != "3" ]; then
+            echo "::error::Secrets công chứng Apple dở dang: có ${NOTARY_N}/3 (APPLE_NOTARY_APPLE_ID/TEAM_ID/PASSWORD)." \
+              "Điền đủ cả 3, hoặc xoá hết."
+            exit 1
+          fi
+          HAVE_SIGNING=0
+          if [ "$SIGN_N" = "3" ]; then HAVE_SIGNING=1; fi
+          HAVE_NOTARY=0
+          if [ "$NOTARY_N" = "3" ]; then HAVE_NOTARY=1; fi
+          if [ "$HAVE_NOTARY" = "1" ] && [ "$HAVE_SIGNING" = "0" ]; then
+            echo "::error::Có secrets công chứng Apple nhưng không có secrets ký số — không công chứng được bản chưa ký." \
+              "Thêm đủ 3 secrets ký số, hoặc xoá secrets công chứng."
             exit 1
           fi
           IS_UNSIGNED=1
           if [ "$HAVE_SIGNING" = "1" ] && [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi
+          if [ "$HAVE_SIGNING" = "0" ]; then
+            echo "::warning::Không có secrets ký số Apple — dựng bản CHƯA KÝ (ký ad-hoc), hậu tố -unsigned, kèm GATEKEEPER.md."
+          elif [ "$HAVE_NOTARY" = "0" ]; then
+            echo "::warning::Có ký số nhưng không có secrets công chứng — Gatekeeper vẫn chặn, nên gói mang hậu tố -unsigned."
+          fi
           if [ "$IS_UNSIGNED" = "1" ]; then
             ARTIFACT_NAME="ralo-${VER:-0.0.0}-macos-universal-unsigned"
           else
@@ -436,7 +459,6 @@ jobs:
         env:
           VER: ${{ steps.meta.outputs.version }}
           ARTIFACT_NAME: ${{ steps.gate.outputs.artifact_name }}
-          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned || false }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -446,18 +468,32 @@ jobs:
         run: |
           set -euo pipefail
           # BEGIN_MACOS_PACKAGE
-          HAVE_SIGNING=0
-          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ -n "${APPLE_CERTIFICATE_P12:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then HAVE_SIGNING=1; fi
-          HAVE_NOTARY=0
-          if [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ] && [ -n "${APPLE_NOTARY_PASSWORD:-}" ]; then HAVE_NOTARY=1; fi
-          if [ "$HAVE_SIGNING" = "0" ] && [ "${ALLOW_UNSIGNED:-false}" != "true" ]; then
-            echo "::error::Thiếu secrets ký số Apple (APPLE_SIGNING_IDENTITY/P12/PASSWORD)." \
-              "Bổ sung secrets hoặc dispatch allow_unsigned=true (-unsigned + GATEKEEPER.md)."
+          # Cùng luật phân loại secrets với khối BEGIN_MACOS_SIGNING_GATE (bước gate) — sửa thì sửa cả hai.
+          SIGN_N=0
+          for V in "${APPLE_SIGNING_IDENTITY:-}" "${APPLE_CERTIFICATE_P12:-}" "${APPLE_CERTIFICATE_PASSWORD:-}"; do
+            if [ -n "$V" ]; then SIGN_N=$((SIGN_N + 1)); fi
+          done
+          NOTARY_N=0
+          for V in "${APPLE_NOTARY_APPLE_ID:-}" "${APPLE_NOTARY_TEAM_ID:-}" "${APPLE_NOTARY_PASSWORD:-}"; do
+            if [ -n "$V" ]; then NOTARY_N=$((NOTARY_N + 1)); fi
+          done
+          if [ "$SIGN_N" != "0" ] && [ "$SIGN_N" != "3" ]; then
+            echo "::error::Secrets ký số Apple dở dang: có ${SIGN_N}/3 (APPLE_SIGNING_IDENTITY/P12/PASSWORD)." \
+              "Điền đủ cả 3, hoặc xoá hết để dựng bản -unsigned."
             exit 1
           fi
-          if [ "$HAVE_NOTARY" = "0" ] && [ "${ALLOW_UNSIGNED:-false}" != "true" ]; then
-            echo "::error::Thiếu secrets công chứng Apple (APPLE_NOTARY_APPLE_ID/TEAM_ID/PASSWORD)." \
-              "Bổ sung secrets hoặc dispatch allow_unsigned=true (-unsigned + GATEKEEPER.md)."
+          if [ "$NOTARY_N" != "0" ] && [ "$NOTARY_N" != "3" ]; then
+            echo "::error::Secrets công chứng Apple dở dang: có ${NOTARY_N}/3 (APPLE_NOTARY_APPLE_ID/TEAM_ID/PASSWORD)." \
+              "Điền đủ cả 3, hoặc xoá hết."
+            exit 1
+          fi
+          HAVE_SIGNING=0
+          if [ "$SIGN_N" = "3" ]; then HAVE_SIGNING=1; fi
+          HAVE_NOTARY=0
+          if [ "$NOTARY_N" = "3" ]; then HAVE_NOTARY=1; fi
+          if [ "$HAVE_NOTARY" = "1" ] && [ "$HAVE_SIGNING" = "0" ]; then
+            echo "::error::Có secrets công chứng Apple nhưng không có secrets ký số — không công chứng được bản chưa ký." \
+              "Thêm đủ 3 secrets ký số, hoặc xoá secrets công chứng."
             exit 1
           fi
           IS_UNSIGNED=1
@@ -501,7 +537,7 @@ jobs:
           # 3. Tạo symlink /Applications để kéo-thả cài đặt trong DMG chuẩn macOS
           ln -s /Applications "$STAGE/Applications"
 
-          # 4. Ký số bundle và nhị phân (chỉ ký ad-hoc khi allow_unsigned=true — lựa chọn tường minh).
+          # 4. Ký số bundle và nhị phân (không có secrets ký số thì ký ad-hoc, gói đã mang hậu tố -unsigned).
           if [ "$HAVE_SIGNING" = "1" ]; then
             KC="$RUNNER_TEMP/dmg-signing.keychain-db"
             P12="$RUNNER_TEMP/dmg-cert.p12"
@@ -540,7 +576,7 @@ jobs:
             codesign --force --options runtime --timestamp \
               --sign "$APPLE_SIGNING_IDENTITY" "$STAGE/zalo-rs"
           else
-            echo "::warning::Bản phát triển KHÔNG ký số Apple Developer (allow_unsigned=true) — ký ad-hoc, artifact mang hậu tố -unsigned và kèm GATEKEEPER.md."
+            echo "::warning::Không có secrets ký số Apple — ký ad-hoc, gói mang hậu tố -unsigned và kèm GATEKEEPER.md."
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/ffmpeg"
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/ffprobe"
             codesign --force --entitlements deploy/macos/entitlements.plist --sign - "$APP_BUNDLE/Contents/MacOS/zalo-rs-macos"
@@ -569,7 +605,7 @@ jobs:
                  --volicon deploy/macos/AppIcon.icns --icon "Ralo.app" 140 170 --app-drop-link 420 170 \
                  --skip-jenkins "dist/${NAME}.dmg" "$DMG_SRC"
 
-          # 6. Ký số & công chứng DMG và CLI zalo-rs TRƯỚC khi đóng gói tar.gz (chỉ bỏ qua công chứng khi allow_unsigned=true — lựa chọn tường minh).
+          # 6. Ký số & công chứng DMG và CLI zalo-rs TRƯỚC khi đóng gói tar.gz (không có secrets công chứng thì bỏ qua, gói -unsigned).
           if [ "$HAVE_SIGNING" = "1" ]; then
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dist/${NAME}.dmg"
 
@@ -609,10 +645,10 @@ jobs:
               check_notary_json "$CLI_NOTARY_OUT" "CLI"
               rm -f "$CLI_NOTARY_ZIP"
             else
-              echo "::warning::DMG KHÔNG công chứng (allow_unsigned=true) — xem GATEKEEPER.md trong bản phát hành."
+              echo "::warning::DMG KHÔNG công chứng (không có secrets công chứng) — xem GATEKEEPER.md trong bản phát hành."
             fi
           else
-            echo "::warning::DMG KHÔNG ký số và KHÔNG công chứng (allow_unsigned=true) — xem GATEKEEPER.md trong bản phát hành."
+            echo "::warning::DMG KHÔNG ký số và KHÔNG công chứng (không có secrets Apple) — xem GATEKEEPER.md trong bản phát hành."
           fi
 
           # 7. Đóng gói tar.gz và sha256 CHỈ SAU khi ký & công chứng thành công

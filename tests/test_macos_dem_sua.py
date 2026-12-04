@@ -65,6 +65,62 @@ class LopLoiDuongDanFdVaFfmpeg(unittest.TestCase):
         self.assertRegex(w, r"path: \|\s*\n\s*dist/universal/ffmpeg\s*\n\s*dist/universal/ffprobe")
 
 
+class CongKyMacosKhongCanAppleDeveloper(unittest.TestCase):
+    """04/12 (chủ máy: «dựng dmg không cần Apple Developer, dựng trên GitHub»): Release v0.2.19 đỏ vì cổng ký đòi secrets.
+    Chạy thật khối shell BEGIN_MACOS_SIGNING_GATE — độc lập với tests/contract/kiem_macos_ralo.py."""
+
+    KY = {"APPLE_SIGNING_IDENTITY": "id", "APPLE_CERTIFICATE_P12": "cDEy", "APPLE_CERTIFICATE_PASSWORD": "pw"}
+    CC = {"APPLE_NOTARY_APPLE_ID": "a@b", "APPLE_NOTARY_TEAM_ID": "TEAM", "APPLE_NOTARY_PASSWORD": "pw"}
+
+    @classmethod
+    def setUpClass(cls):
+        w = doc(".github/workflows/macos.yml")
+        m = re.search(r"# BEGIN_MACOS_SIGNING_GATE\n([\s\S]*?)# END_MACOS_SIGNING_GATE", w)
+        assert m, "macos.yml thiếu khối BEGIN_MACOS_SIGNING_GATE"
+        cls.gate = "\n".join(d.strip() for d in m.group(1).splitlines()) + '\necho "TEN=$ARTIFACT_NAME"\n'
+
+    def chay(self, **env):
+        r = subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", self.gate],
+                           env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "VER": "0.2.19", **env},
+                           capture_output=True, text=True, check=False)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_khong_secret_nao_thi_dung_ban_unsigned_khong_fail(self):
+        for allow in ("false", "true", ""):
+            rc, out = self.chay(ALLOW_UNSIGNED=allow)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("TEN=ralo-0.2.19-macos-universal-unsigned\n", out)
+            self.assertIn("::warning::", out)
+
+    def test_du_ky_va_cong_chung_thi_ten_chinh_thuc(self):
+        rc, out = self.chay(**self.KY, **self.CC)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("TEN=ralo-0.2.19-macos-universal\n", out)
+        self.assertNotIn("::warning::", out)
+
+    def test_ky_ma_khong_cong_chung_van_dung_nhung_unsigned(self):
+        rc, out = self.chay(**self.KY)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("TEN=ralo-0.2.19-macos-universal-unsigned\n", out)
+        self.assertIn("::warning::", out)
+
+    def test_cau_hinh_do_dang_thi_fail(self):
+        do_dang = {
+            "thiếu 1 secret ký": {k: v for k, v in self.KY.items() if k != "APPLE_CERTIFICATE_PASSWORD"},
+            "chỉ 1 secret ký": {"APPLE_SIGNING_IDENTITY": "id"},
+            "đủ ký, thiếu 1 công chứng": {**self.KY, "APPLE_NOTARY_APPLE_ID": "a@b", "APPLE_NOTARY_TEAM_ID": "TEAM"},
+            "công chứng mà không ký": dict(self.CC),
+            "chỉ 1 secret công chứng": {"APPLE_NOTARY_PASSWORD": "pw"},
+        }
+        for ten, env in do_dang.items():
+            for allow in ("false", "true"):
+                with self.subTest(ten=ten, allow=allow):
+                    rc, out = self.chay(ALLOW_UNSIGNED=allow, **env)
+                    self.assertNotEqual(rc, 0, out)
+                    self.assertIn("::error::", out)
+                    self.assertNotIn("TEN=", out)
+
+
 class MacosAppRust(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

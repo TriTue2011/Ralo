@@ -283,7 +283,10 @@ def test_ralo_gatekeeper_doc_content():
     for token in (
         "Gatekeeper",
         "Chuột phải",
+        "Quyền riêng tư & Bảo mật",
+        "Vẫn mở",
         "xattr -d com.apple.quarantine",
+        "xattr -dr com.apple.quarantine",
         "spctl --assess",
         "codesign --verify",
         "-unsigned",
@@ -296,15 +299,14 @@ def test_ralo_gatekeeper_doc_content():
     [
         ("allow_unsigned:", "allow_dev_unsigned:"),
         ("ALLOW_UNSIGNED:", "ALLOW UNSIGNED:"),
-        ("Thiếu secrets ký số", "Bỏ qua secrets ký số"),
-        ("Thiếu secrets công chứng", "Bỏ qua secrets công chứng"),
+        ("::error::Secrets ký số Apple dở dang", "::error::Bỏ qua secrets ký số"),
+        ("::error::Secrets công chứng Apple dở dang", "::error::Bỏ qua secrets công chứng"),
         ("-unsigned", ""),
         ('if [ "$HAVE_NOTARY" = "1" ]; then', 'if [ "$HAVE_NOTARY" = "0" ]; then'),
         (
             'if [ "$HAVE_SIGNING" = "1" ] && [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi',
             'if [ "$HAVE_SIGNING" = "1" ] || [ "$HAVE_NOTARY" = "1" ]; then IS_UNSIGNED=0; fi',
         ),
-        ("inputs.allow_unsigned || false", "inputs.allow_unsigned || true"),
         ('check_notary_json "$CLI_NOTARY_OUT" "CLI"', "true"),
     ],
 )
@@ -316,18 +318,25 @@ def test_macos_signing_gate_mutation_guards(old_str, new_str):
         kiem_macos_ralo.check_signing_gate(wf_text=mutated)
 
 
-@pytest.mark.parametrize("which", ["gate_only", "package_only"])
-def test_macos_allow_unsigned_single_step_mutation_guards(which):
-    wf_text = MACOS_WF.read_text(encoding="utf-8")
-    old = "inputs.allow_unsigned || false"
-    new = "inputs.allow_unsigned || true"
-    if which == "gate_only":
-        mutated = wf_text.replace(old, new, 1)
-    else:
-        mutated = new.join(wf_text.rsplit(old, 1))
-    assert mutated != wf_text, f"Đột biến không thay đổi workflow cho {which}"
+_POLICY_MUTATIONS = kiem_macos_ralo.signing_policy_mutations(MACOS_WF.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("label,mutated", _POLICY_MUTATIONS, ids=[label for label, _ in _POLICY_MUTATIONS])
+def test_macos_signing_policy_mutation_guards(label, mutated):
+    """Chính sách 04/12: mọi đột biến phá luật «0 secret ⇒ -unsigned, dở dang ⇒ fail» phải làm kiểm đỏ."""
+    assert mutated != MACOS_WF.read_text(encoding="utf-8"), f"Đột biến '{label}' không thay đổi workflow"
     with pytest.raises(AssertionError):
         kiem_macos_ralo.check_signing_gate(wf_text=mutated)
+
+
+def test_macos_khong_secret_khong_fail_va_mang_unsigned():
+    """Không có secret Apple nào (dù allow_unsigned=false) ⇒ gate đạt, tên -unsigned, có ::warning::."""
+    gate = kiem_macos_ralo.extract_signing_gate_script()
+    res = kiem_macos_ralo.run_signing_gate_case(gate, {"VER": "0.2.19", "ALLOW_UNSIGNED": "false"})
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "ARTIFACT_NAME=ralo-0.2.19-macos-universal-unsigned " in out
+    assert "::warning::" in out and "::error::" not in out
 
 
 @pytest.mark.parametrize(
