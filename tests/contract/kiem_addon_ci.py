@@ -240,6 +240,12 @@ def check_release_gate() -> None:
     image = read_yaml_checked(wf_dir / "image.yml")
     publish_if = str(image["jobs"]["publish"].get("if", ""))
     assert "needs.verify.outputs.tag != ''" in publish_if, "image.yml: job publish (đẩy GHCR/Release) phải chỉ chạy khi có thẻ phát hành"
+    # Dựng trên runner gốc theo từng kiến trúc: job matrix cũng đẩy ảnh (theo digest) lên GHCR ⇒ mọi job có quyền ghi package đều phải qua cổng thẻ.
+    for job_name, job in image["jobs"].items():
+        if (job.get("permissions") or {}).get("packages") == "write":
+            assert "needs.verify.outputs.tag != ''" in str(job.get("if", "")), (
+                f"image.yml: job {job_name} có packages: write nhưng không chỉ chạy khi có thẻ phát hành"
+            )
     image_text = (wf_dir / "image.yml").read_text(encoding="utf-8")
     assert "refs/heads/main" not in image_text, "image.yml: không được gắn :latest theo nhánh main (chỉ theo thẻ đã qua CI)"
 
