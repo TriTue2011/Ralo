@@ -1381,7 +1381,19 @@ impl CallService {
                 .filter(|call| call.direction == "in" && matches!(call.status.as_str(), "incoming" | "answered"))
                 .and_then(|call| call.call_id.parse::<u32>().ok())
         });
-        let has_codec = body["codec"].as_str().is_some_and(|s| !s.is_empty());
+        let requested_codec = match body.get("codec") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                if let Some(cid) = resolved_id.filter(|id| self.store.has_call(*id)) {
+                    self.trace.note(cid, "codec_negotiated", "ok=false reason=codec_khong_hop_le");
+                    self.trace.note(cid, "error", "from=codec_negotiate reason=codec_khong_hop_le");
+                }
+                return Err(CallServiceError::Bad("codec phai la chuoi"));
+            }
+        };
+        let has_codec = requested_codec.is_some();
         if let Some(cid) = resolved_id {
             self.trace.note(
                 cid,
@@ -1447,7 +1459,6 @@ impl CallService {
             return Err(err);
         }
         let offer = self.offers.lock().unwrap().get(&call_id).cloned().ok_or(CallServiceError::Business("no_incoming_call"))?;
-        let requested_codec = body["codec"].as_str().filter(|s| !s.is_empty());
         let negotiated_codec = match super::relay::negotiate_codec_with(&offer.codec, requested_codec) {
             Ok(codec) => codec,
             Err(reason) => {
@@ -2765,8 +2776,10 @@ fn event_codec(layers: &[Value]) -> Option<String> {
             if found.is_none() {
                 found = Some(value);
             }
-            if let Some(text) = value.as_str().filter(|s| !s.is_empty()) {
-                return Some(text.to_owned());
+            match value {
+                Value::String(text) if !text.trim().is_empty() => return Some(text.clone()),
+                Value::Array(items) if !items.is_empty() => return Some(value.to_string()),
+                _ => {}
             }
         }
     }
@@ -3008,6 +3021,69 @@ mod tests {
         })));
         assert_eq!(num_ev.len(), 1);
         assert_eq!(num_ev[0].codec.as_deref(), Some("123"));
+    }
+
+    #[test]
+    fn m10_parse_events_consistent_layer_order_for_string_and_array_codec() {
+        let make_batch = |data: Value| {
+            json!({"controls": [{"content": {"act_type": "voip", "data": data.to_string()}}]})
+        };
+        let opus_array = json!([{"name": "opus/16000/1", "payload": 112, "frmPtime": 20}]);
+        let pcma_array = json!([{"name": "pcma/8000/1", "payload": 8}]);
+
+        let null_outer_obj_params = CallService::parse_events(&make_batch(json!({
+            "act": "request",
+            "callId": 211,
+            "callerId": "fake-peer",
+            "codec": Value::Null,
+            "params": {"codec": opus_array.clone()}
+        })));
+        assert_eq!(null_outer_obj_params.len(), 1);
+        assert_eq!(null_outer_obj_params[0].codec, Some(opus_array.to_string()));
+
+        let null_outer_str_params = CallService::parse_events(&make_batch(json!({
+            "act": "request",
+            "callId": 212,
+            "callerId": "fake-peer",
+            "codec": Value::Null,
+            "params": json!({"codec": opus_array.clone()}).to_string()
+        })));
+        assert_eq!(null_outer_str_params.len(), 1);
+        assert_eq!(null_outer_str_params[0].codec, Some(opus_array.to_string()));
+
+        for (cid, outer) in [(213_u32, json!("")), (214_u32, json!([])), (219_u32, json!("   "))] {
+            let ev = CallService::parse_events(&make_batch(json!({
+                "act": "request",
+                "callId": cid,
+                "callerId": "fake-peer",
+                "codec": outer,
+                "params": {"codec": opus_array.clone()}
+            })));
+            assert_eq!(ev.len(), 1, "cid={cid}");
+            assert_eq!(ev[0].codec, Some(opus_array.to_string()), "cid={cid}");
+        }
+
+        let outer_pcma_wins = CallService::parse_events(&make_batch(json!({
+            "act": "request",
+            "callId": 215,
+            "callerId": "fake-peer",
+            "codec": pcma_array.clone(),
+            "params": {"codec": CODEC}
+        })));
+        assert_eq!(outer_pcma_wins.len(), 1);
+        assert_eq!(outer_pcma_wins[0].codec, Some(pcma_array.to_string()));
+
+        for (cid, inner_bad) in [(216_u32, json!([])), (217_u32, json!("")), (218_u32, json!(123))] {
+            let ev = CallService::parse_events(&make_batch(json!({
+                "act": "request",
+                "callId": cid,
+                "callerId": "fake-peer",
+                "codec": Value::Null,
+                "params": {"codec": inner_bad}
+            })));
+            assert_eq!(ev.len(), 1, "cid={cid}");
+            assert_eq!(ev[0].codec.as_deref(), Some(""), "cid={cid}");
+        }
     }
 }
 

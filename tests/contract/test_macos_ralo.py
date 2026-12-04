@@ -306,6 +306,16 @@ def test_ralo_gatekeeper_doc_content():
         ),
         ("inputs.allow_unsigned || false", "inputs.allow_unsigned || true"),
         ('check_notary_json "$CLI_NOTARY_OUT" "CLI"', "true"),
+        ('[ -n "${APPLE_SIGNING_IDENTITY:-}" ] && ', ""),
+        (' && [ -n "${APPLE_CERTIFICATE_P12:-}" ]', ""),
+        (' && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]', ""),
+        ('[ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && ', ""),
+        (' && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ]', ""),
+        (' && [ -n "${APPLE_NOTARY_PASSWORD:-}" ]', ""),
+        (
+            "artifact_name: ${{ steps.gate.outputs.artifact_name }}",
+            "artifact_name: ralo-macos-universal",
+        ),
     ],
 )
 def test_macos_signing_gate_mutation_guards(old_str, new_str):
@@ -343,11 +353,24 @@ def test_macos_allow_unsigned_single_step_mutation_guards(which):
             "true",
         ),
         (r"\n[ \t]*--output-format json \\", ""),
+        (
+            r"(?m)^([ \t]*)name: \$\{\{\s*steps\.gate\.outputs\.artifact_name\s*\}\}",
+            r"\1name: ralo-macos-universal",
+        ),
     ],
 )
 def test_macos_packaging_regex_mutation_guards(pattern, replacement):
     wf_text = MACOS_WF.read_text(encoding="utf-8")
     mutated = re.sub(pattern, replacement, wf_text)
     assert mutated != wf_text, f"Đột biến không thay đổi workflow cho '{pattern}'"
+    with pytest.raises(AssertionError):
+        kiem_macos_ralo.check_signing_gate(wf_text=mutated)
+
+
+def test_macos_notary_team_id_package_only_mutation_guard():
+    wf_text = MACOS_WF.read_text(encoding="utf-8")
+    target = ' && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ]'
+    mutated = "".join(wf_text.rsplit(target, 1))
+    assert mutated != wf_text, "Đột biến không thay đổi workflow cho APPLE_NOTARY_TEAM_ID package_only"
     with pytest.raises(AssertionError):
         kiem_macos_ralo.check_signing_gate(wf_text=mutated)

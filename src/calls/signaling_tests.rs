@@ -2608,3 +2608,179 @@ async fn m10_escaped_opus_offer_succeeds_with_real_udp_worker_without_codec_reje
     service.shutdown();
     good_task.abort();
 }
+
+#[tokio::test]
+async fn m10_two_layer_params_array_codec_accepted_and_outer_non_empty_array_wins() {
+    let opus_array = json!([{"name": "opus/16000/1", "payload": 112, "frmPtime": 20}]);
+    let extend_data = json!({
+        "srtpMode": 0,
+        "serverResult": [{"rtp": "127.0.0.1:4500", "rtt": 999, "recv": 2}]
+    });
+
+    for (cid, stringified_params) in [(1043_u32, false), (1044_u32, true)] {
+        let (service, media, wire, _root, _server) = setup(0, 0, false, true).await;
+        let params_obj = json!({
+            "ts": crate::auth::now() * 1000.0,
+            "codec": opus_array.clone(),
+            "extendData": extend_data.clone(),
+        });
+        let params_val = if stringified_params {
+            Value::String(params_obj.to_string())
+        } else {
+            params_obj
+        };
+        let batch = json!({"controls": [{"content": {"act_type": "voip", "data": json!({
+            "act": "request",
+            "callId": cid,
+            "callerId": "fake-peer",
+            "callerName": "synthetic-phone-must-not-log",
+            "uidTo": 11,
+            "uidFrom": 12,
+            "session": URL_SAFE_NO_PAD.encode([11u8; 115]),
+            "codec": Value::Null,
+            "rtpAddress": "127.0.0.1:4400",
+            "rtcpAddress": "127.0.0.1:4401",
+            "params": params_val,
+        }).to_string()}}]});
+        service.handle_batch(&batch);
+        let res = service.answer(Some(cid)).await.unwrap();
+        assert_eq!(res["ok"], true, "cid={cid}");
+        let starts = media.starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 1, "cid={cid}");
+        assert_eq!(starts[0].1.codec, CODEC, "cid={cid}");
+        let reqs = wire.requests.lock().unwrap();
+        let ans = reqs
+            .iter()
+            .find(|(p, _)| p.ends_with("/answer"))
+            .expect("missing /answer request");
+        assert_eq!(ans.1["codec"], CODEC, "cid={cid}");
+        drop(reqs);
+        service.shutdown();
+    }
+
+    {
+        let (service, media, wire, _root, _server) = setup(0, 0, false, true).await;
+        let batch = json!({"controls": [{"content": {"act_type": "voip", "data": json!({
+            "act": "request",
+            "callId": 1045,
+            "callerId": "fake-peer",
+            "callerName": "synthetic-phone-must-not-log",
+            "uidTo": 11,
+            "uidFrom": 12,
+            "session": URL_SAFE_NO_PAD.encode([11u8; 115]),
+            "codec": json!([{"name": "pcma/8000/1", "payload": 8}]),
+            "rtpAddress": "127.0.0.1:4400",
+            "rtcpAddress": "127.0.0.1:4401",
+            "params": {
+                "ts": crate::auth::now() * 1000.0,
+                "codec": CODEC,
+                "extendData": extend_data.clone(),
+            },
+        }).to_string()}}]});
+        service.handle_batch(&batch);
+        let err = service.answer(Some(1045)).await.unwrap_err();
+        assert!(matches!(err, CallServiceError::Unsupported("unsupported_codec")), "err={err:?}");
+        assert_eq!(err.error(), "unsupported_codec");
+        assert!(media.starts.lock().unwrap().is_empty());
+        assert!(
+            !wire
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p.ends_with("/answer") || p.ends_with("/requestcall"))
+        );
+        service.shutdown();
+    }
+
+    {
+        let (service, media, wire, _root, _server) = setup(0, 0, false, true).await;
+        for (cid, inner_bad) in [(1046_u32, json!([])), (1047_u32, json!("")), (1048_u32, json!(123))] {
+            let batch = json!({"controls": [{"content": {"act_type": "voip", "data": json!({
+                "act": "request",
+                "callId": cid,
+                "callerId": "fake-peer",
+                "callerName": "synthetic-phone-must-not-log",
+                "uidTo": 11,
+                "uidFrom": 12,
+                "session": URL_SAFE_NO_PAD.encode([11u8; 115]),
+                "codec": Value::Null,
+                "rtpAddress": "127.0.0.1:4400",
+                "rtcpAddress": "127.0.0.1:4401",
+                "params": {
+                    "ts": crate::auth::now() * 1000.0,
+                    "codec": inner_bad,
+                    "extendData": extend_data.clone(),
+                },
+            }).to_string()}}]});
+            service.handle_batch(&batch);
+            let err = service.answer(Some(cid)).await.unwrap_err();
+            assert!(matches!(err, CallServiceError::Unsupported("unsupported_codec")), "cid={cid} err={err:?}");
+            assert_eq!(err.error(), "unsupported_codec");
+            assert!(media.starts.lock().unwrap().is_empty(), "cid={cid}");
+            assert!(
+                !wire
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(p, _)| p.ends_with("/answer") || p.ends_with("/requestcall")),
+                "cid={cid}"
+            );
+        }
+        service.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn m10_answer_with_rejects_non_string_codec_before_media_and_11303() {
+    let (service, media, wire, root, _server) = setup(0, 0, false, true).await;
+    service.handle_batch(&event("request", 1051));
+
+    for bad_codec in [
+        json!([]),
+        json!([{"name": "opus/16000/1", "payload": 112, "frmPtime": 20}]),
+        json!(123),
+        json!({}),
+        json!(true),
+    ] {
+        let err = service
+            .answer_with(Some(1051), &json!({"codec": bad_codec}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallServiceError::Bad("codec phai la chuoi")), "err={err:?}");
+        assert_eq!(err.error(), "codec phai la chuoi");
+        assert!(media.starts.lock().unwrap().is_empty());
+        assert!(
+            !wire
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p.ends_with("/answer") || p.ends_with("/requestcall"))
+        );
+    }
+
+    let log = std::fs::read_to_string(root.0.join("calltrace/1051.log")).unwrap();
+    assert!(
+        log.contains("stage=codec_negotiated ok=false reason=codec_khong_hop_le"),
+        "log={log}"
+    );
+    assert!(!log.contains("stage=media_start"), "log={log}");
+    assert!(!log.contains("stage=answer11303"), "log={log}");
+
+    let res_null = service
+        .answer_with(Some(1051), &json!({"codec": Value::Null}))
+        .await
+        .unwrap();
+    assert_eq!(res_null["ok"], true);
+    service.end(Some(1051)).await.unwrap();
+
+    service.handle_batch(&event("request", 1052));
+    let res_empty = service
+        .answer_with(Some(1052), &json!({"codec": ""}))
+        .await
+        .unwrap();
+    assert_eq!(res_empty["ok"], true);
+    service.shutdown();
+}

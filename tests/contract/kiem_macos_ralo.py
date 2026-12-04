@@ -348,6 +348,49 @@ def check_mutation_guard() -> None:
             "bỏ --output-format json khỏi notarytool submit",
             re.sub(r"\n[ \t]*--output-format json \\", "", wf_text),
         ),
+        (
+            "bỏ kiểm tra APPLE_SIGNING_IDENTITY",
+            wf_text.replace('[ -n "${APPLE_SIGNING_IDENTITY:-}" ] && ', ""),
+        ),
+        (
+            "bỏ kiểm tra APPLE_CERTIFICATE_P12",
+            wf_text.replace(' && [ -n "${APPLE_CERTIFICATE_P12:-}" ]', ""),
+        ),
+        (
+            "bỏ kiểm tra APPLE_CERTIFICATE_PASSWORD",
+            wf_text.replace(' && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]', ""),
+        ),
+        (
+            "bỏ kiểm tra APPLE_NOTARY_APPLE_ID",
+            wf_text.replace('[ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && ', ""),
+        ),
+        (
+            "bỏ kiểm tra APPLE_NOTARY_TEAM_ID",
+            wf_text.replace(' && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ]', ""),
+        ),
+        (
+            "bỏ kiểm tra APPLE_NOTARY_PASSWORD",
+            wf_text.replace(' && [ -n "${APPLE_NOTARY_PASSWORD:-}" ]', ""),
+        ),
+        (
+            "bỏ kiểm tra APPLE_NOTARY_TEAM_ID (chỉ step package)",
+            "".join(wf_text.rsplit(' && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ]', 1)),
+        ),
+        (
+            "upload-artifact.with.name gán cứng",
+            re.sub(
+                r"(?m)^([ \t]*)name: \$\{\{\s*steps\.gate\.outputs\.artifact_name\s*\}\}",
+                r"\1name: ralo-macos-universal",
+                wf_text,
+            ),
+        ),
+        (
+            "jobs.build.outputs.artifact_name gán cứng",
+            wf_text.replace(
+                "artifact_name: ${{ steps.gate.outputs.artifact_name }}",
+                "artifact_name: ralo-macos-universal",
+            ),
+        ),
     ]
     for label, mutated_wf in p33_mutations:
         assert mutated_wf != wf_text, f"Guard P3-3 ({label}): đột biến không thay đổi workflow"
@@ -474,6 +517,26 @@ def run_signing_gate_matrix(wf_text: str | None = None) -> None:
             ["HAVE_SIGNING=1", "HAVE_NOTARY=1", "IS_UNSIGNED=0", "ARTIFACT_NAME=ralo-0.2.17-macos-universal "],
         ),
     ]
+
+    all_six = {**full_signing, **full_notary}
+    for secret in REQUIRED_SIGNING_SECRETS:
+        cases.append(
+            (
+                f"leave-one-out signing missing {secret}",
+                {"ALLOW_UNSIGNED": "false", **{k: v for k, v in all_six.items() if k != secret}},
+                1,
+                ["Thiếu secrets ký số"],
+            )
+        )
+    for secret in REQUIRED_NOTARY_SECRETS:
+        cases.append(
+            (
+                f"leave-one-out notary missing {secret}",
+                {"ALLOW_UNSIGNED": "false", **{k: v for k, v in all_six.items() if k != secret}},
+                1,
+                ["Thiếu secrets công chứng"],
+            )
+        )
 
     for label, env_map, expected_rc, expected_tokens in cases:
         res = run_signing_gate_case(gate_script, {"VER": "0.2.17", **env_map})
@@ -869,6 +932,36 @@ def run_packaging_simulation(wf_text: str | None = None) -> None:
                 xc_inv = xc_inv_path.read_text(encoding="utf-8")
                 assert "stapler" not in xc_inv, f"Ca {case_name} không được chạy tiếp stapler"
 
+        # 7. Leave-one-out: thiếu bất kỳ 1 trong 6 secrets khi ALLOW_UNSIGNED=false phải fail ngay trước .tar.gz / .dmg
+        all_six = {**full_signing, **full_notary}
+        for secret in REQUIRED_SIGNING_SECRETS + REQUIRED_NOTARY_SECRETS:
+            expected_msg = (
+                "Thiếu secrets ký số" if secret in REQUIRED_SIGNING_SECRETS else "Thiếu secrets công chứng"
+            )
+            env_lo = {
+                "ALLOW_UNSIGNED": "false",
+                "ARTIFACT_NAME": "ralo-0.2.17-macos-universal",
+                **{k: v for k, v in all_six.items() if k != secret},
+            }
+            res_lo, wd_lo, _, _, _ = _run_packaging_case(
+                pkg_script,
+                root_tmp / f"leave_one_out_{secret}",
+                env_lo,
+            )
+            combined_lo = res_lo.stdout + "\n" + res_lo.stderr
+            assert res_lo.returncode == 1, (
+                f"Packaging leave-one-out ({secret}): mong đợi rc=1, thực tế rc={res_lo.returncode}\n{combined_lo}"
+            )
+            assert expected_msg in combined_lo, (
+                f"Packaging leave-one-out ({secret}): thiếu '{expected_msg}' trong output:\n{combined_lo}"
+            )
+            assert not list((wd_lo / "dist").glob("*.tar.gz")), (
+                f"Packaging leave-one-out ({secret}): không được tạo .tar.gz trong dist/"
+            )
+            assert not list((wd_lo / "dist").glob("*.dmg")), (
+                f"Packaging leave-one-out ({secret}): không được tạo .dmg trong dist/"
+            )
+
 
 def check_signing_gate(
     wf_text: str | None = None,
@@ -939,15 +1032,53 @@ def check_signing_gate(
                 f"macos.yml: step #{idx} gán ALLOW_UNSIGNED sai: {val!r}"
             )
 
-    # 3. steps.gate.outputs.artifact_name dùng ở cả job output và upload-artifact
-    gate_out_refs = re.findall(
-        r"\$\{\{\s*steps\.gate\.outputs\.artifact_name\s*\}\}",
-        text,
+    # 3. steps.gate.outputs.artifact_name dùng đúng ở jobs.build.outputs, on.workflow_call.outputs, pkg env và upload-artifact
+    gate_artifact_re = re.compile(r"^\$\{\{\s*steps\.gate\.outputs\.artifact_name\s*\}\}$")
+    job_artifact_re = re.compile(r"^\$\{\{\s*jobs\.build\.outputs\.artifact_name\s*\}\}$")
+
+    build_outputs = wf_data.get("jobs", {}).get("build", {}).get("outputs")
+    assert isinstance(build_outputs, dict), "macos.yml: thiếu jobs.build.outputs"
+    job_art_name = build_outputs.get("artifact_name")
+    assert isinstance(job_art_name, str) and gate_artifact_re.fullmatch(job_art_name.strip()), (
+        f"macos.yml: jobs.build.outputs.artifact_name phải khớp "
+        f"'${{{{ steps.gate.outputs.artifact_name }}}}': {job_art_name!r}"
     )
-    assert len(gate_out_refs) >= 2, (
-        f"macos.yml: steps.gate.outputs.artifact_name phải dùng ở cả jobs.build.outputs.artifact_name và upload-artifact, "
-        f"mới có {len(gate_out_refs)}"
+
+    on_cfg = wf_data.get("on") if "on" in wf_data else wf_data.get(True)
+    assert isinstance(on_cfg, dict), "macos.yml: thiếu khối on"
+    wf_call_cfg = on_cfg.get("workflow_call")
+    assert isinstance(wf_call_cfg, dict), "macos.yml: thiếu on.workflow_call"
+    wf_call_outputs = wf_call_cfg.get("outputs")
+    assert isinstance(wf_call_outputs, dict), "macos.yml: thiếu on.workflow_call.outputs"
+    wf_call_art = wf_call_outputs.get("artifact_name")
+    assert isinstance(wf_call_art, dict), "macos.yml: thiếu on.workflow_call.outputs.artifact_name"
+    wf_call_art_val = wf_call_art.get("value")
+    assert isinstance(wf_call_art_val, str) and job_artifact_re.fullmatch(wf_call_art_val.strip()), (
+        f"macos.yml: on.workflow_call.outputs.artifact_name.value phải khớp "
+        f"'${{{{ jobs.build.outputs.artifact_name }}}}': {wf_call_art_val!r}"
     )
+
+    pkg_art_env = pkg_steps[0]["env"].get("ARTIFACT_NAME")
+    assert isinstance(pkg_art_env, str) and gate_artifact_re.fullmatch(pkg_art_env.strip()), (
+        f"macos.yml: step package env.ARTIFACT_NAME phải khớp "
+        f"'${{{{ steps.gate.outputs.artifact_name }}}}': {pkg_art_env!r}"
+    )
+
+    upload_steps = [
+        s for s in steps
+        if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    assert len(upload_steps) == 1, (
+        f"macos.yml: phải có đúng 1 step actions/upload-artifact@, có {len(upload_steps)}"
+    )
+    upload_with = upload_steps[0].get("with")
+    assert isinstance(upload_with, dict), "macos.yml: step actions/upload-artifact@ thiếu with"
+    upload_name = upload_with.get("name")
+    assert isinstance(upload_name, str) and gate_artifact_re.fullmatch(upload_name.strip()), (
+        f"macos.yml: upload-artifact.with.name phải khớp "
+        f"'${{{{ steps.gate.outputs.artifact_name }}}}': {upload_name!r}"
+    )
+
     assert "steps.meta.outputs.artifact_name" not in text, (
         "macos.yml: không còn dùng steps.meta.outputs.artifact_name (phải dùng steps.gate.outputs.artifact_name)"
     )
