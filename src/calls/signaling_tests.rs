@@ -2801,3 +2801,101 @@ async fn m10_answer_with_rejects_non_string_codec_before_media_and_11303() {
     assert_eq!(res_empty["ok"], true);
     service.shutdown();
 }
+
+#[tokio::test]
+async fn incoming_missing_mode_negotiates_answer_and_keeps_srtp_after_nine_plain_packets() {
+    use super::super::{udp::{UdpConfig, UdpMedia}, srtp::Srtp, wire as rtp_wire};
+    use std::{net::UdpSocket, time::Instant};
+
+    fn next(relay: &UdpSocket, pred: impl Fn(&[u8]) -> bool) -> (Vec<u8>, std::net::SocketAddr) {
+        let mut buf = [0u8;4096];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline, "relay packet timeout");
+            let (n, addr) = relay.recv_from(&mut buf).unwrap();
+            if pred(&buf[..n]) { return (buf[..n].to_vec(), addr); }
+        }
+    }
+    fn wait(mut pred: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pred() {
+            assert!(Instant::now() < deadline, "worker packet timeout");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let (mut service, _fake_media, wire, root, _server) = setup(0, 0, false, false).await;
+    let udp = Arc::new(UdpMedia::new(UdpConfig {allow_loopback:true, incoming_init_backups:0, ..Default::default()}));
+    Arc::get_mut(&mut service).unwrap().media = Some(udp.clone());
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let cid = 1060;
+    let batch = json!({"controls":[{"content":{"act_type":"voip","data":json!({
+        "act":"request", "callId":cid, "callerId":"fake-peer", "uidTo":11, "uidFrom":12,
+        "session":URL_SAFE_NO_PAD.encode([11u8;115]), "rtpAddress":relay.local_addr().unwrap().to_string(),
+        "params":{"ts":crate::auth::now()*1000.0,"extendData":{"codec":CODEC,
+            "serverResult":[{"rtp":relay.local_addr().unwrap().to_string(),"rtt":12}]}}
+    }).to_string()}}]});
+    let key = super::super::relay::key_from_session(&wire.token).unwrap();
+    let worker = udp.clone();
+    let phone = std::thread::spawn(move || {
+        let (init, client) = next(&relay, |p| p.len()>31 && p[..2]==[1,0x7e]);
+        let tail = b"127.0.0.1|9999";
+        let mut accepted = vec![0;35];
+        accepted[..2].copy_from_slice(&[2,0x7e]);
+        accepted[10..14].copy_from_slice(&init[10..14]);
+        accepted[18..20].copy_from_slice(&init[18..20]);
+        accepted[20] = 2;
+        accepted[25..29].copy_from_slice(&init[21..25]);
+        accepted[29..33].copy_from_slice(&[7;4]);
+        accepted[33..35].copy_from_slice(&(tail.len() as u16).to_le_bytes());
+        accepted.extend(tail);
+        relay.send_to(&accepted, client).unwrap();
+        next(&relay, |p| p.len()==45);
+        let mut encoder = opus::Encoder::new(16000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let samples: Vec<i16> = (0..320).map(|i| ((i*997%20000)-10000) as i16).collect();
+        let mut encoded = [0u8;1275];
+        let len = encoder.encode(&samples, &mut encoded).unwrap();
+        assert!(len>=10);
+        let mut decoder = opus::Decoder::new(16000, opus::Channels::Mono).unwrap();
+        assert!(decoder.decode(&encoded[..len], &mut [0i16;1920], false).unwrap()>0);
+        let mut peer_tx = Srtp::new(&key).unwrap();
+        for seq in 1..=20u16 {
+            let rtp = rtp_wire::rtp(seq, u32::from(seq)*320, 12, &encoded[..len], true, 0);
+            let mut packet = vec![4];
+            if seq==10 { packet.extend(peer_tx.protect(&rtp).unwrap()); }
+            else {
+                assert_eq!(Srtp::new(&key).unwrap().diagnose_fail(&rtp).as_str(), "tag");
+                packet.extend(rtp);
+            }
+            relay.send_to(&packet, client).unwrap();
+            if seq==10 { wait(|| worker.snapshot(cid).unwrap().counters["rtp_rx"]==1); }
+            else {
+                let failed = u64::from(if seq<10 {seq} else {seq-1});
+                wait(|| worker.snapshot(cid).unwrap().counters["rtp_rx_srtp_fail"]==failed);
+                if seq<10 { assert_eq!(worker.snapshot(cid).unwrap().counters["rtp_rx"], 0); }
+            }
+        }
+        assert!(worker.snapshot(cid).unwrap().srtp_wired);
+        assert_eq!(worker.snapshot(cid).unwrap().counters["rtp_rx"], 1);
+        let (out, _) = next(&relay, |p| p[0]==3);
+        assert!(Srtp::new(&key).unwrap().unprotect(&out[5..]).is_some());
+    });
+    service.handle_batch(&batch);
+    let answered = service.answer_with(Some(cid), &json!({"codec":CODEC})).await.unwrap();
+    assert_eq!(answered["ok"], true);
+    // Joining here cannot block HTTP: the phone only waits on the UDP worker.
+    phone.join().unwrap();
+    let requests = wire.requests.lock().unwrap();
+    let answer = &requests.iter().find(|(p,_)|p.ends_with("/answer")).unwrap().1;
+    let extend: serde_json::Value = serde_json::from_str(answer["extendData"].as_str().unwrap()).unwrap();
+    assert_eq!(extend["srtpMode"], 1);
+    assert_eq!(answer["codec"], CODEC);
+    drop(requests);
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{cid}.log"))).unwrap();
+    assert!(log.contains("stage=answer_payload"), "{log}");
+    assert!(log.contains("srtp_mode=1"), "{log}");
+    assert!(log.contains("codec_pt=112 codec_rate=16000 codec_ch=1 codec_ptime=20"), "{log}");
+    assert!(!log.contains("stage=srtp_auto"), "{log}");
+    service.shutdown();
+}

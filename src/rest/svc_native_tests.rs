@@ -2283,3 +2283,82 @@ async fn m10_svc_answer_voice_call_rejects_non_string_codec_without_sending_1130
             .any(|(_, p, _)| p == "/api/voicecall/answer" || p == "/api/voicecall/requestcall")
     );
 }
+
+#[tokio::test]
+async fn ha_standby_then_rejection_routes_send_only_one_status_three() {
+    async fn post_ha(app: &Router, cookie: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::USER_AGENT, "HomeAssistant/aiohttp")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    for (path, body) in [
+        ("/api/call/answer", json!({"call_id":777,"status":3})),
+        ("/api/call/answer", json!({"call_id":777,"status":"3"})),
+        ("/api/svc/answer_voice_call", json!({"call_id":777,"status":3})),
+        ("/api/call/reject", json!({"call_id":777})),
+    ] {
+        let (app, root, _server, vc, cookie) = setup_voicecall().await;
+        vc.incoming_batches.lock().unwrap().push_back(json!({"controls":[{"content":{
+            "act_type":"voip", "data":json!({"act":"request", "callId":777,
+                "callerId":"synthetic-peer", "session":"anonymous-session-0123456789abcdef",
+                "codec":r#"[{"dynamicFptime":0,"frmPtime":20,"name":"opus/16000/1","payload":112}]"#,
+                "rtpAddress":"127.0.0.1:4400", "rtcpAddress":"127.0.0.1:4401",
+                "params":{"ts":crate::auth::now()*1000.0}}).to_string()}}]}));
+        until_cond(|| vc.calls.lock().unwrap().iter().any(|(_,p,_)|p.ends_with("/ringring"))).await;
+        let standby = post_ha(
+            &app,
+            &cookie,
+            "/api/call/media",
+            json!({"call_id":777,"action":"standby","standby_mic_url":"test"}),
+        ).await;
+        assert_eq!(standby.0, StatusCode::OK);
+        assert_eq!(standby.1["ok"], true);
+        let trace_path = root.0.join("calltrace/777.log");
+        let observe_until = tokio::time::Instant::now() + Duration::from_millis(3100);
+        let (status, result) = if path == "/api/call/reject" {
+            // HA starts answering and then declines while the answer is waiting to signal.
+            let answer = post_ha(&app, &cookie, "/api/call/answer", json!({"call_id":777}));
+            let reject = async {
+                until_cond(|| {
+                    std::fs::read_to_string(&trace_path).is_ok_and(|log| {
+                        log.contains("stage=answer_request") && log.contains("stage=min_ring_wait")
+                    })
+                }).await;
+                post_ha(&app, &cookie, path, body).await
+            };
+            let (answer, reject) = tokio::join!(biased; answer, reject);
+            assert_eq!(answer, (StatusCode::OK, json!({"ok":false,"error":"no_incoming_call"})));
+            reject
+        } else {
+            post_ha(&app, &cookie, path, body).await
+        };
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["ok"], true, "{result}");
+        tokio::time::sleep_until(observe_until).await;
+        let calls = vc.calls.lock().unwrap();
+        let answers: Vec<_> = calls.iter().filter(|(_, p, _)| p == "/api/voicecall/answer").collect();
+        assert_eq!(answers.len(), 1, "{calls:?}");
+        assert_eq!(answers[0].2["status"], 3);
+        assert_eq!(answers[0].2["callId"], 777);
+        assert_eq!(answers[0].0, "GET");
+        assert!(!calls.iter().any(|(_,p,_)|p.ends_with("/requestcall") || p.ends_with("/endcall")));
+        drop(calls);
+        let log = std::fs::read_to_string(trace_path).unwrap();
+        assert!(log.contains("stage=reject_request"), "{log}");
+        if path == "/api/call/reject" {
+            assert!(log.contains("stage=rest_call caller=ha path=/api/call/media"), "{log}");
+            assert!(log.contains("stage=rest_call caller=ha path=/api/call/answer"), "{log}");
+            assert!(log.contains("caller=ha path=/api/call/reject"), "{log}");
+        }
+    }
+}

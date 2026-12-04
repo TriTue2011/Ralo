@@ -43,23 +43,22 @@ pub fn object(value:&Value)->Option<Value> {
 }
 pub fn layers(root:&Value)->Vec<Value> {
     let mut out=vec![root.clone()];
-    for holder in ["params","data","zrtc_config","zrtcConfig","extendData","callSetting"] {
-        if let Some(value)=object(&root[holder]){out.push(value);}
-    }
-    if let Some(data)=object(&root["data"]) {
-        for holder in ["params","zrtc_config","zrtcConfig","extendData","callSetting"] {
-            if let Some(value)=object(&data[holder]){out.push(value);}
+    // Walk only known signaling containers; both objects and JSON strings occur
+    // on the wire (e.g. params.zrtcConfig.callSetting). Bound depth and work.
+    let mut cursor = 0;
+    let mut depths = vec![0usize];
+    while cursor < out.len() && cursor < 64 {
+        let depth = depths[cursor];
+        if depth < 6 {
+            for holder in ["params","data","zrtc_config","zrtcConfig","extendData","callSetting"] {
+                if out.len() >= 64 { break; }
+                if let Some(value) = object(&out[cursor][holder]) {
+                    out.push(value);
+                    depths.push(depth + 1);
+                }
+            }
         }
-    }
-    if let Some(params)=object(&root["params"]) {
-        for holder in ["extendData","callSetting","zrtc_config","zrtcConfig"] {
-            if let Some(value)=object(&params[holder]){out.push(value);}
-        }
-    }
-    if let Some(data_params)=object(&root["data"]).and_then(|v|object(&v["params"])) {
-        for holder in ["extendData","callSetting","zrtc_config","zrtcConfig"] {
-            if let Some(value)=object(&data_params[holder]){out.push(value);}
-        }
+        cursor += 1;
     }
     out
 }
@@ -160,6 +159,84 @@ pub fn srtp_mode(ls:&[Value])->Option<i64> {
     let val=get(ls,&["srtpMode"]);
     val.as_i64().or_else(||val.as_str().and_then(|s|s.trim().parse::<i64>().ok()))
 }
+pub fn has_srtp_mode(ls:&[Value])->bool {
+    let val=get(ls,&["srtpMode"]);
+    !val.is_null() && val.as_str()!=Some("")
+}
+
+pub fn srtp_mode_source(value: &Value) -> String {
+    if !has_srtp_mode(&layers(value)) { return "-".into(); }
+    let mut pending = vec![(value.clone(), String::new())];
+    let mut cursor = 0;
+    while cursor < pending.len() && cursor < 64 {
+        let layer = pending[cursor].0.clone();
+        let prefix = pending[cursor].1.clone();
+        let raw = &layer["srtpMode"];
+        if !raw.is_null() && raw.as_str()!=Some("") {
+            return if prefix.is_empty() { "srtpMode".into() } else { format!("{prefix}.srtpMode") };
+        }
+        for holder in ["params", "data", "zrtc_config", "zrtcConfig", "extendData", "callSetting"] {
+            if pending.len() >= 64 { break; }
+            if let Some(child) = object(&layer[holder]) {
+                let path = if prefix.is_empty() { holder.to_owned() } else { format!("{prefix}.{holder}") };
+                pending.push((child, path));
+            }
+        }
+        cursor += 1;
+    }
+    "-".into()
+}
+
+/// Up to 60 safe object-key paths at depth four. Values are never returned.
+pub fn offer_shape(value: &Value) -> String {
+    fn push_path(path: String, out: &mut Vec<String>) {
+        if out.len() < 60 && !out.iter().any(|seen| seen == &path) { out.push(path); }
+    }
+    fn visit(value: &Value, prefix: &str, depth: usize, out: &mut Vec<String>) {
+        if depth >= 4 || out.len() >= 60 { return; }
+        match value {
+            Value::Object(map) => for (key, child) in map.iter().take(60) {
+                if out.len() >= 60 { break; }
+                if key.is_empty() || key.len() > 96 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) { continue; }
+                let key = super::trace::safe_offer_key(key);
+                let path = if prefix.is_empty() { key.to_owned() } else { format!("{prefix}.{key}") };
+                push_path(path.clone(), out);
+                visit(child, &path, depth + 1, out);
+            },
+            Value::Array(items) => for child in items.iter().take(32) {
+                if out.len() >= 60 { break; }
+                let path = format!("{prefix}[]");
+                push_path(path.clone(), out);
+                visit(child, &path, depth, out);
+            },
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) { visit(&parsed, prefix, depth, out); }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut paths = Vec::new();
+    visit(value, "", 0, &mut paths);
+    let mut joined = String::new();
+    for path in paths.into_iter().filter(|p| p.len() <= 128).take(60) {
+        let extra = path.len() + (if joined.is_empty() { 0 } else { 1 });
+        if joined.len() + extra > 1400 { break; }
+        if !joined.is_empty() { joined.push(','); }
+        joined.push_str(&path);
+    }
+    if joined.is_empty() { "-".into() } else { joined }
+}
+
+pub fn incoming_key_src(value: &Value, allocation_key: bool, allocation_session: &str, relay: &RelayInfo) -> &'static str {
+    if relay.srtp_key.is_none() { return "none"; }
+    if allocation_key { return "alloc"; }
+    if has_explicit_key(&layers(value)) { return "explicit"; }
+    if srtp_mode(&layers(value)).is_none() && key_from_session(allocation_session).is_some() { "session_alloc" } else { "session_relay" }
+}
+
 pub fn allocation(value:&Value)->Option<RelayInfo> {
     let ls=layers(value);let mut relays=relay_list(&get(&ls,&["servers","serverAddr"]));
     let rtp_val=get(&ls,&["rtpAddress","rtpIP","rtpServer"]);
@@ -179,7 +256,7 @@ pub fn allocation(value:&Value)->Option<RelayInfo> {
     let session=text(&get(&ls,&["sessId","session"]));let token=text(&get(&ls,&["token"]));
     let key=explicit_key(&ls);
     Some(RelayInfo {rtp_address:primary.rtp_address,rtcp_address:primary.rtcp_address,
-        token:if token.is_empty(){session.clone()}else{token},session_id:session,srtp_key:key,backup_relays:relays,
+        token:if token.is_empty(){session.clone()}else{token},session_id:session,srtp_key:key,srtp_auto_plain:false,backup_relays:relays,
         local_session:u32_id(&get(&ls,&["fromId"])),peer_session:u32_id(&get(&ls,&["toId"])),codec:text(&get(&ls,&["codec"]))})
 }
 /// Event relay wins. Each backup retains the event's session/role, never an allocation token.
@@ -213,8 +290,17 @@ pub fn incoming(value:&Value,allocated:&RelayInfo)->RelayInfo {
             if ep.rtp_address!=relay.rtp_address&&!relay.backup_relays.contains(ep){relay.backup_relays.push(ep.clone());}
         }
     }
-    relay.srtp_key=allocated.srtp_key.clone().or_else(||explicit_key(&ls)).or_else(||key_from_session(&relay.session_id));
-    if srtp_mode(&ls) == Some(0) { relay.srtp_key = None; }
+    // Missing mode is not an explicit plain-RTP offer. Preserve the Python
+    // allocation-session key fallback, independently of the selected relay.
+    let mode = srtp_mode(&ls);
+    relay.srtp_key=allocated.srtp_key.clone().or_else(||explicit_key(&ls))
+        .or_else(|| if mode.is_none() {
+            key_from_session(&allocated.session_id).or_else(||key_from_session(&relay.session_id))
+        } else {
+            key_from_session(&relay.session_id)
+        });
+    if mode == Some(0) { relay.srtp_key = None; }
+    relay.srtp_auto_plain = !has_srtp_mode(&ls) && relay.srtp_key.is_some();
     sanitize_backups(&mut relay.backup_relays,&relay.rtp_address);
     relay
 }
@@ -380,6 +466,75 @@ pub fn extend(relay:&RelayInfo,profile:&str,video:bool,early:bool,offer:&Value,a
 mod tests {
     use super::*;
     #[test]
+    fn incoming_crypto_missing_mode_preserves_allocation_key_fallback() {
+        let alloc = allocation(&json!({"rtpAddress":"8.8.8.8:4200",
+            "sessId":"allocation-session-0123456789abcdef"})).unwrap();
+        let base = json!({"rtpAddress":"9.9.9.9:4200",
+            "session":"caller-session-0123456789abcdef"});
+        let secured = incoming(&base, &alloc);
+        assert!(secured.srtp_auto_plain);
+        assert_eq!(secured.srtp_key, key_from_session(&alloc.session_id));
+        assert_ne!(secured.srtp_key, key_from_session(&secured.session_id));
+        for early in [false, true] {
+            let ext: Value = serde_json::from_str(&native_extend(&secured, false, early, &base)).unwrap();
+            assert_eq!(ext["srtpMode"], 1);
+        }
+        for mode in [0, 1] {
+            let mut offer = base.clone();
+            offer["params"] = json!({"zrtcConfig": json!({"callSetting":
+                json!({"srtpMode":mode.to_string()}).to_string()}).to_string()});
+            let relay = incoming(&offer, &alloc);
+            assert_eq!(relay.srtp_key.is_some(), mode == 1);
+            assert!(!relay.srtp_auto_plain);
+            let ext: Value = serde_json::from_str(&native_extend(&relay, false, true, &offer)).unwrap();
+            assert_eq!(ext["srtpMode"], mode);
+        }
+    }
+
+    #[test]
+    fn incoming_without_allocation_keeps_event_session_key_and_probe() {
+        let offer = json!({"rtpAddress":"9.9.9.9:4200",
+            "session":"anonymous-event-session-0123456789abcdef"});
+        let relay = incoming(&offer, &RelayInfo::default());
+        assert_eq!(relay.srtp_key, key_from_session(&relay.session_id));
+        assert!(relay.srtp_auto_plain);
+        assert_eq!(incoming_key_src(&offer, false, "", &relay), "session_relay");
+    }
+
+    #[test]
+    fn offer_shape_masks_dynamic_object_keys_including_encoded_objects() {
+        let offer = json!({"params":{"0901234567":{"session-secret-0123456789":1},
+            "data":r#"{"SensitiveCallerName":{"codec":112}}"#}});
+        let shape = offer_shape(&offer);
+        for secret in ["0901234567", "session-secret-0123456789", "SensitiveCallerName"] {
+            assert!(!shape.contains(secret), "{shape}");
+        }
+        assert!(shape.contains("params._._"));
+        assert!(shape.contains("params.data._.codec"));
+    }
+
+    #[test]
+    fn incoming_offer_shape_and_srtp_decision_source_use_real_anonymized_shape() {
+        let offer = json!({"act":"request","callId":77,"session":"anonymous-event-session-0123456789abcdef",
+            "params":json!({"extendData":json!({"callSetting":{"srtpMode":"1"},
+                "codec":"[{\"name\":\"opus/16000/1\",\"payload\":112}]",
+                "serverResult":[{"rtp":"8.8.8.8:4200","rtt":12}]})}).to_string()});
+        assert_eq!(srtp_mode_source(&offer), "params.extendData.callSetting.srtpMode");
+        let shape = offer_shape(&offer);
+        assert!(shape.split(',').count() <= 60);
+        assert!(shape.contains("params.extendData.callSetting.srtpMode"));
+        assert!(!shape.contains("anonymous-session") && !shape.contains("8.8.8.8"));
+        let alloc = allocation(&json!({"rtpAddress":"8.8.4.4:4200","sessId":"allocation-session-0123456789abcdef"})).unwrap();
+        let chosen = incoming(&offer, &alloc);
+        assert_eq!(incoming_key_src(&offer, false, &alloc.session_id, &chosen), "session_relay");
+        assert!(!chosen.srtp_auto_plain);
+
+        let malformed_mode = json!({"rtpAddress":"9.9.9.9:4200","srtpMode":"invalid"});
+        assert!(!incoming(&malformed_mode, &alloc).srtp_auto_plain);
+        assert_eq!(srtp_mode_source(&malformed_mode), "srtpMode");
+    }
+
+    #[test]
     fn nested_allocation_event_session_ids_keys_and_backup_relays_are_preserved() {
         let token=URL_SAFE_NO_PAD.encode([42u8;115]);
         let data=json!({"data":{"params":{"servers":[{"rtpaddr":"127.0.0.1:4200","rtcpaddr":"127.0.0.1:4201"},{"rtpaddr":"127.0.0.1:4300","rtcpaddr":"127.0.0.1:4301"}],"sessId":token,"fromId":"22","toId":23}}});
@@ -456,6 +611,7 @@ mod tests {
             rtcp_address: "8.8.8.8:4201".into(),
             session_id: "synthetic-session".into(),
             srtp_key: Some(vec![7u8; 30]),
+            srtp_auto_plain: false,
             backup_relays: vec![
                 RelayEndpoint { rtp_address: "8.8.4.4:4200".into(), rtcp_address: "8.8.4.4:4201".into() },
                 RelayEndpoint { rtp_address: "1.1.1.1:4200".into(), rtcp_address: "1.1.1.1:4201".into() },

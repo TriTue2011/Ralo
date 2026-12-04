@@ -1375,6 +1375,11 @@ impl CallService {
     }
 
     pub async fn answer_with(self: &Arc<Self>, requested: Option<u32>,body:&Value) -> Result<Value, CallServiceError> {
+        // Native answerVoiceCall also carries a rejection (11303 status=3).
+        // Dispatch before allocation/media/answer so declining cannot accept.
+        if body["status"].as_i64().or_else(||body["status"].as_str()?.parse().ok()) == Some(3) {
+            return self.reject(requested).await;
+        }
         self.ensure_pc_session_traced("answer_request")?;
         let resolved_id = requested.or_else(|| {
             self.store.active()
@@ -1533,7 +1538,9 @@ impl CallService {
         let mut allocated=super::relay::allocation(&allocation).unwrap_or_default();
         let alloc_had_explicit_key = allocated.srtp_key.is_some();
         // Negotiate the key once, independently of which relay variant starts.
-        allocated.srtp_key=super::relay::incoming(&raw,&allocated).srtp_key;
+        let allocated_incoming = super::relay::incoming(&raw,&allocated);
+        allocated.srtp_key=allocated_incoming.srtp_key;
+        allocated.srtp_auto_plain=allocated_incoming.srtp_auto_plain;
         allocated.codec = negotiated_codec.clone();
         let event_relay=if has_event_relay {
             let mut ev = super::relay::incoming(&raw,&allocated);
@@ -1552,6 +1559,7 @@ impl CallService {
         // P0-4: offer srtpMode=0 thi chan ep khoa (worker va answer cung 0).
         let forced_key=forced_srtp_key(&force, ev_srtp_mode == Some(0), &offer.session_id, &allocated.session_id);
         if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
+        relay.srtp_auto_plain = !super::relay::has_srtp_mode(&raw_ls) && relay.srtp_key.is_some();
         let mut role=if has_event_relay&&relay.session_id==offer.session_id{CallRole::Callee}else{CallRole::Caller};
         let ev_local = field(&raw_ls, &["uidTo"]).and_then(|v| super::relay::u32_id(&v));
         let ev_peer = field(&raw_ls, &["uidFrom"]).and_then(|v| super::relay::u32_id(&v));
@@ -1589,6 +1597,19 @@ impl CallService {
         } else {
             "none"
         };
+        let decision_key_src = if let Some(forced) = &forced_key {
+            if forced.is_none() { "none" }
+            else if force == "alloc" { "session_alloc" }
+            else { "session_relay" }
+        } else {
+            super::relay::incoming_key_src(&raw, alloc_had_explicit_key, &allocated.session_id, &relay)
+        };
+        let decision_mode = match ev_srtp_mode { Some(0) => "0", Some(_) => "1", None => "none" };
+        self.trace.note(call_id, "srtp_decision", &format!(
+            "mode={decision_mode} mode_src={} key_src={decision_key_src}",
+            super::relay::srtp_mode_source(&raw),
+        ));
+        self.trace.note(call_id, "offer_shape", &format!("keys={}", super::relay::offer_shape(&raw)));
         let srtp_mode_str = ev_srtp_mode.map_or_else(|| "-".into(), |m| m.to_string());
         self.trace.note(
             call_id,
@@ -1711,7 +1732,9 @@ impl CallService {
                             return Err(err);
                         }
                         if let Some(mut next_alloc) = super::relay::allocation(&allocation) {
-                            next_alloc.srtp_key = super::relay::incoming(&raw, &next_alloc).srtp_key;
+                            let next_incoming = super::relay::incoming(&raw, &next_alloc);
+                            next_alloc.srtp_key = next_incoming.srtp_key;
+                            next_alloc.srtp_auto_plain = next_incoming.srtp_auto_plain;
                             next_alloc.codec = negotiated_codec.clone();
                             allocated = next_alloc;
                         }
@@ -1733,6 +1756,7 @@ impl CallService {
                     if let Some(key) = &forced_key {
                         relay.srtp_key = if force == "alloc" { super::relay::key_from_session(&allocated.session_id) } else { key.clone() };
                     }
+                    relay.srtp_auto_plain = !super::relay::has_srtp_mode(&raw_ls) && relay.srtp_key.is_some();
                     self.trace.note(
                         call_id,
                         "fallback",
@@ -1837,6 +1861,7 @@ impl CallService {
                     *relay=fallback;
                     relay.codec = negotiated_codec.clone();
                     if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
+                    relay.srtp_auto_plain = !super::relay::has_srtp_mode(&raw_ls) && relay.srtp_key.is_some();
                     self.trace.note(call_id, "fallback", &format!("available=true next_role={} next_rtp={}", role_str(*role), trace::safe_relay_addr(&relay.rtp_address)));
                     if let Err(error2)=self.start_media(call_id,relay,*role,hold) {
                         let diag2 = self.build_relay_diag(call_id, relay, *role, Some(error2.error()));
@@ -2494,6 +2519,9 @@ impl CallService {
                             &format!("mode={mode} on={on} nguoi_xem={viewers} reason={reason}"),
                         );
                     }
+                    MediaEvent::SrtpAuto { result, packets } => {
+                        service.trace.note(call_id, "srtp_auto", &format!("result={result} packets={packets}"));
+                    }
                 }
             }
         });
@@ -2835,10 +2863,15 @@ fn safe_key_list(v: &Value) -> String {
     let mut keys: Vec<String> = obj
         .keys()
         .map(|k| {
-            k.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                .take(24)
-                .collect::<String>()
+            if k.len() <= 96
+                && k.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
+                })
+            {
+                trace::safe_offer_path(k)
+            } else {
+                "_".into()
+            }
         })
         .filter(|k| !k.is_empty())
         .collect();
@@ -2937,6 +2970,61 @@ mod tests {
         let hooks=Webhooks::open(&root.0,&json!({}));
         let service=CallService::new(chat,hooks,Arc::new(EventHub::default()),None,&root.0);
         (service,wire,root,server)
+    }
+
+    #[tokio::test]
+    async fn answer_status_three_is_reject_not_accept() {
+        let (service, wire, _root, _server) = service().await;
+        service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip",
+            "data":json!({"act":"request","callId":79,"callerId":"fake-peer",
+                "session":"synthetic-session","codec":CODEC}).to_string()}}]}));
+        service.answer_with(Some(79), &json!({"status":3})).await.unwrap();
+        assert_eq!(service.store.find(79).unwrap().detail, "user_rejected");
+        let signals = wire.requests.lock().unwrap().clone();
+        let answers: Vec<_> = signals.iter().filter(|(p,_,_,_)|p.ends_with("answer")).collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].1["status"], 3);
+        assert!(!signals.iter().any(|(p,_,_,_)|p.ends_with("requestcall")));
+    }
+
+    #[tokio::test]
+    async fn standby_then_reject_keeps_ringing_and_sends_only_rejection() {
+        let (service, wire, _root, _server) = service().await;
+        service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip",
+            "data":json!({"act":"request","callId":78,"callerId":"fake-peer",
+                "session":"synthetic-session","codec":CODEC}).to_string()}}]}));
+        service.control_media(78, "standby", "both", json!({})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(3100)).await;
+        assert_eq!(service.store.find(78).unwrap().status, "incoming");
+        assert!(!wire.requests.lock().unwrap().iter().any(|(p,_,_,_)|p.ends_with("answer")));
+        service.answer_with(Some(78), &json!({"status":"3"})).await.unwrap();
+        let signals = wire.requests.lock().unwrap().clone();
+        let answers: Vec<_> = signals.iter().filter(|(p,_,_,_)|p.ends_with("answer")).collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].1["status"], 3);
+        assert!(!signals.iter().any(|(p,_,_,_)|p.ends_with("endcall")));
+        assert_eq!(service.store.find(78).unwrap().detail, "user_rejected");
+    }
+
+    #[tokio::test]
+    async fn incoming_trace_masks_dynamic_root_and_extend_data_keys() {
+        let (service, _wire, root, _server) = service().await;
+        let data = json!({"act":"request","callId":804,"callerId":"fake-peer",
+            "session":"synthetic-session","codec":CODEC,"0901234567":"root-secret",
+            "extendData":{"0901234567":"nested-secret"}});
+        service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip",
+            "data":data.to_string()}}]}));
+        let log = std::fs::read_to_string(root.0.join("calltrace/804.log")).unwrap();
+        assert!(log.contains("stage=incoming_request"), "{log}");
+        assert!(
+            log.contains("raw_keys=_,act,callId,callerId,codec,extendData,session"),
+            "{log}"
+        );
+        assert!(log.contains("ext_keys=_"), "{log}");
+        for secret in ["0901234567", "root-secret", "nested-secret"] {
+            assert!(!log.contains(secret), "leaked `{secret}` in {log}");
+        }
+        service.shutdown();
     }
 
     #[test]

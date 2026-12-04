@@ -19,7 +19,7 @@ pub const GENERAL_ID: &str = "_chung";
 const MAX_BYTES: usize = 6 * 1024 * 1024;
 const KEEP_GOOD: usize = 3;
 const KEEP_BAD: usize = 30;
-const MAX_DETAIL_CHARS: usize = 768;
+const MAX_DETAIL_CHARS: usize = 1536;
 /// Tổng dung lượng tối đa của các nhật ký cuộc gọi (không tính cuộc đang diễn ra): ngoài trần số tệp (KEEP_*) còn có trần byte.
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Nhật ký cuộc gọi quá tuổi này bị xóa (trừ cuộc đang diễn ra).
@@ -444,6 +444,9 @@ fn safe_stage(stage: &str) -> &'static str {
         "answer_payload" => "answer_payload",
         "codec_negotiated" => "codec_negotiated",
         "crypto_mode" => "crypto_mode",
+        "srtp_decision" => "srtp_decision",
+        "offer_shape" => "offer_shape",
+        "srtp_auto" => "srtp_auto",
         "relay_registration" => "relay_registration",
         "media_start" => "media_start",
         "relay_selected" => "relay_selected",
@@ -680,6 +683,32 @@ fn sanitize_bare_value(tok: &str) -> String {
     tok.to_owned()
 }
 
+// Only protocol field names may appear in diagnostic paths. Arbitrary object
+// keys can contain phone numbers, caller names or session/key material.
+pub(super) fn safe_offer_key(key: &str) -> &str {
+    match key {
+        "act" | "act_type" | "callId" | "callType" | "callerId" | "callerName"
+        | "uidTo" | "uidFrom" | "uidN" | "fromId" | "toId" | "params" | "data" | "ts"
+        | "zrtc_config" | "zrtcConfig" | "extendData" | "callSetting" | "content"
+        | "session" | "sessId" | "token" | "codec" | "name" | "payload" | "frmPtime"
+        | "dynamicFptime" | "srtpMode" | "srtpKey" | "srtp_key" | "masterKey"
+        | "encKey" | "enc" | "srtp" | "encryption" | "key" | "serverResult" | "rtt"
+        | "rtp" | "rtcp" | "rtpAddress" | "rtcpAddress" | "rtpIP" | "rtcpIP"
+        | "servers" | "serverAddr" | "rtpaddr" | "rtcpaddr" | "rtpIPv6" | "rtcpIPv6"
+        | "status" | "maxFT" | "platform" | "packetMode" | "gccMode" | "gccAudio" | "gccSVLR" | "spTcp"
+        | "tpType" | "negoVidQual" | "supportCallBusy" | "video" | "audio" | "p2p"
+        | "extraInfo" | "type" | "id" | "newZrtc" | "numServers" | "recv" => key,
+        _ => "_",
+    }
+}
+
+pub(super) fn safe_offer_path(path: &str) -> String {
+    path.split('.').map(|part| {
+        let key = part.trim_end_matches("[]");
+        format!("{}{}", safe_offer_key(key), &part[key.len()..])
+    }).collect::<Vec<_>>().join(".")
+}
+
 pub fn sanitize_detail(detail: &str) -> String {
     let normalized: String = detail
         .chars()
@@ -758,6 +787,7 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "rtcp_tx"
                     | "video_rx"
                     | "video_bad"
+                    | "packets"
                     | "alt_join_tx"
                     | "relay_selected_idx"
                     | "selected_idx"
@@ -812,12 +842,49 @@ pub fn sanitize_detail(detail: &str) -> String {
                         && v.len() <= if low == "extend_keys" { 512 } else { 120 }
                         && v.split(',').all(|part| {
                             !part.is_empty()
-                                && part.len() <= 24
-                                && part
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                                && part.len() <= 128
+                                && part.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric()
+                                        || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
+                                })
+                        }));
+                out.push(format!("{k}={}", if valid {
+                    if v == "-" { v.to_owned() } else {
+                        v.split(',').map(safe_offer_path).collect::<Vec<_>>().join(",")
+                    }
+                } else { "<an>".into() }));
+            } else if low == "mode_src" {
+                let valid = v == "-"
+                    || (!v.is_empty()
+                        && v.len() <= 128
+                        && v.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
                         }));
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "mode" {
+                out.push(format!("{k}={}", if matches!(v, "0" | "1" | "none" | "on" | "off" | "passthrough" | "transcode") { v } else { "<an>" }));
+            } else if low == "key_src" {
+                let valid = matches!(v, "alloc" | "explicit" | "session_alloc" | "session_relay"
+                    | "none" | "session" | "forced" | "srtp_off" | "alloc_key" | "event_key");
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "keys" {
+                let valid = v == "-"
+                    || (!v.is_empty()
+                        && v.len() <= 1400
+                        && v.split(',').take(61).count() <= 60
+                        && v.split(',').all(|part| {
+                            !part.is_empty()
+                                && part.len() <= 128
+                                && part.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric()
+                                        || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
+                                })
+                        }));
+                out.push(format!("{k}={}", if valid {
+                    if v == "-" { v.to_owned() } else {
+                        v.split(',').map(safe_offer_path).collect::<Vec<_>>().join(",")
+                    }
+                } else { "<an>".into() }));
             } else if low == "sid8" {
                 // Hash rut gon cua session (8 hex) — du de doi chieu, khong phai session that.
                 let valid = v.len() == 8 && v.bytes().all(|b| b.is_ascii_hexdigit());
@@ -888,7 +955,7 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "srtp_fail_reason"
                     | "srtp_fail_tag32"
                     | "srtp_fail_plain_opus"
-                    | "key_src"
+                    | "result"
                     | "has_session"
                     | "has_token"
                     | "has_relay"
@@ -935,7 +1002,6 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "act"
                     | "rule"
                     | "profile"
-                    | "mode"
                     | "kind"
                     | "layer"
                     | "next_role"
@@ -1573,6 +1639,8 @@ mod tests {
         ] {
             assert!(body.contains(expected), "missing `{expected}` in:\n{body}");
         }
+        trace.note(803, "video_source", "mode=transcode");
+        assert!(trace.read("803").unwrap().contains("stage=video_source mode=transcode"));
         for secret in ["rtsp://", "user:pass", "10.0.0.1", "/cam"] {
             assert!(!body.contains(secret), "leaked `{secret}` in:\n{body}");
         }
@@ -1656,5 +1724,69 @@ mod tests {
         assert!(sanitized.contains(diag), "missing `{diag}` in `{sanitized}`");
         assert!(sanitized.contains("srtpKey=<an>"), "missing `srtpKey=<an>` in `{sanitized}`");
         assert!(!sanitized.contains("FAKE_SECRET"), "leaked secret in `{sanitized}`");
+    }
+
+    #[test]
+    fn srtp_decision_offer_shape_and_srtp_auto_stages_and_fields_survive_sanitize() {
+        for stage in ["srtp_decision", "offer_shape", "srtp_auto"] {
+            assert_eq!(safe_stage(stage), stage);
+        }
+
+        let decision = "mode=none mode_src=params.zrtcConfig.callSetting.srtpMode key_src=session_alloc";
+        assert_eq!(sanitize_detail(decision), decision);
+        for val in ["0", "1", "none", "on", "off"] {
+            assert_eq!(sanitize_detail(&format!("mode={val}")), format!("mode={val}"));
+        }
+        for val in ["alloc", "explicit", "session_alloc", "session_relay", "none", "session", "forced", "srtp_off", "alloc_key", "event_key"] {
+            assert_eq!(sanitize_detail(&format!("key_src={val}")), format!("key_src={val}"));
+        }
+        assert_eq!(sanitize_detail("mode=alloc key_src=0"), "mode=<an> key_src=<an>");
+        assert_eq!(sanitize_detail("keys=params.0901234567,params.session-secret-0123456789.codec"),
+            "keys=params._,params._.codec");
+        assert_eq!(sanitize_detail("raw_keys=act,0901234567 ext_keys=extendData,params.0901234567"),
+            "raw_keys=act,_ ext_keys=extendData,params._");
+
+        let shape = "keys=act,callId,params,params.extendData,params.extendData.serverResult[].rtp";
+        assert_eq!(sanitize_detail(shape), shape);
+
+        let auto = "result=plain packets=10";
+        assert_eq!(sanitize_detail(auto), auto);
+
+        let masked = sanitize_detail(
+            "mode=none mode_src=params.zrtcConfig.callSetting.srtpMode key_src=session_alloc \
+             srtpKey=FAKE_SRTP_SECRET_1234 session=super-secret-session-value-12345 \
+             keys=bad/secret mode_src=bad/source result=srtp packets=10",
+        );
+        for expected in [
+            "mode=none",
+            "mode_src=params.zrtcConfig.callSetting.srtpMode",
+            "key_src=session_alloc",
+            "srtpKey=<an>",
+            "session=<an>",
+            "keys=<an>",
+            "mode_src=<an>",
+            "result=srtp",
+            "packets=10",
+        ] {
+            assert!(masked.contains(expected), "missing `{expected}` in `{masked}`");
+        }
+        for secret in ["FAKE_SRTP_SECRET_1234", "super-secret-session-value-12345", "bad/secret", "bad/source"] {
+            assert!(!masked.contains(secret), "leaked `{secret}` in `{masked}`");
+        }
+
+        let long_paths: Vec<String> = (0..60).map(|i| format!("params.data.codec{}", "[]".repeat(i % 2))).collect();
+        let long_keys = format!("keys={}", long_paths.join(","));
+        assert!(long_keys.len() > 768 && long_keys.len() <= 1536);
+        assert_eq!(sanitize_detail(&long_keys), long_keys);
+
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 8192);
+        trace.note(901, "srtp_decision", decision);
+        trace.note(901, "offer_shape", shape);
+        trace.note(901, "srtp_auto", auto);
+        let body = trace.read("901").unwrap();
+        assert!(body.contains(&format!("stage=srtp_decision {decision}")), "{body}");
+        assert!(body.contains(&format!("stage=offer_shape {shape}")), "{body}");
+        assert!(body.contains(&format!("stage=srtp_auto {auto}")), "{body}");
     }
 }

@@ -33,6 +33,37 @@ fn incoming_init_count(relays:usize,init_all_relays:bool,caller:bool,incoming_in
     if init_all_relays || caller { relays } else { (1+incoming_init_backups).min(relays) }
 }
 
+#[derive(Default)]
+struct SrtpAutoProbe { enabled: bool, authenticated: bool, committed_plain: bool, ssrc: Option<u32>, packets: u8 }
+impl SrtpAutoProbe {
+    fn new(enabled: bool) -> Self { Self { enabled, ..Self::default() } }
+    fn pending(&self) -> bool { self.enabled && !self.authenticated && !self.committed_plain }
+    fn authenticated(&mut self) {
+        if !self.committed_plain { self.authenticated = true; }
+        self.ssrc = None;
+        self.packets = 0;
+    }
+    fn observe_plain(&mut self, eligible: bool, ssrc: u32) -> bool {
+        if !self.enabled || self.authenticated || self.committed_plain { return self.committed_plain; }
+        if !eligible { self.ssrc = None; self.packets = 0; return false; }
+        if self.ssrc == Some(ssrc) { self.packets = self.packets.saturating_add(1); }
+        else { self.ssrc = Some(ssrc); self.packets = 1; }
+        if self.packets >= 10 { self.committed_plain = true; return true; }
+        false
+    }
+}
+
+fn opus_payload_type(codec: &str) -> Option<u8> {
+    let value: serde_json::Value = serde_json::from_str(codec).ok()?;
+    let entries = value.as_array()?;
+    let entry = entries.iter().find(|entry| entry["name"].as_str().is_some_and(|name| name.starts_with("opus/")))?;
+    entry.get("payload")?.as_u64().and_then(|pt| u8::try_from(pt).ok()).filter(|pt| *pt < 128)
+}
+
+fn accepts_audio_pt(role: CallRole, pt: u8) -> bool {
+    pt == 112 || (pt == 113 && role == CallRole::Callee)
+}
+
 impl UdpConfig {
     fn allow_source_loopback(&self)->bool {self.allow_loopback}
     fn allow_relay_loopback(&self)->bool {#[cfg(test)] {self.allow_loopback || self.allow_loopback_relays} #[cfg(not(test))] {false}}
@@ -329,6 +360,7 @@ impl MediaTransport for UdpMedia {
             shared:shared.clone(),events,pcm:pcm_rx,encoder,decoder,seq:u16::from_be_bytes([random[24],random[25]]),timestamp:u32::from_be_bytes(random[26..30].try_into().unwrap()),
             selected:0,first:false,media_seen:false,valid_audio:false,plain:false,tw:0,alt_probed:false,first_packet:false,agc:audio::MicAgc::new(self.config.mic_agc_max_db),p2p:p2p::Bind::default(),twcc:twcc::Recorder::default(),rtp_clock:Instant::now(),
             rx_audio:wire::RxStats::new(16000),jitter:wire::JitterBuffer::new(8),last_sr_mid:0,last_sr_at:None,highest_rx_seq:0,
+            srtp_auto:SrtpAutoProbe::new(relay.srtp_auto_plain),auto_audio_pt:if relay.srtp_auto_plain {opus_payload_type(&relay.codec)} else {None},
             video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,last_video_source_reported:None,last_video_stats_at:None,video_rx_report:None};
         let handle=thread::Builder::new().name("zrs-media".into()).spawn(move||worker.run()).map_err(|err|{
             self.record_failed_start(id,&families,Some(local_socket.to_string()),Some(clean_io_error(&err)));
@@ -616,6 +648,7 @@ struct Worker {
     video_pacer:Option<PendingVideoFrame>,last_video_source_reported:Option<(u64, VideoSourceInfo)>,last_video_stats_at:Option<Instant>,video_rx_report:Option<(Instant,u64)>,
     p2p:p2p::Bind,twcc:twcc::Recorder,rtp_clock:Instant,
     rx_audio:wire::RxStats,jitter:wire::JitterBuffer<Vec<i16>>,last_sr_mid:u32,last_sr_at:Option<Instant>,highest_rx_seq:u16,
+    srtp_auto:SrtpAutoProbe,auto_audio_pt:Option<u8>,
 }
 impl Worker {
     fn send(&self,p:&[u8],addr:SocketAddr)->bool {
@@ -830,35 +863,40 @@ impl Worker {
     }
     fn receive_audio(&mut self,rtp:&[u8],relay:Option<usize>,direct:Option<SocketAddr>) {
         // Reject our reflected SSRC before touching replay/ROC state.
-        if rtp.len()<12 {return;}
+        if rtp.len()<12 {if relay==Some(self.selected){self.srtp_auto.observe_plain(false,0);}return;}
         if relay.is_some_and(|i|!self.relay_media_allowed(i))
             || direct.is_some_and(|addr|self.crypto_rx.is_none()||self.p2p.selected.is_some_and(|(selected,_)|selected!=addr)){return;}
         let raw_ssrc=u32::from_be_bytes(rtp[8..12].try_into().unwrap());
         if !self.peer(raw_ssrc) || self.audio_peer_ssrc.is_some_and(|s|s!=raw_ssrc) {
+            if relay==Some(self.selected){self.srtp_auto.observe_plain(false,raw_ssrc);}
             if raw_ssrc!=self.own {
                 let mut stats=self.shared.stats.lock().unwrap();
                 stats.ssrc_mismatch=stats.ssrc_mismatch.saturating_add(1);
             }
             return;
         }
-        let plain = if let Some(crypto) = &mut self.crypto_rx {
-            let out = crypto.unprotect(rtp);
-            if out.is_none() {
-                let need_diag = self.shared.stats.lock().unwrap().srtp_fail_reason.is_none();
-                if need_diag {
-                    let reason = crypto.diagnose_fail(rtp).as_str();
+        let mut plain = if let Some(crypto) = &mut self.crypto_rx { crypto.unprotect(rtp) } else { Some(rtp.to_vec()) };
+        if plain.is_some() {
+            self.srtp_auto.authenticated();
+        } else if self.crypto_rx.is_some() {
+            let need_diag = self.shared.stats.lock().unwrap().srtp_fail_reason.is_none();
+            let pending_auto = self.srtp_auto.pending();
+            let fail_reason = if need_diag || pending_auto {
+                self.crypto_rx.as_mut().map(|crypto| crypto.diagnose_fail(rtp).as_str()).unwrap_or("unknown")
+            } else { "unknown" };
+            let payload = wire::rtp_payload(rtp);
+            let plain_opus = (need_diag || pending_auto) && payload.is_some_and(|pl| {
+                let mut probe = [0i16; 1920];
+                opus::Decoder::new(16000, opus::Channels::Mono)
+                    .ok().and_then(|mut dec| dec.decode(pl, &mut probe, false).ok()).is_some_and(|n| n > 0)
+            });
+            if need_diag {
+                if let Some(crypto) = &mut self.crypto_rx {
                     let tag32 = crypto.matches_tag_len(rtp, 4);
                     let hdr = wire::rtp_header(rtp).unwrap_or(0);
-                    let plain_opus = wire::rtp_payload(rtp).is_some_and(|pl| {
-                        let mut probe = [0i16; 1920];
-                        opus::Decoder::new(16000, opus::Channels::Mono)
-                            .ok()
-                            .and_then(|mut dec| dec.decode(pl, &mut probe, false).ok())
-                            .is_some_and(|n| n > 0)
-                    });
                     let mut stats = self.shared.stats.lock().unwrap();
                     if stats.srtp_fail_reason.is_none() {
-                        stats.srtp_fail_reason = Some(reason);
+                        stats.srtp_fail_reason = Some(fail_reason);
                         stats.srtp_fail_len = u16::try_from(rtp.len()).unwrap_or(u16::MAX);
                         stats.srtp_fail_b0 = rtp[0];
                         stats.srtp_fail_pt = rtp[1] & 127;
@@ -868,10 +906,22 @@ impl Worker {
                     }
                 }
             }
-            out
-        } else {
-            Some(rtp.to_vec())
-        };
+            let candidate = pending_auto
+                && relay == Some(self.selected)
+                && self.auto_audio_pt.is_some()
+                && accepts_audio_pt(self.role, rtp[1] & 127)
+                && fail_reason == "tag"
+                && plain_opus;
+            if self.srtp_auto.observe_plain(candidate, raw_ssrc) {
+                self.crypto_rx = None;
+                self.crypto_tx = None;
+                self.video_crypto = None;
+                self.video_tx_crypto = None;
+                self.shared.state.lock().unwrap().srtp_wired = false;
+                let _ = self.events.send(MediaEvent::SrtpAuto { result: "plain", packets: 10 });
+                plain = Some(rtp.to_vec());
+            }
+        }
         let Some(plain)=plain else {
             let mut stats=self.shared.stats.lock().unwrap();
             stats.dropped=stats.dropped.saturating_add(1);
@@ -880,7 +930,7 @@ impl Worker {
         };
         let Some(payload)=wire::rtp_payload(&plain)else{self.shared.stats.lock().unwrap().dropped+=1;return;};
         let pt=plain[1]&127;let peer=u32::from_be_bytes(plain[8..12].try_into().unwrap());
-        if !self.peer(peer) || self.audio_peer_ssrc.is_some_and(|s|s!=peer) || !(pt==112 || pt==113 && self.role==CallRole::Callee) {self.shared.stats.lock().unwrap().dropped+=1;return;}
+        if !self.peer(peer) || self.audio_peer_ssrc.is_some_and(|s|s!=peer) || !accepts_audio_pt(self.role, pt) {self.shared.stats.lock().unwrap().dropped+=1;return;}
         let mut decoded=[0i16;1920];let n=match self.decoder.decode(payload,&mut decoded,false){Ok(n) if n>0=>n,_=>{self.shared.stats.lock().unwrap().dropped+=1;return;}};
         if let Some(i)=relay {self.follow(i);if i!=self.selected{return;}}
         if let Some(addr)=direct {self.p2p.selected=Some((addr,Instant::now()));self.shared.stats.lock().unwrap().p2p_rx+=1;}
@@ -932,7 +982,11 @@ impl Worker {
         if p.len()<14{return;}
         let raw_ssrc=u32::from_be_bytes(p[9..13].try_into().unwrap());
         if raw_ssrc==0||raw_ssrc==self.own||!self.video_relay_allowed(i){return;}
-        let plain=if let Some(crypto)=&mut self.video_crypto{crypto.unprotect(&p[1..])}else{Some(p[1..].to_vec())};
+        let plain=if let Some(crypto)=&mut self.video_crypto{
+            let plain = crypto.unprotect(&p[1..]);
+            if plain.is_some() { self.srtp_auto.authenticated(); }
+            plain
+        }else{Some(p[1..].to_vec())};
         let Some(plain)=plain else{self.note_video_bad();return;};
         if !matches!(plain[1]&127,97|98|121){self.note_video_bad();return;}
         let Some(payload)=wire::rtp_payload(&plain)else{

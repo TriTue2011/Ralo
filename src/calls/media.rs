@@ -8,6 +8,7 @@ pub struct RelayInfo {
     pub rtcp_address: String,
     pub session_id: String,
     pub srtp_key: Option<Vec<u8>>,
+    pub srtp_auto_plain: bool,
     pub backup_relays: Vec<RelayEndpoint>,
     /// Server-issued uint32 media IDs, never derived from account/thread IDs.
     pub local_session: Option<u32>,
@@ -70,6 +71,7 @@ pub enum MediaEvent {
         decoded: u64, decode_fps_milli: u32, decode_errors: u64,
     },
     VideoDecode { on: bool, viewers: usize, reason: &'static str },
+    SrtpAuto { result: &'static str, packets: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +208,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let relay = RelayInfo { rtp_address: "127.0.0.1:4200".into(), rtcp_address: "127.0.0.1:4201".into(),
             session_id: "synthetic-session".into(), srtp_key: Some(vec![4, 5]),
+            srtp_auto_plain: false,
             backup_relays: vec![RelayEndpoint { rtp_address: "127.0.0.1:4300".into(), rtcp_address: "127.0.0.1:4301".into() }], ..RelayInfo::default() };
         let options = MediaOptions { enabled: false, hold_media: true, init_all_relays: false };
         transport.start(44, &relay, CallRole::Callee, options, tx).unwrap();
