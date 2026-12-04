@@ -1787,7 +1787,7 @@ mod tests {
             inner: io::Cursor::new(&payload_a),
             bytes_read: count_a.clone(),
         })
-        .unwrap_err();
+        .err().expect("phải trả lỗi");   // State không có Debug nên không dùng unwrap_err
         assert_eq!(err_a.kind(), io::ErrorKind::InvalidData);
         assert!(count_a.load(Ordering::Relaxed) < 1024 * 1024);
 
@@ -1803,7 +1803,7 @@ mod tests {
             inner: io::Cursor::new(&raw_snap),
             bytes_read: count_b.clone(),
         })
-        .unwrap_err();
+        .err().expect("phải trả lỗi");   // State không có Debug nên không dùng unwrap_err
         assert_eq!(err_b.kind(), io::ErrorKind::InvalidData);
         assert!(count_b.load(Ordering::Relaxed) < 1024 * 1024);
 
@@ -1824,7 +1824,7 @@ mod tests {
             inner: io::Cursor::new(&payload_c),
             bytes_read: count_c.clone(),
         })
-        .unwrap_err();
+        .err().expect("phải trả lỗi");   // State không có Debug nên không dùng unwrap_err
         assert_eq!(err_c.kind(), io::ErrorKind::InvalidData);
         assert!(count_c.load(Ordering::Relaxed) < 1024 * 1024);
 
