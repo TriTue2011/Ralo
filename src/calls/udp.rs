@@ -355,12 +355,14 @@ impl MediaTransport for UdpMedia {
             video_feedback:Default::default(),
             video_source_info:Arc::new(Mutex::new(None)),
             mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(None),pictures,video_token,keyframe:AtomicBool::new(false),ffmpeg_missing:AtomicBool::new(false)});
+        let crypto_rx = relay.srtp_key.as_deref().and_then(Srtp::new);
+        let probe_srtp = relay.srtp_auto_plain && crypto_rx.is_some();
         let worker=Worker {socket,relays,call:id,own:relay.local_session.unwrap(),peer:relay.peer_session,audio_peer_ssrc:None,role,options,config:self.config.clone(),
-            token:relay.token.clone(),crypto_tx:relay.srtp_key.as_deref().and_then(Srtp::new),crypto_rx:relay.srtp_key.as_deref().and_then(Srtp::new),
+            token:relay.token.clone(),crypto_tx:relay.srtp_key.as_deref().and_then(Srtp::new),crypto_rx,
             shared:shared.clone(),events,pcm:pcm_rx,encoder,decoder,seq:u16::from_be_bytes([random[24],random[25]]),timestamp:u32::from_be_bytes(random[26..30].try_into().unwrap()),
             selected:0,first:false,media_seen:false,valid_audio:false,plain:false,tw:0,alt_probed:false,first_packet:false,agc:audio::MicAgc::new(self.config.mic_agc_max_db),p2p:p2p::Bind::default(),twcc:twcc::Recorder::default(),rtp_clock:Instant::now(),
             rx_audio:wire::RxStats::new(16000),jitter:wire::JitterBuffer::new(8),last_sr_mid:0,last_sr_at:None,highest_rx_seq:0,
-            srtp_auto:SrtpAutoProbe::new(relay.srtp_auto_plain),auto_audio_pt:if relay.srtp_auto_plain {opus_payload_type(&relay.codec)} else {None},
+            srtp_auto:SrtpAutoProbe::new(probe_srtp),auto_audio_pt:if probe_srtp {opus_payload_type(&relay.codec)} else {None},
             video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,last_video_source_reported:None,last_video_stats_at:None,video_rx_report:None};
         let handle=thread::Builder::new().name("zrs-media".into()).spawn(move||worker.run()).map_err(|err|{
             self.record_failed_start(id,&families,Some(local_socket.to_string()),Some(clean_io_error(&err)));

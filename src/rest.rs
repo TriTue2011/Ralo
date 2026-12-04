@@ -71,7 +71,7 @@ pub fn router(config: Config) -> Router {
 }
 
 #[cfg(test)]
-fn router_with_endpoints(config: Config, endpoints: ZaloEndpoints) -> Router {
+pub(crate) fn router_with_endpoints(config: Config, endpoints: ZaloEndpoints) -> Router {
     router_with_call_transport(config,endpoints,None)
 }
 
@@ -384,6 +384,8 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         let categories = app.zalo.business_categories();
         if !categories.is_empty() {
             body["business_categories"] = json!(categories);
+        } else if let Some(receive) = app.zalo.receive() {
+            receive.request_business_categories();
         }
     }
     let s2m = app.zalo.send2me_id();
@@ -453,7 +455,7 @@ async fn zalo_stub(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{body::Body, http::Request as HttpRequest};
     use futures_util::StreamExt;
@@ -463,7 +465,7 @@ mod tests {
         let root = crate::test_support::Fixture::new();
         (router(root.config(&[]).unwrap()), root)
     }
-    pub(super) async fn send(app: &Router, method: &str, path: &str, cookie: &str, body: impl Into<Body>) -> (u16, HeaderMap, Value) {
+    pub(crate) async fn send(app: &Router, method: &str, path: &str, cookie: &str, body: impl Into<Body>) -> (u16, HeaderMap, Value) {
         let mut request = HttpRequest::builder().method(method).uri(path).header(header::COOKIE, cookie).body(body.into()).unwrap();
         request.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
         let response = app.clone().oneshot(request).await.unwrap();
@@ -472,7 +474,7 @@ mod tests {
         let raw = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (code, headers, if raw.is_empty() { Value::Null } else { serde_json::from_slice(&raw).unwrap() })
     }
-    pub(super) async fn login_ok(app: &Router) -> String {
+    pub(crate) async fn login_ok(app: &Router) -> String {
         let (code, headers, body) = send(app, "POST", "/api/app/login", "", r#"{"username":"nguoi-thu","password":"mat-khau-gia-de-thu"}"#).await;
         assert_eq!(code, 200);
         assert_eq!(body, json!({"ok":true,"username":"nguoi-thu"}));

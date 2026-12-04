@@ -208,7 +208,12 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
             Err(resp) => return resp,
         }
     };
-    mjpeg_response(rx)
+    if token.is_empty() {
+        mjpeg_response(rx)
+    } else {
+        // Trả slot của luồng dùng token khi nguồn không còn phát ảnh.
+        mjpeg_response_with(rx, false, Some(crate::calls::video::FRESH))
+    }
 }
 
 pub(super) async fn self_view(State(app): State<Arc<App>>, request: Request) -> Response {

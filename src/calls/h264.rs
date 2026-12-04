@@ -63,20 +63,22 @@ impl Receiver {
     }
     fn consume(&mut self,p:Packet,now:Instant)->Option<Frame> {
         let gap=self.last.is_some_and(|last|p.seq!=last.wrapping_add(1));
+        let annex_b = p.payload.starts_with(&[0, 0, 1]) || p.payload.starts_with(&[0, 0, 0, 1]);
         if self.last.is_some_and(|last|last>p.seq&&last-p.seq>0x8000){self.highest=self.highest.wrapping_add(0x10000);}
         self.highest=(self.highest&0xffff0000)|u32::from(p.seq);self.last=Some(p.seq);
         if gap {self.need_key=true;if self.timestamp==Some(p.ts){self.broken=true;self.fu=None;}}
         if self.timestamp!=Some(p.ts) {
             if self.timestamp.is_some(){self.dropped+=1;self.damaged+=1;self.need_key=true;}
             self.reset();self.timestamp=Some(p.ts);self.started=now;
-            // A gap may hide the first slice of this access unit, even across timestamps.
-            self.broken=gap;
+            // Zalo can send a complete Annex-B access unit in one marked packet.
+            // For packetized NALs a gap can hide earlier slices of the new timestamp.
+            self.broken = gap && !(p.marker && annex_b);
         }
         self.bytes=self.bytes.saturating_add(p.payload.len()+4);
         if self.bytes>MAX_FRAME {self.broken=true;self.fu=None;self.nals.clear();}
         if !self.broken {
             let pl=&p.payload;let kind=pl[0]&31;
-            let valid=if pl.starts_with(&[0,0,1])||pl.starts_with(&[0,0,0,1]) {
+            let valid=if annex_b {
                 self.fu.is_none()&&self.annexb(pl)
             }else if (1..=23).contains(&kind)||self.codec==Some(Codec::Hevc)&&kind!=28||Codec::detect(pl)==Codec::Hevc {
                 self.fu.is_none()&&self.nal(pl.clone())
@@ -163,6 +165,17 @@ mod tests {
         rx.push(4,2,true,&[0x65,2],now);
         assert!(rx.drain(now+HOLD).is_empty());assert!(rx.need_key);assert_eq!(rx.lost,1);assert_eq!(rx.damaged,1);
         assert_eq!(rx.push(5,3,true,&[0x65,3],now+HOLD).len(),1);
+    }
+    #[test]
+    fn marked_annexb_idr_after_gap_recovers_with_cached_parameters() {
+        let now=Instant::now();let mut receiver=Receiver::default();
+        let parameters=[0,0,0,1,0x67,1,0,0,0,1,0x68,2];
+        assert!(receiver.push(1,1,true,&parameters,now).is_empty());
+        assert!(receiver.push(3,2,true,&[0,0,0,1,0x65,3],now).is_empty());
+        let frames=receiver.drain(now+HOLD);
+        assert_eq!(frames.len(),1);assert!(frames[0].key);
+        assert_eq!(frames[0].bytes,[0,0,0,1,0x67,1,0,0,0,1,0x68,2,0,0,0,1,0x65,3]);
+        assert_eq!(receiver.lost,1);assert!(!receiver.need_key);
     }
     #[test]
     fn stap_fu_reorder_wrap_and_timestamp_access_units(){

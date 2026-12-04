@@ -791,21 +791,24 @@ impl SyncCoordinator {
         .await;
     }
 
-    async fn refresh_business_categories_if_due(self: &Arc<Self>) {
+    fn spawn_business_categories_refresh(self: &Arc<Self>) -> Option<JoinHandle<()>> {
         if !self.valid.load(Ordering::Acquire)
             || !self.session.lock().unwrap().business_categories().is_empty()
         {
-            return;
+            return None;
         }
         {
             let mut last = self.business_categories_refresh_last.lock().unwrap();
             if last.is_some_and(|at| at.elapsed() < BUSINESS_CATEGORIES_REFRESH_INTERVAL) {
-                return;
+                return None;
             }
             *last = Some(Instant::now());
         }
+        let coord = self.clone();
+        Some(tokio::spawn(async move { coord.refresh_business_categories().await }))
+    }
 
-        let _guard = self.refresh_lock.lock().await;
+    async fn refresh_business_categories(&self) {
         if !self.valid.load(Ordering::Acquire)
             || !self.session.lock().unwrap().business_categories().is_empty()
         {
@@ -817,11 +820,16 @@ impl SyncCoordinator {
         let outcome = match self.fetch_login_info().await {
             Err(_) => "failed",
             Ok(config) => {
+                // Serialize the session update and save with poll recovery, after the HTTP request.
+                let _guard = self.refresh_lock.lock().await;
                 if !self.valid.load(Ordering::Acquire) {
                     return;
                 }
                 let saved = {
                     let mut sess = self.session.lock().unwrap();
+                    if !sess.business_categories().is_empty() {
+                        return;
+                    }
                     sess.apply_business_categories(&config).then(|| sess.clone())
                 };
                 if let Some(saved) = saved {
@@ -1463,19 +1471,6 @@ impl Receive {
 
         {
             let coord = coordinator.clone();
-            workers.push(tokio::spawn(async move {
-                loop {
-                    if !coord.valid.load(Ordering::Acquire) {
-                        break;
-                    }
-                    coord.refresh_business_categories_if_due().await;
-                    tokio::time::sleep(BUSINESS_CATEGORIES_REFRESH_INTERVAL).await;
-                }
-            }));
-        }
-
-        {
-            let coord = coordinator.clone();
             let check_interval = settings.sync_retry_check;
             workers.push(tokio::spawn(async move {
                 loop {
@@ -1583,6 +1578,10 @@ impl Receive {
 
     pub fn business_categories(&self) -> Vec<Value> {
         self.coordinator.session.lock().unwrap().business_categories().to_vec()
+    }
+
+    pub(crate) fn request_business_categories(&self) {
+        drop(self.coordinator.spawn_business_categories_refresh());
     }
 
     pub fn send2me_id(&self) -> String {
@@ -1711,10 +1710,10 @@ mod tests {
         Unauthorized,
     }
 
-    async fn category_refresh_receive(
+    async fn category_refresh_fixture(
         reply: CategoryRefreshReply,
         saved_categories: Vec<Value>,
-    ) -> (Receive, FakeZalo, Fixture, Arc<AtomicUsize>) {
+    ) -> (FakeZalo, Fixture, Session, Arc<AtomicUsize>) {
         let login_hits = Arc::new(AtomicUsize::new(0));
         let route_hits = login_hits.clone();
         let fake = FakeZalo::spawn(
@@ -1766,13 +1765,6 @@ mod tests {
         )
         .await;
         let root = Fixture::new();
-        let config = root
-            .config(&[
-                ("ZALO_PC_WS", "0"),
-                ("ZALO_PC_SYNC_RETRY_CHECK_MS", "20"),
-                ("ZALO_PC_SYNC_RETRY_INTERVAL_MS", "20"),
-            ])
-            .unwrap();
         let session: Session = serde_json::from_value(json!({
             "uid": "fake-own",
             "zpw_sek": "fake-cookie",
@@ -1784,6 +1776,20 @@ mod tests {
             "business_categories": saved_categories,
         }))
         .unwrap();
+        (fake, root, session, login_hits)
+    }
+
+    async fn category_refresh_receive(
+        reply: CategoryRefreshReply,
+    ) -> (Receive, FakeZalo, Fixture, Arc<AtomicUsize>) {
+        let (fake, root, session, login_hits) = category_refresh_fixture(reply, vec![]).await;
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "0"),
+                ("ZALO_PC_SYNC_RETRY_CHECK_MS", "20"),
+                ("ZALO_PC_SYNC_RETRY_INTERVAL_MS", "20"),
+            ])
+            .unwrap();
         let receive = Receive::start(
             &Settings::from_config(&config),
             &session,
@@ -1797,57 +1803,80 @@ mod tests {
         (receive, fake, root, login_hits)
     }
 
+    async fn category_refresh_app(
+        saved_categories: Vec<Value>,
+    ) -> (Router, FakeZalo, Fixture, Arc<AtomicUsize>) {
+        let (fake, root, session, login_hits) =
+            category_refresh_fixture(CategoryRefreshReply::CategoriesWithNewEndpoints, saved_categories).await;
+        SessionStore::new(&root.0).save(&session).unwrap();
+        let app = crate::rest::router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+            ZaloEndpoints::loopback(fake.addr),
+        );
+        (app, fake, root, login_hits)
+    }
+
     #[tokio::test]
     async fn restored_session_backfills_missing_business_categories_once() {
-        let (receive, _fake, _root, login_hits) =
-            category_refresh_receive(CategoryRefreshReply::CategoriesWithNewEndpoints, vec![]).await;
+        use crate::rest::tests::{login_ok, send};
+        let (app, _fake, _root, login_hits) = category_refresh_app(vec![]).await;
+        let cookie = login_ok(&app).await;
+        assert_eq!(send(&app, "GET", "/api/status", "", "").await.0, 401);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(login_hits.load(Ordering::Relaxed), 0);
+
+        let first = send(&app, "GET", "/api/status", &cookie, "").await;
+        assert_eq!(first.0, 200);
+        assert!(first.2.get("business_categories").is_none());
         tokio::time::timeout(Duration::from_secs(2), async {
-            while receive.business_categories().is_empty() {
+            loop {
+                let (code, _, status) = send(&app, "GET", "/api/status", &cookie, "").await;
+                assert_eq!(code, 200);
+                if let Some(categories) = status.get("business_categories") {
+                    assert_eq!(*categories, json!([{"id": 45, "vi": "Ngành thử"}]));
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(receive.business_categories(), vec![json!({"id": 45, "vi": "Ngành thử"})]);
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(login_hits.load(Ordering::Relaxed), 1);
-        receive.stop();
+        send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
     }
 
     #[tokio::test]
     async fn restored_session_with_business_categories_does_not_refresh() {
+        use crate::rest::tests::{login_ok, send};
         let saved = vec![json!({"id": 46, "vi": "Đã có"})];
-        let (receive, _fake, _root, login_hits) =
-            category_refresh_receive(CategoryRefreshReply::CategoriesWithNewEndpoints, saved.clone()).await;
+        let (app, _fake, _root, login_hits) = category_refresh_app(saved.clone()).await;
+        let cookie = login_ok(&app).await;
+        let (code, _, status) = send(&app, "GET", "/api/status", &cookie, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(status["business_categories"], json!(saved));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(receive.business_categories(), saved);
         assert_eq!(login_hits.load(Ordering::Relaxed), 0);
-        receive.stop();
+        send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
     }
 
     #[tokio::test]
     async fn failed_business_category_refresh_waits_six_hours_before_retry() {
         let (receive, _fake, _root, login_hits) =
-            category_refresh_receive(CategoryRefreshReply::ServerError, vec![]).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while login_hits.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let _ = receive.coordinator.refresh_lock.lock().await;
-        })
-        .await
-        .unwrap();
+            category_refresh_receive(CategoryRefreshReply::ServerError).await;
+        let task = receive.coordinator.spawn_business_categories_refresh().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(login_hits.load(Ordering::Relaxed), 1);
 
         *receive.coordinator.business_categories_refresh_last.lock().unwrap() =
             Some(Instant::now() - Duration::from_secs(5 * 60 * 60));
-        receive.coordinator.refresh_business_categories_if_due().await;
+        assert!(receive.coordinator.spawn_business_categories_refresh().is_none());
         assert_eq!(login_hits.load(Ordering::Relaxed), 1);
 
         *receive.coordinator.business_categories_refresh_last.lock().unwrap() =
             Some(Instant::now() - BUSINESS_CATEGORIES_REFRESH_INTERVAL - Duration::from_secs(1));
-        receive.coordinator.refresh_business_categories_if_due().await;
+        receive.coordinator.spawn_business_categories_refresh().unwrap().await.unwrap();
         assert_eq!(login_hits.load(Ordering::Relaxed), 2);
         receive.stop();
     }
@@ -1855,20 +1884,14 @@ mod tests {
     #[tokio::test]
     async fn business_category_refresh_auth_error_does_not_revoke_session() {
         let (receive, _fake, _root, login_hits) =
-            category_refresh_receive(CategoryRefreshReply::Unauthorized, vec![]).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while login_hits.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let _ = receive.coordinator.refresh_lock.lock().await;
-        })
-        .await
-        .unwrap();
+            category_refresh_receive(CategoryRefreshReply::Unauthorized).await;
+        let task = receive.coordinator.spawn_business_categories_refresh().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
 
         *receive.coordinator.refresh_auth_fails.lock().unwrap() = 1;
         *receive.coordinator.business_categories_refresh_last.lock().unwrap() =
             Some(Instant::now() - BUSINESS_CATEGORIES_REFRESH_INTERVAL - Duration::from_secs(1));
-        receive.coordinator.refresh_business_categories_if_due().await;
+        receive.coordinator.spawn_business_categories_refresh().unwrap().await.unwrap();
 
         assert_eq!(login_hits.load(Ordering::Relaxed), 2);
         assert!(receive.valid.load(Ordering::Acquire));
@@ -1881,15 +1904,9 @@ mod tests {
     #[tokio::test]
     async fn business_category_refresh_keeps_existing_poll_urls_and_keys() {
         let (receive, fake, root, login_hits) =
-            category_refresh_receive(CategoryRefreshReply::CategoriesWithNewEndpoints, vec![]).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while receive.business_categories().is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let _ = receive.coordinator.refresh_lock.lock().await;
-        })
-        .await
-        .unwrap();
+            category_refresh_receive(CategoryRefreshReply::CategoriesWithNewEndpoints).await;
+        let task = receive.coordinator.spawn_business_categories_refresh().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
 
         let expected_msg_url = format!("http://{}/msg", fake.addr);
         let expected_ctrl_url = format!("http://{}/ctrl", fake.addr);
