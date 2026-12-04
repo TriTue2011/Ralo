@@ -8911,7 +8911,7 @@ async function lookupPhoneByNumber(phone) {
 }
 function renderPhoneLookupCard() {
   const result = h("div", { style: "margin-top:.5rem" });
-  const input = h("input", { type: "tel", placeholder: "Số điện thoại, ví dụ 0901234567", "aria-label": "Số điện thoại cần tra cứu", autocomplete: "off", onkeydown: (e) => { if (e.key === "Enter") go(); } });
+  const input = h("input", { type: "tel", placeholder: "Số điện thoại, ví dụ 09xx xxx xxx", "aria-label": "Số điện thoại cần tra cứu", autocomplete: "off", onkeydown: (e) => { if (e.key === "Enter") go(); } });
   const go = async () => {
     const phone = String(input.value || "").trim();
     if (!phone) { result.replaceChildren(h("p", { class: "notice bad", style: "margin:0" }, "Nhập số điện thoại cần tra cứu.")); return; }
