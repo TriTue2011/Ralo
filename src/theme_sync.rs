@@ -55,7 +55,8 @@ pub fn apply_bytes(dir: &Path, kind: &str, thread: &str, data: &[u8]) -> Result<
     let key = format!("{kind}|{thread}");
     if !crate::wallpaper::key_ok(&key) { return Err("khoa_hoi_thoai_khong_hop_le"); }
     let name = crate::wallpaper::save_image(dir, data)?;
-    crate::wallpaper::set(dir, &key, Some(&json!({"kind": "image", "file": name, "dim": 0, "blur": 0})))?;
+    // Chỉ đặt kind=image (ảnh riêng của tài khoản) nên không cần gốc dữ liệu cho bộ sưu tập dùng chung.
+    crate::wallpaper::set(dir, dir, &key, Some(&json!({"kind": "image", "file": name, "dim": 0, "blur": 0})))?;
     Ok(name)
 }
 

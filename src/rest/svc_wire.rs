@@ -155,6 +155,10 @@ fn evaluate(template: &Value, input: &Value, thread: &str, device: &str) -> Resu
             if text.trim().is_empty() && expr.len() == 2 { return Err(required()); }
             if value.is_none() { expr[2].clone() } else { json!(text) }
         }
+        "phone" => {
+            id(input, key)?;
+            json!(phone_wire(&crate::zalo::cursor::text(&input[key])).ok_or_else(|| bad("so_dien_thoai_khong_hop_le"))?)
+        }
         "optional_id" => {
             if value.is_none() { return Ok(None); }
             id(input, key)?;
@@ -201,4 +205,43 @@ fn evaluate(template: &Value, input: &Value, thread: &str, device: &str) -> Resu
         _ => unreachable!("invalid svc template operator"),
     };
     Ok(Some(result))
+}
+
+/// Chuẩn hoá số điện thoại ĐÚNG như Zalo PC trước khi gọi `/api/friend/profile/get` (cmd 11420):
+/// PC luôn gửi chuỗi chỉ gồm chữ số, có mã quốc gia, không `+` — `autoSelectConversationByPhone` /
+/// `_searchPhoneNumber` đổi `0xxx` → `84xxx` (compact-app-pc ≈ @7193054, @13148434), còn tìm kiếm
+/// chung lấy `countryCallingCode + phone` (`getPhoneObjFromText` ≈ @20303016). Gửi nguyên `0xxx`
+/// thì Zalo trả inner error_code=219. Bỏ khoảng trắng/dấu chấm/gạch/ngoặc; `+` hoặc `00` đầu là
+/// tiền tố quốc tế; `0` đầu là số nội địa Việt Nam. Trả `None` nếu còn ký tự khác chữ số hoặc độ dài
+/// ngoài 8–15 chữ số (E.164).
+pub(super) fn phone_wire(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(|c: &char| !matches!(*c, ' ' | '\u{a0}' | '.' | '-' | '(' | ')')).collect();
+    let wire = if let Some(rest) = digits.strip_prefix('+') {
+        rest.to_owned()
+    } else if let Some(rest) = digits.strip_prefix("00") {
+        rest.to_owned()
+    } else if let Some(rest) = digits.strip_prefix('0') {
+        format!("84{rest}")
+    } else {
+        digits
+    };
+    ((8..=15).contains(&wire.len()) && wire.bytes().all(|b| b.is_ascii_digit())).then_some(wire)
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::phone_wire;
+
+    #[test]
+    fn phone_wire_matches_pc_normalisation() {
+        // Số giả (không phải số thật): dạng nội địa, quốc tế, có dấu phân cách — đều ra 84 + 9 số.
+        for raw in ["0900000000", "+84900000000", "84900000000", "0084900000000", "090 000 0000", "(090) 000.00-00"] {
+            assert_eq!(phone_wire(raw).as_deref(), Some("84900000000"), "{raw}");
+        }
+        // Số nước ngoài có `+` giữ nguyên mã quốc gia.
+        assert_eq!(phone_wire("+1 202 000 0000").as_deref(), Some("12020000000"));
+        for bad in ["", "0", "+", "09000abc00", "0900000000000000000", "1234567"] {
+            assert_eq!(phone_wire(bad), None, "{bad}");
+        }
+    }
 }

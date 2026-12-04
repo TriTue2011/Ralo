@@ -414,6 +414,8 @@ struct ZCloudState {
 }
 
 async fn fake_zcloud(State(state): State<ZCloudState>, request: Request) -> Response {
+    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let (cloud_hdr, family_hdr, origin) = (header("cloud-viewer-key"), header("zfamily-viewer-key"), header("origin"));
     let (method, path, q, encoded) = extract_params(request).await;
     if path == "/api/getCloudViewerKey" {
         assert_eq!(method, "GET");
@@ -447,7 +449,17 @@ async fn fake_zcloud(State(state): State<ZCloudState>, request: Request) -> Resp
         .into_response();
     }
 
-    let viewer_key = q.get("viewer_key").cloned().unwrap_or_default();
+    // PC gửi viewer key bằng header (cloud-viewer-key / zfamily-viewer-key), KHÔNG qua query —
+    // query viewer_key là gốc lỗi outer -205 (invalid_cloud_viewer_key) trên máy thật.
+    assert!(!q.contains_key("viewer_key"), "{path}: viewer key khong duoc nam trong query");
+    assert_eq!(origin.as_deref(), Some("https://chat.zalo.me"), "{path}: giu Origin nhu moi loi goi khac");
+    let viewer_key = if path.starts_with("/zfamily/") {
+        assert!(cloud_hdr.is_none(), "{path}: family khong mang header cloud");
+        family_hdr.unwrap_or_default()
+    } else {
+        assert!(family_hdr.is_none(), "{path}: cloud khong mang header family");
+        cloud_hdr.unwrap_or_default()
+    };
     let expected_key = if let Some((vk, enk)) = state.override_enk.lock().unwrap().clone() {
         assert_eq!(viewer_key, vk);
         enk
@@ -515,20 +527,20 @@ async fn zcloud_and_zfamily_all_14_services_cache_refresh_and_override() {
     let cookie = login_ok(&app).await;
 
     let cases: Vec<(&str, Value, &str, &str, Value)> = vec![
-        ("get_cloud_info", json!({}), "GET", "/zalocloud/cloudinfopcweb/v1/info", json!({"imei": dev})),
-        ("get_cloud_settings", json!({}), "GET", "/cloudmedia/info/pc/v1/cloud-settings", json!({"imei": dev})),
-        ("get_usage_my_cloud", json!({}), "GET", "/cloudmedia/info/pc/v1/usage-mycloud", json!({"imei": dev})),
-        ("get_usage_z_cloud", json!({}), "GET", "/cloudmedia/info/pc/v2/usage", json!({"imei": dev})),
-        ("get_family_usage", json!({}), "GET", "/cloudmedia/info/pc/v1/family-usage", json!({"imei": dev})),
-        ("get_family_profile", json!({}), "GET", "/zfamily/pc/family-profile/v1/family", json!({"imei": dev})),
-        ("get_cloud_upload_url", json!({"numberOfFiles": 5}), "GET", "/zalocloud/migration/v1/getuploadurl", json!({"number_of_files": 5, "imei": dev})),
-        ("get_cloud_download_urls", json!({"listNoiseIds": ["n1", "n2"]}), "GET", "/cloudmedia/downloadurls/pc/v1", json!({"list_noise_ids": ["n1", "n2"], "imei": dev})),
-        ("verify_cloud_media", json!({"options": {"cursor": "c1"}}), "GET", "/cloudmedia/queue/pc/verify", json!({"cursor": "c1", "imei": dev})),
+        ("get_cloud_info", json!({}), "GET", "/zalocloud/cloudinfopcweb/v1/info", Value::Null),
+        ("get_cloud_settings", json!({}), "GET", "/cloudmedia/info/pc/v1/cloud-settings", Value::Null),
+        ("get_usage_my_cloud", json!({}), "GET", "/cloudmedia/info/pc/v1/usage-mycloud", Value::Null),
+        ("get_usage_z_cloud", json!({}), "GET", "/cloudmedia/info/pc/v2/usage", Value::Null),
+        ("get_family_usage", json!({}), "GET", "/cloudmedia/info/pc/v1/family-usage", Value::Null),
+        ("get_family_profile", json!({}), "GET", "/zfamily/pc/family-profile/v1/family", Value::Null),
+        ("get_cloud_upload_url", json!({"numberOfFiles": 5}), "GET", "/zalocloud/migration/v1/getuploadurl", json!({"number_of_files": 5})),
+        ("get_cloud_download_urls", json!({"listNoiseIds": ["n1", "n2"]}), "GET", "/cloudmedia/downloadurls/pc/v1", json!({"list_noise_ids": ["n1", "n2"]})),
+        ("verify_cloud_media", json!({"options": {"cursor": "c1"}}), "GET", "/cloudmedia/queue/pc/verify", json!({"cursor": "c1"})),
         ("ack_cloud_onboarding", json!({"payload": {"step": 1}}), "POST", "/cloudmedia/onboarding/pc/ack/v1", json!({"step": 1})),
         ("submit_cloud_verify_action", json!({"payload": {"action": "verify"}}), "POST", "/cloudmedia/onboarding/pc/ack/v2", json!({"action": "verify"})),
         ("migrate_cloud_recent", json!({"payload": {"limit": 10}}), "POST", "/zalocloud/migration/v1/migraterecent", json!({"limit": 10})),
-        ("reset_cloud_queue", json!({"confirm": true}), "GET", "/cloudmedia/queue/pc/reset", json!({"imei": dev})),
-        ("submit_cloud_media_ext_info", json!({"info": [{"id": "m1"}]}), "POST", "/cloudmedia/queue/pc/submitMediaExtInfo", json!({"info": [{"id": "m1"}], "imei": dev})),
+        ("reset_cloud_queue", json!({"confirm": true}), "GET", "/cloudmedia/queue/pc/reset", Value::Null),
+        ("submit_cloud_media_ext_info", json!({"info": [{"id": "m1"}]}), "POST", "/cloudmedia/queue/pc/submitMediaExtInfo", json!({"info": [{"id": "m1"}]})),
     ];
 
     for (action, input, expected_method, expected_path, expected_body) in &cases {
@@ -586,9 +598,9 @@ async fn zcloud_and_zfamily_all_14_services_cache_refresh_and_override() {
     // Defaults and CSV edge cases (using cached viewer key)
     *state.override_enk.lock().unwrap() = None;
     for (action, input, expected_body) in [
-        ("get_cloud_upload_url", json!({}), json!({"number_of_files": 1, "imei": dev})),
-        ("get_cloud_download_urls", json!({"listNoiseIds": "n3, n4"}), json!({"list_noise_ids": ["n3", "n4"], "imei": dev})),
-        ("verify_cloud_media", json!({}), json!({"imei": dev})),
+        ("get_cloud_upload_url", json!({}), json!({"number_of_files": 1})),
+        ("get_cloud_download_urls", json!({"listNoiseIds": "n3, n4"}), json!({"list_noise_ids": ["n3", "n4"]})),
+        ("verify_cloud_media", json!({}), json!({})),
         ("ack_cloud_onboarding", json!({}), json!({})),
     ] {
         let res = send(&app, "POST", &format!("/api/svc/{action}"), &cookie, input.to_string()).await;

@@ -101,6 +101,8 @@ struct B2State {
 }
 
 async fn fake_b2_cloud(State(state): State<B2State>, request: Request) -> Response {
+    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let (cloud_hdr, family_hdr) = (header("cloud-viewer-key"), header("zfamily-viewer-key"));
     let (method, path, q, encoded) = b2_extract(request).await;
     // Chấp nhận CẢ đường viewer key cũ (service map + imei) lẫn mới
     // (authDomain + params rỗng) để test ĐỎ rơi đúng vào assert fixture
@@ -141,7 +143,18 @@ async fn fake_b2_cloud(State(state): State<B2State>, request: Request) -> Respon
         return Json(json!({"error_code": 0, "data": reply})).into_response();
     }
 
-    let viewer_key = q.get("viewer_key").cloned().unwrap_or_default();
+    // Viewer key đi bằng header theo fixture PC (`viewer_key_transport`), không qua query.
+    let fixture = b2_fixture();
+    let transport = &fixture["viewer_key_transport"];
+    assert_eq!(transport["query"], false);
+    assert!(!q.contains_key("viewer_key"), "{path}: viewer key khong duoc nam trong query");
+    let viewer_key = if path.starts_with("/zfamily/") {
+        assert_eq!(transport["family_header"], "zfamily-viewer-key");
+        family_hdr.unwrap_or_default()
+    } else {
+        assert_eq!(transport["cloud_header"], "cloud-viewer-key");
+        cloud_hdr.unwrap_or_default()
+    };
     let expected_enk = if path.starts_with("/zfamily/") {
         STANDARD.encode(B2_ZFAMILY_RAW_KEY)
     } else {
@@ -453,7 +466,11 @@ async fn cloud_pc_wire_matches_fixture_for_download_verify_reset_upload_onboardi
         if id == "download_urls" {
             // PC: list_noise_ids đi theo URL query params (GET), không phải body POST.
             assert!(q.contains_key("params"), "download_urls GET phai mang params trong query");
-            assert_eq!(q.get("viewer_key").map(String::as_str), Some("vk-zcloud-1"));
+            assert!(!q.contains_key("viewer_key"), "viewer key di bang header cloud-viewer-key");
+        }
+        if id == "reset" {
+            // PC resetZCloud chỉ gửi ?zpw_ver&zpw_type, không có params.
+            assert!(!q.contains_key("params"), "reset khong gui params");
         }
     }
 }

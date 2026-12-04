@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     sync::{LazyLock, Mutex},
     time::Duration,
 };
@@ -484,10 +483,13 @@ fn parse_required_json_array(body: &Value, key: &str) -> Result<Value, Response>
     }
 }
 
+/// Lệnh Cloud → (verb, dùng khoá family?, đường dẫn, params). Params khớp ĐÚNG PC (lớp `L` trong
+/// compact-app-pc ≈ @18846774…18850700): PC không bao giờ thêm `imei` vào lời gọi Cloud, và các
+/// lệnh đọc (cloudInfo/getCloudSettings/getUsageMyCloud/getUsageZCloudV2/resetZCloud/
+/// getFamilyUsage/getFamilyProfile) chỉ gửi `?zpw_ver&zpw_type` — `Value::Null` = không gửi `params`.
 fn zcloud_spec_and_body(
     action: &str,
     body: &Value,
-    imei: &str,
 ) -> Result<(Method, bool, &'static str, Value), Response> {
     let (method, is_family, path) = match action {
         "get_cloud_info" => (Method::Get, false, "/zalocloud/cloudinfopcweb/v1/info"),
@@ -530,20 +532,17 @@ fn zcloud_spec_and_body(
         | "get_usage_z_cloud"
         | "get_family_usage"
         | "get_family_profile"
-        | "reset_cloud_queue" => json!({"imei": imei}),
+        | "reset_cloud_queue" => Value::Null,
         "get_cloud_upload_url" => {
             let count = parse_upload_file_count(body)?;
-            json!({"number_of_files": count, "imei": imei})
+            json!({"number_of_files": count})
         }
         "get_cloud_download_urls" => {
             let list = parse_noise_ids(body)?;
-            json!({"list_noise_ids": list, "imei": imei})
+            json!({"list_noise_ids": list})
         }
         "verify_cloud_media" => {
-            let mut obj = parse_json_object_opt(body.get("options"), "options")?.unwrap_or_default();
-            if !obj.contains_key("imei") {
-                obj.insert("imei".to_owned(), json!(imei));
-            }
+            let obj = parse_json_object_opt(body.get("options"), "options")?.unwrap_or_default();
             Value::Object(obj)
         }
         "ack_cloud_onboarding" => {
@@ -557,7 +556,7 @@ fn zcloud_spec_and_body(
         }
         "submit_cloud_media_ext_info" => {
             let info = parse_required_json_array(body, "info")?;
-            json!({"info": info, "imei": imei})
+            json!({"info": info})
         }
         _ => unreachable!(),
     };
@@ -566,7 +565,7 @@ fn zcloud_spec_and_body(
 }
 
 async fn run_zcloud(receive: &Receive, action: &str, body: &Value) -> Result<Value, Response> {
-    let (method, is_family, path, req_body) = zcloud_spec_and_body(action, body, receive.chat.device())?;
+    let (method, is_family, path, req_body) = zcloud_spec_and_body(action, body)?;
     // Kiểm tra host đích TRƯỚC khi lấy viewer key: host đích độc (service map trỏ
     // evil.invalid) phải lỗi url_zalo_bi_chan mà không gọi mạng lần nào — kể cả cuộc
     // gọi viewer key hợp lệ lên authDomain (P1-11a đổi host viewer key sang cố định,
@@ -577,19 +576,24 @@ async fn run_zcloud(receive: &Receive, action: &str, body: &Value) -> Result<Val
         resolve_service_host(&receive.chat, "zcloud", None, "https://zcld.chat.zalo.me")?
     };
     let pair = resolve_viewer_key(receive, body, is_family).await?;
-    let mut query = BTreeMap::new();
-    if !pair.viewer_key.is_empty() {
-        query.insert("viewer_key".to_owned(), json!(pair.viewer_key));
-    }
+    // PC gửi viewer key bằng HEADER, không phải query (lớp `N`, `get headers()` ≈ @18844534):
+    // cloud → `cloud-viewer-key`, family → `zfamily-viewer-key`. Gửi qua query thì Zalo trả
+    // outer error_code=-205 (`invalid_cloud_viewer_key`, bảng mã PC ≈ @10734420).
+    let header_name = if is_family { "zfamily-viewer-key" } else { "cloud-viewer-key" };
+    let headers: Vec<(&str, &str)> = if pair.viewer_key.is_empty() {
+        Vec::new()
+    } else {
+        vec![(header_name, pair.viewer_key.as_str())]
+    };
 
     svc_transport::request_with_key(
         &receive.chat,
         method,
         &target_host,
         path,
-        Some(&req_body),
+        Some(&req_body).filter(|v| !v.is_null()),
         pair.enk.as_deref(),
-        &query,
+        &headers,
     )
     .await
     .map_err(send::upstream)

@@ -483,8 +483,8 @@ pub(super) async fn save_wallpaper(State(app):State<Arc<App>>,request:Request)->
     let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
     let Some(key)=value["chat"].as_str().map(str::to_owned) else {return error(StatusCode::BAD_REQUEST,"thieu_chat");};
     let entry=if value.get("wallpaper").is_none_or(Value::is_null){None}else{Some(value["wallpaper"].clone())};
-    let dir=receive.ingress.store.dir().to_path_buf();
-    match tokio::task::spawn_blocking(move||crate::wallpaper::set(&dir,&key,entry.as_ref())).await {
+    let dir=receive.ingress.store.dir().to_path_buf();let root=app.config.data_dir.clone();
+    match tokio::task::spawn_blocking(move||crate::wallpaper::set(&dir,&root,&key,entry.as_ref())).await {
         Ok(Ok(settings))=>{
             // Báo mọi trình duyệt đang mở app tải lại hình nền ngay (không phải chờ tải lại trang).
             receive.ingress.events.publish_for(receive.ingress.account(),json!({"type":"wallpaper"}));
@@ -530,11 +530,11 @@ pub(super) async fn wallpaper_image(State(app):State<Arc<App>>,Path(name):Path<S
 /// Gói ảnh ngoài (nhập từ APK Zalo bằng scripts/nhap_hinh_nen_apk.py): danh sách + phục vụ từng ảnh. Rỗng nếu chưa nhập.
 pub(super) async fn wallpaper_pack(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
-    Json(json!({"ok":true,"files":crate::wallpaper::pack_list(receive.ingress.store.dir())})).into_response()
+    Json(json!({"ok":true,"files":crate::wallpaper::pack_list(receive.ingress.store.dir(),&app.config.data_dir)})).into_response()
 }
 pub(super) async fn wallpaper_pack_image(State(app):State<Arc<App>>,Path(name):Path<String>,headers:HeaderMap)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
-    let Some(path)=crate::wallpaper::pack_path(receive.ingress.store.dir(),&name) else {return error(StatusCode::NOT_FOUND,"khong_co_anh");};
+    let Some(path)=crate::wallpaper::pack_path(receive.ingress.store.dir(),&app.config.data_dir,&name) else {return error(StatusCode::NOT_FOUND,"khong_co_anh");};
     match tokio::fs::read(&path).await {
         Ok(bytes)=>([(axum::http::header::CONTENT_TYPE,crate::wallpaper::mime(&name)),(axum::http::header::CACHE_CONTROL,"private, max-age=86400"),
             (axum::http::HeaderName::from_static("x-content-type-options"),"nosniff")],bytes).into_response(),
@@ -544,11 +544,11 @@ pub(super) async fn wallpaper_pack_image(State(app):State<Arc<App>>,Path(name):P
 /// Bộ sưu tập hình nền Telegram (xuất từ Telegram gateway bằng tools/xuat_hinh_nen_tele.py): danh sách + phục vụ từng ảnh.
 pub(super) async fn wallpaper_tele(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
-    Json(json!({"ok":true,"items":crate::wallpaper::tele_list(receive.ingress.store.dir())})).into_response()
+    Json(json!({"ok":true,"items":crate::wallpaper::tele_list(receive.ingress.store.dir(),&app.config.data_dir)})).into_response()
 }
 pub(super) async fn wallpaper_tele_image(State(app):State<Arc<App>>,Path(name):Path<String>,headers:HeaderMap)->Response {
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};
-    let Some(path)=crate::wallpaper::tele_path(receive.ingress.store.dir(),&name) else {return error(StatusCode::NOT_FOUND,"khong_co_anh");};
+    let Some(path)=crate::wallpaper::tele_path(receive.ingress.store.dir(),&app.config.data_dir,&name) else {return error(StatusCode::NOT_FOUND,"khong_co_anh");};
     match tokio::fs::read(&path).await {
         Ok(bytes)=>([(axum::http::header::CONTENT_TYPE,crate::wallpaper::mime(&name)),(axum::http::header::CACHE_CONTROL,"private, max-age=86400"),
             (axum::http::HeaderName::from_static("x-content-type-options"),"nosniff")],bytes).into_response(),

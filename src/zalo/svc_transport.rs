@@ -53,6 +53,7 @@ async fn send_wire(
     method: Method,
     mut url: reqwest::Url,
     encoded: Option<String>,
+    headers: &[(&str, &str)],
 ) -> Result<(reqwest::StatusCode, Value), Error> {
     let form = if matches!(method, Method::Post) {
         encoded
@@ -69,10 +70,23 @@ async fn send_wire(
         }
         String::new()
     };
-    let res = if matches!(method, Method::Get) {
-        chat.http.get_json(url, Duration::from_secs(30)).await?
+    let timeout = Duration::from_secs(30);
+    let res = if headers.is_empty() {
+        if matches!(method, Method::Get) {
+            chat.http.get_json(url, timeout).await?
+        } else {
+            chat.http.post_form(url, form, timeout).await?
+        }
     } else {
-        chat.http.post_form(url, form, Duration::from_secs(30)).await?
+        // Biến thể *_with_headers không tự gắn Origin (send_origin=false) — gắn tay
+        // đúng giá trị get_json/post_form vẫn gửi để chỉ THÊM header, không đổi gì khác.
+        let mut all = headers.to_vec();
+        all.push(("origin", "https://chat.zalo.me"));
+        if matches!(method, Method::Get) {
+            chat.http.get_json_with_headers(url, &all, timeout).await?
+        } else {
+            chat.http.post_form_with_headers(url, form, &all, timeout).await?
+        }
     };
     Ok(res)
 }
@@ -96,7 +110,7 @@ pub(crate) async fn request(chat: &Chat, method: Method, host: &str, path: &str,
         }
         None
     };
-    let (status, payload) = send_wire(chat, method, url, encoded).await?;
+    let (status, payload) = send_wire(chat, method, url, encoded, &[]).await?;
     chat.decode(status, payload)
 }
 
@@ -113,10 +127,13 @@ pub(crate) async fn request_empty_aes(
         url.query_pairs_mut().append_pair(key, &scalar(value));
     }
     let enc = crypto::session_encrypt_bytes(chat.session.encryption_key(), b"")?;
-    let (status, payload) = send_wire(chat, method, url, Some(enc)).await?;
+    let (status, payload) = send_wire(chat, method, url, Some(enc), &[]).await?;
     chat.decode(status, payload)
 }
 
+/// Gọi dịch vụ Cloud bằng khoá riêng (enk của viewer key): mã hoá `params` và giải mã trả lời
+/// bằng `raw_key`; `headers` mang viewer key như PC (`cloud-viewer-key` / `zfamily-viewer-key`).
+/// `params = None` ⇒ không gửi `params` (PC gọi các lệnh đọc Cloud chỉ với zpw_ver/zpw_type).
 pub(crate) async fn request_with_key(
     chat: &Chat,
     method: Method,
@@ -124,13 +141,10 @@ pub(crate) async fn request_with_key(
     path: &str,
     params: Option<&Value>,
     raw_key: Option<&str>,
-    query: &BTreeMap<String, Value>,
+    headers: &[(&str, &str)],
 ) -> Result<Value, Error> {
     chat.active()?;
-    let mut url = chat.url(host, path)?;
-    for (key, value) in query {
-        url.query_pairs_mut().append_pair(key, &scalar(value));
-    }
+    let url = chat.url(host, path)?;
     let key = raw_key
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -138,7 +152,7 @@ pub(crate) async fn request_with_key(
     let encoded = params
         .map(|p| crypto::encrypt_json_with_key(key, p))
         .transpose()?;
-    let (status, payload) = send_wire(chat, method, url, encoded).await?;
+    let (status, payload) = send_wire(chat, method, url, encoded, headers).await?;
     if status != reqwest::StatusCode::OK {
         return Err(Error::Status(status.as_u16()));
     }

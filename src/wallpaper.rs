@@ -34,38 +34,43 @@ const ORPHAN_KEEP: usize = 8;
 /// …và chỉ trong chừng này thời gian (ảnh vừa tải lên chờ được gán không bị xóa nhầm).
 const ORPHAN_MAX_AGE: Duration = Duration::from_secs(86400);
 
-/// Thư mục hình nền Telegram: ưu tiên `<dir>/wallpaper-tele`, rồi `<dir>/data/wallpaper-tele`, rồi `data/wallpaper-tele`.
-pub fn tele_dir(dir: &Path) -> PathBuf {
-    let d = dir.join(TELE);
-    if d.exists() { return d; }
-    let data_d = dir.join("data").join(TELE);
-    if data_d.exists() { return data_d; }
-    let fallback = Path::new("data").join(TELE);
-    if fallback.exists() { return fallback; }
-    d
+/// Bộ sưu tập DÙNG CHUNG (gói ảnh APK, hình nền Telegram) do công cụ ngoài ghi vào GỐC dữ liệu
+/// (`ZALO_PC_DATA_DIR`), không theo từng tài khoản. Tìm `<thư mục tài khoản>/<tên>` trước (tài khoản
+/// có bộ riêng), rồi `<gốc dữ liệu>/<tên>`, rồi `<gốc dữ liệu>/data/<tên>`. KHÔNG dò theo thư mục
+/// làm việc của tiến trình: ảnh v0.2.19 đặt `WORKDIR /data` nên `data/wallpaper-tele` tương đối
+/// thành `/data/data/…` và mọi ảnh Telegram 404, dù bản cũ (WORKDIR `/`) vẫn chạy.
+fn shared_dir(account: &Path, root: &Path, name: &str) -> PathBuf {
+    let own = account.join(name);
+    [own.clone(), root.join(name), root.join("data").join(name)]
+        .into_iter()
+        .find(|d| d.is_dir())
+        .unwrap_or(own)
 }
+
+/// Thư mục hình nền Telegram (xem `shared_dir`).
+pub fn tele_dir(account: &Path, root: &Path) -> PathBuf { shared_dir(account, root, TELE) }
 
 /// Tên tệp trong gói ảnh ngoài: chữ/số/_/-, đuôi png/jpg/jpeg/webp (không đường dẫn).
 pub fn pack_name_ok(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else { return false };
     !stem.is_empty() && stem.len() <= 40 && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && matches!(ext, "png" | "jpg" | "jpeg" | "webp")
 }
-pub fn pack_path(dir: &Path, name: &str) -> Option<PathBuf> { pack_name_ok(name).then(|| dir.join(PACK).join(name)) }
+pub fn pack_path(account: &Path, root: &Path, name: &str) -> Option<PathBuf> { pack_name_ok(name).then(|| shared_dir(account, root, PACK).join(name)) }
 /// Danh sách ảnh trong gói (tệp thường ≤ 1 MB, sắp theo tên, tối đa 200).
-pub fn pack_list(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir.join(PACK)).into_iter().flatten().flatten()
+pub fn pack_list(account: &Path, root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(shared_dir(account, root, PACK)).into_iter().flatten().flatten()
         .filter_map(|e| { let n = e.file_name().to_string_lossy().into_owned(); (pack_name_ok(&n) && e.metadata().ok().is_some_and(|m| m.is_file() && m.len() <= 1_048_576)).then_some(n) }).collect();
     names.sort(); names.truncate(200); names
 }
 
 /// Tên tệp ảnh Telegram an toàn (khớp pack_name_ok: chữ/số/_/-, đuôi png/jpg/jpeg/webp, <= 40 ký tự).
 pub fn tele_name_ok(name: &str) -> bool { pack_name_ok(name) }
-pub fn tele_path(dir: &Path, name: &str) -> Option<PathBuf> { tele_name_ok(name).then(|| tele_dir(dir).join(name)) }
+pub fn tele_path(account: &Path, root: &Path, name: &str) -> Option<PathBuf> { tele_name_ok(name).then(|| tele_dir(account, root).join(name)) }
 
 /// Danh sách hình nền Telegram đọc từ `index.json`. Chỉ giữ lại các mục có tệp tồn tại trên đĩa và hợp lệ (≤ 5 MB).
 /// Nếu chưa có index.json hoặc tệp hỏng, quét danh sách tệp `tg_*` trên đĩa làm danh sách dự phòng.
-pub fn tele_list(dir: &Path) -> Vec<Value> {
-    let tdir = tele_dir(dir);
+pub fn tele_list(account: &Path, root: &Path) -> Vec<Value> {
+    let tdir = tele_dir(account, root);
     let index_file = tdir.join("index.json");
     if let Ok(bytes) = fs::read(&index_file) {
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
@@ -180,7 +185,8 @@ fn referenced(settings: &Value) -> Vec<String> {
 }
 
 /// Đặt (`Some`) hoặc xoá (`None`) hình nền của một khoá. Ảnh không còn mục nào dùng thì bị xoá khỏi đĩa. Trả cài đặt mới.
-pub fn set(dir: &Path, key: &str, entry: Option<&Value>) -> Result<Value, &'static str> {
+/// `root` là gốc dữ liệu để kiểm ảnh trong bộ sưu tập dùng chung (gói/Telegram, xem `shared_dir`).
+pub fn set(dir: &Path, root: &Path, key: &str, entry: Option<&Value>) -> Result<Value, &'static str> {
     if !key_ok(key) { return Err("khoa_hoi_thoai_khong_hop_le"); }
     let mut settings = load(dir);
     let before = referenced(&settings);
@@ -188,9 +194,9 @@ pub fn set(dir: &Path, key: &str, entry: Option<&Value>) -> Result<Value, &'stat
         Some(e) => {
             let e = entry_checked(e)?;
             if e["kind"] == "image" && !image_path(dir, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file()) { return Err("anh_nen_chua_duoc_tai_len"); }
-            if e["kind"] == "tile" && !pack_path(dir, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file())
-                && !tele_path(dir, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file()) { return Err("anh_goi_chua_duoc_nhap"); }
-            if e["kind"] == "tele" && !tele_path(dir, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file()) { return Err("anh_tele_chua_duoc_xuat"); }
+            if e["kind"] == "tile" && !pack_path(dir, root, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file())
+                && !tele_path(dir, root, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file()) { return Err("anh_goi_chua_duoc_nhap"); }
+            if e["kind"] == "tele" && !tele_path(dir, root, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file()) { return Err("anh_tele_chua_duoc_xuat"); }
             if key == "default" { settings["default"] = e; }
             else {
                 if settings["chats"].as_object().is_some_and(|c| c.len() >= MAX_CHATS && !c.contains_key(key)) { return Err("qua_nhieu_hoi_thoai_co_hinh_nen"); }
@@ -304,16 +310,16 @@ mod tests {
         let name = save_image(dir, &jpeg(640, 480)).unwrap();
         assert!(image_name_ok(&name) && name.ends_with(".jpg"));
         assert_eq!(save_image(dir, &jpeg(640, 480)).unwrap(), name, "cùng nội dung ⇒ cùng tên (không tạo bản trùng)");
-        assert_eq!(set(dir, "user|1", Some(&json!({"kind":"image","file":name,"dim":20}))).unwrap()["chats"]["user|1"]["dim"], 20);
-        set(dir, "group|2", Some(&json!({"kind":"image","file":name}))).unwrap();
+        assert_eq!(set(dir, dir, "user|1", Some(&json!({"kind":"image","file":name,"dim":20}))).unwrap()["chats"]["user|1"]["dim"], 20);
+        set(dir, dir, "group|2", Some(&json!({"kind":"image","file":name}))).unwrap();
         assert_eq!(load(dir)["chats"].as_object().unwrap().len(), 2, "lưu bền");
-        set(dir, "user|1", None).unwrap();
+        set(dir, dir, "user|1", None).unwrap();
         assert!(image_path(dir, &name).unwrap().is_file(), "còn mục khác dùng ảnh ⇒ giữ");
-        set(dir, "group|2", Some(&json!({"kind":"color","color":"#112233"}))).unwrap();
+        set(dir, dir, "group|2", Some(&json!({"kind":"color","color":"#112233"}))).unwrap();
         assert!(!image_path(dir, &name).unwrap().exists(), "không còn mục nào dùng ⇒ xoá ảnh khỏi đĩa");
-        set(dir, "default", Some(&json!({"kind":"preset","id":"night"}))).unwrap();
+        set(dir, dir, "default", Some(&json!({"kind":"preset","id":"night"}))).unwrap();
         assert_eq!(load(dir)["default"]["id"], "night");
-        set(dir, "default", None).unwrap();
+        set(dir, dir, "default", None).unwrap();
         assert!(load(dir)["default"].is_null());
     }
 
@@ -322,12 +328,12 @@ mod tests {
         let root = Fixture::new();
         let dir = root.0.as_path();
         let ghost = format!("{}.jpg", "b".repeat(32));
-        assert_eq!(set(dir, "user|1", Some(&json!({"kind":"image","file":ghost}))), Err("anh_nen_chua_duoc_tai_len"));
+        assert_eq!(set(dir, dir, "user|1", Some(&json!({"kind":"image","file":ghost}))), Err("anh_nen_chua_duoc_tai_len"));
         assert_eq!(save_image(dir, b""), Err("anh_rong"));
         assert_eq!(save_image(dir, b"GIF89a-not-allowed"), Err("khong_phai_anh_jpeg_png_webp"));
         assert_eq!(save_image(dir, &vec![0xFF; MAX_IMAGE + 1]), Err("anh_qua_lon_toi_da_3mb"));
         assert_eq!(save_image(dir, &jpeg(9000, 100)), Err("anh_qua_lon_canh_toi_da_8000px"));
-        assert!(set(dir, "../x", Some(&json!({"kind":"color","color":"#000000"}))).is_err());
+        assert!(set(dir, dir, "../x", Some(&json!({"kind":"color","color":"#000000"}))).is_err());
         assert!(image_path(dir, "../../etc/passwd").is_none());
     }
 
@@ -349,18 +355,18 @@ mod tests {
         let root = Fixture::new();
         for ok in ["bg_01.png", "bg-02.JPG".to_lowercase().as_str(), "a.webp", "x_y-z.jpeg"] { assert!(pack_name_ok(ok), "{ok}"); }
         for bad in ["", ".png", "a", "a.gif", "../a.png", "a/b.png", "a b.png", "a.png.exe", "á.png", &format!("{}.png", "x".repeat(41))] { assert!(!pack_name_ok(bad), "{bad}"); }
-        assert!(pack_list(&root.0).is_empty(), "chưa nhập ⇒ rỗng");
+        assert!(pack_list(&root.0, &root.0).is_empty(), "chưa nhập ⇒ rỗng");
         let tile = json!({"kind": "tile", "file": "bg_01.png"});
-        assert_eq!(set(&root.0, "user|fake-peer", Some(&tile)), Err("anh_goi_chua_duoc_nhap"), "chưa có tệp trong gói thì không đặt được");
+        assert_eq!(set(&root.0, &root.0, "user|fake-peer", Some(&tile)), Err("anh_goi_chua_duoc_nhap"), "chưa có tệp trong gói thì không đặt được");
         let folder = root.0.join(PACK); fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("bg_01.png"), [1u8; 100]).unwrap(); fs::write(folder.join("bg_02.png"), [1u8; 100]).unwrap();
         fs::write(folder.join("ghi_chu.txt"), b"x").unwrap(); fs::write(folder.join("big.png"), vec![0u8; 1_048_577]).unwrap();
-        assert_eq!(pack_list(&root.0), vec!["bg_01.png".to_owned(), "bg_02.png".to_owned()], "chỉ ảnh hợp lệ ≤ 1 MB, sắp theo tên");
-        let settings = set(&root.0, "user|fake-peer", Some(&tile)).unwrap();
+        assert_eq!(pack_list(&root.0, &root.0), vec!["bg_01.png".to_owned(), "bg_02.png".to_owned()], "chỉ ảnh hợp lệ ≤ 1 MB, sắp theo tên");
+        let settings = set(&root.0, &root.0, "user|fake-peer", Some(&tile)).unwrap();
         assert_eq!(settings["chats"]["user|fake-peer"], tile);
         assert_eq!(entry_checked(&json!({"kind": "tile", "file": "../bg_01.png"})), Err("tep_goi_hinh_nen_khong_hop_le"));
         assert_eq!(entry_checked(&json!({"kind": "tile"})), Err("tep_goi_hinh_nen_khong_hop_le"));
-        assert!(pack_path(&root.0, "../etc.png").is_none());
+        assert!(pack_path(&root.0, &root.0, "../etc.png").is_none());
     }
 
     /// Ảnh mồ côi (đã tải lên nhưng không mục nào dùng): chỉ giữ ORPHAN_KEEP ảnh mới nhất và ≤ 1 ngày; ảnh ĐANG DÙNG và tệp lạ không bị đụng.
@@ -378,7 +384,7 @@ mod tests {
         }
         fs::write(folder.join("ghi-chu.txt"), b"x").unwrap();
         let used = format!("{:032x}.jpg", 0u64);        // tệp CŨ NHẤT nhưng đang được dùng
-        set(dir, "user|1", Some(&json!({"kind":"image","file":used}))).unwrap();
+        set(dir, dir, "user|1", Some(&json!({"kind":"image","file":used}))).unwrap();
         assert_eq!(prune_orphans_at(dir, now), 3, "11 ảnh mồ côi, giữ 8 mới nhất ⇒ xóa 3");
         let left: Vec<String> = fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(left.iter().filter(|n| image_name_ok(n)).count(), 1 + ORPHAN_KEEP);
@@ -396,7 +402,7 @@ mod tests {
     #[test]
     fn tele_wallpapers_list_read_index_and_validate_files() {
         let root = Fixture::new();
-        assert!(tele_list(&root.0).is_empty(), "chưa có thư mục ⇒ rỗng");
+        assert!(tele_list(&root.0, &root.0).is_empty(), "chưa có thư mục ⇒ rỗng");
         let folder = root.0.join(TELE); fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("tg_1.jpg"), [1u8; 100]).unwrap();
         fs::write(folder.join("tg_2.png"), [1u8; 100]).unwrap();
@@ -409,21 +415,49 @@ mod tests {
             {"id": "5", "name": "Đường dẫn lạ", "slug": "la", "kind": "wallpaper", "file": "../bad.jpg"}
         ])).unwrap()).unwrap();
 
-        let list = tele_list(&root.0);
+        let list = tele_list(&root.0, &root.0);
         assert_eq!(list.len(), 2, "chỉ giữ lại 2 tệp hợp lệ và tồn tại trên đĩa");
         assert_eq!(list[0]["file"], "tg_1.jpg");
         assert_eq!(list[1]["file"], "tg_2.png");
 
-        assert!(tele_path(&root.0, "tg_1.jpg").is_some());
-        assert!(tele_path(&root.0, "../etc.jpg").is_none());
+        assert!(tele_path(&root.0, &root.0, "tg_1.jpg").is_some());
+        assert!(tele_path(&root.0, &root.0, "../etc.jpg").is_none());
 
         // Đặt hình nền kind tele hoặc kind tile cho ảnh tg_1.jpg thành công
-        let s1 = set(&root.0, "user|peer-1", Some(&json!({"kind": "tele", "file": "tg_1.jpg"}))).unwrap();
+        let s1 = set(&root.0, &root.0, "user|peer-1", Some(&json!({"kind": "tele", "file": "tg_1.jpg"}))).unwrap();
         assert_eq!(s1["chats"]["user|peer-1"]["file"], "tg_1.jpg");
-        let s2 = set(&root.0, "group|g-1", Some(&json!({"kind": "tile", "file": "tg_1.jpg"}))).unwrap();
+        let s2 = set(&root.0, &root.0, "group|g-1", Some(&json!({"kind": "tile", "file": "tg_1.jpg"}))).unwrap();
         assert_eq!(s2["chats"]["group|g-1"]["file"], "tg_1.jpg");
 
         // Tệp tele chưa xuất thì từ chối
-        assert_eq!(set(&root.0, "user|peer-1", Some(&json!({"kind": "tele", "file": "tg_none.jpg"}))), Err("anh_tele_chua_duoc_xuat"));
+        assert_eq!(set(&root.0, &root.0, "user|peer-1", Some(&json!({"kind": "tele", "file": "tg_none.jpg"}))), Err("anh_tele_chua_duoc_xuat"));
+    }
+
+    /// Lỗi thật v0.2.19 (ha200): bộ sưu tập Telegram/gói ảnh nằm ở GỐC dữ liệu (`/data/wallpaper-tele`),
+    /// còn kho tài khoản là `/data/accounts/<uid>`. Phải tìm thấy theo gốc dữ liệu — không theo CWD —
+    /// cho cả danh sách, đường ảnh lẫn kiểm khi gán; bộ riêng của tài khoản (nếu có) được ưu tiên.
+    #[test]
+    fn shared_collections_resolve_from_data_root_not_account_dir_or_cwd() {
+        let root = Fixture::new();
+        let account = root.0.join("accounts").join("fake-uid");
+        fs::create_dir_all(&account).unwrap();
+        let tele = root.0.join(TELE); fs::create_dir_all(&tele).unwrap();
+        fs::write(tele.join("tg_7.jpg"), [1u8; 100]).unwrap();
+        let pack = root.0.join(PACK); fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join("bg_01.png"), [1u8; 100]).unwrap();
+
+        assert_eq!(tele_list(&account, &root.0)[0]["file"], "tg_7.jpg");
+        assert_eq!(tele_path(&account, &root.0, "tg_7.jpg"), Some(tele.join("tg_7.jpg")));
+        assert_eq!(pack_list(&account, &root.0), vec!["bg_01.png".to_owned()]);
+        assert_eq!(pack_path(&account, &root.0, "bg_01.png"), Some(pack.join("bg_01.png")));
+        assert!(set(&account, &root.0, "user|peer-7", Some(&json!({"kind": "tele", "file": "tg_7.jpg"}))).is_ok());
+        assert!(set(&account, &root.0, "user|peer-8", Some(&json!({"kind": "tile", "file": "bg_01.png"}))).is_ok());
+        // Chỉ thư mục tài khoản (cách gọi cũ) thì KHÔNG thấy — đúng triệu chứng 404 trên máy thật.
+        assert!(tele_list(&account, &account).is_empty());
+
+        // Tài khoản có bộ riêng ⇒ dùng bộ riêng.
+        let own = account.join(TELE); fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("tg_8.jpg"), [1u8; 100]).unwrap();
+        assert_eq!(tele_path(&account, &root.0, "tg_8.jpg"), Some(own.join("tg_8.jpg")));
     }
 }
