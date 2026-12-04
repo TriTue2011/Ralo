@@ -205,21 +205,30 @@ jobs:
             exit 1
           fi
 
-  publish:
-    name: Đẩy ảnh đa kiến trúc lên GHCR
+  # Mỗi kiến trúc dựng trên runner GỐC, không giả lập QEMU: amd64 trên ubuntu-latest, arm64 trên ubuntu-24.04-arm (miễn phí cho kho công khai).
+  # Mỗi chân đẩy ảnh THEO DIGEST (chưa gắn thẻ nào) và đóng gói nhị phân Release của đúng kiến trúc đó; job publish gộp manifest đa kiến trúc,
+  # gắn thẻ và gắn nhị phân vào Release. Theo mẫu «multi-platform with native runners» của docker/build-push-action.
+  build:
+    name: Dựng linux/${{ matrix.arch }} trên runner gốc
     needs: verify
     if: needs.verify.outputs.tag != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     permissions:
-      contents: write          # gắn nhị phân Linux vào GitHub Release (loader của add-on tải từ đây)
-      packages: write
+      contents: read
+      packages: write          # đẩy ảnh theo digest (chưa có thẻ); cùng cổng thẻ phát hành như job publish
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.verify.outputs.ref }}
-
-      - uses: docker/setup-qemu-action@v3
 
       - uses: docker/setup-buildx-action@v3
 
@@ -229,33 +238,164 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
+      # Bộ đệm gha tách theo kiến trúc; đọc thêm phạm vi mặc định (job verify dựng amd64 vào đó với cùng build-args,
+      # bản dựng QEMU cũ để lại cả lớp arm64) để lượt đầu không nguội hẳn.
+      - name: Đẩy ảnh zalo-rs linux/${{ matrix.arch }} theo digest
+        id: image
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             APP_VERSION=${{ needs.verify.outputs.app_version }}
-          tags: ${{ needs.verify.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.verify.outputs.app_version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,name=ghcr.io/tritue2011/zalo-rs,push-by-digest=true,name-canonical=true,push=true
+          cache-from: |
+            type=gha,scope=${{ matrix.arch }}
+            type=gha
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
 
-      # Nhị phân Linux cho add-on loader: xuất stage «binary» (cùng bộ đệm với lần dựng trên ⇒ không dựng lại) rồi gắn vào Release.
-      - name: Xuất nhị phân Linux amd64 + arm64
+      # Nhị phân Linux cho add-on loader: xuất stage «binary» (cùng bộ đệm với lần dựng trên ⇒ không dựng lại), dựng trên đúng runner gốc.
+      - name: Xuất nhị phân Linux ${{ matrix.arch }}
         if: needs.verify.outputs.tag != ''
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           target: binary
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=out
-          cache-from: type=gha
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+      # Một nền tảng ⇒ exporter local ghi thẳng vào out/ (không có thư mục con linux_<arch>/ như lượt dựng đa nền tảng cũ).
+      # Đóng gói ngay tại đây vì upload-artifact làm mất bit thực thi; tar giữ được.
+      - name: Đóng gói zalo-rs-linux-${{ matrix.arch }}.tar.gz
+        if: needs.verify.outputs.tag != ''
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test -x out/zalo-rs && test -f out/entrypoint.sh
+          mkdir -p bin
+          tar -czf "bin/zalo-rs-linux-${ARCH}.tar.gz" -C out zalo-rs entrypoint.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.arch }}
+          path: bin/zalo-rs-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Đẩy image loader linux/${{ matrix.arch }} theo digest (không chứa mã)
+        id: loader
+        if: needs.verify.outputs.tag != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.loader
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            APP_VERSION=${{ needs.verify.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.app_version }}
+          outputs: type=image,name=ghcr.io/tritue2011/zalo-rs-loader,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=loader-${{ matrix.arch }}
+          cache-to: type=gha,scope=loader-${{ matrix.arch }},mode=max
+
+      - name: Ghi digest hai ảnh
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          LOADER_DIGEST: ${{ steps.loader.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" == sha256:* && "$LOADER_DIGEST" == sha256:* ]] || { echo "::error::Thiếu digest ảnh đã đẩy"; exit 1; }
+          mkdir -p digests/image digests/loader
+          touch "digests/image/${IMAGE_DIGEST#sha256:}" "digests/loader/${LOADER_DIGEST#sha256:}"
+
+      # Tiền tố tên artifact tách bạch (digests-image-*, digests-loader-*, bin-*) để job publish không trộn digest hai ảnh.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-image-${{ matrix.arch }}
+          path: digests/image/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-loader-${{ matrix.arch }}
+          path: digests/loader/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Gộp manifest đa kiến trúc lên GHCR và phát hành
+    needs: [verify, build]
+    if: needs.verify.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write          # gắn nhị phân Linux vào GitHub Release (loader của add-on tải từ đây)
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-image-*
+          path: digests/image
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-loader-*
+          path: digests/loader
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bin
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Gộp manifest zalo-rs (amd64 + arm64) và gắn thẻ
+        env:
+          IMAGE: ghcr.io/tritue2011/zalo-rs
+          TAGS: ${{ needs.verify.outputs.tags }}
+          DIGESTS: digests/image
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r t; do
+            if [ -n "$t" ]; then args+=(-t "$t"); fi
+          done <<< "$TAGS"
+          shopt -s nullglob
+          refs=()
+          for f in "$DIGESTS"/*; do refs+=("${IMAGE}@sha256:$(basename "$f")"); done
+          if [ "${#args[@]}" -eq 0 ] || [ "${#refs[@]}" -ne 2 ]; then
+            echo "::error::Cần ít nhất một thẻ và đúng 2 digest (amd64 + arm64): $(( ${#args[@]} / 2 )) thẻ, ${#refs[@]} digest"
+            exit 1
+          fi
+          docker buildx imagetools create "${args[@]}" "${refs[@]}"
+          first="${args[1]}"
+          plats="$(docker buildx imagetools inspect --raw "$first" | jq -r '.manifests[].platform | "\(.os)/\(.architecture)"')"
+          for p in linux/amd64 linux/arm64; do
+            grep -qx "$p" <<< "$plats" || { echo "::error::$first thiếu nền tảng $p"; exit 1; }
+          done
 
       - name: Gắn zalo-rs-linux-<arch>.tar.gz vào bản phát hành
         if: needs.verify.outputs.tag != ''
@@ -265,29 +405,37 @@ jobs:
         run: |
           set -euo pipefail
           for a in amd64 arm64; do
-            test -x "out/linux_${a}/zalo-rs" && test -f "out/linux_${a}/entrypoint.sh"
-            tar -czf "zalo-rs-linux-${a}.tar.gz" -C "out/linux_${a}" zalo-rs entrypoint.sh
+            test -s "bin/zalo-rs-linux-${a}.tar.gz"
           done
           # Release do release.yml tạo (song song); chưa có thì tạo trước — action-gh-release sau đó cập nhật đúng bản này.
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Đang dựng…" --verify-tag
-          gh release upload "$TAG" zalo-rs-linux-amd64.tar.gz zalo-rs-linux-arm64.tar.gz --clobber
+          gh release upload "$TAG" bin/zalo-rs-linux-amd64.tar.gz bin/zalo-rs-linux-arm64.tar.gz --clobber
 
-      - name: Đẩy image loader công khai cho add-on (không chứa mã)
+      - name: Gộp manifest image loader công khai cho add-on và gắn thẻ
         if: needs.verify.outputs.tag != ''
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile.loader
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            APP_VERSION=${{ needs.verify.outputs.tag }}
-          tags: ${{ needs.verify.outputs.loader_tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.verify.outputs.app_version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        env:
+          IMAGE: ghcr.io/tritue2011/zalo-rs-loader
+          TAGS: ${{ needs.verify.outputs.loader_tags }}
+          DIGESTS: digests/loader
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r t; do
+            if [ -n "$t" ]; then args+=(-t "$t"); fi
+          done <<< "$TAGS"
+          shopt -s nullglob
+          refs=()
+          for f in "$DIGESTS"/*; do refs+=("${IMAGE}@sha256:$(basename "$f")"); done
+          if [ "${#args[@]}" -eq 0 ] || [ "${#refs[@]}" -ne 2 ]; then
+            echo "::error::Cần ít nhất một thẻ và đúng 2 digest (amd64 + arm64): $(( ${#args[@]} / 2 )) thẻ, ${#refs[@]} digest"
+            exit 1
+          fi
+          docker buildx imagetools create "${args[@]}" "${refs[@]}"
+          first="${args[1]}"
+          plats="$(docker buildx imagetools inspect --raw "$first" | jq -r '.manifests[].platform | "\(.os)/\(.architecture)"')"
+          for p in linux/amd64 linux/arm64; do
+            grep -qx "$p" <<< "$plats" || { echo "::error::$first thiếu nền tảng $p"; exit 1; }
+          done
 
       # Kiểm pull ẨN DANH sau khi đẩy: chứng minh package loader đang Public trên GHCR.
       # Home Assistant kéo image không cần đăng nhập; package mới mặc định private nên
