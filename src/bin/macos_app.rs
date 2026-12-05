@@ -786,35 +786,40 @@ fn clamp_bounds_to_work_areas(
     }
 }
 
-/// P3-2 (RALO-TRIEN-KHAI-1-14): bảng chính sách quyền media cho WKWebView.
+/// Bảng chính sách quyền media cho WKWebView (05/12/2026, chủ máy: «làm giống Telegram»).
 ///
-/// Camera/microphone LUÔN hỏi người dùng (Prompt). Wry không đặt permission
-/// handler thì tự cấp quyền (Grant) — xem `wry::wkwebview::class::
-/// wry_web_view_ui_delegate` (`request_media_capture_permission`: không có
-/// handler → `WKPermissionDecision::Grant`; `PermissionResponse::Default` →
-/// `WKPermissionDecision::Prompt`). Vì vậy handler là bắt buộc và không có
-/// nhánh nào được trả Allow: enum này không có biến thể Allow nên chính sách
-/// không thể vô tình cấp quyền từ mã.
+/// Ứng dụng native như Telegram chỉ bị macOS hỏi MỘT lần (TCC: «Ralo muốn truy cập
+/// camera»). Trước đây (P3-2) WKWebView còn bật thêm hộp thoại «“127.0.0.1” muốn dùng
+/// camera» mỗi lần gọi. Nay camera/mic được tự cấp ở tầng WebKit khi trang trong cửa sổ
+/// chắc chắn là giao diện của chính Ralo; lớp TCC của macOS vẫn giữ nguyên (người dùng
+/// vẫn tắt được trong Quyền riêng tư & Bảo mật).
+///
+/// wry không cho handler biết nguồn (origin) của yêu cầu, nên dựa vào điều hướng: hai
+/// cửa sổ chỉ cho nạp nguồn nội bộ `127.0.0.1:<cổng>` (cùng blob:/about:blank thừa kế
+/// nguồn đó). Cửa sổ chính còn cho nạp `data:` (nguồn mờ, nội dung có thể từ ngoài) — một
+/// khi cửa sổ đã điều hướng tới `data:` thì cửa sổ đó quay về hỏi người dùng tới hết phiên.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MediaPermissionDecision {
-    /// Hỏi người dùng bằng hộp thoại native của WebKit.
-    Prompt,
-    /// Hành vi mặc định của nền tảng (các loại quyền không phải media).
+    /// Tự cấp ở tầng WebKit (TCC của macOS vẫn hỏi lần đầu).
+    Allow,
+    /// Hành vi mặc định của WebKit: hỏi người dùng bằng hộp thoại.
     Default,
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn media_permission_decision(kind: &str) -> MediaPermissionDecision {
+fn media_permission_decision(kind: &str, trang_noi_bo: bool) -> MediaPermissionDecision {
     match kind {
-        "camera" | "microphone" => MediaPermissionDecision::Prompt,
+        "camera" | "microphone" if trang_noi_bo => MediaPermissionDecision::Allow,
         _ => MediaPermissionDecision::Default,
     }
 }
 
+/// Điều hướng này có làm cửa sổ mất tư cách «chỉ trang nội bộ» không: `data:` là nguồn
+/// mờ mà nội dung có thể đến từ tin nhắn ngoài.
 #[cfg(any(target_os = "macos", test))]
-fn media_permission_requires_prompt(kind: &str) -> bool {
-    media_permission_decision(kind) == MediaPermissionDecision::Prompt
+fn navigation_taints_media(url: &str) -> bool {
+    starts_with_ignore_ascii_case(url.trim(), "data:")
 }
 
 /// P3-2: IPC báo quyền camera/mic bị từ chối ở tầng WKWebView.
@@ -831,20 +836,26 @@ fn parse_permission_denied_ipc(val: &serde_json::Value) -> Option<&'static str> 
     }
 }
 
-/// P3-2: dịch bảng chính sách thuần sang `wry::PermissionResponse`.
-/// Trên macOS, `Default` → `WKPermissionDecision::Prompt` nên cả Prompt lẫn
-/// Default đều dịch thành Default; không có đường nào dịch thành Allow.
+/// Cửa sổ chính (ứng dụng chạy một bản — single-instance — nên chỉ có một): còn là trang nội bộ không.
+/// Hạ xuống khi cửa sổ chính điều hướng tới `data:`; không bao giờ bật lại trong phiên.
 #[cfg(target_os = "macos")]
-fn permission_response_for(kind: wry::PermissionKind) -> wry::PermissionResponse {
+static MAIN_TRANG_NOI_BO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Dịch bảng chính sách thuần sang `wry::PermissionResponse` (Default ⇒ WebKit hỏi).
+#[cfg(target_os = "macos")]
+fn permission_response_for(
+    kind: wry::PermissionKind,
+    trang_noi_bo: &std::sync::atomic::AtomicBool,
+) -> wry::PermissionResponse {
+    let noi_bo = trang_noi_bo.load(std::sync::atomic::Ordering::Acquire);
     let decision = match kind {
-        wry::PermissionKind::Camera => media_permission_decision("camera"),
-        wry::PermissionKind::Microphone => media_permission_decision("microphone"),
-        _ => media_permission_decision("other"),
+        wry::PermissionKind::Camera => media_permission_decision("camera", noi_bo),
+        wry::PermissionKind::Microphone => media_permission_decision("microphone", noi_bo),
+        _ => media_permission_decision("other", noi_bo),
     };
     match decision {
-        MediaPermissionDecision::Prompt | MediaPermissionDecision::Default => {
-            wry::PermissionResponse::Default
-        }
+        MediaPermissionDecision::Allow => wry::PermissionResponse::Allow,
+        MediaPermissionDecision::Default => wry::PermissionResponse::Default,
     }
 }
 
@@ -1564,10 +1575,12 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
         .with_devtools(cfg!(debug_assertions))
         .with_autoplay(true)
         .with_clipboard(true)
-        // P3-2: camera/mic luôn hỏi người dùng (Prompt), không tự cấp.
-        .with_permission_handler(permission_response_for)
+        .with_permission_handler(|kind| permission_response_for(kind, &MAIN_TRANG_NOI_BO))
         .with_navigation_handler(move |url| {
             if is_allowed_webview_url(&url, actual_port) {
+                if navigation_taints_media(&url) {
+                    MAIN_TRANG_NOI_BO.store(false, std::sync::atomic::Ordering::Release);
+                }
                 true
             } else {
                 if is_external_openable_url(&url, actual_port) {
@@ -1907,8 +1920,11 @@ fn build_video_window(
         .with_devtools(cfg!(debug_assertions))
         .with_autoplay(true)
         .with_clipboard(true)
-        // P3-2: camera/mic luôn hỏi người dùng (Prompt), không tự cấp.
-        .with_permission_handler(permission_response_for)
+        // Cửa sổ video chỉ nạp được about:blank + trang video nội bộ ⇒ luôn là trang của Ralo.
+        .with_permission_handler(|kind| {
+            static NOI_BO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+            permission_response_for(kind, &NOI_BO)
+        })
         // P3-7: chặn thả tệp vào cửa sổ video — call-video.html không có chỗ
         // thả tệp, để mặc định thì WebKit sẽ điều hướng cửa sổ khỏi cuộc gọi.
         // Cửa sổ chính KHÔNG gắn handler: DOM đã stage File thật qua mainpane;
@@ -2601,29 +2617,28 @@ mod tests {
     }
 
     #[test]
-    fn media_permission_decision_requires_prompt_for_camera_and_mic() {
-        // P3-2: camera/mic LUÔN hỏi người dùng (Prompt), không bao giờ tự cấp.
-        assert_eq!(
-            media_permission_decision("camera"),
-            MediaPermissionDecision::Prompt
-        );
-        assert_eq!(
-            media_permission_decision("microphone"),
-            MediaPermissionDecision::Prompt
-        );
-        // Các loại quyền khác dùng hành vi mặc định của nền tảng.
+    fn media_permission_allows_camera_and_mic_only_for_internal_pages() {
+        // Giống app native: trang nội bộ của Ralo được tự cấp camera/mic (TCC macOS vẫn hỏi).
+        assert_eq!(media_permission_decision("camera", true), MediaPermissionDecision::Allow);
+        assert_eq!(media_permission_decision("microphone", true), MediaPermissionDecision::Allow);
+        // Cửa sổ từng nạp data: ⇒ quay về hỏi người dùng.
+        assert_eq!(media_permission_decision("camera", false), MediaPermissionDecision::Default);
+        assert_eq!(media_permission_decision("microphone", false), MediaPermissionDecision::Default);
+        // Các quyền khác luôn theo mặc định của WebKit.
         for kind in ["geolocation", "notifications", "clipboard", "other", ""] {
-            assert_eq!(
-                media_permission_decision(kind),
-                MediaPermissionDecision::Default,
-                "kind {:?} phải dùng Default",
-                kind
-            );
+            for noi_bo in [true, false] {
+                assert_eq!(media_permission_decision(kind, noi_bo), MediaPermissionDecision::Default, "kind {kind:?}");
+            }
         }
-        // Bảng chính sách là duy nhất: chỉ camera + microphone được Prompt.
-        assert!(media_permission_requires_prompt("camera"));
-        assert!(media_permission_requires_prompt("microphone"));
-        assert!(!media_permission_requires_prompt("geolocation"));
+    }
+
+    #[test]
+    fn only_data_navigation_taints_media_permission() {
+        assert!(navigation_taints_media("data:text/html,<script>x</script>"));
+        assert!(navigation_taints_media("  DATA:image/png;base64,AAAA"));
+        for url in ["http://127.0.0.1:4123/?token=x", "about:blank", "blob:http://127.0.0.1:4123/abc"] {
+            assert!(!navigation_taints_media(url), "{url}");
+        }
     }
 
     #[test]

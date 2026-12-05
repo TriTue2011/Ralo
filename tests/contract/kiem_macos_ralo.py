@@ -1097,52 +1097,44 @@ def check_signing_gate(
 
 
 # ---------------------------------------------------------------------------
-# Kiểm P3-2 (RALO-TRIEN-KHAI-1-14): quyền camera/mic luôn hỏi người dùng
+# Kiểm quyền camera/mic (05/12/2026 thay P3-2: «giống Telegram»): chỉ tự cấp cho
+# trang nội bộ của Ralo; cửa sổ từng nạp data: quay về hỏi người dùng.
 # ---------------------------------------------------------------------------
+
+def _permission_policy_problems(src: str) -> list[str]:
+    loi = []
+    count = src.count("with_permission_handler")
+    # wry không đặt handler thì tự cấp (Grant) ⇒ thiếu một webview là cấp vô điều kiện.
+    if count < 2:
+        loi.append(f"chỉ có {count} with_permission_handler, cần >= 2 (cửa sổ chính + video)")
+    for kind in ("PermissionKind::Camera", "PermissionKind::Microphone"):
+        if kind not in src:
+            loi.append(f"permission handler thiếu {kind}")
+    # Allow chỉ được sinh từ đúng một chỗ: bảng chính sách thuần, có điều kiện trang nội bộ.
+    if src.count("PermissionResponse::Allow") != 1:
+        loi.append("PermissionResponse::Allow phải xuất hiện đúng 1 lần (dịch từ MediaPermissionDecision::Allow)")
+    if "MediaPermissionDecision::Allow => wry::PermissionResponse::Allow" not in src:
+        loi.append("Allow phải đi qua MediaPermissionDecision::Allow")
+    if '"camera" | "microphone" if trang_noi_bo => MediaPermissionDecision::Allow' not in src:
+        loi.append("media_permission_decision phải chỉ cấp camera/mic khi trang_noi_bo")
+    if "navigation_taints_media(&url)" not in src or "MAIN_TRANG_NOI_BO.store(false" not in src:
+        loi.append("cửa sổ chính phải hạ cờ trang_noi_bo khi điều hướng tới data:")
+    return loi
+
 
 def check_permission_handler() -> None:
     src = MACOS_APP.read_text(encoding="utf-8")
-
-    # Handler phải gắn trên CẢ 2 webview (chính + cửa sổ video); wry không đặt
-    # handler thì tự cấp quyền (Grant) nên thiếu 1 chỗ là còn lỗ hổng.
-    count = src.count("with_permission_handler")
-    assert count >= 2, (
-        f"macos_app.rs: chỉ có {count} with_permission_handler, cần >= 2 "
-        "(cửa sổ chính + cửa sổ video)"
-    )
-
-    # Handler phải xét rõ Camera và Microphone.
-    assert "PermissionKind::Camera" in src, (
-        "macos_app.rs: permission handler thiếu PermissionKind::Camera"
-    )
-    assert "PermissionKind::Microphone" in src, (
-        "macos_app.rs: permission handler thiếu PermissionKind::Microphone"
-    )
-
-    # KHÔNG BAO GIỜ trả Allow cho quyền media: Default = Prompt trên macOS.
-    assert "PermissionResponse::Allow" not in src, (
-        "macos_app.rs: permission handler không được trả PermissionResponse::Allow "
-        "(P3-2: camera/mic luôn hỏi người dùng, không tự cấp)"
-    )
-
-    # Đột biến: đổi Default -> Allow trong handler thì kiểm này phải đỏ.
-    mutated = src.replace("PermissionResponse::Default", "PermissionResponse::Allow", 1)
-    assert "PermissionResponse::Allow" in mutated, (
-        "Guard: đột biến Allow không tạo được"
-    )
-    assert "PermissionResponse::Allow" not in src, (
-        "Guard: kiểm không phát hiện PermissionResponse::Allow"
-    )
-
-    # Bảng chính sách thuần phải tồn tại và pin camera/mic -> Prompt.
-    assert "fn media_permission_decision" in src, (
-        "macos_app.rs: thiếu hàm thuần media_permission_decision"
-    )
-    assert '"camera" | "microphone"' in src, (
-        "macos_app.rs: media_permission_decision phải pin \"camera\" | \"microphone\""
-    )
-
-    print(f"  [OK] P3-2 permission handler: {count} webview, Camera/Microphone -> Prompt, không Allow")
+    loi = _permission_policy_problems(src)
+    assert not loi, "macos_app.rs: " + "; ".join(loi)
+    # Đột biến: bỏ điều kiện trang nội bộ, hoặc bỏ việc hạ cờ khi nạp data: ⇒ kiểm phải đỏ.
+    for cu, moi in (
+        ('"camera" | "microphone" if trang_noi_bo =>', '"camera" | "microphone" =>'),
+        ("MAIN_TRANG_NOI_BO.store(false", "MAIN_TRANG_NOI_BO.load("),
+        (".with_permission_handler(", ".with_khong_co_handler(", ),
+    ):
+        assert cu in src, f"Guard: không tìm thấy mẫu đột biến {cu!r}"
+        assert _permission_policy_problems(src.replace(cu, moi, 1)), f"Guard: đột biến {cu!r} không bị bắt"
+    print("  [OK] quyền camera/mic: tự cấp chỉ cho trang nội bộ, data: ⇒ hỏi lại; đột biến bị bắt")
 
 
 # ---------------------------------------------------------------------------
