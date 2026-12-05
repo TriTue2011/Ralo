@@ -2145,8 +2145,15 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.unwrap();
-
-        let (msgs, _) = receive.ingress.store.history("user", "peer-1", 10, 0, None).unwrap();
+        // Máy giả nhận /msg-v2 chưa có nghĩa tin đã được giải mã + lưu: chờ đúng kết quả cần kiểm
+        // (chập chờn 1/10 trên ha200 05/12 khi đọc kho ngay sau msg_v2_hits > 0).
+        let msgs = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (msgs, _) = receive.ingress.store.history("user", "peer-1", 10, 0, None).unwrap();
+                if !msgs.is_empty() { break msgs; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
         assert!(!msgs.is_empty());
         assert_eq!(msgs[0]["text"], "tin-phuc-hoi");
         assert!(login_hits.load(Ordering::Relaxed) >= 2);
