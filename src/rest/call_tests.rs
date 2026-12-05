@@ -54,7 +54,7 @@ async fn calls_routes_enforce_both_sessions_validate_inputs_and_return_python_bu
     let (code,_,body)=send(&app,"GET","/api/calls","","").await;assert_eq!((code,body),(401,json!({"error":"chua_dang_nhap_app"})));
     let (code,_,body)=send(&app,"GET","/api/calls",&cookie,"").await;assert_eq!((code,body),(200,json!({"calls":[],"active":null})));
     let (code,_,trace_empty)=send(&app,"GET","/api/calltrace",&cookie,"").await;
-    assert_eq!((code,trace_empty),(200,json!({"ok":true,"enabled":true,"keep":3,"calls":[]})));
+    assert_eq!((code,trace_empty),(200,json!({"ok":true,"enabled":true,"keep":30,"calls":[]})));
     for (path,expected) in [("/api/call/answer",json!({"ok":false,"error":"no_incoming_call"})),
         ("/api/call/reject",json!({"ok":false,"error":"no_incoming_call"}))]{
         let (code,_,body)=send(&app,"POST",path,&cookie,"{}").await;assert_eq!((code,body),(200,expected));
@@ -85,7 +85,7 @@ async fn calls_routes_enforce_both_sessions_validate_inputs_and_return_python_bu
     assert_eq!(code,200);assert_eq!(catalog["devices"]["mic"][0],json!({"id":"sensor.fake","name":"Fake mic"}));assert!(!catalog.to_string().contains("synthetic-secret"));
     let (code,_,trace)=send(&app,"GET","/api/calltrace",&cookie,"").await;
     assert_eq!(code,200);
-    assert_eq!((trace["ok"].as_bool(),trace["enabled"].as_bool(),trace["keep"].as_u64()),(Some(true),Some(true),Some(3)));
+    assert_eq!((trace["ok"].as_bool(),trace["enabled"].as_bool(),trace["keep"].as_u64()),(Some(true),Some(true),Some(30)));
     assert!(trace["calls"].as_array().unwrap().iter().any(|c|c["call_id"]=="_chung"),"{trace}");
     let (code,headers,body)=send(&app,"GET","/api/calltrace/not-an-id",&cookie,"").await;
     assert_eq!((code,body),(404,json!({"error":"khong_co_nhat_ky"})));assert!(!headers.contains_key(header::CONTENT_DISPOSITION));

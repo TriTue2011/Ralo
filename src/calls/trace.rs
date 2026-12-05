@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     net::{IpAddr, SocketAddr},
@@ -17,7 +17,7 @@ use crate::{
 
 pub const GENERAL_ID: &str = "_chung";
 const MAX_BYTES: usize = 6 * 1024 * 1024;
-const KEEP_GOOD: usize = 3;
+const KEEP_GOOD: usize = 30;
 const KEEP_BAD: usize = 30;
 const MAX_DETAIL_CHARS: usize = 1536;
 /// Tổng dung lượng tối đa của các nhật ký cuộc gọi (không tính cuộc đang diễn ra): ngoài trần số tệp (KEEP_*) còn có trần byte.
@@ -26,9 +26,13 @@ const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(30 * 86400);
 /// Tập call_id «đã ghi dòng audio/video đầu tiên» chỉ được phép phình tới ngưỡng này trước khi tỉa theo `started`.
 const MAX_LOGGED_IDS: usize = 64;
+const MAX_CLOSED_CALLS: usize = 4096;
 
 struct TraceState {
     started: HashMap<u32, (Instant, bool)>,
+    closed_calls: HashSet<u32>,
+    closed_order: VecDeque<u32>,
+    srtp_key_probe: HashMap<u32, String>,
     general_started: Option<Instant>,
     audio_in_logged: HashSet<u32>,
     video_in_logged: HashSet<u32>,
@@ -50,6 +54,35 @@ fn trim_logged(state: &mut TraceState) {
     if state.video_in_logged.len() > MAX_LOGGED_IDS { state.video_in_logged.retain(|id| started.contains_key(id)); }
 }
 
+fn mark_call_open(state: &mut TraceState, call_id: u32) {
+    state.closed_calls.remove(&call_id);
+}
+
+fn mark_call_closed(state: &mut TraceState, call_id: u32) {
+    if state.closed_calls.insert(call_id) {
+        state.closed_order.push_back(call_id);
+    }
+    while state.closed_order.len() > MAX_CLOSED_CALLS {
+        if let Some(oldest) = state.closed_order.pop_front() {
+            if !state.closed_order.contains(&oldest) {
+                state.closed_calls.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn srtp_probe_summary(detail: &str) -> Option<String> {
+    let ok = detail
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("ok="))
+        .filter(|value| matches!(*value, "true" | "false"))?;
+    let packets = detail
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("packets="))
+        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))?;
+    Some(format!("ok={ok} packets={packets}"))
+}
+
 impl CallTrace {
     pub fn new(data_dir: &Path) -> Self {
         let value = |name: &str, default: usize| {
@@ -62,6 +95,9 @@ impl CallTrace {
             root: data_dir.join("calltrace"),
             state: Mutex::new(TraceState {
                 started: HashMap::new(),
+                closed_calls: HashSet::new(),
+                closed_order: VecDeque::new(),
+                srtp_key_probe: HashMap::new(),
                 general_started: None,
                 audio_in_logged: HashSet::new(),
                 video_in_logged: HashSet::new(),
@@ -82,6 +118,9 @@ impl CallTrace {
             root: data_dir.join("calltrace"),
             state: Mutex::new(TraceState {
                 started: HashMap::new(),
+                closed_calls: HashSet::new(),
+                closed_order: VecDeque::new(),
+                srtp_key_probe: HashMap::new(),
                 general_started: None,
                 audio_in_logged: HashSet::new(),
                 video_in_logged: HashSet::new(),
@@ -115,6 +154,10 @@ impl CallTrace {
         self.state.lock().unwrap().video_in_logged.insert(call_id)
     }
 
+    pub(crate) fn take_srtp_key_probe_summary(&self, call_id: u32) -> Option<String> {
+        self.state.lock().unwrap().srtp_key_probe.remove(&call_id)
+    }
+
     pub fn record(&self, entry: &CallEntry, event: &str) {
         let Ok(call_id) = entry.call_id.parse::<u32>() else { return; };
         if call_id == 0 || self.keep == 0 {
@@ -129,9 +172,21 @@ impl CallTrace {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut guard = self.state.lock().unwrap();
+        let done = matches!(entry.status.as_str(), "ended" | "error");
+        let path = self.root.join(format!("{call_id}.log"));
+        let was_closed = guard.closed_calls.contains(&call_id);
+        if done && was_closed && !path.exists() {
+            return;
+        }
+        if done {
+            mark_call_closed(&mut guard, call_id);
+            guard.srtp_key_probe.remove(&call_id);
+        } else {
+            mark_call_open(&mut guard, call_id);
+        }
         let (t, done) = {
             let state = guard.started.entry(call_id).or_insert_with(|| (Instant::now(), false));
-            state.1 = matches!(entry.status.as_str(), "ended" | "error");
+            state.1 = done;
             (state.0.elapsed().as_secs_f64(), state.1)
         };
         let day = now.as_secs() % 86400;
@@ -150,7 +205,6 @@ impl CallTrace {
                 format!(" reason={}", safe_reason(&entry.detail))
             }
         );
-        let path = self.root.join(format!("{call_id}.log"));
         let Ok((_, created_new)) = append_private_line(&path, line.as_bytes(), self.max) else {
             return;
         };
@@ -195,10 +249,25 @@ impl CallTrace {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut guard = self.state.lock().unwrap();
+        let path = self.root.join(format!("{call_id}.log"));
+        let was_closed = guard.closed_calls.contains(&call_id);
+        if was_closed && !path.exists() {
+            return;
+        }
+        if stage == "srtp_key_probe" {
+            if let Some(summary) = srtp_probe_summary(&clean) {
+                guard.srtp_key_probe.insert(call_id, summary);
+            }
+        }
         let (t, done) = {
             let state = guard.started.entry(call_id).or_insert_with(|| (Instant::now(), true));
             (state.0.elapsed().as_secs_f64(), state.1)
         };
+        if done {
+            mark_call_closed(&mut guard, call_id);
+        } else {
+            mark_call_open(&mut guard, call_id);
+        }
         let day = now.as_secs() % 86400;
         let millis = now.subsec_millis();
         let line = if clean.is_empty() {
@@ -218,7 +287,6 @@ impl CallTrace {
                 millis
             )
         };
-        let path = self.root.join(format!("{call_id}.log"));
         let Ok((_, created_new)) = append_private_line(&path, line.as_bytes(), self.max) else {
             return;
         };
@@ -450,6 +518,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "srtp_auto" => "srtp_auto",
         "relay_registration" => "relay_registration",
         "media_start" => "media_start",
+        "media_summary" => "media_summary",
         "relay_selected" => "relay_selected",
         "relay_timeout" => "relay_timeout",
         "answer11303" => "answer11303",
@@ -1254,6 +1323,41 @@ mod tests {
             .count();
         assert!(log_count <= 2, "expected <= 2 .log files, got {log_count}");
         assert!(trace.state.lock().unwrap().started.len() <= 2);
+    }
+
+    #[test]
+    fn five_good_calls_and_late_note_keep_newest_trace() {
+        let root = Fixture::new();
+        assert_eq!(KEEP_GOOD, 30);
+        let trace = CallTrace::with_limits(&root.0, 3, 5, 65536);
+        for id in 1..=5u32 {
+            trace.note(id, "incoming_request", "answered=true");
+            set_age(&root.0.join(format!("calltrace/{id}.log")), 60 * u64::from(6 - id));
+        }
+        assert!(trace.read("1").is_none(), "oldest call should have been pruned");
+        assert!(trace.read("2").is_none(), "second-oldest call should have been pruned");
+        let newest = trace.read("5").unwrap();
+        trace.note(1, "update", "via=ctrl_poll command=409");
+        assert!(!root.0.join("calltrace/1.log").exists(), "late note must not recreate the pruned trace");
+        for id in 3..=5u32 {
+            assert!(trace.read(&id.to_string()).is_some(), "missing good call {id}");
+        }
+        assert!(newest.contains("stage=incoming_request"));
+        assert_eq!(trace.read("5").as_deref(), Some(newest.as_str()));
+    }
+
+    #[test]
+    fn late_note_does_not_recreate_a_pruned_call_trace() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 1, 5, 65536);
+        trace.note(1, "incoming_request", "answered=true");
+        set_age(&root.0.join("calltrace/1.log"), 60);
+        trace.note(2, "incoming_request", "answered=true");
+        let old_path = root.0.join("calltrace/1.log");
+        assert!(!old_path.exists(), "oldest call should have been pruned");
+        trace.note(1, "update", "via=ctrl_poll command=409");
+        assert!(!old_path.exists(), "late note must not recreate the pruned trace");
+        assert!(trace.read("2").unwrap().contains("stage=incoming_request"));
     }
 
     fn set_age(path: &Path, secs: u64) {

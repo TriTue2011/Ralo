@@ -936,6 +936,7 @@ impl CallService {
     fn cleanup_superseded(&self, entry: &super::CallEntry) {
         let Ok(call_id) = entry.call_id.parse::<u32>() else { return; };
         self.cancel_call_timers(call_id);
+        let final_media = self.media.as_ref().and_then(|m| m.snapshot(call_id));
         self.offers.lock().unwrap().remove(&call_id);
         self.incoming_raw.lock().unwrap().remove(&call_id);
         self.media_sessions.lock().unwrap().remove(&call_id);
@@ -948,7 +949,13 @@ impl CallService {
         if let Some(media) = &self.media {
             let _ = media.stop(call_id);
         }
-        self.changed(entry, "ended");
+        let final_counters = self
+            .media
+            .as_ref()
+            .and_then(|m| m.diagnostics(call_id))
+            .or_else(|| final_media.as_ref().map(|s| s.counters.clone()))
+            .unwrap_or(Value::Null);
+        self.changed_with_counters(entry, "ended", Some(&final_counters));
     }
 
     fn finish(&self,call_id:u32,reason:&str)->Option<super::CallEntry> {
@@ -965,8 +972,10 @@ impl CallService {
             .media
             .as_ref()
             .and_then(|m| m.diagnostics(call_id))
-            .or_else(|| final_media.as_ref().map(|s| s.counters.clone()));
-        if let Some(c) = final_counters {
+            .or_else(|| final_media.as_ref().map(|s| s.counters.clone()))
+            .unwrap_or(Value::Null);
+        {
+            let c = &final_counters;
             let has_video = c["video_mode"].is_string()
                 || c["video_tx"].as_u64().unwrap_or(0) > 0
                 || c["video_frames_tx"].as_u64().unwrap_or(0) > 0
@@ -997,7 +1006,7 @@ impl CallService {
                 );
             }
         }
-        self.changed(&entry,"ended");
+        self.changed_with_counters(&entry, "ended", Some(&final_counters));
         if !self.chat.is_web_session() {
             if let Some(status)=logend_status(&entry) {
                 let chat=self.chat.clone();let partner=entry.thread_id.clone();let role=entry.direction!="in";
@@ -1068,6 +1077,33 @@ impl CallService {
     }
 
     fn changed(&self, entry: &super::CallEntry, suffix: &str) {
+        self.changed_with_counters(entry, suffix, None);
+    }
+
+    fn changed_with_counters(&self, entry: &super::CallEntry, suffix: &str, counters: Option<&Value>) {
+        if matches!(entry.status.as_str(), "ended" | "error") {
+            if let Ok(call_id) = entry.call_id.parse::<u32>() {
+                let fallback = if counters.is_none() {
+                    self.media
+                        .as_ref()
+                        .and_then(|m| m.diagnostics(call_id))
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                let final_counters = counters.unwrap_or(&fallback);
+                let duration = entry
+                    .answered_at
+                    .map(|at| (entry.ended_at.unwrap_or(at) - at).max(0.0).round() as u64)
+                    .unwrap_or(0);
+                let srtp_key_probe = self.trace.take_srtp_key_probe_summary(call_id);
+                self.trace.note(
+                    call_id,
+                    "media_summary",
+                    &media_summary_detail(duration, final_counters, srtp_key_probe.as_deref()),
+                );
+            }
+        }
         self.trace.record(entry,suffix);
         let now = crate::auth::now();
         let peer = self.resolve_peer(&entry.call_type, &entry.thread_id, &entry.peer);
@@ -3013,6 +3049,43 @@ fn relay_detail(counters: &Value) -> String {
     )).collect::<Vec<_>>().join(" ")).unwrap_or_default()
 }
 
+fn media_summary_detail(duration: u64, counters: &Value, srtp_key_probe: Option<&str>) -> String {
+    let cnt = |key: &str| counters[key].as_u64().unwrap_or(0);
+    let relay_count = counters["relays"].as_array().map_or(0, Vec::len);
+    let safe_token = |key: &str| {
+        counters[key]
+            .as_str()
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 32
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .unwrap_or("-")
+    };
+    let probe_ok = counters["srtp_key_probe_ok"]
+        .as_bool()
+        .map_or_else(|| "-".to_owned(), |value| value.to_string());
+    let probe_packets = counters["srtp_key_probe_packets"]
+        .as_u64()
+        .map_or_else(|| "-".to_owned(), |value| value.to_string());
+    let probe_result = match safe_token("srtp_key_probe_result") {
+        "-" => srtp_key_probe.unwrap_or("-"),
+        value => value,
+    };
+    format!(
+        "duration_s={duration} rtp_rx={} rtp_tx={} video_rx={} relay_selected={} relay_switched={} relay_count={relay_count} {} srtp_key_src={} srtp_key_probe={probe_result} srtp_key_probe_ok={probe_ok} srtp_key_probe_packets={probe_packets}",
+        cnt("rtp_rx"),
+        cnt("rtp_tx"),
+        cnt("video_rx"),
+        cnt("relay_selected"),
+        cnt("relay_switched"),
+        relay_detail(counters),
+        safe_token("srtp_key_src"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3020,6 +3093,54 @@ mod tests {
     use crate::{test_support::{FakeZalo,Fixture},zalo::{crypto,http::{ZaloEndpoints,ZaloHttp},session::Session}};
 
     const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+
+    #[test]
+    fn media_summary_includes_compact_relay_counts() {
+        let detail = media_summary_detail(
+            6,
+            &json!({
+                "rtp_rx": 10,
+                "rtp_tx": 8,
+                "video_rx": 2,
+                "relay_selected": 1,
+                "relay_switched": 1,
+                "relays": [{"index": 2, "family": "IPv6", "joined": true, "probe_tx": 4, "type02_rx": 3, "rx_total": 10}],
+                "srtp_key_src": "probe",
+                "srtp_key_probe_ok": true,
+                "srtp_key_probe_packets": 5
+            }),
+            Some("ok=true packets=5"),
+        );
+        assert!(detail.contains("duration_s=6"));
+        assert!(detail.contains("rtp_rx=10 rtp_tx=8 video_rx=2"));
+        assert!(detail.contains("relay_selected=1 relay_switched=1 relay_count=1"));
+        assert!(detail.split_whitespace().any(|field| field == "r2=6j4/3/10"));
+        assert!(detail.contains("srtp_key_src=probe srtp_key_probe=ok=true packets=5 srtp_key_probe_ok=true srtp_key_probe_packets=5"));
+    }
+
+    struct StubMedia {
+        diagnostics: Value,
+    }
+
+    impl MediaTransport for StubMedia {
+        fn start(
+            &self,
+            _call_id: u32,
+            _relay: &RelayInfo,
+            _role: CallRole,
+            _options: MediaOptions,
+            _events: tokio::sync::mpsc::UnboundedSender<MediaEvent>,
+        ) -> Result<(), crate::calls::MediaError> {
+            Ok(())
+        }
+        fn send_init(&self, _: u32) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn set_hold_media(&self, _: u32, _: bool) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn send_audio(&self, _: u32, _: &[u8]) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn stop(&self, _: u32) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn diagnostics(&self, _call_id: u32) -> Option<Value> {
+            Some(self.diagnostics.clone())
+        }
+    }
 
     #[derive(Clone,Default)]
     struct Wire { requests: Arc<Mutex<Vec<(String,Value,String,String)>>> }
@@ -3037,7 +3158,7 @@ mod tests {
         Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":response})).unwrap()})).into_response()
     }
 
-    async fn service()->(Arc<CallService>,Wire,Fixture,FakeZalo) {
+    async fn service_with_media(media: Option<Arc<dyn MediaTransport>>) -> (Arc<CallService>, Wire, Fixture, FakeZalo) {
         let root=Fixture::new();
         let wire=Wire::default();
         let server=FakeZalo::spawn(Router::new().route("/api/voicecall/{*path}",get(fake_signal)).with_state(wire.clone())).await;
@@ -3046,8 +3167,101 @@ mod tests {
         let session:Session=serde_json::from_value(json!({"zpw_sek":"fake-cookie","zpw_enk":KEY,"device_id":"synthetic-device","uid":"fake-own","client":"pc"})).unwrap();
         let chat=Arc::new(Chat::new(Arc::new(http),endpoints,session,(24,697),Arc::new(std::sync::atomic::AtomicBool::new(true)),Arc::new(crate::zalo::file_async::FileAsync::default())));
         let hooks=Webhooks::open(&root.0,&json!({}));
-        let service=CallService::new(chat,hooks,Arc::new(EventHub::default()),None,&root.0);
+        let service=CallService::new(chat,hooks,Arc::new(EventHub::default()),media,&root.0);
         (service,wire,root,server)
+    }
+
+    async fn service()->(Arc<CallService>,Wire,Fixture,FakeZalo) {
+        service_with_media(None).await
+    }
+
+    #[tokio::test]
+    async fn good_call_finish_records_media_summary_with_relays() {
+        let media: Arc<dyn MediaTransport> = Arc::new(StubMedia {
+            diagnostics: json!({
+                "rtp_rx": 10,
+                "rtp_tx": 8,
+                "video_rx": 2,
+                "relay_selected": 1,
+                "relay_switched": 1,
+                "relays": [
+                    {"index": 0, "family": "IPv4", "joined": true, "probe_tx": 3, "type02_rx": 2, "rx_total": 4},
+                    {"index": 1, "family": "IPv6", "joined": true, "probe_tx": 4, "type02_rx": 3, "rx_total": 10}
+                ],
+                "srtp_key_src": "probe",
+                "srtp_key_probe_ok": true,
+                "srtp_key_probe_packets": 5
+            }),
+        });
+        let (service, _wire, root, _server) = service_with_media(Some(media)).await;
+        let service = service.with_min_ring(Duration::ZERO);
+        service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip",
+            "data":json!({"act":"request","callId":91,"callerId":"fake-peer",
+                "session":"synthetic-session","codec":CODEC,
+                "rtpAddress":"127.0.0.1:4300","rtcpAddress":"127.0.0.1:4301"}).to_string()}}]}));
+        service.answer(Some(91)).await.unwrap();
+        service.trace().note(91, "srtp_key_probe", "ok=true packets=5");
+        service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip",
+            "data":"{\"act\":\"end_call\",\"callId\":91}"}}]}));
+        assert_eq!(service.store.find(91).unwrap().detail, "peer_ended");
+        let log = std::fs::read_to_string(root.0.join("calltrace/91.log")).unwrap();
+        let summary = log
+            .lines()
+            .find(|line| line.contains(" stage=media_summary "))
+            .unwrap_or_else(|| panic!("missing media_summary in {log}"));
+        assert!(summary.contains("rtp_rx=10 rtp_tx=8 video_rx=2"), "{summary}");
+        assert!(summary.contains("relay_selected=1 relay_switched=1 relay_count=2"), "{summary}");
+        assert!(summary.contains(" r0=4j3/2/4 r1=6j4/3/10 "), "{summary}");
+        assert!(summary.contains(" srtp_key_src=<an> srtp_key_probe=<an> packets=5 "), "{summary}");
+        assert!(summary.ends_with(" srtp_key_probe_ok=<an> srtp_key_probe_packets=<an>"), "{summary}");
+        assert!(
+            log.lines().any(|line| line.ends_with(" stage=srtp_key_probe ok=true packets=5")),
+            "{log}"
+        );
+        assert!(log.contains("status=ended event=ended reason=peer_ended"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn busy_and_requestcall_error_record_media_summary() {
+        let media: Arc<dyn MediaTransport> = Arc::new(StubMedia { diagnostics: json!({}) });
+        let (service, _wire, root, _server) = service_with_media(Some(media)).await;
+        let service = service.with_min_ring(Duration::ZERO);
+        service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip",
+            "data":json!({"act":"request","callId":93,"callerId":"fake-peer",
+                "session":"synthetic-session","codec":CODEC,
+                "rtpAddress":"127.0.0.1:4300","rtcpAddress":"127.0.0.1:4301"}).to_string()}}]}));
+        service.answer(Some(93)).await.unwrap();
+        service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip",
+            "data":json!({"act":"request","callId":94,"callerId":"fake-peer-2",
+                "session":"synthetic-session-2","codec":CODEC}).to_string()}}]}));
+        assert_eq!(service.store.find(94).unwrap().detail, "busy_rejected");
+        let busy_log = std::fs::read_to_string(root.0.join("calltrace/94.log")).unwrap();
+        assert!(busy_log.contains("stage=busy"), "{busy_log}");
+        assert!(busy_log.contains("stage=media_summary"), "{busy_log}");
+        assert!(busy_log.contains("status=ended event=ended reason=busy_rejected"), "{busy_log}");
+        service.shutdown();
+
+        async fn fail_signal() -> axum::response::Response {
+            Json(json!({"error_code": -1, "error_message": "boom"})).into_response()
+        }
+        let err_root = Fixture::new();
+        let err_server = FakeZalo::spawn(Router::new().route("/api/voicecall/{*path}", get(fail_signal))).await;
+        let endpoints = ZaloEndpoints::loopback(err_server.addr);
+        let mut http = ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap();
+        http.session_cookie("zpw_sek", "fake-cookie").unwrap();
+        let session: Session = serde_json::from_value(json!({"zpw_sek":"fake-cookie","zpw_enk":KEY,"device_id":"synthetic-device","uid":"fake-own","client":"pc"})).unwrap();
+        let chat = Arc::new(Chat::new(Arc::new(http), endpoints, session, (24, 697), Arc::new(std::sync::atomic::AtomicBool::new(true)), Arc::new(crate::zalo::file_async::FileAsync::default())));
+        let hooks = Webhooks::open(&err_root.0, &json!({}));
+        let err_service = CallService::new(chat, hooks, Arc::new(EventHub::default()), None, &err_root.0);
+        let err = err_service.request(&json!({"callee_id": "fake-peer"})).await;
+        assert!(err.is_err());
+        let calls = err_service.store.snapshot()["calls"].as_array().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["status"], "error");
+        let err_id = calls[0]["call_id"].as_str().unwrap();
+        let err_log = std::fs::read_to_string(err_root.0.join(format!("calltrace/{err_id}.log"))).unwrap();
+        assert!(err_log.contains("stage=media_summary"), "{err_log}");
+        assert!(err_log.contains("status=error event=error"), "{err_log}");
     }
 
     #[tokio::test]

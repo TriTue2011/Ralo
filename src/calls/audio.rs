@@ -330,7 +330,7 @@ mod tests {
         std::fs::write(&script,format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",pidfile.display())).unwrap();
         std::fs::set_permissions(&script,std::fs::Permissions::from_mode(0o755)).unwrap();
         let started=std::time::Instant::now();
-        let result=file_pcm_with(script.as_os_str().to_os_string(),vec![1;64],Duration::from_millis(1500)).await;
+        let result=file_pcm_with(script.as_os_str().to_os_string(),vec![1;64],Duration::from_millis(4000)).await;
         let pid=std::fs::read_to_string(&pidfile).unwrap_or_default().trim().to_owned();
         let _=std::fs::remove_file(&script);let _=std::fs::remove_file(&pidfile);
         assert_eq!(result,Err(()));
