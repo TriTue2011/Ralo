@@ -397,36 +397,36 @@ impl CallService {
     }
 
     pub fn parse_events(batch: &Value) -> Vec<CallEvent> {
-        let Some(controls) = batch["controls"].as_array() else { return Vec::new(); };
-        let mut out = Vec::new();
-        for control in controls {
+        voip_controls(batch).filter_map(|control| {
             let content = &control["content"];
-            if !content.is_object() || content["act_type"] != "voip" { continue; }
-            let Some(root) = as_object(&content["data"]) else { continue; };
+            let root = as_object(&content["data"])?;
             let layers = super::relay::layers(&root);
-            let Some(action) = field(&layers, &["act", "type"]).or_else(|| Some(content["act"].clone())).and_then(|value|value_text(&value)).filter(|s| !s.is_empty()) else { continue; };
-            let Some(call_id) = field(&layers, &["callId", "call_id", "id"]).and_then(call_id) else { continue; };
-            let caller = field(&layers, &["uidN", "callerId", "uidFrom", "fromId", "hostCall"]).and_then(|value|value_text(&value)).unwrap_or_default();
-            if action == "request" && caller.is_empty() { continue; }
-            let call_type = event_call_type(&layers);
-            let session_id = field(&layers, &["session", "sessId"])
-                .and_then(|value| value_text(&value))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_default();
-            let rtp = event_address(&layers, true);
-            let rtcp = event_address(&layers, false);
-            let timestamp = field(&layers, &["ts"]).and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok()));
-            let dedup_raw = root.clone();
-            // B4: trích cờ needACK (dạng tường minh needACK/needAck, hoặc sFX đã parse sẵn của Android).
-            let need_ack = field(&layers, &["needACK", "needAck", "sFX"]).is_some_and(|v| parse_bool_flag(&v));
-            let ack_command = ack_command_for(&action.replace('_', "").replace('-', "").to_ascii_lowercase(), need_ack);
-            out.push(CallEvent { action, call_id, caller_id: caller,
-                caller_name: field(&layers, &["callerName", "caller_name", "name", "displayName"]).and_then(|value|value_text(&value)).unwrap_or_default(),
-                call_type, session_id,
-                codec: event_codec(&layers),
-                rtp_address: rtp.clone(), rtcp_address: if rtcp.is_empty() { rtp } else { rtcp }, timestamp, raw: dedup_raw, need_ack, ack_command });
-        }
-        out
+            let signal = CallSignal::from_layers(content, &layers);
+            Self::parse_event(root, &layers, signal)
+        }).collect()
+    }
+
+    fn parse_event(root: Value, layers: &[Value], signal: CallSignal) -> Option<CallEvent> {
+        let CallSignal { action, call_id, timestamp } = signal;
+        let call_id = call_id?;
+        if action.is_empty() { return None; }
+        let caller = field(layers, &["uidN", "callerId", "uidFrom", "fromId", "hostCall"]).and_then(|value|value_text(&value)).unwrap_or_default();
+        if action == "request" && caller.is_empty() { return None; }
+        let call_type = event_call_type(layers);
+        let session_id = field(layers, &["session", "sessId"])
+            .and_then(|value| value_text(&value))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let rtp = event_address(layers, true);
+        let rtcp = event_address(layers, false);
+        // B4: trích cờ needACK (dạng tường minh needACK/needAck, hoặc sFX đã parse sẵn của Android).
+        let need_ack = field(layers, &["needACK", "needAck", "sFX"]).is_some_and(|v| parse_bool_flag(&v));
+        let ack_command = ack_command_for(&action.replace('_', "").replace('-', "").to_ascii_lowercase(), need_ack);
+        Some(CallEvent { action, call_id, caller_id: caller,
+            caller_name: field(layers, &["callerName", "caller_name", "name", "displayName"]).and_then(|value|value_text(&value)).unwrap_or_default(),
+            call_type, session_id,
+            codec: event_codec(layers),
+            rtp_address: rtp.clone(), rtcp_address: if rtcp.is_empty() { rtp } else { rtcp }, timestamp, raw: root, need_ack, ack_command })
     }
 
     /// Process call controls identically whether they arrived through WS or either poll.
@@ -435,44 +435,57 @@ impl CallService {
     }
 
     pub fn handle_batch_from(self: &Arc<Self>, batch: &Value, via: &str) {
+        self.handle_batch_from_at(batch, via, crate::auth::now());
+    }
+
+    pub(crate) fn handle_batch_from_at(self: &Arc<Self>, batch: &Value, via: &str, received_at: f64) {
         if !self.chat.is_active() { return; }
         let _batch = self.batch_gate.lock().unwrap();
         let ws_cmd = batch["_ws_cmd"].as_u64();
-        let parsed = Self::parse_events(batch);
-        if parsed.is_empty()
-            && let Some(controls) = batch["controls"].as_array()
-        {
-            for control in controls {
-                let content = &control["content"];
-                if content.is_object() && content["act_type"] == "voip" {
-                    let raw_act = as_object(&content["data"])
-                        .and_then(|root| field(&super::relay::layers(&root), &["act", "type"]))
-                        .or_else(|| Some(content["act"].clone()))
-                        .and_then(|v| value_text(&v))
-                        .unwrap_or_else(|| "unknown".into());
-                    self.trace.note_general("signal_rx", &format!("via={via} act={} parsed=false", safe_act(&raw_act)));
+        let cmd = ws_cmd.map_or_else(|| "-".into(), |cmd| cmd.to_string());
+        let sub = batch["_ws_sub"].as_u64().map_or_else(|| "-".into(), |sub| sub.to_string());
+        for control in voip_controls(batch) {
+            let content = &control["content"];
+            let root = as_object(&content["data"]);
+            let layers = root.as_ref().map_or_else(Vec::new, super::relay::layers);
+            let signal = CallSignal::from_layers(content, &layers);
+            let norm = signal.action.replace('_', "").replace('-', "").to_ascii_lowercase();
+            let request_timing = if matches!(norm.as_str(), "request" | "grouprequest") {
+                let seconds = signal_timestamp_seconds(signal.timestamp).or_else(|| {
+                    [content, control, batch].into_iter()
+                        .find_map(|value| signal_timestamp_seconds(signal_timestamp(&value["ts"])))
+                });
+                let delay_ms = seconds
+                    .map_or_else(|| "-".into(), |ts| (((received_at - ts) * 1000.0).round() as i64).to_string());
+                format!("cmd={cmd} sub={sub} delay_ms={delay_ms}")
+            } else {
+                String::new()
+            };
+            let call_id = signal.call_id.unwrap_or_default();
+            let Some(event) = root.and_then(|root| Self::parse_event(root, &layers, signal)) else {
+                if request_timing.is_empty() {
+                    self.trace.note(call_id, "signal_rx", &format!("via={via} cmd={cmd} sub={sub} act={} parsed=false", safe_act(&norm)));
+                } else {
+                    self.trace.note(call_id, "incoming_request", &format!("via={via} {request_timing} ignored=true parsed=false"));
                 }
-            }
-        }
-        for event in parsed {
+                continue;
+            };
             self.maybe_ack(&event, via);
             if let Some(first_via) = self.duplicate(&event, via) {
-                let norm_dup = event.action.replace('_', "").replace('-', "").to_ascii_lowercase();
-                if norm_dup == "request" && first_via != via {
+                if !request_timing.is_empty() {
                     self.trace.note(
                         event.call_id,
                         "incoming_request",
                         &format!(
-                            "via={via} ignored=true reason=duplicate same_raw=true first_via={}",
+                            "via={via} ignored=true reason=duplicate same_raw=true first_via={} {request_timing}",
                             safe_act(&first_via)
                         ),
                     );
                 }
                 continue;
             }
-            let norm = event.action.replace('_', "").replace('-', "").to_ascii_lowercase();
             match norm.as_str() {
-                "request" => self.incoming_request(event, via, ws_cmd),
+                "request" => self.incoming_request(event, via, ws_cmd, &request_timing),
                 "grouprequest" => {
                     let layers = super::relay::layers(&event.raw);
                     let group = field(&layers, &["groupId", "group_id", "grid", "gid"])
@@ -485,9 +498,11 @@ impl CallService {
                             self.trace.note(
                                 event.call_id,
                                 "incoming_request",
-                                &format!("via={via} call_type=group peer={} web_only=true reason={}", trace::mask_middle(&peer), chat::WEB_CALL_UNSUPPORTED_ERROR),
+                                &format!("via={via} call_type=group {request_timing} peer={} web_only=true reason={}", trace::mask_middle(&peer), chat::WEB_CALL_UNSUPPORTED_ERROR),
                             );
                             self.changed(&entry, "incoming");
+                        } else {
+                            self.trace.note(event.call_id, "incoming_request", &format!("via={via} {request_timing} ignored=true reason=duplicate"));
                         }
                         continue;
                     }
@@ -495,10 +510,12 @@ impl CallService {
                         self.trace.note(
                             event.call_id,
                             "incoming_request",
-                            &format!("via={via} call_type=group peer={} unsupported=group", trace::mask_middle(&peer)),
+                            &format!("via={via} call_type=group {request_timing} peer={} unsupported=group", trace::mask_middle(&peer)),
                         );
                         self.changed(&entry, "incoming");
                         self.arm_incoming_timeout(event.call_id);
+                    } else {
+                        self.trace.note(event.call_id, "incoming_request", &format!("via={via} {request_timing} ignored=true reason=duplicate"));
                     }
                 }
                 "ringring" => {
@@ -648,7 +665,7 @@ impl CallService {
         None
     }
 
-    fn incoming_request(self: &Arc<Self>, event: CallEvent, via: &str, ws_cmd: Option<u64>) {
+    fn incoming_request(self: &Arc<Self>, event: CallEvent, via: &str, ws_cmd: Option<u64>, timing: &str) {
         if self.store.has_call(event.call_id) {
             let prev_raw = self.incoming_raw.lock().unwrap().get(&event.call_id).cloned();
             let shape = incoming_shape_detail(&event.raw, ws_cmd);
@@ -674,16 +691,15 @@ impl CallService {
             self.trace.note(
                 event.call_id,
                 "incoming_request",
-                &format!("via={via} ignored=true reason=duplicate{cmp} {shape}"),
+                &format!("via={via} ignored=true reason=duplicate{cmp} {timing} {shape}"),
             );
             return;
         }
-        if let Some(ts) = event.timestamp {
-            let seconds = if ts > 1e11 { ts / 1000.0 } else { ts };
+        if let Some(seconds) = signal_timestamp_seconds(event.timestamp) {
             let max_age = env_seconds("ZALO_PC_INCOMING_MAX_AGE", MAX_INCOMING_AGE, 86400.0).as_secs_f64();
             let age = crate::auth::now() - seconds;
-            if max_age > 0.0 && seconds > 1e9 && age > max_age {
-                self.trace.note(event.call_id, "incoming_request", &format!("via={via} ignored=true reason=stale_event age_s={age:.0}"));
+            if max_age > 0.0 && age > max_age {
+                self.trace.note(event.call_id, "incoming_request", &format!("via={via} {timing} ignored=true reason=stale_event age_s={age:.0}"));
                 return;
             }
         }
@@ -705,12 +721,14 @@ impl CallService {
                     event.call_id,
                     "incoming_request",
                     &format!(
-                        "via={via} call_type={call_type} peer={} web_only=true reason={} {shape_detail} {startup_detail}",
+                        "via={via} call_type={call_type} {timing} peer={} web_only=true reason={} {shape_detail} {startup_detail}",
                         trace::mask_middle(&peer),
                         chat::WEB_CALL_UNSUPPORTED_ERROR,
                     ),
                 );
                 self.changed(&entry, "incoming");
+            } else {
+                self.trace.note(event.call_id, "incoming_request", &format!("via={via} {timing} ignored=true reason=duplicate"));
             }
             return;
         }
@@ -723,6 +741,7 @@ impl CallService {
             })
         };
         if let Some(active_id) = busy_active {
+            self.trace.note(event.call_id, "incoming_request", &format!("via={via} call_type={call_type} {timing} ignored=true reason=busy"));
             if let Some(entry) = self.store.busy(event.call_id, &peer, &event.caller_id, call_type, now) {
                 self.trace.note(
                     event.call_id,
@@ -757,7 +776,10 @@ impl CallService {
         for old in &superseded {
             self.cleanup_superseded(old);
         }
-        let Some(entry) = entry else { return; };
+        let Some(entry) = entry else {
+            self.trace.note(event.call_id, "incoming_request", &format!("via={via} {timing} ignored=true reason=duplicate"));
+            return;
+        };
         let calls_seen = self.calls_seen.fetch_add(1, Ordering::AcqRel) + 1;
         let startup_detail = self.startup_detail(calls_seen);
         let shape_detail = incoming_shape_detail(&event.raw, ws_cmd);
@@ -765,7 +787,7 @@ impl CallService {
             event.call_id,
             "incoming_request",
             &format!(
-                "via={via} call_type={call_type} peer={} has_rtp={} rtp={} has_session={} session_len={} {shape_detail} {startup_detail}",
+                "via={via} call_type={call_type} {timing} peer={} has_rtp={} rtp={} has_session={} session_len={} {shape_detail} {startup_detail}",
                 trace::mask_middle(&peer),
                 !event.rtp_address.is_empty(),
                 trace::safe_relay_addr(&event.rtp_address),
@@ -787,30 +809,48 @@ impl CallService {
         });
         self.changed(&entry, "incoming");
         self.arm_incoming_timeout(event.call_id);
-        if !self.chat.is_web_session() {
-            let chat = self.chat.clone();
-            let caller_id = event.caller_id;
-            let call_id = event.call_id;
-            let imei = chat.device().to_owned();
-            let weak = Arc::downgrade(self);
-            tokio::spawn(async move {
-                match chat.voicecall("ringring", json!({"callerId":caller_id,"callId":call_id,"status":0,"imei":imei})).await {
-                    Ok(_) => {
-                        if let Some(service) = weak.upgrade() {
-                            if let Some(offer) = service.offers.lock().unwrap().get_mut(&call_id) {
-                                offer.ringring_sent = true;
-                            }
-                            service.trace.note(call_id, "ringring", "async=true ok=true");
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(service) = weak.upgrade() {
-                            service.trace.note(call_id, "ringring", &format!("async=true ok=false {}", chat_error_detail(&err)));
-                        }
-                    }
+        let call_id = event.call_id;
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            if let Some(service) = weak.upgrade() {
+                let _ = service.ring_incoming(call_id, "async").await;
+            }
+        });
+    }
+
+    async fn ring_incoming(&self, call_id: u32, mode: &str) -> Result<(), CallServiceError> {
+        let (caller_id, mut cancel) = {
+            // Chờ cả batch, vì cancel có thể đứng ngay sau request trong cùng gói.
+            let _batch = self.batch_gate.lock().unwrap();
+            let mut signals = self.call_cancel.lock().unwrap();
+            self.require_incoming(call_id)?;
+            let offers = self.offers.lock().unwrap();
+            let offer = offers.get(&call_id).ok_or(CallServiceError::Business("no_incoming_call"))?;
+            if offer.ringring_sent {
+                self.trace.note(call_id, "ringring", "already_sent=true");
+                return Ok(());
+            }
+            let cancel = signals.entry(call_id).or_insert_with(|| tokio::sync::watch::channel(()).0).subscribe();
+            (offer.caller_id.clone(), cancel)
+        };
+        self.require_incoming(call_id)?;
+        let body = json!({"callerId":caller_id,"callId":call_id,"status":0,"imei":self.chat.device()});
+        let result = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err(CallServiceError::Business("no_incoming_call")),
+            result = self.chat.voicecall("ringring", body) => result,
+        };
+        self.require_incoming(call_id)?;
+        match result {
+            Ok(_) => {
+                if let Some(offer) = self.offers.lock().unwrap().get_mut(&call_id) {
+                    offer.ringring_sent = true;
                 }
-            });
+                self.trace.note(call_id, "ringring", &format!("{mode}=true ok=true"));
+            }
+            Err(err) => self.trace.note(call_id, "ringring", &format!("{mode}=true ok=false {}", chat_error_detail(&err))),
         }
+        Ok(())
     }
 
     fn peer_answer(self:&Arc<Self>, call_id: u32) {
@@ -1472,15 +1512,7 @@ impl CallService {
                 return Err(CallServiceError::Unsupported(reason));
             }
         };
-        if !offer.ringring_sent {
-            let rr = self.chat.voicecall("ringring",json!({"callerId":offer.caller_id,"callId":call_id,"status":0,"imei":self.chat.device()})).await;
-            match rr {
-                Ok(_) => self.trace.note(call_id, "ringring", "sync=true ok=true"),
-                Err(ref err) => self.trace.note(call_id, "ringring", &format!("sync=true ok=false {}", chat_error_detail(err))),
-            }
-        } else {
-            self.trace.note(call_id, "ringring", "already_sent=true");
-        }
+        self.ring_incoming(call_id, "sync").await?;
         let raw=self.incoming_raw.lock().unwrap().get(&call_id).cloned().unwrap_or(Value::Null);
         let mode=self.modes.resolve(std::env::var("ZALO_PC_INCOMING_HOLD_MEDIA").ok().as_deref(),std::env::var("ZALO_PC_INCOMING_ANSWER_EARLY_BODY").ok().as_deref());
         let mode_src = if mode.step.is_some() { "auto" } else { "env" };
@@ -2810,6 +2842,40 @@ fn as_object(value: &Value) -> Option<Value> {
 
 fn value_text(value: &Value) -> Option<String> {
     match value { Value::String(text) => Some(text.clone()), Value::Number(number) => Some(number.to_string()), _ => None }
+}
+
+struct CallSignal {
+    action: String,
+    call_id: Option<u32>,
+    timestamp: Option<f64>,
+}
+
+impl CallSignal {
+    fn from_layers(content: &Value, layers: &[Value]) -> Self {
+        Self {
+            action: field(layers, &["act", "type"])
+                .or_else(|| content.get("act").cloned())
+                .and_then(|act| value_text(&act))
+                .unwrap_or_default(),
+            call_id: field(layers, &["callId", "call_id", "id"]).and_then(call_id),
+            timestamp: field(layers, &["ts"]).as_ref().and_then(signal_timestamp),
+        }
+    }
+}
+
+fn voip_controls(batch: &Value) -> impl Iterator<Item = &Value> {
+    batch["controls"].as_array().into_iter().flatten()
+        .filter(|control| control["content"]["act_type"] == "voip")
+}
+
+fn signal_timestamp(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn signal_timestamp_seconds(timestamp: Option<f64>) -> Option<f64> {
+    timestamp
+        .map(|ts| if ts > 1e11 { ts / 1000.0 } else { ts })
+        .filter(|ts| ts.is_finite() && *ts > 1e9)
 }
 
 fn field(layers: &[Value], keys: &[&str]) -> Option<Value> {

@@ -78,6 +78,47 @@ fn event(action:&str,id:u32)->Value {
 async fn flush(){for _ in 0..12{tokio::task::yield_now().await;}tokio::time::sleep(Duration::from_millis(20)).await;}
 
 #[tokio::test]
+async fn call_request_cancelled_in_same_poll_batch_sends_no_ringring() {
+    let (service, _media, wire, root, _server) = setup(0, 0, false, false).await;
+    let received_at = crate::auth::now();
+    let batch = json!({"controls": [
+        {"content": {"act_type": "voip", "data": {
+            "act": "request", "callId": 73302, "callerId": "fake-peer",
+            "callType": 0, "ts": (received_at - 0.250) * 1000.0,
+        }}},
+        {"content": {"act_type": "voip", "data": {"act": "request", "callId": 73304}}},
+        {"content": {"act_type": "voip", "data": {"act": "cancel", "callId": 73302}}},
+    ]});
+    service.handle_batch_from_at(&batch, "ctrl_poll", received_at);
+    let ended = service.store.find(73302).unwrap();
+    assert_eq!((ended.status.as_str(), ended.detail.as_str()), ("ended", "missed"));
+
+    // Đợi mock nhận ringring của cuộc còn đổ chuông để kiểm tra cả đường gửi.
+    service.handle_batch_from(&event("request", 73303), "ctrl_poll");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if wire.requests.lock().unwrap().iter().any(|(path, body)| {
+                path.ends_with("/ringring") && body["callId"] == 73303
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    flush().await;
+    assert!(!wire.requests.lock().unwrap().iter().any(|(path, body)| {
+        path.ends_with("/ringring") && body["callId"] == 73302
+    }));
+    let trace = std::fs::read_to_string(root.0.join("calltrace/73302.log")).unwrap();
+    assert!(trace.contains("stage=incoming_request via=ctrl_poll call_type=user cmd=- sub=- delay_ms=250"), "{trace}");
+    assert!(!trace.contains("stage=ringring"), "{trace}");
+    let invalid = std::fs::read_to_string(root.0.join("calltrace/73304.log")).unwrap();
+    assert!(invalid.contains("stage=incoming_request via=ctrl_poll cmd=- sub=- delay_ms=- ignored=true parsed=false"), "{invalid}");
+}
+
+#[tokio::test]
 async fn stale_media_events_cannot_end_a_replacement_worker_for_the_same_call() {
     let (service,media,_wire,_root,_server)=setup(0,0,false,false).await;
     let requested=service.request(&json!({"callee_id":"synthetic-peer"})).await.unwrap();let id=requested["call_id"].as_u64().unwrap() as u32;

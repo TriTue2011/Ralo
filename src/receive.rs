@@ -216,7 +216,7 @@ async fn run_ws_consumer(
     let mut msg = WsChannelState::from_cursor(cursors.load(Channel::Msg, &uid));
     let mut ctrl = WsChannelState::from_cursor(cursors.load(Channel::Ctrl, &uid));
     while let Some(QueuedWsFrame { data, epoch: frame_epoch, conn_gen: frame_conn_gen }) = receiver.recv().await {
-        if ingress.handle_from(data.clone(), "ws").await.is_err() {
+        if ingress.handle_ws_after_call_controls(data.clone()).await.is_err() {
             ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
             continue;
         }
@@ -460,6 +460,7 @@ impl SyncCoordinator {
         }
         let tag_cursors = cursors.clone();
         let tag_uid = uid.clone();
+        let call_ingress = self.ingress.clone();
         *worker = Some(tokio::spawn(ws::listen_with_outbound_resync(
             self.endpoints.clone(),
             options,
@@ -472,7 +473,9 @@ impl SyncCoordinator {
                 msg_epoch: tag_cursors.epoch(Channel::Msg, &tag_uid),
                 ctrl_epoch: tag_cursors.epoch(Channel::Ctrl, &tag_uid),
             },
-            |ctx, data| {
+            move |ctx, data, received_at| {
+                // Báo cuộc gọi ngay khi giải mã xong, trước hàng đợi lưu tin và cursor.
+                call_ingress.handle_call_controls(&data, "ws", received_at);
                 let epoch = match ws_cursor_channel(&data) {
                     Channel::Msg => ctx.msg_epoch,
                     Channel::Ctrl => ctx.ctrl_epoch,
@@ -3572,17 +3575,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b4_ws_consumer_saves_cursor_after_successful_ingress_per_channel() {
         use axum::{
-            extract::ws::{Message as AxumWsMessage, WebSocketUpgrade},
+            extract::{State, ws::{Message as AxumWsMessage, WebSocketUpgrade}},
         };
 
         let root = Fixture::new();
+        let send_frames = Arc::new(tokio::sync::Notify::new());
         let fake = FakeZalo::spawn(Router::new().route(
             "/ws",
-            get(move |upgrade: WebSocketUpgrade| async move {
+            get(|State(send_frames): State<Arc<tokio::sync::Notify>>, upgrade: WebSocketUpgrade| async move {
                 upgrade.on_upgrade(move |mut socket| async move {
                     let _ = socket
                         .send(AxumWsMessage::Binary(ws::encode(1, 1, &json!({"key": KEY})).into()))
                         .await;
+                    send_frames.notified().await;
                     // Frame tin nhắn (kênh Msg) mang lastActionId mới.
                     let _ = socket
                         .send(AxumWsMessage::Binary(
@@ -3604,7 +3609,11 @@ mod tests {
                                 601,
                                 json!({
                                     "queueStatus": {"ctrlq": {"lastId": "77", "ids": ["70"]}},
-                                    "lastActionId": "700002"
+                                    "lastActionId": "700002",
+                                    "controls": [{"content": {"act_type": "voip", "data": {
+                                        "act": "request", "callId": 73301, "callerId": "peer-1",
+                                        "callType": 0, "ts": crate::auth::now() * 1000.0
+                                    }}}]
                                 }),
                             )
                             .into(),
@@ -3617,7 +3626,7 @@ mod tests {
                     }
                 })
             }),
-        ))
+        ).with_state(send_frames.clone()))
         .await;
 
         let config = root
@@ -3643,6 +3652,22 @@ mod tests {
         )
         .unwrap();
 
+        // Cuộc gọi phải tới ngay qua socket, trong khi consumer chưa thể lưu tin/cursor.
+        let gate = receive.ingress.lock_batch_data_for_test().await;
+        send_frames.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(call) = receive.calls.store.find(73301) {
+                    assert_eq!((call.status.as_str(), call.call_type.as_str()), ("incoming", "user"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(gate);
+
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let stored = CursorStore::open(&root.0);
@@ -3663,6 +3688,10 @@ mod tests {
         assert!(restarted.load(Channel::Msg, "fake-own").param().starts_with("700001,"));
         assert!(restarted.load(Channel::Ctrl, "fake-own").param().starts_with("700002,"));
         assert!(restarted.load(Channel::Msg, "fake-other").param().starts_with("1,"));
+        let trace = std::fs::read_to_string(root.0.join("calltrace/73301.log")).unwrap();
+        let requests: Vec<_> = trace.lines().filter(|line| line.contains("stage=incoming_request")).collect();
+        assert_eq!(requests.len(), 1, "{trace}");
+        assert!(requests[0].contains("via=ws call_type=user cmd=601 sub=1 delay_ms="), "{trace}");
 
         receive.stop();
     }
@@ -4071,7 +4100,7 @@ mod tests {
                 msg_epoch: tag_cursors.epoch(Channel::Msg, "fake-own"),
                 ctrl_epoch: tag_cursors.epoch(Channel::Ctrl, "fake-own"),
             },
-            |ctx, data| {
+            |ctx, data, _| {
                 let epoch = match ws_cursor_channel(&data) {
                     Channel::Msg => ctx.msg_epoch,
                     Channel::Ctrl => ctx.ctrl_epoch,

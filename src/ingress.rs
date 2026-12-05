@@ -1819,6 +1819,29 @@ impl Ingress {
     }
 
     pub async fn handle_from_with_stats(&self, data: Value, via: &str) -> Result<BatchStats, store::Error> {
+        self.handle_batch_data(data, via, Some(crate::auth::now())).await
+    }
+
+    pub(crate) fn handle_call_controls(&self, data: &Value, via: &str, received_at: f64) {
+        if !data["controls"].as_array().is_some_and(|controls| !controls.is_empty()) {
+            return;
+        }
+        let service = self.call_service.lock().unwrap().clone();
+        if let Some(service) = service {
+            service.handle_batch_from_at(data, via, received_at);
+        }
+    }
+
+    pub(crate) async fn handle_ws_after_call_controls(&self, data: Value) -> Result<BatchStats, store::Error> {
+        self.handle_batch_data(data, "ws", None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_batch_data_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
+
+    async fn handle_batch_data(&self, data: Value, via: &str, call_received_at: Option<f64>) -> Result<BatchStats, store::Error> {
         enum IngressWrite {
             Added,
             Enriched(Value),
@@ -1830,8 +1853,10 @@ impl Ingress {
         if let Some(hook) = phone_sync_hook {
             hook(&data);
         }
+        if let Some(received_at) = call_received_at {
+            self.handle_call_controls(&data, via, received_at);
+        }
         let call_service=self.call_service.lock().unwrap().clone();
-        if let Some(service)=&call_service { service.handle_batch_from(&data, via); }
         let _gate=self.gate.lock().await;
         let book=self.contacts.lock().unwrap().clone();
         let mut count=0usize;

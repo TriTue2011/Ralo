@@ -360,7 +360,7 @@ pub async fn listen_with_outbound_mapped<T, M, F>(
         outbound_slot,
         None,
         |_| (),
-        move |_, v| map_event(v),
+        move |_, v, _| map_event(v),
         on_state,
     )
     .await;
@@ -380,7 +380,7 @@ pub async fn listen_with_outbound_resync<T, S, Init, M, F>(
     T: Send + 'static,
     S: Send + Sync,
     Init: Fn(u64) -> S + Send + Sync,
-    M: Fn(&S, Value) -> T + Send + Sync,
+    M: Fn(&S, Value, f64) -> T + Send + Sync,
     F: Fn(&'static str, &str) + Send + Sync + 'static,
 {
     status.lock().unwrap().ping_seconds = options.ping.as_secs_f64();
@@ -661,7 +661,7 @@ async fn connection<F: Fn(&'static str, &str) + Send + Sync>(
     status: &Mutex<Status>,
     hook: &StateHook<F>,
 ) -> Result<(), Error> {
-    connection_with_outbound(endpoints, options, base, events, status, hook, None, 0, None, &(), &|_, v| v).await
+    connection_with_outbound(endpoints, options, base, events, status, hook, None, 0, None, &(), &|_, v, _| v).await
 }
 
 async fn connection_with_outbound<T, S, M, F>(
@@ -680,7 +680,7 @@ async fn connection_with_outbound<T, S, M, F>(
 where
     T: Send + 'static,
     S: Send + Sync,
-    M: Fn(&S, Value) -> T + Send + Sync,
+    M: Fn(&S, Value, f64) -> T + Send + Sync,
     F: Fn(&'static str, &str) + Send + Sync,
 {
     let mut url = endpoints.ws_url(base).map_err(|_| Error::Target)?;
@@ -830,7 +830,7 @@ where
                             match decode(&body, key.as_deref()) {
                                 Ok(decoded) => {
                                     if let Some(payload) = ws_event_payload(cmd, sub, &decoded) {
-                                        events.send(map_event(session_ctx, payload)).await.map_err(|_| Error::Network)?;
+                                        events.send(map_event(session_ctx, payload, now)).await.map_err(|_| Error::Network)?;
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
                                         state.last_event_at = Some(crate::auth::now());
@@ -863,7 +863,7 @@ where
                                         || route_media_sync
                                     {
                                         let is_msg = carries_messages(&payload) || route_media_sync;
-                                        events.send(map_event(session_ctx, payload)).await.map_err(|_| Error::Network)?;
+                                        events.send(map_event(session_ctx, payload, now)).await.map_err(|_| Error::Network)?;
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
                                         state.last_event_at = Some(crate::auth::now());
