@@ -25,7 +25,7 @@ RAW_BUILDERS = {
     "translateMessageSuggest": "translate_suggest",
     "updateTranslateSetting": "update_translate_setting",
 }
-TEMPLATE_EXPR_OPS = {"lit", "now", "ctx", "arg", "arg_or_ctx", "bool01", "str", "num", "json", "join"}
+TEMPLATE_EXPR_OPS = {"lit", "now", "ctx", "arg", "arg_or_ctx", "bool01", "str", "num", "json", "join", "phones"}
 RAW_PREFIX_REPLACE = re.compile(r'''[A-Za-z_][A-Za-z0-9_-]*\.replace\(/\^[A-Za-z0-9_-]+/, (?:"[^"\\$\r\n]*"|'[^'\\$\r\n]*')\)''')
 
 

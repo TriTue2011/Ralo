@@ -216,3 +216,53 @@ async fn svc_boundary_auth_types_and_upstream_error_codes() {
         assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,401,"{action}");
     }
 }
+
+#[tokio::test]
+async fn get_multi_users_by_phones_normalises_phones_and_rejects_invalid() {
+    let (app, _root, _fake, state, cookie) = setup().await;
+    for bad_input in [
+        json!({"phoneNumbers": []}),
+        json!({"phoneNumbers": ["abc"]}),
+        json!({"phoneNumbers": ["0900000000", "123"]}),
+        json!({"phoneNumbers": ""}),
+        json!({"phoneNumbers": true}),
+    ] {
+        let res = send(
+            &app,
+            "POST",
+            "/api/svc/get_multi_users_by_phones",
+            &cookie,
+            bad_input.to_string(),
+        )
+        .await;
+        assert_eq!(res.0, 400, "{bad_input}: {}", res.2);
+    }
+    assert!(state.calls.lock().unwrap().is_empty());
+
+    for (input_phones, expected_phones) in [
+        (
+            json!(["0900000000", "+84 900 000 001", "0084900000002", "+1 202 000 0000"]),
+            json!(["84900000000", "84900000001", "84900000002", "12020000000"]),
+        ),
+        (json!("0900000000"), json!(["84900000000"])),
+        (
+            json!("0900000000, +84900000001"),
+            json!(["84900000000", "84900000001"]),
+        ),
+    ] {
+        let res = send(
+            &app,
+            "POST",
+            "/api/svc/get_multi_users_by_phones",
+            &cookie,
+            json!({"phoneNumbers": input_phones}).to_string(),
+        )
+        .await;
+        assert_eq!(res.0, 200, "{input_phones}: {}", res.2);
+        let calls = state.calls.lock().unwrap();
+        let (method, path, body) = calls.last().unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/api/friend/profile/multiget");
+        assert_eq!(body["phones"], expected_phones);
+    }
+}

@@ -1,4 +1,4 @@
-use std::{sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{future::Future,pin::Pin,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
 use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
@@ -40,6 +40,13 @@ fn batch_has_more(data: &Value) -> bool {
 
 type RevokeCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 type ResetCallback = Arc<dyn Fn() + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthProbe {
+    Alive,
+    Dead,
+}
+type AuthProbeFuture = Pin<Box<dyn Future<Output = AuthProbe> + Send>>;
+type AuthProbeCallback = Arc<dyn Fn() -> AuthProbeFuture + Send + Sync>;
 
 pub struct Poller {
     pub cursor:Cursor, pub index:usize, urls:Vec<String>, timeout:Duration, endpoints:ZaloEndpoints,
@@ -47,12 +54,13 @@ pub struct Poller {
     base_backoff:Duration, max_backoff:Duration, poll_pause:Duration,
     on_revoke: Option<RevokeCallback>,
     on_reset: Option<ResetCallback>,
+    auth_probe: Option<AuthProbeCallback>,
 }
 impl Poller {
     pub fn new(urls:Vec<String>,seconds:u64,endpoints:ZaloEndpoints,http:Arc<ZaloHttp>,key:String,identity:(i64,i64),cursor:Cursor)->Self {
         Self {cursor,index:0,urls,timeout:Duration::from_secs(seconds.clamp(1,3600)+5),endpoints,http,key,identity,
             base_backoff:Duration::from_secs(3),max_backoff:Duration::from_secs(60),poll_pause:Duration::from_secs(1),
-            on_revoke:None,on_reset:None}
+            on_revoke:None,on_reset:None,auth_probe:None}
     }
     pub fn with_on_revoke(mut self, callback: RevokeCallback) -> Self {
         self.on_revoke = Some(callback);
@@ -60,6 +68,10 @@ impl Poller {
     }
     pub fn with_on_reset(mut self, callback: ResetCallback) -> Self {
         self.on_reset = Some(callback);
+        self
+    }
+    pub fn with_auth_probe(mut self, callback: AuthProbeCallback) -> Self {
+        self.auth_probe = Some(callback);
         self
     }
     pub fn with_backoff(mut self, base: Duration, max: Duration) -> Self {
@@ -204,6 +216,7 @@ impl Poller {
             if !valid.load(Ordering::Acquire){return;}
             let mut delay=self.poll_pause;
             let mut revoked_reason: Option<&'static str> = None;
+            let mut needs_auth_probe = false;
             {
                 let mut state=status.lock().unwrap();state.polls+=1;
                 match result {
@@ -220,8 +233,12 @@ impl Poller {
                         } else if error==Error::Auth {
                             state.auth_failed=true;auth_errors+=1;
                             if auth_errors>=2 {
-                                state.state="auth_failed";
-                                revoked_reason=Some(health::REASON_SESSION_REJECTED);
+                                if self.auth_probe.is_some() {
+                                    needs_auth_probe=true;
+                                } else {
+                                    state.state="auth_failed";
+                                    revoked_reason=Some(health::REASON_SESSION_REJECTED);
+                                }
                             } else {
                                 self.index=self.index.wrapping_add(1);
                                 state.state="backoff";delay=Self::backoff_delay(self.base_backoff,self.max_backoff,state.errors);
@@ -230,6 +247,29 @@ impl Poller {
                             state.auth_failed=false;auth_errors=0;
                             self.index=self.index.wrapping_add(1);
                             state.state="backoff";delay=Self::backoff_delay(self.base_backoff,self.max_backoff,state.errors);
+                        }
+                    }
+                }
+            }
+            if needs_auth_probe {
+                if let Some(probe) = self.auth_probe.clone() {
+                    let verdict = probe().await;
+                    if !valid.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut state = status.lock().unwrap();
+                    match verdict {
+                        AuthProbe::Dead => {
+                            state.state = "auth_failed";
+                            state.auth_failed = true;
+                            revoked_reason = Some(health::REASON_SESSION_REJECTED);
+                        }
+                        AuthProbe::Alive => {
+                            auth_errors = 0;
+                            self.index = self.index.wrapping_add(1);
+                            state.state = "backoff";
+                            state.auth_failed = false;
+                            delay = Self::backoff_delay(self.base_backoff, self.max_backoff, state.errors);
                         }
                     }
                 }
@@ -1108,5 +1148,142 @@ mod tests {
         assert!(recorded.len() >= 2);
         assert!(recorded[0].starts_with("200,40,"), "{}", recorded[0]);
         assert!(recorded[1].starts_with("81,1,"), "{}", recorded[1]);
+    }
+
+    #[tokio::test]
+    async fn auth_probe_alive_avoids_revoke_and_dead_revokes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/flaky/",
+                    get(move || {
+                        let h = h.clone();
+                        async move {
+                            let n = h.fetch_add(1, Ordering::Relaxed);
+                            if n < 2 {
+                                (StatusCode::UNAUTHORIZED, Json(json!({})))
+                            } else {
+                                (StatusCode::OK, Json(json!({"error_code": 0, "data": ""})))
+                            }
+                        }
+                    }),
+                )
+                .route("/auth/", get(|| async { StatusCode::UNAUTHORIZED })),
+        )
+        .await;
+
+        let root = crate::test_support::Fixture::new();
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let store = Arc::new(crate::store::Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Arc::new(Ingress::new(
+            store,
+            Arc::new(crate::events::EventHub::default()),
+            crate::webhooks::Webhooks::open(&root.0, &json!({})),
+            "fake-own".into(),
+        ));
+        let cursors = Arc::new(CursorStore::open(&root.0));
+
+        // 1. 2 lần 401 liên tiếp nhưng probe trả AuthProbe::Alive, sau đó server hồi phục
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let pc = probe_calls.clone();
+        let revoke_reasons = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let rr = revoke_reasons.clone();
+        let mut poller = Poller::new(
+            vec![format!("http://{}/flaky", fake.addr)],
+            1,
+            endpoints.clone(),
+            http.clone(),
+            String::new(),
+            (30, 695),
+            Cursor::default(),
+        )
+        .with_backoff(Duration::from_millis(2), Duration::from_millis(10))
+        .with_on_revoke(Arc::new(move |r| rr.lock().unwrap().push(r)))
+        .with_auth_probe(Arc::new(move || {
+            let pc = pc.clone();
+            Box::pin(async move {
+                pc.fetch_add(1, Ordering::Relaxed);
+                AuthProbe::Alive
+            })
+        }));
+        poller.poll_pause = Duration::from_millis(2);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let valid = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(poller.run(
+            Channel::Msg,
+            "fake-own".into(),
+            cursors.clone(),
+            ingress.clone(),
+            status.clone(),
+            valid.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(hits.load(Ordering::Relaxed) >= 3 && status.lock().unwrap().state == "running") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(valid.load(Ordering::Acquire));
+        valid.store(false, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+
+        assert!(probe_calls.load(Ordering::Relaxed) >= 1);
+        assert!(revoke_reasons.lock().unwrap().is_empty());
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.state, "running");
+            assert!(!st.auth_failed);
+        }
+
+        // 2. 2 lần 401 liên tiếp và probe trả AuthProbe::Dead => thu hồi phiên
+        let dead_probe_calls = Arc::new(AtomicUsize::new(0));
+        let dpc = dead_probe_calls.clone();
+        let dead_reasons = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let dr = dead_reasons.clone();
+        let dead_poller = Poller::new(
+            vec![format!("http://{}/auth", fake.addr)],
+            1,
+            endpoints,
+            http,
+            String::new(),
+            (30, 695),
+            Cursor::default(),
+        )
+        .with_backoff(Duration::from_millis(2), Duration::from_millis(10))
+        .with_on_revoke(Arc::new(move |r| dr.lock().unwrap().push(r)))
+        .with_auth_probe(Arc::new(move || {
+            let dpc = dpc.clone();
+            Box::pin(async move {
+                dpc.fetch_add(1, Ordering::Relaxed);
+                AuthProbe::Dead
+            })
+        }));
+        let dead_status = Arc::new(Mutex::new(Status::default()));
+        let dead_valid = Arc::new(AtomicBool::new(true));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            dead_poller.run(
+                Channel::Msg,
+                "fake-own".into(),
+                cursors,
+                ingress,
+                dead_status.clone(),
+                dead_valid.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(dead_probe_calls.load(Ordering::Relaxed), 1);
+        assert!(!dead_valid.load(Ordering::Acquire));
+        assert_eq!(dead_status.lock().unwrap().state, "auth_failed");
+        assert_eq!(*dead_reasons.lock().unwrap(), vec![health::REASON_SESSION_REJECTED]);
     }
 }

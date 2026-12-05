@@ -772,3 +772,236 @@ async fn zcloud_ssrf_and_18_actions_require_auth() {
         );
     }
 }
+
+#[derive(Clone)]
+struct ZCloudRetryState {
+    zcloud_key_calls: Arc<AtomicUsize>,
+    zfamily_key_calls: Arc<AtomicUsize>,
+    cloud_rotate: Arc<AtomicUsize>,
+    family_rotate: Arc<AtomicUsize>,
+    cloud_always_205: bool,
+    reply_outer_code: i64,
+    cloud_headers: Arc<Mutex<Vec<String>>>,
+    family_headers: Arc<Mutex<Vec<String>>>,
+}
+
+impl ZCloudRetryState {
+    fn new(cloud_always_205: bool, reply_outer_code: i64) -> Self {
+        Self {
+            zcloud_key_calls: Arc::new(AtomicUsize::new(0)),
+            zfamily_key_calls: Arc::new(AtomicUsize::new(0)),
+            cloud_rotate: Arc::new(AtomicUsize::new(0)),
+            family_rotate: Arc::new(AtomicUsize::new(0)),
+            cloud_always_205,
+            reply_outer_code,
+            cloud_headers: Arc::new(Mutex::new(Vec::new())),
+            family_headers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+async fn spawn_zcloud_app(uid: &str, dev: &str, fake_router: Router) -> (Router, String, Fixture, FakeZalo) {
+    let fake = FakeZalo::spawn(fake_router).await;
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "zpw_sek": "fake-cookie",
+            "uid": uid,
+            "client": "pc",
+            "device_id": dev,
+            "zpw_enk": SESSION_KEY,
+            "service_map": {
+                "zcloud": [format!("http://{}", fake.addr)],
+                "zfamily": [format!("http://{}", fake.addr)]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = login_ok(&app).await;
+    (app, cookie, root, fake)
+}
+
+async fn fake_zcloud_retry(State(state): State<ZCloudRetryState>, request: Request) -> Response {
+    let cloud_hdr = request
+        .headers()
+        .get("cloud-viewer-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let family_hdr = request
+        .headers()
+        .get("zfamily-viewer-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let (_method, path, _q, _encoded) = extract_params(request).await;
+
+    if path == "/api/getCloudViewerKey" {
+        let n = state.zcloud_key_calls.fetch_add(1, Ordering::SeqCst) + 1_usize;
+        let (vk, raw_key) = if n == 1 {
+            ("vk-stale-1", ZCLOUD_RAW_KEY)
+        } else {
+            ("vk-fresh-2", ZFAMILY_RAW_KEY)
+        };
+        return Json(json!({
+            "error_code": 0,
+            "data": crypto::session_encrypt(SESSION_KEY, &json!({
+                "error_code": 0,
+                "data": {"viewer_key": vk, "enk": STANDARD.encode(raw_key)}
+            }))
+            .unwrap()
+        }))
+        .into_response();
+    }
+    if path == "/api/getFamilyViewerKey" {
+        let n = state.zfamily_key_calls.fetch_add(1, Ordering::SeqCst) + 1_usize;
+        let (vk, raw_key) = if n == 1 {
+            ("vk-fam-1", ZFAMILY_RAW_KEY)
+        } else {
+            ("vk-fam-2", ZCLOUD_RAW_KEY)
+        };
+        return Json(json!({
+            "error_code": 0,
+            "data": crypto::session_encrypt(SESSION_KEY, &json!({
+                "error_code": 0,
+                "data": {"viewer_key": vk, "enk": STANDARD.encode(raw_key)}
+            }))
+            .unwrap()
+        }))
+        .into_response();
+    }
+
+    if path.starts_with("/zfamily/") {
+        assert!(cloud_hdr.is_none());
+        let vk = family_hdr.unwrap_or_default();
+        state.family_headers.lock().unwrap().push(vk.clone());
+        let rotated = state.family_rotate.load(Ordering::SeqCst) > 0_usize;
+        let expected_key = match (rotated, vk.as_str()) {
+            (false, "vk-fam-1") => STANDARD.encode(ZFAMILY_RAW_KEY),
+            (true, "vk-fam-1") => return Json(json!({"error_code": -205, "data": ""})).into_response(),
+            (true, "vk-fam-2") => STANDARD.encode(ZCLOUD_RAW_KEY),
+            _ => panic!("unexpected family viewer key: rotated={rotated} vk={vk}"),
+        };
+        let encrypted_reply = pc_zcloud_encrypt(&expected_key, &json!({"ok_path": path}));
+        return Json(json!({"error_code": state.reply_outer_code, "data": encrypted_reply})).into_response();
+    }
+
+    assert!(family_hdr.is_none());
+    let vk = cloud_hdr.unwrap_or_default();
+    state.cloud_headers.lock().unwrap().push(vk.clone());
+    if state.cloud_always_205 {
+        return Json(json!({"error_code": -205, "data": ""})).into_response();
+    }
+    let rotated = state.cloud_rotate.load(Ordering::SeqCst) > 0_usize;
+    let expected_key = match (rotated, vk.as_str()) {
+        (false, "vk-stale-1") => STANDARD.encode(ZCLOUD_RAW_KEY),
+        (true, "vk-stale-1") => return Json(json!({"error_code": -205, "data": ""})).into_response(),
+        (true, "vk-fresh-2") => STANDARD.encode(ZFAMILY_RAW_KEY),
+        _ => panic!("unexpected cloud viewer key: rotated={rotated} vk={vk}"),
+    };
+    let encrypted_reply = pc_zcloud_encrypt(&expected_key, &json!({"ok_path": path}));
+    Json(json!({"error_code": state.reply_outer_code, "data": encrypted_reply})).into_response()
+}
+
+#[tokio::test]
+async fn zcloud_outer_minus_904_succeeds_end_to_end() {
+    let state = ZCloudRetryState::new(false, -904_i64);
+    let (app, cookie, _root, _fake) = spawn_zcloud_app(
+        "fake-own-zc-904",
+        "fake-dev-zc-904",
+        Router::new().fallback(any(fake_zcloud_retry)).with_state(state),
+    )
+    .await;
+
+    let res = send(&app, "POST", "/api/svc/get_cloud_info", &cookie, "{}").await;
+    assert_eq!(res.0, 200, "{}", res.2);
+    assert_eq!(res.2["ok"], true);
+    assert_eq!(res.2["data"]["ok_path"], "/zalocloud/cloudinfopcweb/v1/info");
+}
+
+#[tokio::test]
+async fn zcloud_minus_205_evicts_cached_viewer_key_and_retries_once() {
+    let state = ZCloudRetryState::new(false, 0_i64);
+    let (app, cookie, _root, _fake) = spawn_zcloud_app(
+        "fake-own-zc-205-ok",
+        "fake-dev-zc-205-ok",
+        Router::new().fallback(any(fake_zcloud_retry)).with_state(state.clone()),
+    )
+    .await;
+
+    // Lần 1: lấy vk-stale-1 + ZCLOUD_RAW_KEY và lưu vào cache
+    let first = send(&app, "POST", "/api/svc/get_cloud_info", &cookie, "{}").await;
+    assert_eq!(first.0, 200, "{}", first.2);
+    assert_eq!(first.2["ok"], true);
+    assert_eq!(state.zcloud_key_calls.load(Ordering::SeqCst), 1);
+
+    // Đổi trạng thái máy giả: từ chối vk-stale-1 bằng -205, chỉ chấp nhận vk-fresh-2
+    state.cloud_rotate.store(1_usize, Ordering::SeqCst);
+
+    // Lần 2: đụng -205 từ khoá đệm -> xoá cache, xin vk-fresh-2 và thử lại 1 lần -> 200
+    let second = send(&app, "POST", "/api/svc/get_cloud_info", &cookie, "{}").await;
+    assert_eq!(second.0, 200, "{}", second.2);
+    assert_eq!(second.2["ok"], true);
+    assert_eq!(state.zcloud_key_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *state.cloud_headers.lock().unwrap(),
+        vec!["vk-stale-1".to_owned(), "vk-stale-1".to_owned(), "vk-fresh-2".to_owned()]
+    );
+
+    // Lần 3: dùng khoá mới vk-fresh-2 đã lưu trong cache, không gọi lại getCloudViewerKey
+    let third = send(&app, "POST", "/api/svc/get_cloud_info", &cookie, "{}").await;
+    assert_eq!(third.0, 200, "{}", third.2);
+    assert_eq!(state.zcloud_key_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *state.cloud_headers.lock().unwrap(),
+        vec![
+            "vk-stale-1".to_owned(),
+            "vk-stale-1".to_owned(),
+            "vk-fresh-2".to_owned(),
+            "vk-fresh-2".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn zcloud_minus_205_retries_at_most_once_and_family_also_refreshes() {
+    let state = ZCloudRetryState::new(true, 0_i64);
+    let (app, cookie, _root, _fake) = spawn_zcloud_app(
+        "fake-own-zc-205-max",
+        "fake-dev-zc-205-max",
+        Router::new().fallback(any(fake_zcloud_retry)).with_state(state.clone()),
+    )
+    .await;
+
+    // Cloud luôn trả -205 kể cả với khoá mới -> thử lại đúng 1 lần rồi trả 502
+    let cloud_res = send(&app, "POST", "/api/svc/get_cloud_info", &cookie, "{}").await;
+    assert_eq!(
+        (cloud_res.0, cloud_res.2),
+        (502, json!({"error": "outer error_code=-205"}))
+    );
+    assert_eq!(state.zcloud_key_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *state.cloud_headers.lock().unwrap(),
+        vec!["vk-stale-1".to_owned(), "vk-fresh-2".to_owned()]
+    );
+
+    // Family trên cùng session: lần 1 lấy vk-fam-1, sau đó bị -205 -> đổi sang vk-fam-2 và 200
+    let fam1 = send(&app, "POST", "/api/svc/get_family_profile", &cookie, "{}").await;
+    assert_eq!(fam1.0, 200, "{}", fam1.2);
+    assert_eq!(state.zfamily_key_calls.load(Ordering::SeqCst), 1);
+
+    state.family_rotate.store(1_usize, Ordering::SeqCst);
+    let fam2 = send(&app, "POST", "/api/svc/get_family_profile", &cookie, "{}").await;
+    assert_eq!(fam2.0, 200, "{}", fam2.2);
+    assert_eq!(fam2.2["ok"], true);
+    assert_eq!(fam2.2["data"]["ok_path"], "/zfamily/pc/family-profile/v1/family");
+    assert_eq!(state.zfamily_key_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *state.family_headers.lock().unwrap(),
+        vec!["vk-fam-1".to_owned(), "vk-fam-1".to_owned(), "vk-fam-2".to_owned()]
+    );
+}

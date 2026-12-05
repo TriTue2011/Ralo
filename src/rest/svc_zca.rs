@@ -555,6 +555,20 @@ fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
                     },
                     "json"=>json!(coerce(v,arg_kind)?.to_string()),
                     "join"=>if let Some(items)=v.as_array(){json!(items.iter().map(|v|v.as_str().map(str::to_owned).ok_or_else(||bad("join can chuoi"))).collect::<Result<Vec<_>,_>>()?.join(","))}else{json!(send::text(input,name)?)},
+                    "phones" => {
+                        let raw_list = parse_string_list(v, "so_dien_thoai_khong_hop_le")?;
+                        if raw_list.is_empty() {
+                            return Err(bad(&format!("thieu {name}")));
+                        }
+                        let normalized = raw_list
+                            .iter()
+                            .map(|raw| {
+                                super::wire::phone_wire(raw)
+                                    .ok_or_else(|| bad("so_dien_thoai_khong_hop_le"))
+                            })
+                            .collect::<Result<Vec<String>, Response>>()?;
+                        json!(normalized)
+                    }
                     _=>unreachable!("validated registry expression"),
                 }),
             },

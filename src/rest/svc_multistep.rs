@@ -339,13 +339,33 @@ fn extract_viewer_pair(resp: &Value) -> Option<ViewerKeyPair> {
     })
 }
 
+fn viewer_cache(is_family: bool) -> &'static Mutex<BoundedCache<ViewerKeyPair>> {
+    if is_family {
+        &ZFAMILY_VIEWER_CACHE
+    } else {
+        &ZCLOUD_VIEWER_CACHE
+    }
+}
+
+fn viewer_cache_key(receive: &Receive) -> String {
+    format!("{}|{}|{AUTH_HOST}", receive.chat.own(), receive.chat.device())
+}
+
+fn invalidate_viewer_cache(receive: &Receive, is_family: bool) {
+    viewer_cache(is_family)
+        .lock()
+        .unwrap()
+        .remove(&viewer_cache_key(receive));
+}
+
 async fn resolve_viewer_key(
     receive: &Receive,
     body: &Value,
     is_family: bool,
-) -> Result<ViewerKeyPair, Response> {
+    force_override: bool,
+) -> Result<(ViewerKeyPair, bool), Response> {
     if let Some(pair) = parse_viewer_info_override(body)? {
-        return Ok(pair);
+        return Ok((pair, true));
     }
     let force_val = body
         .get("forceRefresh")
@@ -359,17 +379,13 @@ async fn resolve_viewer_key(
     } else {
         "/api/getCloudViewerKey"
     };
-    let cache = if is_family {
-        &ZFAMILY_VIEWER_CACHE
-    } else {
-        &ZCLOUD_VIEWER_CACHE
-    };
-    let cache_key = format!("{}|{}|{AUTH_HOST}", receive.chat.own(), receive.chat.device());
+    let cache = viewer_cache(is_family);
+    let cache_key = viewer_cache_key(receive);
 
-    if !force_refresh {
+    if !force_refresh && !force_override {
         let cached = cache.lock().unwrap().get_cloned(&cache_key);
         if let Some(pair) = cached {
-            return Ok(pair);
+            return Ok((pair, false));
         }
     }
 
@@ -381,7 +397,7 @@ async fn resolve_viewer_key(
     let pair = extract_viewer_pair(&resp)
         .ok_or_else(|| send::upstream(ChatError::Protocol("thieu_viewer_key")))?;
     cache.lock().unwrap().insert(cache_key, pair.clone());
-    Ok(pair)
+    Ok((pair, false))
 }
 
 fn parse_upload_file_count(body: &Value) -> Result<i64, Response> {
@@ -564,6 +580,51 @@ fn zcloud_spec_and_body(
     Ok((method, is_family, path, req_body))
 }
 
+fn is_invalid_viewer_key_error(err: &ChatError) -> bool {
+    matches!(
+        err,
+        ChatError::Crypto(
+            crate::zalo::crypto::Error::Outer(Some(-205))
+                | crate::zalo::crypto::Error::Inner(Some(-205))
+        )
+    )
+}
+
+async fn send_zcloud_request(
+    receive: &Receive,
+    method: Method,
+    target_host: &str,
+    path: &str,
+    req_body: &Value,
+    is_family: bool,
+    pair: &ViewerKeyPair,
+) -> Result<Value, ChatError> {
+    // PC gửi viewer key bằng HEADER, không phải query (lớp `N`, `get headers()` ≈ @18844534):
+    // cloud → `cloud-viewer-key`, family → `zfamily-viewer-key`. Gửi qua query thì Zalo trả
+    // outer error_code=-205 (`invalid_cloud_viewer_key`, bảng mã PC ≈ @10734420).
+    let header_name = if is_family {
+        "zfamily-viewer-key"
+    } else {
+        "cloud-viewer-key"
+    };
+    let headers: Vec<(&str, &str)> = if pair.viewer_key.is_empty() {
+        Vec::new()
+    } else {
+        vec![(header_name, pair.viewer_key.as_str())]
+    };
+
+    svc_transport::request_with_key(
+        &receive.chat,
+        method,
+        target_host,
+        path,
+        Some(req_body).filter(|v| !v.is_null()),
+        pair.enk.as_deref(),
+        &headers,
+    )
+    .await
+}
+
 async fn run_zcloud(receive: &Receive, action: &str, body: &Value) -> Result<Value, Response> {
     let (method, is_family, path, req_body) = zcloud_spec_and_body(action, body)?;
     // Kiểm tra host đích TRƯỚC khi lấy viewer key: host đích độc (service map trỏ
@@ -575,28 +636,24 @@ async fn run_zcloud(receive: &Receive, action: &str, body: &Value) -> Result<Val
     } else {
         resolve_service_host(&receive.chat, "zcloud", None, "https://zcld.chat.zalo.me")?
     };
-    let pair = resolve_viewer_key(receive, body, is_family).await?;
-    // PC gửi viewer key bằng HEADER, không phải query (lớp `N`, `get headers()` ≈ @18844534):
-    // cloud → `cloud-viewer-key`, family → `zfamily-viewer-key`. Gửi qua query thì Zalo trả
-    // outer error_code=-205 (`invalid_cloud_viewer_key`, bảng mã PC ≈ @10734420).
-    let header_name = if is_family { "zfamily-viewer-key" } else { "cloud-viewer-key" };
-    let headers: Vec<(&str, &str)> = if pair.viewer_key.is_empty() {
-        Vec::new()
-    } else {
-        vec![(header_name, pair.viewer_key.as_str())]
-    };
-
-    svc_transport::request_with_key(
-        &receive.chat,
-        method,
-        &target_host,
-        path,
-        Some(&req_body).filter(|v| !v.is_null()),
-        pair.enk.as_deref(),
-        &headers,
-    )
-    .await
-    .map_err(send::upstream)
+    let (pair, from_override) = resolve_viewer_key(receive, body, is_family, false).await?;
+    match send_zcloud_request(receive, method, &target_host, path, &req_body, is_family, &pair).await {
+        Ok(data) => Ok(data),
+        Err(err) if !from_override && is_invalid_viewer_key_error(&err) => {
+            invalidate_viewer_cache(receive, is_family);
+            let (fresh_pair, _) = resolve_viewer_key(receive, body, is_family, true).await?;
+            match send_zcloud_request(receive, method, &target_host, path, &req_body, is_family, &fresh_pair).await {
+                Ok(data) => Ok(data),
+                Err(retry_err) => {
+                    if is_invalid_viewer_key_error(&retry_err) {
+                        invalidate_viewer_cache(receive, is_family);
+                    }
+                    Err(send::upstream(retry_err))
+                }
+            }
+        }
+        Err(err) => Err(send::upstream(err)),
+    }
 }
 
 #[cfg(test)]

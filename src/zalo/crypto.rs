@@ -170,7 +170,8 @@ pub fn postlogin(payload: &Value, encoded_key: &str) -> Result<Value, Error> {
 
 pub(crate) fn decrypt_cloud_with_key(payload: &Value, raw_key: &str) -> Result<Value, Error> {
     if let Some(code) = payload.get("error_code") {
-        if code.as_i64() != Some(0) {
+        // Lớp `N` của Zalo PC coi outer error_code 0 và -904 là thành công (`S={0:!0,[-904]:!0}`).
+        if !matches!(code.as_i64(), Some(0 | -904)) {
             return Err(Error::Outer(code.as_i64()));
         }
     }
@@ -476,6 +477,38 @@ mod tests {
         assert_eq!(
             decrypt_cloud_with_key(&json!({"error_code": 0, "data": double_encoded}), key16_b64),
             Ok(json!({"auto_backup": true}))
+        );
+    }
+
+    #[test]
+    fn cloud_outer_minus_904_accepted_by_cloud_only() {
+        let key16_b64 = "MDEyMzQ1Njc4OWFiY2RlZg==";
+        let flat = json!({"plan": 0, "quota": 536870912});
+        let pc_payload = encrypt_cloud_with_key(key16_b64, &flat).unwrap();
+        assert_eq!(
+            decrypt_cloud_with_key(&json!({"error_code": -904, "data": &pc_payload}), key16_b64),
+            Ok(flat)
+        );
+        assert_eq!(
+            decrypt_cloud_with_key(&json!({"error_code": -904, "data": ""}), key16_b64),
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            decrypt_cloud_with_key(&json!({"error_code": -904, "data": null}), key16_b64),
+            Ok(Value::Null)
+        );
+        let inner_err = encrypt_cloud_with_key(
+            key16_b64,
+            &json!({"error_code": 40001, "data": null}),
+        )
+        .unwrap();
+        assert_eq!(
+            decrypt_cloud_with_key(&json!({"error_code": -904, "data": &inner_err}), key16_b64),
+            Err(Error::Inner(Some(40001)))
+        );
+        assert_eq!(
+            postlogin(&json!({"error_code": -904, "data": ""}), key16_b64),
+            Err(Error::Outer(Some(-904)))
         );
     }
 

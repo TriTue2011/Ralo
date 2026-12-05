@@ -332,6 +332,7 @@ impl SyncCoordinator {
             return None;
         }
         let coord = Arc::downgrade(self);
+        let probe_coord = Arc::downgrade(self);
         let resync = self.ws_resync.clone();
         let poller = Poller::new(
             config.urls,
@@ -352,6 +353,34 @@ impl SyncCoordinator {
                 };
                 c.revoke(state, reason, "");
             }
+        }))
+        .with_auth_probe(Arc::new(move || {
+            let probe_coord = probe_coord.clone();
+            Box::pin(async move {
+                let Some(c) = probe_coord.upgrade() else {
+                    return poll::AuthProbe::Alive;
+                };
+                match c.probe_session_after_3003().await {
+                    SessionProbeOutcome::AuthFailed => poll::AuthProbe::Dead,
+                    SessionProbeOutcome::Alive => {
+                        c.health.record("poll", "auth_kiem_phien_song");
+                        eprintln!(
+                            "[poll] auth_kiem_phien {} ket_qua=phien_con_song thu_hoi=false",
+                            crate::auth::now() as u64
+                        );
+                        poll::AuthProbe::Alive
+                    }
+                    SessionProbeOutcome::NetworkExhausted => {
+                        c.health.record("poll", "auth_kiem_phien_loi_mang");
+                        eprintln!(
+                            "[poll] auth_kiem_phien {} ket_qua=loi_mang_het_thu thu_hoi=false",
+                            crate::auth::now() as u64
+                        );
+                        poll::AuthProbe::Alive
+                    }
+                    SessionProbeOutcome::Stopped => poll::AuthProbe::Alive,
+                }
+            })
         }))
         .with_on_reset(Arc::new(move || resync.request_current()));
         self.health.record(
@@ -2605,6 +2634,159 @@ mod tests {
         assert_eq!(st["ws"]["active"], false);
         assert_eq!(st["ws"]["last_close"]["code"], 3003);
         assert_eq!(st["ws"]["last_error"], "ws_bi_da");
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn poll_two_auth_errors_with_alive_keepalive_probe_does_not_revoke() {
+        let keepalive_hits = Arc::new(AtomicUsize::new(0));
+        let kh_msg = keepalive_hits.clone();
+        let kh_ka = keepalive_hits.clone();
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/msg/",
+                    get(move || {
+                        let kh = kh_msg.clone();
+                        async move {
+                            if kh.load(Ordering::Relaxed) == 0 {
+                                StatusCode::UNAUTHORIZED.into_response()
+                            } else {
+                                Json(json!({"error_code": 0, "data": null})).into_response()
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/keepalive",
+                    get(move || {
+                        let kh = kh_ka.clone();
+                        async move {
+                            kh.fetch_add(1, Ordering::Relaxed);
+                            Json(json!({
+                                "error_code": 0,
+                                "data": crypto::session_encrypt(
+                                    KEY,
+                                    &json!({"error_code": 0, "data": {"ok": true}})
+                                ).unwrap()
+                            }))
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "0")]).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.poll_backoff = Duration::from_millis(5);
+        settings.poll_max_backoff = Duration::from_millis(20);
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "poll_msg_urls": [format!("http://{}/msg", fake.addr)]
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &settings,
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(keepalive_hits.load(Ordering::Relaxed) >= 1
+                && receive.msg.lock().unwrap().state == "running")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(receive.valid.load(Ordering::Acquire));
+        assert!(receive.end_reason().is_none());
+        assert!(!receive.msg.lock().unwrap().auth_failed);
+        assert!(
+            receive
+                .coordinator
+                .health
+                .summary(20)["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["kind"] == "poll" && ev["detail"] == "auth_kiem_phien_song")
+        );
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn poll_two_auth_errors_with_dead_keepalive_probe_revokes_session() {
+        let keepalive_hits = Arc::new(AtomicUsize::new(0));
+        let kh = keepalive_hits.clone();
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route("/msg/", get(|| async { StatusCode::UNAUTHORIZED }))
+                .route(
+                    "/keepalive",
+                    get(move || {
+                        let kh = kh.clone();
+                        async move {
+                            kh.fetch_add(1, Ordering::Relaxed);
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "0")]).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.poll_backoff = Duration::from_millis(5);
+        settings.poll_max_backoff = Duration::from_millis(20);
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "poll_msg_urls": [format!("http://{}/msg", fake.addr)]
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &settings,
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let revoked = receive.revoked_notifier();
+            while receive.valid.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = revoked.notified() => (),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => (),
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(keepalive_hits.load(Ordering::Relaxed) >= 1);
+        assert_eq!(receive.end_reason(), Some(health::REASON_SESSION_REJECTED));
+        assert_eq!(receive.status()["sync"], "auth_failed");
         receive.stop();
     }
 
