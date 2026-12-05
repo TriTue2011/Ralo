@@ -299,14 +299,14 @@ pub fn incoming(value:&Value,allocated:&RelayInfo)->RelayInfo {
         let event_key = explicit_key(&ls);
         let caller_session_key = key_from_session(&session);
         let allocation_session_key = key_from_session(&allocated.session_id);
-        relay.srtp_key = allocation_key.clone().or_else(|| event_key.clone())
+        relay.srtp_key = event_key.clone().or_else(|| allocation_key.clone())
             .or_else(|| if mode.is_none() {
                 allocation_session_key.clone().or_else(|| caller_session_key.clone())
             } else {
                 caller_session_key.clone().or_else(|| allocation_session_key.clone())
             });
         for (source, key) in [
-            ("alloc", allocation_key), ("explicit", event_key),
+            ("explicit", event_key), ("alloc", allocation_key),
             ("session_relay", caller_session_key), ("session_alloc", allocation_session_key),
         ] {
             if let Some(key) = key {
@@ -525,16 +525,26 @@ mod tests {
             "srtpKey":"B".repeat(30)});
         let relay = incoming(&offer, &alloc);
         assert_eq!(relay.rtp_address, alloc.rtp_address);
-        assert_eq!(relay.srtp_key, alloc.srtp_key);
+        assert_eq!(relay.srtp_key, Some(vec![b'B'; 30]));
+        assert_eq!(incoming_key_src(&relay), "explicit");
         assert_eq!(relay.srtp_key_candidates, vec![
-            ("alloc", vec![b'A'; 30]), ("explicit", vec![b'B'; 30]),
+            ("explicit", vec![b'B'; 30]), ("alloc", vec![b'A'; 30]),
             ("session_relay", key_from_session(offer["session"].as_str().unwrap()).unwrap()),
             ("session_alloc", key_from_session(&alloc.session_id).unwrap()),
         ]);
         offer["srtpKey"] = json!("A".repeat(30));
         let relay = incoming(&offer, &alloc);
         assert_eq!(relay.srtp_key_candidates.len(), 3);
-        assert_eq!(incoming_key_src(&relay), "alloc");
+        assert_eq!(incoming_key_src(&relay), "explicit");
+        let no_explicit_offer = json!({"srtpMode":1, "session":"caller-session-0123456789abcdef"});
+        let fallback = incoming(&no_explicit_offer, &alloc);
+        assert_eq!(fallback.srtp_key, alloc.srtp_key);
+        assert_eq!(incoming_key_src(&fallback), "alloc");
+        assert_eq!(fallback.srtp_key_candidates, vec![
+            ("alloc", vec![b'A'; 30]),
+            ("session_relay", key_from_session(no_explicit_offer["session"].as_str().unwrap()).unwrap()),
+            ("session_alloc", key_from_session(&alloc.session_id).unwrap()),
+        ]);
         offer["srtpMode"] = json!(0);
         assert!(incoming(&offer, &alloc).srtp_key_candidates.is_empty());
     }

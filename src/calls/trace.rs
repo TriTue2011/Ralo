@@ -783,6 +783,38 @@ fn srtp_probe_source(value: &str) -> bool {
     matches!(value, "alloc" | "explicit" | "session_alloc" | "session_relay")
 }
 
+fn safe_srtp_key_token(value: &str) -> bool {
+    if value == "-" {
+        return true;
+    }
+    if value.is_empty() || value.len() > 48 {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in value.split(',') {
+        count += 1;
+        if count > 4 || part.is_empty() || part.len() > 15 {
+            return false;
+        }
+        if !part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return false;
+        }
+        let has_upper = part.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = part.bytes().any(|b| b.is_ascii_lowercase());
+        let has_digit = part.bytes().any(|b| b.is_ascii_digit());
+        if has_upper && (has_lower || has_digit) {
+            return false;
+        }
+        if part.len() >= 9 && part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn sanitize_detail(detail: &str) -> String {
     let normalized: String = detail
         .chars()
@@ -949,6 +981,25 @@ pub fn sanitize_detail(detail: &str) -> String {
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if low == "ok" {
                 let valid = srtp_probe_source(v) || matches!(v, "none" | "true" | "false" | "0" | "1" | "-");
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "srtp_key_src" {
+                let valid = safe_srtp_key_token(v);
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "srtp_key_probe" {
+                let valid = safe_srtp_key_token(v)
+                    || v.strip_prefix("ok=").is_some_and(|rest| {
+                        srtp_probe_source(rest) || matches!(rest, "true" | "false" | "none")
+                    });
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "srtp_key_probe_ok" {
+                let valid = srtp_probe_source(v)
+                    || matches!(v, "none" | "true" | "false" | "0" | "1" | "-");
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "srtp_key_probe_packets" {
+                let valid = v == "-"
+                    || (!v.is_empty()
+                        && v.len() <= 8
+                        && v.bytes().all(|b| b.is_ascii_digit()));
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if low == "keys" {
                 let valid = v == "-"
@@ -1911,5 +1962,41 @@ mod tests {
         assert!(body.contains(&format!("stage=offer_shape {shape}")), "{body}");
         assert!(body.contains(&format!("stage=srtp_auto {auto}")), "{body}");
         assert!(body.contains(&format!("stage=srtp_key_probe {probe}")), "{body}");
+    }
+
+    #[test]
+    fn media_summary_srtp_key_metadata_survives_sanitize_while_masking_key_material() {
+        let safe_summary = "srtp_key_src=explicit srtp_key_probe=ok=true packets=3 srtp_key_probe_ok=true srtp_key_probe_packets=3";
+        assert_eq!(sanitize_detail(safe_summary), safe_summary);
+
+        let safe_list = "srtp_key_src=- srtp_key_probe=alloc,explicit srtp_key_probe_ok=explicit srtp_key_probe_packets=-";
+        assert_eq!(sanitize_detail(safe_list), safe_list);
+
+        let masked = sanitize_detail(
+            "srtp_key_src=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY= \
+             srtp_key_probe=ExplicitMasterKey16Salt14Bytes \
+             srtp_key_probe=ok=MDEyMzQ1Njc4OWFiY2RlZg== \
+             srtp_key_probe_ok=MDEyMzQ1Njc4OWFiY2RlZg== \
+             srtp_key_probe_packets=090123456789 \
+             srtp_key=explicit srtp_key_raw=explicit",
+        );
+        for expected in [
+            "srtp_key_src=<an>",
+            "srtp_key_probe=<an>",
+            "srtp_key_probe_ok=<an>",
+            "srtp_key_probe_packets=<an>",
+            "srtp_key=<an>",
+            "srtp_key_raw=<an>",
+        ] {
+            assert!(masked.contains(expected), "missing `{expected}` in `{masked}`");
+        }
+        for secret in [
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            "ExplicitMasterKey16Salt14Bytes",
+            "MDEyMzQ1Njc4OWFiY2RlZg==",
+            "090123456789",
+        ] {
+            assert!(!masked.contains(secret), "leaked `{secret}` in `{masked}`");
+        }
     }
 }

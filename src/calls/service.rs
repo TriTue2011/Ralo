@@ -1660,10 +1660,10 @@ impl CallService {
             "forced"
         } else if ev_srtp_mode == Some(0) {
             "srtp_off"
-        } else if alloc_had_explicit_key {
-            "alloc_key"
         } else if super::relay::has_explicit_key(&raw_ls) {
             "event_key"
+        } else if alloc_had_explicit_key {
+            "alloc_key"
         } else if relay.srtp_key.is_some() {
             "session"
         } else {
@@ -3212,13 +3212,43 @@ mod tests {
         assert!(summary.contains("rtp_rx=10 rtp_tx=8 video_rx=2"), "{summary}");
         assert!(summary.contains("relay_selected=1 relay_switched=1 relay_count=2"), "{summary}");
         assert!(summary.contains(" r0=4j3/2/4 r1=6j4/3/10 "), "{summary}");
-        assert!(summary.contains(" srtp_key_src=<an> srtp_key_probe=<an> packets=5 "), "{summary}");
-        assert!(summary.ends_with(" srtp_key_probe_ok=<an> srtp_key_probe_packets=<an>"), "{summary}");
+        assert!(summary.contains(" srtp_key_src=probe srtp_key_probe=ok=true packets=5 "), "{summary}");
+        assert!(summary.ends_with(" srtp_key_probe_ok=true srtp_key_probe_packets=5"), "{summary}");
         assert!(
             log.lines().any(|line| line.ends_with(" stage=srtp_key_probe ok=true packets=5")),
             "{log}"
         );
         assert!(log.contains("status=ended event=ended reason=peer_ended"), "{log}");
+    }
+
+    #[test]
+    fn media_summary_shows_explicit_srtp_key_src_and_masks_long_key_values() {
+        let detail = media_summary_detail(
+            40,
+            &json!({
+                "rtp_rx": 100,
+                "rtp_tx": 90,
+                "video_rx": 0,
+                "relay_selected": 0,
+                "relay_switched": 0,
+                "relays": [{"index": 0, "family": "IPv4", "joined": true, "probe_tx": 1, "type02_rx": 1, "rx_total": 100}],
+                "srtp_key_src": "explicit",
+                "srtp_key_probe_ok": true,
+                "srtp_key_probe_packets": 3
+            }),
+            Some("ok=true packets=3"),
+        );
+        let sanitized = trace::sanitize_detail(&detail);
+        assert!(
+            sanitized.contains("srtp_key_src=explicit srtp_key_probe=ok=true packets=3 srtp_key_probe_ok=true srtp_key_probe_packets=3"),
+            "{sanitized}"
+        );
+        assert!(!sanitized.contains("srtp_key_src=<an>"), "{sanitized}");
+
+        let masked = trace::sanitize_detail(
+            "srtp_key_src=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY= srtp_key_probe=ExplicitMasterKey16Salt14Bytes",
+        );
+        assert_eq!(masked, "srtp_key_src=<an> srtp_key_probe=<an>");
     }
 
     #[tokio::test]
