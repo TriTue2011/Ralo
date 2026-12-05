@@ -2849,10 +2849,16 @@ function linkify(text, mentions) {
     linkify.pcEmoji = { data, values, pattern: codes.length ? new RegExp("(" + pcCode + "(?=" + pcCode + ")|:[A-Za-z0-9_+\\-]+:|" + alternatives + ")", "g") : null };
   }
   const emoji = data && linkify.pcEmoji;
+  // Mã chữ không thành biểu tượng khi đứng ngay sau CHỮ SỐ («15:38», «06:36» — 05/12 «:3» trong giờ bị đổi thành mặt
+  // cười) hoặc khi mã kết thúc bằng chữ/số mà dính tiếp chữ/số («:3abc»). «haha:v», «:D:D» vẫn đổi như cũ. Không dùng
+  // lookbehind trong regex vì WebKit của macOS 12 (Safari 15) không hỗ trợ.
+  const digit = /\p{N}/u, glued = /[\p{L}\p{N}]/u;
   const appendText = (part) => {
     const chunks = emoji && emoji.pattern ? part.split(emoji.pattern) : [part];
     chunks.forEach((chunk, i) => {
-      const value = i % 2 && emoji.values.get(chunk);
+      const before = i % 2 ? chunks[i - 1] : "", after = i % 2 ? chunks[i + 1] || "" : "";
+      const loose = !digit.test(before.slice(-1)) && !(glued.test(chunk.slice(-1)) && glued.test(after.charAt(0)));
+      const value = i % 2 && loose && emoji.values.get(chunk);
       if (value && value.url) frag.appendChild(h("img", { class: "msg-emoji", src: value.url, alt: chunk, title: chunk, draggable: "false" }));
       else if (chunk) frag.appendChild(document.createTextNode(value ? value.text : chunk));
     });

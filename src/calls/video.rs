@@ -2083,7 +2083,7 @@ pub fn stream_args(codec:h264::Codec)->Vec<String> {
     // Mức warning: lần đứng hình 05/12 ffmpeg không in gì ở mức error; stderr đã lọc và chỉ giữ dòng cuối.
     ["-hide_banner","-loglevel","warning","-nostdin","-threads","1","-filter_threads","1","-max_alloc","16777216",
         "-fflags","nobuffer","-flags","low_delay","-probesize","4096","-analyzeduration","0",
-        "-protocol_whitelist","pipe","-max_pixels","2073600","-f",codec.demuxer(),"-i","pipe:0","-an","-fps_mode","passthrough","-vf",
+        "-protocol_whitelist","pipe","-max_pixels","2073600","-flags2","+showall","-f",codec.demuxer(),"-i","pipe:0","-an","-fps_mode","passthrough","-vf",
         "scale=640:360:force_original_aspect_ratio=decrease,format=yuvj420p",
         "-q:v","7","-c:v","mjpeg","-threads","1","-flush_packets","1","-f","image2pipe","pipe:1"].into_iter().map(str::to_owned).collect()
 }
@@ -3356,6 +3356,9 @@ mod tests {
         for codec in [h264::Codec::H264, h264::Codec::Hevc] {
             let args = stream_args(codec);
             assert!(args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+            // Đo trên Mac 05/12 (ffmpeg 7.1.1, luồng 720×1280 nạp 15 khung/giây): không có cờ này ảnh ra trễ ~30 khung và
+            // mất ~40% khung (45/75); có cờ: trễ ~2–4 khung, 73–74/75.
+            assert!(args.windows(2).any(|w| w == ["-flags2", "+showall"]));
             assert!(args.windows(2).any(|w| w == ["-analyzeduration", "0"]));
             assert!(args.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
             assert!(args.windows(2).any(|w| w == ["-flush_packets", "1"]));

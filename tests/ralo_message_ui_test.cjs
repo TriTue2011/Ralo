@@ -29,6 +29,18 @@ test("renderer chung tin đến/đi đổi mã PC, ưu tiên mã dài", () => {
     assert.ok(fs.existsSync(path.join(__dirname, "..", "static/zalo", img.attrs.src.slice(4))));
   }
 });
+test("giờ dạng 15:38 không bị đổi «:3» thành biểu tượng; mã đứng riêng vẫn đổi (05/12)", () => {
+  const linkify = renderer();
+  const imgs = text => linkify(text).children.filter(n => n.tag === "img").map(n => n.attrs.alt);
+  const plain = text => linkify(text).children.map(n => n.text || "").join("");
+  for (const t of ["vợ của anh: 06:36, 07:29, 09:01", "anh Việt: 08:58, 15:38, 17:53, 19:36", "giờ 9:30", ":3abc"]) {
+    assert.deepEqual(imgs(t), [], t);
+    assert.equal(plain(t), t, t);
+  }
+  assert.deepEqual(imgs("vui :3 nhé"), [":3"]);
+  assert.deepEqual(imgs("haha:v"), [":v"]);
+  assert.deepEqual(imgs(":D:D"), [":D", ":D"]);
+});
 test("emoji không thay URL, inline/fenced code, @tag; không thêm mã ngoài PC", () => {
   const linkify = renderer();
   const text = "https://example.invalid/:v `:v` ```\n:))\n``` @Shop :v :not-zalo:";
