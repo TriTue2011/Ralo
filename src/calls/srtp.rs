@@ -34,6 +34,7 @@ impl SrtpFailKind {
     }
 }
 
+#[derive(Clone)]
 pub struct Srtp {
     key:Vec<u8>, auth:Vec<u8>, salt:Vec<u8>, tag_len:usize, send_roc:u32, send_last:Option<u16>,
     highest:Option<u64>, replay:u64,
@@ -46,6 +47,12 @@ impl Srtp {
     }
     pub fn new(material:&[u8])->Option<Self> {
         Self::with_tag_len(material, 10)
+    }
+    pub(crate) fn rekey_sender(&mut self, receiver: &Self) {
+        self.key.clone_from(&receiver.key);
+        self.auth.clone_from(&receiver.auth);
+        self.salt.clone_from(&receiver.salt);
+        self.tag_len = receiver.tag_len;
     }
     fn iv(&self,ssrc:u32,roc:u32,seq:u16)->[u8;16] {
         let mut iv=[0;16];iv[..14].copy_from_slice(&self.salt);

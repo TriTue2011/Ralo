@@ -230,11 +230,10 @@ pub fn offer_shape(value: &Value) -> String {
     if joined.is_empty() { "-".into() } else { joined }
 }
 
-pub fn incoming_key_src(value: &Value, allocation_key: bool, allocation_session: &str, relay: &RelayInfo) -> &'static str {
-    if relay.srtp_key.is_none() { return "none"; }
-    if allocation_key { return "alloc"; }
-    if has_explicit_key(&layers(value)) { return "explicit"; }
-    if srtp_mode(&layers(value)).is_none() && key_from_session(allocation_session).is_some() { "session_alloc" } else { "session_relay" }
+pub fn incoming_key_src(relay: &RelayInfo) -> &'static str {
+    relay.srtp_key.as_ref().and_then(|key| {
+        relay.srtp_key_candidates.iter().find(|(_, candidate)| candidate == key)
+    }).map_or("none", |(source, _)| *source)
 }
 
 pub fn allocation(value:&Value)->Option<RelayInfo> {
@@ -256,18 +255,18 @@ pub fn allocation(value:&Value)->Option<RelayInfo> {
     let session=text(&get(&ls,&["sessId","session"]));let token=text(&get(&ls,&["token"]));
     let key=explicit_key(&ls);
     Some(RelayInfo {rtp_address:primary.rtp_address,rtcp_address:primary.rtcp_address,
-        token:if token.is_empty(){session.clone()}else{token},session_id:session,srtp_key:key,srtp_auto_plain:false,backup_relays:relays,
+        token:if token.is_empty(){session.clone()}else{token},session_id:session,srtp_key:key,srtp_key_candidates:Vec::new(),srtp_auto_plain:false,backup_relays:relays,
         local_session:u32_id(&get(&ls,&["fromId"])),peer_session:u32_id(&get(&ls,&["toId"])),codec:text(&get(&ls,&["codec"]))})
 }
 /// Event relay wins. Each backup retains the event's session/role, never an allocation token.
 pub fn incoming(value:&Value,allocated:&RelayInfo)->RelayInfo {
     let ls=layers(value);
+    let session=text(&get(&ls,&["session","sessId"]));
     let from_event=allocation(value);
     let has_event=from_event.is_some();
     let mut relay=from_event.unwrap_or_else(||allocated.clone());
     if has_event {
-        let session=text(&get(&ls,&["session","sessId"]));
-        if !session.is_empty(){relay.session_id=session.clone();relay.token=session;}
+        if !session.is_empty(){relay.session_id=session.clone();relay.token=session.clone();}
         relay.local_session=u32_id(&get(&ls,&["uidTo"])).or(allocated.local_session);
         relay.peer_session=u32_id(&get(&ls,&["uidFrom"])).or(allocated.peer_session);
         for layer in &ls {
@@ -293,13 +292,30 @@ pub fn incoming(value:&Value,allocated:&RelayInfo)->RelayInfo {
     // Missing mode is not an explicit plain-RTP offer. Preserve the Python
     // allocation-session key fallback, independently of the selected relay.
     let mode = srtp_mode(&ls);
-    relay.srtp_key=allocated.srtp_key.clone().or_else(||explicit_key(&ls))
-        .or_else(|| if mode.is_none() {
-            key_from_session(&allocated.session_id).or_else(||key_from_session(&relay.session_id))
-        } else {
-            key_from_session(&relay.session_id)
-        });
-    if mode == Some(0) { relay.srtp_key = None; }
+    relay.srtp_key_candidates.clear();
+    relay.srtp_key = None;
+    if mode != Some(0) {
+        let allocation_key = allocated.srtp_key.as_ref().filter(|key| key.len() == 30).cloned();
+        let event_key = explicit_key(&ls);
+        let caller_session_key = key_from_session(&session);
+        let allocation_session_key = key_from_session(&allocated.session_id);
+        relay.srtp_key = allocation_key.clone().or_else(|| event_key.clone())
+            .or_else(|| if mode.is_none() {
+                allocation_session_key.clone().or_else(|| caller_session_key.clone())
+            } else {
+                caller_session_key.clone().or_else(|| allocation_session_key.clone())
+            });
+        for (source, key) in [
+            ("alloc", allocation_key), ("explicit", event_key),
+            ("session_relay", caller_session_key), ("session_alloc", allocation_session_key),
+        ] {
+            if let Some(key) = key {
+                if !relay.srtp_key_candidates.iter().any(|(_, candidate)| candidate == &key) {
+                    relay.srtp_key_candidates.push((source, key));
+                }
+            }
+        }
+    }
     relay.srtp_auto_plain = !has_srtp_mode(&ls) && relay.srtp_key.is_some();
     sanitize_backups(&mut relay.backup_relays,&relay.rtp_address);
     relay
@@ -498,7 +514,29 @@ mod tests {
         let relay = incoming(&offer, &RelayInfo::default());
         assert_eq!(relay.srtp_key, key_from_session(&relay.session_id));
         assert!(relay.srtp_auto_plain);
-        assert_eq!(incoming_key_src(&offer, false, "", &relay), "session_relay");
+        assert_eq!(incoming_key_src(&relay), "session_relay");
+    }
+
+    #[test]
+    fn incoming_srtp_candidates_keep_caller_session_without_event_endpoint_and_deduplicate() {
+        let alloc = allocation(&json!({"rtpAddress":"8.8.8.8:4200",
+            "sessId":"allocation-session-0123456789abcdef", "srtpKey":"A".repeat(30)})).unwrap();
+        let mut offer = json!({"srtpMode":1, "session":"caller-session-0123456789abcdef",
+            "srtpKey":"B".repeat(30)});
+        let relay = incoming(&offer, &alloc);
+        assert_eq!(relay.rtp_address, alloc.rtp_address);
+        assert_eq!(relay.srtp_key, alloc.srtp_key);
+        assert_eq!(relay.srtp_key_candidates, vec![
+            ("alloc", vec![b'A'; 30]), ("explicit", vec![b'B'; 30]),
+            ("session_relay", key_from_session(offer["session"].as_str().unwrap()).unwrap()),
+            ("session_alloc", key_from_session(&alloc.session_id).unwrap()),
+        ]);
+        offer["srtpKey"] = json!("A".repeat(30));
+        let relay = incoming(&offer, &alloc);
+        assert_eq!(relay.srtp_key_candidates.len(), 3);
+        assert_eq!(incoming_key_src(&relay), "alloc");
+        offer["srtpMode"] = json!(0);
+        assert!(incoming(&offer, &alloc).srtp_key_candidates.is_empty());
     }
 
     #[test]
@@ -526,7 +564,7 @@ mod tests {
         assert!(!shape.contains("anonymous-session") && !shape.contains("8.8.8.8"));
         let alloc = allocation(&json!({"rtpAddress":"8.8.4.4:4200","sessId":"allocation-session-0123456789abcdef"})).unwrap();
         let chosen = incoming(&offer, &alloc);
-        assert_eq!(incoming_key_src(&offer, false, &alloc.session_id, &chosen), "session_relay");
+        assert_eq!(incoming_key_src(&chosen), "session_relay");
         assert!(!chosen.srtp_auto_plain);
 
         let malformed_mode = json!({"rtpAddress":"9.9.9.9:4200","srtpMode":"invalid"});
@@ -611,6 +649,7 @@ mod tests {
             rtcp_address: "8.8.8.8:4201".into(),
             session_id: "synthetic-session".into(),
             srtp_key: Some(vec![7u8; 30]),
+            srtp_key_candidates: Vec::new(),
             srtp_auto_plain: false,
             backup_relays: vec![
                 RelayEndpoint { rtp_address: "8.8.4.4:4200".into(), rtcp_address: "8.8.4.4:4201".into() },

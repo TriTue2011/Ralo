@@ -445,6 +445,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "codec_negotiated" => "codec_negotiated",
         "crypto_mode" => "crypto_mode",
         "srtp_decision" => "srtp_decision",
+        "srtp_key_probe" => "srtp_key_probe",
         "offer_shape" => "offer_shape",
         "srtp_auto" => "srtp_auto",
         "relay_registration" => "relay_registration",
@@ -709,6 +710,10 @@ pub(super) fn safe_offer_path(path: &str) -> String {
     }).collect::<Vec<_>>().join(".")
 }
 
+fn srtp_probe_source(value: &str) -> bool {
+    matches!(value, "alloc" | "explicit" | "session_alloc" | "session_relay")
+}
+
 pub fn sanitize_detail(detail: &str) -> String {
     let normalized: String = detail
         .chars()
@@ -867,6 +872,12 @@ pub fn sanitize_detail(detail: &str) -> String {
                 let valid = matches!(v, "alloc" | "explicit" | "session_alloc" | "session_relay"
                     | "none" | "session" | "forced" | "srtp_off" | "alloc_key" | "event_key");
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "tried" {
+                let valid = v.split(',').take(5).count() <= 4 && v.split(',').all(srtp_probe_source);
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "ok" {
+                let valid = srtp_probe_source(v) || matches!(v, "none" | "true" | "false" | "0" | "1" | "-");
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if low == "keys" {
                 let valid = v == "-"
                     || (!v.is_empty()
@@ -971,7 +982,6 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "source"
                     | "role"
                     | "via"
-                    | "ok"
                     | "already"
                     | "hold"
                     | "early"
@@ -1728,7 +1738,7 @@ mod tests {
 
     #[test]
     fn srtp_decision_offer_shape_and_srtp_auto_stages_and_fields_survive_sanitize() {
-        for stage in ["srtp_decision", "offer_shape", "srtp_auto"] {
+        for stage in ["srtp_decision", "offer_shape", "srtp_auto", "srtp_key_probe"] {
             assert_eq!(safe_stage(stage), stage);
         }
 
@@ -1751,6 +1761,10 @@ mod tests {
 
         let auto = "result=plain packets=10";
         assert_eq!(sanitize_detail(auto), auto);
+        let probe = "tried=alloc,explicit,session_relay,session_alloc ok=session_relay packets=3";
+        assert_eq!(sanitize_detail(probe), probe);
+        assert_eq!(sanitize_detail("tried=alloc,secret-session ok=secret-key packets=2"),
+            "tried=<an> ok=<an> packets=2");
 
         let masked = sanitize_detail(
             "mode=none mode_src=params.zrtcConfig.callSetting.srtpMode key_src=session_alloc \
@@ -1784,9 +1798,11 @@ mod tests {
         trace.note(901, "srtp_decision", decision);
         trace.note(901, "offer_shape", shape);
         trace.note(901, "srtp_auto", auto);
+        trace.note(901, "srtp_key_probe", probe);
         let body = trace.read("901").unwrap();
         assert!(body.contains(&format!("stage=srtp_decision {decision}")), "{body}");
         assert!(body.contains(&format!("stage=offer_shape {shape}")), "{body}");
         assert!(body.contains(&format!("stage=srtp_auto {auto}")), "{body}");
+        assert!(body.contains(&format!("stage=srtp_key_probe {probe}")), "{body}");
     }
 }

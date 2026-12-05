@@ -2,7 +2,7 @@
 use std::{net::{SocketAddr,UdpSocket}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
 use serde_json::json;
 use tokio::sync::{broadcast,mpsc};
-use super::{media::*,wire,srtp::Srtp,audio,echo,h264,p2p,twcc,video};
+use super::{media::*,wire,srtp::{Srtp,SrtpFailKind},audio,echo,h264,p2p,twcc,video};
 
 #[derive(Clone)]
 pub struct UdpConfig {
@@ -50,6 +50,73 @@ impl SrtpAutoProbe {
         else { self.ssrc = Some(ssrc); self.packets = 1; }
         if self.packets >= 10 { self.committed_plain = true; return true; }
         false
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SrtpStream { Audio, Video }
+
+struct SrtpKeyCandidate {
+    source: &'static str,
+    rx: [Srtp; 2],
+    ssrc: [Option<u32>; 2],
+    streak: u8,
+}
+
+#[derive(Default)]
+struct SrtpKeyProbe {
+    current_source: Option<&'static str>,
+    candidates: Vec<SrtpKeyCandidate>,
+    packets: u32,
+}
+
+impl SrtpKeyProbe {
+    fn new(relay: &RelayInfo) -> Self {
+        let mut current_source = None;
+        let candidates = relay.srtp_key_candidates.iter().filter_map(|(source, key)| {
+            if relay.srtp_key.as_ref() == Some(key) {
+                current_source = Some(*source);
+                return None;
+            }
+            let crypto = Srtp::new(key)?;
+            Some(SrtpKeyCandidate { source: *source, rx: [crypto.clone(), crypto], ssrc: [None; 2], streak: 0 })
+        }).collect();
+        Self { current_source, candidates, packets: 0 }
+    }
+
+    fn reset_streaks(&mut self) {
+        for candidate in &mut self.candidates { candidate.streak = 0; }
+    }
+
+    fn observe(&mut self, stream: SrtpStream, rtp: &[u8]) -> Option<(usize, Vec<u8>)> {
+        let slot = stream as usize;
+        let ssrc = u32::from_be_bytes(rtp.get(8..12)?.try_into().ok()?);
+        let mut matched = None;
+        self.packets = self.packets.saturating_add(1);
+        for (index, candidate) in self.candidates.iter_mut().enumerate() {
+            if candidate.ssrc[slot].is_none_or(|peer| peer == ssrc) {
+                if let Some(plain) = candidate.rx[slot].unprotect(rtp) {
+                    candidate.ssrc[slot] = Some(ssrc);
+                    candidate.streak += 1;
+                    if candidate.streak == 3 { return Some((index, plain)); }
+                    matched = Some((index, plain));
+                    continue;
+                }
+            }
+            // Keep the trial ROC and replay history when a packet breaks the streak.
+            candidate.streak = 0;
+        }
+        matched
+    }
+
+    fn finish(&mut self, winner: Option<usize>, events: &mpsc::UnboundedSender<MediaEvent>) -> Option<SrtpKeyCandidate> {
+        let candidates = std::mem::take(&mut self.candidates);
+        if self.packets == 0 || candidates.is_empty() { return None; }
+        let tried = self.current_source.into_iter().chain(candidates.iter().map(|candidate| candidate.source)).collect();
+        let candidate = winner.and_then(|index| candidates.into_iter().nth(index));
+        let ok = candidate.as_ref().map_or("none", |candidate| candidate.source);
+        let _ = events.send(MediaEvent::SrtpKeyProbe { tried, ok, packets: self.packets });
+        candidate
     }
 }
 
@@ -357,12 +424,13 @@ impl MediaTransport for UdpMedia {
             mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(None),pictures,video_token,keyframe:AtomicBool::new(false),ffmpeg_missing:AtomicBool::new(false)});
         let crypto_rx = relay.srtp_key.as_deref().and_then(Srtp::new);
         let probe_srtp = relay.srtp_auto_plain && crypto_rx.is_some();
+        let srtp_key_probe = if crypto_rx.is_some() { SrtpKeyProbe::new(relay) } else { SrtpKeyProbe::default() };
         let worker=Worker {socket,relays,call:id,own:relay.local_session.unwrap(),peer:relay.peer_session,audio_peer_ssrc:None,role,options,config:self.config.clone(),
             token:relay.token.clone(),crypto_tx:relay.srtp_key.as_deref().and_then(Srtp::new),crypto_rx,
             shared:shared.clone(),events,pcm:pcm_rx,encoder,decoder,seq:u16::from_be_bytes([random[24],random[25]]),timestamp:u32::from_be_bytes(random[26..30].try_into().unwrap()),
             selected:0,first:false,media_seen:false,valid_audio:false,plain:false,tw:0,alt_probed:false,first_packet:false,agc:audio::MicAgc::new(self.config.mic_agc_max_db),p2p:p2p::Bind::default(),twcc:twcc::Recorder::default(),rtp_clock:Instant::now(),
             rx_audio:wire::RxStats::new(16000),jitter:wire::JitterBuffer::new(8),last_sr_mid:0,last_sr_at:None,highest_rx_seq:0,
-            srtp_auto:SrtpAutoProbe::new(probe_srtp),auto_audio_pt:if probe_srtp {opus_payload_type(&relay.codec)} else {None},
+            srtp_key_probe,srtp_auto:SrtpAutoProbe::new(probe_srtp),auto_audio_pt:if probe_srtp {opus_payload_type(&relay.codec)} else {None},
             video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,last_video_source_reported:None,last_video_stats_at:None,video_rx_report:None};
         let handle=thread::Builder::new().name("zrs-media".into()).spawn(move||worker.run()).map_err(|err|{
             self.record_failed_start(id,&families,Some(local_socket.to_string()),Some(clean_io_error(&err)));
@@ -650,7 +718,7 @@ struct Worker {
     video_pacer:Option<PendingVideoFrame>,last_video_source_reported:Option<(u64, VideoSourceInfo)>,last_video_stats_at:Option<Instant>,video_rx_report:Option<(Instant,u64)>,
     p2p:p2p::Bind,twcc:twcc::Recorder,rtp_clock:Instant,
     rx_audio:wire::RxStats,jitter:wire::JitterBuffer<Vec<i16>>,last_sr_mid:u32,last_sr_at:Option<Instant>,highest_rx_seq:u16,
-    srtp_auto:SrtpAutoProbe,auto_audio_pt:Option<u8>,
+    srtp_key_probe:SrtpKeyProbe,srtp_auto:SrtpAutoProbe,auto_audio_pt:Option<u8>,
 }
 impl Worker {
     fn send(&self,p:&[u8],addr:SocketAddr)->bool {
@@ -696,7 +764,7 @@ impl Worker {
         // P0-1: chi follow relay co media peer hop le (follow chi duoc goi sau khi giai ma/RTCP hop le); dong bo lua chon ve service qua relay_selected
         // de answer dong bang cung tuple (session, role, selected RTP/RTCP).
         if i==self.selected || self.first || self.media_seen || self.role==CallRole::Caller || self.relays[i].session.is_none() || self.shared.stats.lock().unwrap().switched{return;}
-        let old=self.selected;self.selected=i;let mut stats=self.shared.stats.lock().unwrap();stats.selected=i;stats.switched=true;drop(stats);
+        let old=self.selected;self.selected=i;self.srtp_key_probe.reset_streaks();let mut stats=self.shared.stats.lock().unwrap();stats.selected=i;stats.switched=true;drop(stats);
         self.shared.relay_selected.send_replace(Some(RelayEndpoint {rtp_address:self.relays[i].rtp.to_string(),rtcp_address:self.relays[i].rtcp.to_string()}));
         if !self.relays[old].dropped {let _=self.events.send(MediaEvent::RelayDropped {index:old});}
     }
@@ -746,11 +814,13 @@ impl Worker {
                 let _=self.events.send(MediaEvent::RelayDropped {index:i});
                 if i==self.selected {
                     if self.first || self.role==CallRole::Caller || self.relays.iter().all(|r|r.dropped) {
+                        self.srtp_key_probe.finish(None, &self.events);
                         let _=self.events.send(MediaEvent::PeerEnded);
                         self.shared.stop.store(true,Ordering::Release);
                     } else {
                         if let Some(j)=self.relays.iter().position(|r|!r.dropped&&r.session.is_some()) {
                             self.selected=j;
+                            self.srtp_key_probe.reset_streaks();
                             let chosen=RelayEndpoint {rtp_address:self.relays[j].rtp.to_string(),rtcp_address:self.relays[j].rtcp.to_string()};
                             self.shared.relay_selected.send_if_modified(|current| {
                                 if current.as_ref()==Some(&chosen){false}else{*current=Some(chosen);true}
@@ -788,6 +858,7 @@ impl Worker {
                     self.relays[i].session=Some(session);
                     if let Some(rs)=self.shared.stats.lock().unwrap().per_relay.get_mut(i) {rs.joined=true;}
                     if select {
+                        if self.selected != i { self.srtp_key_probe.reset_streaks(); }
                         self.selected=i;self.shared.stats.lock().unwrap().selected=i;
                         let chosen=RelayEndpoint {rtp_address:self.relays[i].rtp.to_string(),rtcp_address:self.relays[i].rtcp.to_string()};
                         self.shared.relay_selected.send_if_modified(|current| {
@@ -848,7 +919,10 @@ impl Worker {
                             self.last_sr_at=Some(Instant::now());
                             self.rx_audio.on_sr_middle_ntp(mid,now_ms);
                         }
-                        if bye {let _=self.events.send(MediaEvent::PeerEnded);self.shared.stop.store(true,Ordering::Release);}
+                        if bye {
+                            self.srtp_key_probe.finish(None, &self.events);
+                            let _=self.events.send(MediaEvent::PeerEnded);self.shared.stop.store(true,Ordering::Release);
+                        }
                     }
                 }
             }return;
@@ -863,24 +937,60 @@ impl Worker {
             rs.unknown_rx=rs.unknown_rx.saturating_add(1);
         }
     }
+    fn unprotect_media(&mut self, rtp: &[u8], stream: SrtpStream, selected: bool) -> Option<Vec<u8>> {
+        let crypto = match stream {
+            SrtpStream::Audio => &mut self.crypto_rx,
+            SrtpStream::Video => &mut self.video_crypto,
+        };
+        let Some(crypto) = crypto else { return Some(rtp.to_vec()); };
+        if let Some(plain) = crypto.unprotect(rtp) {
+            self.srtp_auto.authenticated();
+            // A secondary relay's allocation key does not establish the selected relay's key.
+            if selected { self.srtp_key_probe.finish(None, &self.events); }
+            return Some(plain);
+        }
+        if !selected || self.relays[self.selected].session.is_none() || self.srtp_key_probe.candidates.is_empty() {
+            return None;
+        }
+        if crypto.diagnose_fail(rtp) != SrtpFailKind::AuthTag {
+            self.srtp_key_probe.reset_streaks();
+            return None;
+        }
+        let (winner, plain) = self.srtp_key_probe.observe(stream, rtp)?;
+        // One authenticated tag proves SRTP is in use even before the key can be selected.
+        self.srtp_auto.authenticated();
+        if self.srtp_key_probe.candidates[winner].streak < 3 { return None; }
+        let candidate = self.srtp_key_probe.finish(Some(winner), &self.events)?;
+        let [audio_rx, video_rx] = candidate.rx;
+        // Keep each sender's sequence/ROC and adopt the receivers' authenticated trial state.
+        if let Some(tx) = &mut self.crypto_tx { tx.rekey_sender(&audio_rx); }
+        if let Some(tx) = &mut self.video_tx_crypto { tx.rekey_sender(&video_rx); }
+        self.crypto_rx = Some(audio_rx);
+        self.video_crypto = Some(video_rx);
+        Some(plain)
+    }
+
     fn receive_audio(&mut self,rtp:&[u8],relay:Option<usize>,direct:Option<SocketAddr>) {
         // Reject our reflected SSRC before touching replay/ROC state.
-        if rtp.len()<12 {if relay==Some(self.selected){self.srtp_auto.observe_plain(false,0);}return;}
+        let selected = relay == Some(self.selected);
+        if rtp.len()<12 {
+            if selected { self.srtp_auto.observe_plain(false,0);self.srtp_key_probe.reset_streaks(); }
+            return;
+        }
         if relay.is_some_and(|i|!self.relay_media_allowed(i))
             || direct.is_some_and(|addr|self.crypto_rx.is_none()||self.p2p.selected.is_some_and(|(selected,_)|selected!=addr)){return;}
         let raw_ssrc=u32::from_be_bytes(rtp[8..12].try_into().unwrap());
         if !self.peer(raw_ssrc) || self.audio_peer_ssrc.is_some_and(|s|s!=raw_ssrc) {
-            if relay==Some(self.selected){self.srtp_auto.observe_plain(false,raw_ssrc);}
+            if selected { self.srtp_auto.observe_plain(false,raw_ssrc);self.srtp_key_probe.reset_streaks(); }
             if raw_ssrc!=self.own {
                 let mut stats=self.shared.stats.lock().unwrap();
                 stats.ssrc_mismatch=stats.ssrc_mismatch.saturating_add(1);
             }
             return;
         }
-        let mut plain = if let Some(crypto) = &mut self.crypto_rx { crypto.unprotect(rtp) } else { Some(rtp.to_vec()) };
-        if plain.is_some() {
-            self.srtp_auto.authenticated();
-        } else if self.crypto_rx.is_some() {
+        let expected_pt = accepts_audio_pt(self.role, rtp[1] & 127);
+        let mut plain = self.unprotect_media(rtp, SrtpStream::Audio, selected);
+        if plain.is_none() && self.crypto_rx.is_some() {
             let need_diag = self.shared.stats.lock().unwrap().srtp_fail_reason.is_none();
             let pending_auto = self.srtp_auto.pending();
             let fail_reason = if need_diag || pending_auto {
@@ -909,12 +1019,13 @@ impl Worker {
                 }
             }
             let candidate = pending_auto
-                && relay == Some(self.selected)
+                && selected
                 && self.auto_audio_pt.is_some()
-                && accepts_audio_pt(self.role, rtp[1] & 127)
+                && expected_pt
                 && fail_reason == "tag"
                 && plain_opus;
             if self.srtp_auto.observe_plain(candidate, raw_ssrc) {
+                self.srtp_key_probe.finish(None, &self.events);
                 self.crypto_rx = None;
                 self.crypto_tx = None;
                 self.video_crypto = None;
@@ -981,14 +1092,17 @@ impl Worker {
         stats.video_bad=stats.video_bad.saturating_add(1);
     }
     fn receive_video(&mut self,p:&[u8],i:usize) {
-        if p.len()<14{return;}
+        let selected = i == self.selected;
+        if p.len()<14 {
+            if selected { self.srtp_key_probe.reset_streaks(); }
+            return;
+        }
         let raw_ssrc=u32::from_be_bytes(p[9..13].try_into().unwrap());
-        if raw_ssrc==0||raw_ssrc==self.own||!self.video_relay_allowed(i){return;}
-        let plain=if let Some(crypto)=&mut self.video_crypto{
-            let plain = crypto.unprotect(&p[1..]);
-            if plain.is_some() { self.srtp_auto.authenticated(); }
-            plain
-        }else{Some(p[1..].to_vec())};
+        if raw_ssrc==0||raw_ssrc==self.own||!self.video_relay_allowed(i) {
+            if selected { self.srtp_key_probe.reset_streaks(); }
+            return;
+        }
+        let plain = self.unprotect_media(&p[1..], SrtpStream::Video, selected);
         let Some(plain)=plain else{self.note_video_bad();return;};
         if !matches!(plain[1]&127,97|98|121){self.note_video_bad();return;}
         let Some(payload)=wire::rtp_payload(&plain)else{
@@ -1452,11 +1566,13 @@ impl Worker {
             if self.role==CallRole::Callee {
                 if armed.is_none() && self.shared.answered.load(Ordering::Acquire){armed=Some(now);}
                 if !self.config.dead_media.is_zero() && !self.valid_audio && armed.is_some_and(|at|now.duration_since(at)>=self.config.dead_media) {
+                    self.srtp_key_probe.finish(None, &self.events);
                     let _=self.events.send(MediaEvent::MediaLost);break;
                 }
             }
             thread::sleep(Duration::from_millis(if self.video_pacer.is_some() { 1 } else { 2 }));
         }
+        self.srtp_key_probe.finish(None, &self.events);
         self.shared.stop.store(true,Ordering::Release);if let Some(job)=self.shared.source.lock().unwrap().take(){job.abort();}
         if let Some(job)=self.shared.sink.lock().unwrap().take(){job.abort();}
         if let Some(job)=self.shared.video_source.lock().unwrap().take(){job.abort();}

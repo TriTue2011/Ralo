@@ -5,7 +5,7 @@ fn config()->UdpConfig {UdpConfig {incoming_init_backups:0,allow_loopback:true,p
 fn fake()->UdpSocket {let s=UdpSocket::bind("127.0.0.1:0").unwrap();s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();s}
 fn info(a:&UdpSocket,b:Option<&UdpSocket>)->RelayInfo {RelayInfo {rtp_address:a.local_addr().unwrap().to_string(),rtcp_address:a.local_addr().unwrap().to_string(),
     session_id:URL_SAFE_NO_PAD.encode([42;115]),token:URL_SAFE_NO_PAD.encode([42;115]),local_session:Some(0x11111111),peer_session:Some(0x22222222),codec:"opus".into(),
-    srtp_key:Some(URL_SAFE_NO_PAD.encode([42;115]).as_bytes()[..30].to_vec()),srtp_auto_plain:false,
+    srtp_key:Some(URL_SAFE_NO_PAD.encode([42;115]).as_bytes()[..30].to_vec()),srtp_key_candidates:Vec::new(),srtp_auto_plain:false,
     backup_relays:b.map(|b|vec![RelayEndpoint {rtp_address:b.local_addr().unwrap().to_string(),rtcp_address:b.local_addr().unwrap().to_string()}]).unwrap_or_default()}}
 fn next(s:&UdpSocket,predicate:impl Fn(&[u8])->bool)->(Vec<u8>,SocketAddr) {
     let start=Instant::now();let mut buf=[0;4096];loop {match s.recv_from(&mut buf){Ok((n,a)) if predicate(&buf[..n])=>return (buf[..n].to_vec(),a),Ok(_)=>(),Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>(),Err(e)=>panic!("fake relay timeout: {e}")};assert!(start.elapsed()<Duration::from_secs(2));}   // EINTR (tín hiệu làm ngắt recv trên máy nặng) KHÔNG phải hết giờ: thử lại; hết giờ thật vẫn panic + trần 2 s giữ nguyên
@@ -1649,4 +1649,198 @@ fn srtp_bad_tag_never_falls_back_to_plain_opus() {
     wait_until(|| media.snapshot(411).unwrap().counters["rtp_rx_srtp_fail"] == 2);
     assert_eq!(media.snapshot(411).unwrap().counters["rtp_rx"], 0);
     media.stop(411).unwrap();
+}
+
+fn srtp_key_probe_call(relay: &UdpSocket, role: CallRole) -> (UdpMedia, RelayInfo, Vec<u8>, mpsc::UnboundedReceiver<MediaEvent>, SocketAddr) {
+    let allocated = info(relay, None);
+    let session = URL_SAFE_NO_PAD.encode([43; 115]);
+    let key = super::super::relay::key_from_session(&session).unwrap();
+    let mut offer = json!({"srtpMode":1, "session":session});
+    if role == CallRole::Callee {
+        offer["rtpAddress"] = json!(relay.local_addr().unwrap().to_string());
+    }
+    // Without an event endpoint the incoming call can use the allocation's Caller wire role.
+    let info = super::super::relay::incoming(&offer, &allocated);
+    assert_eq!(info.srtp_key, allocated.srtp_key);
+    assert_eq!(info.srtp_key_candidates.len(), 2);
+    let media = UdpMedia::new(config());
+    let (tx, rx) = mpsc::unbounded_channel();
+    media.start(4130, &info, role, options(false, false), tx).unwrap();
+    media.send_init(4130).unwrap();
+    let (init, client) = next(relay, |p| p.len()>31 && p[..2]==[1,0x7e]
+        && p[18..20]==wire::role_command(role).to_le_bytes());
+    accept(relay, &init, client, [7;4]);
+    next(relay, |p| p.len()==45);
+    (media, info, key, rx, client)
+}
+
+fn srtp_probe_audio(seq: u16, crypto: &mut Srtp) -> Vec<u8> {
+    srtp_probe_audio_pt(seq, crypto, 112)
+}
+
+fn srtp_probe_audio_pt(seq: u16, crypto: &mut Srtp, pt: u8) -> Vec<u8> {
+    let mut rtp = wire::rtp(seq, u32::from(seq) * 320, 0x22222222, &[0xf8,0xff,0xfe], true, 0);
+    rtp[1] = (rtp[1] & 0x80) | (pt & 127);
+    let mut packet = vec![4];
+    packet.extend(crypto.protect(&rtp).unwrap());
+    packet
+}
+
+fn next_srtp_probe_event(events: &mut mpsc::UnboundedReceiver<MediaEvent>) -> Option<MediaEvent> {
+    std::iter::from_fn(|| events.try_recv().ok()).find(|event| matches!(event, MediaEvent::SrtpKeyProbe { .. }))
+}
+
+#[test]
+fn srtp_key_probe_switches_after_three_packets_and_preserves_rx_rollover() {
+    let relay = fake();
+    let (media, info, key, mut events, client) = srtp_key_probe_call(&relay, CallRole::Callee);
+    let mut audio_tx = Srtp::new(&key).unwrap();
+    let mut video_tx = Srtp::new(&key);
+    let mut old_rx = Srtp::new(info.srtp_key.as_deref().unwrap()).unwrap();
+    let (out, _) = next(&relay, |p| p[0]==3);
+    assert!(old_rx.unprotect(&out[5..]).is_some());
+
+    relay.send_to(&srtp_probe_audio(u16::MAX - 1, &mut audio_tx), client).unwrap();
+    wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx_srtp_fail"] == 1);
+    relay.send_to(&video_packet(400, 3000, &[0x09,0x10], true, 0x33333333, &mut video_tx), client).unwrap();
+    wait_until(|| media.snapshot(4130).unwrap().counters["video_bad"] == 1);
+    assert_eq!(media.snapshot(4130).unwrap().counters["rtp_rx"], 0);
+    assert_eq!(media.snapshot(4130).unwrap().counters["video_rx"], 0);
+
+    relay.send_to(&srtp_probe_audio(u16::MAX, &mut audio_tx), client).unwrap();
+    wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx"] == 1);
+    assert_eq!(next_srtp_probe_event(&mut events), Some(MediaEvent::SrtpKeyProbe {
+        tried: vec!["alloc", "session_relay"], ok: "session_relay", packets: 3,
+    }));
+    relay.send_to(&srtp_probe_audio(0, &mut audio_tx), client).unwrap();
+    wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx"] == 2);
+    relay.send_to(&video_packet(401, 6000, &[0x09,0x10], true, 0x33333333, &mut video_tx), client).unwrap();
+    wait_until(|| media.snapshot(4130).unwrap().counters["video_rx"] == 1);
+
+    let mut new_rx = old_rx.clone();
+    new_rx.rekey_sender(&Srtp::new(&key).unwrap());
+    let (out, _) = next(&relay, |p| p[0]==3 && new_rx.matches_tag_len(&p[5..], 10));
+    assert!(old_rx.unprotect(&out[5..]).is_none());
+    assert!(new_rx.unprotect(&out[5..]).is_some());
+    let mut old_tx = Srtp::new(info.srtp_key.as_deref().unwrap()).unwrap();
+    for seq in 1..=3 {
+        relay.send_to(&srtp_probe_audio(seq, &mut old_tx), client).unwrap();
+        wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx_srtp_fail"] == u32::from(seq + 1));
+    }
+    assert_eq!(media.snapshot(4130).unwrap().counters["rtp_rx"], 2);
+    media.stop(4130).unwrap();
+    assert_eq!(next_srtp_probe_event(&mut events), None);
+}
+
+#[test]
+fn srtp_key_probe_tamper_and_replay_break_the_streak() {
+    let relay = fake();
+    let (media, info, key, mut events, client) = srtp_key_probe_call(&relay, CallRole::Caller);
+    let mut candidate = Srtp::new(&key).unwrap();
+    let first = srtp_probe_audio(1, &mut candidate);
+    let second = srtp_probe_audio(2, &mut candidate);
+    let third = srtp_probe_audio(3, &mut candidate);
+    let mut tampered = second.clone();
+    tampered[13..].fill(0xa5);
+    for (index, packet) in [&first, &tampered, &first, &second, &third].into_iter().enumerate() {
+        relay.send_to(packet, client).unwrap();
+        wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx_srtp_fail"] == (index + 1) as u32);
+    }
+    assert_eq!(media.snapshot(4130).unwrap().counters["rtp_rx"], 0);
+    phone(&relay, client, &info, false);
+    wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx"] == 1);
+    assert_eq!(next_srtp_probe_event(&mut events), Some(MediaEvent::SrtpKeyProbe {
+        tried: vec!["alloc", "session_relay"], ok: "none", packets: 5,
+    }));
+    media.stop(4130).unwrap();
+}
+
+#[test]
+fn srtp_key_probe_survives_current_key_authentication_on_secondary_relay() {
+    for secondary_video in [false, true] {
+        let primary = fake();
+        let allocated_relay = fake();
+        let allocated = info(&allocated_relay, None);
+        let session = URL_SAFE_NO_PAD.encode([43; 115]);
+        let key = super::super::relay::key_from_session(&session).unwrap();
+        let mut info = super::super::relay::incoming(&json!({
+            "srtpMode": 1, "session": session,
+            "rtpAddress": primary.local_addr().unwrap().to_string(),
+        }), &allocated);
+        // Production sanitization excludes loopback backups; install the test allocation relay.
+        info.backup_relays = vec![RelayEndpoint {
+            rtp_address: allocated.rtp_address.clone(), rtcp_address: allocated.rtcp_address.clone(),
+        }];
+        assert_eq!(info.srtp_key, allocated.srtp_key);
+        assert_eq!(info.srtp_key_candidates.len(), 2);
+        let media = UdpMedia::new(config());
+        let (tx, mut events) = mpsc::unbounded_channel();
+        media.start(4131, &info, CallRole::Callee, options(false, true), tx).unwrap();
+        media.send_init(4131).unwrap();
+        let (init, client) = next(&primary, |p| p.len()>31 && p[..2]==[1,0x7e]);
+        let (backup_init, _) = next(&allocated_relay, |p| p.len()>31 && p[..2]==[1,0x7e]);
+        accept(&primary, &init, client, [7;4]);
+        next(&primary, |p| p.len()==45);
+        accept(&allocated_relay, &backup_init, client, [8;4]);
+        next(&allocated_relay, |p| p.len()==45);
+
+        // Authenticate on the backup without playable media that would select that relay.
+        let mut alloc_tx = Srtp::new(allocated.srtp_key.as_deref().unwrap()).unwrap();
+        let mut packet = srtp_probe_audio_pt(1, &mut alloc_tx, 96);
+        if secondary_video { packet[0] = 14; }
+        allocated_relay.send_to(&packet, client).unwrap();
+        let counter = if secondary_video { "video_bad" } else { "rtp_rx_dropped" };
+        wait_until(|| media.snapshot(4131).unwrap().counters[counter] == 1);
+        assert_eq!(media.snapshot(4131).unwrap().counters["relay_selected"], 0);
+
+        let mut caller_tx = Srtp::new(&key).unwrap();
+        for seq in 2..=4u16 {
+            primary.send_to(&srtp_probe_audio(seq, &mut caller_tx), client).unwrap();
+            if seq < 4 {
+                wait_until(|| media.snapshot(4131).unwrap().counters["rtp_rx_srtp_fail"] == u32::from(seq - 1));
+            }
+        }
+        wait_until(|| media.snapshot(4131).unwrap().counters["rtp_rx"] == 1);
+        assert_eq!(next_srtp_probe_event(&mut events), Some(MediaEvent::SrtpKeyProbe {
+            tried: vec!["alloc", "session_relay"], ok: "session_relay", packets: 3,
+        }));
+        assert_eq!(media.snapshot(4131).unwrap().counters["relay_selected"], 0);
+        media.stop(4131).unwrap();
+    }
+}
+
+#[test]
+fn srtp_key_probe_is_never_used_after_current_key_authenticates() {
+    let relay = fake();
+    let (media, info, key, mut events, client) = srtp_key_probe_call(&relay, CallRole::Caller);
+    phone(&relay, client, &info, false);
+    wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx"] == 1);
+    let mut alternate = Srtp::new(&key).unwrap();
+    for seq in 2..=4 {
+        relay.send_to(&srtp_probe_audio(seq, &mut alternate), client).unwrap();
+        wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx_srtp_fail"] == u32::from(seq - 1));
+    }
+    assert_eq!(media.snapshot(4130).unwrap().counters["rtp_rx"], 1);
+    media.stop(4130).unwrap();
+    assert_eq!(next_srtp_probe_event(&mut events), None);
+}
+
+#[test]
+fn srtp_key_probe_uses_authentication_for_unrecognized_audio_payload_type() {
+    let relay = fake();
+    let (media, _info, key, mut events, client) = srtp_key_probe_call(&relay, CallRole::Caller);
+    let mut candidate = Srtp::new(&key).unwrap();
+    for seq in 1..=3u16 {
+        let packet = srtp_probe_audio_pt(seq, &mut candidate, 96);
+        relay.send_to(&packet, client).unwrap();
+        wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx_srtp_fail"] == u64::from(seq.min(2)));
+    }
+    assert_eq!(media.snapshot(4130).unwrap().counters["rtp_rx"], 0);
+    assert_eq!(next_srtp_probe_event(&mut events), Some(MediaEvent::SrtpKeyProbe {
+        tried: vec!["alloc", "session_relay"], ok: "session_relay", packets: 3,
+    }));
+
+    relay.send_to(&srtp_probe_audio(4, &mut candidate), client).unwrap();
+    wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx"] == 1);
+    media.stop(4130).unwrap();
 }

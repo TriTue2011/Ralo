@@ -1539,11 +1539,12 @@ impl CallService {
         let alloc_had_explicit_key = allocated.srtp_key.is_some();
         // Negotiate the key once, independently of which relay variant starts.
         let allocated_incoming = super::relay::incoming(&raw,&allocated);
-        allocated.srtp_key=allocated_incoming.srtp_key;
+        allocated.srtp_key=allocated_incoming.srtp_key.clone();
+        allocated.srtp_key_candidates=allocated_incoming.srtp_key_candidates.clone();
         allocated.srtp_auto_plain=allocated_incoming.srtp_auto_plain;
         allocated.codec = negotiated_codec.clone();
         let event_relay=if has_event_relay {
-            let mut ev = super::relay::incoming(&raw,&allocated);
+            let mut ev = allocated_incoming;
             ev.codec = negotiated_codec.clone();
             Some(ev)
         }else{
@@ -1558,7 +1559,10 @@ impl CallService {
         let force=std::env::var("ZALO_PC_INCOMING_SRTP").unwrap_or_default();
         // P0-4: offer srtpMode=0 thi chan ep khoa (worker va answer cung 0).
         let forced_key=forced_srtp_key(&force, ev_srtp_mode == Some(0), &offer.session_id, &allocated.session_id);
-        if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
+        if let Some(key)=&forced_key{
+            relay.srtp_key=key.clone();
+            relay.srtp_key_candidates.clear();
+        }
         relay.srtp_auto_plain = !super::relay::has_srtp_mode(&raw_ls) && relay.srtp_key.is_some();
         let mut role=if has_event_relay&&relay.session_id==offer.session_id{CallRole::Callee}else{CallRole::Caller};
         let ev_local = field(&raw_ls, &["uidTo"]).and_then(|v| super::relay::u32_id(&v));
@@ -1602,7 +1606,7 @@ impl CallService {
             else if force == "alloc" { "session_alloc" }
             else { "session_relay" }
         } else {
-            super::relay::incoming_key_src(&raw, alloc_had_explicit_key, &allocated.session_id, &relay)
+            super::relay::incoming_key_src(&relay)
         };
         let decision_mode = match ev_srtp_mode { Some(0) => "0", Some(_) => "1", None => "none" };
         self.trace.note(call_id, "srtp_decision", &format!(
@@ -1734,6 +1738,7 @@ impl CallService {
                         if let Some(mut next_alloc) = super::relay::allocation(&allocation) {
                             let next_incoming = super::relay::incoming(&raw, &next_alloc);
                             next_alloc.srtp_key = next_incoming.srtp_key;
+                            next_alloc.srtp_key_candidates = next_incoming.srtp_key_candidates;
                             next_alloc.srtp_auto_plain = next_incoming.srtp_auto_plain;
                             next_alloc.codec = negotiated_codec.clone();
                             allocated = next_alloc;
@@ -1755,6 +1760,7 @@ impl CallService {
                     relay.codec = negotiated_codec.clone();
                     if let Some(key) = &forced_key {
                         relay.srtp_key = if force == "alloc" { super::relay::key_from_session(&allocated.session_id) } else { key.clone() };
+                        relay.srtp_key_candidates.clear();
                     }
                     relay.srtp_auto_plain = !super::relay::has_srtp_mode(&raw_ls) && relay.srtp_key.is_some();
                     self.trace.note(
@@ -1860,7 +1866,10 @@ impl CallService {
                     *role=if fallback.session_id==offer.session_id {CallRole::Callee}else{CallRole::Caller};
                     *relay=fallback;
                     relay.codec = negotiated_codec.clone();
-                    if let Some(key)=&forced_key{relay.srtp_key=key.clone();}
+                    if let Some(key)=&forced_key{
+                        relay.srtp_key=key.clone();
+                        relay.srtp_key_candidates.clear();
+                    }
                     relay.srtp_auto_plain = !super::relay::has_srtp_mode(&raw_ls) && relay.srtp_key.is_some();
                     self.trace.note(call_id, "fallback", &format!("available=true next_role={} next_rtp={}", role_str(*role), trace::safe_relay_addr(&relay.rtp_address)));
                     if let Err(error2)=self.start_media(call_id,relay,*role,hold) {
@@ -2521,6 +2530,9 @@ impl CallService {
                     }
                     MediaEvent::SrtpAuto { result, packets } => {
                         service.trace.note(call_id, "srtp_auto", &format!("result={result} packets={packets}"));
+                    }
+                    MediaEvent::SrtpKeyProbe { tried, ok, packets } => {
+                        service.trace.note(call_id, "srtp_key_probe", &format!("tried={} ok={ok} packets={packets}", tried.join(",")));
                     }
                 }
             }

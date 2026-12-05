@@ -8,6 +8,8 @@ pub struct RelayInfo {
     pub rtcp_address: String,
     pub session_id: String,
     pub srtp_key: Option<Vec<u8>>,
+    /// Deduplicated by key material with static source labels. Populated only for incoming calls.
+    pub srtp_key_candidates: Vec<(&'static str, Vec<u8>)>,
     pub srtp_auto_plain: bool,
     pub backup_relays: Vec<RelayEndpoint>,
     /// Server-issued uint32 media IDs, never derived from account/thread IDs.
@@ -72,6 +74,7 @@ pub enum MediaEvent {
     },
     VideoDecode { on: bool, viewers: usize, reason: &'static str },
     SrtpAuto { result: &'static str, packets: u32 },
+    SrtpKeyProbe { tried: Vec<&'static str>, ok: &'static str, packets: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
