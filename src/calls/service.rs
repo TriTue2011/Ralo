@@ -2602,6 +2602,13 @@ impl CallService {
                     MediaEvent::SrtpKeyProbe { tried, ok, packets } => {
                         service.trace.note(call_id, "srtp_key_probe", &format!("tried={} ok={ok} packets={packets}", tried.join(",")));
                     }
+                    MediaEvent::RelayForward { kind, len, bytes, elapsed_s } => {
+                        service.trace.note(
+                            call_id,
+                            "relay_forward",
+                            &format!("k={kind} n={len} b={bytes} t={elapsed_s}"),
+                        );
+                    }
                 }
             }
         });
@@ -3074,7 +3081,7 @@ fn media_summary_detail(duration: u64, counters: &Value, srtp_key_probe: Option<
         "-" => srtp_key_probe.unwrap_or("-"),
         value => value,
     };
-    format!(
+    let mut detail = format!(
         "duration_s={duration} rtp_rx={} rtp_tx={} video_rx={} relay_selected={} relay_switched={} relay_count={relay_count} {} srtp_key_src={} srtp_key_probe={probe_result} srtp_key_probe_ok={probe_ok} srtp_key_probe_packets={probe_packets}",
         cnt("rtp_rx"),
         cnt("rtp_tx"),
@@ -3083,7 +3090,19 @@ fn media_summary_detail(duration: u64, counters: &Value, srtp_key_probe: Option<
         cnt("relay_switched"),
         relay_detail(counters),
         safe_token("srtp_key_src"),
-    )
+    );
+    for key in ["fwd", "unk"] {
+        if let Some(value) = counters[key]
+            .as_str()
+            .filter(|v| !v.is_empty() && *v != "-" && !v.bytes().any(|b| b.is_ascii_whitespace()))
+        {
+            detail.push(' ');
+            detail.push_str(key);
+            detail.push('=');
+            detail.push_str(value);
+        }
+    }
+    detail
 }
 
 #[cfg(test)]
@@ -3116,6 +3135,38 @@ mod tests {
         assert!(detail.contains("relay_selected=1 relay_switched=1 relay_count=1"));
         assert!(detail.split_whitespace().any(|field| field == "r2=6j4/3/10"));
         assert!(detail.contains("srtp_key_src=probe srtp_key_probe=ok=true packets=5 srtp_key_probe_ok=true srtp_key_probe_packets=5"));
+    }
+
+    #[test]
+    fn media_summary_includes_fwd_and_unk_and_survives_sanitize() {
+        let base = json!({
+            "rtp_rx": 10,
+            "rtp_tx": 8,
+            "video_rx": 2,
+            "relay_selected": 1,
+            "relay_switched": 1,
+            "relays": [{"index": 0, "family": "IPv4", "joined": true, "probe_tx": 3, "type02_rx": 2, "rx_total": 4}],
+            "srtp_key_src": "probe",
+            "srtp_key_probe_ok": true,
+            "srtp_key_probe_packets": 5
+        });
+        let without = media_summary_detail(6, &base, Some("ok=true packets=5"));
+        assert!(!without.contains("fwd="), "{without}");
+        assert!(!without.contains("unk="), "{without}");
+
+        let fwd = "k1:n20:b0a0b0c0d:c3:t1,k102:n48:b-:c1:t3";
+        let unk = "9:4,15:1;t9:n24:baabbccdd";
+        let mut with_counters = base;
+        with_counters["fwd"] = json!(fwd);
+        with_counters["unk"] = json!(unk);
+        let with_detail = media_summary_detail(6, &with_counters, Some("ok=true packets=5"));
+        assert!(with_detail.contains(&format!(" fwd={fwd}")), "{with_detail}");
+        assert!(with_detail.contains(&format!(" unk={unk}")), "{with_detail}");
+
+        let sanitized = trace::sanitize_detail(&with_detail);
+        assert!(sanitized.contains(&format!("fwd={fwd}")), "{sanitized}");
+        assert!(sanitized.contains(&format!("unk={unk}")), "{sanitized}");
+        assert!(!sanitized.contains("<an>"), "{sanitized}");
     }
 
     struct StubMedia {

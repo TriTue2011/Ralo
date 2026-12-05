@@ -144,6 +144,25 @@ impl UdpConfig {
     fn voice_hold(&self)->Duration {#[cfg(test)] {self.voice_hold} #[cfg(not(test))] {Duration::from_millis(250)}}
 }
 
+const MAX_FORWARD_SIGS: usize = 16;
+const MAX_UNKNOWN_SIGS: usize = 8;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ForwardSig {
+    kind: u16,
+    len: usize,
+    hex: String,
+    count: u32,
+    first_s: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct UnknownSig {
+    byte0: u8,
+    len: usize,
+    hex: String,
+}
+
 #[derive(Clone, Default)]
 struct RelayStats {
     family: &'static str,
@@ -173,6 +192,73 @@ struct Stats {
     srtp_fail_hdr: u16,
     srtp_fail_tag32: bool,
     srtp_fail_plain_opus: bool,
+    forward_sigs: Vec<ForwardSig>,
+    unknown_hist: Vec<(u8, u32)>,
+    unknown_sigs: Vec<UnknownSig>,
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".into();
+    }
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn format_forward_summary(sigs: &[ForwardSig]) -> String {
+    sigs.iter()
+        .map(|s| format!("k{}:n{}:b{}:c{}:t{}", s.kind, s.len, s.hex, s.count, s.first_s))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_unknown_summary(hist: &[(u8, u32)], sigs: &[UnknownSig]) -> String {
+    let hist_part = hist
+        .iter()
+        .map(|(b0, count)| format!("{b0}:{count}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sigs_part = sigs
+        .iter()
+        .map(|s| format!("t{}:n{}:b{}", s.byte0, s.len, s.hex))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{hist_part};{sigs_part}")
+}
+
+fn record_unknown_locked(stats: &mut Stats, p: &[u8]) {
+    if p.is_empty() {
+        return;
+    }
+    let byte0 = p[0];
+    if let Some((_, count)) = stats.unknown_hist.iter_mut().find(|(b, _)| *b == byte0) {
+        *count = count.saturating_add(1);
+    } else if stats.unknown_hist.len() < MAX_UNKNOWN_SIGS {
+        stats.unknown_hist.push((byte0, 1));
+    }
+    let head_len = p.len().min(16);
+    let mut head = [0u8; 16];
+    head[..head_len].copy_from_slice(&p[..head_len]);
+    if byte0 == 2 && head_len >= 2 && head[1] == 1 {
+        head[10usize.min(head_len)..14usize.min(head_len)].fill(0);
+    }
+    let hex = hex_bytes(&head[..head_len]);
+    if !stats
+        .unknown_sigs
+        .iter()
+        .any(|s| s.byte0 == byte0 && s.len == p.len() && s.hex == hex)
+        && stats.unknown_sigs.len() < MAX_UNKNOWN_SIGS
+    {
+        stats.unknown_sigs.push(UnknownSig {
+            byte0,
+            len: p.len(),
+            hex,
+        });
+    }
 }
 
 fn clean_io_error(err: &std::io::Error) -> String {
@@ -274,6 +360,12 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
         counters["srtp_fail_hdr"] = json!(stats.srtp_fail_hdr);
         counters["srtp_fail_tag32"] = json!(stats.srtp_fail_tag32);
         counters["srtp_fail_plain_opus"] = json!(stats.srtp_fail_plain_opus);
+    }
+    if !stats.forward_sigs.is_empty() {
+        counters["fwd"] = json!(format_forward_summary(&stats.forward_sigs));
+    }
+    if !stats.unknown_hist.is_empty() && !stats.unknown_sigs.is_empty() {
+        counters["unk"] = json!(format_unknown_summary(&stats.unknown_hist, &stats.unknown_sigs));
     }
     counters
 }
@@ -769,6 +861,36 @@ impl Worker {
         if !self.relays[old].dropped {let _=self.events.send(MediaEvent::RelayDropped {index:old});}
     }
     fn peer(&self,id:u32)->bool {id!=0 && id!=self.own && self.peer.is_none_or(|peer|peer==id)}
+    fn record_relay_forward(&self, kind: u16, p: &[u8]) {
+        let len = p.len();
+        let hex = hex_bytes(&p[20..len.min(48)]);
+        let mut stats = self.shared.stats.lock().unwrap();
+        if let Some(existing) = stats
+            .forward_sigs
+            .iter_mut()
+            .find(|s| s.kind == kind && s.len == len && s.hex == hex)
+        {
+            existing.count = existing.count.saturating_add(1);
+            return;
+        }
+        if stats.forward_sigs.len() < MAX_FORWARD_SIGS {
+            let elapsed_s = self.rtp_clock.elapsed().as_secs();
+            stats.forward_sigs.push(ForwardSig {
+                kind,
+                len,
+                hex: hex.clone(),
+                count: 1,
+                first_s: elapsed_s,
+            });
+            drop(stats);
+            let _ = self.events.send(MediaEvent::RelayForward {
+                kind,
+                len,
+                bytes: hex,
+                elapsed_s,
+            });
+        }
+    }
     fn receive(&mut self,p:&[u8],addr:SocketAddr) {
         if self.shared.stop.load(Ordering::Acquire){return;}
         {
@@ -788,6 +910,7 @@ impl Worker {
                 stats.last_recv_error=Some("type-02 from unlisted relay".into());
             } else {
                 stats.unknown_rx=stats.unknown_rx.saturating_add(1);
+                record_unknown_locked(&mut stats, p);
             }
             return;
         };
@@ -831,6 +954,14 @@ impl Worker {
                     }
                 }
                 return;
+            }
+            if self.relays[i].session.is_some() && p.len() >= 20 && p[1] == 1 {
+                let kind = u16::from_le_bytes([p[18], p[19]]);
+                let is_camera = kind == 32 && p.get(20).is_some_and(|&b| b == 7 || b == 8);
+                let is_end = kind == 3;
+                if !is_camera && !is_end {
+                    self.record_relay_forward(kind, p);
+                }
             }
             if p.len()==25 && matches!(p[1],1|0x7e) {
                 self.shared.stats.lock().unwrap().ping_reply_rx+=1;
@@ -887,6 +1018,9 @@ impl Worker {
             if let Some(rs)=stats.per_relay.get_mut(i) {
                 rs.unknown_rx=rs.unknown_rx.saturating_add(1);
             }
+            if !matches!(p[0], 4 | 5 | 14 | 15) {
+                record_unknown_locked(&mut stats, p);
+            }
             return;
         }
         if p[0]==5||p[0]==15 {
@@ -936,6 +1070,7 @@ impl Worker {
         if let Some(rs)=stats.per_relay.get_mut(i) {
             rs.unknown_rx=rs.unknown_rx.saturating_add(1);
         }
+        record_unknown_locked(&mut stats, p);
     }
     fn unprotect_media(&mut self, rtp: &[u8], stream: SrtpStream, selected: bool) -> Option<Vec<u8>> {
         let crypto = match stream {

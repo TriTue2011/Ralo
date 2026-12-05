@@ -1855,3 +1855,223 @@ fn srtp_key_probe_uses_authentication_for_unrecognized_audio_payload_type() {
     wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx"] == 1);
     media.stop(4130).unwrap();
 }
+
+#[test]
+fn relay_forward_unknown_kind_records_sig_emits_once_preserves_handling_and_omits_sender_uid() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    media.start(4140, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(4140).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let mk_fwd = |len: usize, kind: u16, sender: u32, fill: u8| {
+        let mut p = vec![0u8; len];
+        p[0] = 2;
+        p[1] = 1;
+        p[10..14].copy_from_slice(&sender.to_le_bytes());
+        p[14..18].copy_from_slice(&[7; 4]);
+        p[18..20].copy_from_slice(&kind.to_le_bytes());
+        if len > 20 {
+            p[20..].fill(fill);
+        }
+        p
+    };
+
+    let mut p_deadbeef = mk_fwd(29, 32, 0xdeadbeef, 0x11);
+    p_deadbeef[20] = 9;
+    let mut p_cafebabe = mk_fwd(29, 32, 0xcafebabe, 0x11);
+    p_cafebabe[20] = 9;
+    relay.send_to(&p_deadbeef, client).unwrap();
+    relay.send_to(&p_cafebabe, client).unwrap();
+    relay.send_to(&p_deadbeef, client).unwrap();
+    wait_until(|| media.snapshot(4140).unwrap().counters["unknown_rx"] == 3);
+
+    let mut received = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        received.push(ev);
+    }
+    assert_eq!(received.len(), 1);
+    match &received[0] {
+        MediaEvent::RelayForward { kind, len, bytes, .. } => {
+            assert_eq!(*kind, 32);
+            assert_eq!(*len, 29);
+            assert_eq!(bytes, "091111111111111111");
+            for forbidden in ["deadbeef", "efbeadde", "cafebabe", "bebafeca"] {
+                assert!(!bytes.contains(forbidden), "bytes leaked sender uid {forbidden}");
+            }
+        }
+        other => panic!("expected RelayForward, got {other:?}"),
+    }
+
+    let counters = media.snapshot(4140).unwrap().counters;
+    assert_eq!(counters["unknown_rx"], 3);
+    assert!(counters["unk"].is_null());
+    let fwd = counters["fwd"].as_str().unwrap();
+    assert!(fwd.starts_with("k32:n29:b091111111111111111:c3:t"), "unexpected fwd: {fwd}");
+    for forbidden in ["deadbeef", "efbeadde", "cafebabe", "bebafeca"] {
+        assert!(!fwd.contains(forbidden), "fwd leaked sender uid {forbidden}");
+    }
+
+    let p25 = mk_fwd(25, 40, 0x22222222, 0x22);
+    relay.send_to(&p25, client).unwrap();
+    wait_until(|| media.snapshot(4140).unwrap().counters["ping_reply_rx"] == 1);
+    let ev2 = events.try_recv().unwrap();
+    assert!(matches!(ev2, MediaEvent::RelayForward { kind: 40, len: 25, .. }));
+    assert!(events.try_recv().is_err());
+
+    let p60 = mk_fwd(60, 55, 0x22222222, 0xab);
+    relay.send_to(&p60, client).unwrap();
+    wait_until(|| media.snapshot(4140).unwrap().counters["unknown_rx"] == 4);
+    let ev3 = events.try_recv().unwrap();
+    match ev3 {
+        MediaEvent::RelayForward { kind, len, bytes, .. } => {
+            assert_eq!(kind, 55);
+            assert_eq!(len, 60);
+            assert_eq!(bytes.len(), 56);
+            assert_eq!(bytes, "ab".repeat(28));
+        }
+        other => panic!("expected RelayForward, got {other:?}"),
+    }
+
+    let p20 = mk_fwd(20, 41, 0x22222222, 0);
+    relay.send_to(&p20, client).unwrap();
+    wait_until(|| media.snapshot(4140).unwrap().counters["unknown_rx"] == 5);
+    let ev4 = events.try_recv().unwrap();
+    assert!(matches!(
+        ev4,
+        MediaEvent::RelayForward { kind: 41, len: 20, ref bytes, .. } if bytes == "-"
+    ));
+    assert!(events.try_recv().is_err());
+
+    let final_counters = media.snapshot(4140).unwrap().counters;
+    assert_eq!(final_counters["ping_reply_rx"], 1);
+    assert_eq!(final_counters["unknown_rx"], 5);
+    let final_fwd = final_counters["fwd"].as_str().unwrap();
+    assert!(final_fwd.contains("k40:n25:"));
+    assert!(final_fwd.contains(&format!("k55:n60:b{}:c1:t", "ab".repeat(28))));
+    assert!(final_fwd.contains("k41:n20:b-:c1:t"));
+
+    media.stop(4140).unwrap();
+}
+
+#[test]
+fn relay_forward_ignores_camera_and_peer_end() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    media.start(4141, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(4141).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let mut observed = Vec::new();
+    let mut cam_on = wire::camera(0x22222222, [7; 4], true);
+    cam_on[0] = 2;
+    relay.send_to(&cam_on, client).unwrap();
+    wait_until(|| {
+        while let Ok(ev) = events.try_recv() {
+            observed.push(ev);
+        }
+        observed.contains(&MediaEvent::PeerVideo { enabled: true })
+    });
+
+    let mut cam_off = wire::camera(0x22222222, [7; 4], false);
+    cam_off[0] = 2;
+    relay.send_to(&cam_off, client).unwrap();
+    wait_until(|| {
+        while let Ok(ev) = events.try_recv() {
+            observed.push(ev);
+        }
+        observed.contains(&MediaEvent::PeerVideo { enabled: false })
+    });
+
+    let mut peer_end = wire::end(0x22222222, [7; 4], 4141);
+    peer_end[0] = 2;
+    relay.send_to(&peer_end, client).unwrap();
+    wait_until(|| {
+        while let Ok(ev) = events.try_recv() {
+            observed.push(ev);
+        }
+        observed.contains(&MediaEvent::PeerEnded)
+    });
+
+    assert!(
+        !observed.iter().any(|ev| matches!(ev, MediaEvent::RelayForward { .. })),
+        "unexpected RelayForward in {observed:?}"
+    );
+    assert!(media.snapshot(4141).unwrap().counters["fwd"].is_null());
+    media.stop(4141).unwrap();
+}
+
+#[test]
+fn relay_forward_and_unknown_first_byte_caps_16_and_8() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    media.start(4142, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(4142).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    for kind in 100..120u16 {
+        let mut p = vec![0u8; 25];
+        p[0] = 2;
+        p[1] = 1;
+        p[10..14].copy_from_slice(&0x22222222u32.to_le_bytes());
+        p[14..18].copy_from_slice(&[7; 4]);
+        p[18..20].copy_from_slice(&kind.to_le_bytes());
+        p[20..25].fill(0x33);
+        relay.send_to(&p, client).unwrap();
+    }
+
+    for byte0 in 20..30u8 {
+        let mut p = vec![0xaa; 20];
+        p[0] = byte0;
+        relay.send_to(&p, client).unwrap();
+    }
+    for _ in 0..2 {
+        let mut p = vec![0xaa; 20];
+        p[0] = 20;
+        relay.send_to(&p, client).unwrap();
+    }
+
+    wait_until(|| {
+        let c = media.snapshot(4142).unwrap().counters;
+        c["ping_reply_rx"] == 20 && c["unknown_rx"] == 12
+    });
+
+    let mut fwd_events = 0usize;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, MediaEvent::RelayForward { .. }) {
+            fwd_events += 1;
+        }
+    }
+    assert_eq!(fwd_events, 16);
+
+    let counters = media.snapshot(4142).unwrap().counters;
+    let fwd = counters["fwd"].as_str().unwrap();
+    assert_eq!(fwd.split(',').count(), 16);
+
+    let unk = counters["unk"].as_str().unwrap();
+    let (hist, sigs) = unk.split_once(';').unwrap();
+    let hist_entries: Vec<&str> = hist.split(',').collect();
+    assert_eq!(hist_entries.len(), 8);
+    assert_eq!(hist_entries[0], "20:3");
+
+    let sig_entries: Vec<&str> = sigs.split(',').collect();
+    assert_eq!(sig_entries.len(), 8);
+    for entry in sig_entries {
+        let (_, hex_part) = entry.split_once(":b").unwrap();
+        assert_eq!(hex_part.len(), 32, "expected 16-byte (32 hex chars) prefix in {entry}");
+    }
+
+    media.stop(4142).unwrap();
+}

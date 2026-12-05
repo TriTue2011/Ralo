@@ -519,6 +519,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "relay_registration" => "relay_registration",
         "media_start" => "media_start",
         "media_summary" => "media_summary",
+        "relay_forward" => "relay_forward",
         "relay_selected" => "relay_selected",
         "relay_timeout" => "relay_timeout",
         "answer11303" => "answer11303",
@@ -815,6 +816,138 @@ fn safe_srtp_key_token(value: &str) -> bool {
     true
 }
 
+fn is_ascii_digits(value: &str, min_len: usize, max_len: usize) -> bool {
+    value.len() >= min_len && value.len() <= max_len && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_lower_hex_bytes(value: &str, min_bytes: usize, max_bytes: usize) -> bool {
+    value.len() >= min_bytes * 2
+        && value.len() <= max_bytes * 2
+        && value.len() % 2 == 0
+        && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn safe_fwd_token(value: &str) -> bool {
+    if value == "-" {
+        return true;
+    }
+    if value.is_empty() || value.len() > 1400 {
+        return false;
+    }
+    let mut count = 0usize;
+    for entry in value.split(',') {
+        count += 1;
+        if count > 16 || entry.is_empty() {
+            return false;
+        }
+        let mut parts = entry.split(':');
+        let (Some(k_part), Some(n_part), Some(b_part), Some(c_part), Some(t_part), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return false;
+        };
+        let Some(k_rest) = k_part.strip_prefix('k') else {
+            return false;
+        };
+        if !is_ascii_digits(k_rest, 1, 5) || k_rest.parse::<u16>().is_err() {
+            return false;
+        }
+        let Some(n_rest) = n_part.strip_prefix('n') else {
+            return false;
+        };
+        if !is_ascii_digits(n_rest, 1, 5) {
+            return false;
+        }
+        let Some(b_rest) = b_part.strip_prefix('b') else {
+            return false;
+        };
+        if b_rest != "-" && !is_lower_hex_bytes(b_rest, 1, 28) {
+            return false;
+        }
+        let Some(c_rest) = c_part.strip_prefix('c') else {
+            return false;
+        };
+        if !is_ascii_digits(c_rest, 1, 8) {
+            return false;
+        }
+        let Some(t_rest) = t_part.strip_prefix('t') else {
+            return false;
+        };
+        if !is_ascii_digits(t_rest, 1, 8) {
+            return false;
+        }
+    }
+    count >= 1
+}
+
+fn safe_unk_token(value: &str) -> bool {
+    if value == "-" {
+        return true;
+    }
+    if value.is_empty() || value.len() > 512 {
+        return false;
+    }
+    let Some((hist, sigs)) = value.split_once(';') else {
+        return false;
+    };
+    if hist.is_empty() || sigs.is_empty() || sigs.contains(';') {
+        return false;
+    }
+    let mut hist_count = 0usize;
+    for part in hist.split(',') {
+        hist_count += 1;
+        if hist_count > 8 || part.is_empty() {
+            return false;
+        }
+        let Some((b0, cnt)) = part.split_once(':') else {
+            return false;
+        };
+        if !is_ascii_digits(b0, 1, 3) || b0.parse::<u8>().is_err() {
+            return false;
+        }
+        if !is_ascii_digits(cnt, 1, 8) {
+            return false;
+        }
+    }
+    let mut sig_count = 0usize;
+    for entry in sigs.split(',') {
+        sig_count += 1;
+        if sig_count > 8 || entry.is_empty() {
+            return false;
+        }
+        let mut parts = entry.split(':');
+        let (Some(t_part), Some(n_part), Some(b_part), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let Some(t_rest) = t_part.strip_prefix('t') else {
+            return false;
+        };
+        if !is_ascii_digits(t_rest, 1, 3) || t_rest.parse::<u8>().is_err() {
+            return false;
+        }
+        let Some(n_rest) = n_part.strip_prefix('n') else {
+            return false;
+        };
+        if !is_ascii_digits(n_rest, 1, 5) {
+            return false;
+        }
+        let Some(b_rest) = b_part.strip_prefix('b') else {
+            return false;
+        };
+        if !is_lower_hex_bytes(b_rest, 1, 16) {
+            return false;
+        }
+    }
+    hist_count >= 1 && sig_count >= 1
+}
+
 pub fn sanitize_detail(detail: &str) -> String {
     let normalized: String = detail
         .chars()
@@ -1000,6 +1133,18 @@ pub fn sanitize_detail(detail: &str) -> String {
                     || (!v.is_empty()
                         && v.len() <= 8
                         && v.bytes().all(|b| b.is_ascii_digit()));
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "fwd" {
+                let valid = safe_fwd_token(v);
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "unk" {
+                let valid = safe_unk_token(v);
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if matches!(low.as_str(), "k" | "n" | "t") {
+                let valid = !v.is_empty() && v.len() <= 8 && v.bytes().all(|b| b.is_ascii_digit());
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "b" {
+                let valid = v == "-" || is_lower_hex_bytes(v, 1, 28);
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if low == "keys" {
                 let valid = v == "-"
@@ -1997,6 +2142,81 @@ mod tests {
             "090123456789",
         ] {
             assert!(!masked.contains(secret), "leaked `{secret}` in `{masked}`");
+        }
+    }
+
+    #[test]
+    fn relay_forward_and_media_summary_fwd_unk_survive_sanitize_and_mask_unsafe() {
+        for safe in [
+            "k=32 n=29 b=090400000000000000 t=5",
+            "k=41 n=20 b=- t=0",
+            "k=10 n=56 b=00112233445566778899aabbccddeeff00112233445566778899aabb t=1",
+            "k=11 n=16 b=0123456789012345 t=2",
+            "fwd=- unk=-",
+            "fwd=k32:n29:b090400000000000000:c3:t5,k41:n20:b-:c1:t0",
+            "unk=9:3,128:1;t32:n29:b09040000,t41:n20:b0123456789abcdef",
+        ] {
+            assert_eq!(sanitize_detail(safe), safe, "safe detail modified: `{safe}`");
+        }
+
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 8192);
+        trace.note(902, "relay_forward", "k=40 n=25 b=0102030405 t=12");
+        let body = trace.read("902").unwrap();
+        assert!(
+            body.contains("stage=relay_forward k=40 n=25 b=0102030405 t=12"),
+            "{body}"
+        );
+
+        let too_many_fwd = (1..=17)
+            .map(|i| format!("k{i}:n10:b0102:c1:t1"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let too_many_unk_hist = format!(
+            "{};t1:n10:b0102",
+            (1..=9).map(|i| format!("{i}:1")).collect::<Vec<_>>().join(",")
+        );
+        let too_many_unk_sigs = format!(
+            "1:2;{}",
+            (1..=9)
+                .map(|i| format!("t{i}:n10:b0102"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let hex29 = "00".repeat(29);
+        let fwd_too_many = format!("fwd={too_many_fwd}");
+        let unk_too_many_hist = format!("unk={too_many_unk_hist}");
+        let unk_too_many_sigs = format!("unk={too_many_unk_sigs}");
+        let fwd_hex29 = format!("fwd=k32:n29:b{hex29}:c1:t5");
+
+        let unsafe_cases = [
+            ("b=AABBCC", "b=<an>", "AABBCC"),
+            ("b=abc", "b=<an>", "abc"),
+            (
+                "b=MDEyMzQ1Njc4OWFiY2RlZg==",
+                "b=<an>",
+                "MDEyMzQ1Njc4OWFiY2RlZg==",
+            ),
+            ("k=090123456789", "k=<an>", "090123456789"),
+            (fwd_too_many.as_str(), "fwd=<an>", too_many_fwd.as_str()),
+            (
+                unk_too_many_hist.as_str(),
+                "unk=<an>",
+                too_many_unk_hist.as_str(),
+            ),
+            (
+                unk_too_many_sigs.as_str(),
+                "unk=<an>",
+                too_many_unk_sigs.as_str(),
+            ),
+            ("fwd=foo", "fwd=<an>", "foo"),
+            ("unk=bar", "unk=<an>", "bar"),
+            (fwd_hex29.as_str(), "fwd=<an>", hex29.as_str()),
+        ];
+        for (input, expected, leaked) in unsafe_cases {
+            let out = sanitize_detail(input);
+            assert_eq!(out, expected, "input `{input}` produced `{out}`");
+            assert!(!out.contains(leaked), "leaked `{leaked}` in `{out}`");
         }
     }
 }
