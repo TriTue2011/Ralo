@@ -177,7 +177,7 @@ struct RelayStats {
 #[derive(Default)]
 struct Stats {
     tx:u32,rx:u32,dropped:u32,ssrc_mismatch:u32,srtp_fail:u32,rtcp:u32,rtcp_tx:u32,octets:u32,selected:usize,switched:bool,
-    video_tx:u32,video_frames:u32,video_keyframes:u32,video_rx:u32,video_bad:u32,video_rtcp:u32,video_pli:u32,
+    video_tx:u32,video_frames:u32,video_keyframes:u32,video_rtx_tx:u32,video_rx:u32,video_bad:u32,video_rtcp:u32,video_pli:u32,
     video_rtcp_blocks:u64,video_rtcp_loss:u8,video_rtcp_nack:u64,video_rtcp_pli:u64,video_rtcp_jitter:u32,video_source:Option<VideoSourceInfo>,
     p2p_rx:u32,p2p_tx:u32,join_tx:u32,
     jitter_dropped_late:u32,jitter_reordered:u32,
@@ -314,6 +314,7 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
         "video_tx": stats.video_tx,
         "video_frames_tx": stats.video_frames,
         "video_keyframes_tx": stats.video_keyframes,
+        "video_rtx_tx": stats.video_rtx_tx,
         "video_rx": stats.video_rx,
         "video_bad": stats.video_bad,
         "video_rtcp_rx": stats.video_rtcp,
@@ -523,7 +524,7 @@ impl MediaTransport for UdpMedia {
             selected:0,first:false,media_seen:false,valid_audio:false,plain:false,tw:0,alt_probed:false,first_packet:false,agc:audio::MicAgc::new(self.config.mic_agc_max_db),p2p:p2p::Bind::default(),twcc:twcc::Recorder::default(),rtp_clock:Instant::now(),
             rx_audio:wire::RxStats::new(16000),jitter:wire::JitterBuffer::new(8),last_sr_mid:0,last_sr_at:None,highest_rx_seq:0,
             srtp_key_probe,srtp_auto:SrtpAutoProbe::new(probe_srtp),auto_audio_pt:if probe_srtp {opus_payload_type(&relay.codec)} else {None},
-            video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,last_video_source_reported:None,last_video_stats_at:None,video_rx_report:None};
+            video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,video_rtx:VideoRtxCache::new(),last_video_key_tx:None,last_video_pli_rx:None,last_video_source_reported:None,last_video_stats_at:None,video_rx_report:None};
         let handle=thread::Builder::new().name("zrs-media".into()).spawn(move||worker.run()).map_err(|err|{
             self.record_failed_start(id,&families,Some(local_socket.to_string()),Some(clean_io_error(&err)));
             MediaError::Start
@@ -800,6 +801,92 @@ fn paced_target_sent(total: usize, elapsed: Duration, budget: Duration) -> usize
     (1usize.saturating_add(usize::try_from(extra).unwrap_or(total))).min(total)
 }
 
+const VIDEO_RTX_SLOTS: usize = 256;
+const VIDEO_RTX_MAX_AGE: Duration = Duration::from_secs(3);
+const VIDEO_RTX_MIN_GAP: Duration = Duration::from_millis(40);
+const VIDEO_RTX_MAX_RETRIES: u8 = 3;
+const VIDEO_RTX_BURST_CAP: usize = 16;
+
+struct VideoRtxEntry {
+    seq: u16,
+    session: [u8; 4],
+    generation: u64,
+    sent_at: Instant,
+    last_rtx: Option<Instant>,
+    rtx_count: u8,
+    packet: Vec<u8>,
+}
+
+struct VideoRtxCache {
+    slots: [Option<VideoRtxEntry>; VIDEO_RTX_SLOTS],
+}
+
+impl VideoRtxCache {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+    }
+
+    fn insert(
+        &mut self,
+        seq: u16,
+        session: [u8; 4],
+        generation: u64,
+        packet: Vec<u8>,
+        now: Instant,
+    ) {
+        self.slots[usize::from(seq) % VIDEO_RTX_SLOTS] = Some(VideoRtxEntry {
+            seq,
+            session,
+            generation,
+            sent_at: now,
+            last_rtx: None,
+            rtx_count: 0,
+            packet,
+        });
+    }
+
+    fn retransmit(
+        &mut self,
+        seq: u16,
+        session: [u8; 4],
+        generation: u64,
+        now: Instant,
+    ) -> Option<&[u8]> {
+        let entry = self.slots[usize::from(seq) % VIDEO_RTX_SLOTS].as_mut()?;
+        if entry.seq != seq
+            || entry.session != session
+            || entry.generation != generation
+            || entry.rtx_count >= VIDEO_RTX_MAX_RETRIES
+            || now.saturating_duration_since(entry.sent_at) > VIDEO_RTX_MAX_AGE
+            || !entry
+                .last_rtx
+                .is_none_or(|at| now.saturating_duration_since(at) >= VIDEO_RTX_MIN_GAP)
+        {
+            return None;
+        }
+        entry.last_rtx = Some(now);
+        entry.rtx_count += 1;
+        Some(entry.packet.as_slice())
+    }
+}
+
+fn should_drop_until_keyframe(
+    last_key_tx: Option<Instant>,
+    last_pli_drop: Option<Instant>,
+    now: Instant,
+) -> bool {
+    last_key_tx.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(500))
+        && last_pli_drop.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1000))
+}
+
 struct Relay {rtp:SocketAddr,rtcp:SocketAddr,session:Option<[u8;4]>,dropped:bool,sent:bool,join_sent:bool}
 struct Worker {
     socket:UdpSocket,relays:Vec<Relay>,call:u32,own:u32,peer:Option<u32>,audio_peer_ssrc:Option<u32>,role:CallRole,options:MediaOptions,config:UdpConfig,token:String,
@@ -807,7 +894,7 @@ struct Worker {
     encoder:opus::Encoder,decoder:opus::Decoder,seq:u16,timestamp:u32,selected:usize,first:bool,media_seen:bool,valid_audio:bool,plain:bool,tw:u16,alt_probed:bool,first_packet:bool,agc:audio::MicAgc,
     video_tx_crypto:Option<Srtp>,video_crypto:Option<Srtp>,video:h264::Receiver,video_decoder:video::Decoder,video_peer:Option<u32>,video_relay:Option<usize>,video_on:bool,last_pli:Option<Instant>,last_video_report:Instant,
     video_frames:mpsc::Receiver<video::VideoFrame>,video_seq:u16,video_timestamp:u32,video_tx_started:Option<Instant>,video_generation:u64,video_key_sent:bool,ffmpeg_missing_sent:bool,
-    video_pacer:Option<PendingVideoFrame>,last_video_source_reported:Option<(u64, VideoSourceInfo)>,last_video_stats_at:Option<Instant>,video_rx_report:Option<(Instant,u64)>,
+    video_pacer:Option<PendingVideoFrame>,video_rtx:VideoRtxCache,last_video_key_tx:Option<Instant>,last_video_pli_rx:Option<Instant>,last_video_source_reported:Option<(u64, VideoSourceInfo)>,last_video_stats_at:Option<Instant>,video_rx_report:Option<(Instant,u64)>,
     p2p:p2p::Bind,twcc:twcc::Recorder,rtp_clock:Instant,
     rx_audio:wire::RxStats,jitter:wire::JitterBuffer<Vec<i16>>,last_sr_mid:u32,last_sr_at:Option<Instant>,highest_rx_seq:u16,
     srtp_key_probe:SrtpKeyProbe,srtp_auto:SrtpAutoProbe,auto_audio_pt:Option<u8>,
@@ -1030,6 +1117,7 @@ impl Worker {
                 if valid_sender {
                     self.follow(i);if i!=self.selected{return;}
                     if p[0]==15{
+                        let now = Instant::now();
                         let fb = {
                             let mut guard = self.shared.video_feedback.lock().unwrap();
                             wire::note_video_feedback(&p[5..], peer, self.own, &mut guard);
@@ -1044,7 +1132,36 @@ impl Worker {
                             stats.video_rtcp_pli = fb.pli;
                             stats.video_rtcp_jitter = fb.jitter;
                         }
-                        if wire::video_key_requested(&p[5..], peer, self.own) { self.video_key_sent = false; }
+                        let nack_seqs = wire::video_nack_seqs(&p[5..], peer, self.own);
+                        if !nack_seqs.is_empty()
+                            && self.shared.video_active.load(Ordering::Acquire)
+                            && !self.shared.hold.load(Ordering::Acquire)
+                            && self.options.enabled
+                        {
+                            let relay = &self.relays[self.selected];
+                            if let Some(session) = relay.session.filter(|_| !relay.dropped) {
+                                let rtp_addr = relay.rtp;
+                                let generation = self.video_generation;
+                                let mut resent = 0u32;
+                                for seq in nack_seqs.into_iter().take(VIDEO_RTX_BURST_CAP) {
+                                    if let Some(pkt) = self.video_rtx.retransmit(seq, session, generation, now) {
+                                        if self.socket.send_to(pkt, rtp_addr).is_ok() {
+                                            resent = resent.saturating_add(1);
+                                        }
+                                    }
+                                }
+                                if resent > 0 {
+                                    let mut stats = self.shared.stats.lock().unwrap();
+                                    stats.video_rtx_tx = stats.video_rtx_tx.wrapping_add(resent);
+                                }
+                            }
+                        }
+                        if wire::video_key_requested(&p[5..], peer, self.own)
+                            && should_drop_until_keyframe(self.last_video_key_tx, self.last_video_pli_rx, now)
+                        {
+                            self.video_key_sent = false;
+                            self.last_video_pli_rx = Some(now);
+                        }
                     }else{
                         self.shared.stats.lock().unwrap().rtcp+=1;
                         if let Some(mid)=wire::parse_sr_middle_ntp(&p[5..]) {
@@ -1383,6 +1500,9 @@ impl Worker {
             if self.video_generation != frame.generation {
                 self.video_generation = frame.generation;
                 self.video_key_sent = false;
+                self.video_rtx.clear();
+                self.last_video_key_tx = None;
+                self.last_video_pli_rx = None;
             }
             // The encoder emits SPS/PPS/IDR every second. After PLI/FIR wait for that IDR,
             // as Python does with its subprocess encoder, without resetting SRTP sequence.
@@ -1428,6 +1548,9 @@ impl Worker {
         if self.video_generation != pacer.generation {
             self.video_generation = pacer.generation;
             self.video_key_sent = false;
+            self.video_rtx.clear();
+            self.last_video_key_tx = None;
+            self.last_video_pli_rx = None;
         }
         let total = pacer.chunks.len();
         let target_sent = paced_target_sent(
@@ -1445,8 +1568,9 @@ impl Worker {
             let idx = pacer.next_index;
             let chunk = &pacer.chunks[idx];
             self.tw = self.tw.wrapping_add(1);
+            let sent_seq = self.video_seq;
             let rtp = wire::video_rtp(
-                self.video_seq,
+                sent_seq,
                 pacer.timestamp,
                 self.own,
                 chunk,
@@ -1470,6 +1594,7 @@ impl Worker {
                 aborted = true;
                 break;
             }
+            self.video_rtx.insert(sent_seq, session, pacer.generation, packet, now);
             pacer.next_index += 1;
             sent += 1;
         }
@@ -1481,6 +1606,7 @@ impl Worker {
                 if pacer.key {
                     stats.video_keyframes = stats.video_keyframes.wrapping_add(1);
                     self.video_key_sent = true;
+                    self.last_video_key_tx = Some(now);
                 }
                 drop(stats);
                 let mut state = self.shared.state.lock().unwrap();

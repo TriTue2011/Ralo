@@ -73,6 +73,14 @@ pub enum MediaEvent {
         decoded: u64, decode_fps_milli: u32, decode_errors: u64,
     },
     VideoDecode { on: bool, viewers: usize, reason: &'static str },
+    VideoDecodeStall {
+        decoded: u64,
+        stdout_bytes: u64,
+        stdin_frames: u64,
+        stall_ms: u64,
+        restarts: u64,
+        stderr: String,
+    },
     SrtpAuto { result: &'static str, packets: u32 },
     SrtpKeyProbe { tried: Vec<&'static str>, ok: &'static str, packets: u32 },
     RelayForward {

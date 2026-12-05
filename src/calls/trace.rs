@@ -547,6 +547,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "video_source" => "video_source",
         "video_receive" => "video_receive",
         "video_decode" => "video_decode",
+        "video_decode_stall" => "video_decode_stall",
         "auto_rule_eval" => "auto_rule_eval",
         "auto_answer_decision" => "auto_answer_decision",
         "outgoing_request" => "outgoing_request",
@@ -1329,6 +1330,11 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "video_decoded"
                     | "decode_fps_milli"
                     | "decode_errors"
+                    | "stdout_bytes"
+                    | "stdin_frames"
+                    | "stall_ms"
+                    | "restarts"
+                    | "video_rtx_tx"
             ) {
                 out.push(format!("{k}={}", sanitize_bare_value(v)));
             } else if matches!(
@@ -1347,6 +1353,18 @@ pub fn sanitize_detail(detail: &str) -> String {
                     mask_middle(v)
                 };
                 out.push(format!("{k}={masked}"));
+            } else if low == "ffmpeg_stderr" {
+                let valid = v == "-"
+                    || (!v.is_empty()
+                        && v.len() <= 120
+                        && !v.contains("://")
+                        && !v.contains('/')
+                        && !v.contains('\\')
+                        && v.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'_' | b'-' | b'.' | b':' | b',' | b'+' | b'(' | b')')
+                        }));
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if [
                 "srtp", "key", "token", "sess", "cookie", "zpw", "imei", "device", "secret",
                 "pass", "auth", "bearer", "pin", "hash", "url", "msg", "content", "body", "text",
@@ -2263,6 +2281,39 @@ mod tests {
         assert!(
             body.contains(&format!("stage=media_summary {detail}")),
             "{body}"
+        );
+    }
+
+    #[test]
+    fn video_decode_stall_stage_metrics_and_ffmpeg_stderr_are_sanitized() {
+        assert_eq!(safe_stage("video_decode_stall"), "video_decode_stall");
+
+        let ok_detail = "video_decoded=0 stdout_bytes=65536 stdin_frames=120 stall_ms=3500 restarts=1 video_rtx_tx=4 ffmpeg_stderr=h264_non-existing_PPS_0_referenced_redacted_path";
+        assert_eq!(sanitize_detail(ok_detail), ok_detail);
+
+        let dash_detail = "video_decoded=12 stdout_bytes=0 stdin_frames=5 stall_ms=2000 restarts=0 ffmpeg_stderr=-";
+        assert_eq!(sanitize_detail(dash_detail), dash_detail);
+
+        assert_eq!(sanitize_detail("ffmpeg_stderr=/tmp/a"), "ffmpeg_stderr=<an>");
+        assert_eq!(sanitize_detail("ffmpeg_stderr=bad$stderr"), "ffmpeg_stderr=<an>");
+        assert_eq!(sanitize_detail("ffmpeg_stderr=C:\\temp\\a"), "ffmpeg_stderr=<an>");
+        let url_out = sanitize_detail("ffmpeg_stderr=https://example.com/secret");
+        assert_eq!(url_out, "<url>");
+        assert!(!url_out.contains("https://"));
+        assert!(!url_out.contains("example.com"));
+
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+        trace.note(805, "video_decode_stall", ok_detail);
+        trace.note(805, "video_decode_stall", dash_detail);
+        let body = trace.read("805").unwrap();
+        assert!(
+            body.contains(&format!("stage=video_decode_stall {ok_detail}")),
+            "missing ok video_decode_stall line in:\n{body}"
+        );
+        assert!(
+            body.contains(&format!("stage=video_decode_stall {dash_detail}")),
+            "missing dash video_decode_stall line in:\n{body}"
         );
     }
 }

@@ -435,6 +435,49 @@ pub fn video_key_requested(mut packets: &[u8], peer: u32, own: u32) -> bool {
     false
 }
 
+/// Extract requested RTP sequence numbers from RTCP Generic NACK (PT=205, FMT=1) in a compound RTCP packet.
+pub fn video_nack_seqs(mut packets: &[u8], peer: u32, own: u32) -> Vec<u16> {
+    let mut seqs = Vec::new();
+    while packets.len() >= 4 {
+        let len = (usize::from(u16::from_be_bytes([packets[2], packets[3]])) + 1) * 4;
+        let Some(packet) = packets.get(..len) else { break; };
+        if packet[1] == 205
+            && (packet[0] & 31) == 1
+            && len >= 12
+            && packet[4..8] == peer.to_be_bytes()
+            && packet[8..12] == own.to_be_bytes()
+        {
+            let body = if (packet[0] & 32) != 0 {
+                let pad = usize::from(*packet.last().unwrap());
+                if pad == 0 || pad > len - 12 {
+                    packets = &packets[len..];
+                    continue;
+                }
+                &packet[..len - pad]
+            } else {
+                packet
+            };
+            for chunk in body[12..].chunks_exact(4) {
+                let pid = u16::from_be_bytes([chunk[0], chunk[1]]);
+                let blp = u16::from_be_bytes([chunk[2], chunk[3]]);
+                if !seqs.contains(&pid) && seqs.len() < 64usize {
+                    seqs.push(pid);
+                }
+                for bit in 0u16..16u16 {
+                    if (blp & (1u16 << bit)) != 0 {
+                        let seq = pid.wrapping_add(bit + 1u16);
+                        if !seqs.contains(&seq) && seqs.len() < 64usize {
+                            seqs.push(seq);
+                        }
+                    }
+                }
+            }
+        }
+        packets = &packets[len..];
+    }
+    seqs
+}
+
 pub fn note_video_feedback(mut packets:&[u8],peer:u32,own:u32,feedback:&mut super::video::Feedback) {
     while packets.len()>=4 {
         let len=(usize::from(u16::from_be_bytes([packets[2],packets[3]]))+1)*4;
@@ -681,5 +724,80 @@ mod tests {
         assert_eq!(emitted[0].codec, super::super::h264::Codec::H264);
         assert!(emitted[0].key);
         assert_eq!(emitted[0].bytes, frame);
+    }
+
+    #[test]
+    fn video_nack_seqs_parses_pid_blp_wraparound_compound_padding_ssrc_and_cap() {
+        let own = 0x11111111u32;
+        let peer = 0x22222222u32;
+        let make_nack = |sender: u32, media: u32, fcis: &[(u16, u16)]| {
+            let words = (2usize + fcis.len()) as u16;
+            let mut pkt = vec![0x81, 205];
+            pkt.extend(words.to_be_bytes());
+            pkt.extend(sender.to_be_bytes());
+            pkt.extend(media.to_be_bytes());
+            for &(pid, blp) in fcis {
+                pkt.extend(pid.to_be_bytes());
+                pkt.extend(blp.to_be_bytes());
+            }
+            pkt
+        };
+
+        assert_eq!(video_nack_seqs(&make_nack(peer, own, &[(100u16, 0u16)]), peer, own), vec![100u16]);
+        assert_eq!(
+            video_nack_seqs(&make_nack(peer, own, &[(100u16, 0x0005u16)]), peer, own),
+            vec![100u16, 101u16, 103u16]
+        );
+        assert_eq!(
+            video_nack_seqs(&make_nack(peer, own, &[(65535u16, 0x0003u16)]), peer, own),
+            vec![65535u16, 0u16, 1u16]
+        );
+
+        let mut compound = vec![0x80, 201, 0, 1];
+        compound.extend(peer.to_be_bytes());
+        compound.extend(make_nack(peer, own, &[(500u16, 0x0002u16)]));
+        compound.extend([0x81, 202, 0, 2]);
+        compound.extend(peer.to_be_bytes());
+        compound.extend([1, 0, 0, 0]);
+        assert_eq!(video_nack_seqs(&compound, peer, own), vec![500u16, 502u16]);
+
+        let mut valid_pad = vec![0xa1, 205, 0, 4];
+        valid_pad.extend(peer.to_be_bytes());
+        valid_pad.extend(own.to_be_bytes());
+        valid_pad.extend(50u16.to_be_bytes());
+        valid_pad.extend(1u16.to_be_bytes());
+        valid_pad.extend([0, 0, 0, 4]);
+        assert_eq!(video_nack_seqs(&valid_pad, peer, own), vec![50u16, 51u16]);
+
+        let mut zero_pad = vec![0xa1, 205, 0, 3];
+        zero_pad.extend(peer.to_be_bytes());
+        zero_pad.extend(own.to_be_bytes());
+        zero_pad.extend([0, 50, 0, 0]);
+        assert!(video_nack_seqs(&zero_pad, peer, own).is_empty());
+
+        let mut huge_pad = vec![0xa1, 205, 0, 3];
+        huge_pad.extend(peer.to_be_bytes());
+        huge_pad.extend(own.to_be_bytes());
+        huge_pad.extend([0, 50, 0, 5]);
+        assert!(video_nack_seqs(&huge_pad, peer, own).is_empty());
+
+        let nack = make_nack(peer, own, &[(42u16, 0u16)]);
+        assert!(video_nack_seqs(&nack, peer ^ 1, own).is_empty());
+        assert!(video_nack_seqs(&nack, peer, own ^ 1).is_empty());
+
+        let many = make_nack(
+            peer,
+            own,
+            &[
+                (0u16, 0xffffu16),
+                (17u16, 0xffffu16),
+                (34u16, 0xffffu16),
+                (51u16, 0xffffu16),
+                (68u16, 0xffffu16),
+            ],
+        );
+        let capped = video_nack_seqs(&many, peer, own);
+        assert_eq!(capped.len(), 64usize);
+        assert_eq!(capped, (0u16..64u16).collect::<Vec<u16>>());
     }
 }

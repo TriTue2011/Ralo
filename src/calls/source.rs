@@ -589,7 +589,7 @@ impl Input {
             }
             Source::Browser(feed) => {
                 input.browser = Some(feed);
-                &["-protocol_whitelist", "pipe", "-f", "mjpeg", "-use_wallclock_as_timestamps", "1", "-i", "pipe:0"]
+                &["-protocol_whitelist", "pipe", "-fflags", "nobuffer", "-f", "mjpeg", "-framerate", "15", "-i", "pipe:0"]
             }
             Source::Network(url) if matches!(url.scheme(), "http" | "https") => {
                 input.http = Some(http(url, allow_loopback).await?);
@@ -1144,5 +1144,31 @@ mod tests {
             let len = CLIENT_POOL.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()).len();
             assert!(len <= CLIENT_POOL_MAX, "CLIENT_POOL vượt trần {CLIENT_POOL_MAX}: {len}");
         }
+    }
+
+    #[tokio::test]
+    async fn browser_source_uses_nobuffer_mjpeg_framerate_15_without_wallclock_timestamps() {
+        let input = Input::prepare(
+            Source::Browser(crate::calls::browser_cam::BrowserFeed::new()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            input.args,
+            [
+                "-protocol_whitelist",
+                "pipe",
+                "-fflags",
+                "nobuffer",
+                "-f",
+                "mjpeg",
+                "-framerate",
+                "15",
+                "-i",
+                "pipe:0",
+            ]
+        );
+        assert!(!input.args.iter().any(|arg| arg == "-use_wallclock_as_timestamps"));
     }
 }

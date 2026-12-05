@@ -65,7 +65,8 @@ impl BrowserFeed {
 
     /// Ghi khung mới nhất vào ffmpeg mỗi 1/15 s cho tới khi ffmpeg đóng ống (lỗi ghi ⇒ dừng, không phải lỗi cuộc gọi).
     pub async fn feed(self: Arc<Self>, mut stdin: ChildStdin) -> Result<(), ()> {
-        let mut tick = tokio::time::interval(Duration::from_millis(1000 / FEED_FPS));
+        // 1000/15 = 66 ms (15.15 fps), dùng microsecond để đúng 66_666 us (~15.00 fps).
+        let mut tick = tokio::time::interval(Duration::from_micros(1_000_000u64 / FEED_FPS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;

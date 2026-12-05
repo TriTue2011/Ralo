@@ -2075,3 +2075,66 @@ fn relay_forward_and_unknown_first_byte_caps_16_and_8() {
 
     media.stop(4142).unwrap();
 }
+
+#[test]
+fn video_rtx_cache_respects_gap_retries_age_wrap_and_context() {
+    let t0 = Instant::now();
+    let session = [1u8, 2, 3, 4];
+    let other_session = [5u8, 6, 7, 8];
+    let mut cache = VideoRtxCache::new();
+
+    cache.insert(10u16, session, 1u64, vec![0x0d, 10], t0);
+    assert_eq!(cache.retransmit(10u16, other_session, 1u64, t0), None);
+    assert_eq!(cache.retransmit(10u16, session, 2u64, t0), None);
+    assert_eq!(cache.retransmit(11u16, session, 1u64, t0), None);
+
+    // First retransmission succeeds immediately; second within VIDEO_RTX_MIN_GAP is rejected.
+    assert_eq!(cache.retransmit(10u16, session, 1u64, t0), Some([0x0d, 10].as_slice()));
+    assert_eq!(
+        cache.retransmit(10u16, session, 1u64, t0 + VIDEO_RTX_MIN_GAP - Duration::from_millis(1)),
+        None
+    );
+
+    // Subsequent retries succeed once VIDEO_RTX_MIN_GAP elapses, up to VIDEO_RTX_MAX_RETRIES.
+    let t1 = t0 + VIDEO_RTX_MIN_GAP;
+    assert_eq!(cache.retransmit(10u16, session, 1u64, t1), Some([0x0d, 10].as_slice()));
+    let t2 = t1 + VIDEO_RTX_MIN_GAP;
+    assert_eq!(cache.retransmit(10u16, session, 1u64, t2), Some([0x0d, 10].as_slice()));
+    let t3 = t2 + VIDEO_RTX_MIN_GAP;
+    assert_eq!(cache.retransmit(10u16, session, 1u64, t3), None);
+
+    // Slot collision / sequence wrap modulo VIDEO_RTX_SLOTS replaces old entry.
+    let wrapped_seq = 10u16.wrapping_add(VIDEO_RTX_SLOTS as u16);
+    cache.insert(wrapped_seq, session, 1u64, vec![0x0d, 99], t0);
+    assert_eq!(cache.retransmit(10u16, session, 1u64, t0), None);
+    assert_eq!(
+        cache.retransmit(wrapped_seq, session, 1u64, t0 + VIDEO_RTX_MAX_AGE),
+        Some([0x0d, 99].as_slice())
+    );
+    assert_eq!(
+        cache.retransmit(wrapped_seq, session, 1u64, t0 + VIDEO_RTX_MAX_AGE + Duration::from_millis(1)),
+        None
+    );
+
+    cache.clear();
+    assert_eq!(cache.retransmit(wrapped_seq, session, 1u64, t0), None);
+}
+
+#[test]
+fn should_drop_until_keyframe_enforces_idr_and_pli_cooldowns() {
+    let t0 = Instant::now();
+    assert!(should_drop_until_keyframe(None, None, t0));
+
+    // Ignore PLI within 500 ms after sending a keyframe.
+    assert!(!should_drop_until_keyframe(Some(t0), None, t0 + Duration::from_millis(499)));
+    assert!(should_drop_until_keyframe(Some(t0), None, t0 + Duration::from_millis(500)));
+
+    // Ignore repeated PLI within 1000 ms cooldown.
+    assert!(!should_drop_until_keyframe(None, Some(t0), t0 + Duration::from_millis(999)));
+    assert!(should_drop_until_keyframe(None, Some(t0), t0 + Duration::from_millis(1000)));
+
+    // Both cooldowns must have elapsed.
+    let pli_at = t0 + Duration::from_millis(200);
+    assert!(!should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(600)));
+    assert!(should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(1200)));
+}

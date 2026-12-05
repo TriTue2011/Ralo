@@ -2596,6 +2596,23 @@ impl CallService {
                             &format!("mode={mode} on={on} nguoi_xem={viewers} reason={reason}"),
                         );
                     }
+                    MediaEvent::VideoDecodeStall {
+                        decoded,
+                        stdout_bytes,
+                        stdin_frames,
+                        stall_ms,
+                        restarts,
+                        stderr,
+                    } => {
+                        let err_tok = if stderr.is_empty() { "-" } else { stderr.as_str() };
+                        service.trace.note(
+                            call_id,
+                            "video_decode_stall",
+                            &format!(
+                                "video_decoded={decoded} stdout_bytes={stdout_bytes} stdin_frames={stdin_frames} stall_ms={stall_ms} restarts={restarts} ffmpeg_stderr={err_tok}"
+                            ),
+                        );
+                    }
                     MediaEvent::SrtpAuto { result, packets } => {
                         service.trace.note(call_id, "srtp_auto", &format!("result={result} packets={packets}"));
                     }

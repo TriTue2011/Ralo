@@ -559,6 +559,8 @@ fn source_args_for_mode(
                     "copy",
                     "-bsf:v",
                     "h264_mp4toannexb,h264_metadata=aud=insert",
+                    "-flush_packets",
+                    "1",
                     "-f",
                     "h264",
                     "pipe:1",
@@ -623,6 +625,8 @@ fn source_args_for_mode(
                         "0".to_owned(),
                         "-x264-params".to_owned(),
                         "aud=1:repeat-headers=1".to_owned(),
+                        "-flush_packets".to_owned(),
+                        "1".to_owned(),
                         "-f".to_owned(),
                         "h264".to_owned(),
                         "pipe:1".to_owned(),
@@ -658,6 +662,8 @@ fn source_args_for_mode(
                         "0".to_owned(),
                         "-bsf:v".to_owned(),
                         "h264_metadata=aud=insert".to_owned(),
+                        "-flush_packets".to_owned(),
+                        "1".to_owned(),
                         "-f".to_owned(),
                         "h264".to_owned(),
                         "pipe:1".to_owned(),
@@ -1079,6 +1085,8 @@ pub struct Pictures {
     closed_tx: tokio::sync::watch::Sender<bool>,
     pub errors: AtomicU64,
     pub decoded: AtomicU64,
+    pub stdout_bytes: AtomicU64,
+    pub last_stderr: Mutex<String>,
     pub need_key: AtomicBool,
     pub ffmpeg_missing: AtomicBool,
     pub want_pli: AtomicBool,
@@ -1109,6 +1117,8 @@ impl Pictures {
             closed_tx: tokio::sync::watch::channel(false).0,
             errors: AtomicU64::new(0),
             decoded: AtomicU64::new(0),
+            stdout_bytes: AtomicU64::new(0),
+            last_stderr: Mutex::new(String::new()),
             need_key: AtomicBool::new(false),
             ffmpeg_missing: AtomicBool::new(false),
             want_pli: AtomicBool::new(false),
@@ -1379,63 +1389,250 @@ struct Msg {bytes:Vec<u8>,key:bool,generation:u64,codec:h264::Codec}
 const QUEUE:usize=8;
 pub struct Decoder {tx:mpsc::SyncSender<Msg>,stop:Arc<AtomicBool>,worker:Option<thread::JoinHandle<()>>,started:bool,pictures:Arc<Pictures>}
 struct Running {
-    child:tokio::process::Child,stdin:tokio::process::ChildStdin,codec:h264::Codec,generation:u64,reader:tokio::task::JoinHandle<()>,
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    codec: h264::Codec,
+    generation: u64,
+    reader: tokio::task::JoinHandle<()>,
+    stderr_task: tokio::task::JoinHandle<()>,
+    stdin_frames: u64,
+    last_decoded_count: u64,
+    stdin_frames_at_last_decode: u64,
+    first_unanswered_stdin_at: Option<Instant>,
+    last_stall_report: Option<Instant>,
     #[cfg(test)]
-    pictures:Arc<Pictures>,
+    pictures: Arc<Pictures>,
 }
 impl Running {
-    async fn stop(self){
-        let Running{mut child,stdin,reader,#[cfg(test)] pictures,..}=self;
-        drop(stdin);reader.abort();let _=child.kill().await;let _=child.wait().await;
+    async fn stop(self) {
+        let Running {
+            mut child,
+            stdin,
+            reader,
+            stderr_task,
+            #[cfg(test)]
+            pictures,
+            ..
+        } = self;
+        drop(stdin);
+        reader.abort();
+        stderr_task.abort();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         #[cfg(test)]
-        pictures.active_runners.fetch_sub(1,Ordering::AcqRel);
+        pictures.active_runners.fetch_sub(1, Ordering::AcqRel);
     }
 }
-/// Tách các JPEG liền nhau (SOI FFD8 … EOI FFD9) khỏi bộ đệm; phần dở dang để lại.
-fn split_jpegs(buffer:&mut Vec<u8>)->Vec<Vec<u8>> {
-    let mut out=Vec::new();let mut start=0;
-    while let Some(soi)=buffer[start..].windows(2).position(|w|w==[0xff,0xd8]).map(|n|start+n) {
-        let Some(eoi)=buffer[soi+2..].windows(2).position(|w|w==[0xff,0xd9]).map(|n|soi+2+n+2) else {start=soi;break;};
-        out.push(buffer[soi..eoi].to_vec());start=eoi;
-        if start>=buffer.len(){break;}
+pub(crate) fn sanitize_ffmpeg_stderr(raw: &str) -> String {
+    let mut tokens = Vec::new();
+    for tok in raw.split_whitespace() {
+        if tok.contains("://") {
+            tokens.push("redacted_url".to_owned());
+        } else if tok.contains('/') || tok.contains('\\') {
+            tokens.push("redacted_path".to_owned());
+        } else {
+            let digits = tok.strip_prefix('+').unwrap_or(tok);
+            if !digits.is_empty()
+                && digits.len() >= 9
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                tokens.push("redacted_num".to_owned());
+            } else if tok.len() >= 16 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                tokens.push("redacted_hex".to_owned());
+            } else {
+                let mut clean = String::with_capacity(tok.len());
+                let mut prev_underscore = false;
+                for c in tok.chars() {
+                    let mapped = if c.is_ascii_alphanumeric()
+                        || matches!(c, '.' | '_' | ':' | '+' | '-' | '(' | ')')
+                    {
+                        c
+                    } else {
+                        '_'
+                    };
+                    if mapped == '_' {
+                        if !prev_underscore && !clean.is_empty() {
+                            clean.push('_');
+                            prev_underscore = true;
+                        }
+                    } else {
+                        clean.push(mapped);
+                        prev_underscore = false;
+                    }
+                }
+                while clean.ends_with('_') {
+                    clean.pop();
+                }
+                if !clean.is_empty() {
+                    tokens.push(clean);
+                }
+            }
+        }
     }
-    if start>=buffer.len(){buffer.clear();}else{buffer.drain(..start);}
+    if tokens.is_empty() {
+        return "-".to_owned();
+    }
+    let mut out = tokens.join("_");
+    if out.len() > 120 {
+        out.truncate(120);
+        while out.ends_with('_') {
+            out.pop();
+        }
+        if out.is_empty() {
+            return "-".to_owned();
+        }
+    }
     out
 }
-fn spawn_decoder(codec:h264::Codec,generation:u64,pictures:Arc<Pictures>)->Result<Running,()> {
-    let binary=ffmpeg_bin();
-    let mut child=tokio::process::Command::new(binary).args(stream_args(codec)).stdin(Stdio::piped()).stdout(Stdio::piped())
-        .stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|err|{
-            if err.kind()==std::io::ErrorKind::NotFound {
-                pictures.ffmpeg_missing.store(true,Ordering::Release);
+/// Tách các JPEG liền nhau (SOI FFD8 … EOI FFD9) khỏi bộ đệm; phần dở dang để lại.
+fn split_jpegs(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut incomplete_soi = false;
+    while let Some(soi) = buffer[start..]
+        .windows(2)
+        .position(|w| w == [0xff, 0xd8])
+        .map(|n| start + n)
+    {
+        let Some(eoi) = buffer[soi + 2..]
+            .windows(2)
+            .position(|w| w == [0xff, 0xd9])
+            .map(|n| soi + 2 + n + 2)
+        else {
+            start = soi;
+            incomplete_soi = true;
+            break;
+        };
+        out.push(buffer[soi..eoi].to_vec());
+        start = eoi;
+        if start >= buffer.len() {
+            break;
+        }
+    }
+    if start >= buffer.len() {
+        buffer.clear();
+    } else if incomplete_soi {
+        buffer.drain(..start);
+    } else if buffer.last() == Some(&0xff) {
+        let keep = buffer.len() - 1;
+        buffer.drain(..keep);
+    } else {
+        buffer.clear();
+    }
+    out
+}
+fn spawn_decoder(codec: h264::Codec, generation: u64, pictures: Arc<Pictures>) -> Result<Running, ()> {
+    let binary = ffmpeg_bin();
+    let mut child = tokio::process::Command::new(binary)
+        .args(stream_args(codec))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                pictures.ffmpeg_missing.store(true, Ordering::Release);
             }
         })?;
-    let stdin=child.stdin.take().ok_or(())?;let mut output=child.stdout.take().ok_or(())?;
-    #[cfg(test)]
-    let reader_pictures=pictures.clone();
-    #[cfg(not(test))]
-    let reader_pictures=pictures;
-    let reader=tokio::spawn(async move {
-        let mut buffer=Vec::with_capacity(65536);let mut chunk=[0u8;32768];
+    *pictures
+        .last_stderr
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = String::new();
+    let stdin = child.stdin.take().ok_or(())?;
+    let mut output = child.stdout.take().ok_or(())?;
+    let mut stderr = child.stderr.take().ok_or(())?;
+    let reader_pictures = Arc::clone(&pictures);
+    let stderr_pictures = Arc::clone(&pictures);
+    let reader = tokio::spawn(async move {
+        let mut buffer = Vec::with_capacity(65536);
+        let mut chunk = [0u8; 32768];
         loop {
-            let n=match output.read(&mut chunk).await {Ok(0)|Err(_)=>break,Ok(n)=>n};
+            let n = match output.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            reader_pictures
+                .stdout_bytes
+                .fetch_add(n as u64, Ordering::Relaxed);
             buffer.extend_from_slice(&chunk[..n]);
             for jpeg in split_jpegs(&mut buffer) {
-                if jpeg.len()>MAX_JPEG {reader_pictures.errors.fetch_add(1,Ordering::Relaxed);continue;}
+                if jpeg.len() > MAX_JPEG {
+                    reader_pictures.errors.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 // ffmpeg may emit several JPEGs in one read; wall-clock throttling loses them.
-                reader_pictures.decoded.fetch_add(1,Ordering::Relaxed);
-                reader_pictures.publish(jpeg,generation);
+                reader_pictures.decoded.fetch_add(1, Ordering::Relaxed);
+                reader_pictures.publish(jpeg, generation);
             }
-            if buffer.len()>MAX_JPEG*2 {buffer.clear();reader_pictures.errors.fetch_add(1,Ordering::Relaxed);}
+            if buffer.len() > MAX_JPEG * 2 {
+                buffer.clear();
+                reader_pictures.errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        reader_pictures.need_key.store(true,Ordering::Release);   // ffmpeg thoát/đứt ống ⇒ lần sau phải bắt đầu lại từ khung khoá
+        reader_pictures.need_key.store(true, Ordering::Release); // ffmpeg thoát/đứt ống ⇒ lần sau phải bắt đầu lại từ khung khoá
     });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stderr.read(&mut chunk).await {
+                Ok(0) | Err(_) => {
+                    let lossy = String::from_utf8_lossy(&buf);
+                    let trimmed = lossy.trim();
+                    if !trimmed.is_empty() {
+                        *stderr_pictures
+                            .last_stderr
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = sanitize_ffmpeg_stderr(trimmed);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(pos) = buf.iter().position(|&b| b == b'\n' || b == b'\r') {
+                        {
+                            let lossy = String::from_utf8_lossy(&buf[..pos]);
+                            let trimmed = lossy.trim();
+                            if !trimmed.is_empty() {
+                                let clean = sanitize_ffmpeg_stderr(trimmed);
+                                *stderr_pictures
+                                    .last_stderr
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = clean;
+                            }
+                        }
+                        buf.drain(..=pos);
+                    }
+                    if buf.len() > 4096 {
+                        let excess = buf.len() - 2048;
+                        buf.drain(..excess);
+                    }
+                }
+            }
+        }
+    });
+    let last_decoded_count = pictures.decoded.load(Ordering::Relaxed);
     #[cfg(test)]
     {
         pictures.active_runners.fetch_add(1, Ordering::AcqRel);
         pictures.total_spawns.fetch_add(1, Ordering::AcqRel);
     }
-    Ok(Running {child,stdin,codec,generation,reader,#[cfg(test)] pictures})
+    Ok(Running {
+        child,
+        stdin,
+        codec,
+        generation,
+        reader,
+        stderr_task,
+        stdin_frames: 0u64,
+        last_decoded_count,
+        stdin_frames_at_last_decode: 0u64,
+        first_unanswered_stdin_at: None,
+        last_stall_report: None,
+        #[cfg(test)]
+        pictures,
+    })
 }
 
 fn spawn_oneshot(
@@ -1487,6 +1684,8 @@ impl Decoder {
                         None;
                     let mut gop = GopBuffer::new(MAX_GOP_BUFFER);
                     let mut active_decoding = false;
+                    let mut stall_restarts: u64 = 0;
+                    let mut last_stall_restart: Option<Instant> = None;
 
                     while !cancelled.load(Ordering::Acquire) {
                         let cur_gen = shared.generation.load(Ordering::Acquire);
@@ -1566,6 +1765,12 @@ impl Decoder {
                                                             write_ok = false;
                                                             break;
                                                         }
+                                                        if r.stdin_frames == r.stdin_frames_at_last_decode
+                                                            && r.first_unanswered_stdin_at.is_none()
+                                                        {
+                                                            r.first_unanswered_stdin_at = Some(Instant::now());
+                                                        }
+                                                        r.stdin_frames = r.stdin_frames.saturating_add(1u64);
                                                     }
                                                     if write_ok {
                                                         running = Some(r);
@@ -1613,6 +1818,68 @@ impl Decoder {
                                     viewers: 0,
                                     reason: "het_nguoi_xem",
                                 });
+                            }
+                        }
+
+                        if active_decoding {
+                            let mut restart_for_stall = false;
+                            if let Some(r) = running.as_mut() {
+                                let check_now = Instant::now();
+                                let cur_decoded = shared.decoded.load(Ordering::Relaxed);
+                                if cur_decoded > r.last_decoded_count {
+                                    r.last_decoded_count = cur_decoded;
+                                    r.stdin_frames_at_last_decode = r.stdin_frames;
+                                    r.first_unanswered_stdin_at = None;
+                                    r.last_stall_report = None;
+                                } else if let Some(since) = r.first_unanswered_stdin_at {
+                                    let elapsed = check_now.saturating_duration_since(since);
+                                    if elapsed >= Duration::from_secs(2) {
+                                        let stall_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                                        let unanswered = r.stdin_frames.saturating_sub(r.stdin_frames_at_last_decode);
+                                        let should_restart = stall_ms >= 4000u64
+                                            && unanswered >= 5u64
+                                            && last_stall_restart.is_none_or(|t| {
+                                                check_now.saturating_duration_since(t) >= Duration::from_secs(6)
+                                            });
+                                        let should_report = should_restart
+                                            || r.last_stall_report.is_none_or(|t| {
+                                                check_now.saturating_duration_since(t) >= Duration::from_secs(5)
+                                            });
+                                        if should_report {
+                                            r.last_stall_report = Some(check_now);
+                                            if should_restart {
+                                                stall_restarts = stall_restarts.saturating_add(1u64);
+                                                last_stall_restart = Some(check_now);
+                                            }
+                                            if let Some(tx) = &events {
+                                                let stdout_bytes = shared.stdout_bytes.load(Ordering::Relaxed);
+                                                let stderr = shared
+                                                    .last_stderr
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .clone();
+                                                let _ = tx.send(MediaEvent::VideoDecodeStall {
+                                                    decoded: cur_decoded,
+                                                    stdout_bytes,
+                                                    stdin_frames: r.stdin_frames,
+                                                    stall_ms,
+                                                    restarts: stall_restarts,
+                                                    stderr,
+                                                });
+                                            }
+                                        }
+                                        if should_restart {
+                                            restart_for_stall = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if restart_for_stall {
+                                shared.need_key.store(true, Ordering::Release);
+                                shared.want_pli.store(true, Ordering::Release);
+                                if let Some(old) = running.take() {
+                                    old.stop().await;
+                                }
                             }
                         }
 
@@ -1670,7 +1937,14 @@ impl Decoder {
                                     r.stdin.write_all(&msg.bytes),
                                 )
                                 .await;
-                                if !matches!(wrote, Ok(Ok(()))) {
+                                if matches!(wrote, Ok(Ok(()))) {
+                                    if r.stdin_frames == r.stdin_frames_at_last_decode
+                                        && r.first_unanswered_stdin_at.is_none()
+                                    {
+                                        r.first_unanswered_stdin_at = Some(Instant::now());
+                                    }
+                                    r.stdin_frames = r.stdin_frames.saturating_add(1u64);
+                                } else {
                                     shared.errors.fetch_add(1, Ordering::Relaxed);
                                     shared.need_key.store(true, Ordering::Release);
                                     if let Some(old) = running.take() {
@@ -1772,8 +2046,8 @@ async fn decode_with_cancel(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&At
 /// ffmpeg đọc luồng Annex-B từ stdin (chỉ `pipe`), ra JPEG 640×360 liên tiếp; không đệm, giải mã một luồng.
 pub fn stream_args(codec:h264::Codec)->Vec<String> {
     ["-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1","-max_alloc","16777216",
-        "-fflags","nobuffer+discardcorrupt","-flags","low_delay","-probesize","4096","-analyzeduration","1",
-        "-protocol_whitelist","pipe","-max_pixels","2073600","-f",codec.demuxer(),"-i","pipe:0","-an","-vf",
+        "-fflags","nobuffer","-flags","low_delay","-probesize","4096","-analyzeduration","0",
+        "-protocol_whitelist","pipe","-max_pixels","2073600","-f",codec.demuxer(),"-i","pipe:0","-an","-fps_mode","passthrough","-vf",
         "scale=640:360:force_original_aspect_ratio=decrease,format=yuvj420p",
         "-q:v","7","-c:v","mjpeg","-threads","1","-flush_packets","1","-f","image2pipe","pipe:1"].into_iter().map(str::to_owned).collect()
 }
@@ -3039,5 +3313,134 @@ mod tests {
         assert_eq!(parse_snapshot_hold(Some("999")), Duration::from_secs(300));
         assert_eq!(parse_snapshot_hold(Some("1")), Duration::from_secs(1));
         assert_eq!(parse_snapshot_hold(Some("300")), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn stream_args_uses_low_latency_flags_for_h264_and_hevc() {
+        for codec in [h264::Codec::H264, h264::Codec::Hevc] {
+            let args = stream_args(codec);
+            assert!(args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+            assert!(args.windows(2).any(|w| w == ["-analyzeduration", "0"]));
+            assert!(args.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
+            assert!(args.windows(2).any(|w| w == ["-flush_packets", "1"]));
+            assert!(args.windows(2).any(|w| w == ["-protocol_whitelist", "pipe"]));
+            assert!(!args.iter().any(|a| a == "nobuffer+discardcorrupt"));
+        }
+    }
+
+    #[test]
+    fn source_args_for_mode_flushes_packets_before_h264_pipe_in_all_branches() {
+        let profile = Profile {
+            width: 640,
+            height: 360,
+            fps: 15,
+            bitrate: 300,
+        };
+        let input = vec!["-i".to_owned(), "pipe:0".to_owned()];
+        for mode in [
+            VideoMode::Passthrough,
+            VideoMode::Transcode(VideoEncoder::Libx264),
+            VideoMode::Transcode(VideoEncoder::H264VideoToolbox),
+        ] {
+            let args = source_args_for_mode(input.clone(), profile, mode, None);
+            let flush_pos = args
+                .windows(2)
+                .position(|w| w == ["-flush_packets", "1"])
+                .expect("missing -flush_packets 1");
+            assert_eq!(flush_pos + 2, args.len() - 3);
+            assert_eq!(&args[args.len() - 3..], ["-f", "h264", "pipe:1"]);
+        }
+    }
+
+    #[test]
+    fn split_jpegs_handles_split_markers_multiple_frames_and_trailing_garbage() {
+        // SOI split across chunks with leading garbage
+        let mut buf = vec![1, 2, 3, 0xff];
+        assert!(split_jpegs(&mut buf).is_empty());
+        assert_eq!(buf, vec![0xff]);
+        buf.extend_from_slice(&[0xd8, 5, 0xff, 0xd9]);
+        assert_eq!(split_jpegs(&mut buf), vec![vec![0xff, 0xd8, 5, 0xff, 0xd9]]);
+        assert!(buf.is_empty());
+
+        // Garbage without 0xff at tail is cleared completely
+        let mut garbage = vec![1, 2, 3, 4];
+        assert!(split_jpegs(&mut garbage).is_empty());
+        assert!(garbage.is_empty());
+
+        // EOI split across chunks followed by a complete JPEG
+        let mut eoi_split = vec![0xff, 0xd8, 7, 0xff];
+        assert!(split_jpegs(&mut eoi_split).is_empty());
+        assert_eq!(eoi_split, vec![0xff, 0xd8, 7, 0xff]);
+        eoi_split.extend_from_slice(&[0xd9, 0xff, 0xd8, 8, 0xff, 0xd9, 9, 10]);
+        assert_eq!(
+            split_jpegs(&mut eoi_split),
+            vec![
+                vec![0xff, 0xd8, 7, 0xff, 0xd9],
+                vec![0xff, 0xd8, 8, 0xff, 0xd9],
+            ]
+        );
+        assert!(eoi_split.is_empty());
+
+        // Complete JPEG followed by garbage ending in 0xff keeps only the single 0xff
+        let mut trailing_ff = vec![1, 2, 0xff, 0xd8, 3, 0xff, 0xd9, 4, 0xff];
+        assert_eq!(
+            split_jpegs(&mut trailing_ff),
+            vec![vec![0xff, 0xd8, 3, 0xff, 0xd9]]
+        );
+        assert_eq!(trailing_ff, vec![0xff]);
+    }
+
+    #[test]
+    fn sanitize_ffmpeg_stderr_redacts_sensitive_tokens_and_bounds_output() {
+        let is_safe_charset = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 120
+                && s.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b':' | b',' | b'-' | b'+' | b'(' | b')')
+                })
+        };
+
+        let line = concat!(
+            "[h264 @ 0x7f12] error reading https://user:pass@example.com/live/stream?k=1 ",
+            "from /Users/alice/clip.mp4 and C:\\Users\\alice\\clip.mp4 ",
+            "call 123456789 +84901234567 hash 0123456789abcdef"
+        );
+        let out = sanitize_ffmpeg_stderr(line);
+        assert!(is_safe_charset(&out));
+        assert!(!out.contains("example.com"));
+        assert!(!out.contains("alice"));
+        assert!(!out.contains("123456789"));
+        assert!(!out.contains("84901234567"));
+        assert!(!out.contains("0123456789abcdef"));
+
+        let url_only = sanitize_ffmpeg_stderr("https://secret.example.org/a/b");
+        assert_eq!(url_only, "redacted_url");
+        assert!(is_safe_charset(&url_only));
+
+        let unix_path = sanitize_ffmpeg_stderr("/Users/alice/Movies/video.mp4");
+        assert_eq!(unix_path, "redacted_path");
+        assert!(is_safe_charset(&unix_path));
+
+        let win_path = sanitize_ffmpeg_stderr(r"C:\Users\alice\clip.mp4");
+        assert_eq!(win_path, "redacted_path");
+        assert!(is_safe_charset(&win_path));
+
+        let num_only = sanitize_ffmpeg_stderr("123456789 +84901234567");
+        assert_eq!(num_only, "redacted_num_redacted_num");
+        assert!(is_safe_charset(&num_only));
+
+        let hex_only = sanitize_ffmpeg_stderr("0123456789abcdef");
+        assert_eq!(hex_only, "redacted_hex");
+        assert!(is_safe_charset(&hex_only));
+
+        let long_input = "codec_error ".repeat(30);
+        let bounded = sanitize_ffmpeg_stderr(&long_input);
+        assert!(is_safe_charset(&bounded));
+        assert!(bounded.len() <= 120);
+
+        assert_eq!(sanitize_ffmpeg_stderr(""), "-");
+        assert_eq!(sanitize_ffmpeg_stderr("   \t\n  "), "-");
+        assert_eq!(sanitize_ffmpeg_stderr("??? @@@"), "-");
     }
 }
