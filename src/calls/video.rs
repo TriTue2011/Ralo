@@ -1400,10 +1400,21 @@ struct Running {
     stdin_frames_at_last_decode: u64,
     first_unanswered_stdin_at: Option<Instant>,
     last_stall_report: Option<Instant>,
+    /// Chẩn đoán: bản sao luồng Annex-B nạp cho ffmpeg (xem `mo_mau_video`), kèm số byte đã ghi.
+    mau: Option<(std::fs::File, usize)>,
     #[cfg(test)]
     pictures: Arc<Pictures>,
 }
 impl Running {
+    /// Chép thêm khung vừa nạp vào tệp mẫu (khi đang bật), tối đa `MAU_VIDEO_TOI_DA` byte mỗi bộ giải mã.
+    fn ghi_mau(&mut self, bytes: &[u8]) {
+        if let Some((file, da_ghi)) = self.mau.as_mut() {
+            let n = bytes.len().min(MAU_VIDEO_TOI_DA.saturating_sub(*da_ghi));
+            if n > 0 && std::io::Write::write_all(file, &bytes[..n]).is_ok() {
+                *da_ghi += n;
+            }
+        }
+    }
     async fn stop(self) {
         let Running {
             mut child,
@@ -1521,6 +1532,27 @@ fn split_jpegs(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
     }
     out
 }
+const MAU_VIDEO_TOI_DA: usize = 8 * 1024 * 1024;
+
+/// Chẩn đoán tại chỗ (05/12/2026, bản macOS: bộ giải mã luồng nhận khung mà không ra ảnh, ffmpeg không báo
+/// lỗi): khi có tệp đánh dấu `<thư mục dữ liệu>/mau-video/BAT`, mỗi lần khởi động bộ giải mã luồng ghi một
+/// tệp `mau-video/<giây>-<nano>.<h264|hevc>` chứa đúng luồng Annex-B đã nạp (≤ 8 MB) để đem thử lại với
+/// chính ffmpeg đó. Không có tệp đánh dấu thì không ghi gì. Nằm ngoài `calltrace/` để bộ dọn vết không xoá.
+fn mo_mau_video(codec: h264::Codec) -> Option<(std::fs::File, usize)> {
+    let goc = std::path::PathBuf::from(std::env::var("ZALO_PC_DATA_DIR").unwrap_or_else(|_| "./data".into())).join("mau-video");
+    if !goc.join("BAT").is_file() {
+        return None;
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let duoi = match codec { h264::Codec::H264 => "h264", h264::Codec::Hevc => "hevc" };
+    let tep = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(goc.join(format!("{}-{:09}.{duoi}", t.as_secs(), t.subsec_nanos())))
+        .ok()?;
+    Some((tep, 0))
+}
+
 fn spawn_decoder(codec: h264::Codec, generation: u64, pictures: Arc<Pictures>) -> Result<Running, ()> {
     let binary = ffmpeg_bin();
     let mut child = tokio::process::Command::new(binary)
@@ -1630,6 +1662,7 @@ fn spawn_decoder(codec: h264::Codec, generation: u64, pictures: Arc<Pictures>) -
         stdin_frames_at_last_decode: 0u64,
         first_unanswered_stdin_at: None,
         last_stall_report: None,
+        mau: mo_mau_video(codec),
         #[cfg(test)]
         pictures,
     })
@@ -1756,6 +1789,7 @@ impl Decoder {
                                                 Ok(mut r) => {
                                                     let mut write_ok = true;
                                                     for frame in &gop.frames {
+                                                        r.ghi_mau(&frame.bytes);
                                                         let wrote = tokio::time::timeout(
                                                             Duration::from_millis(500),
                                                             r.stdin.write_all(&frame.bytes),
@@ -1932,6 +1966,7 @@ impl Decoder {
                                     }
                                 }
                                 let r = running.as_mut().unwrap();
+                                r.ghi_mau(&msg.bytes);
                                 let wrote = tokio::time::timeout(
                                     Duration::from_millis(500),
                                     r.stdin.write_all(&msg.bytes),
@@ -2045,7 +2080,8 @@ async fn decode_with_cancel(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&At
 
 /// ffmpeg đọc luồng Annex-B từ stdin (chỉ `pipe`), ra JPEG 640×360 liên tiếp; không đệm, giải mã một luồng.
 pub fn stream_args(codec:h264::Codec)->Vec<String> {
-    ["-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1","-max_alloc","16777216",
+    // Mức warning: lần đứng hình 05/12 ffmpeg không in gì ở mức error; stderr đã lọc và chỉ giữ dòng cuối.
+    ["-hide_banner","-loglevel","warning","-nostdin","-threads","1","-filter_threads","1","-max_alloc","16777216",
         "-fflags","nobuffer","-flags","low_delay","-probesize","4096","-analyzeduration","0",
         "-protocol_whitelist","pipe","-max_pixels","2073600","-f",codec.demuxer(),"-i","pipe:0","-an","-fps_mode","passthrough","-vf",
         "scale=640:360:force_original_aspect_ratio=decrease,format=yuvj420p",
