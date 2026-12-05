@@ -127,6 +127,10 @@ document.querySelectorAll("[data-i]").forEach((n) => { const e = svg(n.dataset.i
 const withAcct = (url) => (S.uid && typeof url === "string" && url.startsWith("/") && !url.startsWith("//") && !/[?&]account=/.test(url)) ? url + (url.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(S.uid) : url;
 function safeUrl(u) { const s = String(u || "").trim(); if (!s) return ""; if (s.startsWith("/") && !s.startsWith("//")) return s; if (/^(https?:\/\/|blob:)/i.test(s)) return s; return ""; }
 const NETWORK_ERR_MSG = "Mất kết nối mạng — vui lòng thử lại.";
+function sendNetworkError(e) {
+  if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) throw e;
+  return { error: NETWORK_ERR_MSG, network: true };
+}
 async function parseApiJson(r) {
   try {
     const data = await r.json();
@@ -149,12 +153,7 @@ async function api(path, method, body) {
   // ÂM THẦM nhận tin của B — đúng lỗi chủ máy báo "tin nhắn Ralo này nhảy sang Ralo khác" (đo 25/11). Ghim CỨNG mọi
   // lệnh gọi của phiên trình duyệt này vào đúng S.uid đã boot(), không theo mặc định máy chủ đổi lúc nào cũng được.
   if (!(body && typeof body === "object" && "account" in body)) path = withAcct(path);
-  let r;
-  try {
-    r = await fetch(path, { method: method || "GET", headers: body ? { "Content-Type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
-  } catch (e) {
-    return { error: NETWORK_ERR_MSG, network: true };
-  }
+  const r = await fetch(path, { method: method || "GET", headers: body ? { "Content-Type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
   if (r.status === 401) {
     // "chua_dang_nhap_app" = thiếu đăng nhập ỨNG DỤNG web (cookie) ⇒ đúng là phải sang /login.
     // "chua_dang_nhap" = đăng nhập app vẫn còn, chỉ riêng PHIÊN ZALO chưa có (rớt QR/đổi máy) ⇒ boot() đã tự hiện QR qua
@@ -206,11 +205,7 @@ async function apiForm(path, form, ms) {
     if (r.status === 423) { showPrivacyLock(); throw new Error("privacy_locked"); }
     return parseApiJson(r);
   }
-  catch (e) {
-    if (e && e.name === "AbortError") return { error: "Hết thời gian chờ — máy chủ không trả lời.", network: true };
-    if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) throw e;
-    return { error: NETWORK_ERR_MSG, network: true };
-  }
+  catch (e) { if (e && e.name === "AbortError") return { error: "Hết thời gian chờ — máy chủ không trả lời." }; throw e; }
   finally { clearTimeout(t); }
 }
 
@@ -4813,9 +4808,11 @@ function touchConv(type, id, msg, opts) {   // cập nhật dòng hội thoại 
 async function sendRaw(text, extra, opts) {
   const cur = S.cur; if (!text || !cur) return;
   const tt = cur.type === "group" ? "group" : "user";
-  const r = await api("/api/thread/" + encodeURIComponent(cur.id) + "/send", "POST", Object.assign({ type: tt, message: text }, extra || {}));
-  if (r.error) {
-    if (r.partial) {
+  let r;
+  try { r = await api("/api/thread/" + encodeURIComponent(cur.id) + "/send", "POST", Object.assign({ type: tt, message: text }, extra || {})); } catch (e) { r = sendNetworkError(e); }
+  if (!r || r.error) {
+    const errText = (r && r.error) || NETWORK_ERR_MSG;
+    if (r && r.partial) {
       const sentMsgs = Array.isArray(r.sent) ? r.sent.filter(Boolean) : [];
       for (const m of sentMsgs) touchConv(tt, cur.id, m, { open: S.cur === cur });
       if (sentMsgs.length) {
@@ -4825,20 +4822,20 @@ async function sendRaw(text, extra, opts) {
       const sentParts = Number(r.sent_parts) || sentMsgs.length;
       const totalParts = Number(r.parts) || 0;
       const partLabel = totalParts > 0 ? ("Đã gửi " + sentParts + "/" + totalParts + " đoạn, phần còn lại bị lỗi: ") : "Đã gửi một phần, phần còn lại bị lỗi: ";
-      setNotice(partLabel + r.error, true);
-      toast(partLabel + r.error, 6000);
+      setNotice(partLabel + errText, true);
+      toast(partLabel + errText, 6000);
       if (opts && typeof opts === "object") {
         opts.partial = {
           remaining: typeof r.remaining === "string" ? r.remaining : "",
           sent: sentMsgs,
           sent_parts: sentParts,
           parts: totalParts,
-          error: r.error,
+          error: errText,
         };
       }
       return false;
     }
-    setNotice("Lỗi gửi tin: " + r.error, true); toast("Lỗi gửi tin: " + r.error, 5000); return false;
+    setNotice("Lỗi gửi tin: " + errText, true); toast("Lỗi gửi tin: " + errText, 5000); return false;
   }
   setNotice("");
   if (r.message) {
@@ -5397,8 +5394,9 @@ async function sendReply(text, m, mentions) {
     qmsg_msg_type: qmsgMsgType,
     qmsg_content: qmsgContent,
   }, (typeof qmsgContent === "string" && raw.propertyExt && typeof raw.propertyExt === "object") ? { qmsg_property_ext: raw.propertyExt } : null, mentions && mentions.length ? { mentions } : null);
-  const r = await api("/api/svc/quote_message", "POST", body);
-  if (r.error) { if (S.cur === cur) setNotice("Lỗi trả lời: " + r.error, true); toast("Lỗi trả lời: " + r.error, 5000); return false; }
+  let r;
+  try { r = await api("/api/svc/quote_message", "POST", body); } catch (e) { r = sendNetworkError(e); }
+  if (!r || r.error) { const errText = (r && r.error) || NETWORK_ERR_MSG; if (S.cur === cur) setNotice("Lỗi trả lời: " + errText, true); toast("Lỗi trả lời: " + errText, 5000); return false; }
   if (S.cur === cur) { setReply(null); setNotice(""); await loadHistory(); }
   return true;
 }
@@ -5798,10 +5796,12 @@ async function doForward(list, conv, dlg) {
   for (const m of list) {
     let r;
     const frec = fileRecOf(m);
-    if ((m.kind || "text") === "text") r = await api("/api/thread/" + encodeURIComponent(conv.thread_id) + "/send", "POST", { type: conv.thread_type, message: m.text || "" });
-    else if ((frec && frec.status === "downloaded") || m.file_url) r = await api("/api/file/forward", "POST", { thread_type: (m && m._tt) || typeParam(), thread_id: String((m && m._tid) || (S.cur && S.cur.id) || ""), msg_id: m._id, to_thread_type: conv.thread_type, to_thread_id: String(conv.thread_id) });
-    else r = { error: "tệp chưa tải về máy chủ" };
-    if (r && r.error) err = r.error; else ok++;
+    try {
+      if ((m.kind || "text") === "text") r = await api("/api/thread/" + encodeURIComponent(conv.thread_id) + "/send", "POST", { type: conv.thread_type, message: m.text || "" });
+      else if ((frec && frec.status === "downloaded") || m.file_url) r = await api("/api/file/forward", "POST", { thread_type: (m && m._tt) || typeParam(), thread_id: String((m && m._tid) || (S.cur && S.cur.id) || ""), msg_id: m._id, to_thread_type: conv.thread_type, to_thread_id: String(conv.thread_id) });
+      else r = { error: "tệp chưa tải về máy chủ" };
+    } catch (e) { r = sendNetworkError(e); }
+    if (!r || r.error) err = (r && r.error) || NETWORK_ERR_MSG; else ok++;
   }
   dlg.remove(); if (S.sel) exitSelect();
   toast(ok ? "Đã chuyển tiếp " + ok + " tin tới " + convName(conv) + (err ? " (một số lỗi: " + err + ")" : "") : "Lỗi chuyển tiếp: " + err, ok ? 2500 : 5000);
@@ -6517,11 +6517,13 @@ async function sendFiles(files, caption, mentions, opts) {
       fname = fname + "." + (ext === "quicktime" ? "mov" : ext);
     }
     form.append("file", f, fname);
-    const r = await apiForm("/api/thread/" + encodeURIComponent(cur.id) + "/sendfile", form);
-    if (r.error) {
-      lastErr = r.error;
-      setNotice("Không gửi được “" + f.name + "”: " + r.error, true);
-      if (r.network) { failed.push(...list.slice(i)); break; }
+    let r;
+    try { r = await apiForm("/api/thread/" + encodeURIComponent(cur.id) + "/sendfile", form); } catch (e) { r = sendNetworkError(e); }
+    if (!r || r.error) {
+      const errText = (r && r.error) || NETWORK_ERR_MSG;
+      lastErr = errText;
+      setNotice("Không gửi được “" + f.name + "”: " + errText, true);
+      if (!r || r.network) { failed.push(...list.slice(i)); break; }
       failed.push(f);
       continue;
     }
@@ -6632,8 +6634,9 @@ async function toggleRecord() {
       const blob = new Blob(chunks, { type: recMime }), form = new FormData();
       form.append("type", tt); form.append("file", new File([blob], "voice." + (blob.type.includes("mp4") ? "mp4" : "webm"), { type: blob.type }));
       toast("Đang chuyển sang AAC và gửi…", 60000);
-      const r = await apiForm("/api/thread/" + encodeURIComponent(recCur.id) + "/sendvoice", form, 180000);
-      if (r.error) { if (S.cur && rowKey(S.cur) === rowKey(recCur)) setNotice("Lỗi gửi tin nhắn thoại: " + r.error, true); return; }
+      let r;
+      try { r = await apiForm("/api/thread/" + encodeURIComponent(recCur.id) + "/sendvoice", form, 180000); } catch (e) { r = sendNetworkError(e); }
+      if (!r || r.error) { const errText = (r && r.error) || NETWORK_ERR_MSG; if (S.cur && rowKey(S.cur) === rowKey(recCur)) setNotice("Lỗi gửi tin nhắn thoại: " + errText, true); toast("Lỗi gửi tin nhắn thoại: " + errText, 5000); return; }
       $("toast").hidden = true;
       if (S.cur && rowKey(S.cur) === rowKey(recCur)) setNotice("");
       if (r.message) {
@@ -6686,8 +6689,9 @@ async function sendSticker(it) {
   if (!S.cur) return toast("Hãy mở một cuộc trò chuyện trước.");
   cacheStickerItem(it);
   closeStickers();
-  const r = await api("/api/svc/send_sticker", "POST", { thread_id: S.cur.id, type: typeParam(), sticker_id: it.id, cate_id: it.cate_id, sticker_type: it.type });
-  if (r.error) return setNotice("Lỗi gửi nhãn dán: " + r.error, true);
+  let r;
+  try { r = await api("/api/svc/send_sticker", "POST", { thread_id: S.cur.id, type: typeParam(), sticker_id: it.id, cate_id: it.cate_id, sticker_type: it.type }); } catch (e) { r = sendNetworkError(e); }
+  if (!r || r.error) { const errText = (r && r.error) || NETWORK_ERR_MSG; setNotice("Lỗi gửi nhãn dán: " + errText, true); toast("Lỗi gửi nhãn dán: " + errText, 5000); return; }
   setNotice(""); toast("Đã gửi nhãn dán");
 }
 function toggleStickers() {

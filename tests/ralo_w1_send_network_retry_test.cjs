@@ -1062,3 +1062,41 @@ test("10. Text partial remaining failure while typing new text merges remaining 
 
   assert.equal(msgIn.textContent, "Đoạn 2\nĐoạn mới");
 });
+
+test("11. Shared api/apiForm still reject on network failure while sendText catches network errors and propagates chua_dang_nhap_app", async (t) => {
+  let mode = "network";
+  const { sandbox, hook, getEl } = createSandbox(t, {
+    fetch: async (url) => {
+      const u = String(url);
+      if (mode === "401" && /\/api\/thread\/[^/]+\/send(\?|$)/.test(u)) {
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({ error: "chua_dang_nhap_app" }),
+        };
+      }
+      throw new TypeError("Failed to fetch");
+    },
+  });
+
+  await flushMicrotasks();
+  hook.S.uid = "u1";
+  hook.S.cur = { id: "u2", type: "user", name: "Bình" };
+
+  await assert.rejects(() => hook.api("/api/ping"), /Failed to fetch/);
+  await assert.rejects(() => hook.apiForm("/api/upload", new sandbox.FormData()), /Failed to fetch/);
+
+  const msgIn = getEl("msg-in");
+  msgIn.textContent = "Tin kiểm tra W1";
+  msgIn.dispatchEvent({ type: "input" });
+
+  await assert.doesNotReject(() => hook.sendText());
+  assert.equal(msgIn.textContent, "Tin kiểm tra W1");
+  assert.equal(getEl("chat-notice").hidden, false);
+  assert.ok(getEl("chat-notice").textContent.trim().length > 0);
+  assert.equal(getEl("toast").hidden, false);
+  assert.ok(getEl("toast").textContent.trim().length > 0);
+
+  mode = "401";
+  await assert.rejects(() => hook.sendText(), /chua_dang_nhap_app/);
+});

@@ -106,13 +106,19 @@ async fn every_receive_route_requires_app_and_zalo_except_sse_app_only() {
 async fn poll_stop_or_repeated_auth_invalidates_only_zalo_session_and_stops_workers() {
     for code in [-69,600] {
         let hits=Arc::new(AtomicUsize::new(0));let h=hits.clone();
-        let fake=FakeZalo::spawn(Router::new().route("/poll/",get(move ||{let h=h.clone();async move{h.fetch_add(1,Ordering::Relaxed);Json(json!({"error_code":code,"data":{}}))}}))).await;
+        let probe_hits = Arc::new(AtomicUsize::new(0)); let ph = probe_hits.clone();
+        let fake=FakeZalo::spawn(
+            Router::new()
+                .route("/poll/",get(move ||{let h=h.clone();async move{h.fetch_add(1,Ordering::Relaxed);Json(json!({"error_code":code,"data":{}}))}}))
+                .route("/keepalive", get(move || { let ph = ph.clone(); async move { ph.fetch_add(1, Ordering::Relaxed); axum::http::StatusCode::UNAUTHORIZED } }))
+        ).await;
         let root=Fixture::new();let session:Session=serde_json::from_value(json!({"uid":"fake-own","zpw_sek":"fake-cookie","zpw_enk":fake_key(),"poll_msg_urls":[format!("http://{}/poll",fake.addr)]})).unwrap();
         SessionStore::new(&root.0).save(&session).unwrap();let app=router_with_endpoints(root.config(&[]).unwrap(),ZaloEndpoints::loopback(fake.addr));let cookie=login_ok(&app).await;
         until(||!root.0.join("session.json").exists()).await;
         assert_eq!(send(&app,"GET","/api/status",&cookie,"").await.2["login"],false);
         assert_eq!(send(&app,"GET","/api/app/status",&cookie,"").await.2["logged_in"],true);
         assert_eq!(hits.load(Ordering::Relaxed),if code==-69{1}else{2});
+        assert_eq!(probe_hits.load(Ordering::Relaxed), if code == -69 { 0 } else { 1 });
     }
 }
 
