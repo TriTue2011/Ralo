@@ -126,11 +126,16 @@ document.querySelectorAll("[data-i]").forEach((n) => { const e = svg(n.dataset.i
 // (ảnh, video, tệp, hình nền). Thiếu nó máy chủ lấy tài khoản MẶC ĐỊNH ⇒ tab đang xem tài khoản khác nhận 404 (đo 26/11 22:5x).
 const withAcct = (url) => (S.uid && typeof url === "string" && url.startsWith("/") && !url.startsWith("//") && !/[?&]account=/.test(url)) ? url + (url.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(S.uid) : url;
 function safeUrl(u) { const s = String(u || "").trim(); if (!s) return ""; if (s.startsWith("/") && !s.startsWith("//")) return s; if (/^(https?:\/\/|blob:)/i.test(s)) return s; return ""; }
+const NETWORK_ERR_MSG = "Mất kết nối mạng — vui lòng thử lại.";
 async function parseApiJson(r) {
   try {
     const data = await r.json();
     if (r.status === 504) return Object.assign({}, data && typeof data === "object" ? data : null, { error: MEDIA_SLOW_MSG, status: 504 });
     if (r.status === 503 && data && data.code === "media_processing") return Object.assign({}, data, { error: MEDIA_PROCESSING_MSG, status: 503 });
+    if (r.ok === false && (!data || typeof data !== "object" || !data.error)) {
+      const detail = data && typeof data === "object" && (data.detail || data.message);
+      return Object.assign({}, data && typeof data === "object" ? data : null, { error: detail ? String(detail) : ("HTTP " + r.status), status: r.status });
+    }
     return data;
   } catch (e) {
     return { error: r.status === 504 ? MEDIA_SLOW_MSG : ("HTTP " + r.status), status: r.status };
@@ -144,7 +149,12 @@ async function api(path, method, body) {
   // ÂM THẦM nhận tin của B — đúng lỗi chủ máy báo "tin nhắn Ralo này nhảy sang Ralo khác" (đo 25/11). Ghim CỨNG mọi
   // lệnh gọi của phiên trình duyệt này vào đúng S.uid đã boot(), không theo mặc định máy chủ đổi lúc nào cũng được.
   if (!(body && typeof body === "object" && "account" in body)) path = withAcct(path);
-  const r = await fetch(path, { method: method || "GET", headers: body ? { "Content-Type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+  let r;
+  try {
+    r = await fetch(path, { method: method || "GET", headers: body ? { "Content-Type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    return { error: NETWORK_ERR_MSG, network: true };
+  }
   if (r.status === 401) {
     // "chua_dang_nhap_app" = thiếu đăng nhập ỨNG DỤNG web (cookie) ⇒ đúng là phải sang /login.
     // "chua_dang_nhap" = đăng nhập app vẫn còn, chỉ riêng PHIÊN ZALO chưa có (rớt QR/đổi máy) ⇒ boot() đã tự hiện QR qua
@@ -196,7 +206,11 @@ async function apiForm(path, form, ms) {
     if (r.status === 423) { showPrivacyLock(); throw new Error("privacy_locked"); }
     return parseApiJson(r);
   }
-  catch (e) { if (e && e.name === "AbortError") return { error: "Hết thời gian chờ — máy chủ không trả lời." }; throw e; }
+  catch (e) {
+    if (e && e.name === "AbortError") return { error: "Hết thời gian chờ — máy chủ không trả lời.", network: true };
+    if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) throw e;
+    return { error: NETWORK_ERR_MSG, network: true };
+  }
   finally { clearTimeout(t); }
 }
 
@@ -2172,7 +2186,7 @@ function closeChatSearch(silent) {
 async function loadFiles() {
   const cur = S.cur; if (!cur) return;
   const tt = cur.type === "group" ? "group" : "user";
-  try { const d = await api("/api/file/list?thread_type=" + tt + "&thread_id=" + encodeURIComponent(cur.id)); if (S.cur !== cur) return; S.files = {}; for (const f of d.files || []) S.files[String(f.msg_id)] = f; } catch (e) { /* giữ bản cũ */ }
+  try { const d = await api("/api/file/list?thread_type=" + tt + "&thread_id=" + encodeURIComponent(cur.id)); if (S.cur !== cur || !d || d.error) return; S.files = {}; for (const f of d.files || []) S.files[String(f.msg_id)] = f; } catch (e) { /* giữ bản cũ */ }
 }
 function stopPoll() { if (S.pollT) { clearInterval(S.pollT); S.pollT = null; } }
 let pollBusy = false;      // tick sau BỎ QUA nếu tick trước (yêu cầu mạng) chưa xong
@@ -3392,6 +3406,7 @@ async function renderPollCard(card, gid, pollId) {
   card.textContent = "Đang tải bình chọn…";
   try {
     const r = await api("/api/group/" + encodeURIComponent(gid) + "/polls");
+    if (r && r.error) { card.textContent = "Không tải được bình chọn: " + r.error; return; }
     const poll = ((r && r.polls) || []).find((p) => String(p.poll_id) === String(pollId));
     if (!poll) { card.textContent = "Không xem được chi tiết bình chọn này (đã bị xoá hoặc chưa tải được)."; return; }
     drawPollCard(card, gid, poll);
@@ -4811,6 +4826,7 @@ async function sendRaw(text, extra, opts) {
       const totalParts = Number(r.parts) || 0;
       const partLabel = totalParts > 0 ? ("Đã gửi " + sentParts + "/" + totalParts + " đoạn, phần còn lại bị lỗi: ") : "Đã gửi một phần, phần còn lại bị lỗi: ";
       setNotice(partLabel + r.error, true);
+      toast(partLabel + r.error, 6000);
       if (opts && typeof opts === "object") {
         opts.partial = {
           remaining: typeof r.remaining === "string" ? r.remaining : "",
@@ -4822,7 +4838,7 @@ async function sendRaw(text, extra, opts) {
       }
       return false;
     }
-    setNotice("Lỗi gửi tin: " + r.error, true); return false;
+    setNotice("Lỗi gửi tin: " + r.error, true); toast("Lỗi gửi tin: " + r.error, 5000); return false;
   }
   setNotice("");
   if (r.message) {
@@ -4832,18 +4848,77 @@ async function sendRaw(text, extra, opts) {
   }
   return true;
 }
+function mergeComposerMentions(ed, extraMentions) {
+  const prev = (typeof S !== "undefined" && S && Array.isArray(S.mentions)) ? S.mentions.slice() : [];
+  const synced = syncMentionsFromEditor(ed);
+  if (typeof S === "undefined" || !S) return synced;
+  const seen = new Set(S.mentions.map((m) => String(m.uid)));
+  const merged = S.mentions.slice();
+  for (const list of [extraMentions, prev]) {
+    for (const m of list || []) {
+      if (!m || !m.uid) continue;
+      const uid = String(m.uid);
+      if (seen.has(uid)) continue;
+      seen.add(uid);
+      merged.push({ uid, name: m.name });
+    }
+  }
+  S.mentions = merged;
+  return merged;
+}
+function restoreComposerDraft(ed, sourceNode, extraMentions) {
+  if (!ed || !sourceNode) return;
+  const nodes = Array.from(sourceNode.childNodes || [])
+    .map((n) => (n && typeof n.cloneNode === "function" ? n.cloneNode(true) : n))
+    .filter(Boolean);
+  const draftText = extractComposerContent(sourceNode).text || String(sourceNode.textContent || "");
+  const cleanDraft = draftText.replace(/\u200B/g, "").trim();
+  const existingText = extractComposerContent(ed).text || String(ed.textContent || "");
+  const hasExisting = existingText.replace(/\u200B/g, "").trim().length > 0;
+  if (!nodes.length || !cleanDraft) {
+    ed.classList.toggle("is-empty", !hasExisting);
+    autosize();
+    return;
+  }
+  if (!hasExisting) {
+    ed.replaceChildren(...nodes);
+  } else {
+    const firstExisting = (ed.childNodes && ed.childNodes[0]) || ed.firstChild || null;
+    const lastDraftNode = nodes[nodes.length - 1];
+    const lastDraftIsBlock = isElementLikeNode(lastDraftNode) && COMPOSER_BLOCK_TAGS.has(nodeTagName(lastDraftNode));
+    const firstIsBlock = isElementLikeNode(firstExisting) && COMPOSER_BLOCK_TAGS.has(nodeTagName(firstExisting));
+    const needSep = !draftText.endsWith("\n") && !existingText.startsWith("\n") && !firstIsBlock && !lastDraftIsBlock;
+    if (typeof ed.insertBefore === "function") {
+      for (const n of nodes) ed.insertBefore(n, firstExisting);
+      if (needSep) ed.insertBefore(document.createTextNode("\n"), firstExisting);
+    } else {
+      const existingNodes = Array.from(ed.childNodes || []);
+      ed.replaceChildren(...nodes, ...(needSep ? [document.createTextNode("\n")] : []), ...existingNodes);
+    }
+  }
+  const finalText = extractComposerContent(ed).text || String(ed.textContent || "");
+  ed.classList.toggle("is-empty", !finalText.replace(/\u200B/g, "").trim());
+  mergeComposerMentions(ed, extraMentions);
+  autosize();
+}
 async function sendText() {
   const cur = S.cur, input = $("msg-in");
   if (cur && cur.type === "group") convertTypedMentions(input, { finalize: true });
   const { text, entities, mentions: chipMentions } = extractComposerContent(input), styles = entitiesToZaloStyles(text, entities);
   if (S.pending.length) {
+    if (!cur) return toast("Hãy mở một cuộc trò chuyện trước.");
     // Chú thích kèm tệp/ảnh có @: gửi thẻ thật (mentions tính trên chú thích đã trim, UTF-16) — thiếu thì điện thoại hiện chữ đen thường.
-    const cap = prepareMentionsForSend(text, cur && cur.type === "group" ? autoMentions(text, chipMentions.length ? chipMentions : S.mentions) : [], true);
+    const keep = S.mentions.slice(), saved = input.cloneNode(true);
+    const cap = prepareMentionsForSend(text, cur && cur.type === "group" ? autoMentions(text, chipMentions.length ? chipMentions : keep) : [], true);
     const list = S.pending; S.pending = []; S.mentions = []; renderTray(); clearComposer(); autosize(); $("mentions").hidden = true;
-    await sendFiles(list, cap.text, cap.mentions); return;
+    const res = await sendFiles(list, cap.text, cap.mentions, { skipComposerRestore: true });
+    if (res && res.ok === 0 && res.failedCount > 0 && S.cur === cur && text.trim()) {
+      restoreComposerDraft(input, saved, keep);
+    }
+    return;
   }
   if (!text.trim() || !cur) return;
-  const reply = S.replyTo, keep = S.mentions, saved = input.cloneNode(true);
+  const reply = S.replyTo, keep = S.mentions.slice(), saved = input.cloneNode(true);
   const rawMents = cur.type === "group" ? autoMentions(text, chipMentions.length ? chipMentions : keep) : [];
   const willTrim = Boolean(reply || !styles);
   const { text: sendMsg, mentions: ments } = prepareMentionsForSend(text, rawMents, willTrim);
@@ -4858,10 +4933,12 @@ async function sendText() {
         const rebased = rebasePartialComposerState(sendMsg, rawResult.partial.remaining, ments, entities);
         restoreComposerFromRebased(input, rebased.text, rebased.mentions, rebased.entities);
       } else {
-        S.mentions = []; autosize();
+        if (!input.textContent.trim()) S.mentions = [];
+        else syncMentionsFromEditor(input);
+        autosize();
       }
     } else {
-      input.replaceChildren(...saved.childNodes); input.classList.toggle("is-empty", !text.trim()); S.mentions = keep; autosize();
+      restoreComposerDraft(input, saved, keep);
     }
   }
 }
@@ -4940,10 +5017,7 @@ function restoreComposerFromRebased(ed, text, mentions, entities) {
     }
     frag.appendChild(node);
   }
-  ed.replaceChildren(frag);
-  ed.classList.toggle("is-empty", !str.trim());
-  syncMentionsFromEditor(ed);
-  autosize();
+  restoreComposerDraft(ed, frag, validMentions);
 }
 // ---- thao tác trên tin: trả lời, cảm xúc, thu hồi, sao chép (dùng dịch vụ có sẵn của app) ----
 const msgRaw = (m) => (m && m.raw && typeof m.raw === "object") ? m.raw : {};
@@ -5324,7 +5398,7 @@ async function sendReply(text, m, mentions) {
     qmsg_content: qmsgContent,
   }, (typeof qmsgContent === "string" && raw.propertyExt && typeof raw.propertyExt === "object") ? { qmsg_property_ext: raw.propertyExt } : null, mentions && mentions.length ? { mentions } : null);
   const r = await api("/api/svc/quote_message", "POST", body);
-  if (r.error) { if (S.cur === cur) setNotice("Lỗi trả lời: " + r.error, true); return false; }
+  if (r.error) { if (S.cur === cur) setNotice("Lỗi trả lời: " + r.error, true); toast("Lỗi trả lời: " + r.error, 5000); return false; }
   if (S.cur === cur) { setReply(null); setNotice(""); await loadHistory(); }
   return true;
 }
@@ -6327,7 +6401,8 @@ async function openQuickMsgModal() {
           type: "button",
           class: "btn sm",
           onclick: async () => {
-            if (!confirm("Xóa tin nhắn nhanh /" + item.keyword + "?")) return;
+            if (!(await uiConfirm("Xóa tin nhắn nhanh /" + item.keyword + "?"))) return;
+            if (dlg.isConnected === false) return;
             errEl.hidden = true;
             try {
               await deleteQuickMessage(item.id);
@@ -6414,11 +6489,11 @@ function renderTray() {
 }
 // Gửi: nhiều ảnh (không phải GIF) gắn chung một nhóm để bên nhận thấy thành MỘT album; ảnh đơn kèm chú thích thì chú thích đi cùng ảnh
 // (desc), còn nhiều ảnh/tệp thì chú thích gửi thành tin chữ riêng (cách zca-js làm).
-async function sendFiles(files, caption, mentions) {
+async function sendFiles(files, caption, mentions, opts) {
   mentions = Array.isArray(mentions) ? mentions : [];
   const cur = S.cur; if (!cur) return toast("Hãy mở một cuộc trò chuyện trước.");
   const tt = cur.type === "group" ? "group" : "user";
-  const list = [...files]; let ok = 0;
+  const list = [...files]; let ok = 0; const failed = []; let lastErr = "";
   const photoIdx = list.map((f, i) => (PHOTO.test(f.type) ? i : -1)).filter((i) => i >= 0), nPhoto = photoIdx.length, layoutId = String(Date.now());
   const single = list.length === 1 && nPhoto === 1;
   const singleVideo = list.length === 1 && isVideoFile(list[0]);
@@ -6443,7 +6518,13 @@ async function sendFiles(files, caption, mentions) {
     }
     form.append("file", f, fname);
     const r = await apiForm("/api/thread/" + encodeURIComponent(cur.id) + "/sendfile", form);
-    if (r.error) { setNotice("Không gửi được “" + f.name + "”: " + r.error, true); continue; }
+    if (r.error) {
+      lastErr = r.error;
+      setNotice("Không gửi được “" + f.name + "”: " + r.error, true);
+      if (r.network) { failed.push(...list.slice(i)); break; }
+      failed.push(f);
+      continue;
+    }
     ok++;
     if (r.message) {
       if ((photo || video) && S.cur === cur) r.message.localUrl = URL.createObjectURL(f);
@@ -6452,14 +6533,23 @@ async function sendFiles(files, caption, mentions) {
       renderList();
     }
   }
+  if (failed.length && S.cur === cur) {
+    S.pending = failed.concat(S.pending).slice(0, 20);
+    renderTray();
+    updateSendButtons();
+  }
+  const buildMentionMeta = () => mentions.map((m) => (m && m.uid && !m.name && Number.isInteger(m.pos) && Number.isInteger(m.len) && m.pos >= 0 && m.len > 0 && m.pos + m.len <= caption.length
+    ? Object.assign({}, m, { name: caption.slice(m.pos, m.pos + m.len).replace(/^@+/, "") })
+    : m));
+  let captionSent = !!(caption && inlineCaption && ok);
   if (caption && !inlineCaption && ok && S.cur === cur) {
     const rawResult = {};
     const sent = await sendRaw(caption, wireMentions.length ? { mentions: wireMentions } : null, rawResult);
-    if (!sent) {
+    if (sent) {
+      captionSent = true;
+    } else {
       if (S.cur === cur) {
-        const mentionMeta = mentions.map((m) => (m && m.uid && !m.name && Number.isInteger(m.pos) && Number.isInteger(m.len) && m.pos >= 0 && m.len > 0 && m.pos + m.len <= caption.length
-          ? Object.assign({}, m, { name: caption.slice(m.pos, m.pos + m.len).replace(/^@+/, "") })
-          : m));
+        const mentionMeta = buildMentionMeta();
         if (rawResult.partial) {
           if (rawResult.partial.remaining) {
             if (typeof rebasePartialComposerState === "function" && typeof restoreComposerFromRebased === "function") {
@@ -6467,18 +6557,31 @@ async function sendFiles(files, caption, mentions) {
               restoreComposerFromRebased($("msg-in"), rebased.text, rebased.mentions, rebased.entities);
             }
           } else {
-            S.mentions = [];
+            if (!$("msg-in") || !$("msg-in").textContent.trim()) S.mentions = [];
+            else syncMentionsFromEditor($("msg-in"));
             if (typeof autosize === "function") autosize();
           }
         } else if (typeof restoreComposerFromRebased === "function") {
           restoreComposerFromRebased($("msg-in"), caption, mentionMeta, []);
         }
       }
-      toast("Đã gửi " + ok + " tệp, chưa gửi được chú thích.", 5000);
-      return;
+      toast(failed.length ? ("Đã gửi " + ok + "/" + list.length + " tệp, còn " + failed.length + " tệp lỗi và chưa gửi được chú thích.") : ("Đã gửi " + ok + " tệp, chưa gửi được chú thích."), 5000);
+      return { ok, failedCount: failed.length, captionSent: false };
     }
   }
+  if (failed.length) {
+    if (ok === 0 && caption && S.cur === cur && !(opts && opts.skipComposerRestore) && typeof restoreComposerFromRebased === "function" && $("msg-in")) {
+      restoreComposerFromRebased($("msg-in"), caption, buildMentionMeta(), []);
+    }
+    const errMsg = ok > 0
+      ? ("Đã gửi " + ok + "/" + list.length + " tệp, còn " + failed.length + " tệp lỗi: " + lastErr)
+      : (failed.length === 1 ? ("Không gửi được “" + failed[0].name + "”: " + lastErr) : ("Không gửi được " + failed.length + " tệp: " + lastErr));
+    setNotice(errMsg, true);
+    toast(errMsg, 6000);
+    return { ok, failedCount: failed.length, captionSent };
+  }
   if (ok) { setNotice(""); toast("Đã gửi " + ok + " tệp."); } else $("toast").hidden = true;
+  return { ok, failedCount: 0, captionSent };
 }
 let recStarting = false, cancelRecFn = null;
 function cancelRecord() { if (cancelRecFn) cancelRecFn(); }
@@ -7093,7 +7196,7 @@ function callDevCleanChoice(c) {          // chỉ nhận đúng dạng {mode, v
   if (mode === "url" && !/^(rtsp|rtsps|http|https):\/\//i.test(value)) return { mode: "auto", value: "" };
   return { mode, value: mode === "url" || mode === "ha" ? value : "" };
 }
-async function loadHaDevices() { try { const r = await api("/api/settings/ha_devices"); S.haDev = (r && r.devices) || { mic: [], speaker: [], camera: [] }; } catch (e) { S.haDev = S.haDev || { mic: [], speaker: [], camera: [] }; } return S.haDev; }
+async function loadHaDevices() { try { const r = await api("/api/settings/ha_devices"); if (r && !r.error && r.devices) S.haDev = r.devices; else S.haDev = S.haDev || { mic: [], speaker: [], camera: [] }; } catch (e) { S.haDev = S.haDev || { mic: [], speaker: [], camera: [] }; } return S.haDev; }
 function macDefaultChoices(video) {
   return {
     mic: { mode: "browser", value: "" },
@@ -7211,7 +7314,7 @@ async function answerCall(a) {
         else { choices = await pickCallDevices(a.type === "video", true); if (!choices) return; }
       }
     }
-    if (a && a.type === "video" && callWinPref()) openCallWindow();
+    if (a && a.type === "video" && callWinPref()) openCallWindow(a.account ? String(a.account) : undefined);
     if (choices) S.pendDev = { peer: String(a.thread_id), choices, done: false };
     const r = await api("/api/call/answer", "POST", { call_id: a.call_id });
     if (r.error || r.ok === false) toast("Không nghe máy được: " + callErrText(r.error || r.detail), 6000);
@@ -8642,18 +8745,27 @@ async function endCall() { if (isWebSession()) { toast(WEB_CALL_TOOLTIP, 5000); 
 // Cửa sổ cuộc gọi TÁCH RỜI (/call): một cửa sổ trình duyệt riêng, kéo đổi cỡ được; video và nút trong đó tự xếp lại theo cỡ cửa sổ (call.css).
 // Cuộc gọi VIDEO tự mở cửa sổ này khi bấm Gọi video / Nghe (trình duyệt chỉ cho mở cửa sổ ngay trong lúc bấm); «Đưa về đây» tắt thói quen đó.
 S.callWin = null;
+S.callWinAcct = "";
 const callWinOpen = () => !!(S.callWin && !S.callWin.closed);
 function callWinPref() { if (isMacDesktop() || root.dataset.bp === "phone") return false; try { return localStorage.getItem("zalo-callwin") !== "0"; } catch (e) { return true; } }
 function setCallWinPref(on) { try { localStorage.setItem("zalo-callwin", on ? "1" : "0"); } catch (e) { /* riêng tư */ } }
-function openCallWindow() {
-  if (callWinOpen()) { try { S.callWin.focus(); } catch (e) { /* ignore */ } return S.callWin; }
+function openCallWindow(account) {
+  const acct = (typeof account === "string" && account.trim())
+    ? account.trim()
+    : ((S.calls && S.calls.active && typeof S.calls.active.account === "string" && S.calls.active.account.trim())
+      ? S.calls.active.account.trim()
+      : (S.uid ? String(S.uid) : ""));
+  if (callWinOpen() && S.callWinAcct === acct) { try { S.callWin.focus(); } catch (e) { /* ignore */ } return S.callWin; }
   let win = null;
-  try { win = window.open((window.__zIng || "") + "/call", "zalo-call", "popup=yes,width=960,height=600,resizable=yes"); } catch (e) { win = null; }
+  const base = (window.__zIng || "") + "/call";
+  const url = acct ? (base + "?account=" + encodeURIComponent(acct)) : base;
+  const winName = acct ? ("zalo-call-" + acct.replace(/[^A-Za-z0-9_-]/g, "_")) : "zalo-call";
+  try { win = window.open(url, winName, "popup=yes,width=960,height=600,resizable=yes"); } catch (e) { win = null; }
   if (!win) { toast("Trình duyệt đã chặn cửa sổ bật lên — hãy cho phép cửa sổ bật lên cho trang này rồi bấm «Tách cửa sổ».", 7000); return null; }
-  S.callWin = win; setCallWinPref(true); renderCallCard();
+  S.callWin = win; S.callWinAcct = acct; setCallWinPref(true); renderCallCard();
   return win;
 }
-function closeCallWindow() { setCallWinPref(false); try { if (callWinOpen()) S.callWin.close(); } catch (e) { /* ignore */ } S.callWin = null; renderCallCard(); }
+function closeCallWindow() { setCallWinPref(false); try { if (callWinOpen()) S.callWin.close(); } catch (e) { /* ignore */ } S.callWin = null; S.callWinAcct = ""; renderCallCard(); }
 function macVideoWinSupported() {
   return isMacDesktop() && typeof window !== "undefined" && typeof window.ipc === "object" && window.ipc !== null && typeof window.ipc.postMessage === "function";
 }
@@ -9605,6 +9717,24 @@ function p2AutoReplyUids(it) {
   if (typeof u === "string") return u.split(",").map((s) => s.trim()).filter(Boolean);
   return [];
 }
+function p2AutoReplyToggleParams(it) {
+  const id = Number(it && it.id != null ? it.id : NaN);
+  const uids = p2AutoReplyUids(it);
+  const params = {
+    cliLang: (it && typeof it.cliLang === "string" && it.cliLang.trim()) ? it.cliLang.trim() : "vi",
+    id,
+    enable: !(it && (it.isEnable ?? it.enable ?? false)),
+    content: String((it && it.content) || ""),
+    startTime: Number((it && it.startTime) || 0),
+    endTime: Number((it && it.endTime) || 0),
+    scope: (it && it.scope) || "",
+  };
+  if (it && it.recurrence != null && it.recurrence !== "") {
+    params.recurrence = Array.isArray(it.recurrence) ? it.recurrence.slice() : it.recurrence;
+  }
+  if (uids.length) params.uids = uids;
+  return params;
+}
 function p2AutoReplyRow(it, slot) {
   const id = Number(it.id ?? NaN);
   const status = h("span", { class: "cmeta" }, "");
@@ -9614,12 +9744,10 @@ function p2AutoReplyRow(it, slot) {
     try {
       // update_auto_reply là zca mode raw (svc_catalog.json): server chỉ nhận params
       // là body gốc gửi thẳng lên Zalo, nên gửi đủ body theo mapping catalog — gồm
-      // enable (không phải isEnable), recurrence, và uids hiện tại của kịch bản.
+      // enable (không phải isEnable), recurrence hiện có (nếu có), và uids hiện tại.
       // Bỏ uids khi bật/tắt sẽ khiến endpoint thay toàn bộ cấu hình và xóa phạm vi
       // người nhận của kịch bản giới hạn UID (REVIEW FAIL #3).
-      const uids = p2AutoReplyUids(it);
-      const params = { cliLang: "vi", id, enable: !(it.isEnable ?? it.enable ?? false), content: String(it.content || ""), startTime: Number(it.startTime || 0), endTime: Number(it.endTime || 0), recurrence: "[\"RRULE:FREQ=DAILY;\"]", scope: it.scope || "" };
-      if (uids.length) params.uids = uids;
+      const params = p2AutoReplyToggleParams(it);
       const r = await api("/api/svc/update_auto_reply", "POST", { params });
       if (r && r.error) { status.textContent = "Lỗi: " + r.error; return; }
       await p2ReloadAutoReply(slot);
@@ -10136,7 +10264,7 @@ async function renderWatch() {
       h("table", { class: "tbl" }, h("thead", {}, h("tr", {}, ...["Tên", "threadId", "Tin gần nhất", "Số tin", ""].map((t) => h("th", {}, t)))),
         h("tbody", {}, ...list.flatMap((c) => {
           const open = S.watchOpen === c.thread_id, row = convRow(c);
-          const tr = h("tr", { class: open ? "sel" : "", style: "cursor:pointer", onclick: async () => { S.watchOpen = open ? null : c.thread_id; if (S.watchOpen && !S.watchMsgs[c.thread_id]) { const d = await api("/api/thread/" + c.thread_id + "/history?type=user&count=10"); S.watchMsgs[c.thread_id] = (d.messages || []).slice(-CAP_WATCH_MSGS); const wk = Object.keys(S.watchMsgs); while (wk.length > CAP_WATCH_THREADS) { const old = wk.shift(); if (old !== S.watchOpen) delete S.watchMsgs[old]; } } renderWatch(); } },
+          const tr = h("tr", { class: open ? "sel" : "", style: "cursor:pointer", onclick: async () => { S.watchOpen = open ? null : c.thread_id; if (S.watchOpen && !S.watchMsgs[c.thread_id]) { const d = await api("/api/thread/" + c.thread_id + "/history?type=user&count=10"); if (d && !d.error) { S.watchMsgs[c.thread_id] = (d.messages || []).slice(-CAP_WATCH_MSGS); const wk = Object.keys(S.watchMsgs); while (wk.length > CAP_WATCH_THREADS) { const old = wk.shift(); if (old !== S.watchOpen) delete S.watchMsgs[old]; } } } renderWatch(); } },
             h("td", {}, h("div", { style: "display:flex;gap:.625rem;align-items:center" }, avatar(row, "sm"), h("div", {}, h("div", { style: "font-weight:500" }, convName(c)), h("div", { style: "color:var(--muted);font-size:.75rem" }, "Từ " + fmtDT(c.first_ts))))),
             h("td", { class: "nw", "data-l": "threadId" }, h("span", { class: "mono" }, c.thread_id), " ", h("button", { class: "icon-btn", type: "button", "aria-label": "Sao chép threadId", onclick: (e) => { e.stopPropagation(); copyText(c.thread_id, "threadId"); } }, svg("copy"))),
             h("td", { "data-l": "Tin gần nhất" }, h("div", { class: "cell-ell", style: "max-width:22rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, c.last_text || ""), h("div", { style: "color:var(--muted);font-size:.75rem" }, fmtRel(c.last_ts))),
@@ -10604,6 +10732,7 @@ function svcStatusBox(st) {
   const exportTrace = async () => {
     try {
       const r = await api("/api/svc/status/trace");
+      if (r && r.error) return toast("Không xuất được trace: " + r.error, 5000);
       const text = r.text || "";
       const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
       const a = h("a", { href: url, download: "ralo-tinh-trang-dich-vu.txt" });
@@ -11608,7 +11737,8 @@ async function setAccounts() {
     h("p", { class: "inote" }, "App chạy được nhiều tài khoản Ralo cùng lúc. «Đang dùng» là tài khoản app hiển thị; Home Assistant chọn tài khoản riêng theo từng mục."), list, add, addNote, addBox, note);
 }
 async function setAccount() {
-  let st = S.status; try { st = await api("/api/status"); S.status = st; } catch (e) { /* giữ */ }
+  let st = S.status; try { const r = await api("/api/status"); if (r && !r.error) { st = r; S.status = r; } } catch (e) { /* giữ */ }
+  if (!st) st = {};
   syncCallButtons();
   const lag = st.sync_lag_ms, note = h("p", { class: "inote", role: "status" }), endNote = sessionEndText(st);
   const clientKind = String(st.client || "").toLowerCase();
@@ -12254,7 +12384,9 @@ async function setMacCallDevices() {
 }
 async function setCalls() {
   if (isMacDesktop()) return await setMacCallDevices();
-  const r = await api("/api/settings/devices" + (S.devClient ? "?client=" + S.devClient : "")), d = (r && r.devices) || {}, v = d.video || {}, note = h("p", { class: "inote", role: "status" });
+  const r = await api("/api/settings/devices" + (S.devClient ? "?client=" + S.devClient : ""));
+  if (r && r.error) throw new Error(r.error);
+  const d = (r && r.devices) || {}, v = d.video || {}, note = h("p", { class: "inote", role: "status" });
   const KIND = { web: "Web (Qua Web)", pc: "PC (Ralo PC)" }, cur = (r && r.client) || "pc", act = (r && r.active) || cur;
   const txt = (id, label, val, ph) => h("div", { class: "field" }, h("label", { for: id }, label), h("input", { type: "text", id, value: val || "", placeholder: ph || "", spellcheck: "false", autocomplete: "off" }));
   const num = (id, label, val, min, max, step) => h("div", { class: "field" }, h("label", { for: id }, label), h("input", { type: "number", id, value: String(val), min, max, step }));
@@ -12379,7 +12511,7 @@ async function setUi() {
     h("label", { style: "display:flex;gap:.5rem;align-items:center" }, h("input", { type: "checkbox", checked: S.sound, onchange: (e) => { S.sound = e.target.checked; try { localStorage.setItem("zalo-sound", S.sound ? "1" : "0"); } catch (x) { /* bỏ qua */ } } }), "Phát tiếng báo khi có tin mới lúc tab đang ẩn và khi có cuộc gọi đến"));
 }
 async function setWebhook() {
-  let wh = S.webhooks; try { wh = await api("/api/webhooks"); S.webhooks = wh; } catch (e) { /* giữ */ }
+  let wh = S.webhooks; try { const r = await api("/api/webhooks"); if (r && !r.error) { wh = r; S.webhooks = r; } } catch (e) { /* giữ */ }
   const kinds = [["message", "Tin nhắn"], ["group_event", "Sự kiện nhóm"], ["reaction", "Cảm xúc"], ["call", "Cuộc gọi"]], ins = {}, ens = {};
   return section("set-webhook", "Webhook (Home Assistant, n8n…)",
     h("p", { style: "color:var(--muted);margin:0 0 .75rem;font-size:.85rem" }, "App gửi sự kiện JSON tới các địa chỉ này. Tin nhắn có kèm tên người gửi (sender_name) và cờ người lạ (is_stranger). Tích hợp Home Assistant “Ralo Call” tự điền khi được thêm."),
@@ -12429,15 +12561,16 @@ async function setDiag() {
 }
 async function setSecurity() {
   const sec = await api("/api/security");
+  if (sec && sec.error) throw new Error(sec.error);
   return section("set-security", "Bảo mật",
     h("dl", { class: "kv" }, h("dt", {}, "Tài khoản app"), h("dd", {}, sec.app_user || ""), h("dt", {}, "Thiết bị đang đăng nhập"), h("dd", {}, String(sec.sessions)), h("dt", {}, "Hạn phiên"), h("dd", {}, (sec.session_hours || "?") + " giờ"),
       h("dt", {}, "Chặn dò mật khẩu"), h("dd", {}, "sai " + (sec.login_max_fails || 5) + " lần thì khoá địa chỉ 15 phút" + (sec.blocked_ips ? " · đang khoá " + sec.blocked_ips + " địa chỉ" : "")),
       h("dt", {}, "Đổi mật khẩu"), h("dd", {}, "ở mục Tài khoản")),
     h("div", { class: "field-row", style: "margin-top:.75rem;flex-wrap:wrap" },
-      h("button", { class: "btn", type: "button", onclick: async () => { const r = await api("/api/security", "POST", { action: "revoke_others" }); toast("Đã đăng xuất " + (r.revoked || 0) + " thiết bị khác"); renderSettings("set-security"); } }, "Đăng xuất thiết bị khác"),
-      (isMacDesktop() || (S.status && S.status.native_app) ? null : h("button", { class: "btn", type: "button", onclick: async () => { await api("/api/security", "POST", { action: "revoke_all" }); location.href = (window.__zIng || "") + "/login"; } }, "Đăng xuất mọi thiết bị")),
+      h("button", { class: "btn", type: "button", onclick: async () => { const r = await api("/api/security", "POST", { action: "revoke_others" }); if (r && r.error) return toast("Lỗi: " + r.error, 5000); toast("Đã đăng xuất " + (r.revoked || 0) + " thiết bị khác"); renderSettings("set-security"); } }, "Đăng xuất thiết bị khác"),
+      (isMacDesktop() || (S.status && S.status.native_app) ? null : h("button", { class: "btn", type: "button", onclick: async () => { const r = await api("/api/security", "POST", { action: "revoke_all" }); if (r && r.error) return toast("Lỗi: " + r.error, 5000); location.href = (window.__zIng || "") + "/login"; } }, "Đăng xuất mọi thiết bị")),
       (S.privacy && S.privacy.enabled ? h("button", { class: "btn", type: "button", onclick: async () => { await fetch("/api/privacy/lock", { method: "POST" }); location.reload(); } }, "🔒 Khoá màn hình") : null),
-      h("button", { class: "btn danger", type: "button", onclick: async () => { if (await uiConfirm("Đăng xuất Ralo? Phải quét lại QR để vào lại.")) { await api("/api/zalo/logout", "POST"); S.qrClient = null; location.reload(); } } }, "Đăng xuất Ralo (xoá phiên QR)")));
+      h("button", { class: "btn danger", type: "button", onclick: async () => { if (await uiConfirm("Đăng xuất Ralo? Phải quét lại QR để vào lại.")) { const r = await api("/api/zalo/logout", "POST"); if (r && r.error) return toast("Lỗi: " + r.error, 5000); S.qrClient = null; location.reload(); } } }, "Đăng xuất Ralo (xoá phiên QR)")));
 }
 
 // ---- tin mới tức thì (SSE) -----------------------------------------------------------------------------------------------------------
@@ -12907,7 +13040,7 @@ async function boot() {
   if (appSt && !appSt.error && typeof appSt.logged_in === "boolean") {
     S.desktop = typeof appSt.desktop === "string" ? appSt.desktop : "";
   }
-  if (!st) return;
+  if (!st || st.error) return;
   S.status = st;
   syncSessionUi(st);
   const uid = String(st.uid || "");

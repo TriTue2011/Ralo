@@ -23,7 +23,34 @@
   if (!window.Look) { try { const t = JSON.parse(localStorage.getItem("zalo-look") || "null")?.theme || localStorage.getItem("zalo-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* riêng tư */ } }
 
   const FFMPEG_MISSING_MSG = "Thiếu ffmpeg — không gửi/nhận được hình";
-  const S = { call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, ffmpegMissing: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false, closeT: null };
+  function readAccountParam() {
+    const search = (typeof location !== "undefined" && typeof location.search === "string" && location.search)
+      ? location.search
+      : (typeof location !== "undefined" && typeof location.href === "string" && location.href.includes("?")
+        ? location.href.slice(location.href.indexOf("?"))
+        : "");
+    if (!search) return "";
+    const qOnly = search.split("#")[0];
+    if (typeof URLSearchParams === "function") {
+      return String(new URLSearchParams(qOnly).get("account") || "").trim();
+    }
+    const q = qOnly.replace(/^\?/, "");
+    for (const part of q.split("&")) {
+      const idx = part.indexOf("=");
+      const k = idx >= 0 ? part.slice(0, idx) : part;
+      if (k === "account") {
+        const raw = idx >= 0 ? part.slice(idx + 1) : "";
+        try { return decodeURIComponent(raw.replace(/\+/g, " ")).trim(); } catch (e) { return raw.trim(); }
+      }
+    }
+    return "";
+  }
+  const account = readAccountParam();
+  const withAcct = (url) => {
+    if (!account || typeof url !== "string" || !url.startsWith("/") || url.startsWith("//") || /[?&]account=/.test(url)) return url;
+    return url + (url.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(account);
+  };
+  const S = { account, call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, ffmpegMissing: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false, closeT: null };
   const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
   const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
   function isVideoFfmpegMissing(a) {
@@ -38,6 +65,7 @@
   let toastT = null;
   function toast(msg, ms) { const t = $("cw-toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, ms || 4000); }
   async function api(path, method, body) {
+    if (!(body && typeof body === "object" && "account" in body)) path = withAcct(path);
     const r = await fetch(path, method === "POST" ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}), credentials: "same-origin" } : { credentials: "same-origin" });
     if (r.status === 401) { location.href = (window.__zIng || "") + "/login"; return { error: "chua_dang_nhap" }; }
     try { return await r.json(); } catch (e) { return { error: "HTTP " + r.status }; }
@@ -100,7 +128,7 @@
       const img = new Image();
       img.onload = () => { if (!live()) return; el.src = img.src; box.classList.add("on"); vv.timer = setTimeout(snapLoop, 250); };
       img.onerror = () => { if (!live()) return; vv.timer = setTimeout(snapLoop, 700); };
-      img.src = "/api/call/video/snapshot?call_id=" + enc + "&t=" + Date.now();
+      img.src = withAcct("/api/call/video/snapshot?call_id=" + enc + "&t=" + Date.now());
     };
     vv.fallback = () => { if (!live() || vv.mode === "snap") return; vv.mode = "snap"; clearTimeout(vv.timer); clearImg(el); snapLoop(); };
     el.onload = () => { if (!live()) return; if (vv.mode === "stream") { clearTimeout(vv.timer); box.classList.add("on"); } };
@@ -111,11 +139,11 @@
       clearTimeout(vv.timer);
       vv.timer = setTimeout(() => {
         if (!live() || vv.mode !== "stream") return;
-        el.src = "/api/call/video/view?call_id=" + enc + "&t=" + Date.now();
+        el.src = withAcct("/api/call/video/view?call_id=" + enc + "&t=" + Date.now());
         vv.timer = setTimeout(() => { if (live() && !box.classList.contains("on")) vv.fallback(); }, 6000);
       }, 3000);
     };
-    el.src = "/api/call/video/view?call_id=" + enc + "&t=" + Date.now();
+    el.src = withAcct("/api/call/video/view?call_id=" + enc + "&t=" + Date.now());
     vv.timer = setTimeout(() => { if (live() && !box.classList.contains("on")) vv.fallback(); }, 6000);
   }
   function stopVideo() { if (S.vid) { clearTimeout(S.vid.timer); S.vid.dead = true; S.vid = null; } const el = $("cw-vview"); el.hidden = true; clearImg(el); $("cw-vbox").classList.remove("on"); }
@@ -252,5 +280,5 @@
   setInterval(noOverlap(loadCalls), 1500);
   setInterval(noOverlap(() => { const a = S.call; if (a && (a.status === "answered" || a.answered_at)) return refreshMedia(); }), 3000);
   loadContacts(); loadCalls();
-  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
+  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, withAcct, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
 })();
