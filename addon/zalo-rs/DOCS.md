@@ -36,7 +36,7 @@
 | `… chưa được cấp quyền đọc kho … (404)` | Tài khoản chưa được mời vào kho riêng, hoặc token không chọn kho `Ralo` | Nhờ chủ kho mời, tạo lại token chọn đúng kho. |
 | `bản vX chưa có tệp zalo-rs-linux-…` | Bản phát hành đang dựng | Đợi vài phút rồi khởi động lại. |
 | `KHÔNG CHẠY — chưa có bản nào đã lưu…` | Lần đầu mà không tải được | Sửa token theo hai dòng trên. |
-| `app_version «…» không hợp lệ` | Gõ sai thẻ | Để trống, `latest`, hoặc thẻ dạng `v0.2.28`. |
+| `app_version «…» không hợp lệ` | Gõ sai thẻ | Để trống, `latest`, hoặc thẻ dạng `v0.2.29`. |
 
 ## 2. Bảng tuỳ chọn cấu hình (`options`)
 
@@ -45,7 +45,7 @@ Hai tuỳ chọn đầu dành cho trình nạp kho riêng (`github_token`, `app_
 | Tuỳ chọn (`config.yaml`) | Biến môi trường / Vai trò | Mặc định | Mô tả |
 | --- | --- | --- | --- |
 | `github_token` | *(loader tải mã kho riêng)* | `""` (**bắt buộc**, 20–255 ký tự) | Token GitHub chỉ đọc kho riêng `TriTue2011/Ralo`. Bắt buộc ở lần chạy đầu để tải bản chạy về `/data`; sau đó token hết hạn vẫn chạy bản đã lưu, chỉ không cập nhật được. |
-| `app_version` | *(loader chọn phiên bản)* | `""` | Ghim thẻ phiên bản mã cần tải (ví dụ `v0.2.28`). Để trống = đúng phiên bản đóng gói theo add-on; `"latest"` = bản phát hành mới nhất. |
+| `app_version` | *(loader chọn phiên bản)* | `""` | Ghim thẻ phiên bản mã cần tải (ví dụ `v0.2.29`). Để trống = đúng phiên bản đóng gói theo add-on; `"latest"` = bản phát hành mới nhất. |
 | `app_user` | `ZALO_PC_APP_USER` | `"admin"` | Tên đăng nhập lớp ứng dụng. |
 | `app_password` | `ZALO_PC_APP_PASSWORD` | `""` | Mật khẩu khởi tạo (được băm PBKDF2 và lưu riêng vào thư mục dữ liệu). Nếu để trống cả `app_password` lẫn `app_password_hash`, add-on tự sinh mật khẩu lần đầu và lưu ở `/data/state/THONG-TIN-DANG-NHAP.txt`. |
 | `app_password_hash` | `ZALO_PC_APP_PASSWORD_HASH` | `""` | Chuỗi hash `$pbkdf2-sha256$iterations$salt_b64$hash_b64`. Nếu đặt biến này, hệ thống ưu tiên hơn `app_password` và tắt đổi mật khẩu từ giao diện web. |
