@@ -1686,8 +1686,17 @@ fn srtp_probe_audio_pt(seq: u16, crypto: &mut Srtp, pt: u8) -> Vec<u8> {
     packet
 }
 
+/// Chờ tối đa 2 s cho sự kiện thử khoá: luồng nhận UDP chạy song song, try_recv ngay sau khi gửi gói sẽ đua
+/// (đỏ thật trên ha200 05/12). Ca kỳ vọng `None` chỉ chậm thêm 2 s, không đổi kết quả.
 fn next_srtp_probe_event(events: &mut mpsc::UnboundedReceiver<MediaEvent>) -> Option<MediaEvent> {
-    std::iter::from_fn(|| events.try_recv().ok()).find(|event| matches!(event, MediaEvent::SrtpKeyProbe { .. }))
+    let at = Instant::now();
+    loop {
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, MediaEvent::SrtpKeyProbe { .. }) { return Some(event); }
+        }
+        if at.elapsed() >= Duration::from_secs(2) { return None; }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -1835,8 +1844,10 @@ fn srtp_key_probe_uses_authentication_for_unrecognized_audio_payload_type() {
         relay.send_to(&packet, client).unwrap();
         wait_until(|| media.snapshot(4130).unwrap().counters["rtp_rx_srtp_fail"] == u64::from(seq.min(2)));
     }
+    // Gói 3 không làm đổi bộ đếm srtp_fail (vẫn 2) nên vòng chờ trên không đợi được nó — next_srtp_probe_event tự chờ.
+    let probe = next_srtp_probe_event(&mut events);
     assert_eq!(media.snapshot(4130).unwrap().counters["rtp_rx"], 0);
-    assert_eq!(next_srtp_probe_event(&mut events), Some(MediaEvent::SrtpKeyProbe {
+    assert_eq!(probe, Some(MediaEvent::SrtpKeyProbe {
         tried: vec!["alloc", "session_relay"], ok: "session_relay", packets: 3,
     }));
 
