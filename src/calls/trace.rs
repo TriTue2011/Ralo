@@ -19,7 +19,7 @@ pub const GENERAL_ID: &str = "_chung";
 const MAX_BYTES: usize = 6 * 1024 * 1024;
 const KEEP_GOOD: usize = 30;
 const KEEP_BAD: usize = 30;
-const MAX_DETAIL_CHARS: usize = 1536;
+const MAX_DETAIL_CHARS: usize = 3072;
 /// Tổng dung lượng tối đa của các nhật ký cuộc gọi (không tính cuộc đang diễn ra): ngoài trần số tệp (KEEP_*) còn có trần byte.
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Nhật ký cuộc gọi quá tuổi này bị xóa (trừ cuộc đang diễn ra).
@@ -831,7 +831,7 @@ fn safe_fwd_token(value: &str) -> bool {
     if value == "-" {
         return true;
     }
-    if value.is_empty() || value.len() > 1400 {
+    if value.is_empty() || value.len() > 1536 {
         return false;
     }
     let mut count = 0usize;
@@ -2218,5 +2218,51 @@ mod tests {
             assert_eq!(out, expected, "input `{input}` produced `{out}`");
             assert!(!out.contains(leaked), "leaked `{leaked}` in `{out}`");
         }
+    }
+
+    #[test]
+    fn full_cap_fwd_and_unk_detail_survive_sanitize_without_truncation() {
+        let fwd = (0u16..16)
+            .map(|i| {
+                let hex28 = format!("{i:02x}").repeat(28);
+                format!(
+                    "k{}:n65535:b{hex28}:c99999999:t99999999",
+                    65520u16 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let unk_hist = (0u8..8)
+            .map(|i| format!("{}:99999999", 248u8 + i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let unk_sigs = (0u8..8)
+            .map(|i| {
+                let hex16 = format!("{:02x}", 0x20u8 + i).repeat(16);
+                format!("t{}:n65535:b{hex16}", 248u8 + i)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let unk = format!("{unk_hist};{unk_sigs}");
+        assert_eq!(fwd.len(), 1471);
+        assert_eq!(unk.len(), 471);
+
+        let detail = format!(
+            "duration_s=120 rtp_rx=100 rtp_tx=90 video_rx=20 relay_selected=1 relay_switched=0 relay_count=2 r0=4j10/5/20 r1=6j8/3/12 srtp_key_src=session_relay srtp_key_probe=ok=session_relay packets=5 srtp_key_probe_ok=session_relay srtp_key_probe_packets=5 fwd={fwd} unk={unk}"
+        );
+        assert!(detail.len() > 1536 && detail.len() <= MAX_DETAIL_CHARS);
+
+        let sanitized = sanitize_detail(&detail);
+        assert_eq!(sanitized, detail);
+        assert!(!sanitized.contains("<an>"), "{sanitized}");
+
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 8192);
+        trace.note(903, "media_summary", &detail);
+        let body = trace.read("903").unwrap();
+        assert!(
+            body.contains(&format!("stage=media_summary {detail}")),
+            "{body}"
+        );
     }
 }

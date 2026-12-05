@@ -3169,6 +3169,58 @@ mod tests {
         assert!(!sanitized.contains("<an>"), "{sanitized}");
     }
 
+    #[test]
+    fn media_summary_full_cap_fwd_and_unk_survive_sanitize() {
+        let fwd = (0u16..16)
+            .map(|i| {
+                let hex28 = format!("{i:02x}").repeat(28);
+                format!(
+                    "k{}:n48:b{hex28}:c{}:t{}",
+                    100u16 + i,
+                    u32::from(i) + 1,
+                    u64::from(i) * 2
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let unk_hist = (0u8..8)
+            .map(|i| format!("{}:{}", 200u8 + i, u32::from(i) + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let unk_sigs = (0u8..8)
+            .map(|i| {
+                let hex16 = format!("{:02x}", 0x10u8 + i).repeat(16);
+                format!("t{}:n64:b{hex16}", 200u8 + i)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let unk = format!("{unk_hist};{unk_sigs}");
+        let counters = json!({
+            "rtp_rx": 100,
+            "rtp_tx": 90,
+            "video_rx": 20,
+            "relay_selected": 1,
+            "relay_switched": 1,
+            "relays": [
+                {"index": 0, "family": "IPv4", "joined": true, "probe_tx": 10, "type02_rx": 5, "rx_total": 20},
+                {"index": 1, "family": "IPv6", "joined": false, "probe_tx": 4, "type02_rx": 2, "rx_total": 6}
+            ],
+            "srtp_key_src": "probe",
+            "srtp_key_probe_ok": true,
+            "srtp_key_probe_packets": 5,
+            "fwd": fwd,
+            "unk": unk
+        });
+        let detail = media_summary_detail(120, &counters, Some("ok=true packets=5"));
+        assert!(detail.len() > 1536, "expected full-cap summary > 1536 chars, got {}", detail.len());
+
+        let sanitized = trace::sanitize_detail(&detail);
+        assert!(!sanitized.contains("<an>"), "{sanitized}");
+        assert!(sanitized.contains(&format!("fwd={fwd}")), "{sanitized}");
+        assert!(sanitized.contains(&format!("unk={unk}")), "{sanitized}");
+        assert!(sanitized.ends_with(&format!("unk={unk}")), "{sanitized}");
+    }
+
     struct StubMedia {
         diagnostics: Value,
     }
