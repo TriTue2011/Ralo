@@ -11,7 +11,7 @@
       ["couriernew", "Courier New"], ["consolas", "Consolas"], ["comic", "Comic Sans MS"], ["dejavu", "DejaVu Sans"], ["noto", "Noto Sans"], ["liberation", "Liberation Sans"]],
     fscope: [["chat", "Chỉ khung chat"], ["all", "Cả giao diện"]],
     fsize: [["auto", "Tự động"], ["sm", "Nhỏ"], ["md", "Vừa"], ["lg", "Lớn"], ["xl", "Rất lớn"]],
-    accent: [["ralo", "Ralo (cam gỉ)"], ["blue", "Xanh dương"], ["green", "Xanh lá"], ["purple", "Tím"], ["orange", "Cam"], ["pink", "Hồng"], ["teal", "Xanh ngọc"]],
+    accent: [["ralo", "Ralo (cam gỉ)"], ["blue", "Xanh dương"], ["green", "Xanh lá"], ["purple", "Tím"], ["orange", "Cam"], ["pink", "Hồng"], ["teal", "Xanh ngọc"], ["indigo", "Chàm Workspace"]],
     bubble: [["classic", "Cổ điển"], ["rounded", "Bo tròn"], ["compact", "Gọn"]],
     lh: [["compact", "Chặt"], ["normal", "Vừa"], ["relaxed", "Thoáng"]],
     bg: [["plain", "Phẳng"], ["pattern", "Chấm"], ["gradient", "Chuyển màu"]],
@@ -84,7 +84,8 @@
     purple: "#6d3fd1",
     orange: "#b24f00",
     pink: "#c2255c",
-    teal: "#0b6b66"
+    teal: "#0b6b66",
+    indigo: "#4a5ae8"
   };
   var LH = { compact: "1.25", normal: "1.45", relaxed: "1.7" };
   var SIZE_MIN = 12, SIZE_MAX = 22;
@@ -211,6 +212,7 @@
     // Chuyển một lần (27/11): cài đặt lưu trước khi có màu Ralo mang accent «blue» là MẶC ĐỊNH CŨ, không phải lựa chọn ⇒ sang «ralo».
     // Có rv=1 nghĩa là đã chuyển — chọn lại «blue» sau đó vẫn giữ.
     if (raw.rv !== 1 && raw.accent === "blue") out.accent = "ralo";
+    if (out.theme === "workspace" && !valid(OPTS.accent, raw.accent)) out.accent = "indigo";
     out.rv = 1;
     var n = Number(raw.size);
     if (n === 0 || (n >= SIZE_MIN && n <= SIZE_MAX && n === Math.round(n))) out.size = n;
@@ -340,6 +342,11 @@
   function set(patch) {
     rev++; dirty = true;
     var merged = Object.assign({}, current, patch, { rv: 1 });
+    // Workspace dùng chàm khi chuyển từ màu mặc định; lựa chọn màu rõ ràng luôn được giữ.
+    if (patch && patch.theme === "workspace" && current.theme !== "workspace" &&
+        current.accent === DEFAULT.accent && !Object.prototype.hasOwnProperty.call(patch, "accent")) {
+      merged.accent = "indigo";
+    }
     if (patch && typeof patch.text_shadow !== "boolean") {
       if (patch.bubble_style === "clear" && current.bubble_style !== "clear") merged.text_shadow = true;
       else if (patch.bubble_style && patch.bubble_style !== "clear" && current.bubble_style === "clear") merged.text_shadow = false;

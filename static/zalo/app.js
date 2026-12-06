@@ -378,6 +378,7 @@ function uiPrompt(msg, defVal = "") {
   return showUiModal(msg, { prompt: true, defVal });
 }
 function secretInput(input) {
+  input.dataset.secret = "true";
   const btn = h("button", { type: "button", class: "secret-eye", "aria-label": "Hiện mật khẩu", "aria-pressed": "false", title: "Hiện / ẩn giá trị" }, svg("eye"));
   btn.addEventListener("click", () => {
     if (input.type === "password") {
@@ -11310,7 +11311,7 @@ function svcBody(s, opts) {
         resSlot.replaceChildren(renderSvcResult({ error: (e && e.message) || String(e) }));
       } finally {
         for (const el of Object.values(inputs)) {
-          if (el && (el.type === "password" || el.type === "file")) el.value = "";
+          if (el && (el.dataset.secret === "true" || el.type === "password" || el.type === "file")) el.value = "";
         }
         btn.disabled = false;
       }

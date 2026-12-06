@@ -1621,7 +1621,7 @@ impl Store {
     fn appearance_checked(value: &Value) -> Result<Value, &'static str> {
         const CHOICES: [(&str, &[&str]); 8] = [
             ("theme", &["auto","light","dark","midnight","contrast","sepia","forest","amoled","rose","ocean","workspace"]), ("font", &["zalo","system","sans","serif","mono","arial","times","georgia","verdana","tahoma","trebuchet","segoe","roboto","calibri","cambria","palatino","garamond","couriernew","consolas","comic","dejavu","noto","liberation"]), ("fscope", &["chat","all"]), ("fsize", &["auto","sm","md","lg","xl"]),
-            ("accent", &["ralo","blue","green","purple","orange","pink","teal"]), ("bubble", &["classic","rounded","compact"]),
+            ("accent", &["ralo","blue","green","purple","orange","pink","teal","indigo"]), ("bubble", &["classic","rounded","compact"]),
             ("lh", &["compact","normal","relaxed"]), ("bg", &["plain","pattern","gradient"]),
         ];
         const COLOR_KEYS: [&str; 8] = ["c_text", "c_text_out", "c_mention", "c_link", "c_quote", "c_meta", "c_bubble_in", "c_bubble_out"];
@@ -2099,6 +2099,15 @@ mod tests {
         assert_eq!(store.prune(now).unwrap(), 2, "dọn thật xóa đúng số đã xem trước");
         assert_eq!(count(), 1);
         assert_eq!(store.prune_preview(now).unwrap(), 0);
+    }
+
+    #[test]
+    fn workspace_indigo_is_persisted() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let settings = json!({"theme":"workspace","accent":"indigo","rv":1});
+        assert_eq!(store.update_appearance(&settings).unwrap(), settings);
+        assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance(), settings);
     }
 
     #[test]

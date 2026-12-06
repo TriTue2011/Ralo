@@ -1,6 +1,6 @@
 // Kiểm thử giao diện Workspace + cài đặt 2 cột + trường bí mật có nút mắt:
 // 1. Chủ đề `workspace` được chấp nhận trong Rust store, look.js và áp dụng đầy đủ biến màu hex.
-// 2. Độ tương phản WCAG AA >= 4.5:1 cho chủ đề `workspace` (tĩnh trong app.css và động qua Look.apply × 7 màu nhấn).
+// 2. Độ tương phản WCAG AA >= 4.5:1 cho chủ đề `workspace` (tĩnh trong app.css và động qua Look.apply × 8 màu nhấn).
 // 3. Cài đặt 2 cột có nhóm mục và thu về 1 cột khi hẹp (app.css + renderSettings() thật trong VM).
 // 4. Ô nhập trường bí mật có nút mắt: secretInput(), showPrivacyLock(), setAccount(), setPrivacy(), svcBody().
 // 5. Không còn mã màu hex cứng mới trong các rule CSS mới/tinh chỉnh ngoài khối biến chủ đề.
@@ -347,11 +347,11 @@ function createAppVm(options = {}) {
   const bodyEl = makeEl("", "body");
   const rootEl = makeEl("", "html");
 
-  const defaultFetch = async (url) => {
+  const defaultFetch = async (url, init) => {
     const cleanUrl = String(url).split("?")[0];
     fetchCalls.push({ url: String(url), cleanUrl });
     if (typeof options.fetchHandler === "function") {
-      return await options.fetchHandler(cleanUrl, url);
+      return await options.fetchHandler(cleanUrl, url, init);
     }
     if (cleanUrl === "/api/status") {
       return { ok: true, status: 200, json: async () => ({ login: true, uid: "u-me", phonenum: "84900000001", client: "web", sync: "running", ctrl: "running", ws: { active: true } }) };
@@ -447,11 +447,11 @@ test("1. Chủ đề workspace được chấp nhận trong store.rs, look.js v�
     lookThemes.some(([id, label]) => id === "workspace" && label === "Workspace"),
     "look.js OPTS.theme phải chứa ['workspace', 'Workspace']",
   );
-  const expectedAccents = ["ralo", "blue", "green", "purple", "orange", "pink", "teal"];
+  const expectedAccents = ["ralo", "blue", "green", "purple", "orange", "pink", "teal", "indigo"];
   assert.deepEqual(
     Array.from(Look.OPTS.accent, (pair) => pair[0]),
     expectedAccents,
-    "look.js OPTS.accent phải giữ nguyên 7 màu nhấn cũ",
+    "look.js OPTS.accent phải giữ nguyên 7 màu nhấn cũ và thêm chàm",
   );
 
   const applied = Look.set({ theme: "workspace" });
@@ -473,7 +473,34 @@ test("1. Chủ đề workspace được chấp nhận trong store.rs, look.js v�
   }
 });
 
-test("2. Độ tương phản WCAG AA >= 4.5:1 cho chủ đề workspace (tĩnh app.css + động 7 màu nhấn)", () => {
+test("Workspace áp dụng chàm mặc định, lưu lại và vẫn chọn được mọi màu cũ", () => {
+  const { Look, props, store } = loadLookVm();
+  Look.set({ theme: "workspace" });
+  assert.equal(props.get("--accent"), "#4a5ae8");
+  assert.equal(props.get("--accent-rgb"), "74, 90, 232");
+  assert.equal(Look.normalize({ theme: "workspace" }).accent, "indigo");
+  const restored = loadLookVm(store);
+  restored.Look.apply(restored.Look.get());
+  assert.equal(restored.props.get("--accent"), "#4a5ae8");
+  const old = { ralo: "#CE422B", blue: "#0068ff", green: "#0f7b3f", purple: "#6d3fd1", orange: "#b24f00", pink: "#c2255c", teal: "#0b6b66" };
+  for (const [accent, hex] of Object.entries(old)) {
+    Look.set({ accent });
+    assert.equal(props.get("--accent"), hex, accent);
+    Look.set({ theme: "workspace" });
+    assert.equal(props.get("--accent"), hex, "Không đổi lựa chọn khi đã ở Workspace");
+  }
+  Look.set({ theme: "light", accent: "ralo" });
+  assert.equal(props.get("--accent"), old.ralo);
+  Look.set({ theme: "workspace", accent: "ralo" });
+  assert.equal(props.get("--accent"), old.ralo, "Ưu tiên màu chọn rõ trong cùng patch");
+  Look.set({ theme: "dark", accent: "teal" });
+  Look.set({ theme: "workspace" });
+  assert.equal(props.get("--accent"), old.teal, "Giữ màu đã tùy chọn");
+  const choices = storeRs.match(/\("accent",\s*&\[([^\]]+)\]\)/)[1];
+  assert.ok(choices.includes('"indigo"'), "Máy chủ phải nhận màu chàm để đồng bộ");
+});
+
+test("2. Độ tương phản WCAG AA >= 4.5:1 cho chủ đề workspace (tĩnh app.css + động 8 màu nhấn)", () => {
   const wsBlocks = extractBlocks(cssSrc, /(?:^|\n):root\[data-theme="workspace"\]\s*\{/);
   assert.ok(wsBlocks.length >= 1, "app.css phải có khối :root[data-theme='workspace']");
   const ws = parseCssVars(wsBlocks[0]);
@@ -681,6 +708,40 @@ test("4. Ô nhập trường bí mật có nút mắt: secretInput(), showPrivac
   assert.ok(lockPin.closest(".secret-wrap").querySelector(".secret-eye"), "Màn hình khoá PIN phải bọc secretInput");
   assert.equal(/#[0-9a-f]{3,8}/i.test(lockOverlay.style.cssText), false, "#privacy-lock không được có màu hex inline");
 });
+
+for (const key of ["pin", "token"]) {
+  for (const revealed of [false, true]) {
+    for (const failed of [false, true]) {
+      test(`Dịch vụ xóa ${key} sau gửi: hiện=${revealed}, lỗi=${failed}`, async () => {
+        let sent;
+        const { hooks } = createAppVm({ fetchHandler: async (url, _raw, init) => {
+          if (url === "/api/svc/get_secret_test") {
+            sent = JSON.parse(init.body);
+            return { ok: !failed, status: failed ? 500 : 200,
+              json: async () => failed ? { error: "test_failure" } : { data: "test_success" } };
+          }
+          return { ok: true, status: 200, json: async () => ({}) };
+        } });
+        const body = hooks.svcBody({ action: "get_secret_test", status: "supported", label: "Test",
+          fields: [{ key, label: key, secret: key === "token" }, { key: "note", label: "Note" }] });
+        const input = body.querySelector("#svc-get_secret_test-" + key);
+        const note = body.querySelector("#svc-get_secret_test-note");
+        input.value = key === "pin" ? "1234" : "test-token";
+        note.value = "keep";
+        const expected = input.value;
+        if (revealed) input.closest(".secret-wrap").querySelector(".secret-eye").click();
+        assert.equal(input.type, revealed ? "text" : "password");
+        const run = body.querySelector("button.primary");
+        await run.listeners.click[0]();
+        assert.equal(sent[key], expected, "Gửi đủ giá trị bí mật");
+        assert.ok(body.querySelector(".svc-res").textContent.includes(failed ? "test_failure" : "test_success"));
+        assert.equal(input.value, "", "Phải xóa bí mật cả khi đang hiện");
+        assert.equal(note.value, "keep", "Giữ trường thường");
+        assert.equal(run.disabled, false);
+      });
+    }
+  }
+}
 
 test("5. Không còn mã màu hex cứng mới trong các rule CSS mới/tinh chỉnh ngoài khối biến chủ đề", () => {
   const rulesToCheck = [
