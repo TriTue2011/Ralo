@@ -2619,13 +2619,6 @@ impl CallService {
                     MediaEvent::SrtpKeyProbe { tried, ok, packets } => {
                         service.trace.note(call_id, "srtp_key_probe", &format!("tried={} ok={ok} packets={packets}", tried.join(",")));
                     }
-                    MediaEvent::RelayForward { kind, len, bytes, elapsed_s } => {
-                        service.trace.note(
-                            call_id,
-                            "relay_forward",
-                            &format!("k={kind} n={len} b={bytes} t={elapsed_s}"),
-                        );
-                    }
                 }
             }
         });

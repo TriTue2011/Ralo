@@ -83,12 +83,6 @@ pub enum MediaEvent {
     },
     SrtpAuto { result: &'static str, packets: u32 },
     SrtpKeyProbe { tried: Vec<&'static str>, ok: &'static str, packets: u32 },
-    RelayForward {
-        kind: u16,
-        len: usize,
-        bytes: String,
-        elapsed_s: u64,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
