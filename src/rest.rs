@@ -30,6 +30,7 @@ mod voice2text;
 mod file_inbox;
 mod desktop_api;
 mod feed;
+mod ai_api;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -49,7 +50,7 @@ const POST_ZALO_STUBS: &[&str] = &[
 
 struct App { config: Arc<Config>, auth: Arc<Mutex<Auth>>, zalo: Arc<AccountRuntime>,devices:Arc<crate::calls::devices::Devices>,
     accounts:Arc<Mutex<AccountRegistry>>,qr:Arc<account_qr::AccountQr>, privacy:Arc<Mutex<privacy::Gate>>,proxy:Arc<crate::proxy::ProxyStore>,
-    ingress_prefix: Option<String> }
+    ai:Arc<crate::ai::AiStore>, ingress_prefix: Option<String> }
 
 #[derive(Clone)]
 pub(super) struct IngressPrefix(pub(super) Option<String>);
@@ -60,7 +61,7 @@ impl App {
         Arc::new(Self {
             config: self.config.clone(), auth: self.auth.clone(), zalo: self.zalo.clone(), devices: self.devices.clone(),
             accounts: self.accounts.clone(), qr: self.qr.clone(), privacy: self.privacy.clone(), proxy: self.proxy.clone(),
-            ingress_prefix: prefix,
+            ai: self.ai.clone(), ingress_prefix: prefix,
         })
     }
 }
@@ -95,8 +96,9 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let devices=zalo.devices.clone();
     let qr=Arc::new(account_qr::AccountQr::new(endpoints));
     let proxy=Arc::new(crate::proxy::ProxyStore::new(&config.data_dir));
+    let ai=Arc::new(crate::ai::AiStore::new(&config.data_dir, config.port, config.ingress));
     let privacy=Arc::new(Mutex::new(privacy::Gate::default()));
-    let app = Arc::new(App { config:Arc::new(config), auth, zalo,devices,accounts,qr,privacy,proxy, ingress_prefix: None });
+    let app = Arc::new(App { config:Arc::new(config), auth, zalo,devices,accounts,qr,privacy,proxy, ai, ingress_prefix: None });
     let mut routes = webui::routes()
         .route("/api/app/status", get(app_status))
         .route("/api/app/login", post(login))
@@ -198,7 +200,14 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/history-sync/cancel",post(receive::history_sync_cancel))
         .route("/api/history-sync/retry",post(receive::history_sync_retry))
         .route("/api/history-sync/import",post(receive::history_sync_import))
-        .route("/api/history/search",get(receive::search_history));
+        .route("/api/history/search",get(receive::search_history))
+        .route("/api/ai/sources",get(ai_api::list_sources))
+        .route("/api/ai/sources/{id}",axum::routing::put(ai_api::put_source).delete(ai_api::delete_source))
+        .route("/api/ai/default",post(ai_api::set_default))
+        .route("/api/ai/pin",post(ai_api::set_pin))
+        .route("/api/ai/models",post(ai_api::list_models))
+        .route("/api/ai/test",post(ai_api::test_source))
+        .route("/api/ai/suggest",post(ai_api::suggest));
     for path in GET_STUBS { routes = routes.route(path, get(stub)); }
     for path in POST_STUBS { routes = routes.route(path, post(stub)); }
     for path in GET_ZALO_STUBS { routes = routes.route(path, get(zalo_stub)); }
@@ -748,3 +757,5 @@ mod multi_tests;
 mod p0_b1_tests;
 #[cfg(test)]
 mod wallpaper_tests;
+#[cfg(test)]
+mod ai_tests;

@@ -22,6 +22,7 @@ ingress_stream: true
 panel_icon: "mdi:chat-processing"
 panel_title: "Ralo"
 panel_admin: true
+homeassistant_api: true
 webui: "http://[HOST]:[PORT:8080]"
 # Supervisor tự khởi động lại add-on khi API trạng thái (công khai, trả 200 cả ở bản không giao diện) thôi trả lời — như watchdog của bản Python.
 watchdog: "http://[HOST]:[PORT:8080]/api/app/status"

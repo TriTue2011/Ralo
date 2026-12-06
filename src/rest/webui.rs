@@ -36,6 +36,8 @@ const ASSETS: &[Asset] = &[
     asset!("/ui/emoji.js", "zalo/emoji.js", "text/javascript", Script),
     asset!("/ui/wallpaper-art.js", "zalo/wallpaper-art.js", "text/javascript", Script),
     asset!("/ui/wallpaper.js", "zalo/wallpaper.js", "text/javascript", Script),
+    asset!("/ui/ai-settings.js", "zalo/ai-settings.js", "text/javascript", Script),
+    asset!("/ui/ai-chat.js", "zalo/ai-chat.js", "text/javascript", Script),
     asset!("/ui/app.js", "zalo/app.js", "text/javascript", Script),
     asset!("/ui/img/ralo-512.png", "zalo/img/ralo-512.png", "image/png", Public),
     asset!("/ui/img/ralo-192.png", "zalo/img/ralo-192.png", "image/png", Public),
