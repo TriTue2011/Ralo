@@ -220,3 +220,29 @@ Các biến chỉ phục vụ **giao diện web hoặc chẩn đoán UI**: `ZALO
 - Đếm lời gọi `_request(` trong `HA/api.py` cho **36** dòng khớp. Trong đó có định nghĩa `_request` và lần gọi đệ quy retry tại `HA/api.py:55–63`; bảng §2 có **34 đường HTTP distinct**: 1 login dùng `session.post` trực tiếp và 33 nhóm gọi qua `_request`/helper. Vì vậy 36 là số khớp văn bản, không phải số route; chênh lệch đã được giải thích, không tự coi helper là endpoint.
 - Đối chiếu từng hàm client: login (`HA/api.py:37–53`), status/calls/contacts (`77–84`), svc (`87–89`), send/chat multipart (`92–160`), call (`163–235`), webhook (`238–242`), settings (`245–288`) đều đã có trong §2; media out/tap được bổ sung ở §2.3 vì nằm ở `bridge.py`/`call_voice.py` chứ không qua `ZaloCallApi._request`.
 - Các khóa, token, mật khẩu, URL webhook và mã QR trong mẫu đã được để dạng `…`, tên trường hoặc data URL không ghi giá trị bí mật thật. Không tìm thấy chữ ký webhook, retry webhook, hoặc HA gọi `/api/events`; các điểm đó được ghi là không có/không dùng thay vì suy đoán.
+
+## 9. Tường nhà (Nhật ký) & Phiên điện thoại
+
+Nhóm đường dành cho WebUI tab **Tường nhà** và điều khiển phiên điện thoại độc lập (tất cả yêu cầu phiên app **A** như mục 1; hỗ trợ `?account=` cho ngữ cảnh tài khoản):
+
+> **Cảnh báo vận hành:** Đăng nhập kiểu điện thoại có thể đăng xuất Zalo trên điện thoại đang dùng tài khoản này; có rủi ro bị Zalo khoá tài khoản. Luôn thử nghiệm trên tài khoản thử/tài khoản phụ trước.
+
+| Phương thức · đường | Yêu cầu | Phản hồi chính | Ghi chú |
+|---|---|---|---|
+| `GET /api/mobile/status` | Không thân | `logged_in,connected,has_key_set,device_ready,pending_otp,reconnect_tripped:bool`, `uid?:number`, `uid_masked?:string`, `display_name,avatar_url:string`, `expired_code?,expired_reason?,last_error?` | Đọc trạng thái phiên điện thoại. |
+| `POST /api/mobile/login` | `phone:string`, `password:string`, `captcha_token?:string` | `status:"authenticated"\|"otp_required"\|"secure_verification"\|"rejected"` kèm thông tin phiên/OTP/`secure_url`/`error_message` | Đăng nhập kiểu điện thoại. |
+| `POST /api/mobile/otp/request` | `method:string` (`sms`, `call`, `recent_device`) | `sent:bool,method,delivery_message:string,sms_content_hint?,sms_gateway?,otp_length?` | Yêu cầu gửi/nhận mã OTP. |
+| `POST /api/mobile/otp/verify` | `code:string` | Giống `POST /api/mobile/login` | Xác nhận mã OTP. |
+| `POST /api/mobile/logout` | `{}` | `{"ok":true}` | Đăng xuất phiên điện thoại, giữ phiên Web/PC. |
+| `GET /api/timeline/feed` | Query `cursor?` (hoặc tham số phân trang) | `posts:array`, `next_cursor?:string\|object\|null` | Tải dòng thời gian Nhật ký (text, ảnh, album, link, video, typofeed). |
+| `GET /api/timeline/image` | Query `url:string` | Nhị phân ảnh qua proxy (`no-referrer`) | Mọi ảnh Tường nhà trong WebUI đều đi qua proxy này. |
+| `GET /api/timeline/notifications` | Không thân | `notifications:array` | Danh sách thông báo tương tác Tường nhà gần đây. |
+| `POST /api/timeline/post` | `text:string`, `privacy?:"only_me"\|"friends"` | `ok:bool,fid?...` | Đăng bài chữ; UI mặc định `only_me`. |
+| `POST /api/timeline/post_photo` | Multipart `file`, `caption?:string`, `privacy?:"only_me"\|"friends"` | `ok:bool,fid?...` | Đăng bài kèm ảnh; UI mặc định `only_me`. |
+| `POST /api/timeline/post/<fid>/react` | `like:bool`, `current_reaction_id?:number` | `ok:bool,like_count?:number` | Thích / bỏ thích bài viết. |
+| `GET /api/timeline/post/<fid>/reactions` | Không thân | `users:array` / `reactions:array` | Danh sách người đã thích bài viết. |
+| `GET /api/timeline/post/<fid>/comments` | Query `cursor?` | `comments:array,has_more?:bool,next_cursor?` | Tải danh sách bình luận bài viết. |
+| `POST /api/timeline/post/<fid>/comment` | `text:string` | `ok:bool` | Gửi bình luận vào bài viết. |
+| `POST /api/timeline/post/<fid>/delete` | `{}` | `ok:bool` | Xoá bài viết của chính mình. |
+
+- **Sự kiện SSE `/api/events`:** Khi nhận thông báo push Tường nhà mới từ socket điện thoại, máy chủ phát sự kiện `event: mobile_notification` với payload JSON `{"type":"mobile_notification","data":{...}}` để tab **Tường nhà** cập nhật dải thông báo trực tiếp mà không cần tải lại trang.

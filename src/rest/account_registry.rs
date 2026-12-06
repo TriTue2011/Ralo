@@ -59,7 +59,8 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
         || path.starts_with("/api/group/") || path.starts_with("/api/file/") || path == "/api/sync/retry"
         || path.starts_with("/api/stickers/") || path == "/api/reaction/list"
         || path == "/api/diagnostics" || path == "/api/engine/status"
-        || path == "/api/feed" || path == "/api/feed/image";
+        || path == "/api/feed" || path == "/api/feed/image"
+        || path.starts_with("/api/mobile/") || path == "/api/timeline" || path.starts_with("/api/timeline/");
     let token_audio = path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/") || path == "/api/call/video/view";
     if !scoped || token_audio { return Ok((app, request)); }
     if !authenticated(&app, request.headers()) { return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app")); }
@@ -67,6 +68,7 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
     let raw_audio = path.starts_with("/api/call/audio/in/") || path.starts_with("/api/call/video/in/");
     let is_multipart_route = path.ends_with("/sendfile") || path.ends_with("/sendvoice")
         || path == "/api/call/say" || path == "/api/settings/wallpapers/upload"
+        || path == "/api/timeline/post_photo"
         || matches!(
             path,
             "/api/svc/change_account_avatar"

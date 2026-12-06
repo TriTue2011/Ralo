@@ -1,0 +1,131 @@
+//! Native iOS 261002 protocol constants and safety checks.
+
+pub const CLIENT_TYPE_IOS: u8 = 2;
+pub const CLIENT_VERSION_IOS: i32 = 261_002_802;
+pub const DEFAULT_DEVICE_TYPE: i32 = 2;
+pub const CHAT_ELEMENT_VERSION: i8 = 2;
+pub const CHECKSUM_MAGIC: u32 = 0x6CE7_DAA0;
+pub const API_VERSION_V3: &str = "3.0";
+
+pub const UA_UX_HTTP: &str = "vng.com.vn.zalo.useragent";
+
+pub const DEFAULT_API_KEY: &str = "3bb9d514148ca6dd16ba88d6bff387bf";
+pub const DEFAULT_API_SECRET: &str = "ab7df2c3573d7f5d3727126670aad414";
+pub const DEFAULT_IDENTITY_CIPHER_KEY: &str = "IXX3RM3GABH3NS0AED3VV04N9ABCDA1D";
+
+pub const SOCKET_KEY_DATA: &[u8] = b"P1BL2G5I7NJD2H3JAUD554G7645PH54F";
+pub const HTTP_KEY_DATA: &[u8] = b"SUB3RM4NXUY3NS0NTH3MH04N9M1NHT1N";
+pub const PASSWORD_KEY_PREFIX: &str = "2c55197a0a52c30a16def06d5681b7b3";
+
+pub const AUTHEN_V3_AES_STATIC16: [u8; 16] = [
+    0x48, 0xED, 0x3A, 0x1F, 0x52, 0xF9, 0x39, 0x41,
+    0xE3, 0x21, 0x0D, 0x3F, 0x2E, 0x5D, 0xE4, 0x10,
+];
+pub const AUTHEN_V3_AES_TAIL4: [u8; 4] = [0x1D, 0x1F, 0x5B, 0x30];
+
+pub const ZDK_BASE_URL: &str = "https://centralized.zaloapp.com";
+pub const ZDK_SECRET_KEY: &str = "@#centralize#@";
+pub const ZDK_SDK_VERSION: &str = "4.3.0730";
+pub const ZDK_BUNDLE_ID: &str = "vn.com.vng.zingalo";
+pub const ZDK_APP_VERSION: &str = "261002";
+pub const ZDK_APP_ID: &str = "0";
+
+pub const DEFAULT_REGISTER_HOST: &str = "https://register.zaloapp.com";
+pub const DEFAULT_UPLOAD_CONFIG_URL: &str = "https://photo.talk.zing.vn/api/v1/video/upload-config";
+pub const DEFAULT_FEMC_HOST: &str = "https://fe-mc.chat.zalo.me";
+pub const DEFAULT_MFETCH_HOST: &str = "https://fe-gr-chat.zalo.me";
+pub const DEFAULT_GROUP_API_HOST: &str = "https://group.api.zaloapp.com";
+pub const DEFAULT_TAPI_HOST: &str = "https://tapi.api.zaloapp.com";
+pub const DEFAULT_FRIEND_HOST: &str = "https://friend.api.zaloapp.com";
+pub const DEFAULT_FAILOVER_HOST: &str = "https://failover.zingmp3.vn";
+pub const DEFAULT_FAILOVER_URL_E2EE: &str = "https://failover.zingmp3.vn/api/e2e";
+
+pub const DEFAULT_SEND_TO_ME_ID: i64 = 204_278_670;
+pub const DEFAULT_IDFA: &str = "5A0C1E2D-7B3F-4C11-9D2E-0123456789AB";
+pub const DEFAULT_SHORT_MODEL: &str = "iP16Pro";
+pub const DEFAULT_IOS_VERSION: &str = "26.3.1";
+
+pub const DEFAULT_VERIFIED_ENDPOINTS: &[(&str, u16, &str)] = &[
+    ("49.213.95.89", 443, "BR0HdKuunrwPLa0LE3hZo1JuticL3JhpuC8p+mNdLjE="),
+    ("49.213.95.90", 443, "odUMIaXRIZ3lPeWVFh1PV2A3eOhhthwbExmPapxKegg="),
+];
+
+pub const ERR_SESSION_EXPIRED: i32 = 102;
+pub const ERR_INVALID_SESSION_KEY: i32 = -67;
+pub const ERR_FEMC_INVALID_SESSION: i32 = -96;
+
+/// Rejects Zalo Web `*-wpa.chat.zalo.me` / `wpa.chat.zalo.me` hosts that trigger error 602 on iOS Native sessions.
+pub fn is_forbidden_web_host(url_or_host: &str) -> bool {
+    let raw = url_or_host.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return false;
+    }
+    let normalized = if raw.starts_with("//") {
+        format!("https:{raw}")
+    } else {
+        raw.clone()
+    };
+    let host = reqwest::Url::parse(&normalized)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| {
+            let trimmed_slash = raw.trim_start_matches('/');
+            let no_scheme = trimmed_slash.split_once("://").map_or(trimmed_slash, |(_, rest)| rest);
+            let authority = no_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            let without_user = authority.rsplit('@').next().unwrap_or("");
+            without_user.split(':').next().unwrap_or("").to_owned()
+        });
+    let host = host.trim_end_matches('.');
+    host == "wpa.chat.zalo.me"
+        || host.ends_with("-wpa.chat.zalo.me")
+        || host.ends_with(".wpa.chat.zalo.me")
+        || host == "quickmessage.chat.zalo.me"
+        || host == "auto-rep-msg.chat.zalo.me"
+}
+
+/// Builds the Zalo iOS Native HTTP User-Agent string matching `short_model` and `os_version`.
+pub fn user_agent_for_platform(short_model: &str, os_version: &str) -> String {
+    let clean_model = short_model.trim();
+    let model = if clean_model.is_empty() { DEFAULT_SHORT_MODEL } else { clean_model };
+    let clean_os = os_version.trim();
+    let os = if clean_os.is_empty() { DEFAULT_IOS_VERSION } else { clean_os };
+    let lower = model.to_ascii_lowercase();
+    let is_pad = lower.starts_with("ipad");
+    let family = if is_pad { "iPad" } else { "iPhone" };
+    let two_x = matches!(
+        lower.as_str(),
+        "ipxr" | "ip11" | "ipse" | "ipse2" | "ipse3" | "ip6" | "ip6s" | "ip7" | "ip8"
+    );
+    let scale = if is_pad || two_x { "2.00" } else { "3.00" };
+    format!("Zalo/261002 ({family}; iOS {os}; Scale/{scale})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_web_hosts_detected() {
+        assert!(is_forbidden_web_host("https://s1-wpa.chat.zalo.me/api/login"));
+        assert!(is_forbidden_web_host("wpa.chat.zalo.me"));
+        assert!(is_forbidden_web_host("https://chat-wpa.chat.zalo.me:443"));
+        assert!(!is_forbidden_web_host("https://fe-mc.chat.zalo.me"));
+        assert!(!is_forbidden_web_host("https://friend.api.zaloapp.com"));
+    }
+
+    #[test]
+    fn user_agent_formats_match_native() {
+        assert_eq!(
+            user_agent_for_platform("iP16Pro", "26.3.1"),
+            "Zalo/261002 (iPhone; iOS 26.3.1; Scale/3.00)"
+        );
+        assert_eq!(
+            user_agent_for_platform("iPadPro", "18.0"),
+            "Zalo/261002 (iPad; iOS 18.0; Scale/2.00)"
+        );
+        assert_eq!(
+            user_agent_for_platform("iP11", "17.5"),
+            "Zalo/261002 (iPhone; iOS 17.5; Scale/2.00)"
+        );
+    }
+}

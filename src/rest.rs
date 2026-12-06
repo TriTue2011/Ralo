@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, sync::{Arc, Mutex}};
 use axum::{Router, Json, body::to_bytes, extract::{ConnectInfo, Request, State},
-    http::{StatusCode, HeaderMap, header}, response::{IntoResponse, Response}, routing::{get, post}};
+    http::{StatusCode, HeaderMap, header}, response::{IntoResponse, Response}, routing::{delete, get, post}};
 use serde_json::{Value, json};
 use crate::{auth::{self, Auth}, config::Config, zalo::{http::ZaloEndpoints, qr_login::ClientKind}};
 
@@ -30,6 +30,10 @@ mod voice2text;
 mod file_inbox;
 mod desktop_api;
 mod feed;
+mod mobile_api;
+mod timeline_api;
+#[cfg(test)]
+mod mobile_timeline_tests;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -169,6 +173,23 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/file/redownload", post(file_inbox::redownload))
         .route("/api/feed", get(feed::get_feed))
         .route("/api/feed/image", get(feed::image))
+        .route("/api/mobile/status", get(mobile_api::status))
+        .route("/api/mobile/login", post(mobile_api::login))
+        .route("/api/mobile/otp/request", post(mobile_api::otp_request))
+        .route("/api/mobile/otp/verify", post(mobile_api::otp_verify))
+        .route("/api/mobile/logout", post(mobile_api::logout))
+        .route("/api/mobile/trace", get(mobile_api::trace))
+        .route("/api/timeline/feed", get(timeline_api::feed))
+        .route("/api/timeline/post", post(timeline_api::create_post))
+        .route("/api/timeline/post_photo", post(timeline_api::create_photo_post))
+        .route("/api/timeline/post/{fid}", get(timeline_api::post_detail).delete(timeline_api::delete_post))
+        .route("/api/timeline/post/{fid}/comments", get(timeline_api::comments))
+        .route("/api/timeline/post/{fid}/reactions", get(timeline_api::reactions))
+        .route("/api/timeline/post/{fid}/react", post(timeline_api::react))
+        .route("/api/timeline/post/{fid}/comment", post(timeline_api::post_comment))
+        .route("/api/timeline/post/{fid}/delete", post(timeline_api::delete_post))
+        .route("/api/timeline/notifications", get(timeline_api::notifications))
+        .route("/api/timeline/image", get(timeline_api::image))
         .route("/api/group/{id}/polls", get(group_polls::polls))
         .route("/api/group/{id}/poll_non_voters",
             get(group_polls::non_voters).post(group_polls::non_voters))

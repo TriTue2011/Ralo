@@ -20,6 +20,7 @@
     <button class="rail-btn" data-tab="contacts" data-label="Danh bạ" aria-label="Danh bạ" title="Danh bạ"><span class="rail-ico"><span data-i="contact"></span></span><span class="rail-lbl" aria-hidden="true">Danh bạ</span></button>
     <button class="rail-btn" data-tab="calls" data-label="Cuộc gọi" aria-label="Cuộc gọi" title="Cuộc gọi"><span class="rail-ico"><span data-i="phone"></span></span><span class="rail-lbl" aria-hidden="true">Cuộc gọi</span><span class="dot live" id="dot-calls" hidden></span></button>
     <button class="rail-btn" data-tab="feed" data-label="Thay đổi hồ sơ" aria-label="Thay đổi hồ sơ" title="Thay đổi hồ sơ"><span class="rail-ico"><span data-i="feed"></span></span><span class="rail-lbl" aria-hidden="true">Thay đổi hồ sơ</span></button>
+    <button class="rail-btn" data-tab="timeline" data-label="Tường nhà" aria-label="Tường nhà" title="Tường nhà"><span class="rail-ico"><span data-i="timeline"></span></span><span class="rail-lbl" aria-hidden="true">Tường nhà</span><span class="dot" id="dot-timeline" hidden></span></button>
     <button class="rail-btn" data-tab="watch" data-label="Theo dõi" aria-label="Theo dõi người lạ" title="Theo dõi người lạ nhắn tin"><span class="rail-ico"><span data-i="eye"></span></span><span class="rail-lbl" aria-hidden="true">Theo dõi</span><span class="dot" id="dot-watch" hidden></span></button>
     <button class="rail-btn" data-tab="services" data-label="Dịch vụ" aria-label="Dịch vụ" title="Dịch vụ"><span class="rail-ico"><span data-i="grid"></span></span><span class="rail-lbl" aria-hidden="true">Dịch vụ</span></button>
     <button class="rail-btn" data-tab="cloud" data-label="Cloud của tôi" aria-label="Cloud của tôi" title="Cloud của tôi"><span class="rail-ico"><span data-i="cloud_folder"></span></span><span class="rail-lbl" aria-hidden="true">Cloud</span></button>
@@ -98,6 +99,7 @@
     <div class="pane" id="pane-contacts"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name" id="contacts-title">Danh sách bạn bè</div></div></header><div class="page" id="contacts-page"></div></div>
     <div class="pane" id="pane-calls"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Cuộc gọi</div><div class="head-sub" id="calls-sub"></div></div></header><div class="page" id="calls-page"></div></div>
     <div class="pane" id="pane-feed"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Thay đổi hồ sơ</div><div class="head-sub" id="feed-sub"></div></div><button class="icon-btn" id="btn-feed-refresh" type="button" aria-label="Làm mới thay đổi hồ sơ" title="Làm mới thay đổi hồ sơ"><span data-i="refresh"></span></button></header><div class="page" id="feed-page"></div></div>
+    <div class="pane" id="pane-timeline"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Tường nhà</div><div class="head-sub" id="timeline-sub"></div></div><button class="icon-btn" id="btn-timeline-refresh" type="button" aria-label="Làm mới tường nhà" title="Làm mới tường nhà"><span data-i="refresh"></span></button></header><div class="page" id="timeline-page"></div></div>
     <div class="pane" id="pane-watch"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Theo dõi</div><div class="head-sub" id="watch-sub"></div></div></header><div class="page" id="watch-page"></div></div>
     <div class="pane" id="pane-services"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name" id="svc-title">Dịch vụ Ralo</div><div class="head-sub" id="svc-sub"></div></div></header><div class="page" id="svc-page"></div></div>
     <div class="pane" id="pane-cloud"><header class="head"><button class="icon-btn back" data-back aria-label="Quay lại"><span data-i="back"></span></button><div class="head-main"><div class="head-name">Cloud của tôi</div><div class="head-sub" id="cloud-sub"></div></div></header><div class="page" id="cloud-page"></div></div>
@@ -149,6 +151,7 @@
 <script src="/ui/wallpaper-art.js"></script>
 <script src="/ui/wallpaper.js"></script>
 <script src="/ui/lowlat.js" defer></script>
+<script src="/ui/timeline.js" defer></script>
 <script src="/ui/app.js" defer></script>
 </body>
 </html>

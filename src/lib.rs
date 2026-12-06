@@ -9,6 +9,7 @@ mod storage;
 mod fd_path;
 mod bounded_cache;
 mod accounts;
+pub mod mobile;
 pub mod zalo;
 #[cfg(test)]
 mod test_support;

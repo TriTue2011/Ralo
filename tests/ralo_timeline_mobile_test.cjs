@@ -1,0 +1,831 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const ROOT = path.resolve(__dirname, "..");
+const indexHtml = fs.readFileSync(path.join(ROOT, "static/zalo/index.html"), "utf8");
+const appCss = fs.readFileSync(path.join(ROOT, "static/zalo/app.css"), "utf8");
+const appJs = fs.readFileSync(path.join(ROOT, "static/zalo/app.js"), "utf8");
+const timelineJs = fs.readFileSync(path.join(ROOT, "static/zalo/timeline.js"), "utf8");
+
+function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs = true } = {}) {
+  const byId = new Map();
+  const railButtons = [];
+  const panes = [];
+  const apiCalls = [];
+  const formCalls = [];
+  const toasts = [];
+  const confirms = [];
+  const sseSources = [];
+
+  function matchSel(el, sel) {
+    if (!el || el.nodeType !== 1) return false;
+    if (sel.startsWith("#")) return el.id === sel.slice(1);
+    if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+    return el.tagName === sel.toUpperCase();
+  }
+
+  function makeEl(id, tag = "div") {
+    const attrs = {};
+    const classes = new Set();
+    const listeners = {};
+    const children = [];
+    const el = {
+      id: id || "",
+      nodeType: tag === "#fragment" ? 11 : 1,
+      tagName: tag.toUpperCase(),
+      style: { cssText: "" },
+      dataset: {},
+      children,
+      listeners,
+      scrollTop: 0,
+      scrollHeight: 100,
+      clientHeight: 100,
+      value: "",
+      checked: false,
+      disabled: false,
+      files: [],
+      parentElement: null,
+      parentNode: null,
+      classList: {
+        add(...xs) { for (const x of xs) if (x) classes.add(x); attrs.class = Array.from(classes).join(" "); },
+        remove(...xs) { for (const x of xs) classes.delete(x); attrs.class = Array.from(classes).join(" "); },
+        toggle(x, f) {
+          if (f === undefined) { if (classes.has(x)) classes.delete(x); else classes.add(x); }
+          else if (f) classes.add(x);
+          else classes.delete(x);
+          attrs.class = Array.from(classes).join(" ");
+          return classes.has(x);
+        },
+        contains(x) { return classes.has(x); },
+        forEach(fn) { classes.forEach((c) => fn(c)); },
+      },
+      get className() { return Array.from(classes).join(" "); },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+        attrs.class = Array.from(classes).join(" ");
+      },
+      get hidden() { return "hidden" in attrs && attrs.hidden !== "false"; },
+      set hidden(v) { if (v) attrs.hidden = ""; else delete attrs.hidden; },
+      set innerHTML(v) { el._innerHTML = String(v); },
+      get innerHTML() { return el._innerHTML || ""; },
+      get textContent() {
+        return children.map((c) => (c && c.textContent != null ? c.textContent : "")).join("");
+      },
+      set textContent(v) {
+        children.length = 0;
+        children.push({ nodeType: 3, textContent: String(v) });
+      },
+      setAttribute(k, v) {
+        const s = v === true ? "" : String(v);
+        attrs[k] = s;
+        if (k === "id") { el.id = s; byId.set(s, el); }
+        if (k === "class") el.className = s;
+        if (k === "value") el.value = s;
+        if (k === "disabled") el.disabled = true;
+        if (k === "checked") el.checked = true;
+        if (k.startsWith("data-")) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          el.dataset[camel] = s;
+        }
+      },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+      removeAttribute(k) {
+        delete attrs[k];
+        if (k === "class") classes.clear();
+        if (k === "disabled") el.disabled = false;
+        if (k === "checked") el.checked = false;
+      },
+      addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+      removeEventListener(t, fn) { listeners[t] = (listeners[t] || []).filter((f) => f !== fn); },
+      dispatchEvent(e) {
+        for (const fn of [...(listeners[e.type] || [])]) fn.call(el, e);
+      },
+      click() {
+        el.dispatchEvent({ type: "click", target: el, preventDefault() {}, stopPropagation() {} });
+      },
+      append(...cs) {
+        for (const c of cs) {
+          if (c == null || c === false) continue;
+          if (c.nodeType === 11) {
+            for (const sub of c.children) {
+              sub.parentElement = el;
+              sub.parentNode = el;
+              if (sub.id) byId.set(sub.id, sub);
+              children.push(sub);
+            }
+            c.children = [];
+          } else if (c.nodeType) {
+            c.parentElement = el;
+            c.parentNode = el;
+            if (c.id) byId.set(c.id, c);
+            children.push(c);
+          } else {
+            children.push({ nodeType: 3, textContent: String(c) });
+          }
+        }
+      },
+      appendChild(c) { el.append(c); return c; },
+      prepend(...cs) {
+        for (let i = cs.length - 1; i >= 0; i--) {
+          const c = cs[i];
+          if (c == null || c === false) continue;
+          if (c.nodeType) {
+            c.parentElement = el;
+            c.parentNode = el;
+            if (c.id) byId.set(c.id, c);
+            children.unshift(c);
+          } else {
+            children.unshift({ nodeType: 3, textContent: String(c) });
+          }
+        }
+      },
+      insertBefore(c) { el.prepend(c); return c; },
+      replaceChildren(...cs) {
+        children.length = 0;
+        el.append(...cs);
+      },
+      replaceWith(next) {
+        const p = el.parentNode;
+        if (!p || !Array.isArray(p.children)) return;
+        const idx = p.children.indexOf(el);
+        if (idx >= 0) {
+          next.parentNode = p;
+          next.parentElement = p;
+          p.children[idx] = next;
+          if (next.id) byId.set(next.id, next);
+        }
+      },
+      remove() {
+        if (el.id && byId.get(el.id) === el) byId.delete(el.id);
+        if (el.parentNode && Array.isArray(el.parentNode.children)) {
+          const idx = el.parentNode.children.indexOf(el);
+          if (idx >= 0) el.parentNode.children.splice(idx, 1);
+        }
+      },
+      focus() {},
+      blur() {},
+      closest() { return null; },
+      contains(t) { return t === el || children.some((c) => c && c.contains && c.contains(t)); },
+      getBoundingClientRect() { return { left: 0, right: 100, top: 0, bottom: 30, width: 100, height: 30 }; },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (!c || c.nodeType !== 1) continue;
+            if (matchSel(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      },
+    };
+    if (id) byId.set(id, el);
+    return el;
+  }
+
+  const bodyEl = makeEl("", "body");
+  const rootEl = makeEl("", "html");
+  rootEl.append(bodyEl);
+
+  for (const id of [
+    "app", "rail", "me-btn", "dot-chats", "dot-calls", "dot-watch", "dot-timeline", "btn-cog",
+    "listcol", "q", "btn-reload", "chips", "list", "list-foot",
+    "mainpane", "pane-empty", "pane-chat", "chat-back", "chat-av", "chat-name", "chat-sub",
+    "btn-call", "btn-video", "btn-info", "btn-report", "chat-notice", "msgs", "selbar", "composer",
+    "file-in", "img-in", "btn-more", "btn-img", "btn-attach", "btn-sticker", "btn-rec",
+    "btn-thread-svc", "btn-font", "msg-in", "btn-emoji", "btn-send", "btn-like", "emoji", "stickers",
+    "pane-contacts", "contacts-title", "contacts-page",
+    "pane-calls", "calls-sub", "calls-page",
+    "pane-feed", "feed-sub", "btn-feed-refresh", "feed-page",
+    "pane-timeline", "timeline-sub", "btn-timeline-refresh", "timeline-page",
+    "pane-watch", "watch-sub", "watch-page",
+    "pane-services", "svc-sub", "svc-page",
+    "pane-cloud", "cloud-sub", "cloud-page",
+    "pane-settings", "set-page",
+    "info", "vidwin", "callcard", "qr", "qr-choose", "qr-scan",
+    "qr-slot", "qr-status", "qr-back", "qr-again", "toast",
+  ]) {
+    const el = makeEl(id);
+    if (id.startsWith("pane-")) {
+      el.classList.add("pane");
+      panes.push(el);
+    }
+    bodyEl.append(el);
+  }
+
+  const rail = byId.get("rail");
+  for (const spec of [
+    { tab: "chats", icon: "chat" },
+    { tab: "contacts", icon: "contact" },
+    { tab: "calls", icon: "phone" },
+    { tab: "feed", icon: "feed" },
+    { tab: "timeline", icon: "timeline" },
+    { tab: "watch", icon: "eye" },
+    { tab: "services", icon: "grid" },
+    { tab: "cloud", icon: "cloud_folder" },
+    { id: "btn-cog", icon: "cog" },
+  ]) {
+    const btn = spec.id ? byId.get(spec.id) : makeEl("", "button");
+    btn.classList.add("rail-btn");
+    if (spec.tab) btn.setAttribute("data-tab", spec.tab);
+    const span = makeEl("", "span");
+    span.setAttribute("data-i", spec.icon);
+    btn.append(span);
+    if (spec.tab) railButtons.push(btn);
+    rail.append(btn);
+  }
+
+  class MockFormData {
+    constructor() { this.fields = []; }
+    append(k, v, name) { this.fields.push([k, v, name]); }
+  }
+
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.handlers = {};
+      sseSources.push(this);
+    }
+    addEventListener(type, fn) {
+      (this.handlers[type] = this.handlers[type] || []).push(fn);
+    }
+    emit(type, data) {
+      const ev = { type, data: typeof data === "string" ? data : JSON.stringify(data) };
+      for (const fn of this.handlers[type] || []) fn(ev);
+    }
+    close() {}
+  }
+
+  let appHooks = null;
+  const storage = {};
+  const ctx = {
+    window: null,
+    self: null,
+    document: {
+      documentElement: rootEl,
+      body: bodyEl,
+      hidden: false,
+      activeElement: bodyEl,
+      getElementById: (id) => byId.get(id) || null,
+      createElement: (tag) => makeEl("", tag),
+      createElementNS: (_ns, tag) => makeEl("", tag),
+      createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+      querySelector(sel) {
+        if (sel === "#pane-chat .head") return makeEl("", "div");
+        if (sel === ".cinput") return makeEl("", "div");
+        if (sel === "#pane-settings .head-name") return makeEl("", "div");
+        return bodyEl.querySelector(sel);
+      },
+      querySelectorAll(sel) {
+        if (sel === ".pane") return panes;
+        if (sel === ".rail-btn[data-tab]") return railButtons;
+        if (sel === "[data-i]") return [];
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    location: { pathname: "/", hash: "", href: "http://localhost/" },
+    history: { replaceState() {} },
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+      setItem: (k, v) => { storage[k] = String(v); },
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    FormData: MockFormData,
+    EventSource: MockEventSource,
+    URL,
+    fetch: async (url, opts = {}) => {
+      const method = opts.method || "GET";
+      const body = opts.body && typeof opts.body === "string" ? JSON.parse(opts.body) : opts.body;
+      if (opts.body instanceof MockFormData) formCalls.push({ url, fields: opts.body.fields });
+      apiCalls.push({ url, method, body });
+      let data = fetchHandler ? await fetchHandler(url, method, body, opts) : undefined;
+      if (data === undefined) {
+        if (url.startsWith("/api/app/status")) data = { logged_in: true, desktop: "macos" };
+        else if (url.startsWith("/api/status")) data = { login: true, uid: "1001" };
+        else data = {};
+      }
+      return {
+        ok: !(data && data._status >= 400),
+        status: (data && data._status) || 200,
+        json: async () => data,
+      };
+    },
+    confirm: () => {
+      confirms.push("window.confirm");
+      return Boolean(confirmResult);
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+    __ZALO_TEST_HOOK__(hooks) { appHooks = hooks; },
+    ZaloSse: {
+      createSseRecovery(cfg) {
+        const es = new MockEventSource(cfg.url);
+        for (const [k, fn] of Object.entries(cfg.listeners || {})) es.addEventListener(k, fn);
+        return { start() {}, stop() {} };
+      },
+      bindResumeEvents() {},
+      catchUpThread: async () => {},
+    },
+    console, Map, Set, Date, Math, Number, String, Array, Object, JSON, Promise, Error, RegExp,
+    encodeURIComponent, decodeURIComponent,
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(timelineJs, ctx, { filename: "static/zalo/timeline.js" });
+  if (withAppJs) {
+    vm.runInContext(appJs, ctx, { filename: "static/zalo/app.js" });
+    if (appHooks && appHooks.S) {
+      appHooks.S.uid = "1001";
+      appHooks.S.desktop = "macos";
+    }
+  }
+  return { ctx, appHooks, byId, panes, railButtons, apiCalls, formCalls, toasts, confirms, sseSources, makeEl };
+}
+
+test("HTML & CSS: giữ nguyên #pane-feed, thêm tab Tường nhà (#pane-timeline), nạp timeline.js và không dùng CSS :has()", () => {
+  // Bảo toàn tab Thay đổi hồ sơ cũ
+  assert.match(indexHtml, /data-tab="feed"[^>]*>[\s\S]*Thay đổi hồ sơ/);
+  assert.match(indexHtml, /<div class="pane" id="pane-feed">/);
+
+  // Thêm tab Tường nhà ngay sau feed
+  assert.match(
+    indexHtml,
+    /data-tab="feed"[\s\S]*?<\/button>\s*<button[^>]*data-tab="timeline"[^>]*>[\s\S]*Tường nhà[\s\S]*id="dot-timeline"/
+  );
+  assert.match(indexHtml, /<div class="pane" id="pane-timeline">[\s\S]*id="timeline-sub"[\s\S]*id="btn-timeline-refresh"[\s\S]*id="timeline-page"/);
+  assert.match(indexHtml, /<script src="\/ui\/timeline\.js" defer><\/script>\s*<script src="\/ui\/app\.js" defer><\/script>/);
+
+  // CSS wide tab & Safari 15
+  assert.match(appCss, /\.app\[data-tab="feed"\],\s*\.app\[data-tab="timeline"\]/);
+  assert.match(appCss, /\.app\[data-tab="feed"\]\s+\.listcol,\s*\.app\[data-tab="timeline"\]\s+\.listcol/);
+  assert.match(appCss, /html\[data-bp="phone"\]\s+\.app,\s*html\[data-bp="phone"\]\s+\.app\[data-tab="feed"\],\s*html\[data-bp="phone"\]\s+\.app\[data-tab="timeline"\]/);
+  assert.match(appCss, /\.tl-warn\s*\{/);
+  assert.match(appCss, /\.tl-card\s*\{/);
+  const tlCssSlice = appCss.slice(appCss.indexOf("/* ---- Tường nhà"));
+  assert.equal(/:has\(/.test(tlCssSlice), false, "CSS Tường nhà mới không được dùng :has() (không tương thích Safari 15)");
+  assert.equal(/\(\?<[=!]/.test(timelineJs), false, "timeline.js không được dùng regex lookbehind");
+  assert.equal(/\.innerHTML\s*=/.test(timelineJs), false, "timeline.js không được gán innerHTML");
+  assert.equal(/window\.(confirm|prompt)\b/.test(timelineJs), false, "timeline.js không được gọi window.confirm/prompt");
+});
+
+test("app.js tích hợp RaloTimeline: ICONS.timeline, WIDE, setTab('timeline'), SSE mobile_notification, reset khi đổi tài khoản", async () => {
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
+      return undefined;
+    },
+  });
+  const { appHooks, byId, sseSources } = vmEnv;
+  assert.ok(appHooks.ICONS.timeline.includes('class="duo"'));
+  assert.ok(appHooks.ICONS.timeline_fill.includes('class="fill"'));
+  assert.ok(appHooks.RaloTimeline, "RaloTimeline được gắn vào __ZALO_TEST_HOOK__");
+
+  appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(byId.get("app").dataset.tab, "timeline");
+  assert.equal(byId.get("pane-timeline").classList.contains("on"), true);
+  assert.ok(byId.get("timeline-page").querySelector(".tl-warn"), "vào tab timeline chưa đăng nhập phải hiện màn hình đăng nhập");
+
+  // SSE mobile_notification đẩy thẳng vào strip
+  appHooks.connectSse();
+  assert.ok(sseSources.length >= 1);
+  sseSources[0].emit("mobile_notification", {
+    type: "mobile_notification",
+    data: { id: "n1", feed_id: "99", actor_name: "Bạn A", message: "đã thích bài viết của bạn" },
+  });
+  assert.equal(appHooks.RaloTimeline.getState().notifications.length, 1);
+
+  // Đổi tài khoản qua boot() phải reset timeline state
+  appHooks.RaloTimeline.getState().riskAck = true;
+  await vmEnv.ctx.fetch("/api/status"); // smoke
+  const oldUid = appHooks.S.uid;
+  assert.equal(oldUid, "1001");
+  // Simulate boot() seeing new uid
+  const bootVm = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "2002" };
+      return {};
+    },
+  });
+  bootVm.appHooks.RaloTimeline.getState().riskAck = true;
+  await bootVm.appHooks.boot();
+  assert.equal(bootVm.appHooks.RaloTimeline.getState().riskAck, false);
+});
+
+test("Login điện thoại: cảnh báo nguyên văn, checkbox khoá nút gửi, luồng OTP, và lọc URL xác minh bảo mật https:", async () => {
+  let step = "logged_out";
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url, method, body) => {
+      if (url.startsWith("/api/mobile/status")) {
+        return step === "authed"
+          ? { logged_in: true, connected: true, uid: 1001, uid_masked: "10***01", display_name: "Tester" }
+          : { logged_in: false, connected: false };
+      }
+      if (url.startsWith("/api/mobile/login")) {
+        assert.equal(method, "POST");
+        if (body.phone === "0900000001") {
+          return {
+            status: "otp_required",
+            otp_length: 6,
+            sms_content_hint: "Soạn tin theo hướng dẫn trong ứng dụng",
+          };
+        }
+        if (body.phone === "0900000002") {
+          return { status: "secure_verification", secure_url: "javascript:alert(1)" };
+        }
+        if (body.phone === "0900000003") {
+          return { status: "secure_verification", secure_url: "https://id.zalo.me/verify?k=1" };
+        }
+        return { status: "rejected", error_message: "Sai mật khẩu" };
+      }
+      if (url.startsWith("/api/mobile/otp/request")) {
+        return { sent: true, method: body.method, delivery_message: "Đã gửi OTP qua " + body.method };
+      }
+      if (url.startsWith("/api/mobile/otp/verify")) {
+        step = "authed";
+        return { status: "authenticated", session: { uid: 1001 } };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      return undefined;
+    },
+  });
+
+  const { appHooks, byId, apiCalls } = vmEnv;
+  appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 20));
+
+  const page = byId.get("timeline-page");
+  const warn = page.querySelector(".tl-warn");
+  assert.ok(warn);
+  assert.ok(
+    warn.textContent.includes("Đăng nhập kiểu điện thoại có thể đăng xuất Zalo trên điện thoại đang dùng tài khoản này; có rủi ro bị Zalo khoá"),
+    "phải hiển thị nguyên văn cảnh báo rủi ro đăng nhập điện thoại"
+  );
+
+  // Nút đăng nhập bị khoá cho tới khi tick checkbox rủi ro
+  const submitBtn = byId.get("tl-login-submit");
+  const riskBox = byId.get("tl-risk-ack");
+  assert.equal(submitBtn.disabled, true);
+  riskBox.checked = true;
+  riskBox.dispatchEvent({ type: "change", target: riskBox });
+  assert.equal(submitBtn.disabled, false);
+
+  // Test rejected URL javascript: -> không render thẻ <a>
+  byId.get("tl-phone").value = "0900000002";
+  byId.get("tl-phone").dispatchEvent({ type: "input", target: byId.get("tl-phone") });
+  byId.get("tl-password").value = "secret-pass";
+  byId.get("tl-password").dispatchEvent({ type: "input", target: byId.get("tl-password") });
+  page.querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(byId.get("tl-secure-link"), undefined);
+  assert.ok(page.textContent.includes("không phải HTTPS"));
+
+  // Test valid https: URL -> render <a target="_blank" rel="noopener noreferrer">
+  appHooks.RaloTimeline.getState().loginStep = "password";
+  appHooks.RaloTimeline.getState().riskAck = true;
+  await appHooks.RaloTimeline.render(false);
+  byId.get("tl-phone").value = "0900000003";
+  byId.get("tl-phone").dispatchEvent({ type: "input", target: byId.get("tl-phone") });
+  byId.get("tl-password").value = "secret-pass";
+  byId.get("tl-password").dispatchEvent({ type: "input", target: byId.get("tl-password") });
+  page.querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const secLink = byId.get("tl-secure-link");
+  assert.ok(secLink);
+  assert.equal(secLink.getAttribute("href"), "https://id.zalo.me/verify?k=1");
+  assert.equal(secLink.getAttribute("target"), "_blank");
+  assert.equal(secLink.getAttribute("rel"), "noopener noreferrer");
+
+  // Test OTP flow
+  appHooks.RaloTimeline.getState().loginStep = "password";
+  appHooks.RaloTimeline.getState().riskAck = true;
+  await appHooks.RaloTimeline.render(false);
+  byId.get("tl-phone").value = "0900000001";
+  byId.get("tl-phone").dispatchEvent({ type: "input", target: byId.get("tl-phone") });
+  byId.get("tl-password").value = "secret-pass";
+  byId.get("tl-password").dispatchEvent({ type: "input", target: byId.get("tl-password") });
+  page.querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(byId.get("tl-otp-hint"));
+  assert.ok(byId.get("tl-otp-hint").textContent.includes("Soạn tin"));
+
+  const smsBtn = page.querySelectorAll("button").find((b) => b.dataset.otpMethod === "sms");
+  smsBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/mobile/otp/request") && c.body.method === "sms"));
+
+  byId.get("tl-otp-code").value = "123456";
+  byId.get("tl-otp-code").dispatchEvent({ type: "input", target: byId.get("tl-otp-code") });
+  page.querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(appHooks.RaloTimeline.getState().status.logged_in, true);
+  assert.ok(byId.get("tl-compose-privacy"));
+  assert.equal(byId.get("tl-compose-privacy").value, "only_me", "quyền riêng tư đăng bài phải mặc định là only_me");
+});
+
+test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, chống XSS, react, bình luận, xoá bài và tải thêm", async () => {
+  let feedCalls = 0;
+  let postsPage1 = [
+    {
+      fid: 101,
+      ftype: 0,
+      author_uid: 1001,
+      author_name: "Tài khoản thử <img src=x onerror=alert(1)>",
+      author_avatar_url: "https://cdn.example.com/av1.jpg",
+      created_at_ms: 1733450000000,
+      privacy: "only_me",
+      caption: "Bài chữ <script>alert(1)</script>",
+      photos: [],
+      like_count: 1,
+      comment_count: 1,
+      is_liked: false,
+    },
+    {
+      fid: 102,
+      ftype: 3,
+      author_uid: 2002,
+      author_name: "Bạn bè A",
+      author_avatar_url: "javascript:alert(1)",
+      created_at_ms: 1733451000000,
+      privacy: "friends",
+      caption: "Album ảnh",
+      photos: [
+        { url: "https://cdn.example.com/p1.jpg" },
+        { url: "https://cdn.example.com/p2.jpg" },
+        { url: "data:image/svg+xml,<svg onload=alert(1)>" },
+      ],
+      like_count: 3,
+      comment_count: 0,
+      is_liked: true,
+    },
+    {
+      fid: 103,
+      ftype: 7,
+      author_uid: 2002,
+      author_name: "Bạn bè A",
+      created_at_ms: 1733452000000,
+      caption: "Xem tin này",
+      link_preview: {
+        url: "https://example.org/news",
+        title: "Tiêu đề link",
+        desc: "Mô tả",
+        thumb: "https://cdn.example.com/thumb.jpg",
+      },
+      like_count: 0,
+      comment_count: 0,
+      is_liked: false,
+    },
+    {
+      fid: 104,
+      ftype: 17,
+      author_uid: 2002,
+      author_name: "Bạn bè A",
+      created_at_ms: 1733453000000,
+      caption: "Video clip",
+      has_video: true,
+      like_count: 0,
+      comment_count: 0,
+      is_liked: false,
+    },
+    {
+      fid: 105,
+      ftype: 0,
+      author_uid: 2002,
+      author_name: "Bạn bè A",
+      created_at_ms: 1733454000000,
+      caption: "Typofeed màu",
+      typofeed: true,
+      bg_color: -14575885, // 0xFF2196F3
+      text_color: -1,
+      like_count: 0,
+      comment_count: 0,
+      is_liked: false,
+    },
+  ];
+
+  let commentsList = [
+    { id: 1, author_uid: 2002, author_name: "Bạn bè A", text: "Bình luận <b>XSS</b>", created_at_ms: 1733450100000 },
+  ];
+
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url, method, body) => {
+      if (url.startsWith("/api/mobile/status")) {
+        return { logged_in: true, connected: true, uid: 1001, uid_masked: "10***01", display_name: "Tôi" };
+      }
+      if (url.startsWith("/api/timeline/notifications")) {
+        return { notifications: [{ id: "n1", feed_id: 101, actor_name: "Bạn bè A", message: "đã bình luận" }] };
+      }
+      if (url.startsWith("/api/timeline/feed")) {
+        feedCalls++;
+        if (url.includes("cursor=page2")) {
+          return {
+            posts: [{ fid: 106, ftype: 0, author_uid: 2002, author_name: "Bạn bè B", caption: "Trang 2", like_count: 0, comment_count: 0 }],
+            next_cursor: null,
+          };
+        }
+        return { posts: postsPage1, next_cursor: "page2" };
+      }
+      if (url.startsWith("/api/timeline/post/101/reactions")) {
+        return { users: [{ uid: 2002, display_name: "Bạn bè A" }] };
+      }
+      if (url.startsWith("/api/timeline/post/101/react")) {
+        return { ok: true, like_count: body.like ? 2 : 1 };
+      }
+      if (url.startsWith("/api/timeline/post/101/comments")) {
+        return { comments: commentsList, has_more: false };
+      }
+      if (url.startsWith("/api/timeline/post/101/comment")) {
+        commentsList = commentsList.concat([{ id: 2, author_uid: 1001, author_name: "Tôi", text: body.text, created_at_ms: 1733450200000 }]);
+        return { ok: true };
+      }
+      if (url.startsWith("/api/timeline/post/101/delete")) {
+        return { ok: true };
+      }
+      if (url.startsWith("/api/timeline/post_photo")) {
+        return { ok: true, fid: 201 };
+      }
+      if (url.startsWith("/api/timeline/post")) {
+        return { ok: true, fid: 200 };
+      }
+      if (url.startsWith("/api/mobile/logout")) {
+        return { ok: true };
+      }
+      return undefined;
+    },
+  });
+
+  const { appHooks, byId, apiCalls, formCalls } = vmEnv;
+  appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 30));
+
+  const page = byId.get("timeline-page");
+  // Kiểm tra mọi <img> đều qua proxy /api/timeline/image?url=... và có no-referrer + account=1001
+  const imgs = page.querySelectorAll("img");
+  assert.ok(imgs.length >= 4);
+  for (const img of imgs) {
+    const src = img.getAttribute("src") || "";
+    assert.ok(src.startsWith("/api/timeline/image?url="), "mọi ảnh phải qua proxy: " + src);
+    assert.ok(src.includes("account=1001"), "ảnh phải gắn ?account=1001: " + src);
+    assert.equal(img.getAttribute("referrerpolicy"), "no-referrer");
+    assert.equal(img.getAttribute("loading"), "lazy");
+  }
+
+  // Chống XSS: không chèn innerHTML, chỉ textContent
+  const cards = page.querySelectorAll(".tl-card");
+  assert.equal(cards.length, 5);
+  assert.equal(cards[0].querySelector(".tl-caption").textContent, "Bài chữ <script>alert(1)</script>");
+  assert.equal(cards[0].querySelector(".tl-author-name").textContent, "Tài khoản thử <img src=x onerror=alert(1)>");
+  assert.equal(cards[0].innerHTML || "", "");
+
+  // Typofeed ARGB -> rgba(...)
+  const typo = cards[4].querySelector(".tl-typofeed");
+  assert.ok(typo);
+  assert.match(typo.style.cssText, /background:rgba\(33, 150, 243, 1\)/);
+
+  // Chỉ bài của mình (author_uid === 1001) mới có nút Xoá
+  assert.ok(cards[0].querySelector(".tl-delete-btn"));
+  assert.equal(cards[1].querySelector(".tl-delete-btn"), null);
+
+  // Thích bài 101
+  cards[0].querySelector(".tl-react-btn").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/timeline/post/101/react") && c.body && c.body.like === true));
+
+  // Mở modal bình luận, kiểm tra người đã thích + gửi bình luận mới
+  page.querySelectorAll(".tl-card")[0].querySelector(".tl-comment-btn").click();
+  await new Promise((r) => setTimeout(r, 25));
+  const modal = byId.get("tl-modal");
+  assert.ok(modal);
+  assert.ok(byId.get("tl-modal-likers").textContent.includes("Bạn bè A"));
+  assert.ok(byId.get("tl-modal-comments").textContent.includes("Bình luận <b>XSS</b>"));
+  byId.get("tl-comment-in").value = "Bình luận mới";
+  byId.get("tl-comment-in").dispatchEvent({ type: "input", target: byId.get("tl-comment-in") });
+  modal.querySelector(".tl-comment-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/timeline/post/101/comment?") && c.body && c.body.text === "Bình luận mới"));
+  assert.ok(byId.get("tl-modal-comments").textContent.includes("Bình luận mới"));
+  byId.get("tl-modal-close").click();
+  assert.equal(byId.get("tl-modal"), undefined);
+
+  // Đăng bài chữ mặc định only_me
+  byId.get("tl-compose-text").value = "Bài mới";
+  byId.get("tl-compose-text").dispatchEvent({ type: "input", target: byId.get("tl-compose-text") });
+  page.querySelector(".tl-composer").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/timeline/post?") && c.body && c.body.text === "Bài mới" && c.body.privacy === "only_me"));
+
+  // Đăng bài kèm ảnh -> FormData tới /api/timeline/post_photo
+  const fileIn = byId.get("tl-compose-file");
+  fileIn.files = [{ name: "anh.jpg", type: "image/jpeg" }];
+  fileIn.dispatchEvent({ type: "change", target: fileIn });
+  byId.get("tl-compose-text").value = "Ảnh mới";
+  byId.get("tl-compose-text").dispatchEvent({ type: "input", target: byId.get("tl-compose-text") });
+  page.querySelector(".tl-composer").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(formCalls.some((c) => c.url.includes("/api/timeline/post_photo") && c.fields.some(([k, v]) => k === "privacy" && v === "only_me")));
+
+  // Tải thêm (cursor=page2)
+  byId.get("tl-load-more").click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(page.querySelectorAll(".tl-card").length, 6);
+  assert.ok(feedCalls >= 2);
+
+  // Xoá bài viết của mình (qua uiConfirm)
+  page.querySelectorAll(".tl-card")[0].querySelector(".tl-delete-btn").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(byId.get("ui-modal-dlg"), "phải mở hộp thoại xác nhận uiConfirm khi xoá bài");
+  byId.get("ui-modal-dlg").querySelector(".primary").click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/timeline/post/101/delete")));
+  assert.equal(page.querySelectorAll(".tl-card").length, 5);
+
+  // SSE mobile_notification đẩy thông báo trực tiếp
+  appHooks.RaloTimeline.onSseNotification({
+    type: "mobile_notification",
+    data: { id: "n2", feed_id: 102, actor_name: "Bạn C", message: "vừa thích ảnh của bạn" },
+  });
+  assert.ok(byId.get("tl-notif-strip").textContent.includes("Bạn C"));
+
+  // Đăng xuất điện thoại (qua uiConfirm)
+  byId.get("tl-logout-btn").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(byId.get("ui-modal-dlg"), "phải mở hộp thoại xác nhận uiConfirm khi đăng xuất điện thoại");
+  byId.get("ui-modal-dlg").querySelector(".primary").click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/mobile/logout")));
+  assert.equal(appHooks.RaloTimeline.getState().status.logged_in, false);
+});
+
+test("Helpers & edges: argbToCss, safeExternalHttpsUrl, rejected login, notification click & tải thêm bình luận", async () => {
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
+      if (url.startsWith("/api/mobile/login")) return { status: "rejected", error_message: "Tài khoản bị từ chối thử nghiệm" };
+      if (url.startsWith("/api/timeline/post/303/reactions")) return { users: [] };
+      if (url.startsWith("/api/timeline/post/303/comments")) {
+        if (url.includes("cursor=c2")) return { comments: [{ id: 2, author_name: "C2", text: "Cũ hơn" }], has_more: false };
+        return { comments: [{ id: 1, author_name: "C1", text: "Mới nhất" }], next_cursor: "c2", has_more: true };
+      }
+      return undefined;
+    },
+  });
+  const tl = vmEnv.appHooks.RaloTimeline;
+  assert.equal(tl.argbToCss(-1), "");
+  assert.equal(tl.argbToCss(0), "");
+  assert.equal(tl.argbToCss("#ff3366"), "#ff3366");
+  assert.equal(tl.argbToCss(-16777216), "rgba(0, 0, 0, 1)");
+  assert.equal(tl.safeExternalHttpsUrl("http://insecure.example/a"), "");
+  assert.equal(tl.safeExternalHttpsUrl("javascript:alert(1)"), "");
+  assert.equal(tl.safeExternalHttpsUrl("https://id.zalo.me/ok"), "https://id.zalo.me/ok");
+
+  vmEnv.appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 20));
+  const riskBox = vmEnv.byId.get("tl-risk-ack");
+  riskBox.checked = true;
+  riskBox.dispatchEvent({ type: "change", target: riskBox });
+  vmEnv.byId.get("tl-phone").value = "0900000099";
+  vmEnv.byId.get("tl-phone").dispatchEvent({ type: "input", target: vmEnv.byId.get("tl-phone") });
+  vmEnv.byId.get("tl-password").value = "pw";
+  vmEnv.byId.get("tl-password").dispatchEvent({ type: "input", target: vmEnv.byId.get("tl-password") });
+  vmEnv.byId.get("timeline-page").querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(vmEnv.byId.get("tl-login-err"));
+  assert.ok(vmEnv.byId.get("tl-login-err").textContent.includes("Tài khoản bị từ chối thử nghiệm"));
+
+  // Bấm vào thông báo trực tiếp mở modal chi tiết và tải thêm bình luận
+  tl.getState().status = { logged_in: true, connected: true, uid: 1001, display_name: "Tester" };
+  tl.getState().statusLoaded = true;
+  tl.getState().feedLoaded = true;
+  await tl.render(false);
+  tl.onSseNotification({ id: "n303", feed_id: 303, actor_name: "Bạn D", message: "đã bình luận" });
+  const notifBtn = vmEnv.byId.get("tl-notif-strip").querySelector(".tl-notif-item");
+  assert.ok(notifBtn);
+  notifBtn.click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(vmEnv.byId.get("tl-modal"));
+  assert.ok(vmEnv.byId.get("tl-modal-comments").textContent.includes("Mới nhất"));
+  vmEnv.byId.get("tl-comments-more").click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(vmEnv.byId.get("tl-modal-comments").textContent.includes("Cũ hơn"));
+});
