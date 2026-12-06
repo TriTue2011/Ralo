@@ -194,3 +194,42 @@ async fn fresh_install_qr_attach_updates_mobile_sse_routing_uid() {
     assert_eq!(ev["account"], "111111");
     assert_eq!(ev["data"]["id"], 77);
 }
+
+#[tokio::test]
+async fn mobile_only_status_exposes_account_uid_and_sse_events_accepts_routing_uid() {
+    let root = Fixture::new();
+    let store = MobileSessionStore::new(&root.0);
+    store
+        .save(&MobileStateFile {
+            device: None,
+            session: Some(sample_mobile_session(1001)),
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (code, _, st) = send(&app, "GET", "/api/mobile/status", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(st["logged_in"], true);
+    assert_eq!(st["uid"], 1001_i64);
+    assert_eq!(st["account_uid"], "1001");
+
+    use tower::ServiceExt as _;
+    let sse_ok = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/events?account=1001")
+                .header(axum::http::header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_ok.status().as_u16(), 200);
+
+    let (code_404, _, body_404) = send(&app, "GET", "/api/events?account=2002", &cookie, "").await;
+    assert_eq!((code_404, body_404), (404, json!({"error": "khong_ro_tai_khoan"})));
+}

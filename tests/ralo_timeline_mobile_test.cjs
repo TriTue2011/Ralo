@@ -257,16 +257,20 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
     constructor(url) {
       this.url = url;
       this.handlers = {};
+      this.closed = false;
+      this.stopped = false;
+      this.started = false;
       sseSources.push(this);
     }
     addEventListener(type, fn) {
       (this.handlers[type] = this.handlers[type] || []).push(fn);
     }
     emit(type, data) {
+      if (this.closed || this.stopped) return;
       const ev = { type, data: typeof data === "string" ? data : JSON.stringify(data) };
       for (const fn of this.handlers[type] || []) fn(ev);
     }
-    close() {}
+    close() { this.closed = true; }
   }
 
   let appHooks = null;
@@ -345,7 +349,10 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
         for (const [k, fn] of Object.entries(cfg.listeners || {})) es.addEventListener(k, fn);
         es.triggerOpen = (reconnected = false) => { if (typeof cfg.onOpen === "function") cfg.onOpen(reconnected); };
         es.triggerRecover = () => { if (typeof cfg.onRecover === "function") cfg.onRecover(); };
-        return { start() {}, stop() {} };
+        return {
+          start() { es.started = true; },
+          stop() { es.stopped = true; es.close(); },
+        };
       },
       bindResumeEvents() {},
       catchUpThread: async () => {},
@@ -1037,4 +1044,152 @@ test("SSE onOpen/onRecover chỉ bỏ qua loadConversations khi biết chắc kh
     2,
     "khi S.status.login === true, phải gọi /api/conversations ở onOpen(false) và onRecover()"
   );
+});
+
+test("Finding 5: Cô lập SSE theo tài khoản khi chỉ đăng nhập điện thoại (mobile-only UID 1001)", async () => {
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/mobile/status")) {
+        return { logged_in: true, connected: true, uid: 1001, display_name: "Mobile 1001" };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      return undefined;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(vmEnv.sseSources.length, 1);
+  assert.equal(vmEnv.sseSources[0].url, "/api/events?account=1001");
+  assert.equal(vmEnv.sseSources.some((s) => s.url === "/api/events"), false, "không được mở bare /api/events");
+
+  // Bỏ qua thông báo của tài khoản khác (2002)
+  vmEnv.sseSources[0].emit("mobile_notification", {
+    type: "mobile_notification",
+    account: "2002",
+    data: { id: "n-other", feed_id: 201, actor_name: "Người lạ 2002", message: "nhầm tài khoản" },
+  });
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().notifications.length, 0);
+
+  // Chấp nhận thông báo đúng tài khoản (1001)
+  vmEnv.sseSources[0].emit("mobile_notification", {
+    type: "mobile_notification",
+    account: "1001",
+    data: { id: "n-mine", feed_id: 101, actor_name: "Bạn 1001", message: "đã thích bài" },
+  });
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().notifications.length, 1);
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().notifications[0].id, "n-mine");
+
+  // Guard trực tiếp trong RaloTimeline.onSseNotification cũng lọc chéo tài khoản
+  vmEnv.appHooks.RaloTimeline.onSseNotification({
+    account: "2002",
+    data: { id: "n-direct-other", feed_id: 202, actor_name: "Sai", message: "chặn" },
+  });
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().notifications.length, 1);
+});
+
+test("Finding 5: Ưu tiên account_uid định tuyến Ralo khi account_uid khác uid gốc", async () => {
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/mobile/status")) {
+        return { logged_in: true, connected: true, account_uid: "ralo-acc-1", uid: 1001, display_name: "Acc 1" };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      return undefined;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(vmEnv.sseSources.length, 1);
+  assert.equal(vmEnv.sseSources[0].url, "/api/events?account=ralo-acc-1");
+  assert.equal(vmEnv.appHooks.S.mobileAccountUid, "ralo-acc-1");
+
+  vmEnv.sseSources[0].emit("mobile_notification", {
+    account: "ralo-acc-2",
+    data: { id: "n-acc2", feed_id: 1, actor_name: "Acc 2", message: "sai account_uid" },
+  });
+  vmEnv.sseSources[0].emit("mobile_notification", {
+    account: "2002",
+    data: { id: "n-2002", feed_id: 2, actor_name: "Uid 2002", message: "sai uid" },
+  });
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().notifications.length, 0);
+
+  vmEnv.sseSources[0].emit("mobile_notification", {
+    account: "ralo-acc-1",
+    data: { id: "n-acc1", feed_id: 3, actor_name: "Acc 1", message: "đúng account_uid" },
+  });
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().notifications.length, 1);
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().notifications[0].id, "n-acc1");
+});
+
+test("Finding 5: Bấm #qr-open-timeline khi chưa đăng nhập không mở bare /api/events; mở ?account=1001 sau login và đóng khi logout", async () => {
+  let mobileAuthed = false;
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/mobile/status")) {
+        return mobileAuthed
+          ? { logged_in: true, connected: true, uid: 1001, display_name: "Tester 1001" }
+          : { logged_in: false, connected: false };
+      }
+      if (url.startsWith("/api/mobile/login")) {
+        return { status: "otp_required", otp_length: 6, sms_content_hint: "OTP" };
+      }
+      if (url.startsWith("/api/mobile/otp/verify")) {
+        mobileAuthed = true;
+        return { status: "authenticated", session: { uid: 1001 } };
+      }
+      if (url.startsWith("/api/mobile/logout")) {
+        mobileAuthed = false;
+        return { ok: true };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      return undefined;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(vmEnv.byId.get("qr").hidden, false);
+  assert.equal(vmEnv.sseSources.length, 0, "khi chưa đăng nhập cả web lẫn mobile, không được mở SSE");
+
+  // Bấm #qr-open-timeline khi chưa đăng nhập mobile -> KHÔNG được mở bare /api/events
+  vmEnv.byId.get("qr-choose").querySelector("#qr-open-timeline").click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(vmEnv.appHooks.S.tab, "timeline");
+  assert.equal(vmEnv.sseSources.length, 0, "vào Tường nhà khi chưa đăng nhập không được mở bare /api/events");
+
+  // Đăng nhập mobile qua OTP
+  const riskBox = vmEnv.byId.get("tl-risk-ack");
+  riskBox.checked = true;
+  riskBox.dispatchEvent({ type: "change", target: riskBox });
+  vmEnv.byId.get("tl-phone").value = "0900001001";
+  vmEnv.byId.get("tl-phone").dispatchEvent({ type: "input", target: vmEnv.byId.get("tl-phone") });
+  vmEnv.byId.get("tl-password").value = "pw";
+  vmEnv.byId.get("tl-password").dispatchEvent({ type: "input", target: vmEnv.byId.get("tl-password") });
+  vmEnv.byId.get("timeline-page").querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+
+  vmEnv.byId.get("tl-otp-code").value = "123456";
+  vmEnv.byId.get("tl-otp-code").dispatchEvent({ type: "input", target: vmEnv.byId.get("tl-otp-code") });
+  vmEnv.byId.get("timeline-page").querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 35));
+
+  assert.equal(vmEnv.sseSources.length, 1, "sau khi đăng nhập mobile phải mở SSE theo uid");
+  assert.equal(vmEnv.sseSources[0].url, "/api/events?account=1001");
+  assert.equal(vmEnv.sseSources[0].closed, false);
+
+  // Đăng xuất mobile -> phải dừng và đóng EventSource
+  vmEnv.byId.get("tl-logout-btn").click();
+  await new Promise((r) => setTimeout(r, 15));
+  vmEnv.byId.get("ui-modal-dlg").querySelector(".primary").click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().status.logged_in, false);
+  assert.equal(vmEnv.sseSources[0].stopped, true, "đăng xuất mobile phải gọi sseRecovery.stop()");
+  assert.equal(vmEnv.sseSources[0].closed, true, "đăng xuất mobile phải đóng EventSource");
+  assert.equal(vmEnv.appHooks.S.mobileAccountUid, "");
 });

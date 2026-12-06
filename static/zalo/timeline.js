@@ -15,6 +15,7 @@ var ctx = {
   uiConfirm: null,
   toast: function () {},
   S: { uid: "" },
+  onMobileStatus: null,
 };
 
 function defaultH(tag, props) {
@@ -298,6 +299,7 @@ async function fetchStatus(force) {
       return;
     }
     state.status = res;
+    if (typeof ctx.onMobileStatus === "function") ctx.onMobileStatus(res);
     if (res.logged_in) {
       state.loginStep = "password";
       state.loginErr = "";
@@ -532,6 +534,7 @@ async function doMobileLogout() {
     state.riskAck = keepRisk;
     state.status = { logged_in: false, connected: false };
     state.statusLoaded = true;
+    if (typeof ctx.onMobileStatus === "function") ctx.onMobileStatus(state.status);
     closePostModal();
     showToast("Đã đăng xuất phiên điện thoại");
     updateSubHeader();
@@ -1468,6 +1471,15 @@ function refresh() {
 function onSseNotification(payload) {
   var notif = (payload && payload.data && typeof payload.data === "object") ? payload.data : payload;
   if (!notif || typeof notif !== "object") return;
+  var evAcct = (payload && payload.account != null)
+    ? String(payload.account).trim()
+    : ((notif && notif.account != null) ? String(notif.account).trim() : "");
+  var expectedAcct = String(
+    (ctx.S && (ctx.S.uid || ctx.S.mobileAccountUid))
+    || (state.status && (state.status.account_uid || (state.status.uid != null ? state.status.uid : "")))
+    || ""
+  ).trim();
+  if (evAcct && expectedAcct && evAcct !== expectedAcct) return;
   var nid = notif.id != null ? String(notif.id) : "";
   if (nid) {
     state.notifications = state.notifications.filter(function (x) { return String(x && x.id) !== nid; });

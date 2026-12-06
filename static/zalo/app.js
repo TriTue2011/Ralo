@@ -230,7 +230,7 @@ const MAX_VOICE_REC_MS = 10 * 60 * 1000;      // ghi âm tin thoại tự dừng
 // ---- trạng thái ----------------------------------------------------------
 const emptyPhoneLookup = () => ({ phone: "", resultPhone: "", loading: false, error: "", retryAfter: 0, notFound: false, profile: null, raw: null, expanded: false, reqSent: false, reqBusy: false, showRaw: false, seq: 0 });
 const S = {
-  tab: "chats", status: null, uid: "", q: "",
+  tab: "chats", status: null, uid: "", mobileAccountUid: "", q: "",
   friends: [], groups: [], contactsErr: "", contactsMeta: null,
   conv: {}, convReady: false, sse: false, sseSeen: 0,
   filter: { chats: "all", contacts: "friends", calls: "all" }, kind: "all", cmenu: "friends", csort: "az", cfilter: "all",
@@ -380,7 +380,7 @@ function uiPrompt(msg, defVal = "") {
   return showUiModal(msg, { prompt: true, defVal });
 }
 if (typeof window !== "undefined" && window.RaloTimeline && typeof window.RaloTimeline.init === "function") {
-  window.RaloTimeline.init({ api, apiForm, withAcct, h, uiConfirm, toast, S });
+  window.RaloTimeline.init({ api, apiForm, withAcct, h, uiConfirm, toast, S, onMobileStatus });
 }
 async function copyText(text, what) {
   try { await navigator.clipboard.writeText(text); toast("Đã sao chép " + (what || "")); }
@@ -590,7 +590,7 @@ function setTab(tab) {
   if (tab === "settings") renderSettings();
   if (tab === "feed") renderFeed();
   if (tab === "timeline" && typeof window !== "undefined" && window.RaloTimeline) {
-    if (typeof window.RaloTimeline.init === "function") window.RaloTimeline.init({ api, apiForm, withAcct, h, uiConfirm, toast, S });
+    if (typeof window.RaloTimeline.init === "function") window.RaloTimeline.init({ api, apiForm, withAcct, h, uiConfirm, toast, S, onMobileStatus });
     if (typeof window.RaloTimeline.render === "function") window.RaloTimeline.render();
   }
   if (tab === "watch") renderWatch();
@@ -13405,18 +13405,48 @@ function applyReactionEvent(raw) {
   if (typeof refreshReactionSheet === "function") refreshReactionSheet();
   return true;
 }
+function mobileRouteUidOf(mobSt) {
+  if (!mobSt || mobSt.error || !mobSt.logged_in) return "";
+  if (mobSt.account_uid != null && String(mobSt.account_uid).trim()) return String(mobSt.account_uid).trim();
+  if (mobSt.uid != null && String(mobSt.uid).trim()) return String(mobSt.uid).trim();
+  return "";
+}
+function sseAccountUid() {
+  return String(S.uid || S.mobileAccountUid || "").trim();
+}
+function onMobileStatus(mobSt) {
+  const nextUid = mobileRouteUidOf(mobSt);
+  S.mobileAccountUid = nextUid;
+  const acct = sseAccountUid();
+  if (acct) {
+    if (!sseRecovery || sseUid !== acct) {
+      if (sseRecovery) { sseRecovery.stop(); sseRecovery = null; }
+      connectSse();
+    }
+  } else if (!S.uid && sseRecovery && S.status && !S.status.login) {
+    sseRecovery.stop();
+    sseRecovery = null;
+    sseUid = "";
+  }
+}
 // P3-7: ngủ/khóa máy — SSE tự nối lại qua ZaloSse.createSseRecovery (onRecover
 // catch-up tin nhắn/cuộc gọi); không đổi logic reconnect. Cuộc gọi video đang
 // diễn ra có thể mất hình tạm thời khi máy ngủ, webui tự nối lại khi mở máy.
 function connectSse() {
-  if (!window.ZaloSse || !window.EventSource || sseRecovery) return;
-  sseUid = String(S.uid || "");
+  if (!window.ZaloSse || !window.EventSource) return;
+  const acct = sseAccountUid();
+  if (sseRecovery) {
+    if (sseUid === acct) return;
+    sseRecovery.stop();
+    sseRecovery = null;
+  }
+  sseUid = acct;
   sseRecovery = window.ZaloSse.createSseRecovery({
     EventSource: window.EventSource,
     // Thiếu ?account= thì server trả về sự kiện của MỌI tài khoản đã đăng nhập (xem events.rs, test multi_tests.rs) — không phải lỗi
     // server, là thiết kế cho chỗ khác cần nhìn tất cả; web chỉ đang xem MỘT tài khoản (S.uid) nên phải khoá đúng tài khoản đó, nếu
     // không tin nhắn/cuộc gọi của tài khoản phụ sẽ lẫn vào danh sách của tài khoản đang mở (chủ máy báo 25/11 sáng).
-    url: "/api/events" + (S.uid ? "?account=" + encodeURIComponent(S.uid) : ""),
+    url: "/api/events" + (acct ? "?account=" + encodeURIComponent(acct) : ""),
     isVisible: () => !document.hidden,
     onSeen: (at) => { S.sseSeen = at; },
     onOpen: (reconnected) => { S.sse = true; if (typeof patchListFootStatus === "function") patchListFootStatus(); else if (S.tab === "chats") renderList(); if (!reconnected && (!S.status || S.status.login)) loadConversations(); },
@@ -13525,7 +13555,18 @@ function connectSse() {
         } catch (x) { /* bỏ sự kiện hỏng */ }
       },
       message: (e) => { try { onMessageEvent(JSON.parse(e.data)); } catch (x) { /* bỏ sự kiện hỏng */ } },
-      mobile_notification: (e) => { try { const d = e && e.data ? JSON.parse(e.data) : null; if (d && typeof window !== "undefined" && window.RaloTimeline && typeof window.RaloTimeline.onSseNotification === "function") window.RaloTimeline.onSseNotification(d); } catch (x) { /* bỏ sự kiện hỏng */ } },
+      mobile_notification: (e) => {
+        try {
+          const d = e && e.data ? JSON.parse(e.data) : null;
+          if (!d) return;
+          const expectedAcct = sseAccountUid();
+          const evAcct = d && d.account != null ? String(d.account).trim() : "";
+          if (evAcct && expectedAcct && evAcct !== expectedAcct) return;
+          if (typeof window !== "undefined" && window.RaloTimeline && typeof window.RaloTimeline.onSseNotification === "function") {
+            window.RaloTimeline.onSseNotification(d);
+          }
+        } catch (x) { /* bỏ sự kiện hỏng */ }
+      },
     },
   });
   sseRecovery.start();
@@ -13614,13 +13655,20 @@ async function loadQrSwitch() {
       toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400);
     } }, accName(a))));
 }
-function openTimelineFromQr() {
+function openTimelineFromQr(mobSt) {
+  if (mobSt && typeof mobSt === "object" && Object.prototype.hasOwnProperty.call(mobSt, "logged_in")) {
+    S.mobileAccountUid = mobileRouteUidOf(mobSt);
+  }
   S.qrGen = (S.qrGen || 0) + 1;
   clearInterval(S.qrT); S.qrT = null; S.qrClient = null;
   if ($("qr")) $("qr").hidden = true;
   syncAppearance();
   setTab("timeline");
-  if (!sseRecovery) connectSse();
+  const acct = sseAccountUid();
+  if (acct && (!sseRecovery || sseUid !== acct)) {
+    if (sseRecovery) { sseRecovery.stop(); sseRecovery = null; }
+    connectSse();
+  }
 }
 function startQr(client) {
   $("qr").hidden = false; $("qr-again").hidden = true;
@@ -13628,7 +13676,7 @@ function startQr(client) {
     const choose = $("qr-choose");
     if (choose) {
       const btn = h("button", { class: "btn sm", id: "qr-open-timeline", type: "button" }, "Vào Tường nhà (đăng nhập điện thoại)");
-      btn.addEventListener("click", openTimelineFromQr);
+      btn.addEventListener("click", () => openTimelineFromQr());
       choose.append(h("div", { id: "qr-timeline-box", style: "margin-top:12px" }, btn));
     }
   }
@@ -13666,7 +13714,7 @@ function startQr(client) {
 }
 function qrBack() { S.qrGen = (S.qrGen || 0) + 1; clearInterval(S.qrT); S.qrT = null; S.qrClient = null; startQr(); }
 for (const b of document.querySelectorAll("#qr [data-client]")) b.addEventListener("click", () => startQr(b.dataset.client));
-if ($("qr-open-timeline")) $("qr-open-timeline").addEventListener("click", openTimelineFromQr);
+if ($("qr-open-timeline")) $("qr-open-timeline").addEventListener("click", () => openTimelineFromQr());
 
 // ---- khởi động ------------------------------------------------------------------------------------------------------------------------------------
 let booted = false;
@@ -13697,12 +13745,12 @@ async function boot() {
   S.status = st;
   syncSessionUi(st);
   const uid = String(st.uid || "");
-  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); if (typeof window !== "undefined" && window.RaloTimeline && typeof window.RaloTimeline.reset === "function") window.RaloTimeline.reset(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; S.mutes = new Map(); mutesAt = 0; mutesInflight = null; S.phoneLookup = emptyPhoneLookup(); if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
+  if (S.uid !== uid) { S.mobileAccountUid = ""; S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); if (typeof window !== "undefined" && window.RaloTimeline && typeof window.RaloTimeline.reset === "function") window.RaloTimeline.reset(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; S.mutes = new Map(); mutesAt = 0; mutesInflight = null; S.phoneLookup = emptyPhoneLookup(); if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
   S.uid = uid; if (st.send2me_id) S.send2meId = String(st.send2me_id); $("me-btn").replaceChildren(avatar(S.me));
   if (!st.login) {
     const mobSt = await api("/api/mobile/status").catch(() => null);
     if (mobSt && !mobSt.error && mobSt.logged_in) {
-      openTimelineFromQr();
+      openTimelineFromQr(mobSt);
       return;
     }
     return startQr();
@@ -13714,7 +13762,7 @@ async function boot() {
   await Promise.all([loadContacts(false), loadCalls(), loadConversations(), typeof loadMutes === "function" ? loadMutes(true) : Promise.resolve()]);
   const m = /^#\/(user|group)\/(.+)$/.exec(location.hash);
   if (m) { const id = decodeURIComponent(m[2]), r = rowOf(m[1], id) || (S.conv[m[1] + "|" + id] ? convRow(S.conv[m[1] + "|" + id]) : null); if (r) openThread(r); }
-  if (S.status && S.status.login && (!sseRecovery || sseUid !== S.uid)) {
+  if (S.status && S.status.login && (!sseRecovery || sseUid !== sseAccountUid())) {
     if (sseRecovery) { sseRecovery.stop(); sseRecovery = null; }
     connectSse();
   }

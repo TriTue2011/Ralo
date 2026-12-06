@@ -13,10 +13,7 @@ pub mod x25519;
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -38,12 +35,20 @@ use crate::mobile::{
 
 const MAX_NOTIFICATIONS: usize = 256;
 
+#[derive(Debug, Clone)]
+pub struct SocketCommandResponse {
+    pub session_gen: u64,
+    pub zcid: String,
+    pub value: Value,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MobileStatus {
     pub logged_in: bool,
     pub connected: bool,
     pub uid: Option<i64>,
     pub uid_masked: Option<String>,
+    pub account_uid: Option<String>,
     pub display_name: String,
     pub avatar_url: String,
     pub expired_code: Option<i32>,
@@ -55,30 +60,44 @@ pub struct MobileStatus {
     pub last_error: Option<String>,
 }
 
-struct NotificationQueue {
+#[derive(Clone)]
+struct ActiveSocket {
     session_gen: u64,
-    items: VecDeque<Value>,
+    zcid: String,
+    sock: Arc<MobileSocket>,
+}
+
+struct RuntimeCore {
+    session_gen: u64,
+    file: MobileStateFile,
+    pending_challenge: Option<PendingLoginChallenge>,
+    notifications: VecDeque<Value>,
+    reconnect_stopped: bool,
+    connected: bool,
+    last_error: Option<String>,
+    account_uid_hint: Option<String>,
+}
+
+impl RuntimeCore {
+    fn routing_uid(&self) -> Option<String> {
+        self.account_uid_hint
+            .clone()
+            .or_else(|| self.file.session.as_ref().map(|s| s.uid.to_string()))
+    }
 }
 
 struct MobileRuntimeInner {
     store: MobileSessionStore,
     proxy_path: PathBuf,
     events: Arc<crate::events::EventHub>,
-    account_uid_hint: Mutex<Option<String>>,
-    session_gen: AtomicU64,
     store_lock: tokio::sync::Mutex<()>,
-    state: Mutex<MobileStateFile>,
-    pending_challenge: Mutex<Option<PendingLoginChallenge>>,
+    core: Mutex<RuntimeCore>,
     trace: Arc<MobileTrace>,
-    notifications: Mutex<NotificationQueue>,
-    socket: tokio::sync::Mutex<Option<(u64, Arc<MobileSocket>)>>,
-    connected_flag: AtomicBool,
+    socket: tokio::sync::Mutex<Option<ActiveSocket>>,
     connect_lock: tokio::sync::Mutex<()>,
     push_task: Mutex<Option<JoinHandle<()>>>,
     reconnect_task: Mutex<Option<JoinHandle<()>>>,
     reconnect_supervisor: Mutex<ReconnectSupervisor>,
-    reconnect_stopped: AtomicBool,
-    last_error: Mutex<Option<String>>,
 }
 
 impl Drop for MobileRuntimeInner {
@@ -105,8 +124,8 @@ impl MobileRuntime {
         account_uid_hint: Option<String>,
     ) -> Self {
         let store = MobileSessionStore::new(&dir);
-        let state = store.load().unwrap_or_default();
-        let initial_gen = if state.session.is_some() { 1 } else { 0 };
+        let file = store.load().unwrap_or_default();
+        let initial_gen = if file.session.is_some() { 1 } else { 0 };
         let normalized_hint = account_uid_hint
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
@@ -115,31 +134,46 @@ impl MobileRuntime {
                 store,
                 proxy_path,
                 events,
-                account_uid_hint: Mutex::new(normalized_hint),
-                session_gen: AtomicU64::new(initial_gen),
                 store_lock: tokio::sync::Mutex::new(()),
-                state: Mutex::new(state),
-                pending_challenge: Mutex::new(None),
-                trace: Arc::new(MobileTrace::new()),
-                notifications: Mutex::new(NotificationQueue {
+                core: Mutex::new(RuntimeCore {
                     session_gen: initial_gen,
-                    items: VecDeque::with_capacity(MAX_NOTIFICATIONS),
+                    file,
+                    pending_challenge: None,
+                    notifications: VecDeque::with_capacity(MAX_NOTIFICATIONS),
+                    reconnect_stopped: false,
+                    connected: false,
+                    last_error: None,
+                    account_uid_hint: normalized_hint,
                 }),
+                trace: Arc::new(MobileTrace::new()),
                 socket: tokio::sync::Mutex::new(None),
-                connected_flag: AtomicBool::new(false),
                 connect_lock: tokio::sync::Mutex::new(()),
                 push_task: Mutex::new(None),
                 reconnect_task: Mutex::new(None),
                 reconnect_supervisor: Mutex::new(ReconnectSupervisor::new()),
-                reconnect_stopped: AtomicBool::new(false),
-                last_error: Mutex::new(None),
             }),
         }
     }
 
     pub fn set_account_uid_hint(&self, uid: Option<String>) {
         let cleaned = uid.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        *self.inner.account_uid_hint.lock().unwrap() = cleaned;
+        self.inner.core.lock().unwrap().account_uid_hint = cleaned;
+    }
+
+    pub fn routing_uid(&self) -> Option<String> {
+        self.inner.core.lock().unwrap().routing_uid()
+    }
+
+    pub fn session_with_gen(&self) -> Option<(u64, MobileSession)> {
+        let core = self.inner.core.lock().unwrap();
+        core.file
+            .session
+            .as_ref()
+            .map(|s| (core.session_gen, s.clone()))
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.inner.core.lock().unwrap().session_gen
     }
 
     pub fn start_background(&self) {
@@ -147,12 +181,10 @@ impl MobileRuntime {
     }
 
     pub fn status(&self) -> MobileStatus {
-        let state = self.inner.state.lock().unwrap();
-        let pending_otp = self
-            .inner
+        let core = self.inner.core.lock().unwrap();
+        let account_uid = core.routing_uid();
+        let pending_otp = core
             .pending_challenge
-            .lock()
-            .unwrap()
             .as_ref()
             .is_some_and(|c| !c.is_expired((crate::auth::now() * 1000.0) as i64));
         let reconnect_tripped = self
@@ -161,21 +193,23 @@ impl MobileRuntime {
             .lock()
             .unwrap()
             .is_tripped();
-        let last_error = self.inner.last_error.lock().unwrap().clone();
-        let connected = self.inner.connected_flag.load(Ordering::Acquire);
+        let last_error = core.last_error.clone();
+        let connected = core.connected;
+        let device_ready = core.file.device.is_some();
 
-        if let Some(ref s) = state.session {
+        if let Some(ref s) = core.file.session {
             MobileStatus {
                 logged_in: true,
                 connected,
                 uid: Some(s.uid),
                 uid_masked: Some(mask_id(s.uid)),
+                account_uid,
                 display_name: s.display_name.clone(),
                 avatar_url: s.avatar_url.clone(),
                 expired_code: s.expired_code,
                 expired_reason: s.expired_reason.clone(),
                 has_key_set: s.has_valid_key_set(),
-                device_ready: state.device.is_some(),
+                device_ready,
                 pending_otp,
                 reconnect_tripped,
                 last_error,
@@ -186,12 +220,13 @@ impl MobileRuntime {
                 connected,
                 uid: None,
                 uid_masked: None,
+                account_uid,
                 display_name: String::new(),
                 avatar_url: String::new(),
                 expired_code: None,
                 expired_reason: None,
                 has_key_set: false,
-                device_ready: state.device.is_some(),
+                device_ready,
                 pending_otp,
                 reconnect_tripped,
                 last_error,
@@ -200,7 +235,7 @@ impl MobileRuntime {
     }
 
     pub fn session_snapshot(&self) -> Option<MobileSession> {
-        self.inner.state.lock().unwrap().session.clone()
+        self.inner.core.lock().unwrap().file.session.clone()
     }
 
     pub fn trace_snapshot(&self) -> Vec<TraceEntry> {
@@ -208,15 +243,11 @@ impl MobileRuntime {
     }
 
     pub fn notifications_snapshot(&self) -> Vec<Value> {
-        if self.inner.state.lock().unwrap().session.is_none() {
+        let core = self.inner.core.lock().unwrap();
+        if core.file.session.is_none() {
             return Vec::new();
         }
-        let cur_gen = self.inner.session_gen.load(Ordering::Acquire);
-        let q = self.inner.notifications.lock().unwrap();
-        if q.session_gen != cur_gen {
-            return Vec::new();
-        }
-        q.items.iter().cloned().collect()
+        core.notifications.iter().cloned().collect()
     }
 
     pub fn push_notification(&self, notif: Value, account_uid: Option<&str>) {
@@ -229,91 +260,142 @@ impl MobileRuntime {
         password: &str,
         captcha_token: Option<&str>,
     ) -> Result<LoginOutcome, MobileError> {
-        let mut device = self.ensure_or_init_device()?;
         let client = MobileLoginClient::new(Some(&self.inner.proxy_path))?;
+        self.login_password_with_client(&client, phone, password, captcha_token)
+            .await
+    }
+
+    pub(crate) async fn login_password_with_client(
+        &self,
+        client: &MobileLoginClient,
+        phone: &str,
+        password: &str,
+        captcha_token: Option<&str>,
+    ) -> Result<LoginOutcome, MobileError> {
+        let (start_gen, mut device) = self.ensure_or_init_device()?;
         let (outcome, challenge) = client
             .login_password(&mut device, phone, password, captcha_token)
             .await?;
 
-        self.persist_login_step(device, &outcome, challenge).await?;
+        self.persist_login_step(start_gen, device, &outcome, challenge, false)
+            .await?;
         Ok(outcome)
     }
 
     pub async fn request_otp(&self, method: &str) -> Result<OtpChallengeInfo, MobileError> {
-        let mut challenge = {
-            let guard = self.inner.pending_challenge.lock().unwrap();
-            guard.clone().ok_or_else(|| {
+        let client = MobileLoginClient::new(Some(&self.inner.proxy_path))?;
+        self.request_otp_with_client(&client, method).await
+    }
+
+    pub(crate) async fn request_otp_with_client(
+        &self,
+        client: &MobileLoginClient,
+        method: &str,
+    ) -> Result<OtpChallengeInfo, MobileError> {
+        let (start_gen, mut challenge, mut device) = {
+            let mut core = self.inner.core.lock().unwrap();
+            let ch = core.pending_challenge.clone().ok_or_else(|| {
                 MobileError::InvalidArgument(
                     "Không có phiên đăng nhập chờ OTP; hãy đăng nhập mật khẩu trước".into(),
                 )
-            })?
+            })?;
+            let dev = Self::ensure_or_init_device_from_core(&mut core)?;
+            (core.session_gen, ch, dev)
         };
-        let mut device = self.ensure_or_init_device()?;
-        let client = MobileLoginClient::new(Some(&self.inner.proxy_path))?;
         let info = client.request_otp(&mut device, &mut challenge, method).await?;
 
         let _store_guard = self.inner.store_lock.lock().await;
         let snapshot = {
-            let mut state = self.inner.state.lock().unwrap();
-            state.device = Some(device);
-            state.updated_at_ms = now_ms();
-            state.clone()
+            let core = self.inner.core.lock().unwrap();
+            if core.session_gen != start_gen || core.pending_challenge.is_none() {
+                return Err(MobileError::SafetyGate(
+                    "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc yêu cầu OTP".into(),
+                ));
+            }
+            let mut snap = core.file.clone();
+            snap.device = Some(device.clone());
+            snap.updated_at_ms = now_ms();
+            snap
         };
         self.inner.store.save_async(&snapshot).await?;
-        *self.inner.pending_challenge.lock().unwrap() = Some(challenge);
+        {
+            let mut core = self.inner.core.lock().unwrap();
+            if core.session_gen != start_gen || core.pending_challenge.is_none() {
+                return Err(MobileError::SafetyGate(
+                    "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc yêu cầu OTP".into(),
+                ));
+            }
+            core.file.device = Some(device);
+            core.file.updated_at_ms = snapshot.updated_at_ms;
+            core.pending_challenge = Some(challenge);
+        }
         Ok(info)
     }
 
     pub async fn verify_otp(&self, code: &str) -> Result<LoginOutcome, MobileError> {
-        let mut challenge = {
-            let guard = self.inner.pending_challenge.lock().unwrap();
-            guard.clone().ok_or_else(|| {
+        let client = MobileLoginClient::new(Some(&self.inner.proxy_path))?;
+        self.verify_otp_with_client(&client, code).await
+    }
+
+    pub(crate) async fn verify_otp_with_client(
+        &self,
+        client: &MobileLoginClient,
+        code: &str,
+    ) -> Result<LoginOutcome, MobileError> {
+        let (start_gen, mut challenge, mut device) = {
+            let mut core = self.inner.core.lock().unwrap();
+            let ch = core.pending_challenge.clone().ok_or_else(|| {
                 MobileError::InvalidArgument(
                     "Không có phiên đăng nhập chờ OTP; hãy đăng nhập mật khẩu trước".into(),
                 )
-            })?
+            })?;
+            let dev = Self::ensure_or_init_device_from_core(&mut core)?;
+            (core.session_gen, ch, dev)
         };
-        let mut device = self.ensure_or_init_device()?;
-        let client = MobileLoginClient::new(Some(&self.inner.proxy_path))?;
         let outcome = client.verify_otp(&mut device, &mut challenge, code).await?;
 
         let next_challenge = match &outcome {
             LoginOutcome::Authenticated { .. } | LoginOutcome::SecureVerification { .. } => None,
             LoginOutcome::OtpRequired { .. } | LoginOutcome::Rejected { .. } => Some(challenge),
         };
-        self.persist_login_step(device, &outcome, next_challenge).await?;
+        self.persist_login_step(start_gen, device, &outcome, next_challenge, true)
+            .await?;
         Ok(outcome)
     }
 
     pub async fn logout(&self) -> Result<(), MobileError> {
-        let logout_gen = self.inner.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.inner.reconnect_stopped.store(true, Ordering::Release);
-        {
-            let mut sup = self.inner.reconnect_supervisor.lock().unwrap();
-            sup.trip("logged_out");
-        }
-        if let Some(h) = self.inner.reconnect_task.lock().unwrap().take() {
-            h.abort();
-        }
-        if let Some(h) = self.inner.push_task.lock().unwrap().take() {
-            h.abort();
-        }
-        {
-            let mut q = self.inner.notifications.lock().unwrap();
-            q.session_gen = logout_gen;
-            q.items.clear();
-        }
-        self.inner.connected_flag.store(false, Ordering::Release);
-        *self.inner.pending_challenge.lock().unwrap() = None;
-        *self.inner.last_error.lock().unwrap() = None;
-
         let _store_guard = self.inner.store_lock.lock().await;
-        if self.inner.session_gen.load(Ordering::Acquire) == logout_gen {
-            if let Some((_, sock)) = self.inner.socket.lock().await.take() {
-                sock.close();
+        let (logout_gen, old_sock) = {
+            let mut sock_guard = self.inner.socket.lock().await;
+            let mut core = self.inner.core.lock().unwrap();
+            let logout_gen = core.session_gen.wrapping_add(1);
+            core.session_gen = logout_gen;
+            core.reconnect_stopped = true;
+            core.connected = false;
+            core.notifications.clear();
+            core.pending_challenge = None;
+            core.last_error = None;
+            core.file.session = None;
+            core.file.updated_at_ms = now_ms();
+            self.inner.reconnect_supervisor.lock().unwrap().trip("logged_out");
+            if let Some(h) = self.inner.reconnect_task.lock().unwrap().take() {
+                h.abort();
             }
-            let cleared = self.inner.store.clear_session_keep_device_async().await?;
-            *self.inner.state.lock().unwrap() = cleared;
+            if let Some(h) = self.inner.push_task.lock().unwrap().take() {
+                h.abort();
+            }
+            let old_sock = sock_guard.take().map(|a| a.sock);
+            (logout_gen, old_sock)
+        };
+        if let Some(sock) = old_sock {
+            sock.close();
+        }
+        let cleared = self.inner.store.clear_session_keep_device_async().await?;
+        {
+            let mut core = self.inner.core.lock().unwrap();
+            if core.session_gen == logout_gen {
+                core.file = cleared;
+            }
         }
         Ok(())
     }
@@ -322,14 +404,18 @@ impl MobileRuntime {
         ensure_connected_inner(&self.inner).await
     }
 
-    pub async fn send_socket_command(
+    pub async fn send_socket_command_with_meta(
         &self,
         cmd: i16,
         sub_cmd: i8,
         params: Vec<u8>,
-    ) -> Result<Value, MobileError> {
+    ) -> Result<SocketCommandResponse, MobileError> {
         self.ensure_connected().await?;
-        let (sock_gen, sock) = self
+        let ActiveSocket {
+            session_gen: sock_gen,
+            zcid: sock_zcid,
+            sock,
+        } = self
             .inner
             .socket
             .lock()
@@ -338,40 +424,60 @@ impl MobileRuntime {
             .ok_or_else(|| MobileError::Transport("Socket chưa sẵn sàng".into()))?;
 
         match sock.send_command(cmd, sub_cmd, &params, Duration::from_secs(15)).await {
-            Ok(val) => Ok(val),
+            Ok(value) => Ok(SocketCommandResponse {
+                session_gen: sock_gen,
+                zcid: sock_zcid,
+                value,
+            }),
             Err(MobileError::SessionExpired { code, message }) => {
-                mark_session_expired_inner(&self.inner, code, &message, Some(sock_gen));
+                mark_session_expired_inner(&self.inner, code, &message, Some(sock_gen)).await;
                 Err(MobileError::SessionExpired { code, message })
             }
             Err(MobileError::Server { code, message }) if code == ERR_INVALID_SESSION_KEY => {
                 // Invalidate current socket, try one keySet refresh + reconnect + retry
                 sock.close();
                 {
-                    let mut guard = self.inner.socket.lock().await;
-                    if guard.as_ref().is_some_and(|(g, s)| *g == sock_gen && Arc::ptr_eq(s, &sock)) {
-                        *guard = None;
+                    let mut sock_guard = self.inner.socket.lock().await;
+                    let mut core = self.inner.core.lock().unwrap();
+                    if sock_guard
+                        .as_ref()
+                        .is_some_and(|a| a.session_gen == sock_gen && Arc::ptr_eq(&a.sock, &sock))
+                    {
+                        *sock_guard = None;
+                        if core.session_gen == sock_gen {
+                            core.connected = false;
+                        }
                     }
-                }
-                if self.inner.session_gen.load(Ordering::Acquire) == sock_gen {
-                    self.inner.connected_flag.store(false, Ordering::Release);
                 }
                 if try_refresh_session_key_set(&self.inner, sock_gen).await.is_ok() {
                     self.ensure_connected().await?;
-                    let retry_sock = {
+                    let retry_active = {
                         let guard = self.inner.socket.lock().await;
                         guard
                             .as_ref()
-                            .filter(|(g, _)| *g == sock_gen)
-                            .map(|(_, s)| Arc::clone(s))
+                            .filter(|a| a.session_gen == sock_gen)
+                            .cloned()
                     };
-                    if let Some(retry_sock) = retry_sock {
+                    if let Some(ActiveSocket {
+                        session_gen: retry_gen,
+                        zcid: retry_zcid,
+                        sock: retry_sock,
+                    }) = retry_active
+                    {
                         match retry_sock
                             .send_command(cmd, sub_cmd, &params, Duration::from_secs(15))
                             .await
                         {
-                            Ok(val) => return Ok(val),
+                            Ok(value) => {
+                                return Ok(SocketCommandResponse {
+                                    session_gen: retry_gen,
+                                    zcid: retry_zcid,
+                                    value,
+                                });
+                            }
                             Err(MobileError::SessionExpired { code: c, message: m }) => {
-                                mark_session_expired_inner(&self.inner, c, &m, Some(sock_gen));
+                                mark_session_expired_inner(&self.inner, c, &m, Some(retry_gen))
+                                    .await;
                                 return Err(MobileError::SessionExpired { code: c, message: m });
                             }
                             Err(e) => return Err(e),
@@ -384,78 +490,113 @@ impl MobileRuntime {
         }
     }
 
+    pub async fn send_socket_command(
+        &self,
+        cmd: i16,
+        sub_cmd: i8,
+        params: Vec<u8>,
+    ) -> Result<Value, MobileError> {
+        self.send_socket_command_with_meta(cmd, sub_cmd, params)
+            .await
+            .map(|r| r.value)
+    }
+
     pub fn http_client(&self) -> Result<reqwest::Client, MobileError> {
         build_http_client(Some(&self.inner.proxy_path))
     }
 
-    pub fn mark_session_expired(&self, code: i32, reason: &str) {
-        mark_session_expired_inner(&self.inner, code, reason, None);
+    pub async fn mark_session_expired(&self, code: i32, reason: &str) {
+        mark_session_expired_inner(&self.inner, code, reason, None).await;
     }
 
-    fn ensure_or_init_device(&self) -> Result<MobileDeviceIdentity, MobileError> {
-        let mut state = self.inner.state.lock().unwrap();
-        if let Some(ref dev) = state.device {
+    pub async fn mark_session_expired_for_gen(&self, expected_gen: u64, code: i32, reason: &str) {
+        mark_session_expired_inner(&self.inner, code, reason, Some(expected_gen)).await;
+    }
+
+    fn ensure_or_init_device(&self) -> Result<(u64, MobileDeviceIdentity), MobileError> {
+        let mut core = self.inner.core.lock().unwrap();
+        let dev = Self::ensure_or_init_device_from_core(&mut core)?;
+        Ok((core.session_gen, dev))
+    }
+
+    fn ensure_or_init_device_from_core(
+        core: &mut RuntimeCore,
+    ) -> Result<MobileDeviceIdentity, MobileError> {
+        if let Some(ref dev) = core.file.device {
             return Ok(dev.clone());
         }
         let fresh = MobileDeviceIdentity::generate_new()?;
-        state.device = Some(fresh.clone());
-        state.updated_at_ms = now_ms();
+        core.file.device = Some(fresh.clone());
+        core.file.updated_at_ms = now_ms();
         Ok(fresh)
     }
 
     async fn persist_login_step(
         &self,
+        expected_gen: u64,
         device: MobileDeviceIdentity,
         outcome: &LoginOutcome,
         next_challenge: Option<PendingLoginChallenge>,
+        require_pending_challenge: bool,
     ) -> Result<(), MobileError> {
-        let is_authenticated = matches!(outcome, LoginOutcome::Authenticated { .. });
-        {
+        let installed_gen = {
             let _store_guard = self.inner.store_lock.lock().await;
-            let old_sock = match outcome {
+            let (old_sock, snapshot, installed_gen) = match outcome {
                 LoginOutcome::Authenticated { session } => {
-                    let new_gen = self.inner.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                    self.inner.reconnect_stopped.store(false, Ordering::Release);
-                    self.inner.reconnect_supervisor.lock().unwrap().reset();
-                    *self.inner.last_error.lock().unwrap() = None;
-                    *self.inner.pending_challenge.lock().unwrap() = None;
+                    let mut sock_guard = self.inner.socket.lock().await;
+                    let mut core = self.inner.core.lock().unwrap();
+                    if core.session_gen != expected_gen
+                        || (require_pending_challenge && core.pending_challenge.is_none())
                     {
-                        let mut q = self.inner.notifications.lock().unwrap();
-                        q.session_gen = new_gen;
-                        q.items.clear();
+                        return Err(MobileError::SafetyGate(
+                            "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc đăng nhập".into(),
+                        ));
                     }
+                    core.session_gen = core.session_gen.wrapping_add(1);
+                    core.file.device = Some(device);
+                    core.file.session = Some(session.clone());
+                    core.file.updated_at_ms = now_ms();
+                    core.reconnect_stopped = false;
+                    core.connected = false;
+                    core.last_error = None;
+                    core.pending_challenge = None;
+                    core.notifications.clear();
+                    self.inner.reconnect_supervisor.lock().unwrap().reset();
                     if let Some(h) = self.inner.reconnect_task.lock().unwrap().take() {
                         h.abort();
                     }
                     if let Some(h) = self.inner.push_task.lock().unwrap().take() {
                         h.abort();
                     }
-                    self.inner.connected_flag.store(false, Ordering::Release);
-                    let taken = self.inner.socket.lock().await.take().map(|(_, s)| s);
-                    {
-                        let mut state = self.inner.state.lock().unwrap();
-                        state.device = Some(device);
-                        state.session = Some(session.clone());
-                        state.updated_at_ms = now_ms();
-                    }
-                    taken
+                    let old_sock = sock_guard.take().map(|a| a.sock);
+                    let snapshot = core.file.clone();
+                    let new_gen = core.session_gen;
+                    (old_sock, snapshot, Some(new_gen))
                 }
                 _ => {
-                    *self.inner.pending_challenge.lock().unwrap() = next_challenge;
-                    let mut state = self.inner.state.lock().unwrap();
-                    state.device = Some(device);
-                    state.updated_at_ms = now_ms();
-                    None
+                    let mut core = self.inner.core.lock().unwrap();
+                    if core.session_gen != expected_gen
+                        || (require_pending_challenge && core.pending_challenge.is_none())
+                    {
+                        return Err(MobileError::SafetyGate(
+                            "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc đăng nhập".into(),
+                        ));
+                    }
+                    core.pending_challenge = next_challenge;
+                    core.file.device = Some(device);
+                    core.file.updated_at_ms = now_ms();
+                    let snapshot = core.file.clone();
+                    (None, snapshot, None)
                 }
             };
             if let Some(sock) = old_sock {
                 sock.close();
             }
-            let snapshot = self.inner.state.lock().unwrap().clone();
             self.inner.store.save_async(&snapshot).await?;
-        }
-        if is_authenticated {
-            self.start_background();
+            installed_gen
+        };
+        if let Some(new_gen) = installed_gen {
+            start_background_for_gen(&self.inner, new_gen);
         }
         Ok(())
     }
@@ -467,35 +608,20 @@ fn push_notification_inner(
     account_uid: Option<&str>,
     expected_gen: Option<u64>,
 ) {
-    let cur_gen = inner.session_gen.load(Ordering::Acquire);
-    if expected_gen.is_some_and(|g| g != cur_gen) {
+    let mut core = inner.core.lock().unwrap();
+    if expected_gen.is_some_and(|g| g != core.session_gen) {
         return;
     }
-    {
-        let mut q = inner.notifications.lock().unwrap();
-        if q.session_gen != cur_gen {
-            q.items.clear();
-            q.session_gen = cur_gen;
-        }
-        if q.items.len() >= MAX_NOTIFICATIONS {
-            q.items.pop_front();
-        }
-        q.items.push_back(notif.clone());
+    if core.notifications.len() >= MAX_NOTIFICATIONS {
+        core.notifications.pop_front();
     }
+    core.notifications.push_back(notif.clone());
+
     let resolved_uid = account_uid
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| inner.account_uid_hint.lock().unwrap().clone())
-        .or_else(|| {
-            inner
-                .state
-                .lock()
-                .unwrap()
-                .session
-                .as_ref()
-                .map(|s| s.uid.to_string())
-        })
+        .or_else(|| core.routing_uid())
         .unwrap_or_else(|| "mobile".to_owned());
 
     inner.events.publish_for(
@@ -507,34 +633,23 @@ fn push_notification_inner(
     );
 }
 
-fn mark_session_expired_inner(
+async fn mark_session_expired_inner(
     inner: &MobileRuntimeInner,
     code: i32,
     reason: &str,
     expected_gen: Option<u64>,
 ) {
-    let cur_gen = inner.session_gen.load(Ordering::Acquire);
-    if expected_gen.is_some_and(|g| g != cur_gen) {
-        return;
-    }
-    if expected_gen.is_none() && inner.state.lock().unwrap().session.is_none() {
-        return;
-    }
-    inner.reconnect_stopped.store(true, Ordering::Release);
-    inner.connected_flag.store(false, Ordering::Release);
-    {
-        let mut sup = inner.reconnect_supervisor.lock().unwrap();
-        sup.trip("session_expired");
-    }
-    let mut secrets: Vec<String> = Vec::new();
-    let snapshot = {
-        let mut state = inner.state.lock().unwrap();
-        if expected_gen.is_some_and(|g| g != inner.session_gen.load(Ordering::Acquire)) {
+    let _store_guard = inner.store_lock.lock().await;
+    let (old_sock, snapshot) = {
+        let mut sock_guard = inner.socket.lock().await;
+        let mut core = inner.core.lock().unwrap();
+        if expected_gen.is_some_and(|g| g != core.session_gen) {
             return;
         }
-        let Some(ref mut s) = state.session else {
+        let Some(ref mut s) = core.file.session else {
             return;
         };
+        let mut secrets: Vec<String> = Vec::new();
         secrets.push(s.session_key.clone());
         if let Some(ref tok) = s.access_token {
             secrets.push(tok.clone());
@@ -545,16 +660,33 @@ fn mark_session_expired_inner(
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let clean_reason = sanitize_log_note(reason, &secret_refs);
         s.mark_expired(code, &clean_reason);
-        *inner.last_error.lock().unwrap() = Some(clean_reason);
-        state.updated_at_ms = now_ms();
-        state.clone()
-    };
-    if let Ok(_store_guard) = inner.store_lock.try_lock() {
-        if expected_gen.is_some_and(|g| g != inner.session_gen.load(Ordering::Acquire)) {
-            return;
+        core.reconnect_stopped = true;
+        core.connected = false;
+        core.last_error = Some(clean_reason);
+        core.file.updated_at_ms = now_ms();
+        inner
+            .reconnect_supervisor
+            .lock()
+            .unwrap()
+            .trip("session_expired");
+        if let Some(h) = inner.reconnect_task.lock().unwrap().take() {
+            h.abort();
         }
-        let _ = inner.store.save(&snapshot);
+        if let Some(h) = inner.push_task.lock().unwrap().take() {
+            h.abort();
+        }
+        let cur_gen = core.session_gen;
+        let old_sock = if sock_guard.as_ref().is_some_and(|a| a.session_gen == cur_gen) {
+            sock_guard.take().map(|a| a.sock)
+        } else {
+            None
+        };
+        (old_sock, core.file.clone())
+    };
+    if let Some(sock) = old_sock {
+        sock.close();
     }
+    let _ = inner.store.save_async(&snapshot).await;
 }
 
 async fn try_refresh_session_key_set(
@@ -570,23 +702,14 @@ async fn try_refresh_session_key_set_with_client(
     expected_gen: u64,
     client: &MobileLoginClient,
 ) -> Result<MobileSession, MobileError> {
-    if inner.session_gen.load(Ordering::Acquire) != expected_gen
-        || inner.reconnect_stopped.load(Ordering::Acquire)
-    {
-        return Err(MobileError::SafetyGate(
-            "Phiên mobile đã đăng xuất hoặc thay đổi trước khi làm mới".into(),
-        ));
-    }
     let mut session = {
-        let state = inner.state.lock().unwrap();
-        if inner.session_gen.load(Ordering::Acquire) != expected_gen
-            || inner.reconnect_stopped.load(Ordering::Acquire)
-        {
+        let core = inner.core.lock().unwrap();
+        if core.session_gen != expected_gen || core.reconnect_stopped {
             return Err(MobileError::SafetyGate(
                 "Phiên mobile đã đăng xuất hoặc thay đổi trước khi làm mới".into(),
             ));
         }
-        state
+        core.file
             .session
             .clone()
             .ok_or_else(|| MobileError::SafetyGate("Chưa có phiên mobile".into()))?
@@ -595,70 +718,89 @@ async fn try_refresh_session_key_set_with_client(
     client.refresh_key_set(&mut session).await?;
 
     let _store_guard = inner.store_lock.lock().await;
-    if inner.session_gen.load(Ordering::Acquire) != expected_gen
-        || inner.reconnect_stopped.load(Ordering::Acquire)
-    {
-        return Err(MobileError::SafetyGate(
-            "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc làm mới".into(),
-        ));
-    }
-
     let snapshot = {
-        let mut state = inner.state.lock().unwrap();
-        if !state.session.as_ref().is_some_and(|s| s.uid == session.uid) {
+        let core = inner.core.lock().unwrap();
+        if core.session_gen != expected_gen || core.reconnect_stopped {
+            return Err(MobileError::SafetyGate(
+                "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc làm mới".into(),
+            ));
+        }
+        if !core.file.session.as_ref().is_some_and(|s| s.uid == session.uid) {
             return Err(MobileError::SafetyGate(
                 "Phiên mobile đã thay đổi người dùng trong lúc làm mới".into(),
             ));
         }
-        state.session = Some(session.clone());
-        state.updated_at_ms = now_ms();
-        state.clone()
+        let mut snap = core.file.clone();
+        snap.session = Some(session.clone());
+        snap.updated_at_ms = now_ms();
+        snap
     };
     inner.store.save_async(&snapshot).await?;
+    {
+        let mut core = inner.core.lock().unwrap();
+        if core.session_gen != expected_gen || core.reconnect_stopped {
+            return Err(MobileError::SafetyGate(
+                "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc làm mới".into(),
+            ));
+        }
+        if !core.file.session.as_ref().is_some_and(|s| s.uid == session.uid) {
+            return Err(MobileError::SafetyGate(
+                "Phiên mobile đã thay đổi người dùng trong lúc làm mới".into(),
+            ));
+        }
+        core.file.session = Some(session.clone());
+        core.file.updated_at_ms = snapshot.updated_at_ms;
+    }
     Ok(session)
 }
 
 async fn ensure_connected_inner(inner: &Arc<MobileRuntimeInner>) -> Result<(), MobileError> {
-    if inner.reconnect_stopped.load(Ordering::Acquire) {
-        return Err(MobileError::SafetyGate(
-            "Kết nối mobile đã dừng (đăng xuất hoặc phiên hết hạn)".into(),
-        ));
-    }
-    let cur_gen = inner.session_gen.load(Ordering::Acquire);
-    if let Some((sock_gen, existing)) = inner.socket.lock().await.as_ref() {
-        if *sock_gen == cur_gen && !existing.is_closed() {
-            inner.connected_flag.store(true, Ordering::Release);
-            return Ok(());
-        }
-    }
-
-    let _connect_guard = inner.connect_lock.lock().await;
-    if inner.reconnect_stopped.load(Ordering::Acquire) {
-        return Err(MobileError::SafetyGate(
-            "Kết nối mobile đã dừng (đăng xuất hoặc phiên hết hạn)".into(),
-        ));
-    }
-    let gen_check = inner.session_gen.load(Ordering::Acquire);
-    if let Some((sock_gen, existing)) = inner.socket.lock().await.as_ref() {
-        if *sock_gen == gen_check && !existing.is_closed() {
-            inner.connected_flag.store(true, Ordering::Release);
-            return Ok(());
-        }
-    }
-
-    let (gen, mut session) = {
-        let state = inner.state.lock().unwrap();
-        if inner.reconnect_stopped.load(Ordering::Acquire) {
+    {
+        let sock_guard = inner.socket.lock().await;
+        let mut core = inner.core.lock().unwrap();
+        if core.reconnect_stopped {
             return Err(MobileError::SafetyGate(
                 "Kết nối mobile đã dừng (đăng xuất hoặc phiên hết hạn)".into(),
             ));
         }
-        let gen = inner.session_gen.load(Ordering::Acquire);
-        let sess = state
+        if let Some(active) = sock_guard.as_ref() {
+            if active.session_gen == core.session_gen && !active.sock.is_closed() {
+                core.connected = true;
+                return Ok(());
+            }
+        }
+    }
+
+    let _connect_guard = inner.connect_lock.lock().await;
+    {
+        let sock_guard = inner.socket.lock().await;
+        let mut core = inner.core.lock().unwrap();
+        if core.reconnect_stopped {
+            return Err(MobileError::SafetyGate(
+                "Kết nối mobile đã dừng (đăng xuất hoặc phiên hết hạn)".into(),
+            ));
+        }
+        if let Some(active) = sock_guard.as_ref() {
+            if active.session_gen == core.session_gen && !active.sock.is_closed() {
+                core.connected = true;
+                return Ok(());
+            }
+        }
+    }
+
+    let (session_gen, mut session) = {
+        let core = inner.core.lock().unwrap();
+        if core.reconnect_stopped {
+            return Err(MobileError::SafetyGate(
+                "Kết nối mobile đã dừng (đăng xuất hoặc phiên hết hạn)".into(),
+            ));
+        }
+        let sess = core
+            .file
             .session
             .clone()
             .ok_or_else(|| MobileError::SafetyGate("Chưa đăng nhập phiên iOS Native".into()))?;
-        (gen, sess)
+        (core.session_gen, sess)
     };
 
     if session.is_expired() {
@@ -672,7 +814,7 @@ async fn ensure_connected_inner(inner: &Arc<MobileRuntimeInner>) -> Result<(), M
 
     if !session.has_valid_key_set() {
         if session.can_refresh_key_set() {
-            session = try_refresh_session_key_set(inner, gen).await?;
+            session = try_refresh_session_key_set(inner, session_gen).await?;
         } else {
             return Err(MobileError::SafetyGate(
                 "Phiên thiếu keySet (EncryptProtocolVer2) để mở socket".into(),
@@ -687,31 +829,33 @@ async fn ensure_connected_inner(inner: &Arc<MobileRuntimeInner>) -> Result<(), M
         Err(MobileError::Server { code, .. })
             if code == ERR_INVALID_SESSION_KEY && session.can_refresh_key_set() =>
         {
-            session = try_refresh_session_key_set(inner, gen).await?;
+            session = try_refresh_session_key_set(inner, session_gen).await?;
             let retry_cfg = socket_config_from_session(&session)?;
             match MobileSocket::connect(retry_cfg, Some(Arc::clone(&inner.trace))).await {
                 Ok(pair) => pair,
                 Err(MobileError::SessionExpired { code, message }) => {
-                    mark_session_expired_inner(inner, code, &message, Some(gen));
+                    mark_session_expired_inner(inner, code, &message, Some(session_gen)).await;
                     return Err(MobileError::SessionExpired { code, message });
                 }
                 Err(err) => {
-                    if inner.session_gen.load(Ordering::Acquire) == gen {
+                    let mut core = inner.core.lock().unwrap();
+                    if core.session_gen == session_gen {
                         let note = sanitize_log_note(&err.to_string(), &[&session.session_key]);
-                        *inner.last_error.lock().unwrap() = Some(note);
+                        core.last_error = Some(note);
                     }
                     return Err(err);
                 }
             }
         }
         Err(MobileError::SessionExpired { code, message }) => {
-            mark_session_expired_inner(inner, code, &message, Some(gen));
+            mark_session_expired_inner(inner, code, &message, Some(session_gen)).await;
             return Err(MobileError::SessionExpired { code, message });
         }
         Err(err) => {
-            if inner.session_gen.load(Ordering::Acquire) == gen {
+            let mut core = inner.core.lock().unwrap();
+            if core.session_gen == session_gen {
                 let note = sanitize_log_note(&err.to_string(), &[&session.session_key]);
-                *inner.last_error.lock().unwrap() = Some(note);
+                core.last_error = Some(note);
             }
             return Err(err);
         }
@@ -720,22 +864,26 @@ async fn ensure_connected_inner(inner: &Arc<MobileRuntimeInner>) -> Result<(), M
     let sock = Arc::new(sock);
     {
         let mut sock_guard = inner.socket.lock().await;
-        if inner.session_gen.load(Ordering::Acquire) != gen
-            || inner.reconnect_stopped.load(Ordering::Acquire)
-        {
+        let mut core = inner.core.lock().unwrap();
+        if core.session_gen != session_gen || core.reconnect_stopped {
+            drop(core);
             drop(sock_guard);
             sock.close();
             return Err(MobileError::SafetyGate(
                 "Phiên mobile đã thay đổi trong lúc kết nối".into(),
             ));
         }
-        *sock_guard = Some((gen, Arc::clone(&sock)));
-        inner.connected_flag.store(true, Ordering::Release);
+        *sock_guard = Some(ActiveSocket {
+            session_gen,
+            zcid: session.zcid.clone(),
+            sock: Arc::clone(&sock),
+        });
+        core.connected = true;
+        core.last_error = None;
         inner.reconnect_supervisor.lock().unwrap().on_connected();
-        *inner.last_error.lock().unwrap() = None;
+        spawn_push_listener(inner, sock, push_rx, session_gen);
     }
 
-    spawn_push_listener(inner, sock, push_rx, gen);
     Ok(())
 }
 
@@ -743,7 +891,7 @@ fn spawn_push_listener(
     inner: &Arc<MobileRuntimeInner>,
     sock: Arc<MobileSocket>,
     mut push_rx: tokio::sync::mpsc::Receiver<crate::mobile::transport::TimelinePushRaw>,
-    gen: u64,
+    expected_gen: u64,
 ) {
     let weak = Arc::downgrade(inner);
     let handle = tokio::spawn(async move {
@@ -751,33 +899,37 @@ fn spawn_push_listener(
             let Some(rt) = weak.upgrade() else {
                 break;
             };
-            if rt.session_gen.load(Ordering::Acquire) != gen {
+            if rt.core.lock().unwrap().session_gen != expected_gen {
                 sock.close();
                 break;
             }
             let (notifs, ack_ids) = crate::mobile::timeline::parse_push_notifications(&push.body);
             for notif in notifs {
                 if let Ok(val) = serde_json::to_value(&notif) {
-                    push_notification_inner(&rt, val, None, Some(gen));
+                    push_notification_inner(&rt, val, None, Some(expected_gen));
                 }
             }
-            if !ack_ids.is_empty() && rt.session_gen.load(Ordering::Acquire) == gen {
+            if !ack_ids.is_empty() && rt.core.lock().unwrap().session_gen == expected_gen {
                 let ack_params = crate::mobile::timeline::build_notification_ack_params(&ack_ids);
                 let _ = sock.send_fire_and_forget(601, 0, 0, &ack_params).await;
             }
         }
 
         if let Some(rt) = weak.upgrade() {
-            if rt.session_gen.load(Ordering::Acquire) == gen {
-                {
-                    let mut guard = rt.socket.lock().await;
-                    if guard.as_ref().is_some_and(|(g, s)| *g == gen && Arc::ptr_eq(s, &sock)) {
-                        *guard = None;
+            let mut sock_guard = rt.socket.lock().await;
+            let mut core = rt.core.lock().unwrap();
+            if core.session_gen == expected_gen {
+                let should_disconnect = match sock_guard.as_ref() {
+                    Some(a) if a.session_gen == expected_gen && Arc::ptr_eq(&a.sock, &sock) => {
+                        *sock_guard = None;
+                        true
                     }
-                }
-                if rt.session_gen.load(Ordering::Acquire) == gen {
-                    rt.connected_flag.store(false, Ordering::Release);
-                    schedule_reconnect_if_allowed(&rt, gen);
+                    None => true,
+                    Some(_) => false,
+                };
+                if should_disconnect {
+                    core.connected = false;
+                    schedule_reconnect_if_allowed_locked(&rt, &core, expected_gen);
                 }
             }
         }
@@ -789,22 +941,36 @@ fn spawn_push_listener(
 }
 
 fn start_background_inner(inner: &Arc<MobileRuntimeInner>) {
-    if inner.reconnect_stopped.load(Ordering::Acquire) {
-        return;
-    }
-    if tokio::runtime::Handle::try_current().is_err() {
-        return;
-    }
-    let gen = {
-        let state = inner.state.lock().unwrap();
-        let Some(ref s) = state.session else {
+    let expected_gen = {
+        let core = inner.core.lock().unwrap();
+        if core.reconnect_stopped {
+            return;
+        }
+        let Some(ref s) = core.file.session else {
             return;
         };
         if s.is_expired() || !(s.has_valid_key_set() || s.can_refresh_key_set()) {
             return;
         }
-        inner.session_gen.load(Ordering::Acquire)
+        core.session_gen
     };
+    start_background_for_gen(inner, expected_gen);
+}
+
+fn start_background_for_gen(inner: &Arc<MobileRuntimeInner>, expected_gen: u64) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let core = inner.core.lock().unwrap();
+    if core.reconnect_stopped || core.session_gen != expected_gen {
+        return;
+    }
+    let Some(ref s) = core.file.session else {
+        return;
+    };
+    if s.is_expired() || !(s.has_valid_key_set() || s.can_refresh_key_set()) {
+        return;
+    }
     if inner.reconnect_supervisor.lock().unwrap().is_tripped() {
         return;
     }
@@ -814,20 +980,20 @@ fn start_background_inner(inner: &Arc<MobileRuntimeInner>) {
         let Some(rt) = weak.upgrade() else {
             return;
         };
-        if rt.reconnect_stopped.load(Ordering::Acquire)
-            || rt.session_gen.load(Ordering::Acquire) != gen
         {
-            return;
+            let core = rt.core.lock().unwrap();
+            if core.reconnect_stopped || core.session_gen != expected_gen {
+                return;
+            }
         }
         if let Err(err) = ensure_connected_inner(&rt).await {
-            if rt.session_gen.load(Ordering::Acquire) != gen
-                || rt.reconnect_stopped.load(Ordering::Acquire)
-            {
+            let core = rt.core.lock().unwrap();
+            if core.session_gen != expected_gen || core.reconnect_stopped {
                 return;
             }
             let keep_going = rt.reconnect_supervisor.lock().unwrap().on_error(&err);
             if keep_going {
-                schedule_reconnect_if_allowed(&rt, gen);
+                schedule_reconnect_if_allowed_locked(&rt, &core, expected_gen);
             }
         }
     });
@@ -837,16 +1003,15 @@ fn start_background_inner(inner: &Arc<MobileRuntimeInner>) {
     }
 }
 
-fn schedule_reconnect_if_allowed(inner: &Arc<MobileRuntimeInner>, expected_gen: u64) {
-    if inner.reconnect_stopped.load(Ordering::Acquire)
-        || inner.session_gen.load(Ordering::Acquire) != expected_gen
-    {
+fn schedule_reconnect_if_allowed_locked(
+    inner: &Arc<MobileRuntimeInner>,
+    core: &RuntimeCore,
+    expected_gen: u64,
+) {
+    if core.reconnect_stopped || core.session_gen != expected_gen {
         return;
     }
-    let has_active_session = {
-        let state = inner.state.lock().unwrap();
-        state.session.as_ref().is_some_and(|s| !s.is_expired())
-    };
+    let has_active_session = core.file.session.as_ref().is_some_and(|s| !s.is_expired());
     if !has_active_session {
         return;
     }
@@ -859,9 +1024,8 @@ fn schedule_reconnect_if_allowed(inner: &Arc<MobileRuntimeInner>, expected_gen: 
         loop {
             let delay = {
                 let Some(rt) = weak.upgrade() else { return };
-                if rt.reconnect_stopped.load(Ordering::Acquire)
-                    || rt.session_gen.load(Ordering::Acquire) != expected_gen
-                {
+                let core = rt.core.lock().unwrap();
+                if core.reconnect_stopped || core.session_gen != expected_gen {
                     return;
                 }
                 let mut sup = rt.reconnect_supervisor.lock().unwrap();
@@ -870,17 +1034,17 @@ fn schedule_reconnect_if_allowed(inner: &Arc<MobileRuntimeInner>, expected_gen: 
             let Some(delay) = delay else { return };
             tokio::time::sleep(delay).await;
             let Some(rt) = weak.upgrade() else { return };
-            if rt.reconnect_stopped.load(Ordering::Acquire)
-                || rt.session_gen.load(Ordering::Acquire) != expected_gen
             {
-                return;
+                let core = rt.core.lock().unwrap();
+                if core.reconnect_stopped || core.session_gen != expected_gen {
+                    return;
+                }
             }
             match ensure_connected_inner(&rt).await {
                 Ok(()) => return,
                 Err(err) => {
-                    if rt.session_gen.load(Ordering::Acquire) != expected_gen
-                        || rt.reconnect_stopped.load(Ordering::Acquire)
-                    {
+                    let core = rt.core.lock().unwrap();
+                    if core.session_gen != expected_gen || core.reconnect_stopped {
                         return;
                     }
                     let keep_going = rt.reconnect_supervisor.lock().unwrap().on_error(&err);
@@ -930,7 +1094,7 @@ fn now_ms() -> i64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use axum::{Json, Router, routing::post};
+    use axum::{Json, Router, extract::State, http::Uri, routing::post};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -1055,7 +1219,7 @@ mod tests {
         let base = format!("http://{addr}");
         let client = MobileLoginClient::with_hosts(&base, &base, None).unwrap();
         let inner = Arc::clone(&rt.inner);
-        let expected_gen = inner.session_gen.load(Ordering::Acquire);
+        let expected_gen = rt.current_gen();
 
         let refresh_task = tokio::spawn(async move {
             try_refresh_session_key_set_with_client(&inner, expected_gen, &client).await
@@ -1219,13 +1383,15 @@ mod tests {
         let dev_a = MobileDeviceIdentity::generate_new().unwrap();
         let sess_a = test_session(100_000_001, &dev_a.zcid);
         rt.persist_login_step(
+            rt.current_gen(),
             dev_a,
             &LoginOutcome::Authenticated { session: sess_a },
             None,
+            false,
         )
         .await
         .unwrap();
-        let gen_a = rt.inner.session_gen.load(Ordering::Acquire);
+        let gen_a = rt.current_gen();
 
         rt.push_notification(
             json!({"id": 1, "fid": 9001, "body": "secret_for_A"}),
@@ -1240,9 +1406,11 @@ mod tests {
         let dev_b = MobileDeviceIdentity::generate_new().unwrap();
         let sess_b = test_session(200_000_002, &dev_b.zcid);
         rt.persist_login_step(
+            rt.current_gen(),
             dev_b,
             &LoginOutcome::Authenticated { session: sess_b },
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1434,9 +1602,11 @@ mod tests {
             None,
         );
         rt2.persist_login_step(
+            rt2.current_gen(),
             dev2,
             &LoginOutcome::Authenticated { session: sess2 },
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1448,6 +1618,528 @@ mod tests {
         assert_eq!(ev2["data"]["feed_id"], 20_964_017_079_i64);
         assert_eq!(rt2.notifications_snapshot().len(), 1);
         rt2.logout().await.unwrap();
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn session_swap_a_to_b_never_installs_socket_a_for_b() {
+        let root = Fixture::new();
+        let dev_a = MobileDeviceIdentity::generate_new().unwrap();
+        let srv_priv = [0x42_u8; 32];
+        let srv_pub_b64 = STANDARD.encode(x25519_public_key(srv_priv));
+        let key_set_id = "ks_swap_a_to_b_1";
+        let key_32 = [0x61_u8; 32];
+
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let arrived_srv = Arc::clone(&arrived);
+        let release_srv = Arc::clone(&release);
+        let srv_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 4096];
+
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_crlf_crlf(&buf) {
+                    buf.drain(..pos + 4);
+                    break;
+                }
+            }
+            while buf.len() < 4 {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let auth_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            while buf.len() < auth_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let auth_wire: Vec<u8> = buf.drain(..auth_len).collect();
+            let (ce_auth, _, _) = SocketCrypto::open_authen_frame(&auth_wire, srv_priv, |id| {
+                if id == key_set_id { Some(key_32) } else { None }
+            })
+            .unwrap();
+            let unpacked_auth = unpack_chat_element_frame(&ce_auth, SOCKET_KEY_DATA).unwrap();
+
+            arrived_srv.notify_one();
+            release_srv.notified().await;
+
+            let srv_crypto = SocketCrypto::new(key_set_id, &STANDARD.encode(key_32)).unwrap();
+            let auth_ack_ce = pack_chat_element_frame(
+                b"",
+                100_000_101,
+                3,
+                3,
+                1,
+                5,
+                unpacked_auth.seq_id,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CHAT_ELEMENT_VERSION,
+                SOCKET_KEY_DATA,
+            );
+            let auth_ack_wire = srv_crypto.seal_data_frame(&auth_ack_ce).unwrap();
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nServer: Zalo\r\n\r\n").await;
+            let _ = sock.write_all(&auth_ack_wire).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let mut sess_a = test_session(100_000_101, &dev_a.zcid);
+        sess_a.key_set_id = Some(key_set_id.into());
+        sess_a.key_set_value = Some(STANDARD.encode(key_32));
+        sess_a.socket_servers = vec![SocketServerEntry {
+            host_name: "127.0.0.1".into(),
+            host_port: addr.port(),
+            key: 5,
+            pub_key: srv_pub_b64,
+            tag_name: String::new(),
+            aes_key: String::new(),
+        }];
+
+        MobileSessionStore::new(&root.0)
+            .save(&MobileStateFile {
+                device: Some(dev_a),
+                session: Some(sess_a),
+                updated_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = Arc::new(MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            events,
+            None,
+        ));
+
+        let rt_connect = Arc::clone(&rt);
+        let connect_task = tokio::spawn(async move { rt_connect.ensure_connected().await });
+
+        arrived.notified().await;
+        rt.logout().await.unwrap();
+
+        let dev_b = MobileDeviceIdentity::generate_new().unwrap();
+        let sess_b = test_session(200_000_202, &dev_b.zcid);
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev_b,
+            &LoginOutcome::Authenticated { session: sess_b },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        release.notify_one();
+
+        let res = connect_task.await.unwrap();
+        assert!(
+            matches!(res, Err(MobileError::SafetyGate(_))),
+            "expected SafetyGate for stale connect A after swap to B, got {res:?}"
+        );
+        assert!(rt.inner.socket.lock().await.is_none());
+        assert!(!rt.status().connected);
+        assert_eq!(rt.session_snapshot().unwrap().uid, 200_000_202);
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_push_a_after_swap_to_b_never_clears_b_or_emits_sse() {
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let sub_all = events.subscribe(None).unwrap();
+        let rt = MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            events,
+            None,
+        );
+
+        let dev_a = MobileDeviceIdentity::generate_new().unwrap();
+        let sess_a = test_session(100_000_101, &dev_a.zcid);
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev_a,
+            &LoginOutcome::Authenticated { session: sess_a },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let gen_a = rt.current_gen();
+
+        rt.push_notification(json!({"id": 1, "body": "notif_a"}), None);
+        let ev_a = tokio::time::timeout(Duration::from_secs(1), sub_all.next())
+            .await
+            .unwrap();
+        assert_eq!(ev_a["account"], "100000101");
+
+        rt.logout().await.unwrap();
+
+        let dev_b = MobileDeviceIdentity::generate_new().unwrap();
+        let sess_b = test_session(200_000_202, &dev_b.zcid);
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev_b,
+            &LoginOutcome::Authenticated { session: sess_b },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let gen_b = rt.current_gen();
+        assert_ne!(gen_a, gen_b);
+
+        rt.push_notification(json!({"id": 2, "body": "notif_b"}), None);
+        let ev_b = tokio::time::timeout(Duration::from_secs(1), sub_all.next())
+            .await
+            .unwrap();
+        assert_eq!(ev_b["account"], "200000202");
+        assert_eq!(ev_b["data"]["id"], 2);
+
+        push_notification_inner(
+            &rt.inner,
+            json!({"id": 3, "body": "stale_a_after_swap"}),
+            None,
+            Some(gen_a),
+        );
+
+        let snap_b = rt.notifications_snapshot();
+        assert_eq!(snap_b.len(), 1);
+        assert_eq!(snap_b[0]["id"], 2);
+        assert_eq!(snap_b[0]["body"], "notif_b");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), sub_all.next())
+                .await
+                .is_err(),
+            "stale push from session A must not emit SSE event for B"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_session_expired_waits_for_store_lock_and_ignores_stale_gen() {
+        let root = Fixture::new();
+        let dev_a = MobileDeviceIdentity::generate_new().unwrap();
+        let sess_a = test_session(100_000_101, &dev_a.zcid);
+        let store = MobileSessionStore::new(&root.0);
+        store
+            .save(&MobileStateFile {
+                device: Some(dev_a),
+                session: Some(sess_a),
+                updated_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = Arc::new(MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            events,
+            None,
+        ));
+        let gen_a = rt.current_gen();
+
+        let store_guard = rt.inner.store_lock.lock().await;
+        let rt_expire = Arc::clone(&rt);
+        let expire_task = tokio::spawn(async move {
+            rt_expire
+                .mark_session_expired_for_gen(gen_a, 102, "expired_with_secret_p-5E.100000101.a1.SECRET")
+                .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !expire_task.is_finished(),
+            "mark_session_expired_for_gen must wait for store_lock"
+        );
+        drop(store_guard);
+        expire_task.await.unwrap();
+
+        let snap_a = rt.session_snapshot().unwrap();
+        assert_eq!(snap_a.expired_code, Some(102));
+        assert!(!snap_a.expired_reason.as_deref().unwrap().contains("p-5E.100000101.a1.SECRET"));
+        assert_eq!(
+            rt.inner.store.load().unwrap().session.unwrap().expired_code,
+            Some(102)
+        );
+
+        rt.logout().await.unwrap();
+        let dev_b = MobileDeviceIdentity::generate_new().unwrap();
+        let sess_b = test_session(200_000_202, &dev_b.zcid);
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev_b,
+            &LoginOutcome::Authenticated { session: sess_b },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let gen_b = rt.current_gen();
+
+        rt.mark_session_expired_for_gen(gen_a, 102, "stale_expire_for_a")
+            .await;
+        assert_eq!(rt.session_snapshot().unwrap().uid, 200_000_202);
+        assert!(rt.session_snapshot().unwrap().expired_code.is_none());
+        assert!(rt.inner.store.load().unwrap().session.unwrap().expired_code.is_none());
+
+        rt.mark_session_expired_for_gen(gen_b, 102, "real_expire_for_b")
+            .await;
+        assert_eq!(rt.session_snapshot().unwrap().expired_code, Some(102));
+        assert_eq!(
+            rt.inner.store.load().unwrap().session.unwrap().expired_code,
+            Some(102)
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_during_in_flight_password_and_otp_blocks_stale_writes() {
+        struct MockAuthGate {
+            zcid: String,
+            mode: String,
+            gate_path: String,
+            arrived: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        let root = Fixture::new();
+        let mut dev = MobileDeviceIdentity::generate_new().unwrap();
+        dev.device_identifier = Some("2001.MOCK.DEV.1".into());
+        dev.device_identifier_expires_at_ms = Some(4_102_444_800_000);
+        let zcid = dev.zcid.clone();
+
+        MobileSessionStore::new(&root.0)
+            .save(&MobileStateFile {
+                device: Some(dev),
+                session: None,
+                updated_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let state = Arc::new(Mutex::new(MockAuthGate {
+            zcid: zcid.clone(),
+            mode: "password_auth".into(),
+            gate_path: "/api/register/activePasswordWithQuestion".into(),
+            arrived: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }));
+
+        async fn auth_handler(
+            State(st): State<Arc<Mutex<MockAuthGate>>>,
+            uri: Uri,
+        ) -> Json<Value> {
+            let path = uri.path().to_owned();
+            let (zcid, mode, gate_path, arrived, release) = {
+                let g = st.lock().unwrap();
+                (
+                    g.zcid.clone(),
+                    g.mode.clone(),
+                    g.gate_path.clone(),
+                    Arc::clone(&g.arrived),
+                    Arc::clone(&g.release),
+                )
+            };
+            if path == gate_path {
+                arrived.notify_one();
+                release.notified().await;
+            }
+            match path.as_str() {
+                "/api/register/verifyClientInfo" => Json(json!({
+                    "error_code": 0,
+                    "data": encrypt_zcid_params(&json!({"session_token": "zk000.mock_tok"}), &zcid).unwrap(),
+                })),
+                "/api/register/activePasswordWithQuestion" => {
+                    if mode == "password_otp" {
+                        Json(json!({
+                            "error_code": 2012,
+                            "error_message": "OTP required",
+                            "data": encrypt_zcid_params(&json!({
+                                "verify_methods": ["sms"],
+                                "pwd_token": "pwd_tok_1",
+                                "activation_token": "act_tok_1",
+                            }), &zcid).unwrap(),
+                        }))
+                    } else {
+                        Json(json!({
+                            "error_code": 0,
+                            "data": encrypt_zcid_params(&json!({
+                                "user_id": 100_000_101_i64,
+                                "session_key": "p-5E.100000101.a1.PW_SK",
+                                "CrypKey": STANDARD.encode([0x44_u8; 16]),
+                                "token": "tok_pw",
+                                "keySet": {
+                                    "keySetId": "ks_16_chars_live",
+                                    "keySetValue": STANDARD.encode([0x55_u8; 32]),
+                                },
+                                "socketServers": [{
+                                    "hostName": "49.213.95.89",
+                                    "hostPort": 443,
+                                    "key": 5,
+                                    "pubKey": "BR0HdKuunrwPLa0LE3hZo1JuticL3JhpuC8p+mNdLjE=",
+                                }],
+                            }), &zcid).unwrap(),
+                        }))
+                    }
+                }
+                "/api/register/getActivationCode" => Json(json!({
+                    "error_code": 0,
+                    "data": encrypt_zcid_params(&json!({
+                        "activation_token": "act_tok_refreshed",
+                        "activation_type": 1,
+                        "activationNumber": 6,
+                    }), &zcid).unwrap(),
+                })),
+                "/api/register/activeAccountByActivationCode" => Json(json!({
+                    "error_code": 0,
+                    "data": encrypt_zcid_params(&json!({
+                        "verificationToken": "verif_tok_1",
+                        "pwd_token": "pwd_tok_1",
+                    }), &zcid).unwrap(),
+                })),
+                "/api/register/verifyAccount" => Json(json!({
+                    "error_code": 0,
+                    "data": encrypt_zcid_params(&json!({
+                        "user_id": 100_000_101_i64,
+                        "session_key": "p-5E.100000101.a1.OTP_SK",
+                        "CrypKey": STANDARD.encode([0x44_u8; 16]),
+                        "token": "tok_otp",
+                        "keySet": {
+                            "keySetId": "ks_16_chars_live",
+                            "keySetValue": STANDARD.encode([0x55_u8; 32]),
+                        },
+                        "socketServers": [{
+                            "hostName": "49.213.95.89",
+                            "hostPort": 443,
+                            "key": 5,
+                            "pubKey": "BR0HdKuunrwPLa0LE3hZo1JuticL3JhpuC8p+mNdLjE=",
+                        }],
+                    }), &zcid).unwrap(),
+                })),
+                _ => Json(json!({"error_code": -1, "error_message": "unexpected path"})),
+            }
+        }
+
+        let app = Router::new()
+            .route("/api/register/verifyClientInfo", post(auth_handler))
+            .route("/api/register/activePasswordWithQuestion", post(auth_handler))
+            .route("/api/register/getActivationCode", post(auth_handler))
+            .route("/api/register/activeAccountByActivationCode", post(auth_handler))
+            .route("/api/register/verifyAccount", post(auth_handler))
+            .with_state(Arc::clone(&state));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = Arc::new(MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            events,
+            None,
+        ));
+        let base = format!("http://{addr}");
+        let client = Arc::new(MobileLoginClient::with_hosts(&base, &base, None).unwrap());
+
+        // 1. Logout during in-flight login_password
+        let (arrived, release) = {
+            let g = state.lock().unwrap();
+            (Arc::clone(&g.arrived), Arc::clone(&g.release))
+        };
+        let rt_pw = Arc::clone(&rt);
+        let client_pw = Arc::clone(&client);
+        let pw_task = tokio::spawn(async move {
+            rt_pw
+                .login_password_with_client(&client_pw, "0912345678", "secret_pw", None)
+                .await
+        });
+        arrived.notified().await;
+        rt.logout().await.unwrap();
+        release.notify_one();
+        let pw_res = pw_task.await.unwrap();
+        assert!(matches!(pw_res, Err(MobileError::SafetyGate(_))));
+        assert!(rt.session_snapshot().is_none());
+        assert!(rt.inner.store.load().unwrap().session.is_none());
+
+        // 2. Logout during in-flight request_otp
+        {
+            let mut g = state.lock().unwrap();
+            g.mode = "password_otp".into();
+            g.gate_path.clear();
+        }
+        let otp_outcome = rt
+            .login_password_with_client(&client, "0912345678", "secret_pw", None)
+            .await
+            .unwrap();
+        assert!(matches!(otp_outcome, LoginOutcome::OtpRequired { .. }));
+        assert!(rt.status().pending_otp);
+
+        {
+            let mut g = state.lock().unwrap();
+            g.gate_path = "/api/register/getActivationCode".into();
+        }
+        let rt_req = Arc::clone(&rt);
+        let client_req = Arc::clone(&client);
+        let req_task = tokio::spawn(async move {
+            rt_req.request_otp_with_client(&client_req, "sms").await
+        });
+        arrived.notified().await;
+        rt.logout().await.unwrap();
+        release.notify_one();
+        let req_res = req_task.await.unwrap();
+        assert!(matches!(req_res, Err(MobileError::SafetyGate(_))));
+        assert!(!rt.status().pending_otp);
+        assert!(rt.inner.core.lock().unwrap().pending_challenge.is_none());
+
+        // 3. Logout during in-flight verify_otp
+        {
+            let mut g = state.lock().unwrap();
+            g.gate_path.clear();
+        }
+        let otp_outcome_2 = rt
+            .login_password_with_client(&client, "0912345678", "secret_pw", None)
+            .await
+            .unwrap();
+        assert!(matches!(otp_outcome_2, LoginOutcome::OtpRequired { .. }));
+
+        {
+            let mut g = state.lock().unwrap();
+            g.gate_path = "/api/register/verifyAccount".into();
+        }
+        let rt_ver = Arc::clone(&rt);
+        let client_ver = Arc::clone(&client);
+        let ver_task = tokio::spawn(async move {
+            rt_ver.verify_otp_with_client(&client_ver, "123456").await
+        });
+        arrived.notified().await;
+        rt.logout().await.unwrap();
+        release.notify_one();
+        let ver_res = ver_task.await.unwrap();
+        assert!(matches!(ver_res, Err(MobileError::SafetyGate(_))));
+        assert!(rt.session_snapshot().is_none());
+        assert!(rt.inner.store.load().unwrap().session.is_none());
+        assert!(!rt.status().pending_otp);
 
         srv_task.abort();
     }

@@ -14,7 +14,14 @@ pub(super) struct AccountRegistry {
 impl AccountRegistry {
     fn named(&self, uid: &str) -> Option<&Arc<AccountRuntime>> {
         if !valid_uid(uid) { return None; }
-        if uid == self.root_uid() { Some(&self.root) } else { self.additional.get(uid) }
+        let root_uid = self.root_uid();
+        if uid == root_uid
+            || (root_uid.is_empty() && self.root.mobile.routing_uid().as_deref() == Some(uid))
+        {
+            Some(&self.root)
+        } else {
+            self.additional.get(uid)
+        }
     }
 
     pub(super) fn root_uid(&self)->String {

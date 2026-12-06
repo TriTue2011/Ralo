@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::{App, authenticated, error};
 use crate::mobile::{
+    SocketCommandResponse,
     constants::*,
     crypto::{
         DEFAULT_MAX_DECOMPRESS_BYTES, aes_cbc_decrypt, decrypt_zcid_params,
@@ -46,14 +47,18 @@ const ALLOWED_IMAGE_SUFFIXES: &[&str] = &[
     "zing.vn",
 ];
 
-fn require_mobile(app: &App, headers: &HeaderMap) -> Result<MobileSession, Response> {
+fn require_mobile_with_gen(app: &App, headers: &HeaderMap) -> Result<(u64, MobileSession), Response> {
     if !authenticated(app, headers) {
         return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"));
     }
     app.zalo
         .mobile
-        .session_snapshot()
+        .session_with_gen()
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_mobile"))
+}
+
+fn require_mobile(app: &App, headers: &HeaderMap) -> Result<MobileSession, Response> {
+    require_mobile_with_gen(app, headers).map(|(_, session)| session)
 }
 
 fn mobile_error_response(err: MobileError) -> Response {
@@ -189,12 +194,18 @@ fn unwrap_socket_data_with_zcid(resp: Value, zcid: Option<&str>) -> Result<Value
     Ok(resp)
 }
 
-fn unwrap_socket_data(app: &App, resp: Value) -> Result<Value, MobileError> {
-    let zcid = app.zalo.mobile.session_snapshot().map(|s| s.zcid);
-    match unwrap_socket_data_with_zcid(resp, zcid.as_deref()) {
+async fn unwrap_socket_data_for_gen(
+    app: &App,
+    resp: SocketCommandResponse,
+) -> Result<Value, MobileError> {
+    let zcid = (!resp.zcid.is_empty()).then_some(resp.zcid.as_str());
+    match unwrap_socket_data_with_zcid(resp.value, zcid) {
         Ok(v) => Ok(v),
         Err(MobileError::SessionExpired { code, message }) => {
-            app.zalo.mobile.mark_session_expired(code, &message);
+            app.zalo
+                .mobile
+                .mark_session_expired_for_gen(resp.session_gen, code, &message)
+                .await;
             Err(MobileError::SessionExpired { code, message })
         }
         Err(e) => Err(e),
@@ -210,10 +221,12 @@ async fn socket_json(
     let raw = app
         .zalo
         .mobile
-        .send_socket_command(cmd, sub_cmd, params)
+        .send_socket_command_with_meta(cmd, sub_cmd, params)
         .await
         .map_err(mobile_error_response)?;
-    unwrap_socket_data(app, raw).map_err(mobile_error_response)
+    unwrap_socket_data_for_gen(app, raw)
+        .await
+        .map_err(mobile_error_response)
 }
 
 pub(super) async fn feed(
@@ -489,7 +502,7 @@ pub(super) async fn create_post(State(app): State<Arc<App>>, request: Request) -
 }
 
 pub(super) async fn create_photo_post(State(app): State<Arc<App>>, request: Request) -> Response {
-    let session = match require_mobile(&app, request.headers()) {
+    let (session_gen, session) = match require_mobile_with_gen(&app, request.headers()) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -518,7 +531,10 @@ pub(super) async fn create_photo_post(State(app): State<Arc<App>>, request: Requ
     let photo_id = match upload_timeline_photo(&client, &session, &part.data, width, height, None).await {
         Ok(id) => id,
         Err(MobileError::SessionExpired { code, message }) => {
-            app.zalo.mobile.mark_session_expired(code, &message);
+            app.zalo
+                .mobile
+                .mark_session_expired_for_gen(session_gen, code, &message)
+                .await;
             return mobile_error_response(MobileError::SessionExpired { code, message });
         }
         Err(err) => return mobile_error_response(err),
@@ -686,14 +702,149 @@ fn resolve_browser_image_mime(upstream_mime: &str, data: &[u8]) -> Option<&'stat
     }
 }
 
-async fn transcode_jxl_to_jpeg(jxl_bytes: &[u8]) -> Option<Vec<u8>> {
+struct TempFilePairGuard {
+    input: std::path::PathBuf,
+    output: std::path::PathBuf,
+}
+
+impl Drop for TempFilePairGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.input);
+        let _ = std::fs::remove_file(&self.output);
+    }
+}
+
+static JXL_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn open_private_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path)
+}
+
+fn create_jxl_temp_pair(jxl_bytes: &[u8]) -> std::io::Result<TempFilePairGuard> {
+    use std::io::Write as _;
+
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let seq = JXL_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let in_path = dir.join(format!("zalo_jxl_{pid}_{seq}.jxl"));
+        let out_path = dir.join(format!("zalo_jxl_{pid}_{seq}.jpg"));
+
+        let mut in_file = match open_private_new(&in_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = in_file.write_all(jxl_bytes).and_then(|()| in_file.flush()) {
+            drop(in_file);
+            let _ = std::fs::remove_file(&in_path);
+            return Err(e);
+        }
+        drop(in_file);
+
+        match open_private_new(&out_path) {
+            Ok(out_file) => {
+                drop(out_file);
+                return Ok(TempFilePairGuard {
+                    input: in_path,
+                    output: out_path,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&in_path);
+                continue;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&in_path);
+                return Err(e);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted unique temp file attempts",
+    ))
+}
+
+async fn transcode_jxl_via_sips_bin(
+    sips_bin: &std::ffi::OsStr,
+    jxl_bytes: &[u8],
+) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+
+    if jxl_bytes.is_empty() {
+        return None;
+    }
+    let bytes = jxl_bytes.to_vec();
+    let guard = tokio::task::spawn_blocking(move || create_jxl_temp_pair(&bytes))
+        .await
+        .ok()?
+        .ok()?;
+
+    let mut child = tokio::process::Command::new(sips_bin)
+        .args(["-s", "format", "jpeg"])
+        .arg(&guard.input)
+        .arg("--out")
+        .arg(&guard.output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(st)) => st,
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return None;
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+
+    let out_path = guard.output.clone();
+    let out = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+        let meta = std::fs::metadata(&out_path).ok()?;
+        if meta.len() > MAX_TIMELINE_PHOTO_BYTES as u64 {
+            return None;
+        }
+        std::fs::read(&out_path).ok()
+    })
+    .await
+    .ok()??;
+    drop(guard);
+
+    if out.len() > MAX_TIMELINE_PHOTO_BYTES || sniff_image_mime(&out) != Some("image/jpeg") {
+        return None;
+    }
+    Some(out)
+}
+
+async fn transcode_jxl_via_ffmpeg_bin(
+    ffmpeg_bin: &std::ffi::OsStr,
+    jxl_bytes: &[u8],
+) -> Option<Vec<u8>> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt as _;
 
     if jxl_bytes.is_empty() {
         return None;
     }
-    let mut child = tokio::process::Command::new("ffmpeg")
+    let mut child = tokio::process::Command::new(ffmpeg_bin)
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
         .args([
             "-hide_banner",
             "-loglevel",
@@ -725,7 +876,8 @@ async fn transcode_jxl_to_jpeg(jxl_bytes: &[u8]) -> Option<Vec<u8>> {
         drop(stdin);
     });
 
-    let output = match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await {
+    let output = match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await
+    {
         Ok(Ok(out)) => out,
         _ => {
             writer.abort();
@@ -744,6 +896,20 @@ async fn transcode_jxl_to_jpeg(jxl_bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(output.stdout)
+}
+
+async fn transcode_jxl_to_jpeg(jxl_bytes: &[u8]) -> Option<Vec<u8>> {
+    if jxl_bytes.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(jpg) =
+        transcode_jxl_via_sips_bin(std::ffi::OsStr::new("/usr/bin/sips"), jxl_bytes).await
+    {
+        return Some(jpg);
+    }
+    let bin = crate::calls::video::ffmpeg_bin();
+    transcode_jxl_via_ffmpeg_bin(&bin, jxl_bytes).await
 }
 
 async fn fetch_single_image(
@@ -998,16 +1164,49 @@ mod tests {
         assert_eq!(resolve_browser_image_mime("image/avif", b"avif-stub"), Some("image/avif"));
     }
 
+    const VALID_1X1_JXL_B64: &str = "/woIELASCAgQAFwASxLFgkWAHL0xqnCBCV0qDp901Te/5QM=";
+
+    async fn release_jxl_decoder_available() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let sips = std::path::Path::new("/usr/bin/sips");
+            if !sips.is_file() {
+                return false;
+            }
+            let valid_jxl = STANDARD.decode(VALID_1X1_JXL_B64).unwrap();
+            transcode_jxl_via_sips_bin(sips.as_os_str(), &valid_jxl)
+                .await
+                .is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bin = crate::calls::video::ffmpeg_bin();
+            let Ok(out) = tokio::process::Command::new(&bin)
+                .args(["-hide_banner", "-decoders"])
+                .output()
+                .await
+            else {
+                return false;
+            };
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("libjxl")
+        }
+    }
+
     #[tokio::test]
     async fn fetch_browser_compatible_image_rewrites_jxl_and_blocks_raw_jxl() {
         let jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF".to_vec();
         let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 ".to_vec();
         let jxl_bytes = b"\xff\x0a\x00\x01\x02\x03".to_vec();
+        let valid_jxl_bytes = STANDARD.decode(VALID_1X1_JXL_B64).unwrap();
+        assert_eq!(valid_jxl_bytes.len(), 35);
+        assert!(valid_jxl_bytes.starts_with(b"\xff\x0a\x08\x10"));
 
         let jpg_clone = jpeg_bytes.clone();
         let webp_clone = webp_bytes.clone();
         let jxl_clone1 = jxl_bytes.clone();
         let jxl_clone2 = jxl_bytes.clone();
+        let valid_jxl_clone = valid_jxl_bytes.clone();
         let jpg_query_clone = jpeg_bytes.clone();
         let jxl_query_clone = jxl_bytes.clone();
 
@@ -1061,6 +1260,19 @@ mod tests {
                 "/only_jxl.jxl",
                 get(move || {
                     let body = jxl_clone2.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/jxl")],
+                            Bytes::from(body),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/only_valid_jxl.jxl",
+                get(move || {
+                    let body = valid_jxl_clone.clone();
                     async move {
                         (
                             StatusCode::OK,
@@ -1129,6 +1341,250 @@ mod tests {
         let err = fetch_browser_compatible_image(&client, url_only).await.unwrap_err();
         assert_eq!(err, (StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong_ho_tro_anh_jxl"));
 
+        // 5. Valid JXL with no fallback decodes to JPEG when release decoder is available
+        if release_jxl_decoder_available().await {
+            let url_valid =
+                reqwest::Url::parse(&format!("http://{addr}/only_valid_jxl.jxl")).unwrap();
+            let (mime_valid, jpg) = fetch_browser_compatible_image(&client, url_valid)
+                .await
+                .unwrap();
+            assert_eq!(mime_valid, "image/jpeg");
+            assert_eq!(sniff_image_mime(&jpg), Some("image/jpeg"));
+        }
+
         srv_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transcode_jxl_wrappers_validate_jpeg_and_clean_temp_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = crate::test_support::Fixture::new();
+        let dir = std::fs::canonicalize(&root.0).unwrap();
+        let valid_jxl = STANDARD.decode(VALID_1X1_JXL_B64).unwrap();
+        assert_eq!(valid_jxl.len(), 35);
+
+        let expected_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xd9".to_vec();
+        let jpg_src = dir.join("sample.jpg");
+        let bad_src = dir.join("bad.bin");
+        std::fs::write(&jpg_src, &expected_jpg).unwrap();
+        std::fs::write(&bad_src, b"NOT_A_JPEG").unwrap();
+
+        let write_exec = |path: &std::path::Path, script: &str| {
+            std::fs::write(path, script).unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+
+        let sips_in_ok = dir.join("sips_in_ok.bin");
+        let sips_paths_ok = dir.join("sips_paths_ok.txt");
+        let sips_ok = dir.join("sips_ok.sh");
+        write_exec(
+            &sips_ok,
+            &format!(
+                "#!/bin/sh\nset -eu\n[ \"$1\" = \"-s\" ] && [ \"$2\" = \"format\" ] && [ \"$3\" = \"jpeg\" ] && [ \"$5\" = \"--out\" ]\ncp \"$4\" \"{}\"\nprintf '%s\\n%s\\n' \"$4\" \"$6\" > \"{}\"\ncp \"{}\" \"$6\"\n",
+                sips_in_ok.display(),
+                sips_paths_ok.display(),
+                jpg_src.display(),
+            ),
+        );
+
+        let out_sips = transcode_jxl_via_sips_bin(sips_ok.as_os_str(), &valid_jxl).await;
+        assert_eq!(out_sips.as_deref(), Some(expected_jpg.as_slice()));
+        assert_eq!(std::fs::read(&sips_in_ok).unwrap(), valid_jxl);
+        let paths_ok = std::fs::read_to_string(&sips_paths_ok).unwrap();
+        let path_lines_ok: Vec<&str> = paths_ok.lines().collect();
+        assert_eq!(path_lines_ok.len(), 2);
+        for p in path_lines_ok {
+            assert!(!std::path::Path::new(p).exists(), "temp file leaked: {p}");
+        }
+
+        let sips_paths_bad = dir.join("sips_paths_bad.txt");
+        let sips_bad = dir.join("sips_bad.sh");
+        write_exec(
+            &sips_bad,
+            &format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n%s\\n' \"$4\" \"$6\" > \"{}\"\ncp \"{}\" \"$6\"\n",
+                sips_paths_bad.display(),
+                bad_src.display(),
+            ),
+        );
+
+        let bad_sips = transcode_jxl_via_sips_bin(sips_bad.as_os_str(), &valid_jxl).await;
+        assert!(bad_sips.is_none());
+        let paths_bad = std::fs::read_to_string(&sips_paths_bad).unwrap();
+        let path_lines_bad: Vec<&str> = paths_bad.lines().collect();
+        assert_eq!(path_lines_bad.len(), 2);
+        for p in path_lines_bad {
+            assert!(!std::path::Path::new(p).exists(), "temp file leaked: {p}");
+        }
+
+        let ffmpeg_in_ok = dir.join("ffmpeg_in_ok.bin");
+        let ffmpeg_ok = dir.join("ffmpeg_ok.sh");
+        write_exec(
+            &ffmpeg_ok,
+            &format!(
+                "#!/bin/sh\nset -eu\ncat > \"{}\"\ncat \"{}\"\n",
+                ffmpeg_in_ok.display(),
+                jpg_src.display(),
+            ),
+        );
+
+        let out_ffmpeg = transcode_jxl_via_ffmpeg_bin(ffmpeg_ok.as_os_str(), &valid_jxl).await;
+        assert_eq!(out_ffmpeg.as_deref(), Some(expected_jpg.as_slice()));
+        assert_eq!(std::fs::read(&ffmpeg_in_ok).unwrap(), valid_jxl);
+
+        let ffmpeg_bad = dir.join("ffmpeg_bad.sh");
+        write_exec(
+            &ffmpeg_bad,
+            &format!(
+                "#!/bin/sh\nset -eu\ncat >/dev/null\ncat \"{}\"\n",
+                bad_src.display(),
+            ),
+        );
+
+        let bad_ffmpeg = transcode_jxl_via_ffmpeg_bin(ffmpeg_bad.as_os_str(), &valid_jxl).await;
+        assert!(bad_ffmpeg.is_none());
+    }
+
+    #[tokio::test]
+    async fn unwrap_socket_data_for_gen_does_not_expire_new_session_b_from_stale_a() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use super::super::{
+            account_qr::AccountQr,
+            account_registry::AccountRegistry,
+            privacy,
+            zalo_login::AccountRuntime,
+        };
+        use crate::mobile::session::{MobileSessionStore, MobileStateFile};
+
+        let root = crate::test_support::Fixture::new();
+        let dev_b = MobileDeviceIdentity::generate_new().unwrap();
+        let sess_b = MobileSession {
+            uid: 200_000_002,
+            session_key: "sk_session_b".into(),
+            crypt_key: vec![0x33_u8; 16],
+            zcid: dev_b.zcid.clone(),
+            zcid_is_native: true,
+            api_key: DEFAULT_API_KEY.into(),
+            api_secret: DEFAULT_API_SECRET.into(),
+            display_name: "Session B".into(),
+            avatar_url: String::new(),
+            femc_host: DEFAULT_FEMC_HOST.into(),
+            mfetch_host: DEFAULT_MFETCH_HOST.into(),
+            group_api_host: DEFAULT_GROUP_API_HOST.into(),
+            tapi_host: DEFAULT_TAPI_HOST.into(),
+            friend_host: DEFAULT_FRIEND_HOST.into(),
+            failover_url: DEFAULT_FAILOVER_HOST.into(),
+            failover_url_e2ee: DEFAULT_FAILOVER_URL_E2EE.into(),
+            send_to_me_id: DEFAULT_SEND_TO_ME_ID,
+            group_ids: vec![],
+            session_box_tokens: BTreeMap::new(),
+            service_hosts: BTreeMap::new(),
+            socket_servers: vec![],
+            key_set_id: None,
+            key_set_value: None,
+            aes_public_id: None,
+            aes_private_id: None,
+            access_token: None,
+            login_phone: None,
+            expired_code: None,
+            expired_reason: None,
+        };
+        MobileSessionStore::new(&root.0)
+            .save(&MobileStateFile {
+                device: Some(dev_b),
+                session: Some(sess_b),
+                updated_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let config = Arc::new(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let auth = Arc::new(Mutex::new(crate::auth::Auth::load(&config)));
+        let endpoints = crate::zalo::http::ZaloEndpoints::default()
+            .with_proxy_store(config.data_dir.join("proxy.json"));
+        let media_slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let events = Arc::new(crate::events::EventHub::default());
+        let zalo = Arc::new(AccountRuntime::load(
+            &config,
+            &config.data_dir,
+            None,
+            endpoints.clone(),
+            None,
+            media_slot,
+            events,
+        ));
+        let metadata = crate::accounts::Accounts::open(&config.data_dir, None);
+        let accounts = Arc::new(Mutex::new(AccountRegistry {
+            metadata,
+            root: Arc::clone(&zalo),
+            additional: BTreeMap::new(),
+        }));
+        let devices = Arc::clone(&zalo.devices);
+        let qr = Arc::new(AccountQr::new(endpoints));
+        let privacy = Arc::new(Mutex::new(privacy::Gate::default()));
+        let proxy = Arc::new(crate::proxy::ProxyStore::new(&config.data_dir));
+        let app = Arc::new(App {
+            config,
+            auth,
+            zalo,
+            devices,
+            accounts,
+            qr,
+            privacy,
+            proxy,
+            ingress_prefix: None,
+        });
+
+        let (gen_b, snap_b) = app.zalo.mobile.session_with_gen().unwrap();
+        assert!(gen_b >= 1);
+        assert_eq!(snap_b.uid, 200_000_002);
+        assert_eq!(app.zalo.mobile.status().expired_code, None);
+
+        // Stale response from superseded session A must not expire current session B
+        let stale_resp_a = SocketCommandResponse {
+            session_gen: gen_b - 1,
+            zcid: "1_00000000000000000000000000000000".into(),
+            value: json!({"error_code": ERR_SESSION_EXPIRED, "error_message": "stale session A"}),
+        };
+        let err_a = unwrap_socket_data_for_gen(&app, stale_resp_a)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_a,
+            MobileError::SessionExpired {
+                code: ERR_SESSION_EXPIRED,
+                ..
+            }
+        ));
+
+        let (gen_after_stale, snap_after_stale) = app.zalo.mobile.session_with_gen().unwrap();
+        assert_eq!(gen_after_stale, gen_b);
+        assert_eq!(snap_after_stale.uid, 200_000_002);
+        assert_eq!(snap_after_stale.expired_code, None);
+        assert_eq!(app.zalo.mobile.status().expired_code, None);
+
+        // Response matching current session B generation DOES mark session B expired
+        let resp_b = SocketCommandResponse {
+            session_gen: gen_b,
+            zcid: snap_b.zcid.clone(),
+            value: json!({"error_code": ERR_SESSION_EXPIRED, "error_message": "session B expired"}),
+        };
+        let err_b = unwrap_socket_data_for_gen(&app, resp_b).await.unwrap_err();
+        assert!(matches!(
+            err_b,
+            MobileError::SessionExpired {
+                code: ERR_SESSION_EXPIRED,
+                ..
+            }
+        ));
+        assert_eq!(
+            app.zalo.mobile.status().expired_code,
+            Some(ERR_SESSION_EXPIRED)
+        );
     }
 }
