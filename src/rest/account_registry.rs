@@ -59,7 +59,9 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
         || path.starts_with("/api/group/") || path.starts_with("/api/file/") || path == "/api/sync/retry"
         || path.starts_with("/api/stickers/") || path == "/api/reaction/list"
         || path == "/api/diagnostics" || path == "/api/engine/status"
-        || path == "/api/feed" || path == "/api/feed/image";
+        || path == "/api/feed" || path == "/api/feed/image"
+        || path == "/api/notifications" || path.starts_with("/api/notifications/")
+        || path == "/api/backup" || path.starts_with("/api/backup/");
     let token_audio = path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/") || path == "/api/call/video/view";
     if !scoped || token_audio { return Ok((app, request)); }
     if !authenticated(&app, request.headers()) { return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app")); }

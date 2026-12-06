@@ -30,6 +30,9 @@ mod voice2text;
 mod file_inbox;
 mod desktop_api;
 mod feed;
+mod export_api;
+mod backup_api;
+mod notifications_api;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -198,7 +201,13 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/history-sync/cancel",post(receive::history_sync_cancel))
         .route("/api/history-sync/retry",post(receive::history_sync_retry))
         .route("/api/history-sync/import",post(receive::history_sync_import))
-        .route("/api/history/search",get(receive::search_history));
+        .route("/api/history/search",get(receive::search_history))
+        .route("/api/notifications", get(notifications_api::list))
+        .route("/api/notifications/read", post(notifications_api::mark_read))
+        .route("/api/thread/{id}/export", get(export_api::export_thread))
+        .route("/api/backup", get(backup_api::get_config).post(backup_api::save_config))
+        .route("/api/backup/run", post(backup_api::run_now))
+        .route("/api/backup/download/{name}", get(backup_api::download));
     for path in GET_STUBS { routes = routes.route(path, get(stub)); }
     for path in POST_STUBS { routes = routes.route(path, post(stub)); }
     for path in GET_ZALO_STUBS { routes = routes.route(path, get(zalo_stub)); }
@@ -748,3 +757,5 @@ mod multi_tests;
 mod p0_b1_tests;
 #[cfg(test)]
 mod wallpaper_tests;
+#[cfg(test)]
+mod mefun1_tests;

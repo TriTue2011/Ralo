@@ -140,6 +140,29 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
             receive.contacts.book().remove_group(&tid);
             receive.ingress.events.publish_for(&receive.chat.own(), json!({"type":"thread_removed","thread_type":"group","thread_id":tid,"reason":action,"at":crate::auth::now()}));
         }
+        if action == "get_my_profile" {
+            let profile_obj = if data.get("profile").is_some_and(Value::is_object) {
+                &data["profile"]
+            } else {
+                &data
+            };
+            let name = ["displayName", "dName", "zaloName", "name"]
+                .iter()
+                .filter_map(|k| profile_obj.get(*k).or_else(|| data.get(*k)).and_then(Value::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            let avatar = ["avatar", "avt", "fullAvt"]
+                .iter()
+                .filter_map(|k| profile_obj.get(*k).or_else(|| data.get(*k)).and_then(Value::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            let uid = receive.chat.own();
+            if !uid.is_empty() && (!name.is_empty() || !avatar.is_empty()) {
+                let _ = app.accounts.lock().unwrap().metadata.set_profile(&uid, name, avatar);
+            }
+        }
         let mut response=json!({"ok":true,"action":action,"data":data});
         if entry.zca.is_some() || entry.multistep {
             response["source"]=json!("zca");

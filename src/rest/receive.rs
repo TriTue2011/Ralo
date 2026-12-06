@@ -8,10 +8,10 @@ fn require(app:&App,headers:&HeaderMap)->Result<(),Response> {
     if !authenticated(app,headers){return Err(error(StatusCode::UNAUTHORIZED,"chua_dang_nhap_app"));}
     if !app.zalo.has_session(){return Err(error(StatusCode::UNAUTHORIZED,"chua_dang_nhap"));}Ok(())
 }
-fn receiving(app:&App,headers:&HeaderMap)->Result<Arc<Receive>,Response> {
+pub(super) fn receiving(app:&App,headers:&HeaderMap)->Result<Arc<Receive>,Response> {
     require(app,headers)?;app.zalo.receive().ok_or_else(||error(StatusCode::SERVICE_UNAVAILABLE,"kho_nhan_tin_chua_san_sang"))
 }
-fn query(uri:&Uri)->HashMap<String,String>{
+pub(super) fn query(uri:&Uri)->HashMap<String,String>{
     let mut url=reqwest::Url::parse("http://local.invalid/").unwrap();
     url.set_query(uri.query());
     url.query_pairs().into_owned().collect()
@@ -161,7 +161,7 @@ pub(super) async fn profiles(State(app):State<Arc<App>>,request:Request)->Respon
     if !crate::zalo::contacts::Contacts::valid_profile_ids(&ids){return error(StatusCode::BAD_REQUEST,"id_khong_hop_le");}
     Json(receive.contacts.profiles(&ids).await).into_response()
 }
-fn thread_type(params:&HashMap<String,String>)->Result<String,Response>{
+pub(super) fn thread_type(params:&HashMap<String,String>)->Result<String,Response>{
     let kind=params.get("type").filter(|s|!s.is_empty()).map(String::as_str).unwrap_or("user");
     if !matches!(kind,"user"|"group"){return Err(error(StatusCode::BAD_REQUEST,"type phai la user|group"));}Ok(kind.into())
 }

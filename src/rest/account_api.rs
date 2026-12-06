@@ -12,16 +12,55 @@ pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
         let mut rows = Vec::new();
         let root_uid = accounts.root_uid();
         if !root_uid.is_empty() {
-            rows.push((root_uid.clone(), accounts.root.clone(), accounts.metadata.label(&root_uid).to_owned()));
+            let (display_name, avatar) = accounts.metadata.profile(&root_uid);
+            rows.push((
+                root_uid.clone(),
+                accounts.root.clone(),
+                accounts.metadata.label(&root_uid).to_owned(),
+                display_name.to_owned(),
+                avatar.to_owned(),
+            ));
         }
         for (uid, runtime) in &accounts.additional {
-            rows.push((uid.clone(), runtime.clone(), accounts.metadata.label(uid).to_owned()));
+            let (display_name, avatar) = accounts.metadata.profile(uid);
+            rows.push((
+                uid.clone(),
+                runtime.clone(),
+                accounts.metadata.label(uid).to_owned(),
+                display_name.to_owned(),
+                avatar.to_owned(),
+            ));
         }
         (rows, default)
     };
-    let rows: Vec<_> = rows.into_iter().map(|(uid, runtime, label)| {
+    let mut out = Vec::with_capacity(rows.len());
+    for (uid, runtime, label, mut display_name, avatar) in rows {
         let (login, _, phone, client) = runtime.summary();
-        let mut entry = json!({"default": uid == default,"uid":uid,"phonenum":phone,"login":login,"label":label});
+        let (unread, book_name) = if let Some(receive) = runtime.receive() {
+            let book_name = if display_name.is_empty() {
+                receive.contacts.book().name("user", &uid).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let store = receive.ingress.store.clone();
+            let unread = tokio::task::spawn_blocking(move || store.unread_total().unwrap_or(0_u64))
+                .await
+                .unwrap_or(0_u64);
+            (unread, book_name)
+        } else {
+            (0_u64, String::new())
+        };
+        if display_name.is_empty() && !book_name.is_empty() {
+            display_name = book_name;
+        }
+        let mut entry = json!({
+            "default": uid == default,
+            "uid": uid,
+            "phonenum": phone,
+            "login": login,
+            "label": label,
+            "unread": unread,
+        });
         if login {
             entry["client"] = json!(client);
         }
@@ -29,9 +68,15 @@ pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
         if !s2m.is_empty() {
             entry["send2me_id"] = json!(s2m);
         }
-        entry
-    }).collect();
-    Json(json!({"accounts":rows,"default":default})).into_response()
+        if !display_name.is_empty() {
+            entry["display_name"] = json!(display_name);
+        }
+        if !avatar.is_empty() {
+            entry["avatar"] = json!(avatar);
+        }
+        out.push(entry);
+    }
+    Json(json!({"accounts":out,"default":default})).into_response()
 }
 
 pub(super) async fn default(State(app): State<Arc<App>>, request: Request) -> Response {

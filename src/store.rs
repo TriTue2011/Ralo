@@ -16,7 +16,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread_msgid ON messages (thread_type, t
 CREATE INDEX IF NOT EXISTS idx_messages_thread_gmsgid ON messages (thread_type, thread_id, global_msg_id) WHERE global_msg_id <> '';
 CREATE TABLE IF NOT EXISTS reads (thread_type TEXT NOT NULL, thread_id TEXT NOT NULL, ts REAL NOT NULL DEFAULT 0,
  PRIMARY KEY (thread_type, thread_id));
-CREATE TABLE IF NOT EXISTS left_groups (thread_id TEXT PRIMARY KEY, left_at REAL NOT NULL DEFAULT 0);";
+CREATE TABLE IF NOT EXISTS left_groups (thread_id TEXT PRIMARY KEY, left_at REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', thread_type TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', msg_id TEXT NOT NULL DEFAULT '', ts REAL NOT NULL DEFAULT 0, read_at REAL NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_notifications_ts ON notifications (ts DESC);";
 const MAX_MESSAGE: usize = 256 * 1024;
 /// Số dòng mỗi lô khi quét tìm lịch sử (pha 1: chỉ đọc `content`) và khi nạp `raw_json` của tin khớp (pha 2).
 const SEARCH_SCAN_BATCH: usize = 1000;
@@ -731,6 +733,7 @@ pub struct PoorMessageRef {
 impl Store {
     pub fn set_contacts(&self, book: Arc<ContactBook>) { *self.contacts.lock().unwrap() = Some(book); }
     pub fn dir(&self) -> &Path { &self.dir }
+    pub fn uid(&self) -> &str { &self.uid }
     pub fn open(dir: &Path, uid: &str) -> Result<Self, Error> {
         Self::open_with_uin(dir, uid, None)
     }
@@ -1567,6 +1570,334 @@ impl Store {
             out.push((kind, thread));
         }
         Ok(out)
+    }
+
+    pub fn unread_total(&self) -> Result<u64, Error> {
+        let book = self.contacts.lock().unwrap().clone();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.thread_type, m.thread_id, COUNT(*)
+             FROM messages m
+             LEFT JOIN reads r
+               ON r.thread_type = m.thread_type AND r.thread_id = m.thread_id
+             WHERE m.thread_id NOT IN ('', '0')
+               AND NOT (m.thread_type = 'group' AND m.thread_id IN (SELECT thread_id FROM left_groups))
+               AND m.ts > COALESCE(r.ts, 0)
+               AND ((m.thread_type = 'group' AND m.sender_id NOT IN (?1, 'me', ''))
+                    OR (m.thread_type = 'user' AND m.sender_id = m.thread_id))
+             GROUP BY m.thread_type, m.thread_id",
+        )?;
+        let mut rows = stmt.query(params![self.uid])?;
+        let mut total = 0_u64;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let thread: String = row.get(1)?;
+            let count: u64 = row.get(2)?;
+            if kind == "user" && book.as_ref().is_some_and(|b| b.is_send2me(&thread)) {
+                continue;
+            }
+            total = total.saturating_add(count);
+        }
+        Ok(total)
+    }
+
+    pub fn backup_into(&self, dest: &Path) -> Result<(), Error> {
+        let dest_str = dest.to_str().ok_or(Error::Io)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
+    }
+
+    pub fn export_messages(
+        &self,
+        kind: &str,
+        thread: &str,
+        from_ts: Option<f64>,
+        to_ts: Option<f64>,
+        limit: usize,
+    ) -> Result<(Vec<Value>, bool), Error> {
+        if limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let mut sql = String::from(
+            "SELECT raw_json FROM messages WHERE thread_type = ?1 AND thread_id = ?2",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(kind.to_owned()),
+            rusqlite::types::Value::Text(thread.to_owned()),
+        ];
+        if let Some(from) = from_ts.filter(|t| t.is_finite()) {
+            args.push(rusqlite::types::Value::Real(from));
+            sql.push_str(&format!(" AND ts >= ?{}", args.len()));
+        }
+        if let Some(to) = to_ts.filter(|t| t.is_finite()) {
+            args.push(rusqlite::types::Value::Real(to));
+            sql.push_str(&format!(" AND ts <= ?{}", args.len()));
+        }
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        args.push(rusqlite::types::Value::Integer(fetch_limit));
+        sql.push_str(&format!(" ORDER BY ts ASC, rowid ASC LIMIT ?{}", args.len()));
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let raw = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let truncated = raw.len() > limit;
+        let rows: Vec<Value> = raw
+            .into_iter()
+            .take(limit)
+            .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object)
+            .map(|v| crate::ingress::heal(&v, &self.uid))
+            .collect();
+        Ok((rows, truncated))
+    }
+
+    pub fn record_notification(
+        &self,
+        id: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+        thread_type: &str,
+        thread_id: &str,
+        msg_id: &str,
+        ts: f64,
+    ) -> Result<bool, Error> {
+        if id.is_empty() || kind.is_empty() {
+            return Ok(false);
+        }
+        let ts = if ts.is_finite() { ts } else { 0.0 };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO notifications(id, kind, title, body, thread_type, thread_id, msg_id, ts, read_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+            params![id, kind, title, body, thread_type, thread_id, msg_id, ts],
+        )?;
+        if inserted > 0 {
+            tx.execute(
+                "DELETE FROM notifications WHERE rowid IN (SELECT rowid FROM notifications ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET 300)",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(inserted > 0)
+    }
+
+    pub fn record_notifications_batch(
+        &self,
+        items: &[(String, String, String, String, String, String, String, f64)],
+    ) -> Result<usize, Error> {
+        if items.is_empty() {
+            return Ok(0_usize);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut total_inserted = 0_usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO notifications(id, kind, title, body, thread_type, thread_id, msg_id, ts, read_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+            )?;
+            for (id, kind, title, body, thread_type, thread_id, msg_id, ts) in items {
+                if id.is_empty() || kind.is_empty() {
+                    continue;
+                }
+                let clean_ts = if ts.is_finite() { *ts } else { 0.0 };
+                total_inserted += stmt.execute(params![
+                    id,
+                    kind,
+                    title,
+                    body,
+                    thread_type,
+                    thread_id,
+                    msg_id,
+                    clean_ts
+                ])?;
+            }
+        }
+        if total_inserted > 0_usize {
+            tx.execute(
+                "DELETE FROM notifications WHERE rowid IN (SELECT rowid FROM notifications ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET 300)",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(total_inserted)
+    }
+
+    pub fn scan_recent_notification_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String, Value)>, Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT thread_type, thread_id, dedup_key, raw_json
+             FROM messages
+             WHERE sender_id NOT IN (?1, 'me', '')
+             ORDER BY ts DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![self.uid, limit_i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (kind, thread, dedup_key, raw_str) in rows {
+            let Ok(v) = serde_json::from_str::<Value>(&raw_str) else {
+                continue;
+            };
+            if !v.is_object() {
+                continue;
+            }
+            let healed = crate::ingress::heal(&v, &self.uid);
+            if healed["recalled"] == true {
+                continue;
+            }
+            out.push((kind, thread, dedup_key, healed));
+        }
+        Ok(out)
+    }
+
+    pub fn list_notifications(
+        &self,
+        kind: Option<&str>,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<(Vec<Value>, Value, u64), Error> {
+        let conn = self.conn.lock().unwrap();
+        let (all_count, unread_count, mention_count, missed_call_count, friend_request_count, sync_error_count): (
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+        ) = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN read_at <= 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN kind = 'mention' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN kind = 'missed_call' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN kind = 'friend_request' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN kind = 'sync_error' THEN 1 ELSE 0 END), 0)
+             FROM notifications",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
+        let counts_json = json!({
+            "all": all_count,
+            "unread": unread_count,
+            "mention": mention_count,
+            "missed_call": missed_call_count,
+            "friend_request": friend_request_count,
+            "sync_error": sync_error_count,
+        });
+        if limit == 0 {
+            return Ok((Vec::new(), counts_json, unread_count));
+        }
+        let mut sql = String::from(
+            "SELECT id, kind, title, body, thread_type, thread_id, msg_id, ts, read_at FROM notifications WHERE 1=1",
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            args.push(rusqlite::types::Value::Text(k.to_owned()));
+            sql.push_str(&format!(" AND kind = ?{}", args.len()));
+        }
+        if unread_only {
+            sql.push_str(" AND read_at <= 0");
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        args.push(rusqlite::types::Value::Integer(limit_i64));
+        sql.push_str(&format!(" ORDER BY ts DESC, rowid DESC LIMIT ?{}", args.len()));
+        let mut stmt = conn.prepare(&sql)?;
+        let items = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                let id: String = r.get(0)?;
+                let kind: String = r.get(1)?;
+                let title: String = r.get(2)?;
+                let body: String = r.get(3)?;
+                let thread_type: String = r.get(4)?;
+                let thread_id: String = r.get(5)?;
+                let msg_id: String = r.get(6)?;
+                let ts: f64 = r.get(7)?;
+                let read_at: f64 = r.get(8)?;
+                Ok(json!({
+                    "id": id,
+                    "kind": kind,
+                    "title": title,
+                    "body": body,
+                    "thread_type": thread_type,
+                    "thread_id": thread_id,
+                    "msg_id": msg_id,
+                    "ts": ts,
+                    "read_at": read_at,
+                    "unread": read_at <= 0.0,
+                    "read": read_at > 0.0,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((items, counts_json, unread_count))
+    }
+
+    pub fn mark_notifications_read(
+        &self,
+        id: Option<&str>,
+        all: bool,
+        kind: Option<&str>,
+        now: f64,
+    ) -> Result<(usize, u64), Error> {
+        let read_ts = if now.is_finite() && now > 0.0 {
+            now
+        } else {
+            auth::now()
+        };
+        let conn = self.conn.lock().unwrap();
+        let updated = if all {
+            if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+                conn.execute(
+                    "UPDATE notifications SET read_at = ?1 WHERE read_at <= 0 AND kind = ?2",
+                    params![read_ts, k],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE notifications SET read_at = ?1 WHERE read_at <= 0",
+                    params![read_ts],
+                )?
+            }
+        } else if let Some(nid) = id.map(str::trim).filter(|s| !s.is_empty()) {
+            conn.execute(
+                "UPDATE notifications SET read_at = ?1 WHERE id = ?2 AND read_at <= 0",
+                params![read_ts, nid],
+            )?
+        } else {
+            0_usize
+        };
+        let remaining_unread: u64 = conn.query_row(
+            "SELECT COUNT(*) FROM notifications WHERE read_at <= 0",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((updated, remaining_unread))
     }
 
     /// Tải tự động theo loại tệp: {file|photo|video|voice: {on:bool, max_mb:1..=2048}}; loại thiếu giữ giá trị hiện có, loại lạ bị từ chối.

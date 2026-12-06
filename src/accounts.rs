@@ -20,10 +20,21 @@ fn private_account_dir(path: &Path) -> io::Result<()> {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
+struct AccountProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    avatar: String,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct Metadata {
     root_uid: String,
     default: String,
     labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    profiles: BTreeMap<String, AccountProfile>,
 }
 
 pub(crate) struct Accounts {
@@ -82,6 +93,67 @@ impl Accounts {
             .take(80).collect();
         let mut next = self.metadata.clone();
         next.labels.insert(uid.into(), label.trim().into());
+        self.persist(next)
+    }
+
+    pub(crate) fn profile(&self, uid: &str) -> (&str, &str) {
+        self.metadata
+            .profiles
+            .get(uid)
+            .map(|p| (p.display_name.as_str(), p.avatar.as_str()))
+            .unwrap_or(("", ""))
+    }
+
+    pub(crate) fn set_profile(&mut self, uid: &str, display_name: &str, avatar: &str) -> io::Result<()> {
+        if !valid_uid(uid) {
+            return Ok(());
+        }
+        let stripped_name: String = display_name
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            })
+            .collect();
+        let clean_name: String = stripped_name.trim().chars().take(120).collect();
+        let clean_name = clean_name.trim().to_owned();
+        let clean_avatar = {
+            let t = avatar.trim();
+            let http_ok = t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                || t.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+            if http_ok
+                && !t.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
+                })
+                && t.chars().count() <= 2048
+            {
+                t.to_owned()
+            } else {
+                String::new()
+            }
+        };
+        if clean_name.is_empty() && clean_avatar.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.metadata.clone();
+        let entry = next.profiles.entry(uid.into()).or_default();
+        let mut changed = false;
+        if !clean_name.is_empty() && entry.display_name != clean_name {
+            entry.display_name = clean_name;
+            changed = true;
+        }
+        if !clean_avatar.is_empty() && entry.avatar != clean_avatar {
+            entry.avatar = clean_avatar;
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
         self.persist(next)
     }
 
@@ -162,5 +234,52 @@ mod tests {
             assert!(!accounts.additional().contains_key("two"));
             assert!(accounts.prepare_additional("two").is_err());
         }
+    }
+
+    #[test]
+    fn profile_sanitizes_fields_updates_partially_and_skips_unchanged_writes() {
+        let root = Fixture::new();
+        let mut accounts = Accounts::open(&root.0, None);
+        assert_eq!(accounts.profile("123"), ("", ""));
+
+        accounts.set_profile("123", "   ", "javascript:alert(1)").unwrap();
+        assert_eq!(accounts.profile("123"), ("", ""));
+        assert!(!root.0.join("accounts.json").exists());
+
+        let long_name = format!("  \n\u{202e}{}  ", "a".repeat(150));
+        accounts
+            .set_profile("123", &long_name, "  HTTPS://example.invalid/avatar.png  ")
+            .unwrap();
+        let (name, avatar) = accounts.profile("123");
+        assert_eq!(name.chars().count(), 120);
+        assert_eq!(avatar, "HTTPS://example.invalid/avatar.png");
+
+        accounts.set_profile("123", "Nguyễn Văn A", "https://example.invalid/bad url").unwrap();
+        assert_eq!(
+            accounts.profile("123"),
+            ("Nguyễn Văn A", "HTTPS://example.invalid/avatar.png")
+        );
+
+        let too_long_url = format!("https://example.invalid/{}", "x".repeat(2040));
+        accounts.set_profile("123", "", &too_long_url).unwrap();
+        assert_eq!(
+            accounts.profile("123"),
+            ("Nguyễn Văn A", "HTTPS://example.invalid/avatar.png")
+        );
+
+        let path = root.0.join("accounts.json");
+        let before = fs::read(&path).unwrap();
+        fs::write(&path, b"{corrupt").unwrap();
+        accounts
+            .set_profile("123", "Nguyễn Văn A", "HTTPS://example.invalid/avatar.png")
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{corrupt");
+
+        write_private_atomic(&path, &before).unwrap();
+        let reopened = Accounts::open(&root.0, None);
+        assert_eq!(
+            reopened.profile("123"),
+            ("Nguyễn Văn A", "HTTPS://example.invalid/avatar.png")
+        );
     }
 }

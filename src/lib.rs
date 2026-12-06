@@ -53,3 +53,4 @@ pub mod ha_ingress;
 pub mod webhooks;
 pub mod receive;
 pub mod calls;
+pub mod backup;
