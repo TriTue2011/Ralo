@@ -555,7 +555,7 @@ test("CSS parser (kiểm chứng ĐỎ trên mã cũ): bắt được >= 87 dòn
 // =============================================================================
 // 2. Mô phỏng Safari 15 (tước toàn bộ @supports color-mix) + look.js trong VM
 // =============================================================================
-test("look.js: không chứa color-mix( và hoạt động đúng trên Safari 15 giả lập cho cả 11 chủ đề x 7 màu nhấn", () => {
+test("look.js: không chứa color-mix( và hoạt động đúng trên Safari 15 giả lập cho cả 12 chủ đề x 8 màu nhấn", () => {
   assert.equal(/color-mix\s*\(/i.test(lookSrc), false, "look.js không được chứa color-mix(");
 
   const colorVars = [
@@ -586,12 +586,13 @@ test("look.js: không chứa color-mix( và hoạt động đúng trên Safari 1
     { theme: "amoled", dark: true, label: "amoled" },
     { theme: "rose", dark: false, label: "rose" },
     { theme: "ocean", dark: false, label: "ocean" },
+    { theme: "workspace", dark: true, label: "workspace" },
   ];
 
   const vmEnv = createSafari15LookVm(false);
   const accents = Array.from(vmEnv.Look.OPTS.accent, (a) => a[0]);
-  assert.deepEqual(accents, ["ralo", "blue", "green", "purple", "orange", "pink", "teal"]);
-  assert.equal(themeCases.length, 11);
+  assert.deepEqual(accents, ["ralo", "blue", "green", "purple", "orange", "pink", "teal", "indigo"]);
+  assert.equal(themeCases.length, 12);
 
   for (const tc of themeCases) {
     vmEnv.setDarkScheme(tc.dark);
@@ -728,6 +729,7 @@ test("Safari 15 CSS stripped: tước bỏ @supports (color: color-mix(...)) v�
     { selector: ':root[data-theme="amoled"]', at: null },
     { selector: ':root[data-theme="rose"]', at: null },
     { selector: ':root[data-theme="ocean"]', at: null },
+    { selector: ':root[data-theme="workspace"]', at: null },
   ];
 
   const requiredThemeVars = ["--bg", "--surface", "--text", "--accent-fg", "--accent-soft", "--rail-bg", "--hdr-a", "--hdr-b", "--bubble-out"];

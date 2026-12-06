@@ -17,7 +17,7 @@ test("THEMES: danh sách ở trình duyệt, máy chủ và CSS khớp nhau", ()
 
 test("THEMES: chủ đề thêm mới có đủ biến màu và chữ đạt WCAG AA", () => {
   const need = ["bg", "surface", "surface-2", "hover", "line", "text", "muted", "accent", "accent-ink", "accent-soft", "rail-bg", "hdr-a", "hdr-b", "chat-bg", "bubble-out", "bubble-in", "bubble-out-ink"];
-  for (const t of ["sepia", "forest", "amoled", "rose", "ocean"]) {
+  for (const t of ["sepia", "forest", "amoled", "rose", "ocean", "workspace"]) {
     const block = css.match(new RegExp(`:root\\[data-theme="${t}"\\] \\{([^}]*)\\}`))[1], v = Object.fromEntries([...block.matchAll(/--([a-z0-9-]+):\s*(#[0-9a-fA-F]{6})/g)].map((m) => [m[1], m[2]]));
     for (const k of need) assert.ok(v[k], `${t}: thiếu --${k}`);
     for (const [name, fg, bg] of [["chữ/nền", "text", "bg"], ["chữ/mặt", "text", "surface"], ["chữ/bong bóng nhận", "text", "bubble-in"], ["chữ/bong bóng gửi", "bubble-out-ink", "bubble-out"], ["chữ nút/màu nhấn", "accent-ink", "accent"], ["chữ phụ/mặt", "muted", "surface"]]) {

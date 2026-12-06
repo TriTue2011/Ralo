@@ -4,14 +4,14 @@
   "use strict";
   var KEY = "zalo-look", WKEY = "zalo-cols";
   var OPTS = {
-    theme: [["auto", "Theo máy"], ["light", "Sáng"], ["dark", "Tối"], ["midnight", "Nửa đêm"], ["contrast", "Tương phản cao"], ["sepia", "Giấy cũ"], ["forest", "Rừng đêm"], ["amoled", "Đen tuyền (AMOLED)"], ["rose", "Hồng phấn"], ["ocean", "Biển xanh"]],
+    theme: [["auto", "Theo máy"], ["light", "Sáng"], ["dark", "Tối"], ["midnight", "Nửa đêm"], ["contrast", "Tương phản cao"], ["sepia", "Giấy cũ"], ["forest", "Rừng đêm"], ["amoled", "Đen tuyền (AMOLED)"], ["rose", "Hồng phấn"], ["ocean", "Biển xanh"], ["workspace", "Workspace"]],
     font: [["zalo", "Mặc định Ralo"], ["system", "Hệ thống"], ["sans", "Không chân (IBM Plex)"], ["serif", "Có chân"], ["mono", "Đơn cách"],
       ["arial", "Arial"], ["times", "Times New Roman"], ["georgia", "Georgia"], ["verdana", "Verdana"], ["tahoma", "Tahoma"], ["trebuchet", "Trebuchet MS"],
       ["segoe", "Segoe UI"], ["roboto", "Roboto"], ["calibri", "Calibri"], ["cambria", "Cambria"], ["palatino", "Palatino"], ["garamond", "Garamond"],
       ["couriernew", "Courier New"], ["consolas", "Consolas"], ["comic", "Comic Sans MS"], ["dejavu", "DejaVu Sans"], ["noto", "Noto Sans"], ["liberation", "Liberation Sans"]],
     fscope: [["chat", "Chỉ khung chat"], ["all", "Cả giao diện"]],
     fsize: [["auto", "Tự động"], ["sm", "Nhỏ"], ["md", "Vừa"], ["lg", "Lớn"], ["xl", "Rất lớn"]],
-    accent: [["ralo", "Ralo (cam gỉ)"], ["blue", "Xanh dương"], ["green", "Xanh lá"], ["purple", "Tím"], ["orange", "Cam"], ["pink", "Hồng"], ["teal", "Xanh ngọc"]],
+    accent: [["ralo", "Ralo (cam gỉ)"], ["blue", "Xanh dương"], ["green", "Xanh lá"], ["purple", "Tím"], ["orange", "Cam"], ["pink", "Hồng"], ["teal", "Xanh ngọc"], ["indigo", "Chàm Workspace"]],
     bubble: [["classic", "Cổ điển"], ["rounded", "Bo tròn"], ["compact", "Gọn"]],
     lh: [["compact", "Chặt"], ["normal", "Vừa"], ["relaxed", "Thoáng"]],
     bg: [["plain", "Phẳng"], ["pattern", "Chấm"], ["gradient", "Chuyển màu"]],
@@ -84,7 +84,8 @@
     purple: "#6d3fd1",
     orange: "#b24f00",
     pink: "#c2255c",
-    teal: "#0b6b66"
+    teal: "#0b6b66",
+    indigo: "#4a5ae8"
   };
   var LH = { compact: "1.25", normal: "1.45", relaxed: "1.7" };
   var SIZE_MIN = 12, SIZE_MAX = 22;
@@ -150,7 +151,8 @@
     forest: { surface: "#111c16", text: "#dcebe1", bubbleIn: "#14211a", soft: 22, rail: 48, ha: 50, hb: 66, bub: 30, mout: 36, fgMode: "white", fgPct: 68, pillBg: "#dcfce7", pillInk: "#064e24" },
     amoled: { surface: "#000000", text: "#e8e8e8", bubbleIn: "#101010", soft: 20, rail: 22, ha: 18, hb: 30, bub: 26, mout: 36, fgMode: "white", fgPct: 66, pillBg: "mix16", pillInk: "mix82" },
     rose: { surface: "#ffffff", text: "#3a1f27", bubbleIn: "#ffffff", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
-    ocean: { surface: "#ffffff", text: "#12313a", bubbleIn: "#ffffff", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" }
+    ocean: { surface: "#ffffff", text: "#12313a", bubbleIn: "#ffffff", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
+    workspace: { surface: "#0f121d", text: "#f1f5f9", bubbleIn: "#161a29", soft: 22, rail: 28, railBase: "#0f121d", ha: 44, hb: 60, bub: 28, mout: 36, fgMode: "white", fgPct: 62, pillBg: "mix16", pillInk: "mix82" }
   };
   function effectiveTheme(theme) {
     if (theme === "auto") {
@@ -169,16 +171,17 @@
     var railPillInk = t.pillInk;
     if (t.pillInk === "mix88") railPillInk = mixHex(accent, 88, "#000000");
     else if (t.pillInk === "mix82") railPillInk = mixHex(accent, 82, "#000000");
+    var darkBase = t.railBase || "#000000";
     return {
       accent: accent,
       accentRgb: hexToRgbStr(accent),
       accentFg: accentFg,
       accentSoft: mixHex(accent, t.soft, t.surface),
-      railBg: mixHex(accent, t.rail, "#000000"),
+      railBg: mixHex(accent, t.rail, darkBase),
       railPillBg: railPillBg,
       railPillInk: railPillInk,
-      hdrA: mixHex(accent, t.ha, "#000000"),
-      hdrB: mixHex(accent, t.hb, "#000000"),
+      hdrA: mixHex(accent, t.ha, darkBase),
+      hdrB: mixHex(accent, t.hb, darkBase),
       bubbleOut: mixHex(accent, t.bub, t.surface),
       meRingA: mixHex(accent, 75, "#ffffff"),
       meRingB: mixHex(accent, 55, "#ffffff"),
@@ -209,6 +212,7 @@
     // Chuyển một lần (27/11): cài đặt lưu trước khi có màu Ralo mang accent «blue» là MẶC ĐỊNH CŨ, không phải lựa chọn ⇒ sang «ralo».
     // Có rv=1 nghĩa là đã chuyển — chọn lại «blue» sau đó vẫn giữ.
     if (raw.rv !== 1 && raw.accent === "blue") out.accent = "ralo";
+    if (out.theme === "workspace" && !valid(OPTS.accent, raw.accent)) out.accent = "indigo";
     out.rv = 1;
     var n = Number(raw.size);
     if (n === 0 || (n >= SIZE_MIN && n <= SIZE_MAX && n === Math.round(n))) out.size = n;
@@ -338,6 +342,11 @@
   function set(patch) {
     rev++; dirty = true;
     var merged = Object.assign({}, current, patch, { rv: 1 });
+    // Workspace dùng chàm khi chuyển từ màu mặc định; lựa chọn màu rõ ràng luôn được giữ.
+    if (patch && patch.theme === "workspace" && current.theme !== "workspace" &&
+        current.accent === DEFAULT.accent && !Object.prototype.hasOwnProperty.call(patch, "accent")) {
+      merged.accent = "indigo";
+    }
     if (patch && typeof patch.text_shadow !== "boolean") {
       if (patch.bubble_style === "clear" && current.bubble_style !== "clear") merged.text_shadow = true;
       else if (patch.bubble_style && patch.bubble_style !== "clear" && current.bubble_style === "clear") merged.text_shadow = false;
