@@ -4,10 +4,10 @@ use serde_json::{Value,json};
 
 pub fn defaults()->Value {json!({"mic_url":"","mic_format":"auto","camera_url":"","speaker_url":"","echo_guard":false,
     "mic_gain":0,"speaker_gain":0,"echo_delay_min_ms":null,"echo_delay_max_ms":null,"echo_ratio":null,
-    "video":{"width":640,"height":360,"fps":15,"bitrate_kbps":300},"auto_mic":true,"auto_video_on_request":false,"auto_video_delay":0})}
+    "video":{"width":1280,"height":720,"fps":24,"bitrate_kbps":900},"auto_mic":true,"auto_video_on_request":false,"auto_video_delay":0})}
 pub fn defaults_personal()->Value {json!({"mic_url":"browser","mic_format":"auto","camera_url":"browser","speaker_url":"","echo_guard":false,
     "mic_gain":0,"speaker_gain":0,"echo_delay_min_ms":null,"echo_delay_max_ms":null,"echo_ratio":null,
-    "video":{"width":640,"height":360,"fps":15,"bitrate_kbps":300},"auto_mic":false,"auto_video_on_request":false,"auto_video_delay":0})}
+    "video":{"width":1280,"height":720,"fps":24,"bitrate_kbps":900},"auto_mic":false,"auto_video_on_request":false,"auto_video_delay":0})}
 pub fn number(value:&Value)->Option<f64> {value.as_f64().or_else(||value.as_str()?.parse().ok()).filter(|n|n.is_finite())}
 pub fn valid_source(raw:&str,speaker:bool)->bool {
     if raw.is_empty(){return true;}
@@ -131,10 +131,22 @@ pub fn merge_mode(data:&mut Value,patch:&Value,personal:bool)->Result<(),String>
         else{let n=number(val).filter(|n|(0.5..=10.0).contains(n)).ok_or("echo_ratio phai la so tu 0.5 den 10.0")?;data["echo_ratio"]=json!((n*100.0).round_ties_even()/100.0);}
     }
     if let Some(video)=patch.get("video").filter(|v|v.is_object()) {
-        for (key,lo,hi) in [("width",160,1280),("height",120,720),("fps",5,30),("bitrate_kbps",50,1500)] {
+        for (key,lo,hi) in [("width",160,1280),("height",120,720),("fps",5,30),("bitrate_kbps",50,2000)] {
             if let Some(val)=video.get(key){let n=number(val).ok_or_else(||format!("video.{key} khong hop le"))?;data["video"][key]=json!((n as i64).clamp(lo,hi));}
         }
     }Ok(())
+}
+fn is_legacy_default_video(video: &Value) -> bool {
+    let Some(obj) = video.as_object() else { return false; };
+    let eq_i64 = |key: &str, expected: i64| {
+        obj.get(key)
+            .and_then(number)
+            .is_some_and(|n| n.fract() == 0.0 && (n as i64) == expected)
+    };
+    eq_i64("width", 640)
+        && eq_i64("height", 360)
+        && eq_i64("fps", 15)
+        && eq_i64("bitrate_kbps", 300)
 }
 pub struct Devices {path:PathBuf,sets:Mutex<Value>,ha_path:PathBuf,ha:Mutex<Value>,pub personal_mode:bool}
 impl Devices {
@@ -152,6 +164,7 @@ impl Devices {
                 if let Some(obj)=patch.as_object(){
                     for (key,val) in obj {
                         if matches!(key.as_str(),"echo_delay_min_ms"|"echo_delay_max_ms"|"camera_sub_url"){continue;}
+                        if key == "video" && is_legacy_default_video(val) { continue; }
                         let mut one=json!({});
                         one[key]=val.clone();
                         let _=merge_mode(&mut sets[client],&one,personal_mode);
@@ -262,6 +275,10 @@ mod tests {
         assert_eq!(pc["camera_url"], "browser");
         assert_eq!(pc["auto_mic"], false);
         assert_eq!(pc["auto_video_on_request"], false);
+        assert_eq!(
+            pc["video"],
+            json!({"width":1280,"height":720,"fps":24,"bitrate_kbps":900})
+        );
 
         assert_eq!(devices.catalog(), json!({"mic":[],"speaker":[],"camera":[]}));
         assert!(devices.replace_ha(&json!({"mic":[]})).is_err());
@@ -475,5 +492,55 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn legacy_default_video_migrates_in_memory_without_rewriting_file() {
+        let root = crate::test_support::Fixture::new();
+        let path = root.0.join("devices.json");
+        let raw = br#"{"version":2,"web":{"video":{"width":640,"height":360,"fps":15,"bitrate_kbps":300}},"pc":{"video":{"width":640,"height":360,"fps":15,"bitrate_kbps":300}}}"#;
+        crate::storage::write_private_atomic(&path, raw).unwrap();
+        let before_bytes = std::fs::read(&path).unwrap();
+
+        let devices = Devices::open(&root.0);
+        let expected = json!({"width":1280,"height":720,"fps":24,"bitrate_kbps":900});
+        assert_eq!(devices.get("pc")["video"], expected);
+        assert_eq!(devices.get("web")["video"], expected);
+
+        let after_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(after_bytes, before_bytes);
+    }
+
+    #[test]
+    fn custom_video_settings_preserved_and_bitrate_clamped_to_2000() {
+        let root = crate::test_support::Fixture::new();
+        let path = root.0.join("devices.json");
+        let raw = br#"{"version":2,"web":{"video":{"width":640,"height":360,"fps":15,"bitrate_kbps":300}},"pc":{"video":{"width":640,"height":360,"fps":15,"bitrate_kbps":400}}}"#;
+        crate::storage::write_private_atomic(&path, raw).unwrap();
+
+        let devices = Devices::open(&root.0);
+        assert_eq!(
+            devices.get("pc")["video"],
+            json!({"width":640,"height":360,"fps":15,"bitrate_kbps":400})
+        );
+        assert_eq!(
+            devices.get("web")["video"],
+            json!({"width":1280,"height":720,"fps":24,"bitrate_kbps":900})
+        );
+
+        devices
+            .update("pc", &json!({"video":{"bitrate_kbps":2000}}))
+            .unwrap();
+        assert_eq!(devices.get("pc")["video"]["bitrate_kbps"], 2000);
+
+        devices
+            .update("pc", &json!({"video":{"bitrate_kbps":2500}}))
+            .unwrap();
+        assert_eq!(devices.get("pc")["video"]["bitrate_kbps"], 2000);
+
+        devices
+            .update("pc", &json!({"video":{"bitrate_kbps":10}}))
+            .unwrap();
+        assert_eq!(devices.get("pc")["video"]["bitrate_kbps"], 50);
     }
 }

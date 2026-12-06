@@ -1080,6 +1080,9 @@ fn large_200kb_keyframe_is_paced_over_time_and_tracks_keyframes_and_rtcp_feedbac
         height: 1080,
         fps: 25,
         kbps: Some(3400),
+        level: 0,
+        restarts: 0,
+        pli_restarts: 0,
     };
     let (video_tx, active_gen) = media
         .with(call_id, |s| {
@@ -1155,6 +1158,9 @@ fn large_200kb_keyframe_is_paced_over_time_and_tracks_keyframes_and_rtcp_feedbac
     assert_eq!(counters["video_h"], 1080);
     assert_eq!(counters["video_fps"], 25);
     assert_eq!(counters["video_kbps"], 3400);
+    assert_eq!(counters["video_level"], 0);
+    assert_eq!(counters["video_restarts"], 0);
+    assert_eq!(counters["video_pli_restarts"], 0);
 
     let mut rtcp = wire::video_rr(0x22222222, 0x11111111, [7; 4], 42, 0);
     rtcp[17] = 13;
@@ -1917,4 +1923,34 @@ fn should_drop_until_keyframe_enforces_idr_and_pli_cooldowns() {
     let pli_at = t0 + Duration::from_millis(200);
     assert!(!should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(600)));
     assert!(should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(1200)));
+}
+
+#[test]
+fn rtcp_pli_notifies_video_key_req_and_rate_limits_repeat_within_one_second() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, _events) = mpsc::unbounded_channel();
+    let call_id = 308u32;
+    media.start(call_id, &info, CallRole::Caller, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let key_rx = media.with(call_id, |s| Ok(s.video_key_req.subscribe())).unwrap();
+    assert_eq!(*key_rx.borrow(), 0u64);
+
+    let pli = wire::video_pli(0x22222222, 0x11111111, [7; 4]);
+    assert_eq!(pli[0], 15);
+    relay.send_to(&pli, client).unwrap();
+    wait_until(|| *key_rx.borrow() == 1u64);
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_rtcp_pli"] == 1);
+
+    // Second PLI within 1 s is counted in RTCP stats but rate-limited by should_drop_until_keyframe.
+    relay.send_to(&pli, client).unwrap();
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_rtcp_pli"] == 2);
+    assert_eq!(*key_rx.borrow(), 1u64);
+
+    media.stop(call_id).unwrap();
 }

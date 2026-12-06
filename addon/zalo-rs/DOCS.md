@@ -68,6 +68,8 @@ Hai tuỳ chọn đầu dành cho trình nạp kho riêng (`github_token`, `app_
 | `incoming_no_platform` | `ZALO_PC_INCOMING_NO_PLATFORM` | `false` (`0`) | Thử nghiệm A/B: bỏ khóa `platform` khỏi thân trả lời 11303 (`true` sẽ đặt `ZALO_PC_INCOMING_NO_PLATFORM=1`); mặc định giữ `platform:2`. |
 | `incoming_gcc_off` | `ZALO_PC_INCOMING_GCC_OFF` | `false` (`0`) | Thử nghiệm A/B: gửi `gccMode=0`, `gccAudio=0`, `gccSVLR=0` khi đường tắc nghẽn không tương thích (`true` sẽ đặt `ZALO_PC_INCOMING_GCC_OFF=1`). |
 
+> **Lưu ý video phát đi (dùng chung Docker / add-on / macOS):** Cấu hình mặc định là `1280×720@24 fps, 900 kbps` (GOP 3 giây, chèn keyframe theo PLI, giới hạn bitrate tối đa `2000 kbps`). Cấu hình qua WebUI hoặc API `devices.json`, không cần tuỳ chọn add-on riêng.
+
 ## 3. Chế độ không giao diện web (`ui: false`)
 
 Khi đặt `ui: false`, `entrypoint` truyền `ZALO_PC_UI=0` vào `zalo-rs`. Toàn bộ tài nguyên WebUI bị vô hiệu hoá, `/api/*` vẫn hoạt động đầy đủ cho tích hợp Home Assistant và các lệnh tự động hoá.

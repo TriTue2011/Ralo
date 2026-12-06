@@ -993,7 +993,7 @@ impl CallService {
                     call_id,
                     "video_source",
                     &format!(
-                        "mode={mode} w={w} h={h} fps={fps} kbps={kbps} video_tx={} video_frames_tx={} video_keyframes_tx={} rtcp_blocks={} rtcp_loss={} rtcp_nack={} rtcp_pli={} rtcp_jitter={}",
+                        "mode={mode} w={w} h={h} fps={fps} kbps={kbps} video_tx={} video_frames_tx={} video_keyframes_tx={} rtcp_blocks={} rtcp_loss={} rtcp_nack={} rtcp_pli={} rtcp_jitter={} level={} restarts={} pli_restarts={}",
                         c["video_tx"].as_u64().unwrap_or(0),
                         c["video_frames_tx"].as_u64().unwrap_or(0),
                         c["video_keyframes_tx"].as_u64().unwrap_or(0),
@@ -1002,6 +1002,9 @@ impl CallService {
                         c["video_rtcp_nack"].as_u64().unwrap_or(0),
                         c["video_rtcp_pli"].as_u64().unwrap_or(0),
                         c["video_rtcp_jitter"].as_u64().unwrap_or(0),
+                        c["video_level"].as_u64().unwrap_or(0),
+                        c["video_restarts"].as_u64().unwrap_or(0),
+                        c["video_pli_restarts"].as_u64().unwrap_or(0),
                     ),
                 );
             }
@@ -2577,8 +2580,8 @@ impl CallService {
                             call_id,
                             "video_source",
                             &format!(
-                                "mode={mode} w={} h={} fps={} kbps={kbps} video_tx={tx_packets} video_frames_tx={tx_frames} video_keyframes_tx={tx_keyframes} rtcp_blocks={rtcp_blocks} rtcp_loss={rtcp_loss} rtcp_nack={rtcp_nack} rtcp_pli={rtcp_pli} rtcp_jitter={rtcp_jitter}",
-                                info.width, info.height, info.fps,
+                                "mode={mode} w={} h={} fps={} kbps={kbps} video_tx={tx_packets} video_frames_tx={tx_frames} video_keyframes_tx={tx_keyframes} rtcp_blocks={rtcp_blocks} rtcp_loss={rtcp_loss} rtcp_nack={rtcp_nack} rtcp_pli={rtcp_pli} rtcp_jitter={rtcp_jitter} level={} restarts={} pli_restarts={}",
+                                info.width, info.height, info.fps, info.level, info.restarts, info.pli_restarts,
                             ),
                         );
                     }

@@ -12593,7 +12593,7 @@ async function setCalls() {
       h("p", { class: "inote" }, "Để trống = không dùng; loa HA bình thường vẫn do tích hợp Home Assistant điều khiển.")),
     section("set-camera", "Camera (hình gửi sang bên kia)",
       txt("dev-camera-url", "Nguồn camera (URL)", d.camera_url, "rtsp://… (go2rtc, nên dùng luồng -sub) · http(s)://… · test"),
-      h("div", { class: "grid4" }, num("dev-width", "Rộng", v.width || 640, 160, 1280, 2), num("dev-height", "Cao", v.height || 360, 120, 720, 2), num("dev-fps", "Khung/giây", v.fps || 15, 5, 30, 1), num("dev-bitrate", "Kbps", v.bitrate_kbps || 300, 50, 1500, 10)),
+      h("div", { class: "grid4" }, num("dev-width", "Rộng", v.width || 1280, 160, 1280, 2), num("dev-height", "Cao", v.height || 720, 120, 720, 2), num("dev-fps", "Khung/giây", v.fps || 24, 5, 30, 1), num("dev-bitrate", "Kbps", v.bitrate_kbps || 900, 50, 2000, 10)),
       chk("dev-auto-video", "Bên kia xin chuyển sang video: tự đồng ý và phát camera mặc định", d.auto_video_on_request),
       num("dev-auto-delay", "Chờ trước khi tự đồng ý (giây, 0 = ngay)", d.auto_video_delay || 0, 0, 120, 1)),
     h("button", { class: "btn primary", type: "button", onclick: save }, "Lưu cài đặt cuộc gọi"), note);
