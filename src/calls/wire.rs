@@ -78,6 +78,270 @@ pub fn peer_camera(p:&[u8],own:u32,peer:Option<u32>)->Option<bool> {
     let id=u32::from_le_bytes(p[10..14].try_into().ok()?);
     (id!=0&&id!=own&&peer.is_none_or(|peer|peer==id)).then_some(p[20]==7)
 }
+
+pub const CTRL_VIDEO_UPGRADE_REQUEST: u32 = 2;
+pub const CTRL_CAMERA_ON: u32 = 7;
+pub const CTRL_CAMERA_OFF: u32 = 8;
+pub const CTRL_VIDEO_UPGRADE_ACCEPT: u32 = 10;
+pub const CTRL_VIDEO_UPGRADE_REJECT: u32 = 11;
+pub const VIDEO_UPGRADE_REQUEST_JSON: &str = r##"{"reason":"HomeApp"}"##;
+pub const VIDEO_UPGRADE_REJECT_JSON: &str = r##"{"reason":"RejectSwitchVideo"}"##;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallControlKind {
+    VideoUpgradeRequest,
+    CameraOn,
+    CameraOff,
+    VideoUpgradeAccept,
+    VideoUpgradeReject,
+    Unknown(u32),
+}
+
+impl CallControlKind {
+    pub fn from_code(code: u32) -> Self {
+        match code {
+            CTRL_VIDEO_UPGRADE_REQUEST => Self::VideoUpgradeRequest,
+            CTRL_CAMERA_ON => Self::CameraOn,
+            CTRL_CAMERA_OFF => Self::CameraOff,
+            CTRL_VIDEO_UPGRADE_ACCEPT => Self::VideoUpgradeAccept,
+            CTRL_VIDEO_UPGRADE_REJECT => Self::VideoUpgradeReject,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn code(self) -> u32 {
+        match self {
+            Self::VideoUpgradeRequest => CTRL_VIDEO_UPGRADE_REQUEST,
+            Self::CameraOn => CTRL_CAMERA_ON,
+            Self::CameraOff => CTRL_CAMERA_OFF,
+            Self::VideoUpgradeAccept => CTRL_VIDEO_UPGRADE_ACCEPT,
+            Self::VideoUpgradeReject => CTRL_VIDEO_UPGRADE_REJECT,
+            Self::Unknown(c) => c,
+        }
+    }
+
+    pub fn trace_act(self) -> String {
+        match self {
+            Self::VideoUpgradeRequest => "request".to_owned(),
+            Self::CameraOn => "camera_on".to_owned(),
+            Self::CameraOff => "camera_off".to_owned(),
+            Self::VideoUpgradeAccept => "accept".to_owned(),
+            Self::VideoUpgradeReject => "reject".to_owned(),
+            Self::Unknown(c) => format!("unknown_{c}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallControl421 {
+    pub peer_uid: u32,
+    pub call_id: u32,
+    pub flag: u32,
+    pub json: String,
+    pub code: u32,
+}
+
+impl CallControl421 {
+    pub fn video_upgrade_request(peer_uid: u32, call_id: u32) -> Self {
+        Self {
+            peer_uid,
+            call_id,
+            flag: 0,
+            json: VIDEO_UPGRADE_REQUEST_JSON.to_owned(),
+            code: CTRL_VIDEO_UPGRADE_REQUEST,
+        }
+    }
+
+    pub fn video_upgrade_accept(peer_uid: u32, call_id: u32) -> Self {
+        Self {
+            peer_uid,
+            call_id,
+            flag: 1,
+            json: String::new(),
+            code: CTRL_VIDEO_UPGRADE_ACCEPT,
+        }
+    }
+
+    pub fn video_upgrade_reject(peer_uid: u32, call_id: u32) -> Self {
+        Self {
+            peer_uid,
+            call_id,
+            flag: 0,
+            json: VIDEO_UPGRADE_REJECT_JSON.to_owned(),
+            code: CTRL_VIDEO_UPGRADE_REJECT,
+        }
+    }
+
+    pub fn camera(peer_uid: u32, call_id: u32, on: bool) -> Self {
+        Self {
+            peer_uid,
+            call_id,
+            flag: u32::from(on),
+            json: String::new(),
+            code: if on { CTRL_CAMERA_ON } else { CTRL_CAMERA_OFF },
+        }
+    }
+
+    pub fn kind(&self) -> CallControlKind {
+        CallControlKind::from_code(self.code)
+    }
+}
+
+fn clamp_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Encode command 421 control payload:
+/// `peerUid u32 LE | callId u32 LE | flag u32 LE | lenJSON u16 LE | JSON | code u32 LE`.
+pub fn encode_control_421(msg: &CallControl421) -> Vec<u8> {
+    let json_bytes = clamp_utf8(&msg.json, u16::MAX as usize).as_bytes();
+    let mut out = Vec::with_capacity(18usize + json_bytes.len());
+    out.extend_from_slice(&msg.peer_uid.to_le_bytes());
+    out.extend_from_slice(&msg.call_id.to_le_bytes());
+    out.extend_from_slice(&msg.flag.to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(json_bytes);
+    out.extend_from_slice(&msg.code.to_le_bytes());
+    out
+}
+
+/// Decode command 421 control payload without panicking on unknown codes or truncated input.
+pub fn decode_control_421(buf: &[u8]) -> Option<CallControl421> {
+    if buf.len() < 18 {
+        return None;
+    }
+    let peer_uid = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    let call_id = u32::from_le_bytes(buf[4..8].try_into().ok()?);
+    let flag = u32::from_le_bytes(buf[8..12].try_into().ok()?);
+    let json_len = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+    if 18usize.checked_add(json_len) != Some(buf.len()) {
+        return None;
+    }
+    let json_end = 14usize + json_len;
+    let json = std::str::from_utf8(&buf[14..json_end]).ok()?.to_owned();
+    let code = u32::from_le_bytes(buf[json_end..json_end + 4].try_into().ok()?);
+    Some(CallControl421 { peer_uid, call_id, flag, json, code })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayControl {
+    pub sender: u32,
+    pub code: u32,
+    pub json: Option<String>,
+}
+
+impl RelayControl {
+    pub fn kind(&self) -> CallControlKind {
+        CallControlKind::from_code(self.code)
+    }
+}
+
+/// Encode relay forward kind 32 control packet (empty JSON matches `camera()` 29-byte shape).
+pub fn relay_control(ssrc: u32, session: [u8; 4], code: u8, json: Option<&str>) -> Vec<u8> {
+    let Some(text) = json.filter(|s| !s.is_empty()) else {
+        let mut p = vec![0u8; 29];
+        p[..2].copy_from_slice(&[1, 1]);
+        p[10..14].copy_from_slice(&ssrc.to_le_bytes());
+        p[14..18].copy_from_slice(&session);
+        p[18] = 32;
+        p[20] = code;
+        p[21] = 4;
+        return p;
+    };
+    let bytes = clamp_utf8(text, 1024usize).as_bytes();
+    let mut p = vec![0u8; 25usize + bytes.len()];
+    p[..2].copy_from_slice(&[1, 1]);
+    p[10..14].copy_from_slice(&ssrc.to_le_bytes());
+    p[14..18].copy_from_slice(&session);
+    p[18] = 32;
+    p[20] = code;
+    p[21..25].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    p[25..].copy_from_slice(bytes);
+    p
+}
+
+/// Carry the captured 421 payload over the existing relay forward channel.
+pub fn relay_control_421(ssrc: u32, peer: u32, call: u32, session: [u8; 4], code: u8, json: Option<&str>) -> Vec<u8> {
+    let payload = encode_control_421(&CallControl421 {
+        peer_uid: peer, call_id: call, flag: u32::from(code == CTRL_VIDEO_UPGRADE_ACCEPT as u8),
+        json: json.unwrap_or("").to_owned(), code: u32::from(code),
+    });
+    let mut packet = vec![0u8; 25];
+    packet[..2].copy_from_slice(&[1, 1]);
+    packet[10..14].copy_from_slice(&ssrc.to_le_bytes());
+    packet[14..18].copy_from_slice(&session);
+    packet[18] = 32;
+    packet[20] = code;
+    packet[21..25].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    packet.extend(payload);
+    packet
+}
+
+fn valid_control_json(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| value.is_object())
+}
+
+/// Parse incoming relay forward kind 32 control packet (`[2, 1, ..., 32, 0, code, ...]`).
+pub fn parse_relay_control(p: &[u8], own: u32, peer: Option<u32>) -> Option<RelayControl> {
+    if p.len() <= 25 || p[..2] != [2, 1] || p[18..20] != [32, 0] {
+        return None;
+    }
+    let sender = u32::from_le_bytes(p[10..14].try_into().ok()?);
+    if sender == 0 || sender == own || !peer.is_none_or(|peer| peer == sender) {
+        return None;
+    }
+    let code = u32::from(p[20]);
+    if p.len() == 29 && p[21..29] == [4, 0, 0, 0, 0, 0, 0, 0] {
+        return Some(RelayControl { sender, code, json: None });
+    }
+    let len32 = u32::from_le_bytes(p[21..25].try_into().ok()?) as usize;
+    if 25usize.checked_add(len32) == Some(p.len()) {
+        if let Some(c421) = decode_control_421(&p[25..]) {
+            if !c421.json.is_empty() && !valid_control_json(&c421.json) { return None; }
+            return Some(RelayControl {
+                sender,
+                code: c421.code,
+                json: (!c421.json.is_empty()).then_some(c421.json),
+            });
+        }
+        if let Ok(s) = std::str::from_utf8(&p[25..]) {
+            if !valid_control_json(s) { return None; }
+            return Some(RelayControl {
+                sender,
+                code,
+                json: (!s.is_empty()).then(|| s.to_owned()),
+            });
+        }
+        return None;
+    }
+    let len16 = u16::from_le_bytes([p[21], p[22]]) as usize;
+    if len16 > 0 && 23usize.checked_add(len16) == Some(p.len()) {
+        if let Ok(s) = std::str::from_utf8(&p[23..]) {
+            if !valid_control_json(s) { return None; }
+            return Some(RelayControl {
+                sender,
+                code,
+                json: Some(s.to_owned()),
+            });
+        }
+    }
+    if let Some(c421) = decode_control_421(&p[21..]) {
+        if !c421.json.is_empty() && !valid_control_json(&c421.json) { return None; }
+        return Some(RelayControl {
+            sender,
+            code: c421.code,
+            json: (!c421.json.is_empty()).then_some(c421.json),
+        });
+    }
+    None
+}
 pub fn video_pli(own:u32,peer:u32,session:[u8;4])->Vec<u8> {
     let mut p=vec![15];p.extend(session);p.extend([0x80,201,0,1]);p.extend(own.to_be_bytes());
     p.extend([0x81,206,0,2]);p.extend(own.to_be_bytes());p.extend(peer.to_be_bytes());p
@@ -799,5 +1063,197 @@ mod tests {
         let capped = video_nack_seqs(&many, peer, own);
         assert_eq!(capped.len(), 64usize);
         assert_eq!(capped, (0u16..64u16).collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn control_421_encode_decode_layouts_unknown_and_truncation() {
+        let req = CallControl421::video_upgrade_request(0x22222222, 0x04030201);
+        assert_eq!(req.kind(), CallControlKind::VideoUpgradeRequest);
+        assert_eq!(req.kind().trace_act(), "request");
+        let req_bytes = encode_control_421(&req);
+        assert_eq!(req_bytes.len(), 18 + VIDEO_UPGRADE_REQUEST_JSON.len());
+        assert_eq!(&req_bytes[0..4], &0x22222222u32.to_le_bytes());
+        assert_eq!(&req_bytes[4..8], &0x04030201u32.to_le_bytes());
+        assert_eq!(&req_bytes[8..12], &0u32.to_le_bytes());
+        assert_eq!(&req_bytes[12..14], &(VIDEO_UPGRADE_REQUEST_JSON.len() as u16).to_le_bytes());
+        assert_eq!(&req_bytes[14..14 + VIDEO_UPGRADE_REQUEST_JSON.len()], VIDEO_UPGRADE_REQUEST_JSON.as_bytes());
+        assert_eq!(&req_bytes[14 + VIDEO_UPGRADE_REQUEST_JSON.len()..], &2u32.to_le_bytes());
+        assert_eq!(decode_control_421(&req_bytes), Some(req.clone()));
+        for n in 0..req_bytes.len() {
+            assert_eq!(decode_control_421(&req_bytes[..n]), None, "trunc {n}");
+        }
+
+        let acc = CallControl421::video_upgrade_accept(11, 22);
+        assert_eq!(acc.kind(), CallControlKind::VideoUpgradeAccept);
+        assert_eq!(acc.kind().trace_act(), "accept");
+        let acc_bytes = encode_control_421(&acc);
+        assert_eq!(acc_bytes.len(), 18);
+        assert_eq!(decode_control_421(&acc_bytes), Some(acc));
+
+        let rej = CallControl421::video_upgrade_reject(11, 22);
+        assert_eq!(rej.kind(), CallControlKind::VideoUpgradeReject);
+        assert_eq!(rej.kind().trace_act(), "reject");
+        assert_eq!(decode_control_421(&encode_control_421(&rej)), Some(rej));
+
+        let cam_on = CallControl421::camera(11, 22, true);
+        let cam_off = CallControl421::camera(11, 22, false);
+        assert_eq!(cam_on.kind(), CallControlKind::CameraOn);
+        assert_eq!(cam_on.kind().trace_act(), "camera_on");
+        assert_eq!(cam_off.kind(), CallControlKind::CameraOff);
+        assert_eq!(cam_off.kind().trace_act(), "camera_off");
+        assert_eq!(decode_control_421(&encode_control_421(&cam_on)), Some(cam_on));
+        assert_eq!(decode_control_421(&encode_control_421(&cam_off)), Some(cam_off));
+
+        let unknown = CallControl421 {
+            peer_uid: 1,
+            call_id: 2,
+            flag: 3,
+            json: String::new(),
+            code: 99,
+        };
+        let decoded_unk = decode_control_421(&encode_control_421(&unknown)).unwrap();
+        assert_eq!(decoded_unk.kind(), CallControlKind::Unknown(99));
+        assert_eq!(decoded_unk.kind().code(), 99);
+        assert_eq!(decoded_unk.kind().trace_act(), "unknown_99");
+
+        // UTF-8 clamping near u16::MAX boundary must not split multibyte char.
+        let huge = "á".repeat(40000); // 80,000 bytes
+        let big_msg = CallControl421 {
+            peer_uid: 1,
+            call_id: 2,
+            flag: 0,
+            json: huge,
+            code: 2,
+        };
+        let encoded_big = encode_control_421(&big_msg);
+        let decoded_big = decode_control_421(&encoded_big).unwrap();
+        assert!(decoded_big.json.len() <= u16::MAX as usize);
+    }
+
+    #[test]
+    fn relay_control_roundtrip_ping_collision_and_truncation() {
+        let own = 0x11111111u32;
+        let peer = 0x22222222u32;
+        let session = [0xaa, 0xbb, 0xcc, 0xdd];
+
+        // Empty JSON matches camera() byte-for-byte for 7/8.
+        assert_eq!(relay_control(own, session, 7, None), camera(own, session, true));
+        assert_eq!(relay_control(own, session, 8, Some("")), camera(own, session, false));
+
+        let mut req_pkt = relay_control(peer, session, 2, Some(VIDEO_UPGRADE_REQUEST_JSON));
+        req_pkt[0] = 2;
+        assert_eq!(
+            parse_relay_control(&req_pkt, own, Some(peer)),
+            Some(RelayControl {
+                sender: peer,
+                code: 2,
+                json: Some(VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
+            })
+        );
+        for n in 0..req_pkt.len() {
+            assert_eq!(parse_relay_control(&req_pkt[..n], own, Some(peer)), None);
+        }
+        // u32 JSON length truncated by two bytes must not be reinterpreted as u16 JSON.
+        let mut truncated = req_pkt.clone();
+        truncated.truncate(truncated.len() - 2);
+        assert_eq!(parse_relay_control(&truncated, own, Some(peer)), None);
+        let mut invalid_json = relay_control(peer, session, 2, Some("not JSON"));
+        invalid_json[0] = 2;
+        assert_eq!(parse_relay_control(&invalid_json, own, Some(peer)), None);
+        assert_eq!(parse_relay_control(&req_pkt, peer, None), None);
+        assert_eq!(parse_relay_control(&req_pkt, own, Some(0x33333333)), None);
+
+        let mut acc_pkt = relay_control(peer, session, 10, None);
+        acc_pkt[0] = 2;
+        assert_eq!(
+            parse_relay_control(&acc_pkt, own, Some(peer)),
+            Some(RelayControl { sender: peer, code: 10, json: None })
+        );
+
+        let mut rej_pkt = relay_control(peer, session, 11, Some(VIDEO_UPGRADE_REJECT_JSON));
+        rej_pkt[0] = 2;
+        assert_eq!(
+            parse_relay_control(&rej_pkt, own, Some(peer)),
+            Some(RelayControl {
+                sender: peer,
+                code: 11,
+                json: Some(VIDEO_UPGRADE_REJECT_JSON.to_owned()),
+            })
+        );
+
+        // Forwarded 45-byte ping (code=10, len32=20, binary body) must NOT parse as control accept.
+        let mut ping_fwd = ping(peer, session, 7, 42);
+        ping_fwd[0] = 2;
+        assert_eq!(ping_fwd.len(), 45);
+        assert_eq!(parse_relay_control(&ping_fwd, own, Some(peer)), None);
+
+        // 20-byte JSON with code=10 starting with '{' DOES parse as control accept.
+        let json20 = r#"{"reason":"accept0"}"#;
+        assert_eq!(json20.len(), 20);
+        let mut json20_pkt = relay_control(peer, session, 10, Some(json20));
+        json20_pkt[0] = 2;
+        assert_eq!(
+            parse_relay_control(&json20_pkt, own, Some(peer)),
+            Some(RelayControl {
+                sender: peer,
+                code: 10,
+                json: Some(json20.to_owned()),
+            })
+        );
+
+        // Embedded CallControl421 after u32 length
+        let c421 = encode_control_421(&CallControl421::video_upgrade_request(own, 999));
+        let mut emb = vec![0u8; 25 + c421.len()];
+        emb[..2].copy_from_slice(&[2, 1]);
+        emb[10..14].copy_from_slice(&peer.to_le_bytes());
+        emb[14..18].copy_from_slice(&session);
+        emb[18] = 32;
+        emb[20] = 0;
+        emb[21..25].copy_from_slice(&(c421.len() as u32).to_le_bytes());
+        emb[25..].copy_from_slice(&c421);
+        assert_eq!(
+            parse_relay_control(&emb, own, Some(peer)),
+            Some(RelayControl {
+                sender: peer,
+                code: 2,
+                json: Some(VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
+            })
+        );
+
+        // u16 length-prefixed payload
+        let raw_u16 = VIDEO_UPGRADE_REJECT_JSON.as_bytes();
+        let mut u16_pkt = vec![0u8; 23 + raw_u16.len()];
+        u16_pkt[..2].copy_from_slice(&[2, 1]);
+        u16_pkt[10..14].copy_from_slice(&peer.to_le_bytes());
+        u16_pkt[14..18].copy_from_slice(&session);
+        u16_pkt[18] = 32;
+        u16_pkt[20] = 11;
+        u16_pkt[21..23].copy_from_slice(&(raw_u16.len() as u16).to_le_bytes());
+        u16_pkt[23..].copy_from_slice(raw_u16);
+        assert_eq!(
+            parse_relay_control(&u16_pkt, own, Some(peer)),
+            Some(RelayControl {
+                sender: peer,
+                code: 11,
+                json: Some(VIDEO_UPGRADE_REJECT_JSON.to_owned()),
+            })
+        );
+
+        // Raw CallControl421 directly at p[21..]
+        let mut raw_421 = vec![0u8; 21 + c421.len()];
+        raw_421[..2].copy_from_slice(&[2, 1]);
+        raw_421[10..14].copy_from_slice(&peer.to_le_bytes());
+        raw_421[14..18].copy_from_slice(&session);
+        raw_421[18] = 32;
+        raw_421[20] = 0;
+        raw_421[21..].copy_from_slice(&c421);
+        assert_eq!(
+            parse_relay_control(&raw_421, own, Some(peer)),
+            Some(RelayControl {
+                sender: peer,
+                code: 2,
+                json: Some(VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
+            })
+        );
     }
 }

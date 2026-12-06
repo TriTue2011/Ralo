@@ -118,6 +118,7 @@ async fn same_call_event_from_ctrl_poll_and_ws_creates_one_call_webhook_and_trac
 struct RestFakeMedia {
     events:Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>>>,
     starts:AtomicUsize,commands:Mutex<Vec<(String,String,Value)>>,audio:Mutex<Vec<u8>>,
+    controls:Mutex<Vec<(u32,u8,Option<String>)>>,
 }
 impl crate::calls::MediaTransport for RestFakeMedia {
     fn start(&self,_:u32,_:&crate::calls::RelayInfo,_:crate::calls::CallRole,options:crate::calls::MediaOptions,events:tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>)->Result<(),crate::calls::MediaError>{
@@ -127,6 +128,10 @@ impl crate::calls::MediaTransport for RestFakeMedia {
     fn set_hold_media(&self,_:u32,_:bool)->Result<(),crate::calls::MediaError>{Ok(())}
     fn send_audio(&self,_:u32,audio:&[u8])->Result<(),crate::calls::MediaError>{*self.audio.lock().unwrap()=audio.to_vec();Ok(())}
     fn stop(&self,_:u32)->Result<(),crate::calls::MediaError>{self.events.lock().unwrap().take();Ok(())}
+    fn send_control(&self,id:u32,code:u8,json:Option<&str>)->Result<(),crate::calls::MediaError>{
+        self.controls.lock().unwrap().push((id,code,json.map(str::to_owned)));
+        Ok(())
+    }
     fn control(&self,_:u32,command:&crate::calls::media::MediaCommand)->Result<crate::calls::media::MediaState,crate::calls::MediaError>{
         self.commands.lock().unwrap().push((command.action.clone(),command.target.clone(),command.settings.clone()));
         Ok(crate::calls::media::MediaState {mic:if command.action=="start"{Some(json!({"alive":true}))}else{None},..Default::default()})
@@ -161,10 +166,9 @@ async fn rest_answer_media_gain_standby_upgrade_and_say_forward_only_to_fake_med
         assert_eq!((code,body),(400,json!({"error":expected})));assert_eq!(media.commands.lock().unwrap().len(),commands);
     }
     let (up_code, _, upgrade) = send(&app, "POST", "/api/call/upgrade_video", &cookie, r#"{"call_id":777,"camera_url":"test","width":800,"height":600,"fps":20,"bitrate_kbps":500}"#).await;
-    assert_eq!(up_code, 409);
-    assert_eq!(upgrade["ok"], false);
-    assert_eq!(upgrade["error"], "upgrade_video_unsupported");
-    assert!(upgrade["hint"].is_string());
+    assert_eq!(up_code, 200, "{upgrade}");
+    assert_eq!(upgrade["ok"], true);
+    assert_eq!(media.controls.lock().unwrap().as_slice(), &[(777, 2, Some(r##"{"reason":"HomeApp"}"##.to_owned()))]);
     let (vid_code, _, video_res) = send(&app, "POST", "/api/call/video", &cookie, r#"{"call_id":777,"camera_url":"test","width":800,"height":600,"fps":20,"bitrate_kbps":500}"#).await;
     assert_eq!(vid_code, 200);
     assert_eq!(video_res["ok"], true);
@@ -289,7 +293,18 @@ async fn real_video_snapshot_mjpeg_tokens_upgrade_and_end_contract() {
     let ending_view=app.clone().oneshot(HttpRequest::builder().uri(&view_path).body(Body::empty()).unwrap()).await.unwrap();streams.push(ending_view.into_body().into_data_stream());
     let accepted=send(&app,"POST","/api/call/media",&cookie,json!({"call_id":id,"target":"accept_video"}).to_string()).await.2;assert_eq!(accepted["ok"],true);
     let upgraded=send(&app,"POST","/api/call/upgrade_video",&cookie,json!({"call_id":id,"camera_url":"off"}).to_string()).await.2;assert_eq!(upgraded["ok"],true);
-    assert_eq!(signals.lock().unwrap().as_slice(),[json!({"uidTo":"synthetic-peer","callId":id,"status":2}),json!({"uidTo":"synthetic-peer","callId":id,"status":1})]);
+    assert!(signals.lock().unwrap().is_empty());
+    let mut saw_ctrl_10 = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if let Ok((n, _)) = relay.recv_from(&mut buf) {
+            if n == 29 && buf[..2] == [1, 1] && buf[18] == 32 && buf[20] == 10 {
+                saw_ctrl_10 = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_ctrl_10, "expected relay control packet code=10 on UDP");
     let blocked=send(&app,"POST","/api/call/video",&cookie,json!({"call_id":id,"source":"http://synthetic-user:synthetic-camera-password@169.254.169.254/camera"}).to_string()).await.2;
     assert_eq!(blocked["error"],"media_control_failed");
     let camera=send(&app,"POST","/api/call/video",&cookie,json!({"call_id":id,"source":"test"}).to_string()).await.2;
@@ -945,11 +960,12 @@ async fn mjpeg_view_waits_for_fresh_frame_when_cached_picture_is_stale() {
 }
 
 #[tokio::test]
-async fn upgrade_video_incoming_and_zalo_minus100_return_409_without_redundant_packets() {
+async fn upgrade_video_rest_request_accept_reject_and_account_isolation() {
     #[derive(Default)]
     struct UpgradeFakeMedia {
         events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>>>,
         commands: Mutex<Vec<(String, String, Value)>>,
+        controls: Mutex<Vec<(u32, u8, Option<String>)>>,
     }
     impl crate::calls::MediaTransport for UpgradeFakeMedia {
         fn start(
@@ -973,6 +989,10 @@ async fn upgrade_video_incoming_and_zalo_minus100_return_409_without_redundant_p
         fn send_audio(&self, _: u32, _: &[u8]) -> Result<(), crate::calls::MediaError> { Ok(()) }
         fn stop(&self, _: u32) -> Result<(), crate::calls::MediaError> {
             self.events.lock().unwrap().take();
+            Ok(())
+        }
+        fn send_control(&self, id: u32, code: u8, json: Option<&str>) -> Result<(), crate::calls::MediaError> {
+            self.controls.lock().unwrap().push((id, code, json.map(str::to_owned)));
             Ok(())
         }
         fn control(
@@ -1006,10 +1026,10 @@ async fn upgrade_video_incoming_and_zalo_minus100_return_409_without_redundant_p
         (status, serde_json::from_slice(&raw).unwrap())
     }
 
-    // Phần 1: Cuộc thoại đến 777 -> 409 upgrade_video_unsupported, không gửi requestaudio2video hay lệnh upgrade
+    for peer_accept in [false, true] {
+    // 1. Incoming voice call 777 -> action=request works without camera_url, duplicate returns 409 already_pending, accept sends code 10.
     let polls1 = Arc::new(AtomicUsize::new(0));
     let signals1 = Arc::new(AtomicUsize::new(0));
-    let upgrade_reqs1 = Arc::new(AtomicUsize::new(0));
     let server1 = FakeZalo::spawn(
         Router::new()
             .route("/99101/", get({
@@ -1029,16 +1049,11 @@ async fn upgrade_video_incoming_and_zalo_minus100_return_409_without_redundant_p
             }))
             .route("/api/voicecall/{*path}", get({
                 let signals1 = signals1.clone();
-                let upgrade_reqs1 = upgrade_reqs1.clone();
                 move |uri: Uri| {
                     let signals1 = signals1.clone();
-                    let upgrade_reqs1 = upgrade_reqs1.clone();
                     async move {
                         if uri.path().ends_with("ringring") {
                             signals1.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if uri.path().ends_with("requestaudio2video") {
-                            upgrade_reqs1.fetch_add(1, Ordering::Relaxed);
                         }
                         Json(call_envelope(json!({"ok": true})))
                     }
@@ -1046,6 +1061,8 @@ async fn upgrade_video_incoming_and_zalo_minus100_return_409_without_redundant_p
             })),
     ).await;
     let root1 = Fixture::new();
+    let accounts1 = crate::accounts::Accounts::open(&root1.0, None);
+    let two_dir = accounts1.prepare_additional("two").unwrap();
     write_private_atomic(
         &root1.0.join("session.json"),
         &serde_json::to_vec(&json!({
@@ -1055,6 +1072,16 @@ async fn upgrade_video_incoming_and_zalo_minus100_return_409_without_redundant_p
             "device_id": "synthetic-device",
             "client": "pc",
             "poll_ctl_urls": [format!("http://{}/99101", server1.addr)],
+        })).unwrap(),
+    ).unwrap();
+    write_private_atomic(
+        &two_dir.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "uid": "two",
+            "zpw_sek": "fake-cookie-two",
+            "zpw_enk": CALL_KEY,
+            "device_id": "synthetic-device-two",
+            "client": "pc",
         })).unwrap(),
     ).unwrap();
     let media1 = Arc::new(UpgradeFakeMedia::default());
@@ -1074,131 +1101,126 @@ async fn upgrade_video_incoming_and_zalo_minus100_return_409_without_redundant_p
         r#"{"call_id":777,"mic_url":"off","speaker_url":"off","camera_url":"off"}"#,
     ).await;
     assert_eq!(ans_code, 200, "{answered}");
-    assert_eq!(answered["ok"], true, "{answered}");
-    assert_eq!(answered["connected"], true, "{answered}");
 
-    let (up1_code, up1_body) = send_ha(
+    // Account isolation with ?account=two -> no live call on account "two", returns chua_nghe_may without touching account 1.
+    let (iso_code, iso_body) = send_ha(
+        &app1,
+        "/api/call/upgrade_video?account=two",
+        &cookie1,
+        r#"{"call_id":777,"action":"request"}"#,
+    ).await;
+    assert_eq!(iso_code, 200, "{iso_body}");
+    assert_eq!(iso_body, json!({"ok": false, "error": "chua_nghe_may"}));
+    assert!(media1.controls.lock().unwrap().is_empty());
+
+    // ?account=fake-own with action="request" (no camera_url needed!) -> 200, sends code 2.
+    let (req_code, req_body) = send_ha(
+        &app1,
+        "/api/call/upgrade_video?account=fake-own",
+        &cookie1,
+        r#"{"call_id":777,"action":"request"}"#,
+    ).await;
+    assert_eq!(req_code, 200, "{req_body}");
+    assert_eq!(req_body["ok"], true);
+    assert_eq!(
+        media1.controls.lock().unwrap().as_slice(),
+        &[(777, 2, Some(r##"{"reason":"HomeApp"}"##.to_owned()))]
+    );
+
+    // Duplicate request returns 409 already_pending.
+    let (dup_code, dup_body) = send_ha(
         &app1,
         "/api/call/upgrade_video",
         &cookie1,
-        r#"{"call_id":777,"camera_url":"test"}"#,
+        r#"{"call_id":777,"action":"request"}"#,
     ).await;
-    assert_eq!(up1_code, 409, "{up1_body}");
-    assert_eq!(up1_body["ok"], false, "{up1_body}");
-    assert_eq!(up1_body["error"], "upgrade_video_unsupported", "{up1_body}");
-    assert_eq!(upgrade_reqs1.load(Ordering::Relaxed), 0);
-    assert!(
-        !media1.commands.lock().unwrap().iter().any(|(_, target, _)| target == "upgrade"),
-        "{:?}",
-        *media1.commands.lock().unwrap()
-    );
-    let trace1 = std::fs::read_to_string(root1.0.join("calltrace/777.log")).unwrap();
-    assert!(
-        trace1.contains("stage=video_signal op=skip target=upgrade ok=false reason=upgrade_video_unsupported direction=in"),
-        "{trace1}"
-    );
-    assert!(
-        trace1.contains("stage=rest_call caller=ha path=/api/call/upgrade_video http_status=409 call_id=777 err=upgrade_video_unsupported action=start target=upgrade"),
-        "{trace1}"
-    );
-    send(&app1, "POST", "/api/call/end", &cookie1, r#"{"call_id":777}"#).await;
-    send(&app1, "POST", "/api/zalo/logout", &cookie1, "{}").await;
+    assert_eq!(dup_code, 409, "{dup_body}");
+    assert_eq!(dup_body["error"], "already_pending");
 
-    // Phần 2: Cuộc gọi đi thoại bị Zalo trả error_code: -100 cho requestaudio2video -> 409 và không gửi lại gói thừa
-    let upgrade_reqs2 = Arc::new(AtomicUsize::new(0));
-    let server2 = FakeZalo::spawn(
-        Router::new()
-            .route("/api/voicecall/requestcall", get(|| async {
-                Json(call_envelope(json!({
-                    "sessId": "synthetic-relay",
-                    "fromId": 21,
-                    "toId": 22,
-                    "servers": [{"rtpaddr": "127.0.0.1:4200", "rtcpaddr": "127.0.0.1:4201"}],
-                })))
-            }))
-            .route("/api/voicecall/{*path}", get({
-                let upgrade_reqs2 = upgrade_reqs2.clone();
-                move |uri: Uri| {
-                    let upgrade_reqs2 = upgrade_reqs2.clone();
-                    async move {
-                        if uri.path().ends_with("requestaudio2video") {
-                            upgrade_reqs2.fetch_add(1, Ordering::Relaxed);
-                            return Json(json!({
-                                "error_code": 0,
-                                "data": crate::zalo::crypto::session_encrypt(
-                                    CALL_KEY,
-                                    &json!({"error_code": -100, "data": {}}),
-                                ).unwrap(),
-                            }));
-                        }
-                        Json(call_envelope(json!({"ok": true})))
-                    }
-                }
-            })),
+    // Invalid reject reason returns 400.
+    let (bad_rej_code, bad_rej_body) = send_ha(
+        &app1,
+        "/api/call/upgrade_video",
+        &cookie1,
+        r#"{"call_id":777,"action":"reject","reason":123}"#,
     ).await;
-    let root2 = Fixture::new();
-    session(&root2);
-    let media2 = Arc::new(UpgradeFakeMedia::default());
-    let app2 = super::router_with_call_transport(
-        root2.config(&[("ZALO_PC_WS", "0")]).unwrap(),
-        ZaloEndpoints::loopback(server2.addr),
-        Some(media2.clone()),
-    );
-    let cookie2 = login_ok(&app2).await;
+    assert_eq!(bad_rej_code, 400, "{bad_rej_body}");
 
-    let (req_code, _, requested) = send(
-        &app2,
-        "POST",
-        "/api/call/request",
-        &cookie2,
-        r#"{"callee_id":"synthetic-peer"}"#,
-    ).await;
-    assert_eq!(req_code, 200, "{requested}");
-    assert_eq!(requested["request_sent"], true, "{requested}");
-    let id = requested["call_id"].as_u64().unwrap() as u32;
-
-    let mut snapshot = Value::Null;
-    for _ in 0..100 {
-        snapshot = send(&app2, "GET", "/api/calls", &cookie2, "").await.2;
-        if snapshot["active"]["status"] == "answered" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    // A local response cannot decide an outgoing request.
+    let (wrong_direction, _) = send_ha(&app1, "/api/call/upgrade_video", &cookie1,
+        r#"{"call_id":777,"action":"reject"}"#).await;
+    assert_eq!(wrong_direction, 409);
+    if let Some(tx) = media1.events.lock().unwrap().as_ref() {
+        tx.send(crate::calls::MediaEvent::PeerControl { code: 2, json: None }).unwrap();
     }
-    assert_eq!(snapshot["active"]["status"], "answered", "{snapshot}");
+    for _ in 0..10 { tokio::task::yield_now().await; }
+    // Reject the incoming pending request: code 11 + RejectSwitchVideo JSON.
+    let (rej_code, rej_body) = send_ha(
+        &app1,
+        "/api/call/upgrade_video",
+        &cookie1,
+        r#"{"call_id":777,"action":"reject"}"#,
+    ).await;
+    assert_eq!(rej_code, 200, "{rej_body}");
+    assert_eq!(rej_body["ok"], true);
+    assert!(media1.controls.lock().unwrap().contains(&(777, 11, Some(r##"{"reason":"RejectSwitchVideo"}"##.to_owned()))));
 
-    let payload = json!({"call_id": id, "camera_url": "test"}).to_string();
-    let (up2_code1, up2_body1) = send_ha(&app2, "/api/call/upgrade_video", &cookie2, &payload).await;
-    assert_eq!(up2_code1, 409, "{up2_body1}");
-    assert_eq!(up2_body1["ok"], false, "{up2_body1}");
-    assert_eq!(up2_body1["error"], "upgrade_video_unsupported", "{up2_body1}");
-    assert_eq!(upgrade_reqs2.load(Ordering::Relaxed), 1);
-    assert!(
-        !media2.commands.lock().unwrap().iter().any(|(_, target, _)| target == "upgrade"),
-        "{:?}",
-        *media2.commands.lock().unwrap()
-    );
+    // Request with camera_url and video profile remembers devices before peer accepts (code 10).
+    let (req_cam_code, req_cam_body) = send_ha(
+        &app1,
+        "/api/call/upgrade_video?account=fake-own",
+        &cookie1,
+        r#"{"call_id":777,"action":"request","camera_url":"test","width":1280}"#,
+    ).await;
+    assert_eq!(req_cam_code, 200, "{req_cam_body}");
+    assert_eq!(req_cam_body["ok"], true);
+    if let Some(tx) = media1.events.lock().unwrap().as_ref() {
+        tx.send(crate::calls::MediaEvent::PeerControl { code: if peer_accept { 10 } else { 2 }, json: None }).unwrap();
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    if peer_accept {
+        assert!(media1.commands.lock().unwrap().iter().any(|(a,t,s)|
+            a == "start" && t == "video" && s["camera_url"] == "test" && s["video"]["width"] == 1280));
+    }
+    // Accept with camera_url="test" sends code 10, upgrades call_type to "video", and starts camera.
+    let (acc_code, acc_body) = send_ha(
+        &app1,
+        "/api/call/upgrade_video?account=fake-own",
+        &cookie1,
+        r#"{"call_id":777,"action":"accept","camera_url":"test"}"#,
+    ).await;
+    if peer_accept {
+        assert_eq!(acc_code, 409, "{acc_body}");
+        assert!(!media1.controls.lock().unwrap().iter().any(|(_,code,_)| *code == 10));
+    } else {
+        assert_eq!(acc_code, 200, "{acc_body}");
+        assert_eq!(acc_body["ok"], true);
+        assert!(media1.controls.lock().unwrap().contains(&(777, 10, None)));
+        assert!(media1.commands.lock().unwrap().iter().any(|(a,t,s)|
+            a == "start" && t == "accept_video" && s["camera_url"] == "test" && s["video"]["width"] == 1280));
+    }
+    let (duplicate_accept, _) = send_ha(&app1, "/api/call/upgrade_video", &cookie1,
+        r#"{"call_id":777,"action":"accept"}"#).await;
+    assert_eq!(duplicate_accept, 409);
+    let snapshot1 = send(&app1, "GET", "/api/calls?account=fake-own", &cookie1, "").await.2;
+    assert_eq!(snapshot1["active"]["type"], "video");
 
-    let (up2_code2, up2_body2) = send_ha(&app2, "/api/call/upgrade_video", &cookie2, &payload).await;
-    assert_eq!(up2_code2, 409, "{up2_body2}");
-    assert_eq!(up2_body2["ok"], false, "{up2_body2}");
-    assert_eq!(up2_body2["error"], "upgrade_video_unsupported", "{up2_body2}");
-    assert_eq!(upgrade_reqs2.load(Ordering::Relaxed), 1);
-    assert!(
-        !media2.commands.lock().unwrap().iter().any(|(_, target, _)| target == "upgrade"),
-        "{:?}",
-        *media2.commands.lock().unwrap()
-    );
+    let trace1 = std::fs::read_to_string(root1.0.join("calltrace/777.log")).unwrap();
+    assert!(trace1.contains("stage=video_upgrade via=relay act=request code=2 direction=out role=callee queued=true"), "{trace1}");
+    if peer_accept {
+        assert!(trace1.contains("stage=video_upgrade via=relay act=accept code=10 direction=out role=callee ok=true"), "{trace1}");
+    } else {
+        assert!(trace1.contains("stage=video_upgrade via=relay act=accept code=10 direction=in role=callee queued=true"), "{trace1}");
+        assert!(trace1.contains("stage=rest_call caller=ha path=/api/call/upgrade_video http_status=200 call_id=777 action=accept target=upgrade"), "{trace1}");
+    }
 
-    let trace2 = std::fs::read_to_string(root2.0.join(format!("calltrace/{id}.log"))).unwrap();
-    assert!(trace2.contains("code=-100 reason=upgrade_video_unsupported"), "{trace2}");
-    assert!(
-        trace2.contains("http_status=409") && trace2.contains("err=upgrade_video_unsupported"),
-        "{trace2}"
-    );
-
-    send(&app2, "POST", "/api/call/end", &cookie2, json!({"call_id": id}).to_string()).await;
-    send(&app2, "POST", "/api/zalo/logout", &cookie2, "{}").await;
+    send(&app1, "POST", "/api/call/end", &cookie1, r#"{"call_id":777}"#).await;
+    send(&app1, "POST", "/api/zalo/logout", &cookie1, r#"{"account":"fake-own"}"#).await;
+    send(&app1, "POST", "/api/zalo/logout", &cookie1, r#"{"account":"two"}"#).await;
+    }
 }
 
 #[tokio::test]

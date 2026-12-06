@@ -655,6 +655,14 @@ button { font-family: var(--font); }
 .media-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
 .media-label { min-width: 120px; font-weight: 600; }
 .media-row audio { max-width: 260px; height: 34px; }
+.vup-box {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: 10px 0; padding: 10px 12px;
+  background: var(--accent-pale-bg);
+  border: 1px solid var(--border); border-radius: 8px;
+  font-size: 14px; color: var(--text);
+}
+.vup-box span { flex: 1 1 auto; font-weight: 500; }
 .devices-form fieldset { border: 1px solid var(--line, #d9dde3); border-radius: 10px; margin: 0 0 16px; padding: 12px 14px; }
 .devices-form legend { font-weight: 600; padding: 0 6px; }
 .devices-form label { display: block; margin: 8px 0 4px; }

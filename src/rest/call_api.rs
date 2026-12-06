@@ -675,7 +675,12 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
     }
     let action = body.get("action").and_then(Value::as_str).unwrap_or("start").to_owned();
     let action = action.as_str();
-    if !matches!(action, "start" | "stop" | "status" | "gain" | "standby") {
+    let valid_action = if upgrade {
+        matches!(action, "start" | "stop" | "status" | "gain" | "standby" | "request" | "accept" | "reject")
+    } else {
+        matches!(action, "start" | "stop" | "status" | "gain" | "standby")
+    };
+    if !valid_action {
         trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::BAD_REQUEST, Some("action_khong_hop_le"), "");
         return error(StatusCode::BAD_REQUEST, "action_khong_hop_le");
     }
@@ -773,6 +778,66 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
     if let Err(code) = crate::calls::devices::merge_mode(&mut settings, &body, app.devices.personal_mode) {
         trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
         return send::bad(&code);
+    }
+    if upgrade && action == "request" {
+        if ["ha_device", "source", "camera_url", "camera_sub_url", "width", "height", "fps", "bitrate_kbps", "video"]
+            .iter()
+            .any(|key| body.get(*key).is_some_and(|v| !v.is_null()))
+        {
+            if explicit_camera_off {
+                if let Some(standby) = settings.get_mut("standby").and_then(Value::as_object_mut) {
+                    standby.remove("camera_url");
+                }
+            }
+            receive.calls.remember_devices(call_id, settings);
+        }
+        let extra = format!("action={action} target={target}");
+        let response = receive.calls.request_video_upgrade(call_id).await;
+        match &response {
+            Ok(_) => trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, &extra),
+            Err(err) => {
+                let (status, code) = service_error_status_and_code(err);
+                trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, status, Some(code), &extra);
+            }
+        }
+        return result(response);
+    }
+    if upgrade && action == "accept" {
+        if explicit_camera_off {
+            if let Some(standby) = settings.get_mut("standby").and_then(Value::as_object_mut) {
+                standby.remove("camera_url");
+            }
+        }
+        let extra = format!("action={action} target={target}");
+        let response = receive.calls.respond_video_upgrade(call_id, true, None, Some(settings)).await;
+        match &response {
+            Ok(_) => trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, &extra),
+            Err(err) => {
+                let (status, code) = service_error_status_and_code(err);
+                trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, status, Some(code), &extra);
+            }
+        }
+        return result(response);
+    }
+    if upgrade && action == "reject" {
+        let reason_raw = match send::text(&body, "reason") {
+            Ok(r) => r,
+            Err(resp) => {
+                trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "action=reject");
+                return resp;
+            }
+        };
+        let reason_opt = (!reason_raw.trim().is_empty()).then_some(reason_raw.trim());
+        let extra = format!("action={action} target={target}");
+        let response = receive.calls.respond_video_upgrade(call_id, false, reason_opt, None).await;
+        match &response {
+            Ok(_) => trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, &extra),
+            Err(err) => {
+                let (status, code) = service_error_status_and_code(err);
+                trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, status, Some(code), &extra);
+            }
+        }
+        return result(response);
     }
     if action == "start" {
         if call.status != "answered" {

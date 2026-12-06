@@ -1097,12 +1097,19 @@ async fn request_audio_to_video_call(
             .await
             .map_err(send::upstream)
     } else {
+        receive.calls.ensure_pc_session().map_err(call_service_err)?;
+        if call.status != "answered" {
+            return Err(call_service_err(CallServiceError::Business("chua_nghe_may")));
+        }
         receive
-            .calls
-            .upgrade_video(cid)
+            .chat
+            .voicecall(
+                "requestaudio2video",
+                json!({"uidTo": call.thread_id, "callId": cid, "status": 1}),
+            )
             .await
-            .map(|()| json!({"call_id": cid, "upgraded": true}))
-            .map_err(call_service_err)
+            .map(|_| json!({"call_id": cid, "upgraded": true}))
+            .map_err(send::upstream)
     }
 }
 

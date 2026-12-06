@@ -50,7 +50,7 @@
     if (!account || typeof url !== "string" || !url.startsWith("/") || url.startsWith("//") || /[?&]account=/.test(url)) return url;
     return url + (url.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(account);
   };
-  const S = { account, call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, ffmpegMissing: false, busy: "", gain: { mic: 100, speaker: 100 } }, vid: null, closing: false, closeT: null };
+  const S = { account, call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, ffmpegMissing: false, busy: "", gain: { mic: 100, speaker: 100 } }, vup: { id: "", data: null, busy: false, notedKey: "" }, vid: null, closing: false, closeT: null };
   const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
   const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
   function isVideoFfmpegMissing(a) {
@@ -191,17 +191,190 @@
     const a = S.call; if (!a || S.cm.busy) return;
     const cid = String(a.call_id);
     const turnOn = !S.cm[target];
+    const upgrade = target === "video" && turnOn && a.type !== "video";      // cuộc THOẠI mà bật camera = xin chuyển sang video
+    if (upgrade) {
+      S.cm.busy = "";
+      if (a.type === "group") return;
+      return requestVideoUpgrade();
+    }
     S.cm.busy = target; renderPanel();
     try {
-      const upgrade = target === "video" && turnOn && a.type !== "video";      // cuộc THOẠI mà bật camera = xin chuyển sang video
-      let endpoint = "/api/call/media";
-      if (upgrade) endpoint = "/api/call/upgrade_video";
-      else if (target === "video") endpoint = "/api/call/video";
-      const r = await api(endpoint, "POST", upgrade ? { call_id: a.call_id } : { call_id: a.call_id, action: turnOn ? "start" : "stop", target });
+      const endpoint = target === "video" ? "/api/call/video" : "/api/call/media";
+      const r = await api(endpoint, "POST", { call_id: a.call_id, action: turnOn ? "start" : "stop", target });
       if (S.cm.id !== cid) return;
       if (r.error || r.ok === false) toast((turnOn ? "Không bật được " : "Không tắt được ") + ({ mic: "mic", speaker: "loa", video: "camera" })[target] + ": " + mediaErr(r.error), 6000);
       S.cm.busy = ""; if (!r.error && r.ok !== false) applyCm(r); else { renderPanel(); refreshMedia(); }
     } catch (e) { if (S.cm.id !== cid) return; S.cm.busy = ""; toast("Lỗi mạng khi điều khiển cuộc gọi", 4000); renderPanel(); }
+  }
+  let vupAutoRejKey = "";
+  let vupCdEl = null;
+  const toVupSec = (t) => { const n = Number(t); return Number.isFinite(n) && n > 0 ? (n > 1e12 ? n / 1000 : n) : 0; };
+  function resetVupState(nextId) {
+    S.vup = { id: nextId ? String(nextId) : "", data: null, busy: false, notedKey: "" };
+    vupAutoRejKey = "";
+    vupCdEl = null;
+  }
+  function getVideoUpgradeState(a) {
+    if (!a) return null;
+    const cid = String(a.call_id || "");
+    const diagVu = a.diag && a.diag.video_upgrade && typeof a.diag.video_upgrade === "object" ? a.diag.video_upgrade : null;
+    const localVu = (S.vup && S.vup.id === cid && S.vup.data && typeof S.vup.data === "object") ? S.vup.data : null;
+    if (diagVu && localVu) {
+      const diagReq = toVupSec(diagVu.requested_at || diagVu.at);
+      const localReq = toVupSec(localVu.requested_at || localVu.at);
+      if (localVu.optimistic) {
+        if (diagVu.status === "pending" || diagReq >= (localVu.created_at || 0)) return diagVu;
+        return localVu;
+      }
+      if (diagReq > localReq) return diagVu;
+      if (localReq > diagReq) return localVu;
+      if (diagVu.status === "pending" && localVu.status && localVu.status !== "pending") return localVu;
+      if (localVu.status === "pending" && diagVu.status && diagVu.status !== "pending") return diagVu;
+      return Object.assign({}, localVu, diagVu);
+    }
+    return diagVu || localVu || null;
+  }
+  function maybeNotifyVideoUpgrade(a, vu) {
+    if (!a || !vu || vu.direction !== "out") return;
+    if (vu.status !== "rejected" && vu.status !== "timeout" && vu.status !== "accepted") return;
+    const cid = String(a.call_id || "");
+    if (S.vup.id !== cid) S.vup = { id: cid, data: S.vup.id === cid ? S.vup.data : null, busy: false, notedKey: "" };
+    const key = cid + "|" + String(vu.requested_at || vu.at || "") + "|" + vu.status;
+    if (S.vup.notedKey === key) return;
+    S.vup.notedKey = key;
+    if (vu.status === "rejected") toast("Bên kia đã từ chối bật video", 5000);
+    else if (vu.status === "timeout") toast("Bên kia không phản hồi yêu cầu bật video", 5000);
+    else if (vu.status === "accepted") {
+      toast("Đã chuyển sang cuộc gọi video", 4000);
+      startVideo(a);
+    }
+  }
+  function renderVideoUpgrade(a) {
+    const box = $("cw-vup");
+    vupCdEl = null;
+    if (!box) return;
+    const answered = !!a && (a.status === "answered" || !!a.answered_at);
+    if (!answered) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    const vu = getVideoUpgradeState(a);
+    if (!vu) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    maybeNotifyVideoUpgrade(a, vu);
+    if (vu.status !== "pending" || a.type === "video") {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    const reqAt = toVupSec(vu.requested_at || vu.at);
+    const exp = toVupSec(vu.expires_at) || (reqAt ? reqAt + (Number(vu.timeout_s) || 30) : 0);
+    const rem = exp ? Math.max(0, Math.ceil(exp - Date.now() / 1000)) : 30;
+    const cd = h("span", { class: "vup-cd" }, " (" + rem + "s)");
+    vupCdEl = cd;
+    if (vu.direction === "in") {
+      box.hidden = false;
+      box.replaceChildren(h("div", { class: "vup-box", "data-vup": "incoming", role: "alertdialog", "aria-label": "Yêu cầu bật video" },
+        h("div", { class: "vup-msg" }, h("span", { class: "vup-txt" }, peerName(a) + " muốn bật video"), cd),
+        h("div", { class: "vup-acts" },
+          h("button", { type: "button", class: "vup-ok", "data-vup-act": "accept", disabled: !!S.vup.busy, onclick: () => respondVideoUpgrade(true) }, "Đồng ý"),
+          h("button", { type: "button", class: "vup-no", "data-vup-act": "reject", disabled: !!S.vup.busy, onclick: () => respondVideoUpgrade(false) }, "Từ chối"))));
+      return;
+    }
+    if (vu.direction === "out") {
+      box.hidden = false;
+      box.replaceChildren(h("div", { class: "vup-box vup-wait", "data-vup": "outgoing", role: "status" },
+        h("span", { class: "vup-txt" }, "Đang chờ bên kia đồng ý bật video…"),
+        cd));
+      return;
+    }
+    box.hidden = true;
+    box.replaceChildren();
+  }
+  function tickVideoUpgrade() {
+    const a = S.call;
+    if (!a) return;
+    const vu = getVideoUpgradeState(a);
+    if (!vu || vu.status !== "pending" || a.type === "video") return;
+    const reqAt = toVupSec(vu.requested_at || vu.at);
+    const exp = toVupSec(vu.expires_at) || (reqAt ? reqAt + (Number(vu.timeout_s) || 30) : 0);
+    if (!exp) return;
+    const rem = Math.max(0, Math.ceil(exp - Date.now() / 1000));
+    if (vupCdEl) vupCdEl.textContent = " (" + rem + "s)";
+    if (rem <= 0 && vu.direction === "in") {
+      const autoKey = String(a.call_id) + "|" + String(vu.requested_at || vu.at || exp || "");
+      if (vupAutoRejKey !== autoKey && !S.vup.busy) {
+        vupAutoRejKey = autoKey;
+        respondVideoUpgrade(false);
+      }
+    }
+  }
+  async function requestVideoUpgrade() {
+    const a = S.call;
+    if (!a || S.vup.busy || a.type === "video" || a.type === "group") return;
+    const curVu = getVideoUpgradeState(a);
+    if (curVu && curVu.status === "pending") return;
+    const cid = String(a.call_id);
+    S.vup.busy = true;
+    renderPanel();
+    renderVideoUpgrade(a);
+    try {
+      const r = await api("/api/call/upgrade_video", "POST", { call_id: a.call_id, action: "request" });
+      if (r && (r.error || r.ok === false)) {
+        toast("Không xin chuyển sang video được: " + mediaErr(r.error || r.detail), 6000);
+      } else if (S.call && String(S.call.call_id) === cid) {
+        const nowSec = Date.now() / 1000;
+        const serverVu = (r && r.video_upgrade) || (r && r.diag && r.diag.video_upgrade) || null;
+        const vu = serverVu || { direction: "out", status: "pending", requested_at: nowSec, at: nowSec, expires_at: nowSec + (Number(r && r.timeout_s) || 30), created_at: nowSec, optimistic: true };
+        S.vup = { id: cid, data: vu, busy: false, notedKey: S.vup.id === cid ? S.vup.notedKey : "" };
+        if (serverVu) {
+          if (!S.call.diag || typeof S.call.diag !== "object") S.call.diag = {};
+          S.call.diag.video_upgrade = serverVu;
+        }
+        await loadCalls();
+      }
+    } catch (e) {
+      toast("Lỗi mạng khi điều khiển cuộc gọi", 4000);
+    } finally {
+      if (!S.call || String(S.call.call_id) === cid || S.vup.id === cid) S.vup.busy = false;
+      renderPanel();
+      renderVideoUpgrade(S.call);
+    }
+  }
+  async function respondVideoUpgrade(accept) {
+    const a = S.call;
+    if (!a || S.vup.busy) return;
+    const cid = String(a.call_id);
+    const curVu = getVideoUpgradeState(a);
+    const reqAt = curVu ? (curVu.requested_at || curVu.at || 0) : 0;
+    const prevDir = (curVu && curVu.direction) || "in";
+    S.vup.busy = true;
+    renderVideoUpgrade(a);
+    try {
+      const action = accept ? "accept" : "reject";
+      const r = await api("/api/call/upgrade_video", "POST", { call_id: a.call_id, action });
+      if (r && (r.error || r.ok === false)) {
+        toast((accept ? "Không đồng ý bật video được: " : "Không từ chối bật video được: ") + mediaErr(r.error || r.detail), 6000);
+      } else if (S.call && String(S.call.call_id) === cid) {
+        const nextVu = { direction: prevDir, status: accept ? "accepted" : "rejected", requested_at: reqAt };
+        S.vup = { id: cid, data: nextVu, busy: false, notedKey: S.vup.id === cid ? S.vup.notedKey : "" };
+        if (accept) S.call.type = "video";
+        if (!S.call.diag || typeof S.call.diag !== "object") S.call.diag = {};
+        S.call.diag.video_upgrade = nextVu;
+        if (accept) startVideo(S.call);
+        await loadCalls();
+      }
+    } catch (e) {
+      toast("Lỗi mạng khi điều khiển cuộc gọi", 4000);
+    } finally {
+      if (!S.call || String(S.call.call_id) === cid || S.vup.id === cid) S.vup.busy = false;
+      renderPanel();
+      renderVideoUpgrade(S.call);
+    }
   }
   async function changeGain(target, step) {
     const a = S.call; if (!a) return;
@@ -224,9 +397,14 @@
     if (!a) { tg.replaceChildren(); gn.replaceChildren(); acts.replaceChildren(); return; }
     const incoming = a.direction === "in" && a.status === "incoming" && !a.answered_at;
     const ready = answered && opsReady(a);
+    const vu = getVideoUpgradeState(a);
+    const vupPending = !!(vu && vu.status === "pending");
     if (answered && !ready && !S.cm.pollT) S.cm.pollT = setTimeout(() => { S.cm.pollT = 0; loadCalls(); }, 400);
+    const vupBtn = (ready && a.type !== "video" && a.type !== "group")
+      ? h("button", { class: "cw-tg cw-vup-btn", type: "button", "data-vup-act": "request", disabled: !!(S.vup.busy || vupPending), title: "Xin bên kia chuyển cuộc gọi thoại sang video", onclick: requestVideoUpgrade }, svg("cam"), h("span", {}, "Chuyển sang video"))
+      : null;
     tg.replaceChildren(...(answered && !ready ? [h("div", { class: "ops-wait", role: "status" }, "Đang nối với Ralo, mic, loa, camera…")] : ready ? [["mic", "mic", "Mic"], ["speaker", "speaker", "Loa"], ["video", "cam", "Camera"]].map(([key, icon, label]) =>
-      h("button", { class: "cw-tg" + (S.cm[key] ? " on" : ""), type: "button", "aria-pressed": S.cm[key] ? "true" : "false", disabled: !!S.cm.busy, title: label + (S.cm[key] ? " đang bật, bấm để tắt" : " đang tắt, bấm để bật"), onclick: () => toggleMedia(key) }, svg(icon), h("span", {}, label + (S.cm[key] ? " bật" : " tắt")))) : []));
+      h("button", { class: "cw-tg" + (S.cm[key] ? " on" : ""), type: "button", "aria-pressed": S.cm[key] ? "true" : "false", disabled: !!S.cm.busy, title: label + (S.cm[key] ? " đang bật, bấm để tắt" : " đang tắt, bấm để bật"), onclick: () => toggleMedia(key) }, svg(icon), h("span", {}, label + (S.cm[key] ? " bật" : " tắt")))).concat(vupBtn ? [vupBtn] : []) : []));
     gn.replaceChildren(...(ready ? [["mic", "Mic"], ["speaker", "Loa"]].map(([key, label]) => {
       const g = (S.cm.gain && S.cm.gain[key]) ?? 100;
       return h("div", { class: "cw-gn" },
@@ -245,9 +423,10 @@
     if (!a) {
       clearTimeout(S.cm.pollT); S.cm.pollT = 0; clearTimeout(S.cm.waitT); S.cm.waitT = 0;
       S.cm.id = ""; S.cm.busy = ""; S.cm.loaded = false; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.ffmpegMissing = false; S.cm.gain = { mic: 100, speaker: 100 };
+      resetVupState("");
       cw.dataset.state = "end"; $("cw-st").textContent = "Cuộc gọi đã kết thúc"; $("cw-tm").textContent = "";
       if ($("cw-wait") && $("cw-wait").classList) $("cw-wait").classList.remove("warn");
-      stopVideo(); renderPanel();
+      stopVideo(); renderVideoUpgrade(null); renderPanel();
       if (!S.closing) { S.closing = true; S.closeT = setTimeout(() => { S.closeT = null; if (!S.call) try { window.close(); } catch (e) { /* không đóng được: để người dùng đóng */ } }, 2500); }
       return;
     }
@@ -261,9 +440,11 @@
     if (!S.cm.id || S.cm.id !== String(a.call_id)) {
       clearTimeout(S.cm.pollT); S.cm.pollT = 0; clearTimeout(S.cm.waitT); S.cm.waitT = 0;
       S.cm.id = String(a.call_id); S.cm.busy = ""; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.ffmpegMissing = false; S.cm.gain = { mic: 100, speaker: 100 }; S.cm.loaded = false; S.cm.t0 = performance.now();
+      if (S.vup.id !== String(a.call_id)) resetVupState(a.call_id);
     }
     syncWaitUi(a, answered, incoming);
     if (answered && !S.cm.loaded) refreshMedia();
+    renderVideoUpgrade(a);
     renderPanel();
   }
   async function loadCalls() {
@@ -276,9 +457,9 @@
     } catch (e) { /* mạng: lần sau */ }
   }
   $("cw-vbox").addEventListener("click", () => $("cw-vbox").classList.toggle("fill"));
-  setInterval(() => { const a = S.call; if (a) { const since = (a.answered_at || a.started_at); $("cw-tm").textContent = (a.status === "answered" || a.answered_at) ? fmtDur(Date.now() / 1000 - since) : ""; } }, 1000);
+  setInterval(() => { tickVideoUpgrade(); const a = S.call; if (a) { const since = (a.answered_at || a.started_at); $("cw-tm").textContent = (a.status === "answered" || a.answered_at) ? fmtDur(Date.now() / 1000 - since) : ""; } }, 1000);
   setInterval(noOverlap(loadCalls), 1500);
   setInterval(noOverlap(() => { const a = S.call; if (a && (a.status === "answered" || a.answered_at)) return refreshMedia(); }), 3000);
   loadContacts(); loadCalls();
-  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, withAcct, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
+  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, withAcct, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, requestVideoUpgrade, respondVideoUpgrade, renderVideoUpgrade, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
 })();

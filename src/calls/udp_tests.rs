@@ -1918,3 +1918,119 @@ fn should_drop_until_keyframe_enforces_idr_and_pli_cooldowns() {
     assert!(!should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(600)));
     assert!(should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(1200)));
 }
+
+#[test]
+fn udp_send_control_emits_three_packet_burst_and_receives_peer_control() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let session = [0xaa, 0xbb, 0xcc, 0xdd];
+    media.start(4140, &info, CallRole::Caller, options(false, false), events).unwrap();
+    media.send_init(4140).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, session);
+    wait_until(|| media.relay_selected(4140).is_some_and(|r| r.borrow().is_some()));
+
+    // 1. Independent fixed vectors: relay header + peerUid/callId/flag/u16 JSON/code.
+    media
+        .send_control(4140, wire::CTRL_VIDEO_UPGRADE_REQUEST as u8, Some(wire::VIDEO_UPGRADE_REQUEST_JSON))
+        .unwrap();
+    let expected_req = vec![0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0xaa, 0xbb, 0xcc, 0xdd, 0x20, 0x00, 0x02, 0x26, 0x00, 0x00, 0x00, 0x22, 0x22, 0x22, 0x22, 0x2c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x7b, 0x22, 0x72, 0x65, 0x61, 0x73, 0x6f, 0x6e, 0x22, 0x3a, 0x22, 0x48, 0x6f, 0x6d, 0x65, 0x41, 0x70, 0x70, 0x22, 0x7d, 0x02, 0x00, 0x00, 0x00];
+    for _ in 0..3 {
+        let (pkt, _) = next(&relay, |p| p.len() > 25 && p[..2] == [1, 1] && p[18] == 32 && p[20] == 2);
+        assert_eq!(pkt, expected_req);
+    }
+
+    // 2. Outgoing code 10 (empty JSON, flag=1) followed immediately by code 11 (with reject JSON):
+    //    code 11 must not overwrite code 10's 3-packet burst; all 3 code-10 packets emit before code 11.
+    media.send_control(4140, wire::CTRL_VIDEO_UPGRADE_ACCEPT as u8, None).unwrap();
+    media
+        .send_control(4140, wire::CTRL_VIDEO_UPGRADE_REJECT as u8, Some(wire::VIDEO_UPGRADE_REJECT_JSON))
+        .unwrap();
+    let expected_acc = vec![0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0xaa, 0xbb, 0xcc, 0xdd, 0x20, 0x00, 0x0a, 0x12, 0x00, 0x00, 0x00, 0x22, 0x22, 0x22, 0x22, 0x2c, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00];
+    assert_eq!(expected_acc.len(), 43);
+    let expected_rej = vec![0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0xaa, 0xbb, 0xcc, 0xdd, 0x20, 0x00, 0x0b, 0x30, 0x00, 0x00, 0x00, 0x22, 0x22, 0x22, 0x22, 0x2c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x7b, 0x22, 0x72, 0x65, 0x61, 0x73, 0x6f, 0x6e, 0x22, 0x3a, 0x22, 0x52, 0x65, 0x6a, 0x65, 0x63, 0x74, 0x53, 0x77, 0x69, 0x74, 0x63, 0x68, 0x56, 0x69, 0x64, 0x65, 0x6f, 0x22, 0x7d, 0x0b, 0x00, 0x00, 0x00];
+    let is_decision = |p: &[u8]| {
+        p.len() >= 43 && p[..2] == [1, 1] && p[18..20] == [32, 0]
+            && ((p[20] == 10 && p.len() == 43) || (p[20] == 11 && p.len() == 73))
+            && u32::from_le_bytes(p[21..25].try_into().unwrap()) as usize == p.len() - 25
+    };
+    assert!(!is_decision(&wire::ping(0x11111111, session, 1, 0)));
+    let mut ctrl_codes = Vec::new();
+    for _ in 0..6 {
+        let (pkt, _) = next(&relay, &is_decision);
+        if pkt[20] == 10 {
+            assert_eq!(pkt, expected_acc);
+        } else {
+            assert_eq!(pkt, expected_rej);
+        }
+        ctrl_codes.push(pkt[20]);
+    }
+    assert_eq!(ctrl_codes, vec![10, 10, 10, 11, 11, 11]);
+
+    // 3. Incoming relay forward kind 32 -> PeerControl (codes 2, 10, 11, 99), while ping is ignored and 7/8 emit PeerVideo.
+    let mut ping_fwd = wire::ping(0x22222222, session, 1, 0);
+    ping_fwd[0] = 2;
+    relay.send_to(&ping_fwd, client).unwrap();
+
+    let mut in_req = wire::relay_control(0x22222222, session, 2, Some(wire::VIDEO_UPGRADE_REQUEST_JSON));
+    in_req[0] = 2;
+    relay.send_to(&in_req, client).unwrap();
+
+    let mut in_acc = wire::relay_control(0x22222222, session, 10, None);
+    in_acc[0] = 2;
+    relay.send_to(&in_acc, client).unwrap();
+
+    let mut in_rej = wire::relay_control(0x22222222, session, 11, Some(wire::VIDEO_UPGRADE_REJECT_JSON));
+    in_rej[0] = 2;
+    relay.send_to(&in_rej, client).unwrap();
+
+    let mut in_unk = wire::relay_control(0x22222222, session, 99, None);
+    in_unk[0] = 2;
+    relay.send_to(&in_unk, client).unwrap();
+
+    let mut in_cam = wire::camera(0x22222222, session, true);
+    in_cam[0] = 2;
+    relay.send_to(&in_cam, client).unwrap();
+
+    let mut got = Vec::new();
+    let mut sends = Vec::new();
+    let start = Instant::now();
+    while got.len() < 5 && start.elapsed() < Duration::from_secs(2) {
+        if let Ok(ev) = rx.try_recv() {
+            if let MediaEvent::ControlSent { code, attempt, ok } = &ev {
+                sends.push((*code, *attempt, *ok));
+            }
+            if matches!(ev, MediaEvent::PeerControl { .. } | MediaEvent::PeerVideo { .. }) {
+                got.push(ev);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(
+        got,
+        vec![
+            MediaEvent::PeerControl {
+                code: 2,
+                json: Some(wire::VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
+            },
+            MediaEvent::PeerControl { code: 10, json: None },
+            MediaEvent::PeerControl {
+                code: 11,
+                json: Some(wire::VIDEO_UPGRADE_REJECT_JSON.to_owned()),
+            },
+            MediaEvent::PeerControl { code: 99, json: None },
+            MediaEvent::PeerVideo { enabled: true },
+        ]
+    );
+
+    while let Ok(ev) = rx.try_recv() {
+        if let MediaEvent::ControlSent { code, attempt, ok } = ev {
+            sends.push((code, attempt, ok));
+        }
+    }
+    assert_eq!(sends, vec![(2,1,true),(2,2,true),(2,3,true),(10,1,true),(10,2,true),(10,3,true),(11,1,true),(11,2,true),(11,3,true)]);
+    media.stop(4140).unwrap();
+}

@@ -170,6 +170,13 @@ impl CallStore {
         Some(entry.clone())
     }
 
+    pub fn set_call_type(&self, call_id: u32, call_type: &str) -> Option<CallEntry> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.calls.iter_mut().rev().find(|entry| entry.call_id == call_id.to_string() && entry.live())?;
+        entry.call_type = call_type.into();
+        Some(entry.clone())
+    }
+
     pub fn end(&self, call_id: u32, reason: &str, now: f64) -> Option<CallEntry> {
         let mut state = self.state.lock().unwrap();
         let entry = state.calls.iter_mut().rev().find(|entry| entry.call_id == call_id.to_string() && entry.live())?;

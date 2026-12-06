@@ -747,6 +747,18 @@ pre.out { margin: 0.5rem 0 0; padding: 0.625rem; border-radius: 0.5rem; backgrou
 .callcard .gn .gv { flex: 1; text-align: center; font-weight: 500; }
 .callcard .gn.mute .gv { color: var(--bad, #d33); }
 .callcard .tg:focus-visible { outline: 2px solid var(--accent-fg); outline-offset: 2px; }
+.callcard .tg.vup-btn { width: 100%; margin-top: 0.5rem; flex-direction: row; justify-content: center; gap: 0.5rem; padding: 0.5rem 0.75rem; }
+.vup-box { margin-top: 0.625rem; padding: 0.625rem 0.75rem; border-radius: 0.625rem; border: 1px solid var(--accent-fg, var(--accent)); background: var(--accent-soft); color: var(--text); font-size: 0.8125rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.vup-box.vup-wait { border-color: var(--line); background: var(--surface-2); color: var(--muted); flex-direction: row; align-items: center; justify-content: center; flex-wrap: wrap; gap: 0.25rem; text-align: center; }
+.vup-msg { font-weight: 500; line-height: 1.35; }
+.vup-cd { font-family: var(--mono); opacity: .82; }
+.vup-acts { display: flex; gap: 0.5rem; }
+.vup-ok, .vup-no { flex: 1; height: 2.125rem; border: 0; border-radius: 0.5rem; font: inherit; font-size: 0.8125rem; font-weight: 600; cursor: pointer; }
+.vup-ok { background: var(--ok, #188038); color: #fff; }
+.vup-no { background: var(--surface); color: var(--text); border: 1px solid var(--line); }
+.vup-ok:disabled, .vup-no:disabled { opacity: .55; cursor: progress; }
+.vup-ok:focus-visible { outline: 2px solid var(--accent-fg); outline-offset: 2px; }
+.vup-no:focus-visible { outline: 2px solid var(--accent-fg); outline-offset: 2px; }
 .callcard .end { flex: 1; background: var(--bad); color: #fff; border: 0; height: 2.5rem; border-radius: 0.625rem; font-weight: 600; display: flex; gap: 0.5rem; align-items: center; justify-content: center; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 /* Thanh điều khiển cuộc gọi kiểu Zalo PC trên macOS */
@@ -919,6 +931,8 @@ html[data-bp="phone"] .callcard .nm { font-size: 1.5rem; }
 html[data-bp="phone"] .callcard .st, html[data-bp="phone"] .callcard .tm { color: rgba(255, 255, 255, .85); font-size: 1rem; }
 html[data-bp="phone"] .callcard .popout-row { display: none; }
 html[data-bp="phone"] .callcard .warn { background: rgba(255, 255, 255, .16); color: #fff; }
+html[data-bp="phone"] .callcard .vup-box { background: rgba(0, 0, 0, .48); border-color: rgba(255, 255, 255, .36); color: #fff; }
+html[data-bp="phone"] .callcard .vup-no { background: rgba(255, 255, 255, .18); color: #fff; border-color: rgba(255, 255, 255, .28); }
 html[data-bp="phone"] .callcard .mt { margin-top: auto; padding-top: 1rem; }
 html[data-bp="phone"] .callcard .tg { border: 0; background: rgba(255, 255, 255, .16); color: #fff; padding: .75rem .25rem; border-radius: 1rem; font-size: .8125rem; }
 html[data-bp="phone"] .callcard .tg:hover:not(:disabled) { background: rgba(255, 255, 255, .24); }

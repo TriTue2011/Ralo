@@ -239,6 +239,7 @@ const S = {
   groupPins: null, pinExpanded: false, pinTopics: null, pinBoardVersion: 0,
   stickerUrls: new Map(), stickerSpriteMeta: new Map(), stickerCatLoaded: new Set(), stickerCatInflight: new Map(), stickerDetailInflight: new Map(), stickerDetailFetched: new Set(),
   calls: { active: null, calls: [] },
+  vup: { id: "", data: null, busy: false, notedKey: "" },
   macVideoWin: { open: false, callId: "", title: "", dockedCallId: "", ready: false, lastStateSig: "" },
   catalog: null, svcGroup: "all", svcQ: "", svcOpen: null, svcShowDead: false, svcAdvanced: false, svcCollapsed: {}, svcContext: null, p2Screen: null, p2Group: "",
   chatSvcOpen: false, chatSvcMode: "thread", chatSvcAction: null, chatSvcMsg: null, chatSvcQ: "", composerSvcAction: null,
@@ -8142,15 +8143,236 @@ const toggleListen = () => (listenEl ? stopListen() : startListen());
 async function toggleMedia(target) {
   const a = S.calls.active; if (!a || S.cm.busy) return;
   const turnOn = !S.cm[target === "video" ? "video" : target];
+  // Cuộc gọi THOẠI mà bật camera = xin chuyển sang VIDEO (12056 tới điện thoại), không chỉ phát hình vào cuộc gọi thoại.
+  const upgrade = target === "video" && turnOn && a.type !== "video";
+  if (upgrade) {
+    if (a.type === "group") return;
+    return requestVideoUpgrade();
+  }
   S.cm.busy = target; renderCallCard();
   try {
-    // Cuộc gọi THOẠI mà bật camera = xin chuyển sang VIDEO (12056 tới điện thoại + phát hình nhà), không chỉ phát hình vào cuộc gọi thoại.
-    const upgrade = target === "video" && turnOn && a.type !== "video";
-    const r = await api(upgrade ? "/api/call/upgrade_video" : target === "video" ? "/api/call/video" : "/api/call/media", "POST", upgrade ? { call_id: a.call_id } : { call_id: a.call_id, action: turnOn ? "start" : "stop", target });
+    const r = await api(target === "video" ? "/api/call/video" : "/api/call/media", "POST", { call_id: a.call_id, action: turnOn ? "start" : "stop", target });
     if (r.error || r.ok === false) toast((turnOn ? "Không bật được " : "Không tắt được ") + ({ mic: "mic", speaker: "loa", video: "camera" })[target] + ": " + mediaErr(r.error), 6000);
     S.cm.busy = ""; applyCm(a.call_id, r.error ? {} : r);
     if (r.error || r.ok === false) refreshCallMedia();
   } catch (e) { S.cm.busy = ""; toast("Lỗi mạng khi điều khiển cuộc gọi", 4000); renderCallCard(); }
+}
+let vupAutoRejKey = "";
+let vupCdEl = null;
+function toVideoUpgradeSec(t) {
+  const n = Number(t);
+  return Number.isFinite(n) && n > 0 ? (n > 1e12 ? n / 1000 : n) : 0;
+}
+function resetVideoUpgradeState(nextId) {
+  S.vup = { id: nextId ? String(nextId) : "", data: null, busy: false, notedKey: "" };
+  vupAutoRejKey = "";
+  vupCdEl = null;
+}
+function getVideoUpgradeState(a) {
+  if (!a) return null;
+  const cid = String(a.call_id || "");
+  const diagVu = a.diag && a.diag.video_upgrade && typeof a.diag.video_upgrade === "object" ? a.diag.video_upgrade : null;
+  const localVu = (S.vup && S.vup.id === cid && S.vup.data && typeof S.vup.data === "object") ? S.vup.data : null;
+  if (diagVu && localVu) {
+    const diagReq = toVideoUpgradeSec(diagVu.requested_at || diagVu.at);
+    const localReq = toVideoUpgradeSec(localVu.requested_at || localVu.at);
+    if (localVu.optimistic) {
+      if (diagVu.status === "pending" || diagReq >= (localVu.created_at || 0)) return diagVu;
+      return localVu;
+    }
+    if (diagReq > localReq) return diagVu;
+    if (localReq > diagReq) return localVu;
+    if (diagVu.status === "pending" && localVu.status && localVu.status !== "pending") return localVu;
+    if (localVu.status === "pending" && diagVu.status && diagVu.status !== "pending") return diagVu;
+    return Object.assign({}, localVu, diagVu);
+  }
+  return diagVu || localVu || null;
+}
+function maybeNotifyVideoUpgrade(a, vu) {
+  if (!a || !vu || vu.direction !== "out") return;
+  if (vu.status !== "rejected" && vu.status !== "timeout" && vu.status !== "accepted") return;
+  const cid = String(a.call_id || "");
+  if (S.vup.id !== cid) S.vup = { id: cid, data: S.vup.id === cid ? S.vup.data : null, busy: false, notedKey: "" };
+  const key = cid + "|" + String(vu.requested_at || vu.at || "") + "|" + vu.status;
+  if (S.vup.notedKey === key) return;
+  S.vup.notedKey = key;
+  if (vu.status === "rejected") toast("Bên kia đã từ chối bật video", 5000);
+  else if (vu.status === "timeout") toast("Bên kia không phản hồi yêu cầu bật video", 5000);
+  else if (vu.status === "accepted") toast("Đã chuyển sang cuộc gọi video", 4000);
+}
+function applyVideoUpgradeEvent(kind, d) {
+  if (!d || typeof d !== "object") return false;
+  const active = S.calls && S.calls.active;
+  const cid = String(d.call_id || (active && active.call_id) || "");
+  if (!cid) return false;
+  if (active && String(active.call_id) !== cid) return false;
+  const prev = (S.vup && S.vup.id === cid && S.vup.data) ? S.vup.data : null;
+  const notedKey = (S.vup && S.vup.id === cid) ? S.vup.notedKey : "";
+  const nowSec = Date.now() / 1000;
+  const evKind = kind || d.type || "";
+  if (evKind === "video_upgrade_request") {
+    const timeoutS = Number(d.timeout_s) || 30;
+    const reqRaw = toVideoUpgradeSec(d.requested_at || d.at);
+    const exp = toVideoUpgradeSec(d.expires_at) || (reqRaw ? reqRaw + timeoutS : nowSec + timeoutS);
+    const reqAt = reqRaw || (exp - timeoutS);
+    S.vup = {
+      id: cid,
+      data: {
+        direction: d.direction || "in",
+        status: "pending",
+        requested_at: reqAt,
+        expires_at: exp,
+        timeout_s: timeoutS,
+        reason: d.reason || "",
+        peer: d.peer || "",
+      },
+      busy: false,
+      notedKey,
+    };
+    vupAutoRejKey = "";
+    if (active) {
+      if (!active.diag || typeof active.diag !== "object") active.diag = {};
+      active.diag.video_upgrade = S.vup.data;
+      renderCallCard();
+    }
+    return true;
+  }
+  if (evKind === "video_upgrade_response") {
+    const status = String(d.status || "");
+    const dir = d.direction || (prev && prev.direction) || "out";
+    const reqAt = toVideoUpgradeSec(d.requested_at || d.at) || toVideoUpgradeSec(prev && (prev.requested_at || prev.at)) || 0;
+    const timeoutS = Number(d.timeout_s || (prev && prev.timeout_s)) || 30;
+    const exp = toVideoUpgradeSec(d.expires_at) || toVideoUpgradeSec(prev && prev.expires_at) || (reqAt ? reqAt + timeoutS : 0);
+    S.vup = {
+      id: cid,
+      data: {
+        direction: dir,
+        status,
+        requested_at: reqAt,
+        expires_at: exp,
+        reason: d.reason || "",
+        peer: d.peer || "",
+      },
+      busy: false,
+      notedKey,
+    };
+    if (active) {
+      if (status === "accepted") active.type = "video";
+      if (!active.diag || typeof active.diag !== "object") active.diag = {};
+      active.diag.video_upgrade = S.vup.data;
+      maybeNotifyVideoUpgrade(active, S.vup.data);
+      renderCallCard();
+    }
+    return true;
+  }
+  return false;
+}
+async function requestVideoUpgrade() {
+  const a = S.calls && S.calls.active;
+  if (!a || S.vup.busy || a.type === "video" || a.type === "group") return;
+  const curVu = getVideoUpgradeState(a);
+  if (curVu && curVu.status === "pending") return;
+  if (isWebSession()) { toast(WEB_CALL_TOOLTIP, 5000); return; }
+  const cid = String(a.call_id);
+  S.vup.busy = true;
+  renderCallCard();
+  try {
+    const r = await api("/api/call/upgrade_video", "POST", { call_id: a.call_id, action: "request" });
+    if (r && (r.error || r.ok === false)) {
+      toast("Không xin chuyển sang video được: " + mediaErr(r.error || r.detail), 6000);
+    } else if (S.calls && S.calls.active && String(S.calls.active.call_id) === cid) {
+      const nowSec = Date.now() / 1000;
+      const serverVu = (r && r.video_upgrade) || (r && r.diag && r.diag.video_upgrade) || null;
+      const vu = serverVu || { direction: "out", status: "pending", requested_at: nowSec, at: nowSec, expires_at: nowSec + (Number(r && r.timeout_s) || 30), created_at: nowSec, optimistic: true };
+      S.vup = { id: cid, data: vu, busy: false, notedKey: S.vup.id === cid ? S.vup.notedKey : "" };
+      if (serverVu) {
+        if (!S.calls.active.diag || typeof S.calls.active.diag !== "object") S.calls.active.diag = {};
+        S.calls.active.diag.video_upgrade = serverVu;
+      }
+      await loadCalls();
+    }
+  } catch (e) {
+    toast("Lỗi mạng khi điều khiển cuộc gọi", 4000);
+  } finally {
+    if (!S.calls || !S.calls.active || String(S.calls.active.call_id) === cid || S.vup.id === cid) S.vup.busy = false;
+    renderCallCard();
+  }
+}
+async function respondVideoUpgrade(accept) {
+  const a = S.calls && S.calls.active;
+  if (!a || S.vup.busy) return;
+  const cid = String(a.call_id);
+  const curVu = getVideoUpgradeState(a);
+  const reqAt = curVu ? (curVu.requested_at || curVu.at || 0) : 0;
+  const prevDir = (curVu && curVu.direction) || "in";
+  S.vup.busy = true;
+  renderCallCard();
+  try {
+    const action = accept ? "accept" : "reject";
+    const r = await api("/api/call/upgrade_video", "POST", { call_id: a.call_id, action });
+    if (r && (r.error || r.ok === false)) {
+      toast((accept ? "Không đồng ý bật video được: " : "Không từ chối bật video được: ") + mediaErr(r.error || r.detail), 6000);
+    } else if (S.calls && S.calls.active && String(S.calls.active.call_id) === cid) {
+      const nextVu = { direction: prevDir, status: accept ? "accepted" : "rejected", requested_at: reqAt };
+      S.vup = { id: cid, data: nextVu, busy: false, notedKey: S.vup.id === cid ? S.vup.notedKey : "" };
+      if (accept) S.calls.active.type = "video";
+      if (!S.calls.active.diag || typeof S.calls.active.diag !== "object") S.calls.active.diag = {};
+      S.calls.active.diag.video_upgrade = nextVu;
+      await loadCalls();
+    }
+  } catch (e) {
+    toast("Lỗi mạng khi điều khiển cuộc gọi", 4000);
+  } finally {
+    if (!S.calls || !S.calls.active || String(S.calls.active.call_id) === cid || S.vup.id === cid) S.vup.busy = false;
+    renderCallCard();
+  }
+}
+function renderVideoUpgradeBox(a) {
+  vupCdEl = null;
+  if (!a) return null;
+  const vu = getVideoUpgradeState(a);
+  if (!vu) return null;
+  maybeNotifyVideoUpgrade(a, vu);
+  if (vu.status !== "pending" || a.type === "video") return null;
+  const reqAt = toVideoUpgradeSec(vu.requested_at || vu.at);
+  const exp = toVideoUpgradeSec(vu.expires_at) || (reqAt ? reqAt + (Number(vu.timeout_s) || 30) : 0);
+  const rem = exp ? Math.max(0, Math.ceil(exp - Date.now() / 1000)) : 30;
+  const cd = h("span", { class: "vup-cd" }, " (" + rem + "s)");
+  vupCdEl = cd;
+  if (vu.direction === "in") {
+    return h("div", { class: "vup-box", "data-vup": "incoming", role: "alertdialog", "aria-label": "Yêu cầu bật video" },
+      h("div", { class: "vup-msg" },
+        h("span", { class: "vup-txt" }, peerName(a) + " muốn bật video"),
+        cd),
+      h("div", { class: "vup-acts" },
+        h("button", { type: "button", class: "vup-ok", "data-vup-act": "accept", disabled: !!S.vup.busy, onclick: () => respondVideoUpgrade(true) }, "Đồng ý"),
+        h("button", { type: "button", class: "vup-no", "data-vup-act": "reject", disabled: !!S.vup.busy, onclick: () => respondVideoUpgrade(false) }, "Từ chối")));
+  }
+  if (vu.direction === "out") {
+    return h("div", { class: "vup-box vup-wait", "data-vup": "outgoing", role: "status" },
+      h("span", { class: "vup-txt" }, "Đang chờ bên kia đồng ý bật video…"),
+      cd);
+  }
+  return null;
+}
+function tickVideoUpgrade() {
+  const a = S.calls && S.calls.active;
+  if (!a) return;
+  const vu = getVideoUpgradeState(a);
+  if (!vu || vu.status !== "pending" || a.type === "video") return;
+  const reqAt = toVideoUpgradeSec(vu.requested_at || vu.at);
+  const exp = toVideoUpgradeSec(vu.expires_at) || (reqAt ? reqAt + (Number(vu.timeout_s) || 30) : 0);
+  if (!exp) return;
+  const rem = Math.max(0, Math.ceil(exp - Date.now() / 1000));
+  const cd = vupCdEl || ($("callcard") && $("callcard").querySelector ? $("callcard").querySelector(".vup-cd") : null);
+  if (cd) cd.textContent = " (" + rem + "s)";
+  if (rem <= 0 && vu.direction === "in") {
+    const autoKey = String(a.call_id) + "|" + String(vu.requested_at || vu.at || exp || "");
+    if (vupAutoRejKey !== autoKey && !S.vup.busy) {
+      vupAutoRejKey = autoKey;
+      respondVideoUpgrade(false);
+    }
+  }
 }
 // Hình điện thoại gửi sang: <img> MJPEG (/api/call/video/view). Giữ MỘT nút ảnh suốt cuộc gọi (thẻ vẽ lại mỗi vài giây — tạo ảnh mới sẽ nối lại luồng liên tục).
 S.vv = null;
@@ -8628,6 +8850,8 @@ function macCallDevMenu(kind) {
 }
 function macCallControlBar(a) {
   const isVideo = !!(a && isVideoCallActive(a));
+  const vu = a ? getVideoUpgradeState(a) : null;
+  const vupPending = !!(vu && vu.status === "pending");
   const vol = (S.cm.gain && typeof S.cm.gain.speaker === "number") ? S.cm.gain.speaker : 100;
   const micOn = !!S.cm.bmic, camOn = !!S.cm.bcam, spkOn = !!(S.cm.listen && vol > 0);
   const canSpkPick = supportsSpeakerSinkSelect();
@@ -8739,6 +8963,16 @@ function macCallControlBar(a) {
         else if (macVideoWinOpen()) postMacIpc({ type: "video_window_action", action: "fullscreen" });
       },
     }, svg(fsActive ? "compress" : "expand")) : null,
+    (!isVideo && a && a.type !== "group") ? h("button", {
+      type: "button",
+      class: "zcall-btn" + (vupPending ? " on" : ""),
+      "data-ctrl": "upgrade_video",
+      "data-vup-act": "request",
+      disabled: !!(S.vup.busy || vupPending),
+      title: "Chuyển sang video",
+      "aria-label": "Chuyển sang video",
+      onclick: requestVideoUpgrade,
+    }, svg("cam"), h("span", { class: "sr-only" }, "Chuyển sang video")) : null,
     h("button", {
       type: "button",
       class: "zcall-btn zcall-hang end",
@@ -8772,7 +9006,20 @@ function mediaToggles() {
       h("span", { class: "gv", title: "Âm lượng " + label.toLowerCase() + " (100% = giữ nguyên)" }, label + " " + g + "%"),
       h("button", { type: "button", "aria-label": "Tăng âm lượng " + label.toLowerCase(), disabled: g >= 300, onclick: () => changeGain(key, 10) }, "+"));
   });
-  return h("div", { class: "mt" }, h("div", { class: "tgs own" }, own), warn, camWarn, row, h("div", { class: "gns" }, gains), callDevices());
+  const a = S.calls && S.calls.active;
+  const vu = a ? getVideoUpgradeState(a) : null;
+  const vupPending = !!(vu && vu.status === "pending");
+  const upgradeBtn = (a && a.type !== "video" && a.type !== "group")
+    ? h("button", {
+        class: "tg vup-btn",
+        type: "button",
+        "data-vup-act": "request",
+        disabled: !!(S.vup.busy || vupPending),
+        title: "Xin bên kia chuyển cuộc gọi thoại sang video",
+        onclick: requestVideoUpgrade,
+      }, svg("cam"), h("span", {}, "Chuyển sang video"))
+    : null;
+  return h("div", { class: "mt" }, h("div", { class: "tgs own" }, own), warn, camWarn, row, upgradeBtn, h("div", { class: "gns" }, gains), callDevices());
 }
 setInterval(noOverlap(() => { const a = S.calls.active; if (a && (a.status === "answered" || a.answered_at)) return refreshCallMedia(); }), 3000);
 async function endCall() { if (isWebSession()) { toast(WEB_CALL_TOOLTIP, 5000); return; } const a = S.calls.active; if (!a) return; const r = await api("/api/call/end", "POST", { call_id: a.call_id }); if (r.error) toast("Lỗi kết thúc cuộc gọi: " + callErrText(r.error), 5000); await loadCalls(); }
@@ -8965,7 +9212,8 @@ function toggleCallUi() { setCallUi($("callcard").dataset.ui !== "1"); }
 $("callcard").addEventListener("click", () => { if ($("callcard").dataset.ui === "1") setCallUi(true); });
 function renderCallCard() {
   const card = $("callcard"), a = S.calls.active;
-  if (!a) { clearTimeout(macVolDebounceT); macVolDebounceT = 0; S.cm.devMenu = ""; S.cm.ffmpegMissing = false; card.classList.remove("mac-callcard"); syncMacVideoWindow(null, false, null); cleanupVideoView(S.vv); S.vv = null; card.hidden = true; card.replaceChildren(); showVideoWin(null); delete card.dataset.state; delete card.dataset.video; delete card.dataset.ui; clearTimeout(ccHideT); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); return; }
+  if (!a) { resetVideoUpgradeState(""); clearTimeout(macVolDebounceT); macVolDebounceT = 0; S.cm.devMenu = ""; S.cm.ffmpegMissing = false; card.classList.remove("mac-callcard"); syncMacVideoWindow(null, false, null); cleanupVideoView(S.vv); S.vv = null; card.hidden = true; card.replaceChildren(); showVideoWin(null); delete card.dataset.state; delete card.dataset.video; delete card.dataset.ui; clearTimeout(ccHideT); S.cm.camDiag = null; stopBrowserMic(); stopBrowserCam(false); stopListen(); return; }
+  if (S.vup.id && S.vup.id !== String(a.call_id)) resetVideoUpgradeState(a.call_id);
   const row = rowOf(a.type === "group" ? "group" : "user", a.thread_id) || { id: String(a.thread_id), name: peerName(a), type: a.type === "group" ? "group" : "user" };
   if (a.direction === "in" && a.status === "incoming" && !a.answered_at) {       // cuộc gọi ĐẾN, chưa ai nghe: popup hai nút như Ralo PC
     S.cm.devMenu = ""; card.classList.remove("mac-callcard");
@@ -9010,6 +9258,7 @@ function renderCallCard() {
     answered && isVideoFfmpegMissing(a) ? h("div", { class: "warn", role: "alert" }, FFMPEG_MISSING_MSG) : null,
     answered && noMedia ? h("div", { class: "warn" }, "Đã nối hơn 8 giây nhưng chưa thấy gói tiếng/hình nào chạy qua; bên kia có thể báo “kết nối không ổn định”.") : null,
     a.request_sent === false ? h("div", { class: "warn" }, "Bước 2 chưa gửi được, bên kia có thể chưa đổ chuông.") : null,
+    answered ? renderVideoUpgradeBox(a) : null,
     answered ? (opsReady(a) ? mediaToggles() : h("div", { class: "ops-wait", role: "status" }, "Đang nối với Ralo, mic, loa, camera…")) : null,
     macBarReady ? null : h("div", { class: "acts" }, h("button", { class: "end", type: "button", onclick: endCall }, svg("hang"), "Kết thúc")));
   if (answered && opsReady(a)) { markOpsReady(a); applyCallDevices(a); }
@@ -9041,7 +9290,7 @@ function checkIncomingCallStale(nowSec) {
   }
   return true;
 }
-setInterval(() => { checkIncomingCallStale(Date.now() / 1000); const c = $("callcard"), t = $("call-t"); if (t && c._since) t.textContent = fmtDur(Date.now() / 1000 - c._since); }, 1000);
+setInterval(() => { checkIncomingCallStale(Date.now() / 1000); tickVideoUpgrade(); const c = $("callcard"), t = $("call-t"); if (t && c._since) t.textContent = fmtDur(Date.now() / 1000 - c._since); }, 1000);
 function callPill(c) {
   if (c.status === "answered" || c.answered_at) return h("span", { class: "pill ok" }, "Đã nghe máy");
   if (c.status === "error" || c.detail === "server_rejected") return h("span", { class: "pill bad", title: String(c.detail || "") }, c.error_kind ? (ERROR_KIND[c.error_kind] || "Lỗi") : "Lỗi");
@@ -13458,6 +13707,22 @@ function connectSse() {
         } catch (x) { /* bỏ sự kiện hỏng */ }
         loadCalls();
       },         // cuộc gọi vừa đến/đổi trạng thái: hiện popup ngay, không chờ vòng hỏi 2 giây
+      video_upgrade_request: (e) => {
+        try {
+          const d = e && e.data ? JSON.parse(e.data) : null;
+          if (d) applyVideoUpgradeEvent("video_upgrade_request", d);
+          if (!S.calls.active) loadCalls();
+        } catch (x) { /* bỏ sự kiện hỏng */ }
+      },
+      video_upgrade_response: (e) => {
+        try {
+          const d = e && e.data ? JSON.parse(e.data) : null;
+          if (d) {
+            applyVideoUpgradeEvent("video_upgrade_response", d);
+            if (d.status === "accepted") loadCalls();
+          }
+        } catch (x) { /* bỏ sự kiện hỏng */ }
+      },
       board: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
       pin: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
       pin_topic: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
@@ -13986,6 +14251,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, formatPhoneDisplay, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState, SET_GROUPS, renderSettings, muteEntry, applyMuteData, loadMutes, setLocalMute, isConvMuted, isMentionOfMe, unreadTotal, parseHmMinutes, normalizeQuietHours, getQuietHours, setQuietHours, isQuietHoursActive, QUIET_HOURS_KEY, SHORTCUTS, dispatchShortcut, setShortcuts, quickSwitcherItems, openQuickSwitcher, closeQuickSwitcher, toggleQuickSwitcher, reportGlobalUiError, hideGlobalErrorBanner, resetGlobalErrorState, onGlobalError, onGlobalRejection });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, formatPhoneDisplay, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState, SET_GROUPS, renderSettings, muteEntry, applyMuteData, loadMutes, setLocalMute, isConvMuted, isMentionOfMe, unreadTotal, parseHmMinutes, normalizeQuietHours, getQuietHours, setQuietHours, isQuietHoursActive, QUIET_HOURS_KEY, SHORTCUTS, dispatchShortcut, setShortcuts, quickSwitcherItems, openQuickSwitcher, closeQuickSwitcher, toggleQuickSwitcher, reportGlobalUiError, hideGlobalErrorBanner, resetGlobalErrorState, onGlobalError, onGlobalRejection, requestVideoUpgrade, respondVideoUpgrade, getVideoUpgradeState, applyVideoUpgradeEvent });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();
