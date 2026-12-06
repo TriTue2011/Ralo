@@ -1571,7 +1571,7 @@ impl Worker {
     fn run(mut self) {
         let start=Instant::now();let mut init_at=None;let mut setup=false;let mut last_ping=Instant::now();let mut last_refresh=Instant::now();let mut last_report=Instant::now();let mut due=Instant::now();let mut armed=None;let mut retries=0;
         let mut buf=[0;4096];let mut rx_mark=(Instant::now(),0u32);let mut rx_rate=0u32;let mut ping_seq=0u16;
-        let mut camera=None::<(bool,Instant,usize)>;let mut ctrl_burst=None::<(u8,Option<String>,Instant,usize)>;let mut announced=false;
+        let mut camera=None::<(bool,Instant,usize)>;let mut ctrl_burst=None::<(u8,Option<String>,Instant,u8)>;let mut announced=false;
         let mut selected_at=None;
         let mut requery=None;
         let mut last_twcc=Instant::now();

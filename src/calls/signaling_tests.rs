@@ -398,10 +398,25 @@ async fn configured_video_request_auto_accepts_and_camera_conf_uses_live_call() 
     assert!(media.actions.lock().unwrap().iter().any(|action|action=="start:accept_video"));
     media.emit(98,MediaEvent::LocalCamera {enabled:true});flush().await;
     assert!(wire.requests.lock().unwrap().iter().any(|(p,b)|p.ends_with("/conf")&&b["callId"]==98&&b["isOnCam"]==1&&b["isOnMic"]==-1));
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn configured_video_request_delayed_accept_respects_manual_camera_stop() {
+    let (service,media,_wire,_root,_server)=setup(0,0,false,true).await;
+    service.handle_batch(&event("request",98));service.answer(Some(98)).await.unwrap();
     let settings=json!({"auto_video_on_request":true,"auto_video_delay":1,"camera_url":"test"});
     service.remember_devices(98,settings.clone());service.video_request(98);
+    assert_eq!(service.store.find(98).unwrap().diag["video_upgrade"]["status"],"pending");
+    assert!(media.controls.lock().unwrap().is_empty());
     service.control_media(98,"stop","video",settings).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while service.store.find(98).unwrap().diag["video_upgrade"]["status"] != "accepted" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(media.controls.lock().unwrap().as_slice(),&[(98,10,None)]);
+    assert!(!media.actions.lock().unwrap().iter().any(|action|action=="start:accept_video"));
     assert_eq!(service.call_devices(98,Value::Null)["camera_url"],"");
     service.shutdown();let before=media.actions.lock().unwrap().len();service.video_request(98);flush().await;
     assert_eq!(media.actions.lock().unwrap().len(),before);
