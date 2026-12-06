@@ -59,7 +59,7 @@ Hai tuỳ chọn đầu dành cho trình nạp kho riêng (`github_token`, `app_
 | `app_pin_minutes` | `ZALO_PC_APP_PIN_MINUTES` | `10` | Thời gian tự khoá PIN lại khi không sử dụng (phút). |
 | `webhook_url` | `ZALO_PC_WEBHOOK_URL` | `""` | URL HTTP/HTTPS mặc định nhận webhook sự kiện (khi chưa lưu cấu hình riêng). |
 | `ws_enabled` | `ZALO_PC_WS` | `true` (`1`) | Bật kênh WebSocket bổ sung cho đồng bộ và điều khiển. |
-| `ws_ping_seconds` | `ZALO_PC_WS_PING_SECONDS` | `30` | Chu kỳ gửi ping giữ kết nối WebSocket (5–3600 giây). |
+| `ws_ping_seconds` | `ZALO_PC_WS_PING_SECONDS` | `60` | Chu kỳ gửi ping giữ kết nối WebSocket (5–3600 giây). |
 | `computer_name` | `ZALO_PC_COMPUTER_NAME` | `""` | Tên thiết bị hiển thị trong phiên đăng nhập Ralo (tối đa 40 ký tự). |
 | `save_photos` | `ZALO_PC_SAVE_PHOTOS` | `false` (`0`) | Tự động tải và lưu ảnh nhận được (mặc định chỉ tự tải tệp đính kèm). |
 | `p2p` | `ZALO_PC_P2P` | `"auto"` | Chế độ P2P media (`auto` = mặc định hệ thống, `1` = bật, `0` = tắt). |

@@ -48,7 +48,7 @@ options:
   app_pin_minutes: 10
   webhook_url: ""
   ws_enabled: true
-  ws_ping_seconds: 30
+  ws_ping_seconds: 60
   computer_name: ""
   save_photos: false
   p2p: "auto"

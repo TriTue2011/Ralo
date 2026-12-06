@@ -46,6 +46,7 @@ pub struct Settings {
     pub ws_3003_probe_retry_delay: Duration,
     pub ws_deaf_silent: Duration,
     pub ws_deaf_cooldown: Duration,
+    pub ws_deaf_check_interval: Duration,
 }
 
 impl Settings {
@@ -70,8 +71,13 @@ impl Settings {
             ws_3003_reconnect_delay: Duration::from_secs(5),
             ws_3003_repeat_window: Duration::from_secs(60),
             ws_3003_probe_retry_delay: Duration::from_millis(500),
-            ws_deaf_silent: Duration::from_secs(config.ws_deaf_silent_minutes.saturating_mul(60)),
+            ws_deaf_silent: Duration::from_secs(config.ws_deaf_silent_seconds),
             ws_deaf_cooldown: Duration::from_secs(config.ws_deaf_cooldown_seconds),
+            ws_deaf_check_interval: if config.ws_deaf_silent_seconds == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs((config.ws_deaf_silent_seconds / 5).clamp(1, 15))
+            },
         }
     }
 }
@@ -346,7 +352,7 @@ impl SyncCoordinator {
         let probe_coord = Arc::downgrade(self);
         let batch_coord = Arc::downgrade(self);
         let resync = self.ws_resync.clone();
-        let poller = Poller::new(
+        let mut poller = Poller::new(
             config.urls,
             config.seconds,
             config.endpoints,
@@ -400,6 +406,12 @@ impl SyncCoordinator {
                 c.handle_poll_batch(info);
             }
         }));
+        if matches!(channel, Channel::Ctrl) {
+            let fast_coord = Arc::downgrade(self);
+            poller = poller.with_fast_poll(Arc::new(move || {
+                fast_coord.upgrade().is_some_and(|c| c.ws_suspected_deaf())
+            }));
+        }
         self.health.record(
             "channel_open",
             match channel {
@@ -1069,14 +1081,112 @@ impl SyncCoordinator {
         json!({"ok": sync && status.state == "running", "sync": status.state, "sync_error": status.last_error})
     }
 
-    fn handle_poll_batch(&self, info: poll::PollBatchInfo) {
+    /// Báo hiệu WS đang nghi câm để kênh Ctrl rút ngắn chu kỳ poll (half-threshold hoặc đang nối lại).
+    fn ws_suspected_deaf_at(&self, now: f64) -> bool {
         if !self.valid.load(Ordering::Acquire)
             || !self.ws_enabled
             || self.ws_paused_3003.load(Ordering::Acquire)
         {
-            return;
+            return false;
         }
-        let now = crate::auth::now();
+        let ws = self.ws.lock().unwrap();
+        if ws.kicked || ws.duplicate_limit_reached {
+            return false;
+        }
+        if matches!(ws.state, "connecting" | "backoff" | "standdown") {
+            return true;
+        }
+        if ws.state == "connected" && !self.ws_deaf_silent.is_zero() {
+            return ws
+                .current_silence_secs(now)
+                .is_some_and(|s| s >= self.ws_deaf_silent.as_secs_f64() * 0.5);
+        }
+        false
+    }
+
+    fn ws_suspected_deaf(&self) -> bool {
+        self.ws_suspected_deaf_at(crate::auth::now())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Thực thi resync WS khi phát hiện WS điếc (từ poll hoặc watchdog), tôn trọng cooldown trừ cuộc gọi.
+    fn trigger_ws_deaf_reconnect(
+        &self,
+        source: &'static str,
+        event_kind: &'static str,
+        trigger_reason: &'static str,
+        bypass_cooldown: bool,
+        delay_ms: Option<i64>,
+        call_id: Option<u32>,
+        last_event_ago: Option<u64>,
+        silence_secs: Option<f64>,
+        now: f64,
+        mono_now: Instant,
+    ) -> bool {
+        let mut cooldown_rem_s: Option<u64> = None;
+        let mut did_reconnect = false;
+        let mut cooldown_bypassed = false;
+        let (action, outcome_reason) = {
+            let mut last = self.ws_deaf_last_reconnect.lock().unwrap();
+            let elapsed = (*last).map(|at| mono_now.saturating_duration_since(at));
+            let in_cooldown = elapsed.is_some_and(|e| e < self.ws_deaf_cooldown);
+            if in_cooldown && !bypass_cooldown {
+                let rem = self
+                    .ws_deaf_cooldown
+                    .saturating_sub(elapsed.unwrap_or_default())
+                    .as_secs()
+                    .max(1);
+                cooldown_rem_s = Some(rem);
+                ("skip", "cooldown")
+            } else if self.ws_resync.request_current_if_active() {
+                *last = Some(mono_now);
+                did_reconnect = true;
+                cooldown_bypassed = in_cooldown && bypass_cooldown;
+                ("reconnect", trigger_reason)
+            } else {
+                ("skip", "resync_pending")
+            }
+        };
+        if did_reconnect {
+            self.ws.lock().unwrap().deaf_reconnects += 1;
+        }
+        let delay_str = delay_ms.map_or_else(|| "-".to_owned(), |d| d.to_string());
+        let last_event_ago_str =
+            last_event_ago.map_or_else(|| "-".to_owned(), |s| s.to_string());
+        let silent_s = silence_secs.map(|s| s.round() as u64).unwrap_or(0);
+        let silent_limit_s = self.ws_deaf_silent.as_secs();
+        let mut detail = format!(
+            "source={source} event_kind={event_kind} delay_ms={delay_str} last_event_ago={last_event_ago_str} silent_s={silent_s} silent_limit_s={silent_limit_s} ws_state=connected action={action} reason={outcome_reason}"
+        );
+        if cooldown_bypassed {
+            detail.push_str(" cooldown_bypass=true");
+        }
+        if let Some(rem) = cooldown_rem_s {
+            detail.push_str(&format!(
+                " cooldown_s={} cooldown_rem_s={rem}",
+                self.ws_deaf_cooldown.as_secs()
+            ));
+        }
+        if let Some(cid) = call_id {
+            self.trace.note(cid, "ws_deaf", &detail);
+        }
+        self.trace.note_general("ws_deaf", &detail);
+        self.health.record("ws_deaf", &detail);
+        eprintln!("[ws] {} stage=ws_deaf {detail}", now as u64);
+        did_reconnect
+    }
+
+    fn handle_poll_batch(&self, info: poll::PollBatchInfo) {
+        self.handle_poll_batch_at(info, crate::auth::now(), Instant::now());
+    }
+
+    fn handle_poll_batch_at(&self, info: poll::PollBatchInfo, now: f64, mono_now: Instant) -> bool {
+        if !self.valid.load(Ordering::Acquire)
+            || !self.ws_enabled
+            || self.ws_paused_3003.load(Ordering::Acquire)
+        {
+            return false;
+        }
         let (ws_connected, ws_kicked, ws_dup_limit, last_event_ago, silence_secs) = {
             let ws = self.ws.lock().unwrap();
             (
@@ -1088,7 +1198,7 @@ impl SyncCoordinator {
             )
         };
         if !ws_connected || ws_kicked || ws_dup_limit {
-            return;
+            return false;
         }
         let (trigger_reason, event_kind) = if let Some(kind) = info.stats.fresh_event_kind() {
             ("poll_before_ws", kind)
@@ -1098,57 +1208,65 @@ impl SyncCoordinator {
         {
             ("ws_silent_poll_active", "poll_data")
         } else {
-            return;
+            return false;
         };
-        let mut cooldown_rem_s: Option<u64> = None;
-        let mut did_reconnect = false;
-        let (action, outcome_reason) = {
-            let mut last = self.ws_deaf_last_reconnect.lock().unwrap();
-            if let Some(at) = *last
-                && at.elapsed() < self.ws_deaf_cooldown
-            {
-                let rem = self
-                    .ws_deaf_cooldown
-                    .saturating_sub(at.elapsed())
-                    .as_secs()
-                    .max(1);
-                cooldown_rem_s = Some(rem);
-                ("skip", "cooldown")
-            } else if self.ws_resync.request_current_if_active() {
-                *last = Some(Instant::now());
-                did_reconnect = true;
-                ("reconnect", trigger_reason)
-            } else {
-                ("skip", "resync_pending")
-            }
+        let bypass_cooldown = event_kind == "call";
+        self.trigger_ws_deaf_reconnect(
+            info.via,
+            event_kind,
+            trigger_reason,
+            bypass_cooldown,
+            info.stats.first_delay_ms,
+            info.stats.first_call_id,
+            last_event_ago,
+            silence_secs,
+            now,
+            mono_now,
+        )
+    }
+
+    /// Watchdog chủ động kiểm tra WS im lặng quá ngưỡng `ws_deaf_silent` ngay cả khi poll không có dữ liệu mới.
+    fn check_ws_deaf_silence(&self) -> bool {
+        self.check_ws_deaf_silence_at(crate::auth::now(), Instant::now())
+    }
+
+    fn check_ws_deaf_silence_at(&self, now: f64, mono_now: Instant) -> bool {
+        if !self.valid.load(Ordering::Acquire)
+            || !self.ws_enabled
+            || self.ws_paused_3003.load(Ordering::Acquire)
+            || self.ws_deaf_silent.is_zero()
+        {
+            return false;
+        }
+        let (ws_connected, ws_kicked, ws_dup_limit, last_event_ago, silence_secs) = {
+            let ws = self.ws.lock().unwrap();
+            (
+                ws.state == "connected",
+                ws.kicked,
+                ws.duplicate_limit_reached,
+                ws.last_event_ago_at(now),
+                ws.current_silence_secs(now),
+            )
         };
-        if did_reconnect {
-            self.ws.lock().unwrap().deaf_reconnects += 1;
+        if !ws_connected
+            || ws_kicked
+            || ws_dup_limit
+            || !silence_secs.is_some_and(|s| s >= self.ws_deaf_silent.as_secs_f64())
+        {
+            return false;
         }
-        let delay_str = info
-            .stats
-            .first_delay_ms
-            .map_or_else(|| "-".to_owned(), |d| d.to_string());
-        let last_event_ago_str =
-            last_event_ago.map_or_else(|| "-".to_owned(), |s| s.to_string());
-        let silent_s = silence_secs.map(|s| s.round() as u64).unwrap_or(0);
-        let silent_limit_s = self.ws_deaf_silent.as_secs();
-        let mut detail = format!(
-            "source={} event_kind={event_kind} delay_ms={delay_str} last_event_ago={last_event_ago_str} silent_s={silent_s} silent_limit_s={silent_limit_s} ws_state=connected action={action} reason={outcome_reason}",
-            info.via
-        );
-        if let Some(rem) = cooldown_rem_s {
-            detail.push_str(&format!(
-                " cooldown_s={} cooldown_rem_s={rem}",
-                self.ws_deaf_cooldown.as_secs()
-            ));
-        }
-        if let Some(call_id) = info.stats.first_call_id {
-            self.trace.note(call_id, "ws_deaf", &detail);
-        }
-        self.trace.note_general("ws_deaf", &detail);
-        self.health.record("ws_deaf", &detail);
-        eprintln!("[ws] {} stage=ws_deaf {detail}", now as u64);
+        self.trigger_ws_deaf_reconnect(
+            "watchdog",
+            "silence",
+            "ws_silent_timeout",
+            false,
+            None,
+            None,
+            last_event_ago,
+            silence_secs,
+            now,
+            mono_now,
+        )
     }
 }
 
@@ -1627,6 +1745,23 @@ impl Receive {
             }));
         }
 
+        if settings.ws_enabled
+            && !settings.ws_deaf_silent.is_zero()
+            && !settings.ws_deaf_check_interval.is_zero()
+        {
+            let coord = coordinator.clone();
+            let interval = settings.ws_deaf_check_interval;
+            workers.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if !coord.valid.load(Ordering::Acquire) {
+                        break;
+                    }
+                    coord.check_ws_deaf_silence();
+                }
+            }));
+        }
+
         {
             let (store, inbox, valid) = (ingress.store.clone(), file_inbox.clone(), valid.clone());
             workers.push(tokio::spawn(async move {
@@ -1932,8 +2067,10 @@ mod tests {
                 ("ZALO_PC_SYNC_RETRY_INTERVAL_MS", "20"),
             ])
             .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -2086,8 +2223,10 @@ mod tests {
             "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": KEY,
             "poll_msg_urls": [format!("http://{}/msg", fake.addr)]
         })).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -2178,8 +2317,10 @@ mod tests {
         let session: Session = serde_json::from_value(json!({
             "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "fake-dev", "client": "pc"
         })).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -2262,8 +2403,10 @@ mod tests {
         let session: Session = serde_json::from_value(json!({
             "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "fake-dev", "client": "pc"
         })).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -2349,8 +2492,10 @@ mod tests {
             "ws_endpoint": [format!("ws://{ws_addr}/ws")]
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback_multi(fake_http.addr, &[ws_addr]),
             (24, 697),
@@ -3044,8 +3189,10 @@ mod tests {
             "poll_msg_urls": [format!("http://{}/lp", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -3137,8 +3284,10 @@ mod tests {
             "poll_ctl_urls": [format!("http://{}/ctrl", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -3200,8 +3349,10 @@ mod tests {
             "poll_msg_urls": [format!("http://{}/msg", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -3378,8 +3529,10 @@ mod tests {
             "poll_msg_urls": [format!("http://{}/lp", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -3471,8 +3624,10 @@ mod tests {
             "web_cookies": {"zpsid": "fake-zpsid"},
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (30, 695),
@@ -3695,8 +3850,10 @@ mod tests {
             "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (30, 695),
@@ -3846,8 +4003,10 @@ mod tests {
             "poll_msg_urls": [format!("http://{}/lp", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -3970,8 +4129,10 @@ mod tests {
             "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -4075,8 +4236,10 @@ mod tests {
             "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -4536,8 +4699,10 @@ mod tests {
             "uid": "fake-own",
             "zpw_sek": "fake-cookie",
         })).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback("127.0.0.1:0".parse().unwrap()),
             (24, 697),
@@ -4746,8 +4911,10 @@ mod tests {
             "poll_ctl_urls": [format!("http://{}/ctrl", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -4967,8 +5134,10 @@ mod tests {
             "poll_msg_urls": [format!("http://{}/msg", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -5152,8 +5321,10 @@ mod tests {
             "poll_msg_urls": [format!("http://{}/msg", fake.addr)],
         }))
         .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let receive = Receive::start(
-            &Settings::from_config(&config),
+            &settings,
             &session,
             ZaloEndpoints::loopback(fake.addr),
             (24, 697),
@@ -5281,6 +5452,8 @@ mod tests {
         let mut settings = Settings::from_config(&config);
         settings.ws_deaf_silent = Duration::from_millis(80);
         settings.ws_deaf_cooldown = Duration::from_secs(30);
+        // Cô lập đường dẫn ws_silent_poll_active của handle_poll_batch khỏi watchdog nền.
+        settings.ws_deaf_check_interval = Duration::ZERO;
         let session: Session = serde_json::from_value(json!({
             "uid": "fake-own",
             "zpw_sek": "fake-cookie",
@@ -5352,6 +5525,252 @@ mod tests {
         assert!(general_log.contains("event_kind=poll_data"), "{general_log}");
         assert!(general_log.contains("action=reconnect"), "{general_log}");
         assert!(general_log.contains("reason=ws_silent_poll_active"), "{general_log}");
+
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_deaf_proactive_watchdog_reconnects_on_silence_with_fake_clock() {
+        let root = Fixture::new();
+        let receive = ws_deaf_test_receive(&root);
+        assert_eq!(receive.coordinator.ws_deaf_silent, Duration::from_secs(150));
+
+        {
+            let mut ws = receive.ws.lock().unwrap();
+            ws.state = "connected";
+            ws.connected_at = Some(1000.0);
+            ws.last_event_at = None;
+        }
+        let gen1 = receive.coordinator.ws_resync.next_connection();
+        let t0 = Instant::now();
+
+        assert!(!receive.coordinator.ws_suspected_deaf_at(1074.0));
+        assert!(receive.coordinator.ws_suspected_deaf_at(1075.0));
+
+        assert!(
+            !receive
+                .coordinator
+                .check_ws_deaf_silence_at(1149.0, t0 + Duration::from_secs(149))
+        );
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 0);
+        assert!(!receive.coordinator.ws_resync.is_stale(gen1));
+
+        assert!(
+            receive
+                .coordinator
+                .check_ws_deaf_silence_at(1150.0, t0 + Duration::from_secs(150))
+        );
+        assert!(receive.coordinator.ws_resync.is_stale(gen1));
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 1);
+
+        let log = std::fs::read_to_string(root.0.join("calltrace/_chung.log")).unwrap();
+        assert!(log.contains("source=watchdog"), "{log}");
+        assert!(log.contains("event_kind=silence"), "{log}");
+        assert!(log.contains("action=reconnect"), "{log}");
+        assert!(log.contains("reason=ws_silent_timeout"), "{log}");
+        assert!(log.contains("silent_limit_s=150"), "{log}");
+
+        let gen2 = receive.coordinator.ws_resync.next_connection();
+        {
+            let mut ws = receive.ws.lock().unwrap();
+            ws.state = "connected";
+            ws.connected_at = Some(1150.0);
+        }
+        assert!(
+            !receive
+                .coordinator
+                .check_ws_deaf_silence_at(1310.0, t0 + Duration::from_secs(160))
+        );
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 1);
+        assert!(!receive.coordinator.ws_resync.is_stale(gen2));
+
+        let log_after = std::fs::read_to_string(root.0.join("calltrace/_chung.log")).unwrap();
+        assert!(log_after.contains("reason=cooldown"), "{log_after}");
+
+        receive.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_deaf_proactive_watchdog_worker_reconnects_silent_ws_without_poll_activity() {
+        use axum::extract::ws::WebSocketUpgrade;
+
+        let root = Fixture::new();
+        let accepts = Arc::new(AtomicUsize::new(0));
+
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/ws",
+            get({
+                let accepts = accepts.clone();
+                move |upgrade: WebSocketUpgrade| {
+                    let accepts = accepts.clone();
+                    async move {
+                        upgrade.on_upgrade(move |socket| ws_deaf_serve_hello_only(socket, accepts))
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "1"),
+                ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000"),
+            ])
+            .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_silent = Duration::from_millis(80);
+        settings.ws_deaf_check_interval = Duration::from_millis(20);
+        settings.ws_deaf_cooldown = Duration::from_secs(30);
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &settings,
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(accepts.load(Ordering::Acquire) >= 2
+                && receive.status()["ws"]["deaf_reconnects"].as_u64().unwrap_or(0) >= 1)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let general_log = std::fs::read_to_string(root.0.join("calltrace/_chung.log")).unwrap();
+        assert!(general_log.contains("stage=ws_deaf"), "{general_log}");
+        assert!(general_log.contains("source=watchdog"), "{general_log}");
+        assert!(general_log.contains("reason=ws_silent_timeout"), "{general_log}");
+        assert!(general_log.contains("action=reconnect"), "{general_log}");
+
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_deaf_incoming_call_during_cooldown_bypasses_cooldown_and_processes_immediately() {
+        let root = Fixture::new();
+        let receive = ws_deaf_test_receive(&root);
+        let t0 = Instant::now();
+        let base_now = 2000.0;
+
+        let init_stats = receive
+            .ingress
+            .handle_from_with_stats(
+                json!({
+                    "msgs": [{
+                        "msgId": "m-cd-init",
+                        "uidFrom": "peer-1",
+                        "idTo": "fake-own",
+                        "content": "tin-1",
+                        "ts": 1700000100000_i64
+                    }]
+                }),
+                "msg_poll",
+            )
+            .await
+            .unwrap();
+        assert!(receive.coordinator.handle_poll_batch_at(
+            poll::PollBatchInfo {
+                via: "msg_poll",
+                stats: init_stats,
+                cursor_advanced: true,
+            },
+            base_now,
+            t0,
+        ));
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 1);
+
+        let gen2 = receive.coordinator.ws_resync.next_connection();
+        {
+            let mut ws = receive.ws.lock().unwrap();
+            ws.state = "connected";
+            ws.connected_at = Some(base_now);
+        }
+
+        let cd_msg_stats = receive
+            .ingress
+            .handle_from_with_stats(
+                json!({
+                    "msgs": [{
+                        "msgId": "m-still-cooldown",
+                        "uidFrom": "peer-1",
+                        "idTo": "fake-own",
+                        "content": "tin-2",
+                        "ts": 1700000101000_i64
+                    }]
+                }),
+                "msg_poll",
+            )
+            .await
+            .unwrap();
+        assert!(!receive.coordinator.handle_poll_batch_at(
+            poll::PollBatchInfo {
+                via: "msg_poll",
+                stats: cd_msg_stats,
+                cursor_advanced: true,
+            },
+            base_now + 15.0,
+            t0 + Duration::from_secs(15),
+        ));
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 1);
+
+        let call_stats = receive
+            .ingress
+            .handle_from_with_stats(
+                json!({
+                    "controls": [{
+                        "content": {
+                            "act_type": "voip",
+                            "data": {
+                                "act": "request",
+                                "callId": 82001,
+                                "callerId": "peer-call-cd",
+                                "callType": 0,
+                                "ts": (crate::auth::now() - 1.0) * 1000.0
+                            }
+                        }
+                    }]
+                }),
+                "ctrl_poll",
+            )
+            .await
+            .unwrap();
+        assert_eq!(receive.calls.store.find(82001).unwrap().status, "incoming");
+        assert!(receive.coordinator.handle_poll_batch_at(
+            poll::PollBatchInfo {
+                via: "ctrl_poll",
+                stats: call_stats,
+                cursor_advanced: true,
+            },
+            base_now + 15.0,
+            t0 + Duration::from_secs(15),
+        ));
+        assert!(receive.coordinator.ws_resync.is_stale(gen2));
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 2);
+
+        let call_log = std::fs::read_to_string(root.0.join("calltrace/82001.log")).unwrap();
+        assert!(call_log.contains("stage=ws_deaf"), "{call_log}");
+        assert!(call_log.contains("source=ctrl_poll"), "{call_log}");
+        assert!(call_log.contains("event_kind=call"), "{call_log}");
+        assert!(call_log.contains("action=reconnect"), "{call_log}");
+        assert!(call_log.contains("reason=poll_before_ws"), "{call_log}");
+        assert!(call_log.contains("cooldown_bypass=true"), "{call_log}");
+        assert!(!call_log.contains("action=skip"), "{call_log}");
+        assert!(!call_log.contains("reason=cooldown"), "{call_log}");
 
         receive.stop();
     }

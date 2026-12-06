@@ -771,3 +771,75 @@ async fn listen_with_outbound_resync_reconnects_immediately_increments_reconnect
     assert_eq!(st.state, "disabled");
     assert_eq!(st.last_error, "ws_bi_da");
 }
+
+#[test]
+fn ws_heartbeat_60s_cadence_and_pong_timeout_with_fake_clock() {
+    assert_eq!(DEFAULT_PING_SECONDS, 60);
+    assert_eq!(Status::default().ping_seconds, 60.0);
+    assert_eq!(pong_timeout_limit(Duration::from_secs(60)), Duration::from_secs(150));
+
+    let t0 = Instant::now();
+    let mut tracker = HeartbeatTracker::new(Duration::from_secs(DEFAULT_PING_SECONDS), t0);
+    assert_eq!(tracker.poll_due(t0 + Duration::from_secs(59)), HeartbeatAction::Wait);
+    assert_eq!(tracker.poll_due(t0 + Duration::from_secs(60)), HeartbeatAction::SendKeepalive);
+    assert_eq!(tracker.next_ping(), t0 + Duration::from_secs(120));
+
+    tracker.on_pong(t0 + Duration::from_millis(60_100));
+    assert_eq!(tracker.poll_due(t0 + Duration::from_secs(119)), HeartbeatAction::Wait);
+    assert_eq!(tracker.poll_due(t0 + Duration::from_secs(120)), HeartbeatAction::SendKeepalive);
+    assert_eq!(tracker.next_ping(), t0 + Duration::from_secs(180));
+
+    assert_eq!(tracker.poll_due(t0 + Duration::from_secs(180)), HeartbeatAction::SendKeepalive);
+    assert_eq!(tracker.poll_due(t0 + Duration::from_secs(240)), HeartbeatAction::PongTimeout);
+
+    let frame = keepalive_frame(1_765_000_000_000_u64);
+    assert_eq!(frame.len(), 29);
+    assert_eq!(parse(&frame), Ok((2, 1, json!({"eventId": 1_765_000_000_000_u64}))));
+}
+
+#[tokio::test]
+async fn ws_periodic_keepalive_sends_multiple_pings_and_increments_heartbeats() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counts = Arc::new(Mutex::new((0usize, 0usize)));
+    let counts_srv = counts.clone();
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Ping(p))) => {
+                    counts_srv.lock().unwrap().0 += 1;
+                    ws.send(Message::Pong(p)).await.unwrap();
+                }
+                Some(Ok(Message::Binary(b))) => {
+                    let (cmd, sub, body) = parse(&b).unwrap();
+                    assert_eq!((cmd, sub), (2, 1));
+                    assert!(body["eventId"].as_u64().is_some());
+                    counts_srv.lock().unwrap().1 += 1;
+                }
+                Some(Ok(_)) => {}
+                _ => break,
+            }
+            let (pings, app_pings) = *counts_srv.lock().unwrap();
+            if pings >= 2 && app_pings >= 2 {
+                break;
+            }
+        }
+        ws.close(Some(CloseFrame { code: CloseCode::Library(3003), reason: "keepalive-ok".into() })).await.unwrap();
+    });
+
+    let mut opt = options(addr);
+    opt.ping = Duration::from_millis(15);
+    let (tx, _rx) = mpsc::channel(4);
+    let state = Arc::new(Mutex::new(Status::default()));
+    timeout(Duration::from_secs(2), listen(ZaloEndpoints::loopback(addr), opt, tx, state.clone())).await.unwrap();
+    fake.await.unwrap();
+
+    let st = state.lock().unwrap();
+    let (pings, app_pings) = *counts.lock().unwrap();
+    assert!(st.heartbeats >= 2, "heartbeats={}", st.heartbeats);
+    assert!(pings >= 2, "pings={pings}");
+    assert!(app_pings >= 2, "app_pings={app_pings}");
+}

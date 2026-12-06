@@ -32,7 +32,7 @@ pub struct Config {
     pub poll_max_backoff_ms: u64,
     pub ws_backoff_ms: u64,
     pub ws_max_backoff_ms: u64,
-    pub ws_deaf_silent_minutes: u64,
+    pub ws_deaf_silent_seconds: u64,
     pub ws_deaf_cooldown_seconds: u64,
     pub recall_poll_ms: u64,
     pub read_sync_interval_ms: u64,
@@ -126,6 +126,17 @@ impl Config {
         let desktop = get("ZALO_PC_DESKTOP")
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let ws_deaf_silent_seconds = get("ZALO_PC_WS_DEAF_SILENT_SECONDS")
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|s| s.min(86_400))
+            .or_else(|| {
+                get("ZALO_PC_WS_DEAF_SILENT_MINUTES")
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|m| m.min(1440).saturating_mul(60))
+            })
+            .unwrap_or(150);
         Ok(Self {
             username, password, managed_by_hash, session_seconds: hours * 3600.0, max_fails,
             cookie_secure: value("ZALO_PC_APP_COOKIE_SECURE", "") == "1",
@@ -143,7 +154,7 @@ impl Config {
             zalo_cipher_key: get("ZALO_PC_PARAM_CIPHER_KEY").filter(|key| !key.is_empty()).map(String::into_bytes),
             zalo_computer: value("ZALO_PC_COMPUTER_NAME", "").trim().chars().take(40).collect(),
             ws_enabled: !matches!(value("ZALO_PC_WS","1").trim().to_ascii_lowercase().as_str(),"0"|"false"|"no"|"off"),
-            ws_ping_seconds: value("ZALO_PC_WS_PING_SECONDS","30").parse::<u64>().unwrap_or(30).clamp(5,3600),
+            ws_ping_seconds: value("ZALO_PC_WS_PING_SECONDS","60").parse::<u64>().unwrap_or(60).clamp(5,3600),
             contacts_warm_delay_ms: value("ZALO_PC_CONTACTS_WARM_DELAY_MS","3000").parse::<u64>().unwrap_or(3000).min(60_000),
             profile_lookup_pause_ms: value("ZALO_PC_PROFILE_LOOKUP_PAUSE_MS","400").parse::<u64>().unwrap_or(400).min(5_000),
             sync_retry_check_ms: value("ZALO_PC_SYNC_RETRY_CHECK_MS","60000").parse::<u64>().unwrap_or(60_000).clamp(10,3_600_000),
@@ -152,7 +163,7 @@ impl Config {
             poll_max_backoff_ms: value("ZALO_PC_POLL_MAX_BACKOFF_MS","60000").parse::<u64>().unwrap_or(60_000).clamp(5,300_000),
             ws_backoff_ms: value("ZALO_PC_WS_BACKOFF_MS","5000").parse::<u64>().unwrap_or(5_000).clamp(2,60_000),
             ws_max_backoff_ms: value("ZALO_PC_WS_MAX_BACKOFF_MS","60000").parse::<u64>().unwrap_or(60_000).clamp(5,300_000),
-            ws_deaf_silent_minutes: value("ZALO_PC_WS_DEAF_SILENT_MINUTES", "20").parse::<u64>().unwrap_or(20).min(1440),
+            ws_deaf_silent_seconds,
             ws_deaf_cooldown_seconds: value("ZALO_PC_WS_DEAF_COOLDOWN_SECONDS", "30").parse::<u64>().unwrap_or(30).min(3600),
             recall_poll_ms: value("ZALO_PC_RECALL_POLL_MS","1000").parse::<u64>().unwrap_or(1_000).clamp(10,60_000),
             read_sync_interval_ms: value("ZALO_PC_READ_SYNC_INTERVAL_MS", "720000").parse::<u64>().unwrap_or(720_000).clamp(50, 3_600_000),
@@ -378,26 +389,45 @@ mod tests {
     fn ws_deaf_watchdog_defaults_overrides_clamping_and_invalid_fallback() {
         let root = Fixture::new();
         let def = root.config(&[]).unwrap();
-        assert_eq!((def.ws_deaf_silent_minutes, def.ws_deaf_cooldown_seconds), (20, 30));
+        assert_eq!((def.ws_deaf_silent_seconds, def.ws_deaf_cooldown_seconds, def.ws_ping_seconds), (150, 30, 60));
 
         let custom = root.config(&[
-            ("ZALO_PC_WS_DEAF_SILENT_MINUTES", "0"),
+            ("ZALO_PC_WS_DEAF_SILENT_SECONDS", "0"),
             ("ZALO_PC_WS_DEAF_COOLDOWN_SECONDS", "45"),
         ]).unwrap();
-        assert_eq!((custom.ws_deaf_silent_minutes, custom.ws_deaf_cooldown_seconds), (0, 45));
+        assert_eq!((custom.ws_deaf_silent_seconds, custom.ws_deaf_cooldown_seconds), (0, 45));
+
+        let custom_secs = root.config(&[("ZALO_PC_WS_DEAF_SILENT_SECONDS", "180")]).unwrap();
+        assert_eq!(custom_secs.ws_deaf_silent_seconds, 180);
 
         let clamped = root.config(&[
-            ("ZALO_PC_WS_DEAF_SILENT_MINUTES", "99999"),
+            ("ZALO_PC_WS_DEAF_SILENT_SECONDS", "999999"),
             ("ZALO_PC_WS_DEAF_COOLDOWN_SECONDS", "99999"),
         ]).unwrap();
-        assert_eq!((clamped.ws_deaf_silent_minutes, clamped.ws_deaf_cooldown_seconds), (1440, 3600));
+        assert_eq!((clamped.ws_deaf_silent_seconds, clamped.ws_deaf_cooldown_seconds), (86_400, 3600));
+
+        let compat_zero = root.config(&[("ZALO_PC_WS_DEAF_SILENT_MINUTES", "0")]).unwrap();
+        assert_eq!(compat_zero.ws_deaf_silent_seconds, 0);
+
+        let compat_three = root.config(&[("ZALO_PC_WS_DEAF_SILENT_MINUTES", "3")]).unwrap();
+        assert_eq!(compat_three.ws_deaf_silent_seconds, 180);
+
+        let compat_clamped = root.config(&[("ZALO_PC_WS_DEAF_SILENT_MINUTES", "99999")]).unwrap();
+        assert_eq!(compat_clamped.ws_deaf_silent_seconds, 86_400);
+
+        let precedence = root.config(&[
+            ("ZALO_PC_WS_DEAF_SILENT_SECONDS", "120"),
+            ("ZALO_PC_WS_DEAF_SILENT_MINUTES", "10"),
+        ]).unwrap();
+        assert_eq!(precedence.ws_deaf_silent_seconds, 120);
 
         for bad in ["abc", "-1"] {
             let fallback = root.config(&[
+                ("ZALO_PC_WS_DEAF_SILENT_SECONDS", bad),
                 ("ZALO_PC_WS_DEAF_SILENT_MINUTES", bad),
                 ("ZALO_PC_WS_DEAF_COOLDOWN_SECONDS", bad),
             ]).unwrap();
-            assert_eq!((fallback.ws_deaf_silent_minutes, fallback.ws_deaf_cooldown_seconds), (20, 30));
+            assert_eq!((fallback.ws_deaf_silent_seconds, fallback.ws_deaf_cooldown_seconds), (150, 30));
         }
     }
 }

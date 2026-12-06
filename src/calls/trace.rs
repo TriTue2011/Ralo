@@ -655,6 +655,7 @@ pub fn safe_reason(reason: &str) -> String {
         | "media_error"
         | "poll_before_ws"
         | "ws_silent_poll_active"
+        | "ws_silent_timeout"
         | "cooldown"
         | "resync_pending"
         | "zalo_cancelled"
@@ -1336,6 +1337,7 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "media_ready"
                     | "contacts_ready"
                     | "ws_state"
+                    | "cooldown_bypass"
                     | "backfill_done"
             ) {
                 out.push(format!("{k}={}", sanitize_bare_value(v)));
@@ -2352,6 +2354,7 @@ mod tests {
         for reason in [
             "poll_before_ws",
             "ws_silent_poll_active",
+            "ws_silent_timeout",
             "cooldown",
             "resync_pending",
             "zalo_cancelled",
@@ -2411,5 +2414,26 @@ mod tests {
             body_124.contains("reason=zalo_cancelled_in_batch"),
             "missing reason=zalo_cancelled_in_batch in:\n{body_124}"
         );
+
+        let deaf_silent_timeout = "source=watchdog event_kind=silence delay_ms=- last_event_ago=150 silent_s=150 silent_limit_s=150 ws_state=connected action=reconnect reason=ws_silent_timeout";
+        trace.note_general("ws_deaf", deaf_silent_timeout);
+        let body_chung_timeout = trace.read(GENERAL_ID).unwrap();
+        assert!(
+            body_chung_timeout.contains(&format!("stage=ws_deaf {deaf_silent_timeout}")),
+            "missing expected ws_silent_timeout line in:\n{body_chung_timeout}"
+        );
+        assert!(!body_chung_timeout.contains("<an>"), "unexpected redaction in:\n{body_chung_timeout}");
+        assert!(!body_chung_timeout.contains("loi_tin_hieu"), "unexpected fallback reason in:\n{body_chung_timeout}");
+
+        let deaf_cooldown_bypass = "source=ctrl_poll event_kind=call delay_ms=500 last_event_ago=15 silent_s=15 silent_limit_s=150 ws_state=connected action=reconnect reason=poll_before_ws cooldown_bypass=true";
+        trace.note(125, "ws_deaf", deaf_cooldown_bypass);
+        let body_125 = trace.read("125").unwrap();
+        assert!(
+            body_125.contains(&format!("stage=ws_deaf {deaf_cooldown_bypass}")),
+            "missing expected cooldown_bypass ws_deaf line in:\n{body_125}"
+        );
+        assert!(body_125.contains("cooldown_bypass=true"), "missing cooldown_bypass=true in:\n{body_125}");
+        assert!(!body_125.contains("<an>"), "unexpected redaction in:\n{body_125}");
+        assert!(!body_125.contains("loi_tin_hieu"), "unexpected fallback reason in:\n{body_125}");
     }
 }

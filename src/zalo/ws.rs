@@ -17,6 +17,7 @@ use tokio_tungstenite::{client_async_tls_with_config, tungstenite::{Message, cli
 
 use super::http::{Error as HttpError, ZaloEndpoints};
 
+pub const DEFAULT_PING_SECONDS: u64 = 60;
 pub const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
 /// Trần hàng đợi khung gửi đi (ack đồng bộ…); đầy thì `try_send` bỏ khung thay vì tích tụ vô hạn trong RAM.
 pub const OUTBOUND_CAPACITY: usize = 64;
@@ -247,7 +248,7 @@ impl Default for Status {
             last_pong: None,
             last_event_at: None,
             last_close: None,
-            ping_seconds: 30.0,
+            ping_seconds: DEFAULT_PING_SECONDS as f64,
             kicked: false,
             heartbeats: 0,
             deaf_reconnects: 0,
@@ -645,6 +646,61 @@ pub(crate) fn ws_event_payload(cmd: u16, sub: u8, decoded: &Value) -> Option<Val
     Some(payload)
 }
 
+pub(crate) fn pong_timeout_limit(ping: Duration) -> Duration {
+    ping.saturating_mul(5) / 2
+}
+
+pub(crate) fn keepalive_frame(now_ms: u64) -> Vec<u8> {
+    encode(2, 1, &json!({"eventId": now_ms}))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeartbeatAction {
+    Wait,
+    SendKeepalive,
+    PongTimeout,
+}
+
+pub(crate) struct HeartbeatTracker {
+    ping: Duration,
+    last_pong: Instant,
+    next_ping: Instant,
+}
+
+impl HeartbeatTracker {
+    pub(crate) fn new(ping: Duration, now: Instant) -> Self {
+        Self {
+            ping,
+            last_pong: now,
+            next_ping: now + ping,
+        }
+    }
+
+    pub(crate) fn next_ping(&self) -> Instant {
+        self.next_ping
+    }
+
+    pub(crate) fn on_hello(&mut self, now: Instant) {
+        self.last_pong = now;
+        self.next_ping = now + self.ping;
+    }
+
+    pub(crate) fn on_pong(&mut self, now: Instant) {
+        self.last_pong = now;
+    }
+
+    pub(crate) fn poll_due(&mut self, now: Instant) -> HeartbeatAction {
+        if now.saturating_duration_since(self.last_pong) >= pong_timeout_limit(self.ping) {
+            return HeartbeatAction::PongTimeout;
+        }
+        if now < self.next_ping {
+            return HeartbeatAction::Wait;
+        }
+        self.next_ping = now + self.ping;
+        HeartbeatAction::SendKeepalive
+    }
+}
+
 struct OutboundGuard(Option<Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>>);
 
 impl Drop for OutboundGuard {
@@ -797,9 +853,7 @@ where
     let _outbound_guard = OutboundGuard(outbound_slot.clone());
     let mut key: Option<Vec<u8>> = None;
     let hello_deadline = Instant::now() + options.hello;
-    let mut last_pong = Instant::now();
-    let mut heartbeat = tokio::time::interval(options.ping);
-    heartbeat.tick().await;
+    let mut tracker = HeartbeatTracker::new(options.ping, Instant::now());
     let mut resync_rx = resync.map(ResyncSignal::subscribe);
     loop {
         tokio::select! {
@@ -815,21 +869,24 @@ where
             Some(frame) = out_rx.recv(), if key.is_some() => {
                 socket.send(Message::Binary(frame)).await.map_err(|_| Error::Network)?;
             }
-            _ = heartbeat.tick() => {
-                if key.is_some() {
-                    if last_pong.elapsed() > options.ping * 3 { return Err(Error::PongTimeout); }
-                    socket.send(Message::Ping(Vec::new())).await.map_err(|_| Error::Network)?;
-                    socket.send(Message::Binary(encode(2, 1, &json!({"eventId": (crate::auth::now() * 1000.0) as u64})))).await.map_err(|_| Error::Network)?;
-                    {
-                        let mut state = status.lock().unwrap();
-                        state.heartbeats = state.heartbeats.saturating_add(1);
+            _ = tokio::time::sleep_until(tracker.next_ping()), if key.is_some() => {
+                match tracker.poll_due(Instant::now()) {
+                    HeartbeatAction::PongTimeout => return Err(Error::PongTimeout),
+                    HeartbeatAction::SendKeepalive => {
+                        socket.send(Message::Ping(Vec::new())).await.map_err(|_| Error::Network)?;
+                        socket.send(Message::Binary(keepalive_frame((crate::auth::now() * 1000.0) as u64))).await.map_err(|_| Error::Network)?;
+                        {
+                            let mut state = status.lock().unwrap();
+                            state.heartbeats = state.heartbeats.saturating_add(1);
+                        }
                     }
+                    HeartbeatAction::Wait => {}
                 }
             }
             frame = socket.next() => {
                 match frame.ok_or(Error::Network)?.map_err(|_| Error::Network)? {
                     Message::Pong(_) => {
-                        last_pong = Instant::now();
+                        tracker.on_pong(Instant::now());
                         let now = crate::auth::now();
                         let mut state = status.lock().unwrap();
                         state.last_pong = Some(now);
@@ -878,7 +935,7 @@ where
                             if let Some(slot) = &outbound_slot {
                                 *slot.lock().unwrap() = Some(out_tx.clone());
                             }
-                            last_pong = Instant::now();
+                            tracker.on_hello(Instant::now());
                             {
                                 let mut state = status.lock().unwrap();
                                 state.state = "connected";
@@ -889,6 +946,9 @@ where
                                 state.kicked = false;
                             }
                             hook.notify("connected", "");
+                        } else if cmd == 2 {
+                            tracker.on_pong(Instant::now());
+                            status.lock().unwrap().last_pong = Some(now);
                         } else if matches!(cmd, 501 | 502 | 504 | 510 | 511 | 521 | 522 | 524 | 551 | 601 | 602 | 603 | 610 | 611 | 612) {
                             match decode(&body, key.as_deref()) {
                                 Ok(decoded) => {

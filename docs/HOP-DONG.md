@@ -173,7 +173,7 @@ Các biến dưới đây là biến app cần đọc để giữ tương thích
 | `ZALO_PC_SETUP_RETRY` | `3` | Số lần retry setup UDP; `0` tắt. (`APP/udp_transport.py:1702`.) |
 | `ZALO_PC_SAVE_PHOTOS` | tắt | Cho tự tải và lưu cả ảnh đến; mặc định chỉ tự tải file. (`APP/file_inbox.py:62–72`.) |
 | `ZALO_PC_AUTO_DELIVERED` | bật | Tắt bằng `0` việc gửi receipt delivered tự động. (`APP/server.py:406–419`.) |
-| `ZALO_PC_WS` / `ZALO_PC_WS_PING_SECONDS` | bật / `30` giây | WebSocket bổ sung cho sync/ctrl và khoảng ping; tắt WS vẫn còn long-poll. (`APP/server.py:1386–1388,2631–2651`; `APP/ws_listener.py:18`.) |
+| `ZALO_PC_WS` / `ZALO_PC_WS_PING_SECONDS` | bật / `60` giây | WebSocket bổ sung cho sync/ctrl và khoảng ping; tắt WS vẫn còn long-poll. (`APP/server.py:1386–1388,2631–2651`; `APP/ws_listener.py:18`.) |
 | `ZALO_PC_WEBHOOK_URL` | rỗng | URL chung seed ban đầu cho cả bốn webhook khi chưa có file cấu hình. (`APP/webhooks.py:180–197`.) |
 | `ZALO_PC_WEBHOOK_MESSAGE_URL`, `ZALO_PC_WEBHOOK_GROUP_EVENT_URL`, `ZALO_PC_WEBHOOK_REACTION_URL`, `ZALO_PC_WEBHOOK_CALL_URL` | rỗng | URL seed riêng từng họ webhook. (`APP/webhooks.py:180–197`.) |
 | `ZALO_PC_NATIVE_APP` | tắt | Đánh dấu bản native để UI ẩn đăng xuất app. (`APP/server.py:3606–3613`.) |

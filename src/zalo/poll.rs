@@ -47,6 +47,7 @@ pub struct PollBatchInfo {
     pub cursor_advanced: bool,
 }
 type BatchCallback = Arc<dyn Fn(PollBatchInfo) + Send + Sync>;
+type FastPollCallback = Arc<dyn Fn() -> bool + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthProbe {
     Alive,
@@ -59,16 +60,19 @@ pub struct Poller {
     pub cursor:Cursor, pub index:usize, urls:Vec<String>, timeout:Duration, endpoints:ZaloEndpoints,
     http:Arc<ZaloHttp>, key:String, identity:(i64,i64),
     base_backoff:Duration, max_backoff:Duration, poll_pause:Duration,
+    fast_timeout: Duration, fast_poll_pause: Duration,
     on_revoke: Option<RevokeCallback>,
     on_reset: Option<ResetCallback>,
     on_batch: Option<BatchCallback>,
     auth_probe: Option<AuthProbeCallback>,
+    fast_poll: Option<FastPollCallback>,
 }
 impl Poller {
     pub fn new(urls:Vec<String>,seconds:u64,endpoints:ZaloEndpoints,http:Arc<ZaloHttp>,key:String,identity:(i64,i64),cursor:Cursor)->Self {
         Self {cursor,index:0,urls,timeout:Duration::from_secs(seconds.clamp(1,3600)+5),endpoints,http,key,identity,
             base_backoff:Duration::from_secs(3),max_backoff:Duration::from_secs(60),poll_pause:Duration::from_secs(1),
-            on_revoke:None,on_reset:None,on_batch:None,auth_probe:None}
+            fast_timeout:Duration::from_secs(10),fast_poll_pause:Duration::from_millis(200),
+            on_revoke:None,on_reset:None,on_batch:None,auth_probe:None,fast_poll:None}
     }
     pub fn with_on_revoke(mut self, callback: RevokeCallback) -> Self {
         self.on_revoke = Some(callback);
@@ -94,6 +98,27 @@ impl Poller {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(Duration::from_millis(10));
         self
+    }
+    pub fn with_fast_poll(mut self, callback: FastPollCallback) -> Self {
+        self.fast_poll = Some(callback);
+        self
+    }
+    fn is_fast_poll(&self) -> bool {
+        self.fast_poll.as_ref().is_some_and(|cb| cb())
+    }
+    fn effective_timeout(&self) -> Duration {
+        if self.is_fast_poll() {
+            self.timeout.min(self.fast_timeout)
+        } else {
+            self.timeout
+        }
+    }
+    fn effective_pause(&self, had_call_event: bool) -> Duration {
+        if had_call_event || self.is_fast_poll() {
+            self.poll_pause.min(self.fast_poll_pause)
+        } else {
+            self.poll_pause
+        }
     }
 
     /// Lượt «bù đã đọc» một lần bằng con trỏ tạm mới (`Cursor::default()`), tối đa `max_batches` lô theo `more`.
@@ -172,7 +197,8 @@ impl Poller {
         let path=format!("{}/",url.path().trim_end_matches('/'));url.set_path(&path);
         let existing=url.query().map(|q|format!("{q}&")).unwrap_or_default();
         url.set_query(Some(&format!("{existing}zpw_ver={}&zpw_type={}&params={}&ts={}",self.identity.1,self.identity.0,self.cursor.param(),crate::auth::now() as u64)));
-        let (status,payload)=match self.http.poll_json(url,self.timeout).await {
+        let req_timeout = self.effective_timeout();
+        let (status,payload)=match self.http.poll_json(url,req_timeout).await {
             Ok(reply)=>reply,
             Err(http::Error::Timeout)=>{self.index=self.index.wrapping_add(1);return Ok(Outcome::Rotated);}
             Err(error)=>return Err(Error::Http(error)),
@@ -204,10 +230,12 @@ impl Poller {
             self.cursor.sync_from(&cursors.load(channel, &uid));
             let base_epoch = self.cursor.epoch();
             let mut result=self.once().await;
+            let mut had_call_event = false;
             if let Ok(Outcome::Batch(data))=&result {
                 let via = match channel { Channel::Msg => "msg_poll", Channel::Ctrl => "ctrl_poll" };
                 match ingress.handle_from_with_stats(data.clone(), via).await {
                     Ok(stats) => {
+                        had_call_event = stats.call_events > 0;
                         let mut cursor_advanced = false;
                         let mut next=self.cursor.clone();next.update(data);
                         if next!=self.cursor {
@@ -242,7 +270,7 @@ impl Poller {
                 }
             }
             if !valid.load(Ordering::Acquire){return;}
-            let mut delay=self.poll_pause;
+            let mut delay=self.effective_pause(had_call_event);
             let mut revoked_reason: Option<&'static str> = None;
             let mut needs_auth_probe = false;
             {
@@ -1313,5 +1341,60 @@ mod tests {
         assert!(!dead_valid.load(Ordering::Acquire));
         assert_eq!(dead_status.lock().unwrap().state, "auth_failed");
         assert_eq!(*dead_reasons.lock().unwrap(), vec![health::REASON_SESSION_REJECTED]);
+    }
+
+    #[tokio::test]
+    async fn poller_fast_poll_caps_timeout_and_shortens_pause_when_ws_suspected_deaf() {
+        let fake = FakeZalo::spawn(Router::new().route(
+            "/slow/",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Json(json!({"error_code": 0, "data": ""}))
+            }),
+        ))
+        .await;
+
+        let endpoints = ZaloEndpoints::loopback(fake.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let ws_deaf = Arc::new(AtomicBool::new(false));
+        let flag = ws_deaf.clone();
+        let poller = Poller::new(
+            vec![format!("http://{}/slow", fake.addr)],
+            30,
+            endpoints.clone(),
+            http.clone(),
+            String::new(),
+            (30, 695),
+            Cursor::default(),
+        )
+        .with_fast_poll(Arc::new(move || flag.load(Ordering::Acquire)));
+
+        assert_eq!(poller.effective_timeout(), poller.timeout);
+        assert_eq!(poller.effective_pause(false), poller.poll_pause);
+        assert_eq!(poller.effective_pause(true), poller.fast_poll_pause);
+
+        ws_deaf.store(true, Ordering::Release);
+        assert_eq!(poller.effective_timeout(), poller.timeout.min(poller.fast_timeout));
+        assert_eq!(poller.effective_pause(false), poller.poll_pause.min(poller.fast_poll_pause));
+        assert_eq!(poller.effective_pause(true), poller.poll_pause.min(poller.fast_poll_pause));
+
+        let mut fast_poller = Poller::new(
+            vec![format!("http://{}/slow", fake.addr)],
+            1,
+            endpoints,
+            http,
+            String::new(),
+            (30, 695),
+            Cursor::default(),
+        )
+        .with_timeout(Duration::from_secs(5))
+        .with_fast_poll(Arc::new(|| true));
+        fast_poller.fast_timeout = Duration::from_millis(25);
+
+        let outcome = tokio::time::timeout(Duration::from_millis(500), fast_poller.once())
+            .await
+            .unwrap();
+        assert_eq!(outcome, Ok(Outcome::Rotated));
+        assert_eq!(fast_poller.index, 1);
     }
 }
