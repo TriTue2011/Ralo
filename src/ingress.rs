@@ -1432,6 +1432,94 @@ pub struct BatchStats {
     pub enriched: usize,
     pub read_markers: usize,
     pub read_decreased: usize,
+    pub message_changes: usize,
+    message_events: usize,
+    fresh_enrichments: usize,
+    fresh_read_markers: usize,
+    fresh_read_decreases: usize,
+    pub call_events: usize,
+    pub control_events: usize,
+    pub first_call_id: Option<u32>,
+    pub first_delay_ms: Option<i64>,
+}
+
+impl BatchStats {
+    pub fn fresh_event_kind(&self) -> Option<&'static str> {
+        if self.call_events > 0 {
+            Some("call")
+        } else if self.message_events > 0 {
+            Some("message")
+        } else if self.control_events > 0 || self.fresh_read_decreases > 0 {
+            Some("control")
+        } else {
+            None
+        }
+    }
+
+    pub fn has_any_activity(&self) -> bool {
+        self.fresh_event_kind().is_some() || self.fresh_enrichments > 0 || self.fresh_read_markers > 0
+    }
+}
+
+#[derive(Default)]
+struct ReadMarkerStats {
+    found: usize,
+    decreased: usize,
+    fresh: usize,
+    fresh_decreases: usize,
+}
+
+fn message_delay_ms(msg: &Value, received_at: f64) -> Option<i64> {
+    let raw_ts = first(&msg["raw"], &["timestamp", "createdAt", "time", "sentAt", "ts"])
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 1e9)
+        .or_else(|| msg["time"].as_f64().filter(|n| n.is_finite() && *n > 1e9))?;
+    let ts = if raw_ts > 1e11 { raw_ts / 1000.0 } else { raw_ts };
+    Some(((received_at - ts) * 1000.0).round() as i64)
+}
+
+fn ws_message_keys(msg: &Value, kind: &str, thread: &str) -> Vec<String> {
+    let change = match msg["raw"]["msgType"].as_str() {
+        Some(action @ ("chat.delete" | "chat.undo")) => action,
+        _ => "",
+    };
+    let identity = format!("{kind}|{thread}|{change}|{}", store::dedup_key(msg));
+    let mut keys = vec![format!("ws_message:{}", auth::digest(&identity))];
+    let client_id = first(&msg["raw"], &["cliMsgId", "cliMsgID"]);
+    if !client_id.is_empty() {
+        let sender = text(&msg["sender_id"]);
+        let alias = format!("{kind}|{thread}|{change}|{client_id}|{sender}");
+        keys.push(format!("ws_client_message:{}", auth::digest(&alias)));
+    }
+    keys
+}
+
+fn read_marker_key(kind: &str, thread: &str, ts: Option<f64>, msg_id: Option<&str>) -> String {
+    // Cùng quy tắc với Store::mark_read_up_to: khóa theo giây, bỏ mốc vô hiệu.
+    let ts = ts.filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| if t > 1e12 { t / 1000.0 } else { t });
+    format!("self_seen:{kind}:{thread}:{ts:?}:{msg_id:?}")
+}
+
+// Hàng đợi giữ dấu đã giải mã cả khi consumer phải chờ lâu hơn TTL của cache.
+pub(crate) struct PendingWsEvents {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+    keys: Vec<String>,
+}
+
+impl Drop for PendingWsEvents {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap();
+        for key in self.keys.drain(..) {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(key) {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+        }
+    }
 }
 
 pub struct Ingress {
@@ -1441,6 +1529,8 @@ pub struct Ingress {
     pub(crate) voice2text: crate::zalo::voice2text::Results,
     file_downloads: Option<tokio::sync::mpsc::Sender<crate::zalo::file_inbox::Attachment>>,
     gate: tokio::sync::Mutex<()>, seen: Mutex<HashMap<String,Instant>>,
+    pending_ws_events: Arc<Mutex<HashMap<String, usize>>>,
+    read_marker_events: Mutex<HashMap<String, Instant>>,
     call_service: Mutex<Option<Arc<crate::calls::service::CallService>>>,
     phone_sync_ctrl: Mutex<Option<Arc<dyn Fn(&Value) + Send + Sync>>>,
     missing_msg_catchup: Mutex<Option<Arc<dyn Fn(String, String, Option<String>) + Send + Sync>>>,
@@ -1457,7 +1547,7 @@ impl Ingress {
     pub fn own_uid(&self) -> &str { &self.own }
     pub fn new(store: Arc<Store>,events: Arc<EventHub>,hooks: Arc<Webhooks>,own: String) -> Self {
         Self {store,events,hooks,own,files:Arc::new(crate::zalo::file_async::FileAsync::default()),gate:tokio::sync::Mutex::new(()),seen:Mutex::new(HashMap::new()),
-            call_service:Mutex::new(None),phone_sync_ctrl:Mutex::new(None),missing_msg_catchup:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),send2me_id:Mutex::new(String::new()),receipts:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
+            pending_ws_events: Arc::default(), read_marker_events: Mutex::new(HashMap::new()),call_service:Mutex::new(None),phone_sync_ctrl:Mutex::new(None),missing_msg_catchup:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),send2me_id:Mutex::new(String::new()),receipts:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
     }
     pub(crate) fn with_reactions(mut self, dir: &std::path::Path) -> Self {
         self.reactions = Arc::new(crate::zalo::reaction::Reactions::open(dir, &self.own));
@@ -1527,16 +1617,16 @@ impl Ingress {
         &self,
         events: Vec<(String, String, Option<f64>, Option<String>)>,
         trigger_catchup: bool,
-    ) -> Result<(usize, usize), store::Error> {
-        let found = events.len();
-        let mut decreased = 0usize;
+    ) -> Result<ReadMarkerStats, store::Error> {
+        let mut stats = ReadMarkerStats { found: events.len(), ..ReadMarkerStats::default() };
         let catchup_hook = if trigger_catchup {
             self.missing_msg_catchup.lock().unwrap().clone()
         } else {
             None
         };
         for (kind, thread, ts, msg_id) in events {
-            let skey = format!("self_seen:{kind}:{thread}:{ts:?}:{msg_id:?}:{trigger_catchup}");
+            let key = read_marker_key(&kind, &thread, ts, msg_id.as_deref());
+            let skey = format!("{key}:{trigger_catchup}");
             if self.known(&skey) {
                 continue;
             }
@@ -1560,8 +1650,26 @@ impl Ingress {
             if changed || ts.is_some() || msg_id.is_none() {
                 self.remember(skey);
             }
+            // Keep read evidence across the silence window and across the two apply modes.
+            let fresh = {
+                let mut seen = self.read_marker_events.lock().unwrap();
+                if seen.contains_key(&key) {
+                    false
+                } else {
+                    if seen.len() >= 4000
+                        && let Some(oldest) = seen.iter().min_by_key(|(_, at)| **at).map(|(key, _)| key.clone())
+                    {
+                        seen.remove(&oldest);
+                    }
+                    let pending_ws = self.pending_ws_events.lock().unwrap().contains_key(&key);
+                    seen.insert(key, Instant::now());
+                    !pending_ws
+                }
+            };
+            stats.fresh += fresh as usize;
             if changed {
-                decreased += 1;
+                stats.decreased += 1;
+                stats.fresh_decreases += fresh as usize;
                 self.events.publish_for(
                     &self.own,
                     json!({"type":"mark_seen","thread_type":kind,"thread_id":thread,"unread":remaining,"at":auth::now()}),
@@ -1575,22 +1683,15 @@ impl Ingress {
                 }
             }
         }
-        Ok((found, decreased))
-    }
-
-    async fn apply_self_seen_locked(
-        &self,
-        data: &Value,
-        trigger_catchup: bool,
-    ) -> Result<(usize, usize), store::Error> {
-        self.apply_read_markers_locked(self_seen_events(data, &self.own), trigger_catchup).await
+        Ok(stats)
     }
 
     /// Chỉ áp mốc «đã đọc» từ một lô dữ liệu (lượt bù đã đọc khi khởi động / WS kết nối lại);
     /// KHÔNG nạp tin nhắn, KHÔNG phát webhook, KHÔNG xử lý control/reaction.
     pub async fn apply_self_seen_only(&self, data: &Value) -> Result<(usize, usize), store::Error> {
         let _gate = self.gate.lock().await;
-        self.apply_self_seen_locked(data, false).await
+        let stats = self.apply_read_markers_locked(self_seen_events(data, &self.own), false).await?;
+        Ok((stats.found, stats.decreased))
     }
 
     /// Áp trạng thái «đã đọc» từ payload `lastMsgs`/statusMap khi khởi động hoặc kết nối lại:
@@ -1618,7 +1719,8 @@ impl Ingress {
             }
         }
         let _gate = self.gate.lock().await;
-        self.apply_read_markers_locked(events, false).await
+        let stats = self.apply_read_markers_locked(events, false).await?;
+        Ok((stats.found, stats.decreased))
     }
 
     fn enrich_sender_name(&self, msg: &mut Value, book: Option<&ContactBook>) {
@@ -1822,18 +1924,51 @@ impl Ingress {
         self.handle_batch_data(data, via, Some(crate::auth::now())).await
     }
 
-    pub(crate) fn handle_call_controls(&self, data: &Value, via: &str, received_at: f64) {
+    pub(crate) fn handle_ws_at(&self, data: &Value, received_at: f64) -> Option<PendingWsEvents> {
+        let message_keys: Vec<_> = messages_inner(data, &self.own, false).iter()
+            .flat_map(|msg| ws_message_keys(msg, &text(&msg["thread_type"]), &text(&msg["thread_id"])))
+            .collect();
+        let marker_keys = self_seen_events(data, &self.own).into_iter()
+            .map(|(kind, thread, ts, msg_id)| read_marker_key(&kind, &thread, ts, msg_id.as_deref()));
+        let keys: Vec<_> = message_keys.iter().cloned().chain(marker_keys).collect();
+        let pending = if keys.is_empty() { None } else {
+            let mut counts = self.pending_ws_events.lock().unwrap();
+            for key in &keys {
+                *counts.entry(key.clone()).or_default() += 1;
+            }
+            Some(PendingWsEvents { counts: self.pending_ws_events.clone(), keys })
+        };
+        self.handle_call_controls_report(data, "ws", received_at);
+        self.files.handle(data);
+        for key in message_keys {
+            self.remember(key);
+        }
+        pending
+    }
+
+    pub(crate) fn handle_call_controls_report(
+        &self,
+        data: &Value,
+        via: &str,
+        received_at: f64,
+    ) -> crate::calls::service::CallBatchReport {
         if !data["controls"].as_array().is_some_and(|controls| !controls.is_empty()) {
-            return;
+            return crate::calls::service::CallBatchReport::default();
         }
         let service = self.call_service.lock().unwrap().clone();
-        if let Some(service) = service {
-            service.handle_batch_from_at(data, via, received_at);
+        match service {
+            Some(service) => service.handle_batch_from_at_report(data, via, received_at),
+            None => crate::calls::service::CallBatchReport::default(),
         }
     }
 
-    pub(crate) async fn handle_ws_after_call_controls(&self, data: Value) -> Result<BatchStats, store::Error> {
+    pub(crate) async fn handle_queued_ws(&self, data: Value) -> Result<BatchStats, store::Error> {
         self.handle_batch_data(data, "ws", None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_ws_events_for_test(&self) -> bool {
+        !self.pending_ws_events.lock().unwrap().is_empty()
     }
 
     #[cfg(test)]
@@ -1848,19 +1983,26 @@ impl Ingress {
             Changed(Vec<String>),
             Skip,
         }
-        self.files.handle(&data);
+        let batch_now = call_received_at.unwrap_or_else(auth::now);
+        let mut control_events = if call_received_at.is_some() { self.files.handle(&data) } else { 0 };
         let phone_sync_hook = self.phone_sync_ctrl.lock().unwrap().clone();
         if let Some(hook) = phone_sync_hook {
             hook(&data);
         }
-        if let Some(received_at) = call_received_at {
-            self.handle_call_controls(&data, via, received_at);
-        }
+        let call_report = if let Some(received_at) = call_received_at {
+            self.handle_call_controls_report(&data, via, received_at)
+        } else {
+            Default::default()
+        };
         let call_service=self.call_service.lock().unwrap().clone();
         let _gate=self.gate.lock().await;
         let book=self.contacts.lock().unwrap().clone();
         let mut count=0usize;
         let mut enriched_count=0usize;
+        let mut message_changes=0usize;
+        let mut message_events = 0usize;
+        let mut fresh_enrichments = 0usize;
+        let mut first_delay_ms=call_report.delay_ms;
         for mut msg in messages(&data,&self.own) {
             if let Some(service)=&call_service
                 && msg["call_record"].is_object()
@@ -1920,9 +2062,17 @@ impl Ingress {
                 Err(_) => return Err(store::Error::Database),
             };
             self.remember(digest);
+            let fresh = via != "ws" && !ws_message_keys(&msg, &kind, &thread).iter().any(|key| {
+                self.pending_ws_events.lock().unwrap().contains_key(key) || self.known(key)
+            });
             match write {
                 IngressWrite::Changed(changed) => {
                     if !changed.is_empty() {
+                        message_changes += 1;
+                        message_events += fresh as usize;
+                        if fresh && first_delay_ms.is_none() {
+                            first_delay_ms = message_delay_ms(&msg, batch_now);
+                        }
                         self.events.publish_for(&self.own,json!({"type":if msg["raw"]["msgType"]=="chat.delete"{"delete"}else{"recall"},"thread_type":kind,"thread_id":thread,"msg_ids":changed,"at":auth::now()}));
                     }
                     continue;
@@ -1930,6 +2080,7 @@ impl Ingress {
                 IngressWrite::Skip => continue,
                 IngressWrite::Enriched(merged) => {
                     enriched_count += 1;
+                    fresh_enrichments += fresh as usize;
                     let contact_status = self.contact_status(&kind, &thread);
                     let stranger = contact_status == "stranger";
                     self.events.publish_for(&self.own,json!({"type":"message","thread_type":kind,"thread_id":thread,"msg":merged,"stranger":stranger,"contact_status":contact_status,"received_at":auth::now()}));
@@ -1938,6 +2089,10 @@ impl Ingress {
                 IngressWrite::Added => {}
             }
             count+=1;
+            message_events += fresh as usize;
+            if fresh && first_delay_ms.is_none() {
+                first_delay_ms = message_delay_ms(&msg, batch_now);
+            }
             if msg["is_self"] == true {
                 let store=self.store.clone();let k=kind.clone();let t=thread.clone();let ts=msg["time"].as_f64();
                 if let Ok(Ok((true, remaining))) = tokio::task::spawn_blocking(move || store.mark_read_up_to(&k, &t, ts, None)).await {
@@ -1999,6 +2154,7 @@ impl Ingress {
                     payload["account"] = json!(self.own);
                     payload["sent_at"] = json!(auth::now() as u64);
                     self.hooks.enqueue("message", payload);
+                    control_events += 1;
                 }
                 continue;
             }
@@ -2022,7 +2178,9 @@ impl Ingress {
             if group.is_empty() || act.is_empty(){continue;}
             let group=normalize_group_id(&group);
             let event=json!({"threadId":group,"group_id":group,"type":act,"act":act,"data":if inner.is_object(){inner.clone()}else{content.clone()}});
-            self.control_event("group_event",&event,json!({"event":"group_event","type":format!("group_event.{act}"),"thread_id":group,"group_event":event}));
+            if self.control_event("group_event",&event,json!({"event":"group_event","type":format!("group_event.{act}"),"thread_id":group,"group_event":event})) {
+                control_events += 1;
+            }
             match self_group_membership(&act, &inner, &self.own) {
                 Some("left") => {
                     let store = self.store.clone();
@@ -2044,7 +2202,8 @@ impl Ingress {
                 _ => {}
             }
         }
-        let (read_markers, read_decreased) = self.apply_self_seen_locked(&data, true).await?;
+        let read_stats =
+            self.apply_read_markers_locked(self_seen_events(&data, &self.own), true).await?;
         let mut extracted = extract_reactions(&data, &self.own);
         for rec in &mut extracted {
             if rec.msg_id == rec.cli_msg_id && !rec.cli_msg_id.is_empty() {
@@ -2090,30 +2249,47 @@ impl Ingress {
             let mut payload = event.clone();
             payload["event"] = json!("reaction");
             payload["type"] = json!("reaction.received");
-            self.control_event_keyed(
+            if self.control_event_keyed(
                 "reaction",
                 (!rec.event_id.is_empty()).then_some(rec.event_id.as_str()),
                 &event,
                 payload,
-            );
+            ) {
+                control_events += 1;
+            }
         }
-        Ok(BatchStats { messages: count, enriched: enriched_count, read_markers, read_decreased })
+        Ok(BatchStats {
+            messages: count,
+            enriched: enriched_count,
+            read_markers: read_stats.found,
+            read_decreased: read_stats.decreased,
+            message_changes,
+            message_events,
+            fresh_enrichments,
+            fresh_read_markers: read_stats.fresh,
+            fresh_read_decreases: read_stats.fresh_decreases,
+            call_events: call_report.fresh_events,
+            control_events,
+            first_call_id: call_report.first_call_id,
+            first_delay_ms,
+        })
     }
-    fn control_event(&self, kind: &str, event: &Value, payload: Value) {
-        self.control_event_keyed(kind, None, event, payload);
+    fn control_event(&self, kind: &str, event: &Value, payload: Value) -> bool {
+        self.control_event_keyed(kind, None, event, payload)
     }
-    fn control_event_keyed(&self, kind: &str, event_key: Option<&str>, event: &Value, mut payload: Value) {
+    fn control_event_keyed(&self, kind: &str, event_key: Option<&str>, event: &Value, mut payload: Value) -> bool {
         let key = match event_key.filter(|k| !k.is_empty()) {
             Some(id) => format!("{kind}:{id}:{}", auth::digest(&event.to_string())),
             None => format!("{kind}:{}", auth::digest(&event.to_string())),
         };
-        if self.known(&key) { return; }
+        if self.known(&key) { return false; }
         self.remember(key);
         payload["account_id"] = json!(self.own);
         payload["account"] = json!(self.own);
         payload["sent_at"] = json!(auth::now() as u64);
         self.events.publish_for(&self.own, json!({"type": kind, "data": event}));
         self.hooks.enqueue(kind, payload);
+        true
     }
 }
 
@@ -2628,6 +2804,58 @@ mod tests {
         });
         let ev_str = self_seen_events(&data_str, "fake-own");
         assert_eq!(ev_str, vec![("user".into(), "peer-3".into(), Some(1700000004000.0), Some("m3".into()))]);
+    }
+
+    #[tokio::test]
+    async fn queued_ws_message_is_known_after_recent_cache_expires() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store, Arc::new(EventHub::default()), hooks, "fake-own".into());
+        let batch = json!({"msgs": [{
+            "msgId": "queued", "uidFrom": "peer-1", "idTo": "fake-own",
+            "content": "still queued", "ts": 1700000001000_i64
+        }]});
+        let pending = ingress.handle_ws_at(&batch, auth::now());
+        for at in ingress.seen.lock().unwrap().values_mut() {
+            *at = Instant::now() - Duration::from_secs(121);
+        }
+
+        let stats = ingress.handle_from_with_stats(batch.clone(), "msg_poll").await.unwrap();
+        assert_eq!(stats.messages, 1);
+        assert!(!stats.has_any_activity());
+        assert_eq!(ingress.handle_queued_ws(batch).await.unwrap().messages, 0);
+        drop(pending);
+    }
+
+    #[tokio::test]
+    async fn queued_ws_client_alias_survives_cache_expiry_until_frame_is_dropped() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store, Arc::new(EventHub::default()), hooks, "fake-own".into());
+        let ws_batch = json!({"msgs": [{
+            "cliMsgId": "queued-client", "uidFrom": "peer-1", "idTo": "fake-own",
+            "content": "still queued", "ts": 1700000001000_i64
+        }]});
+        let pending = ingress.handle_ws_at(&ws_batch, auth::now()).unwrap();
+        for at in ingress.seen.lock().unwrap().values_mut() {
+            *at = Instant::now() - Duration::from_secs(121);
+        }
+        let mut poll_batch = ws_batch.clone();
+        poll_batch["msgs"][0]["msgId"] = json!("queued-global");
+
+        let stats = ingress.handle_from_with_stats(poll_batch, "msg_poll").await.unwrap();
+        assert_eq!(stats.messages, 1);
+        assert!(!stats.has_any_activity());
+        assert_eq!(ingress.store.history("user", "peer-1", 10, 0, None).unwrap().0.len(), 1);
+        assert!(!ingress.pending_ws_events.lock().unwrap().is_empty());
+        assert_eq!(ingress.handle_queued_ws(ws_batch).await.unwrap().messages, 0);
+        let rows = ingress.store.history("user", "peer-1", 10, 0, None).unwrap().0;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "queued-global");
+        drop(pending);
+        assert!(ingress.pending_ws_events.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

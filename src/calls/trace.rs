@@ -557,6 +557,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "rest_call" => "rest_call",
         "client_cam" => "client_cam",
         "http_status" => "http_status",
+        "ws_deaf" => "ws_deaf",
         "error" => "error",
         _ => "update",
     }
@@ -644,6 +645,12 @@ pub fn safe_reason(reason: &str) -> String {
         | "account_phai_la_chuoi"
         | "thiet_bi_ha_khong_co_trong_danh_sach"
         | "media_error"
+        | "poll_before_ws"
+        | "ws_silent_poll_active"
+        | "cooldown"
+        | "resync_pending"
+        | "zalo_cancelled"
+        | "zalo_cancelled_in_batch"
         | "error" => reason,
         "thieu callee_id" => "thieu_callee_id",
         _ => "loi_tin_hieu",
@@ -1053,10 +1060,16 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "calls_seen"
                     | "ws_up_s"
                     | "ws_hb"
+                    | "ws_reconnects"
                     | "ctrl_polls"
                     | "msg_polls"
                     | "keepalive_ok"
                     | "login_refresh"
+                    | "last_event_ago"
+                    | "silent_s"
+                    | "silent_limit_s"
+                    | "cooldown_s"
+                    | "cooldown_rem_s"
                     | "video_w"
                     | "video_h"
                     | "ready_state"
@@ -1303,6 +1316,8 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "same_sess"
                     | "same_srtp"
                     | "same_uid"
+                    | "same_batch"
+                    | "event_kind"
                     | "unsupported"
                     | "ignored"
                     | "parsed"
@@ -2314,6 +2329,73 @@ mod tests {
         assert!(
             body.contains(&format!("stage=video_decode_stall {dash_detail}")),
             "missing dash video_decode_stall line in:\n{body}"
+        );
+    }
+
+    #[test]
+    fn ws_deaf_and_cancel_remote_fields_and_reasons_are_whitelisted() {
+        assert_eq!(safe_stage("ws_deaf"), "ws_deaf");
+        for reason in [
+            "poll_before_ws",
+            "ws_silent_poll_active",
+            "cooldown",
+            "resync_pending",
+            "zalo_cancelled",
+            "zalo_cancelled_in_batch",
+        ] {
+            assert_eq!(safe_reason(reason), reason);
+        }
+        assert_eq!(sanitize_detail("ws_reconnects=3"), "ws_reconnects=3");
+
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+
+        let deaf_reconnect = "source=ctrl_poll event_kind=call delay_ms=21599 last_event_ago=1509 silent_s=1509 silent_limit_s=1200 ws_state=connected action=reconnect reason=poll_before_ws";
+        trace.note(123, "ws_deaf", deaf_reconnect);
+        let body_123 = trace.read("123").unwrap();
+        assert!(
+            body_123.contains(&format!("stage=ws_deaf {deaf_reconnect}")),
+            "missing expected ws_deaf line in:\n{body_123}"
+        );
+        assert!(!body_123.contains("<an>"), "unexpected redaction in:\n{body_123}");
+        assert!(!body_123.contains("loi_tin_hieu"), "unexpected fallback reason in:\n{body_123}");
+
+        let deaf_cooldown = "source=msg_poll event_kind=message delay_ms=- last_event_ago=- silent_s=12 silent_limit_s=1200 ws_state=connected action=skip reason=cooldown cooldown_s=30 cooldown_rem_s=28";
+        trace.note_general("ws_deaf", deaf_cooldown);
+        let body_chung = trace.read(GENERAL_ID).unwrap();
+        for expected in [
+            "stage=ws_deaf",
+            "source=msg_poll",
+            "event_kind=message",
+            "delay_ms=-",
+            "last_event_ago=-",
+            "silent_s=12",
+            "silent_limit_s=1200",
+            "ws_state=connected",
+            "action=skip",
+            "reason=cooldown",
+            "cooldown_s=30",
+            "cooldown_rem_s=28",
+        ] {
+            assert!(
+                body_chung.contains(expected),
+                "missing `{expected}` in:\n{body_chung}"
+            );
+        }
+        assert!(!body_chung.contains("<an>"), "unexpected redaction in:\n{body_chung}");
+        assert!(!body_chung.contains("loi_tin_hieu"), "unexpected fallback reason in:\n{body_chung}");
+
+        let cancel_detail = "via=ctrl_poll act=cancel prev_status=incoming same_batch=true reason=zalo_cancelled_in_batch";
+        trace.note(124, "cancel_remote", cancel_detail);
+        let body_124 = trace.read("124").unwrap();
+        assert!(
+            body_124.contains(&format!("stage=cancel_remote {cancel_detail}")),
+            "missing expected cancel_remote line in:\n{body_124}"
+        );
+        assert!(body_124.contains("same_batch=true"), "missing same_batch=true in:\n{body_124}");
+        assert!(
+            body_124.contains("reason=zalo_cancelled_in_batch"),
+            "missing reason=zalo_cancelled_in_batch in:\n{body_124}"
         );
     }
 }

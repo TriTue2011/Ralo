@@ -2,7 +2,7 @@ use std::{future::Future,pin::Pin,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}
 use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
-use crate::ingress::Ingress;
+use crate::ingress::{BatchStats, Ingress};
 use super::{crypto, cursor::{Channel,Cursor,CursorStore}, health, http::{self,ZaloEndpoints,ZaloHttp}};
 
 #[derive(Debug,PartialEq)]
@@ -41,6 +41,13 @@ fn batch_has_more(data: &Value) -> bool {
 type RevokeCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 type ResetCallback = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollBatchInfo {
+    pub via: &'static str,
+    pub stats: BatchStats,
+    pub cursor_advanced: bool,
+}
+type BatchCallback = Arc<dyn Fn(PollBatchInfo) + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthProbe {
     Alive,
     Dead,
@@ -54,13 +61,14 @@ pub struct Poller {
     base_backoff:Duration, max_backoff:Duration, poll_pause:Duration,
     on_revoke: Option<RevokeCallback>,
     on_reset: Option<ResetCallback>,
+    on_batch: Option<BatchCallback>,
     auth_probe: Option<AuthProbeCallback>,
 }
 impl Poller {
     pub fn new(urls:Vec<String>,seconds:u64,endpoints:ZaloEndpoints,http:Arc<ZaloHttp>,key:String,identity:(i64,i64),cursor:Cursor)->Self {
         Self {cursor,index:0,urls,timeout:Duration::from_secs(seconds.clamp(1,3600)+5),endpoints,http,key,identity,
             base_backoff:Duration::from_secs(3),max_backoff:Duration::from_secs(60),poll_pause:Duration::from_secs(1),
-            on_revoke:None,on_reset:None,auth_probe:None}
+            on_revoke:None,on_reset:None,on_batch:None,auth_probe:None}
     }
     pub fn with_on_revoke(mut self, callback: RevokeCallback) -> Self {
         self.on_revoke = Some(callback);
@@ -68,6 +76,10 @@ impl Poller {
     }
     pub fn with_on_reset(mut self, callback: ResetCallback) -> Self {
         self.on_reset = Some(callback);
+        self
+    }
+    pub fn with_on_batch(mut self, callback: BatchCallback) -> Self {
+        self.on_batch = Some(callback);
         self
     }
     pub fn with_auth_probe(mut self, callback: AuthProbeCallback) -> Self {
@@ -110,11 +122,16 @@ impl Poller {
                     let has_more = batch_has_more(&data);
                     let mut next_cursor = self.cursor.clone();
                     next_cursor.update(&data);
-                    match ingress.handle_from_with_stats(data, "msg_poll_backfill").await {
+                    let via = "msg_poll_backfill";
+                    match ingress.handle_from_with_stats(data, via).await {
                         Ok(stats) => {
                             summary.messages += stats.messages;
                             summary.markers += stats.read_markers;
                             summary.decreased += stats.read_decreased;
+                            if let Some(cb) = &self.on_batch {
+                                // Con trỏ tạm có thể tiến qua các lô cũ đã xử lý.
+                                cb(PollBatchInfo { via, stats, cursor_advanced: false });
+                            }
                         }
                         Err(_) => {
                             eprintln!(
@@ -189,27 +206,38 @@ impl Poller {
             let mut result=self.once().await;
             if let Ok(Outcome::Batch(data))=&result {
                 let via = match channel { Channel::Msg => "msg_poll", Channel::Ctrl => "ctrl_poll" };
-                if ingress.handle_from(data.clone(), via).await.is_err(){result=Err(Error::Storage);}
-                else {
-                    let mut next=self.cursor.clone();next.update(data);
-                    if next!=self.cursor {
-                        let did_reset=next.epoch()>base_epoch;
-                        let store=cursors.clone();let saved=next.clone();let own=uid.clone();
-                        match tokio::task::spawn_blocking(move ||store.save_with_base(channel,&own,base_epoch,&saved)).await {
-                            // 2-15: nạp lại từ store sau khi lưu để bản sao cục bộ không tụt dưới
-                            // giá trị WS consumer vừa lưu (hai writer ghi cùng kênh).
-                            Ok(Ok(()))=>{
-                                let reloaded=cursors.load(channel,&uid);
-                                let epoch_advanced=reloaded.epoch()>base_epoch;
-                                self.cursor=reloaded;
-                                if did_reset && epoch_advanced {
-                                    if let Some(cb)=&self.on_reset { cb(); }
+                match ingress.handle_from_with_stats(data.clone(), via).await {
+                    Ok(stats) => {
+                        let mut cursor_advanced = false;
+                        let mut next=self.cursor.clone();next.update(data);
+                        if next!=self.cursor {
+                            cursor_advanced = true;
+                            let did_reset=next.epoch()>base_epoch;
+                            let store=cursors.clone();let saved=next.clone();let own=uid.clone();
+                            match tokio::task::spawn_blocking(move ||store.save_with_base(channel,&own,base_epoch,&saved)).await {
+                                // 2-15: nạp lại từ store sau khi lưu để bản sao cục bộ không tụt dưới
+                                // giá trị WS consumer vừa lưu (hai writer ghi cùng kênh).
+                                Ok(Ok(()))=>{
+                                    let reloaded=cursors.load(channel,&uid);
+                                    let epoch_advanced=reloaded.epoch()>base_epoch;
+                                    self.cursor=reloaded;
+                                    if did_reset && epoch_advanced {
+                                        if let Some(cb)=&self.on_reset { cb(); }
+                                    }
                                 }
+                                _=>result=Err(Error::Storage),
                             }
-                            _=>result=Err(Error::Storage),
+                        } else {
+                            self.cursor.sync_from(&cursors.load(channel, &uid));
                         }
-                    } else {
-                        self.cursor.sync_from(&cursors.load(channel, &uid));
+                        if result.is_ok() {
+                            if let Some(cb)=&self.on_batch {
+                                cb(PollBatchInfo { via, stats, cursor_advanced });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        result=Err(Error::Storage);
                     }
                 }
             }

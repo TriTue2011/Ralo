@@ -2940,3 +2940,145 @@ async fn incoming_missing_mode_negotiates_answer_and_keeps_srtp_after_nine_plain
     assert!(!log.contains("stage=srtp_auto"), "{log}");
     service.shutdown();
 }
+
+#[tokio::test]
+async fn ctrl_poll_valid_incoming_call_within_ring_window_is_ringing_and_answerable_not_cancelled() {
+    let (mut service, _media, wire, root, _server) = setup(0, 0, false, true).await;
+    Arc::get_mut(&mut service).unwrap().min_ring = Duration::from_secs(3);
+
+    let call_id = 74101;
+    let received_at = crate::auth::now();
+    let request_batch = json!({"controls": [{"content": {"act_type": "voip", "data": json!({
+        "act": "request",
+        "callId": call_id,
+        "callerId": "fake-peer",
+        "callerName": "synthetic-phone-must-not-log",
+        "uidTo": 11,
+        "uidFrom": 12,
+        "session": URL_SAFE_NO_PAD.encode([11u8; 115]),
+        "codec": CODEC,
+        "rtpAddress": "127.0.0.1:4400",
+        "rtcpAddress": "127.0.0.1:4401",
+        "params": json!({
+            "ts": (received_at - 15.0) * 1000.0,
+            "extendData": json!({"srtpMode": 0, "serverResult": [{"rtp": "127.0.0.1:4500", "rtt": 999, "recv": 2}]}).to_string()
+        }).to_string()
+    }).to_string()}}]});
+
+    let report = service.handle_batch_from_at_report(&request_batch, "ctrl_poll", received_at);
+    assert_eq!(report.fresh_events, 1);
+    assert_eq!(report.first_call_id, Some(call_id));
+    assert!(report.delay_ms.is_some_and(|d| d >= 14_000), "unexpected delay_ms: {:?}", report.delay_ms);
+
+    let incoming = service.store.find(call_id).unwrap();
+    assert_eq!(incoming.status, "incoming");
+    let snap = service.snapshot();
+    let snap_call = snap["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["call_id"] == call_id.to_string())
+        .unwrap();
+    assert_eq!(snap_call["status"], "incoming");
+    assert_eq!(snap_call["answer_wait"].as_f64(), Some(0.0));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let has_ringring = wire.requests.lock().unwrap().iter().any(|(path, body)| {
+                path.ends_with("/ringring") && body["callId"] == call_id
+            });
+            let has_hook = wire.hooks.lock().unwrap().iter().any(|hook| {
+                hook["type"] == "call.incoming" && hook["call_id"] == call_id.to_string()
+            });
+            if has_ringring && has_hook {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let trace_incoming = std::fs::read_to_string(root.0.join(format!("calltrace/{call_id}.log"))).unwrap();
+    assert!(!trace_incoming.contains("stage=cancel_remote"), "{trace_incoming}");
+
+    let answered = tokio::time::timeout(Duration::from_secs(1), service.answer(Some(call_id)))
+        .await
+        .expect("answer should not sleep 3s in min_ring when signal_ts is 15s old")
+        .unwrap();
+    assert_eq!(answered["ok"], true);
+    assert_eq!(service.store.find(call_id).unwrap().status, "answered");
+
+    let trace_answered = std::fs::read_to_string(root.0.join(format!("calltrace/{call_id}.log"))).unwrap();
+    assert!(trace_answered.contains("stage=min_ring_wait wait_ms=0"), "{trace_answered}");
+
+    service.end(Some(call_id)).await.unwrap();
+
+    // Companion 1: [request, cancel] in same ctrl_poll batch
+    let cid_batch = 74102;
+    let batch_req_cancel = json!({"controls": [
+        {"content": {"act_type": "voip", "data": {
+            "act": "request",
+            "callId": cid_batch,
+            "callerId": "fake-peer",
+            "callType": 0,
+            "ts": (received_at - 0.200) * 1000.0,
+        }}},
+        {"content": {"act_type": "voip", "data": {"act": "cancel", "callId": cid_batch}}},
+    ]});
+    let report_batch = service.handle_batch_from_at_report(&batch_req_cancel, "ctrl_poll", received_at);
+    assert_eq!(report_batch.fresh_events, 2);
+    let ended_batch = service.store.find(cid_batch).unwrap();
+    assert_eq!((ended_batch.status.as_str(), ended_batch.detail.as_str()), ("ended", "missed"));
+    let trace_batch = std::fs::read_to_string(root.0.join(format!("calltrace/{cid_batch}.log"))).unwrap();
+    assert!(trace_batch.contains("stage=cancel_remote"), "{trace_batch}");
+    assert!(trace_batch.contains("same_batch=true"), "{trace_batch}");
+    assert!(trace_batch.contains("reason=zalo_cancelled_in_batch"), "{trace_batch}");
+
+    // Companion 2: reversed [cancel, request] in same ctrl_poll batch
+    let cid_rev = 74103;
+    let batch_cancel_req = json!({"controls": [
+        {"content": {"act_type": "voip", "data": {"act": "cancel", "callId": cid_rev}}},
+        {"content": {"act_type": "voip", "data": {
+            "act": "request",
+            "callId": cid_rev,
+            "callerId": "fake-peer",
+            "callType": 0,
+            "ts": (received_at - 0.200) * 1000.0,
+        }}},
+    ]});
+    service.handle_batch_from_at_report(&batch_cancel_req, "ctrl_poll", received_at);
+    assert!(service.store.find(cid_rev).is_none());
+    let trace_rev = std::fs::read_to_string(root.0.join(format!("calltrace/{cid_rev}.log"))).unwrap();
+    assert!(trace_rev.contains("stage=incoming_request"), "{trace_rev}");
+    assert!(trace_rev.contains("ignored=true"), "{trace_rev}");
+    assert!(trace_rev.contains("reason=zalo_cancelled_in_batch"), "{trace_rev}");
+
+    // Companion 3: request already seen via ws followed by differing-raw request via ctrl_poll
+    let cid_ws = 74104;
+    let ws_req = event("request", cid_ws);
+    service.handle_batch_from_at_report(&ws_req, "ws", received_at);
+    assert_eq!(service.store.find(cid_ws).unwrap().status, "incoming");
+    let poll_req_diff_raw = json!({"controls": [{"content": {"act_type": "voip", "data": json!({
+        "act": "request",
+        "callId": cid_ws,
+        "callerId": "fake-peer",
+        "callerName": "synthetic-phone-must-not-log",
+        "uidTo": 11,
+        "uidFrom": 12,
+        "session": URL_SAFE_NO_PAD.encode([22u8; 115]),
+        "codec": CODEC,
+        "rtpAddress": "127.0.0.1:5400",
+        "rtcpAddress": "127.0.0.1:5401",
+        "params": json!({
+            "ts": received_at * 1000.0,
+            "extendData": json!({"srtpMode": 0, "serverResult": [{"rtp": "127.0.0.1:5500", "rtt": 10, "recv": 1}]}).to_string()
+        }).to_string()
+    }).to_string()}}]});
+    let report_dup = service.handle_batch_from_at_report(&poll_req_diff_raw, "ctrl_poll", received_at);
+    assert_eq!(report_dup.fresh_events, 0);
+    assert_eq!(report_dup.first_call_id, None);
+    assert_eq!(report_dup.delay_ms, None);
+
+    service.shutdown();
+}

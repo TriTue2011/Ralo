@@ -44,6 +44,8 @@ pub struct Settings {
     pub ws_3003_reconnect_delay: Duration,
     pub ws_3003_repeat_window: Duration,
     pub ws_3003_probe_retry_delay: Duration,
+    pub ws_deaf_silent: Duration,
+    pub ws_deaf_cooldown: Duration,
 }
 
 impl Settings {
@@ -68,6 +70,8 @@ impl Settings {
             ws_3003_reconnect_delay: Duration::from_secs(5),
             ws_3003_repeat_window: Duration::from_secs(60),
             ws_3003_probe_retry_delay: Duration::from_millis(500),
+            ws_deaf_silent: Duration::from_secs(config.ws_deaf_silent_minutes.saturating_mul(60)),
+            ws_deaf_cooldown: Duration::from_secs(config.ws_deaf_cooldown_seconds),
         }
     }
 }
@@ -166,6 +170,10 @@ struct SyncCoordinator {
     sync_retry_interval: Duration,
     login_refreshes: Arc<AtomicU64>,
     backfill_done: Arc<AtomicBool>,
+    trace: Arc<crate::calls::trace::CallTrace>,
+    ws_deaf_cooldown: Duration,
+    ws_deaf_silent: Duration,
+    ws_deaf_last_reconnect: Mutex<Option<Instant>>,
 }
 
 /// B4: kênh cursor của một batch WS — frame hàng đợi control (601/602/603, PC CTRL_PUSH/PULL_CTRL)
@@ -185,6 +193,7 @@ struct QueuedWsFrame {
     data: Value,
     epoch: u64,
     conn_gen: u64,
+    pending_events: Option<crate::ingress::PendingWsEvents>,
 }
 
 async fn run_ws_consumer(
@@ -215,8 +224,10 @@ async fn run_ws_consumer(
 
     let mut msg = WsChannelState::from_cursor(cursors.load(Channel::Msg, &uid));
     let mut ctrl = WsChannelState::from_cursor(cursors.load(Channel::Ctrl, &uid));
-    while let Some(QueuedWsFrame { data, epoch: frame_epoch, conn_gen: frame_conn_gen }) = receiver.recv().await {
-        if ingress.handle_ws_after_call_controls(data.clone()).await.is_err() {
+    while let Some(QueuedWsFrame { data, epoch: frame_epoch, conn_gen: frame_conn_gen, pending_events }) = receiver.recv().await {
+        let result = ingress.handle_queued_ws(data.clone()).await;
+        drop(pending_events);
+        if result.is_err() {
             ws_err.lock().unwrap().last_error = "khong_luu_duoc_batch_ws".into();
             continue;
         }
@@ -333,6 +344,7 @@ impl SyncCoordinator {
         }
         let coord = Arc::downgrade(self);
         let probe_coord = Arc::downgrade(self);
+        let batch_coord = Arc::downgrade(self);
         let resync = self.ws_resync.clone();
         let poller = Poller::new(
             config.urls,
@@ -382,7 +394,12 @@ impl SyncCoordinator {
                 }
             })
         }))
-        .with_on_reset(Arc::new(move || resync.request_current()));
+        .with_on_reset(Arc::new(move || resync.request_current()))
+        .with_on_batch(Arc::new(move |info| {
+            if let Some(c) = batch_coord.upgrade() {
+                c.handle_poll_batch(info);
+            }
+        }));
         self.health.record(
             "channel_open",
             match channel {
@@ -454,7 +471,7 @@ impl SyncCoordinator {
         }
         {
             let ws = self.ws.lock().unwrap();
-            if ws.kicked || ws.duplicates >= 3 {
+            if ws.kicked || ws.duplicate_limit_reached {
                 return;
             }
         }
@@ -503,8 +520,8 @@ impl SyncCoordinator {
                 ctrl_epoch: tag_cursors.epoch(Channel::Ctrl, &tag_uid),
             },
             move |ctx, data, received_at| {
-                // Báo cuộc gọi ngay khi giải mã xong, trước hàng đợi lưu tin và cursor.
-                call_ingress.handle_call_controls(&data, "ws", received_at);
+                // Nhận diện sự kiện WS ngay khi giải mã xong, trước hàng đợi lưu tin và cursor.
+                let pending_events = call_ingress.handle_ws_at(&data, received_at);
                 let epoch = match ws_cursor_channel(&data) {
                     Channel::Msg => ctx.msg_epoch,
                     Channel::Ctrl => ctx.ctrl_epoch,
@@ -513,6 +530,7 @@ impl SyncCoordinator {
                     data,
                     epoch,
                     conn_gen: ctx.conn_gen,
+                    pending_events,
                 }
             },
             move |state, note| {
@@ -709,6 +727,7 @@ impl SyncCoordinator {
         let ingress = self.ingress.clone();
         let valid = self.valid.clone();
         let backfill_done = self.backfill_done.clone();
+        let coord = Arc::downgrade(self);
         backfill_done.store(false, Ordering::Release);
         *worker = Some(tokio::spawn(async move {
             if run_lp {
@@ -721,7 +740,12 @@ impl SyncCoordinator {
                     config.identity,
                     Cursor::default(),
                 )
-                .with_timeout(Duration::from_secs(config.seconds.clamp(1, 12)));
+                .with_timeout(Duration::from_secs(config.seconds.clamp(1, 12)))
+                .with_on_batch(Arc::new(move |info| {
+                    if let Some(c) = coord.upgrade() {
+                        c.handle_poll_batch(info);
+                    }
+                }));
                 let _ = poller
                     .backfill_read_state(ingress.clone(), valid.clone(), 5)
                     .await;
@@ -1044,6 +1068,88 @@ impl SyncCoordinator {
         let status = self.msg.lock().unwrap();
         json!({"ok": sync && status.state == "running", "sync": status.state, "sync_error": status.last_error})
     }
+
+    fn handle_poll_batch(&self, info: poll::PollBatchInfo) {
+        if !self.valid.load(Ordering::Acquire)
+            || !self.ws_enabled
+            || self.ws_paused_3003.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let now = crate::auth::now();
+        let (ws_connected, ws_kicked, ws_dup_limit, last_event_ago, silence_secs) = {
+            let ws = self.ws.lock().unwrap();
+            (
+                ws.state == "connected",
+                ws.kicked,
+                ws.duplicate_limit_reached,
+                ws.last_event_ago_at(now),
+                ws.current_silence_secs(now),
+            )
+        };
+        if !ws_connected || ws_kicked || ws_dup_limit {
+            return;
+        }
+        let (trigger_reason, event_kind) = if let Some(kind) = info.stats.fresh_event_kind() {
+            ("poll_before_ws", kind)
+        } else if (info.cursor_advanced || info.stats.has_any_activity())
+            && !self.ws_deaf_silent.is_zero()
+            && silence_secs.is_some_and(|s| s >= self.ws_deaf_silent.as_secs_f64())
+        {
+            ("ws_silent_poll_active", "poll_data")
+        } else {
+            return;
+        };
+        let mut cooldown_rem_s: Option<u64> = None;
+        let mut did_reconnect = false;
+        let (action, outcome_reason) = {
+            let mut last = self.ws_deaf_last_reconnect.lock().unwrap();
+            if let Some(at) = *last
+                && at.elapsed() < self.ws_deaf_cooldown
+            {
+                let rem = self
+                    .ws_deaf_cooldown
+                    .saturating_sub(at.elapsed())
+                    .as_secs()
+                    .max(1);
+                cooldown_rem_s = Some(rem);
+                ("skip", "cooldown")
+            } else if self.ws_resync.request_current_if_active() {
+                *last = Some(Instant::now());
+                did_reconnect = true;
+                ("reconnect", trigger_reason)
+            } else {
+                ("skip", "resync_pending")
+            }
+        };
+        if did_reconnect {
+            self.ws.lock().unwrap().deaf_reconnects += 1;
+        }
+        let delay_str = info
+            .stats
+            .first_delay_ms
+            .map_or_else(|| "-".to_owned(), |d| d.to_string());
+        let last_event_ago_str =
+            last_event_ago.map_or_else(|| "-".to_owned(), |s| s.to_string());
+        let silent_s = silence_secs.map(|s| s.round() as u64).unwrap_or(0);
+        let silent_limit_s = self.ws_deaf_silent.as_secs();
+        let mut detail = format!(
+            "source={} event_kind={event_kind} delay_ms={delay_str} last_event_ago={last_event_ago_str} silent_s={silent_s} silent_limit_s={silent_limit_s} ws_state=connected action={action} reason={outcome_reason}",
+            info.via
+        );
+        if let Some(rem) = cooldown_rem_s {
+            detail.push_str(&format!(
+                " cooldown_s={} cooldown_rem_s={rem}",
+                self.ws_deaf_cooldown.as_secs()
+            ));
+        }
+        if let Some(call_id) = info.stats.first_call_id {
+            self.trace.note(call_id, "ws_deaf", &detail);
+        }
+        self.trace.note_general("ws_deaf", &detail);
+        self.health.record("ws_deaf", &detail);
+        eprintln!("[ws] {} stage=ws_deaf {detail}", now as u64);
+    }
 }
 
 pub struct Receive {
@@ -1173,7 +1279,7 @@ impl Receive {
             valid.clone(),
             ingress.files.clone(),
         ));
-        let calls = crate::calls::service::CallService::new_with_trace(chat.clone(), hooks, events, media, &settings.dir, trace);
+        let calls = crate::calls::service::CallService::new_with_trace(chat.clone(), hooks, events, media, &settings.dir, trace.clone());
         ingress.set_call_service(calls.clone());
         {
             // Gộp «đã nhận» theo hội thoại trong 150 ms, tối đa 50 tin mỗi lần (như _ReceiptBatcher của Python); lỗi chỉ bỏ qua, không ảnh hưởng nhận tin.
@@ -1337,6 +1443,10 @@ impl Receive {
             sync_retry_interval: settings.sync_retry_interval,
             login_refreshes: login_refreshes.clone(),
             backfill_done: backfill_done.clone(),
+            trace,
+            ws_deaf_cooldown: settings.ws_deaf_cooldown,
+            ws_deaf_silent: settings.ws_deaf_silent,
+            ws_deaf_last_reconnect: Mutex::new(None),
         });
 
         {
@@ -3640,8 +3750,21 @@ mod tests {
         let delivered = Arc::new(AtomicBool::new(false));
         let backfill_served = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        let accepts = Arc::new(AtomicUsize::new(0));
 
         let fake = FakeZalo::spawn(Router::new().route(
+            "/ws",
+            get({
+                let accepts = accepts.clone();
+                move |upgrade: axum::extract::ws::WebSocketUpgrade| {
+                    let accepts = accepts.clone();
+                    async move {
+                        upgrade.on_upgrade(move |socket| ws_deaf_serve_hello_only(socket, accepts))
+                    }
+                }
+            }),
+        ).route(
             "/lp/",
             get({
                 let delivered = delivered.clone();
@@ -3651,6 +3774,7 @@ mod tests {
                     let delivered = delivered.clone();
                     let backfill_served = backfill_served.clone();
                     let notify = notify.clone();
+                    let mut ready_rx = ready_rx.clone();
                     async move {
                         let params = uri
                             .query()
@@ -3659,7 +3783,9 @@ mod tests {
                             .find_map(|kv| kv.strip_prefix("params="))
                             .unwrap_or("");
                         let is_backfill = params.starts_with("1,1,");
-                        if !is_backfill {
+                        if is_backfill {
+                            let _ = ready_rx.wait_for(|ready| *ready).await;
+                        } else {
                             let wait = notify.notified();
                             tokio::pin!(wait);
                             wait.as_mut().enable();
@@ -3668,7 +3794,7 @@ mod tests {
                                     tokio::time::timeout(Duration::from_millis(1000), wait).await;
                             }
                         }
-                        let data = if !delivered.swap(true, Ordering::AcqRel) {
+                        let data = if is_backfill && !delivered.swap(true, Ordering::AcqRel) {
                             json!({
                                 "lastActionId": "500001",
                                 "more": 0,
@@ -3705,7 +3831,7 @@ mod tests {
 
         let config = root
             .config(&[
-                ("ZALO_PC_WS", "0"),
+                ("ZALO_PC_WS", "1"),
                 ("ZALO_PC_POLL_BACKOFF_MS", "5"),
                 ("ZALO_PC_POLL_MAX_BACKOFF_MS", "15"),
             ])
@@ -3714,6 +3840,9 @@ mod tests {
             "uid": "fake-own",
             "zpw_sek": "fake-cookie",
             "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
             "poll_msg_urls": [format!("http://{}/lp", fake.addr)],
         }))
         .unwrap();
@@ -3729,7 +3858,15 @@ mod tests {
         .unwrap();
 
         tokio::time::timeout(Duration::from_secs(3), async {
+            while receive.status()["ws"]["state"] != "connected" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        ready_tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
             while !(receive.coordinator.backfill_done.load(Ordering::Acquire)
+                && accepts.load(Ordering::Acquire) >= 2
                 && CursorStore::open(&root.0)
                     .load(Channel::Msg, "fake-own")
                     .param()
@@ -3750,6 +3887,9 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["id"], "m-race-receive");
         assert_eq!(msgs[0]["text"], "tin-backfill-khong-mat");
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 1);
+        let log = std::fs::read_to_string(root.0.join("calltrace/_chung.log")).unwrap();
+        assert!(log.contains("source=msg_poll_backfill event_kind=message"), "{log}");
 
         receive.stop();
     }
@@ -3992,6 +4132,7 @@ mod tests {
             }),
             epoch: pre_epoch,
             conn_gen: 1,
+            pending_events: None,
         })
         .await
         .unwrap();
@@ -4002,6 +4143,7 @@ mod tests {
             }),
             epoch: pre_epoch,
             conn_gen: 1,
+            pending_events: None,
         })
         .await
         .unwrap();
@@ -4047,6 +4189,7 @@ mod tests {
             }),
             epoch: post_epoch,
             conn_gen: 2,
+            pending_events: None,
         })
         .await
         .unwrap();
@@ -4086,6 +4229,7 @@ mod tests {
             }),
             epoch: pre_epoch1,
             conn_gen: 1,
+            pending_events: None,
         })
         .await
         .unwrap();
@@ -4096,6 +4240,7 @@ mod tests {
             }),
             epoch: pre_epoch1,
             conn_gen: 1,
+            pending_events: None,
         })
         .await
         .unwrap();
@@ -4132,6 +4277,7 @@ mod tests {
             }),
             epoch: pre_epoch2,
             conn_gen: 1,
+            pending_events: None,
         })
         .await
         .unwrap();
@@ -4142,6 +4288,7 @@ mod tests {
             }),
             epoch: pre_epoch2,
             conn_gen: 1,
+            pending_events: None,
         })
         .await
         .unwrap();
@@ -4298,6 +4445,7 @@ mod tests {
                     data,
                     epoch,
                     conn_gen: ctx.conn_gen,
+                    pending_events: None,
                 }
             },
             |_, _| {},
@@ -4357,5 +4505,854 @@ mod tests {
 
         let _ = tokio::time::timeout(Duration::from_secs(2), ws_task).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), consumer).await;
+    }
+
+    fn ws_deaf_enc(data: Value) -> Json<Value> {
+        Json(json!({
+            "error_code": 0,
+            "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": data})).unwrap()
+        }))
+    }
+
+    async fn ws_deaf_serve_hello_only(
+        mut socket: axum::extract::ws::WebSocket,
+        accepts: Arc<AtomicUsize>,
+    ) {
+        use axum::extract::ws::Message as AxumWsMessage;
+        accepts.fetch_add(1, Ordering::AcqRel);
+        let _ = socket
+            .send(AxumWsMessage::Binary(ws::encode(1, 1, &json!({"key": KEY})).into()))
+            .await;
+        while let Some(Ok(frame)) = socket.recv().await {
+            if let AxumWsMessage::Ping(p) = frame {
+                let _ = socket.send(AxumWsMessage::Pong(p)).await;
+            }
+        }
+    }
+
+    fn ws_deaf_test_receive(root: &Fixture) -> Receive {
+        let config = root.config(&[("ZALO_PC_WS", "1")]).unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+        })).unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback("127.0.0.1:0".parse().unwrap()),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        ).unwrap();
+        {
+            let mut ws = receive.ws.lock().unwrap();
+            ws.state = "connected";
+            ws.connected_at = Some(crate::auth::now());
+        }
+        receive.coordinator.ws_resync.next_connection();
+        receive
+    }
+
+    #[tokio::test]
+    async fn ws_deaf_replayed_read_marker_at_same_cursor_is_not_activity() {
+        let root = Fixture::new();
+        let receive = ws_deaf_test_receive(&root);
+        let batch = json!({
+            "lastActionId": "81000",
+            "clearUnreads": [{"idTo": "peer-read", "isGroup": 0, "lastMsgId": "old",
+                "ts": 1700000001000_i64, "type": 0}]
+        });
+        let first = receive.ingress.handle_from_with_stats(batch.clone(), "ws").await.unwrap();
+        assert!(first.has_any_activity());
+        {
+            let mut ws = receive.ws.lock().unwrap();
+            let old = crate::auth::now() - 21.0 * 60.0;
+            ws.connected_at = Some(old);
+            ws.last_event_at = Some(old);
+        }
+        let mut cursor = Cursor::from_value(&json!({"lastActionId": "81000"}));
+        let previous = cursor.clone();
+        cursor.update(&batch);
+        let stats = receive.ingress.handle_from_with_stats(batch, "msg_poll").await.unwrap();
+        assert_eq!(stats.read_markers, 1);
+        assert!(cursor == previous);
+        receive.coordinator.handle_poll_batch(poll::PollBatchInfo {
+            via: "msg_poll", stats, cursor_advanced: cursor != previous,
+        });
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 0);
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_deaf_poll_can_reduce_unread_without_reconnecting_while_ws_marker_is_queued() {
+        let root = Fixture::new();
+        let receive = ws_deaf_test_receive(&root);
+        receive.ingress.handle(json!({"msgs": [{
+            "msgId": "to-read", "uidFrom": "peer-read", "idTo": "fake-own",
+            "content": "unread", "ts": 1700000001000_i64
+        }]})).await.unwrap();
+        let unread = || receive.ingress.store.threads().unwrap().into_iter()
+            .find(|thread| thread["thread_id"] == "peer-read").unwrap()["unread"].as_u64().unwrap();
+        assert_eq!(unread(), 1);
+        let batch = json!({
+            "lastActionId": "81000",
+            "clearUnreads": [{"idTo": "peer-read", "isGroup": 0, "lastMsgId": "to-read",
+                "ts": 1700000001000_i64, "type": 0}]
+        });
+        let ws_data = ws::ws_event_payload(524, 0, &json!({"data": batch.clone()})).unwrap();
+        let pending = receive.ingress.handle_ws_at(&ws_data, crate::auth::now());
+        let mut poll_batch = batch;
+        poll_batch["clearUnreads"][0]["ts"] = json!(1700000001_i64);
+        let stats = receive.ingress.handle_from_with_stats(poll_batch, "msg_poll").await.unwrap();
+        assert_eq!(stats.read_decreased, 1);
+        assert_eq!(unread(), 0);
+        assert!(!stats.has_any_activity());
+        receive.coordinator.handle_poll_batch(poll::PollBatchInfo {
+            via: "msg_poll", stats, cursor_advanced: false,
+        });
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 0);
+        let consumed = receive.ingress.handle_queued_ws(ws_data).await.unwrap();
+        assert_eq!(consumed.read_decreased, 0);
+        drop(pending);
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_deaf_file_done_counts_once_in_either_delivery_order() {
+        let root = Fixture::new();
+        let receive = ws_deaf_test_receive(&root);
+        let file_done = |file_id: &str| json!({"controls": [{"content": {
+            "act_type": "file_done", "fileId": file_id, "data": {"url": "https://files.zdn.vn/fake"}
+        }}]});
+        let poll_file = |stats| receive.coordinator.handle_poll_batch(poll::PollBatchInfo {
+            via: "ctrl_poll", stats, cursor_advanced: false,
+        });
+        let ws_first = file_done("ws-first");
+        receive.ingress.handle_from_with_stats(ws_first.clone(), "ws").await.unwrap();
+        let stats = receive.ingress.handle_from_with_stats(ws_first, "ctrl_poll").await.unwrap();
+        assert_eq!(stats.control_events, 0);
+        poll_file(stats);
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 0);
+
+        let poll_first = file_done("poll-first");
+        let stats = receive.ingress.handle_from_with_stats(poll_first.clone(), "ctrl_poll").await.unwrap();
+        assert_eq!(stats.control_events, 1);
+        poll_file(stats);
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 1);
+        receive.ingress.handle_from_with_stats(poll_first.clone(), "ws").await.unwrap();
+        let stats = receive.ingress.handle_from_with_stats(poll_first, "ctrl_poll").await.unwrap();
+        assert_eq!(stats.control_events, 0);
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_deaf_reconnected_session_with_three_historical_duplicates_still_resyncs() {
+        let root = Fixture::new();
+        let receive = ws_deaf_test_receive(&root);
+        {
+            let mut ws = receive.ws.lock().unwrap();
+            ws.reconnects = 3;
+            ws.duplicates = 3;
+        }
+        let generation = receive.coordinator.ws_resync.next_connection();
+        let stats = receive.ingress.handle_from_with_stats(json!({"msgs": [{
+            "msgId": "fresh-after-duplicates", "uidFrom": "peer", "idTo": "fake-own", "content": "fresh"
+        }]}), "msg_poll").await.unwrap();
+        receive.coordinator.handle_poll_batch(poll::PollBatchInfo {
+            via: "msg_poll", stats, cursor_advanced: false,
+        });
+        assert!(receive.coordinator.ws_resync.is_stale(generation));
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 1);
+        receive.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_deaf_poll_event_before_ws_triggers_resync_and_records_trace() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use tokio::sync::watch;
+
+        let root = Fixture::new();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (ctrl_tx, ctrl_rx) = watch::channel(false);
+        let sent_call = Arc::new(AtomicBool::new(false));
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/ws",
+                    get({
+                        let accepts = accepts.clone();
+                        move |upgrade: WebSocketUpgrade| {
+                            let accepts = accepts.clone();
+                            async move {
+                                upgrade.on_upgrade(move |socket| ws_deaf_serve_hello_only(socket, accepts))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/ctrl/",
+                    get({
+                        let ctrl_rx = ctrl_rx.clone();
+                        let sent_call = sent_call.clone();
+                        move || {
+                            let mut ctrl_rx = ctrl_rx.clone();
+                            let sent_call = sent_call.clone();
+                            async move {
+                                let _ = ctrl_rx.wait_for(|v| *v).await;
+                                if !sent_call.swap(true, Ordering::AcqRel) {
+                                    let req_ts = (crate::auth::now() - 5.0) * 1000.0;
+                                    ws_deaf_enc(json!({
+                                        "lastActionId": "81001",
+                                        "controls": [{
+                                            "content": {
+                                                "act_type": "voip",
+                                                "data": {
+                                                    "act": "request",
+                                                    "callId": 81001,
+                                                    "callerId": "peer-deaf",
+                                                    "callType": 0,
+                                                    "ts": req_ts
+                                                }
+                                            }
+                                        }]
+                                    }))
+                                } else {
+                                    ws_deaf_enc(json!({"lastActionId": "81001", "controls": []}))
+                                }
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "1"),
+                ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000"),
+                ("ZALO_PC_POLL_BACKOFF_MS", "10"),
+                ("ZALO_PC_POLL_MAX_BACKOFF_MS", "20"),
+            ])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+            "poll_ctl_urls": [format!("http://{}/ctrl", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(accepts.load(Ordering::Acquire) == 1
+                && receive.status()["ws"]["state"] == "connected")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = ctrl_tx.send(true);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(accepts.load(Ordering::Acquire) >= 2
+                && receive.status()["ws"]["state"] == "connected"
+                && receive.status()["ws"]["deaf_reconnects"].as_u64().unwrap_or(0) >= 1
+                && receive.calls.store.find(81001).is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let st = receive.status();
+        assert!(st["ws"]["reconnects"].as_u64().unwrap_or(0) >= 1, "{st}");
+        assert_eq!(st["ws"]["deaf_reconnects"], 1, "{st}");
+        assert_eq!(receive.calls.store.find(81001).unwrap().status, "incoming");
+
+        let call_log = std::fs::read_to_string(root.0.join("calltrace/81001.log")).unwrap();
+        assert!(call_log.contains("stage=ws_deaf"), "{call_log}");
+        assert!(call_log.contains("source=ctrl_poll"), "{call_log}");
+        assert!(call_log.contains("event_kind=call"), "{call_log}");
+        assert!(call_log.contains("delay_ms="), "{call_log}");
+        assert!(call_log.contains("last_event_ago="), "{call_log}");
+        assert!(call_log.contains("action=reconnect"), "{call_log}");
+        assert!(call_log.contains("reason=poll_before_ws"), "{call_log}");
+
+        let general_log = std::fs::read_to_string(root.0.join("calltrace/_chung.log")).unwrap();
+        assert!(general_log.contains("stage=ws_deaf"), "{general_log}");
+        assert!(general_log.contains("reason=poll_before_ws"), "{general_log}");
+
+        assert!(
+            receive
+                .coordinator
+                .health
+                .summary(20)["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["kind"] == "ws_deaf")
+        );
+
+        receive.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_deaf_duplicate_event_already_seen_by_ws_does_not_reconnect() {
+        check_ws_deaf_duplicate_event(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_deaf_duplicate_message_queued_behind_ingress_does_not_reconnect() {
+        check_ws_deaf_duplicate_event(true).await;
+    }
+
+    async fn check_ws_deaf_duplicate_event(queued: bool) {
+        use axum::extract::ws::{Message as AxumWsMessage, WebSocketUpgrade};
+        use tokio::sync::watch;
+
+        let root = Fixture::new();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (poll_tx, poll_rx) = watch::channel(false);
+        let (ws_msg_tx, ws_msg_rx) = watch::channel(!queued);
+        let sent_ctrl = Arc::new(AtomicBool::new(false));
+        let sent_msg = Arc::new(AtomicBool::new(false));
+        let req_ts = crate::auth::now() * 1000.0;
+        let call_payload = json!({
+            "controls": [{
+                "content": {
+                    "act_type": "voip",
+                    "data": {
+                        "act": "request",
+                        "callId": 81002,
+                        "callerId": "peer-1",
+                        "callType": 0,
+                        "ts": req_ts
+                    }
+                }
+            }]
+        });
+        let mut msg_payload = json!({
+            "msgs": [{
+                "msgId": "m-ws-dup-1",
+                "uidFrom": "peer-1",
+                "idTo": "fake-own",
+                "content": "tin-ws-truoc",
+                "ts": 1700000400000_i64
+            }],
+            "lastActionId": "81002"
+        });
+        let mut ws_msg_payload = msg_payload.clone();
+        if queued {
+            msg_payload["msgs"][0]["cliMsgId"] = json!("m-ws-dup-client");
+            let ws_msg = ws_msg_payload["msgs"][0].as_object_mut().unwrap();
+            ws_msg.remove("msgId");
+            ws_msg.insert("cliMsgId".into(), json!("m-ws-dup-client"));
+        }
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/ws",
+                    get({
+                        let accepts = accepts.clone();
+                        let call_payload = call_payload.clone();
+                        let msg_payload = ws_msg_payload.clone();
+                        let ws_msg_rx = ws_msg_rx.clone();
+                        move |upgrade: WebSocketUpgrade| {
+                            let accepts = accepts.clone();
+                            let call_payload = call_payload.clone();
+                            let msg_payload = msg_payload.clone();
+                            let mut ws_msg_rx = ws_msg_rx.clone();
+                            async move {
+                                upgrade.on_upgrade(move |mut socket| async move {
+                                    accepts.fetch_add(1, Ordering::AcqRel);
+                                    let _ = socket
+                                        .send(AxumWsMessage::Binary(ws::encode(1, 1, &json!({"key": KEY})).into()))
+                                        .await;
+                                    let _ = socket
+                                        .send(AxumWsMessage::Binary(ws_plain_frame(601, call_payload).into()))
+                                        .await;
+                                    let _ = ws_msg_rx.wait_for(|ready| *ready).await;
+                                    let _ = socket
+                                        .send(AxumWsMessage::Binary(ws_plain_frame(501, msg_payload).into()))
+                                        .await;
+                                    while let Some(Ok(frame)) = socket.recv().await {
+                                        if let AxumWsMessage::Ping(p) = frame {
+                                            let _ = socket.send(AxumWsMessage::Pong(p)).await;
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/ctrl/",
+                    get({
+                        let poll_rx = poll_rx.clone();
+                        let sent_ctrl = sent_ctrl.clone();
+                        let call_payload = call_payload.clone();
+                        move || {
+                            let mut poll_rx = poll_rx.clone();
+                            let sent_ctrl = sent_ctrl.clone();
+                            let call_payload = call_payload.clone();
+                            async move {
+                                let _ = poll_rx.wait_for(|v| *v).await;
+                                if !sent_ctrl.swap(true, Ordering::AcqRel) {
+                                    ws_deaf_enc(call_payload)
+                                } else {
+                                    ws_deaf_enc(json!({"lastActionId": "81002", "controls": []}))
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/msg/",
+                    get({
+                        let poll_rx = poll_rx.clone();
+                        let sent_msg = sent_msg.clone();
+                        let msg_payload = msg_payload.clone();
+                        move || {
+                            let mut poll_rx = poll_rx.clone();
+                            let sent_msg = sent_msg.clone();
+                            let msg_payload = msg_payload.clone();
+                            async move {
+                                let _ = poll_rx.wait_for(|v| *v).await;
+                                if !sent_msg.swap(true, Ordering::AcqRel) {
+                                    ws_deaf_enc(msg_payload)
+                                } else {
+                                    ws_deaf_enc(json!({"lastActionId": "81002", "msgs": []}))
+                                }
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "1"),
+                ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000"),
+                ("ZALO_PC_POLL_BACKOFF_MS", "10"),
+                ("ZALO_PC_POLL_MAX_BACKOFF_MS", "20"),
+            ])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+            "poll_ctl_urls": [format!("http://{}/ctrl", fake.addr)],
+            "poll_msg_urls": [format!("http://{}/msg", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ws_ok = receive.status()["ws"]["state"] == "connected";
+                let call_ok = receive.calls.store.find(81002).is_some();
+                let msg_ok = receive
+                    .ingress
+                    .store
+                    .history("user", "peer-1", 10, 0, None)
+                    .unwrap()
+                    .0
+                    .iter()
+                    .any(|m| m["id"] == "m-ws-dup-1");
+                if ws_ok && call_ok && (queued || msg_ok) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let release_ws = if queued {
+            // Hold the decoded WS frame in the consumer before it can enter the store gate.
+            let ws_queued = Arc::new(tokio::sync::Notify::new());
+            let (release_ws, wait_ws) = std::sync::mpsc::channel::<()>();
+            let wait_ws = Mutex::new(Some(wait_ws));
+            receive.ingress.set_phone_sync_hook(Arc::new({
+                let ws_queued = ws_queued.clone();
+                move |data| {
+                    if data["msgs"][0]["cliMsgId"] == "m-ws-dup-client" {
+                        let waiter = wait_ws.lock().unwrap().take();
+                        let Some(wait_ws) = waiter else { return };
+                        ws_queued.notify_one();
+                        tokio::task::block_in_place(|| {
+                            let _ = wait_ws.recv_timeout(Duration::from_secs(8));
+                        });
+                    }
+                }
+            }));
+            ws_msg_tx.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), ws_queued.notified()).await.unwrap();
+            assert!(receive.ingress.store.history("user", "peer-1", 10, 0, None).unwrap().0.is_empty());
+            Some(release_ws)
+        } else {
+            None
+        };
+        poll_tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while receive.ctrl.lock().unwrap().polls < 1 || receive.msg.lock().unwrap().polls < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let st = receive.status();
+        assert_eq!(accepts.load(Ordering::Acquire), 1, "{st}");
+        assert_eq!(st["ws"]["deaf_reconnects"], 0, "{st}");
+        assert_eq!(st["ws"]["reconnects"], 0, "{st}");
+        let (msgs, _) = receive.ingress.store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["id"], "m-ws-dup-1");
+        let general_path = root.0.join("calltrace/_chung.log");
+        if general_path.exists() {
+            let general_log = std::fs::read_to_string(general_path).unwrap();
+            assert!(!general_log.contains("stage=ws_deaf"), "{general_log}");
+        }
+
+        drop(release_ws);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while receive.ingress.has_pending_ws_events_for_test() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let (msgs, _) = receive.ingress.store.history("user", "peer-1", 10, 0, None).unwrap();
+        assert_eq!(msgs.len(), 1, "WS consumer must not insert the client alias again");
+        assert_eq!(msgs[0]["id"], "m-ws-dup-1");
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 0);
+        receive.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_deaf_reconnect_respects_30s_cooldown_and_logs_skip_reason() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use tokio::sync::watch;
+
+        let root = Fixture::new();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (stage_tx, stage_rx) = watch::channel(0_usize);
+        let sent_1 = Arc::new(AtomicBool::new(false));
+        let sent_2 = Arc::new(AtomicBool::new(false));
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/ws",
+                    get({
+                        let accepts = accepts.clone();
+                        move |upgrade: WebSocketUpgrade| {
+                            let accepts = accepts.clone();
+                            async move {
+                                upgrade.on_upgrade(move |socket| ws_deaf_serve_hello_only(socket, accepts))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/msg/",
+                    get({
+                        let stage_rx = stage_rx.clone();
+                        let sent_1 = sent_1.clone();
+                        let sent_2 = sent_2.clone();
+                        move || {
+                            let mut stage_rx = stage_rx.clone();
+                            let sent_1 = sent_1.clone();
+                            let sent_2 = sent_2.clone();
+                            async move {
+                                let _ = stage_rx.wait_for(|v| *v >= 1).await;
+                                let cur = *stage_rx.borrow();
+                                if cur >= 2 && !sent_2.swap(true, Ordering::AcqRel) {
+                                    ws_deaf_enc(json!({
+                                        "lastActionId": "102",
+                                        "msgs": [{
+                                            "msgId": "m-deaf-cd-2",
+                                            "uidFrom": "peer-1",
+                                            "idTo": "fake-own",
+                                            "content": "tin-2",
+                                            "ts": (crate::auth::now() - 1.0) * 1000.0
+                                        }]
+                                    }))
+                                } else if cur >= 1 && !sent_1.swap(true, Ordering::AcqRel) {
+                                    ws_deaf_enc(json!({
+                                        "lastActionId": "101",
+                                        "msgs": [{
+                                            "msgId": "m-deaf-cd-1",
+                                            "uidFrom": "peer-1",
+                                            "idTo": "fake-own",
+                                            "content": "tin-1",
+                                            "ts": (crate::auth::now() - 2.0) * 1000.0
+                                        }]
+                                    }))
+                                } else {
+                                    ws_deaf_enc(json!({
+                                        "lastActionId": if cur >= 2 { "102" } else { "101" },
+                                        "msgs": []
+                                    }))
+                                }
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "1"),
+                ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000"),
+                ("ZALO_PC_POLL_BACKOFF_MS", "10"),
+                ("ZALO_PC_POLL_MAX_BACKOFF_MS", "20"),
+            ])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+            "poll_msg_urls": [format!("http://{}/msg", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &Settings::from_config(&config),
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(accepts.load(Ordering::Acquire) == 1
+                && receive.status()["ws"]["state"] == "connected")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = stage_tx.send(1_usize);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(accepts.load(Ordering::Acquire) == 2
+                && receive.status()["ws"]["state"] == "connected"
+                && receive.status()["ws"]["deaf_reconnects"] == 1)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = stage_tx.send(2_usize);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let has_msg2 = receive
+                    .ingress
+                    .store
+                    .history("user", "peer-1", 10, 0, None)
+                    .unwrap()
+                    .0
+                    .iter()
+                    .any(|m| m["id"] == "m-deaf-cd-2");
+                let has_cooldown_log = std::fs::read_to_string(root.0.join("calltrace/_chung.log"))
+                    .is_ok_and(|s| s.contains("reason=cooldown"));
+                if has_msg2 && has_cooldown_log {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let st = receive.status();
+        assert_eq!(accepts.load(Ordering::Acquire), 2, "{st}");
+        assert_eq!(st["ws"]["deaf_reconnects"], 1, "{st}");
+
+        let general_log = std::fs::read_to_string(root.0.join("calltrace/_chung.log")).unwrap();
+        assert!(general_log.contains("stage=ws_deaf"), "{general_log}");
+        assert!(general_log.contains("action=skip"), "{general_log}");
+        assert!(general_log.contains("reason=cooldown"), "{general_log}");
+        assert!(general_log.contains("cooldown_s=30"), "{general_log}");
+        assert!(general_log.contains("cooldown_rem_s="), "{general_log}");
+
+        receive.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_deaf_silence_on_both_paths_does_not_reconnect_but_silent_ws_with_poll_activity_does() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use tokio::sync::watch;
+
+        let root = Fixture::new();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (poll_tx, poll_rx) = watch::channel(false);
+        let trigger_new_data = Arc::new(AtomicBool::new(false));
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/ws",
+                    get({
+                        let accepts = accepts.clone();
+                        move |upgrade: WebSocketUpgrade| {
+                            let accepts = accepts.clone();
+                            async move {
+                                upgrade.on_upgrade(move |socket| ws_deaf_serve_hello_only(socket, accepts))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/msg/",
+                    get({
+                        let poll_rx = poll_rx.clone();
+                        let trigger_new_data = trigger_new_data.clone();
+                        move || {
+                            let mut poll_rx = poll_rx.clone();
+                            let trigger_new_data = trigger_new_data.clone();
+                            async move {
+                                let _ = poll_rx.wait_for(|v| *v).await;
+                                if trigger_new_data.load(Ordering::Acquire) {
+                                    ws_deaf_enc(json!({"lastActionId": "9001", "msgs": []}))
+                                } else {
+                                    ws_deaf_enc(json!({"msgs": []}))
+                                }
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "1"),
+                ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000"),
+                ("ZALO_PC_POLL_BACKOFF_MS", "10"),
+                ("ZALO_PC_POLL_MAX_BACKOFF_MS", "20"),
+            ])
+            .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_silent = Duration::from_millis(80);
+        settings.ws_deaf_cooldown = Duration::from_secs(30);
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+            "poll_msg_urls": [format!("http://{}/msg", fake.addr)],
+        }))
+        .unwrap();
+        let receive = Receive::start(
+            &settings,
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(accepts.load(Ordering::Acquire) == 1
+                && receive.status()["ws"]["state"] == "connected")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = poll_tx.send(true);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while receive.msg.lock().unwrap().polls < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mid_st = receive.status();
+        assert_eq!(accepts.load(Ordering::Acquire), 1, "{mid_st}");
+        assert_eq!(mid_st["ws"]["deaf_reconnects"], 0, "{mid_st}");
+        let general_path = root.0.join("calltrace/_chung.log");
+        if general_path.exists() {
+            let log = std::fs::read_to_string(&general_path).unwrap();
+            assert!(!log.contains("stage=ws_deaf"), "{log}");
+        }
+
+        trigger_new_data.store(true, Ordering::Release);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(accepts.load(Ordering::Acquire) >= 2
+                && receive.status()["ws"]["deaf_reconnects"].as_u64().unwrap_or(0) >= 1)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let end_st = receive.status();
+        assert_eq!(end_st["ws"]["deaf_reconnects"], 1, "{end_st}");
+        let general_log = std::fs::read_to_string(general_path).unwrap();
+        assert!(general_log.contains("stage=ws_deaf"), "{general_log}");
+        assert!(general_log.contains("source=msg_poll"), "{general_log}");
+        assert!(general_log.contains("event_kind=poll_data"), "{general_log}");
+        assert!(general_log.contains("action=reconnect"), "{general_log}");
+        assert!(general_log.contains("reason=ws_silent_poll_active"), "{general_log}");
+
+        receive.stop();
     }
 }

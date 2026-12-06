@@ -84,10 +84,31 @@ impl ResyncSignal {
         }
     }
 
+    pub fn request_current_if_active(&self) -> bool {
+        let current = self.active_gen.load(Ordering::Acquire);
+        if current == 0 {
+            return false;
+        }
+        self.stale_tx.send_if_modified(|cur| {
+            if current > *cur {
+                *cur = current;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     pub fn next_connection(&self) -> u64 {
         let next = self.next_seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         self.active_gen.store(next, Ordering::Release);
         next
+    }
+
+    pub fn clear_active(&self, conn_gen: u64) {
+        let _ = self
+            .active_gen
+            .compare_exchange(conn_gen, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub fn is_stale(&self, conn_gen: u64) -> bool {
@@ -190,6 +211,7 @@ pub struct Status {
     pub state: &'static str,
     pub reconnects: usize,
     pub duplicates: usize,
+    pub(crate) duplicate_limit_reached: bool,
     pub decode_errors: usize,
     pub events: usize,
     pub last_error: String,
@@ -204,6 +226,7 @@ pub struct Status {
     pub ping_seconds: f64,
     pub kicked: bool,
     pub heartbeats: u64,
+    pub deaf_reconnects: usize,
 }
 
 impl Default for Status {
@@ -212,6 +235,7 @@ impl Default for Status {
             state: "idle",
             reconnects: 0,
             duplicates: 0,
+            duplicate_limit_reached: false,
             decode_errors: 0,
             events: 0,
             last_error: String::new(),
@@ -226,6 +250,7 @@ impl Default for Status {
             ping_seconds: 30.0,
             kicked: false,
             heartbeats: 0,
+            deaf_reconnects: 0,
         }
     }
 }
@@ -244,6 +269,24 @@ impl Status {
         (crate::auth::now() - latest) < window
     }
 
+    pub fn last_event_ago_at(&self, now: f64) -> Option<u64> {
+        self.last_event_at.map(|t| (now - t).max(0.0) as u64)
+    }
+
+    /// Seconds of silence on the CURRENT connected WS session: measured from max(connected_at, last_event_at),
+    /// so reconnecting resets the silence clock without erasing historical last_event_at.
+    pub fn current_silence_secs(&self, now: f64) -> Option<f64> {
+        if self.state != "connected" {
+            return None;
+        }
+        let anchor = match (self.connected_at, self.last_event_at) {
+            (Some(c), Some(e)) => c.max(e),
+            (Some(c), None) => c,
+            (None, _) => return None,
+        };
+        Some((now - anchor).max(0.0))
+    }
+
     pub fn to_status_json(&self) -> Value {
         let now = crate::auth::now();
         let mut events_map = serde_json::Map::new();
@@ -255,7 +298,7 @@ impl Status {
         } else {
             0
         };
-        let last_event_ago = self.last_event_at.map(|t| (now - t).max(0.0) as u64);
+        let last_event_ago = self.last_event_ago_at(now);
         json!({
             "state": self.state,
             "active": self.active(),
@@ -265,6 +308,7 @@ impl Status {
             "routed": { "sync": self.routed_sync, "ctrl": self.routed_ctrl },
             "decode_errors": self.decode_errors,
             "reconnects": self.reconnects,
+            "deaf_reconnects": self.deaf_reconnects,
             "duplicates": self.duplicates,
             "kicked": self.kicked,
             "last_close": self.last_close,
@@ -390,6 +434,15 @@ pub async fn listen_with_outbound_resync<T, S, Init, M, F>(
         hook.notify("disabled", "khong co dia chi ws");
         return;
     }
+    struct ActiveConnGuard<'a>(Option<&'a ResyncSignal>, u64);
+    impl Drop for ActiveConnGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(sig) = self.0 {
+                sig.clear_active(self.1);
+            }
+        }
+    }
+
     let mut attempt = 0;
     let mut index = 0;
     let mut duplicates = 0;
@@ -405,6 +458,7 @@ pub async fn listen_with_outbound_resync<T, S, Init, M, F>(
         } else {
             conn_gen.saturating_add(1)
         };
+        let _active_guard = ActiveConnGuard(resync.as_ref(), conn_gen);
         let session_ctx = init_session(conn_gen);
         status.lock().unwrap().state = "connecting";
         hook.notify("connecting", "");
@@ -423,6 +477,7 @@ pub async fn listen_with_outbound_resync<T, S, Init, M, F>(
             &map_event,
         )
         .await;
+        drop(_active_guard);
         if events.is_closed() {
             status.lock().unwrap().state = "disabled";
             hook.notify("disabled", "kenh_nhan_da_dong");
@@ -430,6 +485,13 @@ pub async fn listen_with_outbound_resync<T, S, Init, M, F>(
         }
         if matches!(result, Err(Error::Resync)) {
             duplicates = 0;
+            {
+                let mut state = status.lock().unwrap();
+                state.state = "connecting";
+                state.reconnects += 1;
+                state.last_error = Error::Resync.to_string();
+            }
+            index = index.wrapping_add(1);
             continue;
         }
         let error = result.err().unwrap_or(Error::Network);
@@ -452,6 +514,7 @@ pub async fn listen_with_outbound_resync<T, S, Init, M, F>(
                     state.duplicates += 1;
                     if duplicates >= 3 {
                         state.state = "disabled";
+                        state.duplicate_limit_reached = true;
                         true
                     } else {
                         state.state = "standdown";
@@ -830,10 +893,10 @@ where
                             match decode(&body, key.as_deref()) {
                                 Ok(decoded) => {
                                     if let Some(payload) = ws_event_payload(cmd, sub, &decoded) {
+                                        status.lock().unwrap().last_event_at = Some(now);
                                         events.send(map_event(session_ctx, payload, now)).await.map_err(|_| Error::Network)?;
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
-                                        state.last_event_at = Some(crate::auth::now());
                                         if matches!(cmd, 501 | 510 | 511 | 551 | 521) {
                                             state.routed_sync += 1;
                                         } else {
@@ -863,10 +926,10 @@ where
                                         || route_media_sync
                                     {
                                         let is_msg = carries_messages(&payload) || route_media_sync;
+                                        status.lock().unwrap().last_event_at = Some(now);
                                         events.send(map_event(session_ctx, payload, now)).await.map_err(|_| Error::Network)?;
                                         let mut state = status.lock().unwrap();
                                         state.events += 1;
-                                        state.last_event_at = Some(crate::auth::now());
                                         if is_msg {
                                             state.routed_sync += 1;
                                         } else {

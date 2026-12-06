@@ -44,7 +44,15 @@ pub struct IncomingOffer {
     pub rtcp_address: String,
     pub call_type: i64,
     pub received_at: f64,
+    pub signal_ts: Option<f64>,
     pub ringring_sent: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CallBatchReport {
+    pub fresh_events: usize,
+    pub first_call_id: Option<u32>,
+    pub delay_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -72,7 +80,11 @@ const DEDUP_FILE: &str = "call_dedup.json";
 struct DedupEntry { at: Instant, wall: f64, via: String }
 
 #[derive(Default)]
-struct EventDedup { seen: HashMap<String, DedupEntry>, path: PathBuf }
+struct EventDedup {
+    seen: HashMap<String, DedupEntry>,
+    ended: HashMap<u32, (Instant, f64)>,
+    path: PathBuf,
+}
 
 impl EventDedup {
     /// Nạp khóa đã lưu bền từ `dir/call_dedup.json`; chỉ giữ mục còn trong TTL.
@@ -81,6 +93,7 @@ impl EventDedup {
     fn load(dir: &Path) -> Self {
         let path = dir.join(DEDUP_FILE);
         let mut seen: HashMap<String, DedupEntry> = HashMap::new();
+        let mut ended = HashMap::new();
         let now = crate::auth::now();
         let mut total = 0usize;
         if let Some(entries) = std::fs::read(&path).ok()
@@ -89,19 +102,19 @@ impl EventDedup {
         {
             total = entries.len();
             for entry in entries {
-                let Some(key) = entry["k"].as_str() else { continue };
                 let Some(wall) = entry["t"].as_f64() else { continue };
-                let Some(via) = entry["v"].as_str() else { continue };
                 let age = now - wall;
                 if !(0.0..DEDUP_TTL_SECS).contains(&age) { continue; }
-                seen.insert(key.to_owned(), DedupEntry {
-                    at: Instant::now() - Duration::from_secs_f64(age),
-                    wall, via: via.to_owned(),
-                });
+                let at = Instant::now() - Duration::from_secs_f64(age);
+                if let Some(id) = entry["ended"].as_u64().and_then(|id| u32::try_from(id).ok()) {
+                    ended.insert(id, (at, wall));
+                } else if let (Some(key), Some(via)) = (entry["k"].as_str(), entry["v"].as_str()) {
+                    seen.insert(key.to_owned(), DedupEntry { at, wall, via: via.to_owned() });
+                }
             }
         }
-        let this = Self { seen, path };
-        if total > this.seen.len() {
+        let this = Self { seen, ended, path };
+        if total > this.seen.len() + this.ended.len() {
             // Tệp có mục quá hạn/hỏng: ghi lại chỉ phần còn dùng được.
             let _ = this.save();
         }
@@ -117,9 +130,27 @@ impl EventDedup {
         let entries: Vec<Value> = self.seen.iter()
             .filter(|(_, entry)| (0.0..DEDUP_TTL_SECS).contains(&(now - entry.wall)))
             .map(|(key, entry)| json!({"k": key, "t": entry.wall, "v": entry.via}))
+            .chain(self.ended.iter()
+                .filter(|(_, (_, wall))| (0.0..DEDUP_TTL_SECS).contains(&(now - wall)))
+                .map(|(id, (_, wall))| json!({"ended": id, "t": wall})))
             .collect();
         let bytes = serde_json::to_vec(&Value::Array(entries)).ok()?;
         Some(crate::storage::write_private_atomic(&self.path, &bytes).is_ok())
+    }
+
+    fn note_end(&mut self, call_id: u32, at: Instant, wall: f64) {
+        let ttl = Duration::from_secs_f64(DEDUP_TTL_SECS);
+        self.ended.retain(|_, (at, _)| at.elapsed() < ttl);
+        if !self.ended.contains_key(&call_id) && self.ended.len() >= DEDUP_MAX_ENTRIES
+            && let Some(oldest) = self.ended.iter().min_by_key(|(_, (at, _))| *at).map(|(id, _)| *id)
+        {
+            self.ended.remove(&oldest);
+        }
+        self.ended.insert(call_id, (at, wall));
+    }
+
+    fn ended(&self, call_id: u32) -> bool {
+        self.ended.get(&call_id).is_some_and(|(at, _)| at.elapsed().as_secs_f64() < DEDUP_TTL_SECS)
     }
 }
 
@@ -163,6 +194,7 @@ pub struct CallService {
     offers: Mutex<HashMap<u32, IncomingOffer>>,
     incoming_raw:Mutex<HashMap<u32,Value>>,
     event_dedup: Mutex<EventDedup>,
+    ws_seen_actions: Mutex<HashMap<(u32, String), Instant>>,
     /// B4: sink nhận ACK (mock trong test / transport thật sau này). Mặc định None = transport
     /// ACK chưa mapping — production không gửi gì, chỉ ghi trace ack_unmapped.
     ack_sink: Mutex<Option<Arc<dyn Fn(&CallEvent, u64) + Send + Sync>>>,
@@ -248,7 +280,7 @@ impl CallService {
 
     pub fn new_with_trace(chat: Arc<Chat>, hooks: Arc<Webhooks>, events: Arc<EventHub>, media: Option<Arc<dyn MediaTransport>>, dir: &Path, trace: Arc<CallTrace>) -> Arc<Self> {
         Arc::new(Self { own: chat.own(), chat, hooks, events, store: Arc::new(CallStore::default()),
-            offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::load(dir)),ack_sink:Mutex::new(None),batch_gate:Mutex::new(()),
+            offers: Mutex::new(HashMap::new()),incoming_raw:Mutex::new(HashMap::new()), event_dedup: Mutex::new(EventDedup::load(dir)),ws_seen_actions: Mutex::new(HashMap::new()),ack_sink:Mutex::new(None),batch_gate:Mutex::new(()),
             answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()), media,
             min_ring:env_seconds("ZALO_PC_INCOMING_MIN_RING_SECONDS",3.0,15.0),connect_wait:env_seconds("ZALO_PC_INCOMING_CONNECT_WAIT",3.0,30.0),
             select_timeout:env_seconds("ZALO_PC_RELAY_SELECT_TIMEOUT",5.0,30.0),ring_timeout:Duration::from_secs(super::RING_TIMEOUT_SECONDS),
@@ -309,7 +341,7 @@ impl CallService {
     pub fn with_min_ring(self: &Arc<Self>, duration: Duration) -> Arc<Self> {
         Arc::new(Self { own: self.own.clone(), chat: self.chat.clone(), hooks: self.hooks.clone(), events: self.events.clone(),
             store: self.store.clone(), offers: Mutex::new(self.offers.lock().unwrap().clone()),incoming_raw:Mutex::new(self.incoming_raw.lock().unwrap().clone()),
-            event_dedup: Mutex::new(EventDedup::default()),ack_sink:Mutex::new(self.ack_sink.lock().unwrap().clone()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()),
+            event_dedup: Mutex::new(EventDedup::default()),ws_seen_actions: Mutex::new(HashMap::new()),ack_sink:Mutex::new(self.ack_sink.lock().unwrap().clone()),batch_gate:Mutex::new(()), answer_gate: AsyncMutex::new(()), answering: Mutex::new(HashSet::new()), answered_results: Mutex::new(HashMap::new()),
             media: self.media.clone(), min_ring: duration,connect_wait:Duration::ZERO,select_timeout:self.select_timeout,ring_timeout:self.ring_timeout,
             incoming_ring_timeout:self.incoming_ring_timeout,
             answer_order:self.answer_order,answer_retry:self.answer_retry,early_p2p:self.early_p2p,
@@ -438,25 +470,57 @@ impl CallService {
         self.handle_batch_from_at(batch, via, crate::auth::now());
     }
 
+    fn note_ws_action(&self, call_id: u32, norm: &str) {
+        let ttl = Duration::from_secs_f64(DEDUP_TTL_SECS);
+        let mut seen = self.ws_seen_actions.lock().unwrap();
+        seen.retain(|_, at| at.elapsed() < ttl);
+        if seen.len() >= 512 {
+            if let Some(oldest) = seen.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
+                seen.remove(&oldest);
+            }
+        }
+        seen.insert((call_id, norm.to_owned()), Instant::now());
+    }
+
+    fn was_seen_by_ws(&self, call_id: u32, norm: &str) -> bool {
+        let ttl = Duration::from_secs_f64(DEDUP_TTL_SECS);
+        let seen = self.ws_seen_actions.lock().unwrap();
+        seen.get(&(call_id, norm.to_owned())).is_some_and(|at| at.elapsed() < ttl)
+    }
+
     pub(crate) fn handle_batch_from_at(self: &Arc<Self>, batch: &Value, via: &str, received_at: f64) {
-        if !self.chat.is_active() { return; }
+        let _ = self.handle_batch_from_at_report(batch, via, received_at);
+    }
+
+    pub(crate) fn handle_batch_from_at_report(self: &Arc<Self>, batch: &Value, via: &str, received_at: f64) -> CallBatchReport {
+        if !self.chat.is_active() { return CallBatchReport::default(); }
         let _batch = self.batch_gate.lock().unwrap();
         let ws_cmd = batch["_ws_cmd"].as_u64();
         let cmd = ws_cmd.map_or_else(|| "-".into(), |cmd| cmd.to_string());
         let sub = batch["_ws_sub"].as_u64().map_or_else(|| "-".into(), |sub| sub.to_string());
+        let mut report = CallBatchReport::default();
+        let mut requested_in_batch: HashSet<u32> = HashSet::new();
+        let mut cancelled_in_batch: HashSet<u32> = HashSet::new();
         for control in voip_controls(batch) {
             let content = &control["content"];
             let root = as_object(&content["data"]);
             let layers = root.as_ref().map_or_else(Vec::new, super::relay::layers);
-            let signal = CallSignal::from_layers(content, &layers);
+            let mut signal = CallSignal::from_layers(content, &layers);
             let norm = signal.action.replace('_', "").replace('-', "").to_ascii_lowercase();
+            let is_reject = matches!(norm.as_str(),
+                "reject" | "rejectcall" | "decline" | "declinecall" | "timeout" | "calltimeout" | "groupreject" | "groupbusy");
+            let is_cancel = matches!(norm.as_str(),
+                "cancel" | "cancelcall" | "end" | "endcall" | "groupcancel" | "groupcancelcall" | "groupend" | "groupendcall");
+            let seconds = signal_timestamp_seconds(signal.timestamp).or_else(|| {
+                [content, control, batch].into_iter()
+                    .find_map(|value| signal_timestamp_seconds(signal_timestamp(&value["ts"])))
+            });
+            if signal_timestamp_seconds(signal.timestamp).is_none() {
+                signal.timestamp = seconds;
+            }
+            let event_delay_ms = seconds.map(|ts| ((received_at - ts) * 1000.0).round() as i64);
             let request_timing = if matches!(norm.as_str(), "request" | "grouprequest") {
-                let seconds = signal_timestamp_seconds(signal.timestamp).or_else(|| {
-                    [content, control, batch].into_iter()
-                        .find_map(|value| signal_timestamp_seconds(signal_timestamp(&value["ts"])))
-                });
-                let delay_ms = seconds
-                    .map_or_else(|| "-".into(), |ts| (((received_at - ts) * 1000.0).round() as i64).to_string());
+                let delay_ms = event_delay_ms.map_or_else(|| "-".into(), |ms| ms.to_string());
                 format!("cmd={cmd} sub={sub} delay_ms={delay_ms}")
             } else {
                 String::new()
@@ -471,7 +535,10 @@ impl CallService {
                 continue;
             };
             self.maybe_ack(&event, via);
-            if let Some(first_via) = self.duplicate(&event, via) {
+            if via == "ws" {
+                self.note_ws_action(event.call_id, &norm);
+            }
+            if let Some(first_via) = self.duplicate(&event, is_reject || is_cancel, via) {
                 if !request_timing.is_empty() {
                     self.trace.note(
                         event.call_id,
@@ -484,8 +551,49 @@ impl CallService {
                 }
                 continue;
             }
+            if via != "ws" {
+                let is_stale_incoming = matches!(norm.as_str(), "request" | "grouprequest")
+                    && seconds.is_some_and(|s| {
+                        let max_age = env_seconds("ZALO_PC_INCOMING_MAX_AGE", MAX_INCOMING_AGE, 86400.0).as_secs_f64();
+                        max_age > 0.0 && (crate::auth::now() - s) > max_age
+                    });
+                let is_dup_of_ws = self.was_seen_by_ws(event.call_id, &norm)
+                    || (matches!(norm.as_str(), "request" | "grouprequest") && self.store.has_call(event.call_id));
+                if !is_dup_of_ws && !is_stale_incoming {
+                    report.fresh_events += 1;
+                    if report.first_call_id.is_none() {
+                        report.first_call_id = Some(event.call_id);
+                        report.delay_ms = event_delay_ms;
+                    }
+                }
+            }
+            if matches!(norm.as_str(), "request" | "grouprequest") {
+                let cid = event.call_id;
+                let reason = if cancelled_in_batch.contains(&cid) {
+                    Some("zalo_cancelled_in_batch")
+                } else if self.event_dedup.lock().unwrap().ended(cid) {
+                    Some("zalo_cancelled")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    self.trace.note(
+                        cid,
+                        "incoming_request",
+                        &format!("via={via} {request_timing} ignored=true reason={reason}"),
+                    );
+                    continue;
+                }
+            }
             match norm.as_str() {
-                "request" => self.incoming_request(event, via, ws_cmd, &request_timing),
+                "request" => {
+                    let cid = event.call_id;
+                    let was_new = !self.store.has_call(cid);
+                    self.incoming_request(event, via, ws_cmd, &request_timing);
+                    if was_new && self.store.has_call(cid) {
+                        requested_in_batch.insert(cid);
+                    }
+                }
                 "grouprequest" => {
                     let layers = super::relay::layers(&event.raw);
                     let group = field(&layers, &["groupId", "group_id", "grid", "gid"])
@@ -504,9 +612,7 @@ impl CallService {
                         } else {
                             self.trace.note(event.call_id, "incoming_request", &format!("via={via} {request_timing} ignored=true reason=duplicate"));
                         }
-                        continue;
-                    }
-                    if let Some(entry) = self.store.group_incoming(event.call_id, &peer, &group, crate::auth::now()) {
+                    } else if let Some(entry) = self.store.group_incoming(event.call_id, &peer, &group, crate::auth::now()) {
                         self.trace.note(
                             event.call_id,
                             "incoming_request",
@@ -517,6 +623,7 @@ impl CallService {
                     } else {
                         self.trace.note(event.call_id, "incoming_request", &format!("via={via} {request_timing} ignored=true reason=duplicate"));
                     }
+                    requested_in_batch.insert(event.call_id);
                 }
                 "ringring" => {
                     self.trace.note(event.call_id, "ringring", &format!("via={via} direction=rx"));
@@ -569,12 +676,15 @@ impl CallService {
                         self.finish(event.call_id, "busy");
                     }
                 }
-                "reject" | "rejectcall" | "decline" | "declinecall" | "timeout" | "calltimeout" | "groupreject" | "groupbusy" => {
+                _ if is_reject => {
+                    cancelled_in_batch.insert(event.call_id);
+                    let same_batch = requested_in_batch.contains(&event.call_id);
+                    let cancel_reason = if same_batch { "zalo_cancelled_in_batch" } else { "zalo_cancelled" };
                     let cur_status = self.store.find(event.call_id).map(|c| c.status).unwrap_or_else(|| "none".into());
                     self.trace.note(
                         event.call_id,
                         "cancel_remote",
-                        &format!("via={via} act={} prev_status={cur_status}", safe_act(&event.action)),
+                        &format!("via={via} act={} prev_status={cur_status} same_batch={same_batch} reason={cancel_reason}", safe_act(&event.action)),
                     );
                     if cur_status == "incoming" {
                         let reason = if norm.contains("timeout") {
@@ -610,7 +720,9 @@ impl CallService {
                         self.store.diagnostic(event.call_id, json!({"video_accepted": true}));
                     }
                 }
-                "cancel" | "cancelcall" | "end" | "endcall" | "groupcancel" | "groupcancelcall" | "groupend" | "groupendcall" => {
+                _ if is_cancel => {
+                    cancelled_in_batch.insert(event.call_id);
+                    let same_batch = requested_in_batch.contains(&event.call_id);
                     let before = self.store.find(event.call_id);
                     let prev_status = before.as_ref().map(|c| c.status.as_str()).unwrap_or("none");
                     let layers = super::relay::layers(&event.raw);
@@ -623,10 +735,16 @@ impl CallService {
                     } else {
                         "signal_rx"
                     };
+                    let batch_part = if stage == "cancel_remote" {
+                        let cancel_reason = if same_batch { "zalo_cancelled_in_batch" } else { "zalo_cancelled" };
+                        format!(" same_batch={same_batch} reason={cancel_reason}")
+                    } else {
+                        String::new()
+                    };
                     self.trace.note(
                         event.call_id,
                         stage,
-                        &format!("via={via} act={} prev_status={prev_status}{code_part}", safe_act(&event.action)),
+                        &format!("via={via} act={} prev_status={prev_status}{code_part}{batch_part}", safe_act(&event.action)),
                     );
                     self.peer_end(event.call_id, &event.action);
                 }
@@ -640,9 +758,10 @@ impl CallService {
                 }
             }
         }
+        report
     }
 
-    fn duplicate(&self, event: &CallEvent, via: &str) -> Option<String> {
+    fn duplicate(&self, event: &CallEvent, ends_call: bool, via: &str) -> Option<String> {
         let key = crate::auth::digest(&format!("{}|{}|{}", event.action, event.call_id, event.raw));
         let mut dedup = self.event_dedup.lock().unwrap();
         dedup.seen.retain(|_, entry| entry.at.elapsed() < Duration::from_secs_f64(DEDUP_TTL_SECS));
@@ -654,7 +773,13 @@ impl CallService {
                 dedup.seen.remove(&oldest);
             }
         }
-        dedup.seen.insert(key, DedupEntry { at: Instant::now(), wall: crate::auth::now(), via: via.to_owned() });
+        let at = Instant::now();
+        let wall = crate::auth::now();
+        dedup.seen.insert(key, DedupEntry { at, wall, via: via.to_owned() });
+        if ends_call {
+            // Ghi mốc kết thúc cùng khóa trùng để khởi động lại không nạp thiếu một trong hai.
+            dedup.note_end(event.call_id, at, wall);
+        }
         // Lưu bền ngay khi ghi nhận khóa mới để tiến trình chết/khởi động lại giữa
         // chừng vẫn nhận ra bản phát lại; lỗi ghi không chặn xử lý cuộc gọi.
         let persisted = dedup.save();
@@ -805,6 +930,7 @@ impl CallService {
             rtcp_address: event.rtcp_address,
             call_type: event.call_type,
             received_at: now,
+            signal_ts: signal_timestamp_seconds(event.timestamp),
             ringring_sent: false,
         });
         self.changed(&entry, "incoming");
@@ -1047,7 +1173,15 @@ impl CallService {
             let cur_peer=call["peer"].as_str().unwrap_or("").to_owned();
             call["peer"]=json!(self.resolve_peer(&kind,&tid,&cur_peer));
             if call["status"]=="incoming" {
-                let remaining=(call["started_at"].as_f64().unwrap_or(0.0)+self.min_ring.as_secs_f64()-crate::auth::now()).max(0.0);
+                let started_at = call["started_at"].as_f64().unwrap_or(0.0);
+                let signal_ts = call["call_id"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .and_then(|id| self.offers.lock().unwrap().get(&id).and_then(|o| o.signal_ts));
+                let ring_started = signal_ts
+                    .filter(|ts| *ts <= started_at && (started_at - *ts) <= MAX_INCOMING_AGE)
+                    .unwrap_or(started_at);
+                let remaining = (ring_started + self.min_ring.as_secs_f64() - crate::auth::now()).max(0.0);
                 call["answer_wait"]=json!((remaining*10.0).round()/10.0);
             }
             if let Some(id)=call["call_id"].as_str().and_then(|s|s.parse::<u32>().ok()) {
@@ -1528,7 +1662,11 @@ impl CallService {
             self.trace.note(call_id, "auto_answer_decision", &format!("rule={} action=answer accept=true", safe_act(rule)));
         }
         self.trace.note(call_id, "answer_gate", &format!("acquired=true wait_ms={} call_type={}", gate_t0.elapsed().as_millis(), target.call_type));
-        let remaining = (target.started_at + self.min_ring.as_secs_f64() - crate::auth::now()).max(0.0);
+        let ring_started = self.offers.lock().unwrap().get(&call_id)
+            .and_then(|o| o.signal_ts)
+            .filter(|ts| *ts <= target.started_at && (target.started_at - *ts) <= MAX_INCOMING_AGE)
+            .unwrap_or(target.started_at);
+        let remaining = (ring_started + self.min_ring.as_secs_f64() - crate::auth::now()).max(0.0);
         self.trace.note(
             call_id,
             "min_ring_wait",
@@ -3286,6 +3424,44 @@ mod tests {
 
     async fn service()->(Arc<CallService>,Wire,Fixture,FakeZalo) {
         service_with_media(None).await
+    }
+
+    #[tokio::test]
+    async fn ws_cancel_before_poll_request_and_duplicate_cancel_never_rings() {
+        let (service, _wire, root, _server) = service().await;
+        let control = |act: &str, id: u32| json!({"content": {"act_type": "voip", "data": {
+            "act": act, "callId": id, "callerId": "fake-peer", "ts": crate::auth::now() * 1000.0
+        }}});
+        let cancel = control("cancel", 92);
+        service.handle_batch_from(&json!({"controls": [cancel.clone()]}), "ws");
+        assert!(service.store.find(92).is_none());
+
+        service.handle_batch_from(
+            &json!({"controls": [control("request", 92), cancel, control("request", 93)]}),
+            "ctrl_poll",
+        );
+        assert!(service.store.find(92).is_none());
+        assert_eq!(service.store.find(93).unwrap().status, "incoming");
+        let log = std::fs::read_to_string(root.0.join("calltrace/92.log")).unwrap();
+        assert!(log.contains("ignored=true reason=zalo_cancelled"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn ws_cancel_before_restart_blocks_poll_request_with_duplicate_cancel() {
+        let (service, _wire, root, _server) = service().await;
+        let control = |act: &str| json!({"content": {"act_type": "voip", "data": {
+            "act": act, "callId": 94, "callerId": "fake-peer", "ts": crate::auth::now() * 1000.0
+        }}});
+        let cancel = control("cancel");
+        service.handle_batch_from(&json!({"controls": [cancel.clone()]}), "ws");
+        let (chat, hooks, events) = (service.chat.clone(), service.hooks.clone(), service.events.clone());
+        drop(service);
+
+        let restarted = CallService::new(chat, hooks, events, None, &root.0);
+        restarted.handle_batch_from(&json!({"controls": [control("request"), cancel]}), "ctrl_poll");
+        assert!(restarted.store.find(94).is_none());
+        let log = std::fs::read_to_string(root.0.join("calltrace/94.log")).unwrap();
+        assert!(log.contains("ignored=true reason=zalo_cancelled"), "{log}");
     }
 
     #[tokio::test]

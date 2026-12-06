@@ -637,3 +637,137 @@ fn outbound_queue_is_bounded_and_guard_clears_the_slot() {
     assert!(slot.lock().unwrap().is_none(), "OutboundGuard phải trả slot về None khi kết nối đóng");
     assert!(rx.try_recv().is_ok());
 }
+
+#[test]
+fn resync_signal_request_current_if_active_tracks_generations() {
+    let sig = ResyncSignal::new();
+    assert!(!sig.request_current_if_active());
+
+    let gen1 = sig.next_connection();
+    assert_eq!(gen1, 1);
+    assert!(!sig.is_stale(gen1));
+    assert!(sig.request_current_if_active());
+    assert!(sig.is_stale(gen1));
+    assert!(!sig.request_current_if_active());
+
+    let gen2 = sig.next_connection();
+    assert_eq!(gen2, 2);
+    assert!(!sig.is_stale(gen2));
+    assert!(sig.request_current_if_active());
+    assert!(sig.is_stale(gen2));
+    assert!(!sig.request_current_if_active());
+    sig.clear_active(gen2);
+    assert!(!sig.request_current_if_active());
+}
+
+#[test]
+fn status_silence_helpers_and_deaf_reconnects_json() {
+    let mut st = Status::default();
+    assert_eq!(st.deaf_reconnects, 0);
+    assert_eq!(st.last_event_ago_at(100.0), None);
+    assert_eq!(st.current_silence_secs(100.0), None);
+
+    st.state = "connected";
+    assert_eq!(st.current_silence_secs(100.0), None);
+
+    st.connected_at = Some(100.0);
+    assert_eq!(st.current_silence_secs(112.5), Some(12.5));
+    assert_eq!(st.current_silence_secs(90.0), Some(0.0));
+
+    st.last_event_at = Some(80.0);
+    assert_eq!(st.last_event_ago_at(115.0), Some(35));
+    assert_eq!(st.current_silence_secs(115.0), Some(15.0));
+
+    st.last_event_at = Some(110.0);
+    assert_eq!(st.last_event_ago_at(115.5), Some(5));
+    assert_eq!(st.current_silence_secs(115.5), Some(5.5));
+
+    st.state = "backoff";
+    assert_eq!(st.current_silence_secs(120.0), None);
+
+    st.deaf_reconnects = 3;
+    let json = st.to_status_json();
+    assert_eq!(json["deaf_reconnects"], 3);
+}
+
+#[tokio::test]
+async fn listen_with_outbound_resync_reconnects_immediately_increments_reconnects_and_rotates_url() {
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+
+    let (conn2_accepted_tx, conn2_accepted_rx) = tokio::sync::oneshot::channel::<()>();
+    let (conn2_proceed_tx, conn2_proceed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let fake1 = tokio::spawn(async move {
+        let (stream, _) = listener1.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let fake2 = tokio::spawn(async move {
+        let (stream, _) = listener2.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let _ = conn2_accepted_tx.send(());
+        let _ = conn2_proceed_rx.await;
+        ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
+        let payload = json!({"data": {"msgs": [{"msgId": "after-resync"}]}});
+        ws.send(Message::Binary(encode(501, 1, &packed(&payload, 0, &[7; 32])))).await.unwrap();
+        ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();
+    });
+
+    let mut opt = options(addr1);
+    opt.urls = vec![format!("ws://{addr1}/ws"), format!("ws://{addr2}/ws")];
+    opt.ping = Duration::from_secs(5);
+    opt.hello = Duration::from_secs(2);
+    opt.backoff = Duration::from_secs(30);
+    opt.max_backoff = Duration::from_secs(30);
+    opt.retries = 2;
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let state = Arc::new(Mutex::new(Status::default()));
+    let resync = ResyncSignal::new();
+    let connected1 = Arc::new(tokio::sync::Notify::new());
+    let connected1_hook = connected1.clone();
+
+    let task = tokio::spawn(listen_with_outbound_resync(
+        ZaloEndpoints::loopback_multi(addr1, &[addr2]),
+        opt,
+        tx,
+        state.clone(),
+        None,
+        Some(resync.clone()),
+        |conn_gen| conn_gen,
+        |conn_gen, val, _| (*conn_gen, val),
+        move |st, _| {
+            if st == "connected" {
+                connected1_hook.notify_one();
+            }
+        },
+    ));
+
+    timeout(Duration::from_secs(2), connected1.notified()).await.unwrap();
+    assert!(resync.request_current_if_active());
+
+    timeout(Duration::from_secs(2), conn2_accepted_rx).await.unwrap().unwrap();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.reconnects, 1);
+        assert_eq!(st.last_error, Error::Resync.to_string());
+    }
+    let _ = conn2_proceed_tx.send(());
+
+    timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    fake1.await.unwrap();
+    fake2.await.unwrap();
+
+    let (conn_gen, ev) = rx.recv().await.unwrap();
+    assert_eq!(conn_gen, 2);
+    assert_eq!(ev["msgs"][0]["msgId"], "after-resync");
+    let st = state.lock().unwrap();
+    assert_eq!(st.reconnects, 1);
+    assert_eq!(st.state, "disabled");
+    assert_eq!(st.last_error, "ws_bi_da");
+}

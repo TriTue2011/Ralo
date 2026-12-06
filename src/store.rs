@@ -17,6 +17,16 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread_gmsgid ON messages (thread_type, 
 CREATE TABLE IF NOT EXISTS reads (thread_type TEXT NOT NULL, thread_id TEXT NOT NULL, ts REAL NOT NULL DEFAULT 0,
  PRIMARY KEY (thread_type, thread_id));
 CREATE TABLE IF NOT EXISTS left_groups (thread_id TEXT PRIMARY KEY, left_at REAL NOT NULL DEFAULT 0);";
+
+/// Chống lưu trùng theo client id (cliMsgId) — đo 06/12: bản quét cả thread bằng json_extract mất ~35 ms/tin ở 10k hàng,
+/// ~183 ms ở 50k (giữ khóa conn). Nhánh msg_id dùng idx_messages_thread_msgid; nhánh client id chỉ xét các hàng trong
+/// ±600 s quanh ts của tin (?6, giây) để đi theo idx_messages_thread_ts. ts<=0 (tin thiếu giờ) thì xét 500 hàng mới nhất của thread.
+const CLIENT_ID_DEDUP_SQL: &str = "SELECT dedup_key FROM messages WHERE thread_type=?1 AND thread_id=?2 AND msg_id=?3 AND msg_id<>'' AND (global_msg_id='' OR ?4='' OR sender_id=?5) \
+UNION ALL SELECT dedup_key FROM messages WHERE thread_type=?1 AND thread_id=?2 AND ?5<>'' AND sender_id=?5 \
+AND ts BETWEEN (CASE WHEN ?6>0 THEN ?6-600.0 ELSE (SELECT COALESCE(MIN(ts),0.0) FROM (SELECT ts FROM messages WHERE thread_type=?1 AND thread_id=?2 ORDER BY ts DESC LIMIT 500)) END) \
+AND (CASE WHEN ?6>0 THEN ?6+600.0 ELSE 1e300 END) \
+AND (CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?3 OR CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=?3 OR CAST(json_extract(raw_json,'$.raw.cliMsgID') AS TEXT)=?3) LIMIT 1";
+
 const MAX_MESSAGE: usize = 256 * 1024;
 /// Số dòng mỗi lô khi quét tìm lịch sử (pha 1: chỉ đọc `content`) và khi nạp `raw_json` của tin khớp (pha 2).
 const SEARCH_SCAN_BATCH: usize = 1000;
@@ -696,7 +706,7 @@ fn collect_dedup_candidates(message: &Value) -> DedupCandidates {
     let raw_client_id = first(&message["raw"], &["cliMsgId", "cliMsgID"]);
     let mut client_ids: Vec<String> = Vec::new();
     for s in [&top_client_id, &raw_client_id] {
-        if !s.is_empty() && s != "0" && !candidate_ids.contains(s) && !client_ids.contains(s) {
+        if !s.is_empty() && s != "0" && !client_ids.contains(s) {
             client_ids.push(s.clone());
         }
     }
@@ -973,8 +983,8 @@ impl Store {
         if existing_key.is_none() {
             for cid in &cands.client_ids {
                 existing_key = tx.query_row(
-                    "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND msg_id=? AND msg_id <> '' AND (global_msg_id='' OR ?='' OR sender_id=?) LIMIT 1",
-                    params![kind, thread, cid, &sender_col, &sender_col],
+                    CLIENT_ID_DEDUP_SQL,
+                    params![kind, thread, cid, &sender_col, &sender_col, message["time"].as_f64().unwrap_or(0.0)],
                     |r| r.get(0),
                 ).optional()?;
                 if existing_key.is_some() {
@@ -1815,7 +1825,7 @@ impl Store {
                 "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND global_msg_id=? AND global_msg_id <> '' LIMIT 1",
             )?;
             let mut stmt_find_client_msgid = tx.prepare(
-                "SELECT dedup_key FROM messages WHERE thread_type=? AND thread_id=? AND msg_id=? AND msg_id <> '' AND (global_msg_id='' OR ?='' OR sender_id=?) LIMIT 1",
+                CLIENT_ID_DEDUP_SQL,
             )?;
             let mut stmt_insert = tx.prepare(
                 "INSERT OR IGNORE INTO messages(thread_type,thread_id,dedup_key,sender_id,msg_id,global_msg_id,msg_type,content,ts,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -1877,7 +1887,7 @@ impl Store {
                     for cid in &cands.client_ids {
                         existing_key = stmt_find_client_msgid
                             .query_row(
-                                params![kind, thread, cid, &sender_col, &sender_col],
+                                params![kind, thread, cid, &sender_col, &sender_col, message["time"].as_f64().unwrap_or(0.0)],
                                 |r| r.get::<_, String>(0),
                             )
                             .optional()?;
