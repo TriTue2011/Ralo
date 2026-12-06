@@ -424,6 +424,27 @@ fn test_error_response(err: &AiCallError, models: Vec<String>) -> Response {
     (StatusCode::BAD_GATEWAY, Json(obj)).into_response()
 }
 
+async fn persist_saved_resolved_base_url(
+    app: &App,
+    target: &ProbeTarget,
+    resolved_base_url: &str,
+) -> bool {
+    let (Some(sid), Some(expected_version)) =
+        (target.saved_source_id.as_ref(), target.saved_version)
+    else {
+        return false;
+    };
+    let ai = app.ai.clone();
+    let sid = sid.clone();
+    let expected_base_url = target.base_url.clone();
+    let resolved = resolved_base_url.to_owned();
+    tokio::task::spawn_blocking(move || {
+        ai.update_resolved_base_url(&sid, expected_version, &expected_base_url, &resolved)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub(super) async fn list_models(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -459,11 +480,23 @@ pub(super) async fn list_models(
     )
     .await
     {
-        Ok(res) => Json(json!({
-            "models": res.models,
-            "resolved_base_url": res.resolved_base_url,
-        }))
-        .into_response(),
+        Ok(res) => {
+            let persisted = if !is_draft && res.resolved_base_url != target.base_url {
+                Some(
+                    persist_saved_resolved_base_url(&app, &target, &res.resolved_base_url).await,
+                )
+            } else {
+                None
+            };
+            let mut resp = json!({
+                "models": res.models,
+                "resolved_base_url": res.resolved_base_url,
+            });
+            if let Some(flag) = persisted {
+                resp["resolved_base_url_persisted"] = json!(flag);
+            }
+            Json(resp).into_response()
+        }
         Err(err) if err.code == "ai_dich_bi_chan" || err.code == "ai_url_khong_hop_le" => {
             error(StatusCode::BAD_REQUEST, err.code)
         }
@@ -546,26 +579,19 @@ pub(super) async fn test_source(
             .await
             {
                 Ok(chat_res) => {
-                    if !is_draft
-                        && models_res.resolved_base_url != target.base_url
-                        && let Some(ref sid) = target.saved_source_id
-                        && let Some(expected_version) = target.saved_version
-                    {
-                        let ai = app.ai.clone();
-                        let sid = sid.clone();
-                        let expected_base_url = target.base_url.clone();
-                        let resolved = models_res.resolved_base_url.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            ai.update_resolved_base_url(
-                                &sid,
-                                expected_version,
-                                &expected_base_url,
-                                &resolved,
-                            );
-                        })
-                        .await;
-                    }
-                    Json(json!({
+                    let persisted = if !is_draft && models_res.resolved_base_url != target.base_url {
+                        Some(
+                            persist_saved_resolved_base_url(
+                                &app,
+                                &target,
+                                &models_res.resolved_base_url,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut resp = json!({
                         "ok": true,
                         "step": "chat",
                         "error_code": "",
@@ -573,8 +599,11 @@ pub(super) async fn test_source(
                         "http_status": chat_res.http_status,
                         "latency_ms": chat_res.latency_ms,
                         "resolved_base_url": models_res.resolved_base_url,
-                    }))
-                    .into_response()
+                    });
+                    if let Some(flag) = persisted {
+                        resp["resolved_base_url_persisted"] = json!(flag);
+                    }
+                    Json(resp).into_response()
                 }
                 Err(err) => test_error_response(&err, models_res.models),
             }

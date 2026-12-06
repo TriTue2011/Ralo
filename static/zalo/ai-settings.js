@@ -592,6 +592,7 @@
         const targetSrc = byId[targetId];
         const startUrl = targetCtrl && targetCtrl.urlInput ? targetCtrl.urlInput.value.trim() : ((targetSrc && targetSrc.base_url) || "");
         const payload = buildDraftOrSavedPayload(targetId);
+        const isSavedProbe = !hasOwn(payload, "base_url");
 
         loadBtn.disabled = true;
         const res = await runWithOptionalConfirm(ctx, "/api/ai/models", "POST", payload, "Xác nhận tải danh sách model", (m) => { confirmModeState = m; }, () => confirmModeState);
@@ -601,7 +602,9 @@
           if (ctx.toast) ctx.toast("Không tải được model: " + res.error, 4500);
           return;
         }
-        applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, false);
+        if (!isSavedProbe || res.resolved_base_url_persisted !== false) {
+          applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, isSavedProbe);
+        }
         const models = Array.isArray(res.models) ? res.models : [];
         loadedModelsById[targetId] = models;
         if (selectedId === targetId && targetCtrl && targetCtrl.topModelSelect) {
@@ -651,8 +654,11 @@
       const isHa = isHaSource(def) || isHaSource(src);
       const sameUrl = baseUrl === (src.base_url || "");
       const sameModel = isHa ? (agentId === (src.agent_id || src.model || "")) : (model === (src.model || ""));
-      if (isSourceConfigured(src, addonSupervisor) && sameUrl && sameModel && !apiKey) {
-        return { source_id: id };
+      if (isSourceConfigured(src, addonSupervisor) && sameUrl && !apiKey) {
+        if (sameModel) return { source_id: id };
+        if (!isHa) {
+          return model ? { source_id: id, model } : { source_id: id };
+        }
       }
       const payload = {
         source_id: id,
@@ -730,7 +736,9 @@
       }
 
       if (res.ok) {
-        applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, isSavedProbe);
+        if (!isSavedProbe || res.resolved_base_url_persisted !== false) {
+          applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, isSavedProbe);
+        }
         testResultEl.className = "ai-test-result notice ok";
         const parts = ["Kết nối thành công"];
         if (res.latency_ms != null) parts.push(res.latency_ms + " ms");

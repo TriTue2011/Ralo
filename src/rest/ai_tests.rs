@@ -1463,3 +1463,220 @@ async fn stale_test_probe_does_not_overwrite_concurrent_url_and_key_update() {
         "http://127.0.0.1:11434/v2",
     ));
 }
+
+#[tokio::test]
+async fn saved_models_probe_persists_resolved_v1_url_and_blocks_stale_overwrite() {
+    let chat_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ca = chat_auths.clone();
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .route("/models", get(|| async { axum::http::StatusCode::NOT_FOUND }))
+            .route(
+                "/v1/models",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer sk-models-v1-1234" {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            Json(json!({"error": "unauthorized"})),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"data": [{"id": "glm-5.3"}, {"id": "glm-5.0"}]})),
+                    )
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |headers: HeaderMap| {
+                    let ca = ca.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        if auth != "Bearer sk-models-v1-1234" {
+                            return (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                Json(json!({"error": "unauthorized"})),
+                            );
+                        }
+                        ca.lock().unwrap().push(auth);
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({"choices": [{"message": {"content": "OK"}}]})),
+                        )
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let root = Fixture::new();
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let raw_url = format!("http://{}", fake.addr);
+    let resolved_url = format!("http://{}/v1", fake.addr);
+    let (put_code, _, _) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/s_models_v1",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "Models V1",
+            "base_url": raw_url,
+            "api_key": "sk-models-v1-1234",
+            "model": "glm-5.0",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(put_code, 200);
+
+    let (models_code, _, models_body) = send(
+        &app,
+        "POST",
+        "/api/ai/models",
+        &cookie,
+        json!({"source_id": "s_models_v1"}).to_string(),
+    )
+    .await;
+    assert_eq!(models_code, 200);
+    assert_eq!(models_body["models"], json!(["glm-5.3", "glm-5.0"]));
+    assert_eq!(models_body["resolved_base_url"], resolved_url);
+    assert_eq!(models_body["resolved_base_url_persisted"], true);
+
+    let (list_code, _, listed) = send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(list_code, 200);
+    assert_eq!(listed["sources"][0]["base_url"], resolved_url);
+
+    let (test_code, _, test_body) = send(
+        &app,
+        "POST",
+        "/api/ai/test",
+        &cookie,
+        json!({"source_id": "s_models_v1", "model": "glm-5.3"}).to_string(),
+    )
+    .await;
+    assert_eq!(test_code, 200);
+    assert_eq!(test_body["ok"], true);
+    assert_eq!(
+        chat_auths.lock().unwrap().as_slice(),
+        &["Bearer sk-models-v1-1234".to_owned()]
+    );
+
+    let (reput_code, _, reput_body) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/s_models_v1",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "Models V1",
+            "base_url": resolved_url,
+            "model": "glm-5.3",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(reput_code, 200);
+    assert_eq!(reput_body["key_hint"], "…1234");
+
+    // Trường hợp ghi đè đồng thời: probe /api/ai/models chậm không được ghi đè cấu hình mới.
+    let models_started = Arc::new(tokio::sync::Notify::new());
+    let allow_finish = Arc::new(tokio::sync::Notify::new());
+    let ms = models_started.clone();
+    let af = allow_finish.clone();
+    let race_fake = FakeZalo::spawn(
+        Router::new()
+            .route("/models", get(|| async { axum::http::StatusCode::NOT_FOUND }))
+            .route(
+                "/v1/models",
+                get(move || {
+                    let ms = ms.clone();
+                    let af = af.clone();
+                    async move {
+                        ms.notify_one();
+                        tokio::time::timeout(Duration::from_secs(5), af.notified())
+                            .await
+                            .unwrap();
+                        Json(json!({"data": [{"id": "old-model"}]}))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let race_root = Fixture::new();
+    let race_app = router(race_root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let race_cookie = login_ok(&race_app).await;
+
+    let old_url = format!("http://{}", race_fake.addr);
+    let new_url = "http://127.0.0.1:19999/v1".to_owned();
+    let (race_put_code, _, _) = send(
+        &race_app,
+        "PUT",
+        "/api/ai/sources/s_models_race",
+        &race_cookie,
+        json!({
+            "type": "openai",
+            "name": "Models Race",
+            "base_url": old_url,
+            "api_key": "sk-models-old-1111",
+            "model": "old-model",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(race_put_code, 200);
+
+    let models_fut = send(
+        &race_app,
+        "POST",
+        "/api/ai/models",
+        &race_cookie,
+        json!({"source_id": "s_models_race"}).to_string(),
+    );
+    let update_fut = async {
+        tokio::time::timeout(Duration::from_secs(5), models_started.notified())
+            .await
+            .unwrap();
+        let (put_code, _, _) = send(
+            &race_app,
+            "PUT",
+            "/api/ai/sources/s_models_race",
+            &race_cookie,
+            json!({
+                "type": "openai",
+                "name": "Models Race",
+                "base_url": new_url,
+                "api_key": "sk-models-new-9999",
+                "model": "old-model",
+                "confirm": "mat-khau-gia-de-thu"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(put_code, 200);
+        allow_finish.notify_one();
+    };
+    let ((race_models_code, _, race_models_body), ()) = tokio::join!(models_fut, update_fut);
+    assert_eq!(race_models_code, 200);
+    assert_eq!(race_models_body["resolved_base_url_persisted"], false);
+
+    let (race_list_code, _, race_listed) =
+        send(&race_app, "GET", "/api/ai/sources", &race_cookie, "").await;
+    assert_eq!(race_list_code, 200);
+    assert_eq!(race_listed["sources"][0]["base_url"], new_url);
+    assert_eq!(race_listed["sources"][0]["key_hint"], "…9999");
+}

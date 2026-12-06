@@ -848,6 +848,226 @@ describe("RaloAiSettings.renderAiSettings", () => {
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(urlIn.value, "http://new-proxy:9090/v1");
   });
+
+  it("probe nguồn đã lưu với khoá ẩn (kể cả khi đổi model và khi resolved_base_url_persisted=true/false)", async () => {
+    const createBackend = ({ persistResolvedUrl }) => {
+      const saved = {
+        id: "custom",
+        type: "openai_compat",
+        name: "Máy chủ riêng / Proxy",
+        base_url: "http://c2a:8080",
+        model: "glm-5.0",
+        has_key: true,
+        key_hint: "…1234",
+        state: "ok",
+        is_lan: true,
+      };
+      const savedApiKey = "sk-hidden-1234";
+      const calls = [];
+      const toasts = [];
+
+      const resolveProbeAuth = (body) => {
+        const hasDraft = Boolean(
+          body && (
+            body.base_url !== undefined ||
+            body.api_key !== undefined ||
+            body.type !== undefined ||
+            body.agent_id !== undefined
+          )
+        );
+        if (!hasDraft) {
+          return { hasDraft: false, authHeader: "Bearer " + savedApiKey };
+        }
+        if (!body.confirm) {
+          return { hasDraft: true, confirmError: { error: "can_xac_nhan_lai", status: 403 } };
+        }
+        const key = body.api_key !== undefined
+          ? String(body.api_key)
+          : (body.base_url === saved.base_url ? savedApiKey : "");
+        return {
+          hasDraft: true,
+          authHeader: key ? ("Bearer " + key) : "",
+        };
+      };
+
+      const api = async (url, method = "GET", body) => {
+        calls.push({ url, method, body });
+        if (url === "/api/ai/sources" && method === "GET") {
+          return {
+            default_source_id: "custom",
+            addon_supervisor: false,
+            sources: [Object.assign({}, saved)],
+          };
+        }
+        if (url === "/api/ai/models" && method === "POST") {
+          const probe = resolveProbeAuth(body);
+          if (probe.confirmError) return probe.confirmError;
+          if (probe.authHeader !== "Bearer " + savedApiKey) {
+            return { error: "nguon_ai_loi", detail: "xac_thuc_that_bai" };
+          }
+          if (!probe.hasDraft) {
+            if (persistResolvedUrl) {
+              saved.base_url = "http://c2a:8080/v1";
+              return {
+                models: ["glm-5.3", "glm-5.0"],
+                resolved_base_url: "http://c2a:8080/v1",
+                resolved_base_url_persisted: true,
+              };
+            }
+            return {
+              models: ["glm-5.3"],
+              resolved_base_url: "http://c2a:8080/v1",
+              resolved_base_url_persisted: false,
+            };
+          }
+          return {
+            models: ["glm-5.3", "glm-5.0"],
+            resolved_base_url: "http://c2a:8080/v1",
+          };
+        }
+        if (url === "/api/ai/test" && method === "POST") {
+          const probe = resolveProbeAuth(body);
+          if (probe.confirmError) return probe.confirmError;
+          if (probe.authHeader !== "Bearer " + savedApiKey) {
+            return {
+              ok: false,
+              step: "auth",
+              error_code: "xac_thuc_that_bai",
+              http_status: 401,
+            };
+          }
+          return {
+            ok: true,
+            step: "chat",
+            latency_ms: 48,
+            http_status: 200,
+            models: ["glm-5.3", "glm-5.0"],
+            resolved_base_url: persistResolvedUrl ? "http://c2a:8080/v1" : undefined,
+            resolved_base_url_persisted: persistResolvedUrl ? true : undefined,
+          };
+        }
+        if (url === "/api/ai/sources/custom" && method === "PUT") {
+          if (!body || !body.confirm) {
+            return { error: "can_xac_nhan_lai", status: 403 };
+          }
+          if (!body.api_key && !body.clear_key && body.base_url !== saved.base_url) {
+            return { error: "doi_url_can_nhap_lai_khoa" };
+          }
+          saved.base_url = body.base_url;
+          saved.model = body.model;
+          return Object.assign({}, saved);
+        }
+        return { ok: true };
+      };
+
+      return { saved, calls, toasts, api };
+    };
+
+    // Nhánh chính: resolved_base_url_persisted: true
+    const env1 = createMockEnv();
+    const be1 = createBackend({ persistResolvedUrl: true });
+    const root1 = await env1.RaloAiSettings.renderAiSettings({
+      h: env1.h,
+      svg: env1.svg,
+      put: env1.put,
+      section: env1.section,
+      api: be1.api,
+      toast: (msg) => be1.toasts.push(msg),
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env1.document.body.append(root1);
+
+    // a) Render xong -> #ai-src-key-custom rỗng, placeholder chứa …1234
+    const keyIn1 = env1.document.getElementById("ai-src-key-custom");
+    const urlIn1 = env1.document.getElementById("ai-src-url-custom");
+    assert.equal(keyIn1.value, "");
+    assert.ok(keyIn1.placeholder.includes("…1234"));
+    assert.equal(urlIn1.value, "http://c2a:8080");
+
+    // b) Bấm #ai-load-models-btn -> POST /api/ai/models gửi { source_id: "custom" }, không mở confirm, URL thành http://c2a:8080/v1
+    env1.document.getElementById("ai-load-models-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const loadCall1 = be1.calls.find((c) => c.url === "/api/ai/models" && c.method === "POST");
+    assert.ok(loadCall1);
+    assert.deepEqual(JSON.parse(JSON.stringify(loadCall1.body)), { source_id: "custom" });
+    assert.equal(env1.document.querySelector(".fwd-dlg"), null);
+    assert.equal(urlIn1.value, "http://c2a:8080/v1");
+
+    // c) Bấm #ai-test-btn (chưa đổi model) -> POST /api/ai/test gửi { source_id: "custom" }, không mở confirm, thành công
+    env1.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const testCall1 = be1.calls.find((c) => c.url === "/api/ai/test" && c.method === "POST");
+    assert.ok(testCall1);
+    assert.deepEqual(JSON.parse(JSON.stringify(testCall1.body)), { source_id: "custom" });
+    assert.equal(env1.document.querySelector(".fwd-dlg"), null);
+    const testResEl1 = env1.document.getElementById("ai-test-result");
+    assert.equal(testResEl1.hidden, false);
+    assert.ok(testResEl1.textContent.includes("Kết nối thành công"));
+
+    // d) Chọn "glm-5.3" trong #ai-model-select (dispatch "change"), bấm #ai-test-btn -> gửi { source_id: "custom", model: "glm-5.3" }, không mở confirm, thành công
+    const modelSel1 = env1.document.getElementById("ai-model-select");
+    modelSel1.value = "glm-5.3";
+    modelSel1.dispatchEvent({ type: "change" });
+    env1.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const testCalls1 = be1.calls.filter((c) => c.url === "/api/ai/test" && c.method === "POST");
+    assert.equal(testCalls1.length, 2);
+    assert.deepEqual(JSON.parse(JSON.stringify(testCalls1[1].body)), { source_id: "custom", model: "glm-5.3" });
+    assert.equal(env1.document.querySelector(".fwd-dlg"), null);
+    assert.ok(testResEl1.textContent.includes("Kết nối thành công"));
+
+    // e) Bấm .ai-save-btn của #ai-src-custom mà không nhập lại khoá, điền mật khẩu xác nhận trong .fwd-dlg -> PUT thành công
+    env1.document.getElementById("ai-src-custom").querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const dlg1 = env1.document.querySelector(".fwd-dlg");
+    assert.ok(dlg1);
+    env1.document.getElementById("ai-confirm-input").value = "pass-secret";
+    dlg1.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const putCall1 = be1.calls.find((c) => c.url === "/api/ai/sources/custom" && c.method === "PUT");
+    assert.ok(putCall1);
+    assert.equal(putCall1.body.base_url, "http://c2a:8080/v1");
+    assert.equal(putCall1.body.model, "glm-5.3");
+    assert.equal(Object.prototype.hasOwnProperty.call(putCall1.body, "api_key"), false);
+    assert.equal(be1.saved.base_url, "http://c2a:8080/v1");
+    assert.equal(be1.saved.model, "glm-5.3");
+    assert.equal(be1.toasts.some((t) => String(t).includes("doi_url_can_nhap_lai_khoa")), false);
+
+    // f) Nhánh xung đột phiên bản (resolved_base_url_persisted: false)
+    const env2 = createMockEnv();
+    const be2 = createBackend({ persistResolvedUrl: false });
+    const root2 = await env2.RaloAiSettings.renderAiSettings({
+      h: env2.h,
+      svg: env2.svg,
+      put: env2.put,
+      section: env2.section,
+      api: be2.api,
+      toast: (msg) => be2.toasts.push(msg),
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env2.document.body.append(root2);
+
+    const urlIn2 = env2.document.getElementById("ai-src-url-custom");
+    assert.equal(urlIn2.value, "http://c2a:8080");
+
+    env2.document.getElementById("ai-load-models-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const loadCall2 = be2.calls.find((c) => c.url === "/api/ai/models" && c.method === "POST");
+    assert.ok(loadCall2);
+    assert.deepEqual(JSON.parse(JSON.stringify(loadCall2.body)), { source_id: "custom" });
+    assert.equal(urlIn2.value, "http://c2a:8080");
+    assert.equal(be2.saved.base_url, "http://c2a:8080");
+
+    env2.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const testCall2 = be2.calls.find((c) => c.url === "/api/ai/test" && c.method === "POST");
+    assert.ok(testCall2);
+    assert.deepEqual(JSON.parse(JSON.stringify(testCall2.body)), { source_id: "custom" });
+    assert.equal(env2.document.querySelector(".fwd-dlg"), null);
+    assert.ok(env2.document.getElementById("ai-test-result").textContent.includes("Kết nối thành công"));
+  });
 });
 
 describe("RaloAiSettings.openFeaturesMenu & closeFeaturesMenu", () => {
