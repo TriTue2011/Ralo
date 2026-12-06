@@ -175,7 +175,11 @@ struct PliGate {
 }
 
 impl PliGate {
-    fn allow(&mut self, now: Instant) -> bool {
+    fn allow(&mut self, now: Instant, first_key_sent: bool) -> bool {
+        // A slow RTSP reconnect must finish before another PLI can restart it.
+        if !first_key_sent {
+            return false;
+        }
         if let Some(prev) = self.last_restart {
             if now.saturating_duration_since(prev) < PLI_RESTART_MIN_GAP {
                 return false;
@@ -842,6 +846,8 @@ pub async fn source(
     loop {
         let _ = key_req_rx.borrow_and_update();
         let replayed = source.replay().map_err(|_| VideoError::Failed)?;
+        // Fresh for every encoder, including restarts caused by adaptation.
+        let first_key_sent = AtomicBool::new(false);
         let encode_fut = encode(
             replayed,
             profile.scaled(adapt.level),
@@ -852,6 +858,7 @@ pub async fn source(
             adapt.level,
             restarts,
             pli_restarts,
+            &first_key_sent,
         );
         tokio::pin!(encode_fut);
         loop {
@@ -865,7 +872,9 @@ pub async fn source(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .is_some_and(|(g, info)| g == generation && info.passthrough);
-                            if !is_passthrough && pli_gate.allow(Instant::now()) {
+                            if !is_passthrough
+                                && pli_gate.allow(Instant::now(), first_key_sent.load(Ordering::Relaxed))
+                            {
                                 restarts = restarts.saturating_add(1u32);
                                 pli_restarts = pli_restarts.saturating_add(1u32);
                                 break;
@@ -1058,6 +1067,7 @@ async fn run_ffmpeg_once(
     mode: VideoMode,
     probe: Option<&VideoProbe>,
     tx: &tokio_mpsc::Sender<VideoFrame>,
+    first_key_sent: &AtomicBool,
 ) -> (Result<(), VideoError>, u64) {
     let mut input = match source::Input::prepare(source, allow_loopback).await {
         Ok(input) => input,
@@ -1102,7 +1112,11 @@ async fn run_ffmpeg_once(
                 .map_err(|_| VideoError::Failed)?;
             buffer.extend_from_slice(&chunk[..n]);
             for frame in access_units(&mut buffer, n == 0, generation) {
+                let key = frame.key;
                 tx.send(frame).await.map_err(|_| VideoError::Failed)?;
+                if key {
+                    first_key_sent.store(true, Ordering::Relaxed);
+                }
                 emitted += 1u64;
             }
             if n == 0 {
@@ -1126,6 +1140,7 @@ async fn encode(
     level: usize,
     restarts: u32,
     pli_restarts: u32,
+    first_key_sent: &AtomicBool,
 ) -> Result<(), VideoError> {
     let binary = ffmpeg_bin();
     let encoder = tokio::task::spawn_blocking(move || detect_video_encoder_cached(&binary, cfg!(target_os = "macos")))
@@ -1174,6 +1189,7 @@ async fn encode(
             VideoMode::Passthrough,
             probe.as_ref(),
             tx,
+            first_key_sent,
         )
         .await;
         if emitted == 0u64 && !tx.is_closed() && !matches!(res, Err(VideoError::FfmpegMissing)) {
@@ -1200,6 +1216,7 @@ async fn encode(
                 fallback_mode,
                 probe.as_ref(),
                 tx,
+                first_key_sent,
             )
             .await
             .0;
@@ -1215,6 +1232,7 @@ async fn encode(
         mode,
         probe.as_ref(),
         tx,
+        first_key_sent,
     )
     .await
     .0
@@ -3929,12 +3947,42 @@ mod tests {
     fn pli_gate_rate_limits_to_at_most_once_per_second() {
         let t0 = Instant::now();
         let mut gate = PliGate::default();
-        assert!(gate.allow(t0));
-        assert!(!gate.allow(t0));
-        assert!(!gate.allow(t0 + Duration::from_millis(999)));
-        assert!(gate.allow(t0 + Duration::from_secs(1)));
-        assert!(!gate.allow(t0 + Duration::from_millis(1500)));
-        assert!(gate.allow(t0 + Duration::from_secs(2)));
+        assert!(gate.allow(t0, true));
+        assert!(!gate.allow(t0, true));
+        assert!(!gate.allow(t0 + Duration::from_millis(999), true));
+        assert!(gate.allow(t0 + Duration::from_secs(1), true));
+        assert!(!gate.allow(t0 + Duration::from_millis(1500), true));
+        assert!(gate.allow(t0 + Duration::from_secs(2), true));
+    }
+
+    #[test]
+    fn pli_gate_lets_slow_encoder_deliver_first_keyframe() {
+        let t0 = Instant::now();
+        let mut gate = PliGate::default();
+        // The initial encoder is still preparing; even the first PLI must wait.
+        assert!(!gate.allow(t0, false));
+        assert!(gate.allow(t0, true));
+        let mut restarts = 1;
+        let mut encoder_started = t0;
+        let mut first_key_sent = false;
+        let mut keys_received = 0;
+        // Fake encoder takes 3.5 s to produce its first keyframe after restart.
+        // PLI every second used to reset this deadline indefinitely.
+        for tick in 1..=7 {
+            let now = t0 + Duration::from_millis(tick * 500);
+            if now.duration_since(encoder_started) >= Duration::from_millis(3500) {
+                first_key_sent = true;
+                keys_received += 1;
+            }
+            if tick % 2 == 0 && gate.allow(now, first_key_sent) {
+                restarts += 1;
+                encoder_started = now;
+                first_key_sent = false;
+            }
+        }
+        assert_eq!(restarts, 1, "PLI must not kill an encoder still waiting for IDR");
+        assert_eq!(keys_received, 1, "slow encoder must deliver its keyframe");
+        assert!(gate.allow(t0 + Duration::from_secs(4), first_key_sent));
     }
 
     #[tokio::test]
