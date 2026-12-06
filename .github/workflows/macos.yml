@@ -232,6 +232,7 @@ jobs:
             --enable-videotoolbox
             --enable-encoder=h264_videotoolbox
             --enable-encoder=mjpeg
+            --enable-encoder=rawvideo
             --enable-encoder=pcm_s16le
             --enable-encoder=aac
             --enable-decoder=h264
@@ -261,6 +262,7 @@ jobs:
             --enable-demuxer=h264
             --enable-demuxer=hevc
             --enable-demuxer=rawvideo
+            --enable-demuxer=yuv4mpegpipe
             --enable-demuxer=wav
             --enable-demuxer=aac
             --enable-demuxer=mp3
@@ -272,6 +274,7 @@ jobs:
             --enable-muxer=mjpeg
             --enable-muxer=h264
             --enable-muxer=rawvideo
+            --enable-muxer=yuv4mpegpipe
             --enable-muxer=s16le
             --enable-muxer=adts
             --enable-muxer=null
