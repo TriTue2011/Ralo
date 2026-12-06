@@ -752,17 +752,28 @@ async fn auth_pin_423_confirm_403_personal_ai_pin_account_mismatch_and_draft_bas
     assert_eq!(send(&app, "GET", "/api/ai/sources", &cookie, "").await.0, 200);
 
     // 2) Thiếu/sai confirm -> 403; PUT/DELETE có "account" -> 400.
+    let (c_put_no_confirm, _, b_put_no_confirm) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/s1",
+        &cookie,
+        json!({
+            "type": "openai",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "api_key": "sk-must-not-leak-on-403"
+        })
+        .to_string(),
+    )
+    .await;
+    assert!(!b_put_no_confirm.to_string().contains("sk-must-not-leak-on-403"));
     assert_eq!(
-        send(
-            &app,
-            "PUT",
-            "/api/ai/sources/s1",
-            &cookie,
-            json!({"type": "openai", "base_url": "http://127.0.0.1:11434/v1"}).to_string()
-        )
-        .await,
-        (403, HeaderMap::new(), json!({"error": "can_xac_nhan_lai"}))
+        (c_put_no_confirm, b_put_no_confirm),
+        (403, json!({"error": "can_xac_nhan_lai"}))
     );
+    let (c_after_403, _, b_after_403) = send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(c_after_403, 200);
+    assert_eq!(b_after_403["sources"], json!([]));
+    assert!(!b_after_403.to_string().contains("sk-must-not-leak-on-403"));
     let (c_put_acc, _, b_put_acc) = send(
         &app,
         "PUT",

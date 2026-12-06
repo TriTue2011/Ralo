@@ -2773,14 +2773,9 @@ kbd.sc-kbd { display: inline-block; padding: 0.125rem 0.4375rem; border: 1px sol
 }
 .func-menu-item:hover { background: var(--hover); }
 .func-menu-item.is-active {
-  background: rgba(206, 66, 43, 0.12);
-  color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-fg);
   font-weight: 600;
-}
-@supports (color: color-mix(in srgb, red 50%, blue)) {
-  .func-menu-item.is-active {
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-  }
 }
 .func-menu-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .func-menu-badge {
@@ -2838,13 +2833,7 @@ kbd.sc-kbd { display: inline-block; padding: 0.125rem 0.4375rem; border: 1px sol
 .ai-plat-card.is-selected,
 .ai-plat-card.is-default {
   border-color: var(--accent);
-  background: rgba(206, 66, 43, 0.08);
-}
-@supports (color: color-mix(in srgb, red 50%, blue)) {
-  .ai-plat-card.is-selected,
-  .ai-plat-card.is-default {
-    background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
-  }
+  background: var(--accent-soft);
 }
 .ai-plat-top {
   display: flex;
