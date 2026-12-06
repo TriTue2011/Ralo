@@ -1200,9 +1200,23 @@ impl SyncCoordinator {
         if !ws_connected || ws_kicked || ws_dup_limit {
             return false;
         }
-        let (trigger_reason, event_kind) = if let Some(kind) = info.stats.fresh_event_kind() {
+        // Lượt bù đã đọc (`msg_poll_backfill`) chủ đích kéo `clearUnreads` lịch sử từ `Cursor::default()`
+        // lúc khởi động / vừa nối lại WS; các mốc đã đọc lịch sử đó không có trên phiên WS mới nên không
+        // được xem là bằng chứng WS điếc (`poll_before_ws`), còn tin nhắn/cuộc gọi/control mới vẫn tính.
+        let is_read_backfill = info.via == "msg_poll_backfill";
+        let fresh_kind = if is_read_backfill {
+            info.stats.fresh_non_read_event_kind()
+        } else {
+            info.stats.fresh_event_kind()
+        };
+        let has_activity = if is_read_backfill {
+            info.stats.has_non_read_activity()
+        } else {
+            info.stats.has_any_activity()
+        };
+        let (trigger_reason, event_kind) = if let Some(kind) = fresh_kind {
             ("poll_before_ws", kind)
-        } else if (info.cursor_advanced || info.stats.has_any_activity())
+        } else if (info.cursor_advanced || has_activity)
             && !self.ws_deaf_silent.is_zero()
             && silence_secs.is_some_and(|s| s >= self.ws_deaf_silent.as_secs_f64())
         {
@@ -3080,10 +3094,9 @@ mod tests {
 
         let ws_accepts = Arc::new(AtomicUsize::new(0));
         let backfill_hits = Arc::new(AtomicUsize::new(0));
-        let drop_first_ws = Arc::new(AtomicBool::new(false));
+        let (drop_first_ws_tx, drop_first_ws_rx) = tokio::sync::watch::channel(false);
         let wa = ws_accepts.clone();
         let bh = backfill_hits.clone();
-        let df = drop_first_ws.clone();
 
         let fake = FakeZalo::spawn(
             Router::new()
@@ -3091,9 +3104,9 @@ mod tests {
                     "/ws",
                     get(move |upgrade: WebSocketUpgrade| {
                         let wa = wa.clone();
-                        let df = df.clone();
+                        let mut drop_rx = drop_first_ws_rx.clone();
                         async move {
-                            let idx = wa.fetch_add(1, Ordering::Relaxed);
+                            let idx = wa.fetch_add(1, Ordering::AcqRel);
                             upgrade.on_upgrade(move |mut socket| async move {
                                 let _ = socket
                                     .send(AxumWsMessage::Binary(
@@ -3101,9 +3114,7 @@ mod tests {
                                     ))
                                     .await;
                                 if idx == 0 {
-                                    while !df.load(Ordering::Acquire) {
-                                        tokio::time::sleep(Duration::from_millis(5)).await;
-                                    }
+                                    let _ = drop_rx.wait_for(|should_drop| *should_drop).await;
                                     return;
                                 }
                                 while let Some(Ok(frame)) = socket.recv().await {
@@ -3127,7 +3138,7 @@ mod tests {
                                 .find_map(|kv| kv.strip_prefix("params="))
                                 .unwrap_or("");
                             if params.starts_with("1,1,") {
-                                let n = bh.fetch_add(1, Ordering::Relaxed) + 1;
+                                let n = bh.fetch_add(1, Ordering::AcqRel) + 1;
                                 let data = if n == 1 {
                                     json!({
                                         "clearUnreads": [{
@@ -3212,12 +3223,24 @@ mod tests {
                 .find(|t| t["thread_type"] == "user" && t["thread_id"] == peer)
                 .and_then(|t| t["unread"].as_u64())
         };
+        let backfill_worker_finished = || {
+            receive.coordinator.backfill_done.load(Ordering::Acquire)
+                && receive
+                    .coordinator
+                    .read_backfill_worker
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(JoinHandle::is_finished)
+        };
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !(ws_accepts.load(Ordering::Relaxed) == 1
+            while !(ws_accepts.load(Ordering::Acquire) == 1
                 && receive.status()["ws"]["state"] == "connected"
-                && backfill_hits.load(Ordering::Relaxed) == 1
-                && unread_for("peer-1") == Some(0))
+                && backfill_hits.load(Ordering::Acquire) == 1
+                && unread_for("peer-1") == Some(0)
+                && backfill_worker_finished()
+                && receive.msg.lock().unwrap().polls >= 1)
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3225,8 +3248,9 @@ mod tests {
         .await
         .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(backfill_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(backfill_hits.load(Ordering::Acquire), 1);
+        assert_eq!(ws_accepts.load(Ordering::Acquire), 1);
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 0);
 
         receive
             .ingress
@@ -3243,12 +3267,14 @@ mod tests {
             .unwrap();
         assert_eq!(unread_for("peer-2"), Some(1));
 
-        drop_first_ws.store(true, Ordering::Release);
+        drop_first_ws_tx.send(true).unwrap();
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !(ws_accepts.load(Ordering::Relaxed) >= 2
-                && backfill_hits.load(Ordering::Relaxed) == 2
-                && unread_for("peer-2") == Some(0))
+            while !(ws_accepts.load(Ordering::Acquire) == 2
+                && receive.status()["ws"]["state"] == "connected"
+                && backfill_hits.load(Ordering::Acquire) == 2
+                && unread_for("peer-2") == Some(0)
+                && backfill_worker_finished())
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3256,12 +3282,209 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(ws_accepts.load(Ordering::Acquire), 2);
+        assert_eq!(backfill_hits.load(Ordering::Acquire), 2);
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 0);
         assert!(
             CursorStore::open(&root.0)
                 .load(Channel::Msg, "fake-own")
                 .param()
                 .starts_with("500000,")
         );
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn read_backfill_clear_unreads_after_ws_connected_does_not_trigger_ws_deaf_reconnect() {
+        use axum::{
+            extract::ws::{Message as AxumWsMessage, WebSocketUpgrade},
+            http::Uri,
+        };
+
+        let root = Fixture::new();
+        CursorStore::open(&root.0)
+            .save(
+                Channel::Msg,
+                "fake-own",
+                &Cursor::from_value(&json!({"lastActionId": "500000"})),
+            )
+            .unwrap();
+        Store::open(&root.0, "fake-own")
+            .unwrap()
+            .record(
+                "user",
+                "peer-1",
+                &json!({
+                    "id": "m1",
+                    "sender_id": "peer-1",
+                    "sender_name": "Peer 1",
+                    "text": "hi1",
+                    "time": 1700000010.0,
+                    "kind": "text",
+                    "is_self": false,
+                    "raw": {"msgId": "m1", "uidFrom": "peer-1", "ts": 1700000010000_i64}
+                }),
+            )
+            .unwrap();
+
+        let ws_accepts = Arc::new(AtomicUsize::new(0));
+        let backfill_hits = Arc::new(AtomicUsize::new(0));
+        let (allow_backfill_tx, allow_backfill_rx) = tokio::sync::watch::channel(false);
+        let wa = ws_accepts.clone();
+        let bh = backfill_hits.clone();
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/ws",
+                    get(move |upgrade: WebSocketUpgrade| {
+                        let wa = wa.clone();
+                        async move {
+                            wa.fetch_add(1, Ordering::AcqRel);
+                            upgrade.on_upgrade(move |mut socket| async move {
+                                let _ = socket
+                                    .send(AxumWsMessage::Binary(
+                                        ws::encode(1, 1, &json!({"key": KEY})).into(),
+                                    ))
+                                    .await;
+                                while let Some(Ok(frame)) = socket.recv().await {
+                                    if let AxumWsMessage::Ping(p) = frame {
+                                        let _ = socket.send(AxumWsMessage::Pong(p)).await;
+                                    }
+                                }
+                            })
+                        }
+                    }),
+                )
+                .route(
+                    "/lp/",
+                    get(move |uri: Uri| {
+                        let bh = bh.clone();
+                        let mut allow_rx = allow_backfill_rx.clone();
+                        async move {
+                            let params = uri
+                                .query()
+                                .unwrap_or("")
+                                .split('&')
+                                .find_map(|kv| kv.strip_prefix("params="))
+                                .unwrap_or("");
+                            if params.starts_with("1,1,") {
+                                let _ = allow_rx.wait_for(|ready| *ready).await;
+                                bh.fetch_add(1, Ordering::AcqRel);
+                                Json(json!({
+                                    "error_code": 0,
+                                    "data": crypto::session_encrypt(
+                                        KEY,
+                                        &json!({
+                                            "error_code": 0,
+                                            "data": {
+                                                "clearUnreads": [{
+                                                    "idTo": "peer-1",
+                                                    "ts": 1700000010000_i64,
+                                                    "lastMsgId": "m1"
+                                                }],
+                                                "more": 0,
+                                                "lastActionId": "100"
+                                            }
+                                        }),
+                                    ).unwrap()
+                                }))
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                Json(json!({
+                                    "error_code": 0,
+                                    "data": crypto::session_encrypt(
+                                        KEY,
+                                        &json!({"error_code": 0, "data": {"lastActionId": "500000", "more": 0}}),
+                                    ).unwrap()
+                                }))
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let config = root
+            .config(&[
+                ("ZALO_PC_WS", "1"),
+                ("ZALO_PC_WS_BACKOFF_MS", "20"),
+                ("ZALO_PC_WS_MAX_BACKOFF_MS", "40"),
+            ])
+            .unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-dev",
+            "client": "pc",
+            "ws_endpoint": [format!("ws://{}/ws", fake.addr)],
+            "poll_msg_urls": [format!("http://{}/lp", fake.addr)],
+        }))
+        .unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
+        let receive = Receive::start(
+            &settings,
+            &session,
+            ZaloEndpoints::loopback(fake.addr),
+            (24, 697),
+            Webhooks::open(&root.0, &json!({})),
+            Arc::new(EventHub::default()),
+            None,
+        )
+        .unwrap();
+
+        let unread_for = |peer: &str| -> Option<u64> {
+            receive
+                .ingress
+                .store
+                .threads()
+                .unwrap()
+                .into_iter()
+                .find(|t| t["thread_type"] == "user" && t["thread_id"] == peer)
+                .and_then(|t| t["unread"].as_u64())
+        };
+        let backfill_worker_finished = || {
+            receive.coordinator.backfill_done.load(Ordering::Acquire)
+                && receive
+                    .coordinator
+                    .read_backfill_worker
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(JoinHandle::is_finished)
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(ws_accepts.load(Ordering::Acquire) == 1
+                && receive.status()["ws"]["state"] == "connected")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        allow_backfill_tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(backfill_hits.load(Ordering::Acquire) == 1
+                && unread_for("peer-1") == Some(0)
+                && backfill_worker_finished()
+                && receive.msg.lock().unwrap().polls >= 1)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(ws_accepts.load(Ordering::Acquire), 1);
+        assert_eq!(receive.status()["ws"]["state"], "connected");
+        assert_eq!(receive.status()["ws"]["deaf_reconnects"], 0);
+        assert_eq!(receive.status()["ws"]["reconnects"], 0);
+        assert_eq!(backfill_hits.load(Ordering::Acquire), 1);
         receive.stop();
     }
 

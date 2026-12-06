@@ -1456,8 +1456,24 @@ impl BatchStats {
         }
     }
 
+    pub fn fresh_non_read_event_kind(&self) -> Option<&'static str> {
+        if self.call_events > 0 {
+            Some("call")
+        } else if self.message_events > 0 {
+            Some("message")
+        } else if self.control_events > 0 {
+            Some("control")
+        } else {
+            None
+        }
+    }
+
     pub fn has_any_activity(&self) -> bool {
         self.fresh_event_kind().is_some() || self.fresh_enrichments > 0 || self.fresh_read_markers > 0
+    }
+
+    pub fn has_non_read_activity(&self) -> bool {
+        self.fresh_non_read_event_kind().is_some() || self.fresh_enrichments > 0
     }
 }
 
