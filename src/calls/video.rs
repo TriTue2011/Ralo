@@ -602,6 +602,13 @@ fn same_aspect_ratio(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
 }
 
 fn build_video_filter(profile: Profile, probe: Option<&VideoProbe>) -> String {
+    if probe.is_none() {
+        let Profile { width, height, fps, .. } = profile;
+        // Resolve input dimensions in FFmpeg when no probe is available; never upscale or pad.
+        return format!(
+            "scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps={fps},format=yuv420p"
+        );
+    }
     let (width, height) = effective_transcode_size(profile, probe);
     let fps = profile.fps;
     let drop_fps_first = probe
@@ -2591,7 +2598,7 @@ mod tests {
         let disabled=source_args_with_probe(input.clone(),profile,VideoEncoder::Libx264,Some(&eligible),false);
         assert!(disabled.windows(2).any(|w|w==["-c:v","libx264"]));
         let no_probe=source_args_with_probe(input,profile,VideoEncoder::Libx264,None,true);
-        assert!(no_probe.windows(2).any(|w|w==["-vf","scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,fps=15,format=yuv420p"]));
+        assert!(no_probe.windows(2).any(|w|w==["-vf","scale='min(640,iw)':'min(360,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15,format=yuv420p"]));
     }
 
     #[test]
@@ -3840,6 +3847,28 @@ mod tests {
         assert_eq!(adapt.sample(previous, previous, 59), None);
         assert_eq!(adapt.sample(previous, previous, 60), Some(1));
         assert_eq!(adapt.sample(previous, previous, 75), Some(0));
+    }
+
+    #[test]
+    fn build_video_filter_without_probe_does_not_upscale_or_pad() {
+        let profile = Profile {
+            width: 1280,
+            height: 720,
+            fps: 24,
+            bitrate: 900,
+        };
+        let expected = "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24,format=yuv420p";
+        assert_eq!(build_video_filter(profile, None), expected);
+        for encoder in [VideoEncoder::Libx264, VideoEncoder::H264VideoToolbox] {
+            let args = source_args_with_probe(
+                vec!["-i".to_owned(), "pipe:0".to_owned()],
+                profile,
+                encoder,
+                None,
+                true,
+            );
+            assert!(args.windows(2).any(|w| w == ["-vf", expected]));
+        }
     }
 
     #[test]
