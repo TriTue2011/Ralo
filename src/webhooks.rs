@@ -2,7 +2,6 @@ use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
     io::{self, Write},
-    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     time::Duration,
@@ -10,7 +9,10 @@ use std::{
 use reqwest::{Client, Url, dns::{Name, Resolve, Resolving}};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use crate::storage::write_private_atomic;
+use crate::{
+    net_guard::{allowed_ip, validate_url_with},
+    storage::write_private_atomic,
+};
 
 pub const KINDS: [&str; 4] = ["message", "group_event", "reaction", "call"];
 const MAX_LAST_DELIVERIES: usize = 20;
@@ -19,32 +21,13 @@ const ERROR_LOG_FILENAME: &str = "webhook_errors.jsonl";
 const MAX_ERROR_LOG_LINES: usize = 200;
 const MAX_ERROR_LOG_BYTES: u64 = 256 * 1024;
 
-fn allowed_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_unspecified() && !ip.is_multicast()
-            && ip.octets()[0] != 0 && ip.octets()[0] < 224 && ip.octets() != [100, 100, 100, 200],
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() { return allowed_ip(mapped.into()); }
-            !ip.is_unspecified() && !ip.is_multicast() && ip.segments()[0] & 0xffc0 != 0xfe80
-                && ip != "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
-        }
-    }
-}
-
 pub fn validate_url(raw: &str) -> Result<Url, &'static str> {
-    if raw.len() > 2048 { return Err("webhook_url_qua_dai"); }
-    let url = Url::parse(raw).map_err(|_| "webhook_url_khong_hop_le")?;
-    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
-        return Err("webhook_url_khong_hop_le");
-    }
-    let host = url.host_str().unwrap().trim_matches(['[', ']']);
-    if matches!(host.trim_end_matches('.'), "metadata.google.internal" | "metadata" | "instance-data") {
-        return Err("webhook_dich_bi_chan");
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !allowed_ip(ip) { return Err("webhook_dich_bi_chan"); }
-    }
-    Ok(url)
+    validate_url_with(
+        raw,
+        "webhook_url_qua_dai",
+        "webhook_url_khong_hop_le",
+        "webhook_dich_bi_chan",
+    )
 }
 
 /// Chỉ giữ scheme://host[:port]/path với query/fragment/userinfo bị lược bỏ và

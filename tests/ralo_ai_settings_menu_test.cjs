@@ -1,0 +1,1178 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { describe, it } = require("node:test");
+const vm = require("node:vm");
+
+const AI_SETTINGS_JS_PATH = path.join(__dirname, "..", "static", "zalo", "ai-settings.js");
+
+function createMockEnv() {
+  const elements = new Map();
+  const docListeners = new Map();
+
+  const matchesSelector = (node, sel) => {
+    if (!node || typeof node !== "object" || node.nodeType !== 1) return false;
+    const s = String(sel || "").trim();
+    if (!s) return false;
+    if (s.startsWith("#")) return node.id === s.slice(1);
+    if (s.startsWith(".")) {
+      const nodeCls = String(node.className || "").split(/\s+/).filter(Boolean);
+      const wantCls = s.slice(1).split(".").filter(Boolean);
+      return wantCls.every((c) => nodeCls.includes(c));
+    }
+    const attrM = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(s);
+    if (attrM) {
+      const val = node.getAttribute(attrM[1]);
+      return attrM[2] !== undefined ? val === attrM[2] : val !== null;
+    }
+    return String(node.tagName || "").toLowerCase() === s.toLowerCase();
+  };
+
+  const findAll = (root, sel, out = []) => {
+    for (const c of root?.children || []) {
+      if (matchesSelector(c, sel)) out.push(c);
+      findAll(c, sel, out);
+    }
+    return out;
+  };
+  const findOne = (root, sel) => findAll(root, sel)[0] || null;
+
+  let body;
+  let documentElement;
+
+  const makeText = (v) => ({
+    nodeType: 3,
+    nodeValue: String(v ?? ""),
+    parentNode: null,
+    get textContent() { return this.nodeValue; },
+    set textContent(val) { this.nodeValue = String(val ?? ""); },
+    remove() {
+      if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((x) => x !== this);
+      this.parentNode = null;
+    },
+  });
+
+  const makeEl = (id, tag = "div") => {
+    let text = "";
+    const attrs = Object.create(null);
+    const classes = new Set();
+
+    const el = {
+      id: id || "",
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      style: { cssText: "" },
+      dataset: {},
+      children: [],
+      listeners: {},
+      firstChild: null,
+      parentNode: null,
+      parentElement: null,
+      value: "",
+      checked: false,
+      disabled: false,
+      selected: false,
+      type: "",
+      placeholder: "",
+      href: "",
+      target: "",
+      rel: "",
+      offsetWidth: 240,
+      offsetHeight: 380,
+      get hidden() { return Boolean(attrs.hidden !== undefined && attrs.hidden !== "false"); },
+      set hidden(v) {
+        if (v) attrs.hidden = "";
+        else delete attrs.hidden;
+      },
+      get className() { return [...classes].join(" "); },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+        attrs.class = [...classes].join(" ");
+      },
+      get childNodes() { return this.children; },
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === body || cur === documentElement) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      classList: {
+        add(...xs) { xs.forEach((x) => x && classes.add(x)); attrs.class = [...classes].join(" "); },
+        remove(...xs) { xs.forEach((x) => x && classes.delete(x)); attrs.class = [...classes].join(" "); },
+        toggle(x, f) {
+          if (f === undefined) {
+            if (classes.has(x)) classes.delete(x);
+            else classes.add(x);
+          } else if (f) classes.add(x);
+          else classes.delete(x);
+          attrs.class = [...classes].join(" ");
+          return classes.has(x);
+        },
+        contains(x) { return classes.has(x); },
+      },
+      addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+      removeEventListener(t, fn) { this.listeners[t] = (this.listeners[t] || []).filter((f) => f !== fn); },
+      dispatchEvent(ev) {
+        const event = Object.assign({
+          target: el,
+          currentTarget: el,
+          defaultPrevented: false,
+          preventDefault() { event.defaultPrevented = true; },
+          stopPropagation() {},
+        }, ev);
+        for (const fn of [...(this.listeners[event.type] || [])]) fn.call(el, event);
+        return event;
+      },
+      appendChild(c) {
+        if (!c) return c;
+        if (c.parentNode && Array.isArray(c.parentNode.children)) {
+          c.parentNode.children = c.parentNode.children.filter((x) => x !== c);
+        }
+        if (typeof c === "object") { c.parentNode = this; c.parentElement = this; }
+        this.children.push(c);
+        this.firstChild = this.children[0] || null;
+        return c;
+      },
+      append(...cs) {
+        for (const c of cs.flat()) {
+          if (c === null || c === undefined || c === false) continue;
+          this.appendChild(typeof c === "object" ? c : document.createTextNode(c));
+        }
+      },
+      replaceChildren(...cs) {
+        for (const ch of this.children) { if (ch && typeof ch === "object") { ch.parentNode = null; ch.parentElement = null; } }
+        this.children = [];
+        this.firstChild = null;
+        this.append(...cs);
+      },
+      remove() {
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter((x) => x !== this);
+          this.parentNode.firstChild = this.parentNode.children[0] || null;
+        }
+        this.parentNode = null;
+        this.parentElement = null;
+        if (this.id && elements.get(this.id) === this) elements.delete(this.id);
+      },
+      removeChild(c) {
+        this.children = this.children.filter((x) => x !== c);
+        this.firstChild = this.children[0] || null;
+        if (c && typeof c === "object") { c.parentNode = null; c.parentElement = null; }
+        return c;
+      },
+      contains(other) {
+        if (other === this) return true;
+        for (const c of this.children) {
+          if (c === other) return true;
+          if (c && c.contains && c.contains(other)) return true;
+        }
+        return false;
+      },
+      focus() { document.activeElement = el; },
+      click() {
+        return this.dispatchEvent({ type: "click", target: this });
+      },
+      getBoundingClientRect() {
+        return { left: 8, right: 64, top: 90, bottom: 130, width: 56, height: 40 };
+      },
+      setAttribute(k, v) {
+        const s = v === true ? "" : String(v);
+        if (k === "id") {
+          this.id = s;
+          elements.set(s, this);
+        } else if (k === "class") {
+          this.className = s;
+        } else if (k === "value") {
+          this.value = s;
+        } else if (k === "type") {
+          this.type = s;
+        } else if (k === "placeholder") {
+          this.placeholder = s;
+        } else if (k === "href") {
+          this.href = s;
+        } else if (k === "target") {
+          this.target = s;
+        } else if (k === "rel") {
+          this.rel = s;
+        }
+        attrs[k] = s;
+      },
+      getAttribute(k) {
+        if (k === "id") return this.id || null;
+        if (k === "class") return this.className || null;
+        return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+      },
+      querySelector(sel) { return findOne(this, sel); },
+      querySelectorAll(sel) { return findAll(this, sel); },
+      get textContent() {
+        if (this.children.length === 0) return text;
+        return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+      },
+      set textContent(v) {
+        text = String(v ?? "");
+        this.children = [];
+        this.firstChild = null;
+      },
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  documentElement = makeEl("", "html");
+  body = makeEl("", "body");
+  documentElement.appendChild(body);
+
+  const document = {
+    documentElement,
+    body,
+    activeElement: body,
+    createElement(tag) { return makeEl("", tag); },
+    createElementNS(_ns, tag) { return makeEl("", tag); },
+    createTextNode(v) { return makeText(v); },
+    getElementById(id) {
+      const found = findOne(documentElement, "#" + id);
+      if (found) return found;
+      const cached = elements.get(id);
+      return cached && cached.isConnected ? cached : null;
+    },
+    querySelector(sel) { return findOne(documentElement, sel); },
+    querySelectorAll(sel) { return findAll(documentElement, sel); },
+    addEventListener(t, fn, cap) {
+      const arr = docListeners.get(t) || [];
+      arr.push({ fn, cap: Boolean(cap) });
+      docListeners.set(t, arr);
+    },
+    removeEventListener(t, fn, cap) {
+      const arr = (docListeners.get(t) || []).filter((x) => !(x.fn === fn && x.cap === Boolean(cap)));
+      docListeners.set(t, arr);
+    },
+    dispatchEvent(ev) {
+      const event = Object.assign({
+        target: body,
+        defaultPrevented: false,
+        preventDefault() { event.defaultPrevented = true; },
+        stopPropagation() {},
+      }, ev);
+      for (const entry of [...(docListeners.get(event.type) || [])]) {
+        entry.fn.call(document, event);
+      }
+      return event;
+    },
+    _listenerCount(t) { return (docListeners.get(t) || []).length; },
+  };
+
+  const windowObj = {
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    prompt() { throw new Error("window.prompt must NOT be called"); },
+    confirm() { throw new Error("window.confirm must NOT be called"); },
+  };
+
+  const ctx = vm.createContext({
+    window: windowObj,
+    document,
+    console,
+    setTimeout,
+    clearTimeout,
+    encodeURIComponent,
+  });
+
+  const code = fs.readFileSync(AI_SETTINGS_JS_PATH, "utf8");
+  vm.runInContext(code, ctx, { filename: AI_SETTINGS_JS_PATH });
+
+  const h = (tag, props, ...kids) => {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v == null || v === false) continue;
+      if (k === "class") el.className = v;
+      else if (k === "text") el.textContent = v;
+      else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+      else if (k === "style") el.style.cssText = v;
+      else if (k === "checked") el.checked = Boolean(v);
+      else if (k === "disabled") el.disabled = Boolean(v);
+      else if (k === "selected") el.selected = Boolean(v);
+      else el.setAttribute(k, v === true ? "" : v);
+    }
+    for (const c of kids.flat()) {
+      if (c == null || c === false) continue;
+      el.append(c.nodeType ? c : document.createTextNode(String(c)));
+    }
+    return el;
+  };
+  const svg = (name) => {
+    const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    s.setAttribute("class", "i");
+    s.setAttribute("data-i", name);
+    return s;
+  };
+  const put = (el, ...kids) => el.replaceChildren(...kids.flat().filter((k) => k != null && k !== false));
+  const section = (id, title, ...kids) => h("div", { class: "card", id }, h("h3", {}, title), ...kids);
+
+  return {
+    RaloAiSettings: windowObj.RaloAiSettings,
+    document,
+    window: windowObj,
+    h,
+    svg,
+    put,
+    section,
+  };
+}
+
+describe("static/zalo/ai-settings.js — Safari 15 & Security", () => {
+  it("không dùng API hậu Safari 15, không innerHTML gán chuỗi, không script inline", () => {
+    const src = fs.readFileSync(AI_SETTINGS_JS_PATH, "utf8");
+    assert.ok(src.includes('"use strict"'));
+    assert.ok(src.includes("window.RaloAiSettings"));
+    const forbidden = [
+      "Object.hasOwn",
+      ".at(",
+      ".findLast(",
+      ".toSorted(",
+      "structuredClone",
+      "AbortSignal.timeout",
+      ".showModal(",
+      "window.prompt",
+    ];
+    for (const tok of forbidden) {
+      assert.equal(src.includes(tok), false, "Forbidden token found: " + tok);
+    }
+    assert.equal(/innerHTML\s*=/.test(src), false, "Must not assign innerHTML");
+    assert.equal(/<script/i.test(src), false, "Must not embed inline script");
+  });
+});
+
+describe("RaloAiSettings.renderAiSettings", () => {
+  it("dựng đủ 5 thẻ nền tảng, trạng thái, LAN/Internet, tải model và kiểm tra kết nối", async () => {
+    const env = createMockEnv();
+    const calls = [];
+    const toasts = [];
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources") {
+        return {
+          default_source_id: "gemini",
+          addon_supervisor: false,
+          sources: [
+            { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…ab12", state: "ok", is_lan: false },
+            { id: "openai", type: "openai_compat", name: "OpenAI GPT", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini", has_key: true, key_hint: "…cd34", state: "paused", is_lan: false },
+            { id: "ollama", type: "openai_compat", name: "Ollama Local", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b", has_key: false, state: "ok", is_lan: true },
+          ],
+        };
+      }
+      if (url === "/api/ai/models") {
+        return { models: ["gemini-2.5-flash", "gemini-2.5-pro"] };
+      }
+      if (url === "/api/ai/test") {
+        if (body && body.source_id === "openai") {
+          return { ok: false, step: "auth", error_code: "invalid_api_key", http_status: 401, latency_ms: 88 };
+        }
+        return { ok: true, step: "chat", latency_ms: 142, http_status: 200, models: ["gemini-2.5-flash", "gemini-2.5-pro"] };
+      }
+      if (url === "/api/ai/default") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        return { ok: true, default_source_id: body.source_id };
+      }
+      return { ok: true };
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: (m) => toasts.push(m),
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+
+    const platCards = root.querySelectorAll(".ai-plat-card");
+    assert.equal(platCards.length, 5);
+    assert.deepEqual(
+      platCards.map((c) => c.getAttribute("data-source-id")),
+      ["gemini", "openai", "custom", "ollama", "home_assistant"]
+    );
+
+    const geminiCard = platCards[0];
+    const openaiCard = platCards[1];
+    const ollamaCard = platCards[3];
+    assert.ok(geminiCard.querySelector(".ai-dot.ok"));
+    assert.ok(openaiCard.querySelector(".ai-dot.paused"));
+    assert.ok(geminiCard.textContent.includes("Ngoài Internet"));
+    assert.ok(ollamaCard.textContent.includes("Trong LAN"));
+
+    const selectEl = env.document.getElementById("ai-model-select");
+    const inputEl = env.document.getElementById("ai-model-input");
+    const loadBtn = env.document.getElementById("ai-load-models-btn");
+    assert.ok(selectEl && inputEl && loadBtn);
+    assert.equal(inputEl.value, "gemini-2.5-flash");
+
+    loadBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    const modelCall = calls.find((c) => c.url === "/api/ai/models");
+    assert.ok(modelCall);
+    assert.equal(modelCall.method, "POST");
+    assert.ok(selectEl.querySelectorAll("option").some((o) => o.value === "gemini-2.5-pro"));
+
+    const testResult = env.document.getElementById("ai-test-result");
+    assert.equal(testResult.hidden, true);
+    env.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(testResult.hidden, false);
+    assert.ok(testResult.textContent.includes("142 ms"));
+    assert.ok(testResult.textContent.includes("2 model"));
+
+    // Bấm thẻ OpenAI (đã cấu hình) -> POST /api/ai/default 403 -> xác nhận mật khẩu -> retry kèm confirm
+    openaiCard.click();
+    await new Promise((r) => setTimeout(r, 0));
+    const defDlg = env.document.querySelector(".fwd-dlg");
+    assert.ok(defDlg);
+    env.document.getElementById("ai-confirm-input").value = "pass-123";
+    defDlg.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const defCall = calls.find((c) => c.url === "/api/ai/default" && c.body && c.body.confirm === "pass-123");
+    assert.ok(defCall);
+    assert.equal(defCall.body.source_id, "openai");
+
+    // Kiểm tra kết nối lỗi trên OpenAI -> hiện bước lỗi, mã lỗi, latency_ms
+    env.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.ok(testResult.textContent.includes("auth"));
+    assert.ok(testResult.textContent.includes("invalid_api_key"));
+    assert.ok(testResult.textContent.includes("88 ms"));
+
+    // Chuyển sang Home Assistant -> hiện ô agent_id
+    platCards[4].click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.ok(env.document.getElementById("ai-ha-agent-input"));
+  });
+
+  it("che API key, nút mắt đổi type password↔text, không rò rỉ secret, gửi PUT kèm confirm và clear_key", async () => {
+    const env = createMockEnv();
+    const calls = [];
+    const toasts = [];
+    let renderCount = 0;
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources") {
+        return {
+          default_source_id: "gemini",
+          sources: [
+            { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…abcd", state: "ok", is_lan: false },
+          ],
+        };
+      }
+      if (url === "/api/ai/sources/custom" && method === "PUT") {
+        return { id: "custom", type: "openai_compat", name: "Máy chủ riêng / Proxy", base_url: body.base_url, model: body.model, has_key: true, key_hint: "…xyz9", state: "ok", is_lan: true };
+      }
+      if (url === "/api/ai/sources/gemini" && method === "PUT") {
+        return { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", has_key: false, key_hint: "", state: "" };
+      }
+      return { ok: true };
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: (m) => toasts.push(m),
+      uiConfirm: async () => true,
+      renderSettings: () => { renderCount++; },
+      S: {},
+    });
+    env.document.body.append(root);
+
+    const gemKeyIn = env.document.getElementById("ai-src-key-gemini");
+    assert.equal(gemKeyIn.type, "password");
+    assert.equal(gemKeyIn.value, "");
+    assert.ok(gemKeyIn.placeholder.includes("…abcd"));
+
+    const gemCard = env.document.getElementById("ai-src-gemini");
+    const eyeBtn = gemCard.querySelector(".ai-eye-btn");
+    assert.equal(eyeBtn.getAttribute("aria-label"), "Hiện hoặc ẩn khoá");
+    eyeBtn.click();
+    assert.equal(gemKeyIn.type, "text");
+    eyeBtn.click();
+    assert.equal(gemKeyIn.type, "password");
+
+    const extLink = gemCard.querySelector("a");
+    assert.equal(extLink.target, "_blank");
+    assert.equal(extLink.rel, "noopener noreferrer");
+
+    // Card không có key thì không hiện nút Xoá khoá
+    const customCard = env.document.getElementById("ai-src-custom");
+    assert.equal(customCard.querySelector(".ai-clear-key-btn"), null);
+    // Card có key thì hiện nút Xoá khoá
+    const gemClearBtn = gemCard.querySelector(".ai-clear-key-btn");
+    assert.ok(gemClearBtn);
+
+    // Nhập custom và bấm Lưu -> mở modal confirm .fwd-dlg
+    env.document.getElementById("ai-src-url-custom").value = "http://c2a:8080/v1";
+    env.document.getElementById("ai-src-model-custom").value = "glm-5.3";
+    env.document.getElementById("ai-src-key-custom").value = "sk-custom-secret-xyz9";
+    customCard.querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const dlg = env.document.querySelector(".fwd-dlg");
+    assert.ok(dlg, "Confirm dialog .fwd-dlg must open");
+    const confirmIn = env.document.getElementById("ai-confirm-input");
+    assert.equal(confirmIn.type, "password");
+    confirmIn.value = "my-app-pass";
+    dlg.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const putCustom = calls.find((c) => c.url === "/api/ai/sources/custom" && c.method === "PUT");
+    assert.ok(putCustom);
+    assert.equal(putCustom.body.base_url, "http://c2a:8080/v1");
+    assert.equal(putCustom.body.model, "glm-5.3");
+    assert.equal(putCustom.body.api_key, "sk-custom-secret-xyz9");
+    assert.equal(putCustom.body.confirm, "my-app-pass");
+    // Input key phải được xoá trắng sau khi lưu
+    assert.equal(env.document.getElementById("ai-src-key-custom").value, "");
+    assert.equal(renderCount, 1);
+
+    // Xoá khoá Gemini
+    gemClearBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    const dlg2 = env.document.querySelector(".fwd-dlg");
+    assert.ok(dlg2);
+    env.document.getElementById("ai-confirm-input").value = "my-app-pass";
+    dlg2.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const putClear = calls.find((c) => c.url === "/api/ai/sources/gemini" && c.method === "PUT");
+    assert.ok(putClear);
+    assert.equal(putClear.body.clear_key, true);
+    assert.equal(putClear.body.confirm, "my-app-pass");
+  });
+
+  it("hỗ trợ luồng need_ai_pin gọi POST /api/ai/pin, chế độ addon_supervisor và giữ agent_id khi API trả type:\"ha\"", async () => {
+    const env = createMockEnv();
+    const calls = [];
+    const toasts = [];
+    let savedHa = null;
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources") {
+        return {
+          addon_supervisor: true,
+          confirm_mode: "need_ai_pin",
+          sources: savedHa ? [savedHa] : [],
+        };
+      }
+      if (url === "/api/ai/pin" && method === "POST") {
+        return { ok: true };
+      }
+      if (url === "/api/ai/sources/home_assistant" && method === "PUT") {
+        savedHa = {
+          id: "home_assistant",
+          type: "ha",
+          name: "Home Assistant AI",
+          base_url: "http://supervisor/core",
+          model: "",
+          agent_id: body.agent_id,
+          has_key: true,
+          key_hint: "",
+          state: "ready",
+          is_default: true,
+          is_lan: true,
+          uses_supervisor: true,
+        };
+        return savedHa;
+      }
+      return { ok: true };
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: (m) => toasts.push(m),
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+
+    const haCard = env.document.getElementById("ai-src-home_assistant");
+    assert.ok(haCard.textContent.includes("Add-on dùng token Supervisor, không cần nhập khoá"));
+    assert.equal(env.document.getElementById("ai-src-url-home_assistant"), null);
+    assert.equal(env.document.getElementById("ai-src-key-home_assistant"), null);
+
+    const haAgentIn = env.document.getElementById("ai-src-agent-home_assistant");
+    haAgentIn.value = "conversation.home_assistant";
+    haCard.querySelector(".ai-save-btn").click();
+    assert.ok(toasts.some((t) => t.includes("conversation.home_assistant")));
+    assert.equal(calls.some((c) => c.method === "PUT"), false);
+
+    haAgentIn.value = "conversation.claude_ha";
+    haCard.querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const dlg = env.document.querySelector(".fwd-dlg");
+    assert.ok(dlg);
+    const pin1 = env.document.getElementById("ai-pin-1");
+    const pin2 = env.document.getElementById("ai-pin-2");
+    assert.ok(pin1 && pin2);
+    // PIN lệch không gọi /api/ai/pin
+    pin1.value = "123456";
+    pin2.value = "654321";
+    dlg.querySelector(".btn.primary").click();
+    assert.equal(calls.some((c) => c.url === "/api/ai/pin"), false);
+    assert.ok(dlg.querySelector(".report-err").textContent.length > 0);
+    // PIN khớp -> gọi POST /api/ai/pin rồi PUT
+    pin1.value = "123456";
+    pin2.value = "123456";
+    dlg.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const pinCall = calls.find((c) => c.url === "/api/ai/pin" && c.method === "POST");
+    assert.ok(pinCall);
+    assert.equal(pinCall.body.pin, "123456");
+
+    const haPut = calls.find((c) => c.url === "/api/ai/sources/home_assistant" && c.method === "PUT");
+    assert.ok(haPut);
+    assert.equal(haPut.body.agent_id, "conversation.claude_ha");
+    assert.equal(haPut.body.confirm, "123456");
+
+    // Tải lại trang với dữ liệu API Rust thật (type: "ha")
+    const env2 = createMockEnv();
+    const calls2 = [];
+    const api2 = async (url, method = "GET", body) => {
+      calls2.push({ url, method, body });
+      if (url === "/api/ai/sources") {
+        return {
+          default: "home_assistant",
+          default_source_id: "home_assistant",
+          addon_supervisor: true,
+          confirm_mode: "pin",
+          sources: [savedHa],
+        };
+      }
+      if (url === "/api/ai/test" && method === "POST") {
+        return { ok: true, step: "chat", latency_ms: 64, http_status: 200 };
+      }
+      if (url === "/api/ai/sources/home_assistant" && method === "PUT") {
+        savedHa = Object.assign({}, savedHa, { agent_id: body.agent_id });
+        return savedHa;
+      }
+      return { ok: true };
+    };
+
+    const root2 = await env2.RaloAiSettings.renderAiSettings({
+      h: env2.h,
+      svg: env2.svg,
+      put: env2.put,
+      section: env2.section,
+      api: api2,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env2.document.body.append(root2);
+
+    const topHaAgentIn = env2.document.getElementById("ai-ha-agent-input");
+    assert.ok(topHaAgentIn, "Reloaded HA default source must render #ai-ha-agent-input");
+    assert.equal(topHaAgentIn.value, "conversation.claude_ha");
+    assert.equal(env2.document.getElementById("ai-model-select"), null);
+    assert.equal(env2.document.getElementById("ai-model-input"), null);
+
+    topHaAgentIn.value = "conversation.gemini_ha";
+    topHaAgentIn.dispatchEvent({ type: "input" });
+    assert.equal(env2.document.getElementById("ai-src-agent-home_assistant").value, "conversation.gemini_ha");
+
+    env2.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const haTest = calls2.find((c) => c.url === "/api/ai/test" && c.method === "POST");
+    assert.ok(haTest);
+    assert.equal(haTest.body.agent_id, "conversation.gemini_ha");
+
+    env2.document.getElementById("ai-src-home_assistant").querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const dlgReload = env2.document.querySelector(".fwd-dlg");
+    assert.ok(dlgReload);
+    env2.document.getElementById("ai-confirm-input").value = "123456";
+    dlgReload.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const haPutReload = calls2.find((c) => c.url === "/api/ai/sources/home_assistant" && c.method === "PUT");
+    assert.ok(haPutReload);
+    assert.equal(haPutReload.body.agent_id, "conversation.gemini_ha");
+    assert.equal(haPutReload.body.confirm, "123456");
+  });
+
+  it("cập nhật ô URL từ resolved_base_url qua tải model/thử kết nối -> lưu -> gợi ý và không ghi đè khi người dùng đổi URL giữa chừng", async () => {
+    const env = createMockEnv();
+    const calls = [];
+    const upstreamUrls = [];
+    let savedCustom = null;
+    let resolveSlowTest = null;
+    let slowTestMode = false;
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources") {
+        return {
+          default_source_id: "gemini",
+          addon_supervisor: false,
+          sources: [
+            { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…ab12", state: "ok", is_lan: false },
+          ],
+        };
+      }
+      if (url === "/api/ai/models" && method === "POST") {
+        return { models: ["glm-5.3", "glm-5.0"], resolved_base_url: "http://c2a:8080/v1" };
+      }
+      if (url === "/api/ai/test" && method === "POST") {
+        if (slowTestMode) {
+          return new Promise((resolve) => {
+            resolveSlowTest = resolve;
+          });
+        }
+        return {
+          ok: true,
+          step: "chat",
+          latency_ms: 52,
+          http_status: 200,
+          models: ["glm-5.3"],
+          resolved_base_url: "http://c2a:8080/v1",
+        };
+      }
+      if (url === "/api/ai/sources/custom" && method === "PUT") {
+        savedCustom = {
+          id: "custom",
+          type: "openai",
+          name: "Máy chủ riêng / Proxy",
+          base_url: body.base_url,
+          model: body.model,
+          has_key: true,
+          key_hint: "…xyz9",
+          state: "ok",
+          is_lan: true,
+        };
+        return savedCustom;
+      }
+      if (url === "/api/ai/suggest" && method === "POST") {
+        const cleanBase = String((savedCustom && savedCustom.base_url) || "").replace(/\/+$/, "");
+        const endpoint = cleanBase + "/chat/completions";
+        upstreamUrls.push(endpoint);
+        return { text: "Gợi ý thử", endpoint };
+      }
+      return { ok: true };
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+
+    const platCards = root.querySelectorAll(".ai-plat-card");
+    const customPlatCard = platCards.find((c) => c.getAttribute("data-source-id") === "custom");
+    assert.ok(customPlatCard);
+    customPlatCard.click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const urlIn = env.document.getElementById("ai-src-url-custom");
+    const keyIn = env.document.getElementById("ai-src-key-custom");
+    const modelIn = env.document.getElementById("ai-src-model-custom");
+    urlIn.value = "http://c2a:8080";
+    keyIn.value = "sk-custom-test-key";
+    modelIn.value = "glm-5.3";
+    modelIn.dispatchEvent({ type: "input" });
+
+    // 1. Tải model trả resolved_base_url -> cập nhật ô URL
+    env.document.getElementById("ai-load-models-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(urlIn.value, "http://c2a:8080/v1");
+
+    // 2. Đặt lại URL thiếu /v1, bấm Kiểm tra kết nối AI -> cập nhật ô URL
+    urlIn.value = "http://c2a:8080";
+    env.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(urlIn.value, "http://c2a:8080/v1");
+
+    // 3. Lưu -> PUT gửi base_url đã chuẩn hoá có /v1
+    const customCard = env.document.getElementById("ai-src-custom");
+    customCard.querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const dlg = env.document.querySelector(".fwd-dlg");
+    assert.ok(dlg);
+    env.document.getElementById("ai-confirm-input").value = "pass-custom";
+    dlg.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const putCustom = calls.find((c) => c.url === "/api/ai/sources/custom" && c.method === "PUT");
+    assert.ok(putCustom);
+    assert.equal(putCustom.body.base_url, "http://c2a:8080/v1");
+    assert.equal(putCustom.body.model, "glm-5.3");
+
+    // 4. Gọi gợi ý từ cấu hình đã lưu -> đúng endpoint /v1/chat/completions
+    const suggestRes = await api("/api/ai/suggest", "POST", { cmd: "suggest_reply" });
+    assert.equal(suggestRes.endpoint, "http://c2a:8080/v1/chat/completions");
+    assert.deepEqual(upstreamUrls, ["http://c2a:8080/v1/chat/completions"]);
+
+    // 5. Probe chậm về trễ không ghi đè URL mới mà người dùng đã sửa
+    slowTestMode = true;
+    urlIn.value = "http://c2a:8080";
+    env.document.getElementById("ai-test-btn").click();
+    assert.equal(typeof resolveSlowTest, "function");
+    urlIn.value = "http://new-proxy:9090/v1";
+    resolveSlowTest({
+      ok: true,
+      step: "chat",
+      latency_ms: 120,
+      http_status: 200,
+      models: ["glm-5.3"],
+      resolved_base_url: "http://c2a:8080/v1",
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(urlIn.value, "http://new-proxy:9090/v1");
+  });
+
+  it("probe nguồn đã lưu với khoá ẩn (kể cả khi đổi model và khi resolved_base_url_persisted=true/false)", async () => {
+    const createBackend = ({ persistResolvedUrl }) => {
+      const saved = {
+        id: "custom",
+        type: "openai_compat",
+        name: "Máy chủ riêng / Proxy",
+        base_url: "http://c2a:8080",
+        model: "glm-5.0",
+        has_key: true,
+        key_hint: "…1234",
+        state: "ok",
+        is_lan: true,
+      };
+      const savedApiKey = "sk-hidden-1234";
+      const calls = [];
+      const toasts = [];
+
+      const resolveProbeAuth = (body) => {
+        const hasDraft = Boolean(
+          body && (
+            body.base_url !== undefined ||
+            body.api_key !== undefined ||
+            body.type !== undefined ||
+            body.agent_id !== undefined
+          )
+        );
+        if (!hasDraft) {
+          return { hasDraft: false, authHeader: "Bearer " + savedApiKey };
+        }
+        if (!body.confirm) {
+          return { hasDraft: true, confirmError: { error: "can_xac_nhan_lai", status: 403 } };
+        }
+        const key = body.api_key !== undefined
+          ? String(body.api_key)
+          : (body.base_url === saved.base_url ? savedApiKey : "");
+        return {
+          hasDraft: true,
+          authHeader: key ? ("Bearer " + key) : "",
+        };
+      };
+
+      const api = async (url, method = "GET", body) => {
+        calls.push({ url, method, body });
+        if (url === "/api/ai/sources" && method === "GET") {
+          return {
+            default_source_id: "custom",
+            addon_supervisor: false,
+            sources: [Object.assign({}, saved)],
+          };
+        }
+        if (url === "/api/ai/models" && method === "POST") {
+          const probe = resolveProbeAuth(body);
+          if (probe.confirmError) return probe.confirmError;
+          if (probe.authHeader !== "Bearer " + savedApiKey) {
+            return { error: "nguon_ai_loi", detail: "xac_thuc_that_bai" };
+          }
+          if (!probe.hasDraft) {
+            if (persistResolvedUrl) {
+              saved.base_url = "http://c2a:8080/v1";
+              return {
+                models: ["glm-5.3", "glm-5.0"],
+                resolved_base_url: "http://c2a:8080/v1",
+                resolved_base_url_persisted: true,
+              };
+            }
+            return {
+              models: ["glm-5.3"],
+              resolved_base_url: "http://c2a:8080/v1",
+              resolved_base_url_persisted: false,
+            };
+          }
+          return {
+            models: ["glm-5.3", "glm-5.0"],
+            resolved_base_url: "http://c2a:8080/v1",
+          };
+        }
+        if (url === "/api/ai/test" && method === "POST") {
+          const probe = resolveProbeAuth(body);
+          if (probe.confirmError) return probe.confirmError;
+          if (probe.authHeader !== "Bearer " + savedApiKey) {
+            return {
+              ok: false,
+              step: "auth",
+              error_code: "xac_thuc_that_bai",
+              http_status: 401,
+            };
+          }
+          return {
+            ok: true,
+            step: "chat",
+            latency_ms: 48,
+            http_status: 200,
+            models: ["glm-5.3", "glm-5.0"],
+            resolved_base_url: persistResolvedUrl ? "http://c2a:8080/v1" : undefined,
+            resolved_base_url_persisted: persistResolvedUrl ? true : undefined,
+          };
+        }
+        if (url === "/api/ai/sources/custom" && method === "PUT") {
+          if (!body || !body.confirm) {
+            return { error: "can_xac_nhan_lai", status: 403 };
+          }
+          if (!body.api_key && !body.clear_key && body.base_url !== saved.base_url) {
+            return { error: "doi_url_can_nhap_lai_khoa" };
+          }
+          saved.base_url = body.base_url;
+          saved.model = body.model;
+          return Object.assign({}, saved);
+        }
+        return { ok: true };
+      };
+
+      return { saved, calls, toasts, api };
+    };
+
+    // Nhánh chính: resolved_base_url_persisted: true
+    const env1 = createMockEnv();
+    const be1 = createBackend({ persistResolvedUrl: true });
+    const root1 = await env1.RaloAiSettings.renderAiSettings({
+      h: env1.h,
+      svg: env1.svg,
+      put: env1.put,
+      section: env1.section,
+      api: be1.api,
+      toast: (msg) => be1.toasts.push(msg),
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env1.document.body.append(root1);
+
+    // a) Render xong -> #ai-src-key-custom rỗng, placeholder chứa …1234
+    const keyIn1 = env1.document.getElementById("ai-src-key-custom");
+    const urlIn1 = env1.document.getElementById("ai-src-url-custom");
+    assert.equal(keyIn1.value, "");
+    assert.ok(keyIn1.placeholder.includes("…1234"));
+    assert.equal(urlIn1.value, "http://c2a:8080");
+
+    // b) Bấm #ai-load-models-btn -> POST /api/ai/models gửi { source_id: "custom" }, không mở confirm, URL thành http://c2a:8080/v1
+    env1.document.getElementById("ai-load-models-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const loadCall1 = be1.calls.find((c) => c.url === "/api/ai/models" && c.method === "POST");
+    assert.ok(loadCall1);
+    assert.deepEqual(JSON.parse(JSON.stringify(loadCall1.body)), { source_id: "custom" });
+    assert.equal(env1.document.querySelector(".fwd-dlg"), null);
+    assert.equal(urlIn1.value, "http://c2a:8080/v1");
+
+    // c) Bấm #ai-test-btn (chưa đổi model) -> POST /api/ai/test gửi { source_id: "custom" }, không mở confirm, thành công
+    env1.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const testCall1 = be1.calls.find((c) => c.url === "/api/ai/test" && c.method === "POST");
+    assert.ok(testCall1);
+    assert.deepEqual(JSON.parse(JSON.stringify(testCall1.body)), { source_id: "custom" });
+    assert.equal(env1.document.querySelector(".fwd-dlg"), null);
+    const testResEl1 = env1.document.getElementById("ai-test-result");
+    assert.equal(testResEl1.hidden, false);
+    assert.ok(testResEl1.textContent.includes("Kết nối thành công"));
+
+    // d) Chọn "glm-5.3" trong #ai-model-select (dispatch "change"), bấm #ai-test-btn -> gửi { source_id: "custom", model: "glm-5.3" }, không mở confirm, thành công
+    const modelSel1 = env1.document.getElementById("ai-model-select");
+    modelSel1.value = "glm-5.3";
+    modelSel1.dispatchEvent({ type: "change" });
+    env1.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const testCalls1 = be1.calls.filter((c) => c.url === "/api/ai/test" && c.method === "POST");
+    assert.equal(testCalls1.length, 2);
+    assert.deepEqual(JSON.parse(JSON.stringify(testCalls1[1].body)), { source_id: "custom", model: "glm-5.3" });
+    assert.equal(env1.document.querySelector(".fwd-dlg"), null);
+    assert.ok(testResEl1.textContent.includes("Kết nối thành công"));
+
+    // e) Bấm .ai-save-btn của #ai-src-custom mà không nhập lại khoá, điền mật khẩu xác nhận trong .fwd-dlg -> PUT thành công
+    env1.document.getElementById("ai-src-custom").querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const dlg1 = env1.document.querySelector(".fwd-dlg");
+    assert.ok(dlg1);
+    env1.document.getElementById("ai-confirm-input").value = "pass-secret";
+    dlg1.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const putCall1 = be1.calls.find((c) => c.url === "/api/ai/sources/custom" && c.method === "PUT");
+    assert.ok(putCall1);
+    assert.equal(putCall1.body.base_url, "http://c2a:8080/v1");
+    assert.equal(putCall1.body.model, "glm-5.3");
+    assert.equal(Object.prototype.hasOwnProperty.call(putCall1.body, "api_key"), false);
+    assert.equal(be1.saved.base_url, "http://c2a:8080/v1");
+    assert.equal(be1.saved.model, "glm-5.3");
+    assert.equal(be1.toasts.some((t) => String(t).includes("doi_url_can_nhap_lai_khoa")), false);
+
+    // f) Nhánh xung đột phiên bản (resolved_base_url_persisted: false)
+    const env2 = createMockEnv();
+    const be2 = createBackend({ persistResolvedUrl: false });
+    const root2 = await env2.RaloAiSettings.renderAiSettings({
+      h: env2.h,
+      svg: env2.svg,
+      put: env2.put,
+      section: env2.section,
+      api: be2.api,
+      toast: (msg) => be2.toasts.push(msg),
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env2.document.body.append(root2);
+
+    const urlIn2 = env2.document.getElementById("ai-src-url-custom");
+    assert.equal(urlIn2.value, "http://c2a:8080");
+
+    env2.document.getElementById("ai-load-models-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const loadCall2 = be2.calls.find((c) => c.url === "/api/ai/models" && c.method === "POST");
+    assert.ok(loadCall2);
+    assert.deepEqual(JSON.parse(JSON.stringify(loadCall2.body)), { source_id: "custom" });
+    assert.equal(urlIn2.value, "http://c2a:8080");
+    assert.equal(be2.saved.base_url, "http://c2a:8080");
+
+    env2.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const testCall2 = be2.calls.find((c) => c.url === "/api/ai/test" && c.method === "POST");
+    assert.ok(testCall2);
+    assert.deepEqual(JSON.parse(JSON.stringify(testCall2.body)), { source_id: "custom" });
+    assert.equal(env2.document.querySelector(".fwd-dlg"), null);
+    assert.ok(env2.document.getElementById("ai-test-result").textContent.includes("Kết nối thành công"));
+  });
+});
+
+describe("RaloAiSettings.openFeaturesMenu & closeFeaturesMenu", () => {
+  it("chỉ hiển thị mục thật của Ralo, huy hiệu chưa đọc thật, không số bịa/mục giả", () => {
+    const env = createMockEnv();
+    const calls = { setTab: [], openSettings: [], toast: [], closePop: 0 };
+    const anchor = env.h("button", { id: "btn-features", type: "button" }, "Chức năng");
+    env.document.body.append(anchor);
+
+    const ctx = {
+      h: env.h,
+      svg: env.svg,
+      toast: (m) => calls.toast.push(m),
+      closePop: () => { calls.closePop++; },
+      S: { tab: "chats", status: { version: "0.2.31", login: true, ws: { active: true, state: "connected" } } },
+      setTab: (t) => calls.setTab.push(t),
+      openSettings: (s) => calls.openSettings.push(s),
+      unreadTotal: () => 7,
+      hasCloudTab: () => false,
+    };
+
+    const menu = env.RaloAiSettings.openFeaturesMenu(ctx, anchor);
+    assert.ok(menu);
+    assert.equal(calls.closePop, 1);
+    assert.equal(menu.id, "features-menu");
+    assert.equal(menu.querySelector(".func-menu-hdr").textContent, "CHỨC NĂNG");
+
+    const txt = menu.textContent;
+    for (const fake of ["Dashboard", "CRM", "Bookmark", "Plugins", "Công việc", "Lịch", "Ghi chú", "Thông báo"]) {
+      assert.equal(txt.includes(fake), false, "Fake item must not appear: " + fake);
+    }
+    assert.equal(txt.includes("Cloud của tôi"), false);
+    assert.equal(menu.querySelector(".func-menu-badge").textContent, "7");
+    assert.equal(menu.querySelector(".func-menu-soon").textContent, "Sắp có");
+
+    // Bấm Tự động hoá -> toast, KHÔNG gọi setTab
+    const items = menu.querySelectorAll(".func-menu-item");
+    const autoBtn = items.find((b) => b.textContent.includes("Tự động hoá"));
+    assert.ok(autoBtn);
+    autoBtn.click();
+    assert.deepEqual(calls.toast, ["Tự động hoá sẽ có ở giai đoạn P2."]);
+    assert.deepEqual(calls.setTab, []);
+    assert.equal(env.document.getElementById("features-menu"), null);
+
+    // Mở lại với hasCloudTab=true và unread=0 -> có Cloud của tôi, không có badge số
+    ctx.hasCloudTab = () => true;
+    ctx.unreadTotal = () => 0;
+    const menu2 = env.RaloAiSettings.openFeaturesMenu(ctx, anchor);
+    assert.ok(menu2.textContent.includes("Cloud của tôi"));
+    assert.equal(menu2.querySelector(".func-menu-badge"), null);
+
+    // Bấm AI Assistant -> openSettings("ai")
+    const aiBtn = menu2.querySelectorAll(".func-menu-item").find((b) => b.textContent.includes("AI Assistant"));
+    aiBtn.click();
+    assert.deepEqual(calls.openSettings, ["ai"]);
+
+    // Mở lại và bấm Giới thiệu -> hiện modal thật với version "0.2.31"
+    const menu3 = env.RaloAiSettings.openFeaturesMenu(ctx, anchor);
+    const aboutBtn = menu3.querySelectorAll(".func-menu-item").find((b) => b.textContent.includes("Giới thiệu"));
+    aboutBtn.click();
+    const aboutDlg = env.document.getElementById("about-ralo-dlg");
+    assert.ok(aboutDlg);
+    assert.ok(aboutDlg.textContent.includes("0.2.31"));
+    assert.ok(aboutDlg.textContent.includes("Đã đăng nhập"));
+    aboutDlg.querySelector(".btn.primary").click();
+    assert.equal(env.document.getElementById("about-ralo-dlg"), null);
+  });
+
+  it("đóng toggle, Esc, click ngoài và không rò rỉ listener khi mở/đóng 25 lần", () => {
+    const env = createMockEnv();
+    const anchor = env.h("button", { id: "btn-features", type: "button" }, "Chức năng");
+    const outside = env.h("div", { id: "outside-area" }, "Ngoài");
+    env.document.body.append(anchor, outside);
+
+    const ctx = {
+      h: env.h,
+      svg: env.svg,
+      toast: () => {},
+      S: { tab: "chats" },
+      setTab: () => {},
+      openSettings: () => {},
+      unreadTotal: () => 0,
+      hasCloudTab: () => true,
+    };
+
+    const baseKey = env.document._listenerCount("keydown");
+    const baseClick = env.document._listenerCount("click");
+
+    for (let i = 0; i < 25; i++) {
+      env.RaloAiSettings.openFeaturesMenu(ctx, anchor);
+      assert.ok(env.document.getElementById("features-menu"));
+      if (i % 3 === 0) {
+        // Toggle
+        env.RaloAiSettings.openFeaturesMenu(ctx, anchor);
+      } else if (i % 3 === 1) {
+        // Esc
+        env.document.dispatchEvent({ type: "keydown", key: "Escape" });
+      } else {
+        // Click ngoài
+        env.document.dispatchEvent({ type: "click", target: outside });
+      }
+      assert.equal(env.document.getElementById("features-menu"), null);
+    }
+
+    assert.equal(env.document._listenerCount("keydown"), baseKey);
+    assert.equal(env.document._listenerCount("click"), baseClick);
+  });
+});

@@ -51,5 +51,7 @@ pub mod events;
 pub mod ingress;
 pub mod ha_ingress;
 pub mod webhooks;
+pub mod net_guard;
+pub mod ai;
 pub mod receive;
 pub mod calls;

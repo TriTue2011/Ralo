@@ -16,7 +16,7 @@ async function browserFixture() {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const json = (data, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(data)); };
-    const files = { "/": "static/zalo/index.html", "/ui/app.js": "static/zalo/app.js", "/ui/app.css": "static/zalo/app.css", "/ui/sse.js": "static/zalo/sse.js", "/ui/lowlat.js": "static/zalo/lowlat.js", "/ui/look.js": "static/zalo/look.js", "/ui/wallpaper.js": "static/zalo/wallpaper.js", "/ui/wallpaper-art.js": "static/zalo/wallpaper-art.js", "/ui/emoji.js": "static/zalo/emoji.js", "/ui/emoji-data.js": "static/zalo/emoji-data.js" };
+    const files = { "/": "static/zalo/index.html", "/ui/app.js": "static/zalo/app.js", "/ui/app.css": "static/zalo/app.css", "/ui/sse.js": "static/zalo/sse.js", "/ui/lowlat.js": "static/zalo/lowlat.js", "/ui/look.js": "static/zalo/look.js", "/ui/wallpaper.js": "static/zalo/wallpaper.js", "/ui/wallpaper-art.js": "static/zalo/wallpaper-art.js", "/ui/emoji.js": "static/zalo/emoji.js", "/ui/emoji-data.js": "static/zalo/emoji-data.js", "/ui/ai-settings.js": "static/zalo/ai-settings.js", "/ui/ai-chat.js": "static/zalo/ai-chat.js" };
     if (files[url.pathname]) {
       res.writeHead(200, { "Content-Type": url.pathname.endsWith(".js") ? "text/javascript" : url.pathname.endsWith(".css") ? "text/css" : "text/html" });
       res.end(fs.readFileSync(path.join(root, files[url.pathname]))); return;
