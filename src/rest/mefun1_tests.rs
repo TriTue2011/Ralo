@@ -775,3 +775,73 @@ async fn backup_auth_pin_vacuum_into_rotation_idor_and_traversal() {
     send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
     send(&app, "POST", "/api/zalo/logout", &cookie, r##"{"account":"two"}"##).await;
 }
+
+#[tokio::test]
+async fn accounts_load_uncached_profiles_with_each_accounts_session() {
+    use crate::{test_support::FakeZalo, zalo::{crypto, http::ZaloEndpoints}};
+    use std::sync::{Arc, Mutex};
+    const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    let root = Fixture::new();
+    let two_dir = seed_two_accounts(&root);
+    for dir in [&root.0, &two_dir] {
+        let path = dir.join("session.json");
+        let mut session: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        session["zpw_enk"] = json!(KEY);
+        session["device_id"] = session["uid"].clone();
+        write_private_atomic(&path, &serde_json::to_vec(&session).unwrap()).unwrap();
+    }
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let captured = calls.clone();
+    let fake = FakeZalo::spawn(Router::new().fallback(move |request: axum::extract::Request| {
+        let calls = captured.clone();
+        async move {
+            let data = if request.uri().path() == "/api/social/profile/me-v2" {
+                let cookie = request.headers()[header::COOKIE].to_str().unwrap();
+                let uid = if cookie.contains("fake-cookie-two") { "two" } else { "one" };
+                calls.lock().unwrap().push(uid.to_owned());
+                json!({"profile":{"displayName":format!("Tên {uid}"),"avatar":format!("https://example.invalid/{uid}.png")}})
+            } else { json!({}) };
+            axum::Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,
+                &json!({"error_code":0,"data":data})).unwrap()}))
+        }
+    })).await;
+    let app = super::router_with_endpoints(root.config(&[("ZALO_PC_WS", "0")]).unwrap(), ZaloEndpoints::loopback(fake.addr));
+    assert_eq!(send(&app, "GET", "/api/accounts", "", "").await.0, 401);
+    assert!(calls.lock().unwrap().is_empty());
+    let cookie = login_ok(&app).await;
+    let (code, _, data) = send(&app, "GET", "/api/accounts", &cookie, "").await;
+    assert_eq!(code, 200);
+    for uid in ["one", "two"] {
+        let row = data["accounts"].as_array().unwrap().iter().find(|r| r["uid"] == uid).unwrap();
+        assert_eq!(row["display_name"], format!("Tên {uid}"));
+        assert_eq!(row["avatar"], format!("https://example.invalid/{uid}.png"));
+    }
+    let first = calls.lock().unwrap().clone();
+    assert_eq!(first, vec!["one", "two"]);
+    assert_eq!(send(&app, "GET", "/api/accounts", &cookie, "").await.0, 200);
+    assert_eq!(*calls.lock().unwrap(), first);
+    assert_eq!(send(&app, "GET", "/api/accounts", &cookie, "").await.2["default"], "one");
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+    send(&app, "POST", "/api/zalo/logout", &cookie, r#"{"account":"two"}"#).await;
+}
+
+#[tokio::test]
+async fn export_missing_attachment_url_is_absolute_and_pins_secondary_account() {
+    let root = Fixture::new();
+    let two_dir = seed_two_accounts(&root);
+    let store = Store::open(&two_dir, "two").unwrap();
+    store.record("user", "peer", &json!({"id":"attachment-1","sender_id":"peer",
+        "kind":"file","file_name":"doc.pdf","time":1700000000.0})).unwrap();
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+    for format in ["html", "txt", "json"] {
+        let path = format!("https://ralo.example/api/thread/peer/export?account=two&format={format}");
+        let (code, _, bytes) = send_raw(&app, "GET", &path, &cookie, "").await;
+        assert_eq!(code, 200);
+        let body = String::from_utf8(bytes).unwrap();
+        assert!(body.contains("https://ralo.example/api/file/download?account=two"), "{body}");
+        assert!(!body.contains("account=one"));
+    }
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+    send(&app, "POST", "/api/zalo/logout", &cookie, r#"{"account":"two"}"#).await;
+}

@@ -1208,6 +1208,7 @@ describe("3. Giao diện xuất hội thoại (#3)", () => {
     );
     const parsed1 = new URL(u1, "http://127.0.0.1:8080");
     assert.equal(parsed1.pathname, "/api/thread/grp%2F100/export");
+    assert.equal(parsed1.searchParams.get("origin"), "http://127.0.0.1:8080");
     assert.equal(parsed1.searchParams.get("type"), "group");
     assert.equal(parsed1.searchParams.get("format"), "json");
     assert.equal(parsed1.searchParams.get("from"), "2026-12-01");

@@ -143,7 +143,28 @@ pub fn safe_export_href(raw: &str) -> Option<&str> {
     }
 }
 
-fn attachment_info(msg: &Value, kind: &str, thread_id: &str) -> Option<(String, String)> {
+// Referer/Origin phản ánh HTTPS ngoài reverse proxy; ingress_prefix đã được xác thực.
+fn download_base(headers: &HeaderMap, uri: &Uri, prefix: Option<&str>) -> Option<String> {
+    let requested_origin = super::receive::query(uri).get("origin").and_then(|raw| {
+        let url = reqwest::Url::parse(raw).ok()?;
+        (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+            && url.username().is_empty() && url.password().is_none()
+            && url.path() == "/" && url.query().is_none() && url.fragment().is_none())
+            .then(|| url.origin().ascii_serialization())
+    });
+    let origin = requested_origin.or_else(|| [header::ORIGIN, header::REFERER].iter().find_map(|key| {
+        let url = reqwest::Url::parse(headers.get(key)?.to_str().ok()?).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+    })).or_else(|| {
+        let host = uri.authority().map(|a| a.as_str())
+            .or_else(|| headers.get(header::HOST)?.to_str().ok())?;
+        let url = reqwest::Url::parse(&format!("{}://{host}", uri.scheme_str().unwrap_or("http"))).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+    })?;
+    Some(format!("{origin}{}", prefix.unwrap_or("")))
+}
+
+fn attachment_info(msg: &Value, kind: &str, thread_id: &str, base: Option<&str>, account: &str) -> Option<(String, String)> {
     let msg_kind = msg["kind"].as_str().unwrap_or("");
     let raw_url = [
         msg["file_url"].as_str(),
@@ -153,7 +174,8 @@ fn attachment_info(msg: &Value, kind: &str, thread_id: &str) -> Option<(String, 
     ]
     .into_iter()
     .flatten()
-    .find_map(safe_export_href)
+    .filter_map(safe_export_href)
+    .find(|url| !url.starts_with('/'))
     .map(str::to_owned);
 
     let file_name = msg["file_name"]
@@ -178,8 +200,10 @@ fn attachment_info(msg: &Value, kind: &str, thread_id: &str) -> Option<(String, 
             let tid_enc = percent_encoding::utf8_percent_encode(thread_id, percent_encoding::NON_ALPHANUMERIC);
             let kind_enc = percent_encoding::utf8_percent_encode(kind, percent_encoding::NON_ALPHANUMERIC);
             let mid_enc = percent_encoding::utf8_percent_encode(&msg_id, percent_encoding::NON_ALPHANUMERIC);
+            let base = base?;
+            let account_enc = percent_encoding::utf8_percent_encode(account, percent_encoding::NON_ALPHANUMERIC);
             let local_url = format!(
-                "/api/file/download?thread_id={tid_enc}&type={kind_enc}&thread_type={kind_enc}&msg_id={mid_enc}"
+                "{base}/api/file/download?account={account_enc}&thread_id={tid_enc}&type={kind_enc}&thread_type={kind_enc}&msg_id={mid_enc}"
             );
             if let Some(safe) = safe_export_href(&local_url) {
                 return Some((file_name, safe.to_owned()));
@@ -241,6 +265,8 @@ fn build_rows(
     account_name: &str,
     book: &crate::zalo::contacts::ContactBook,
     tz_offset_min: i32,
+    download_base: Option<&str>,
+    account: &str,
 ) -> Vec<ExportRow> {
     messages
         .iter()
@@ -268,7 +294,7 @@ fn build_rows(
                 .trim()
                 .to_owned();
             let reply_text = msg["reply_to"]["text"].as_str().unwrap_or("").trim().to_owned();
-            let attachment = attachment_info(msg, kind, thread_id);
+            let attachment = attachment_info(msg, kind, thread_id, download_base, account);
             ExportRow {
                 sender,
                 is_self,
@@ -558,6 +584,7 @@ pub(super) async fn export_thread(
     let thread_title = book.name(&kind, &id).unwrap_or_else(|| id.clone());
     let now = crate::auth::now();
     let exported_at_local = format_local_dmy_hms(now, tz_offset_min);
+    let download_base = download_base(&headers, &uri, app.ingress_prefix.as_deref());
     let rows = build_rows(
         &messages,
         &kind,
@@ -566,6 +593,8 @@ pub(super) async fn export_thread(
         &account_name,
         &book,
         tz_offset_min,
+        download_base.as_deref(),
+        &uid,
     );
 
     let disposition = content_disposition_attachment(&thread_title, &id, &format);
@@ -657,5 +686,45 @@ pub(super) async fn export_thread(
             let bytes = serde_json::to_vec_pretty(&payload).unwrap_or_else(|_| b"{}".to_vec());
             (resp_headers, bytes).into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_download_keeps_https_ingress_and_encodes_account_and_ids() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::REFERER, HeaderValue::from_static("https://ha.example:8123/panel"));
+        headers.insert(header::HOST, HeaderValue::from_static("internal:3000"));
+        let uri: Uri = "/api/thread/peer/export".parse().unwrap();
+        let base = download_base(&headers, &uri, Some("/api/hassio_ingress/abcdefgh")).unwrap();
+        let msg = json!({"id":"m &1","kind":"file","file_name":"doc.pdf"});
+        let (_, href) = attachment_info(&msg, "user", "peer/a", Some(&base), "two+2").unwrap();
+        let url = reqwest::Url::parse(&href).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("ha.example"));
+        assert_eq!(url.port(), Some(8123));
+        assert_eq!(url.path(), "/api/hassio_ingress/abcdefgh/api/file/download");
+        let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(params["account"], "two+2");
+        assert_eq!(params["thread_id"], "peer/a");
+        assert_eq!(params["msg_id"], "m &1");
+        let mut encrypted = msg.clone();
+        encrypted["e2ee"] = json!(true);
+        assert!(attachment_info(&encrypted, "user", "peer", Some(&base), "two").is_none());
+        assert!(attachment_info(&msg, "user", "peer", None, "two").is_none());
+        let no_referrer: Uri = "/api/thread/peer/export?origin=https%3A%2F%2Fralo.example".parse().unwrap();
+        assert_eq!(download_base(&HeaderMap::new(), &no_referrer, None).as_deref(), Some("https://ralo.example"));
+        for raw in ["javascript:alert(1)", "https://user:secret@evil.example", "https://evil.example/path"] {
+            let mut uri = reqwest::Url::parse("http://local/api/thread/peer/export").unwrap();
+            uri.query_pairs_mut().append_pair("origin", raw);
+            let uri: Uri = uri.as_str().parse().unwrap();
+            assert_eq!(download_base(&headers, &uri, None).as_deref(), Some("https://ha.example:8123"));
+        }
+        let remote = json!({"kind":"file","file_url":"https://cdn.example/doc.pdf"});
+        assert_eq!(attachment_info(&remote, "user", "peer", None, "two").unwrap().1,
+            "https://cdn.example/doc.pdf");
     }
 }

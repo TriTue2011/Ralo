@@ -34,9 +34,16 @@ pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
         (rows, default)
     };
     let mut out = Vec::with_capacity(rows.len());
-    for (uid, runtime, label, mut display_name, avatar) in rows {
+    for (uid, runtime, label, mut display_name, mut avatar) in rows {
         let (login, _, phone, client) = runtime.summary();
         let (unread, book_name) = if let Some(receive) = runtime.receive() {
+            if display_name.is_empty() || avatar.is_empty() {
+                super::svc::load_account_profile(&app, &receive).await;
+                let accounts = app.accounts.lock().unwrap();
+                let (name, image) = accounts.metadata.profile(&uid);
+                display_name = name.to_owned();
+                avatar = image.to_owned();
+            }
             let book_name = if display_name.is_empty() {
                 receive.contacts.book().name("user", &uid).unwrap_or_default()
             } else {

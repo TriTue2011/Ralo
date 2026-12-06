@@ -2129,29 +2129,6 @@ impl Ingress {
                         msg_id.clone(),
                         ts,
                     ));
-                } else if kind == "user"
-                    && stranger
-                    && msg["is_cloud"] != true
-                    && msg["is_oa"] != true
-                    && msg["is_bot"] != true
-                    && msg["call_record"].is_null()
-                    && msg["kind"].as_str() != Some("system")
-                {
-                    let title = if !sender_name.is_empty() {
-                        sender_name.clone()
-                    } else {
-                        "Tin nhắn từ người lạ".to_owned()
-                    };
-                    notifs.push((
-                        format!("stranger:{thread}"),
-                        "friend_request",
-                        title,
-                        preview,
-                        kind.clone(),
-                        thread.clone(),
-                        msg_id.clone(),
-                        ts,
-                    ));
                 }
                 if !notifs.is_empty() {
                     let store = self.store.clone();
@@ -2498,6 +2475,24 @@ mod tests {
         // Tin thường không bị đụng.
         let plain = json!({"id":"x","kind":"text","text":"xin chào","thread_type":"user","raw":{}});
         assert_eq!(heal(&plain, "fake-own"), plain);
+    }
+
+    #[tokio::test]
+    async fn ordinary_stranger_message_does_not_create_friend_request() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Ingress::new(store.clone(), Arc::new(EventHub::default()),
+            Webhooks::open(&root.0, &json!({})), "fake-own".into());
+        *ingress.friends.lock().unwrap() = Some(Default::default());
+        assert_eq!(ingress.contact_status("user", "unknown-peer"), "stranger");
+        assert_eq!(ingress.handle(json!({"msgs":[{"msgId":"stranger-normal",
+            "uidFrom":"unknown-peer","idTo":"fake-own","msgType":"webchat",
+            "content":"Xin chào","ts":1700000001000_i64}]})).await.unwrap(), 1);
+        assert_eq!(store.list_notifications(Some("friend_request"), false, 50).unwrap().0.len(), 0);
+        assert_eq!(ingress.handle(json!({"msgs":[{"msgId":"actual-request",
+            "uidFrom":"unknown-peer","idTo":"fake-own","msgType":"chat.friend.req",
+            "content":"Kết bạn nhé","ts":1700000002000_i64}]})).await.unwrap(), 1);
+        assert_eq!(store.list_notifications(Some("friend_request"), false, 50).unwrap().0.len(), 1);
     }
 
     /// Bản ghi cuộc gọi vẫn tới WebUI (sự kiện «message») nhưng KHÔNG đẩy sang HA qua webhook (nếu không trợ lý AI «trả lời» nó).

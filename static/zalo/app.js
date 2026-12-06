@@ -7005,6 +7005,7 @@ function buildExportUrl(row, opts) {
   if (!row || !row.id) return "";
   const o = opts || {};
   const qs = new URLSearchParams();
+  if (location.origin && /^https?:\/\//i.test(location.origin)) qs.set("origin", location.origin);
   qs.set("type", row.type === "group" ? "group" : "user");
   qs.set("format", o.format || "html");
   qs.set("tz_offset_min", String(-new Date().getTimezoneOffset()));
