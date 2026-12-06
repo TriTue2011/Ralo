@@ -77,6 +77,7 @@ const ICONS = {
   swap: '<path d="M7 7h11l-3-3M17 17H6l3 3"/>',
   chev_down: '<path d="m7 10 5 5 5-5"/>',
   flag: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" x2="4" y1="22" y2="15"/>',
+  keyboard: '<rect x="2.5" y="5.5" width="19" height="13" rx="2.2"/><path d="M6.5 9.5h1M10 9.5h1M13.5 9.5h1M17 9.5h.5M6.5 12.5h1M10 12.5h1M13.5 12.5h1M17 12.5h.5M8 15.5h8"/>',
 };
 function svg(name) {
   const s = document.createElementNS(NS, "svg");
@@ -246,7 +247,7 @@ const S = {
   feed: null, feedErr: "", feedLoading: false, feedFilter: "all", feedBlocked: new Set(),
   quickMsgs: null, quickMsgsUid: "", quickMsgsErr: "", qmIdx: 0,
   desktop: "", desktopDevs: null,
-  send2meId: "", unpinnedLocal: new Set(), syncingCloud: false,
+  send2meId: "", unpinnedLocal: new Set(), mutes: new Map(), syncingCloud: false,
   phoneLookup: emptyPhoneLookup(),
 };
 const isMacDesktop = () => S.desktop === "macos";
@@ -284,7 +285,7 @@ function isPinnedConv(c) {
 }
 const allRows = () => [...S.friends, ...S.groups];
 const rowOf = (type, id) => allRows().find((r) => r.type === type && r.id === String(id));
-const unreadTotal = () => Object.values(S.conv).reduce((n, c) => n + (c.unread || 0), 0);
+const unreadTotal = () => Object.values(S.conv).reduce((n, c) => n + ((typeof isConvMuted === "function" && isConvMuted(c.thread_type, c.thread_id)) ? 0 : (c.unread || 0)), 0);
 const NAME_PLACEHOLDERS = new Set(["", "Tôi", "Người lạ", "Người dùng Ralo", "Nhóm Ralo", "Thành viên nhóm"]);
 const isRealName = (v, id) => {
   const s = String(v == null ? "" : v).trim();
@@ -704,12 +705,13 @@ function patchListFootStatus() {
 }
 function convRowParts(c) {
   const row = convRow(c), unread = c.unread > 0, special = isSpecialRow(row), pinned = isPinnedConv(c);
+  const muted = typeof isConvMuted === "function" && isConvMuted(c.thread_type, c.thread_id);
   const name = convName(c), sub = convSubtitle(c, row), timeStr = fmtRel(c.last_ts);
   const cur = Boolean(S.cur && rowKey(S.cur) === rowKey(c));
   const isStranger = Boolean(row.stranger && !special);
   const nameSig = (pinned ? "1" : "0") + "|" + name;
   const subSig = (isStranger ? "1" : "0") + "|" + sub;
-  return { row, unread, pinned, name, sub, timeStr, cur, isStranger, nameSig, subSig };
+  return { row, unread, muted, pinned, name, sub, timeStr, cur, isStranger, nameSig, subSig };
 }
 function buildConvLi(c, p) {
   const li = h("li", { "data-conv-key": rowKey(c), "data-ts": String(c.last_ts || 0) });
@@ -717,9 +719,10 @@ function buildConvLi(c, p) {
   const nameEl = h("span", { class: "row-name", "data-sig": p.nameSig }, p.pinned ? h("span", { class: "pinmark", title: "Đã ghim", "aria-label": "Đã ghim" }, "📌 ") : null, p.name);
   const timeEl = h("span", { class: "row-time" }, p.timeStr);
   const subEl = h("div", { class: "row-sub", "data-sig": p.subSig }, p.isStranger ? h("span", { class: "pill warn", style: "margin-right:.375rem" }, "Người lạ") : null, p.sub);
-  const badgeEl = p.unread ? h("span", { class: "badge", "aria-label": c.unread + " tin chưa đọc" }, c.unread > 99 ? "99+" : c.unread) : null;
+  const badgeText = c.unread > 99 ? "99+" : c.unread;
+  const badgeEl = p.unread ? h("span", { class: "badge" + (p.muted ? " muted" : ""), "aria-label": c.unread + " tin chưa đọc" }, badgeText) : null;
   const btn = h("button", {
-    class: "row" + (p.unread ? " unread" : ""),
+    class: "row" + (p.unread ? " unread" : "") + (p.muted ? " muted" : ""),
     type: "button",
     "aria-current": p.cur ? "true" : null,
     onclick: () => openThread(li._row),
@@ -732,7 +735,10 @@ function patchConvLi(li, c, p) {
   if (li.dataset) li.dataset.ts = String(c.last_ts || 0);
   const btn = li.firstChild;
   if (!btn) return;
-  if (btn.classList && btn.classList.toggle) btn.classList.toggle("unread", p.unread);
+  if (btn.classList && btn.classList.toggle) {
+    btn.classList.toggle("unread", p.unread);
+    btn.classList.toggle("muted", !!p.muted);
+  }
   if (p.cur) btn.setAttribute("aria-current", "true");
   else btn.removeAttribute("aria-current");
   const avEl = btn.querySelector ? btn.querySelector(":scope > .av") : null;
@@ -756,8 +762,9 @@ function patchConvLi(li, c, p) {
     if (badgeEl) {
       if (badgeEl.textContent !== bText) badgeEl.textContent = bText;
       if (badgeEl.getAttribute("aria-label") !== bLabel) badgeEl.setAttribute("aria-label", bLabel);
+      if (badgeEl.classList && badgeEl.classList.toggle) badgeEl.classList.toggle("muted", !!p.muted);
     } else {
-      btn.append(h("span", { class: "badge", "aria-label": bLabel }, bText));
+      btn.append(h("span", { class: "badge" + (p.muted ? " muted" : ""), "aria-label": bLabel }, bText));
     }
   } else if (badgeEl) {
     removeDomNode(btn, badgeEl);
@@ -3096,12 +3103,14 @@ function openLightbox(items, startIndex) {
 
   _lbKeyHandler = (e) => {
     if (!_lbEl) return closeLightbox();
-    if (e.key === "Escape") { e.preventDefault(); closeLightbox(); }
-    else if (e.key === "ArrowLeft" && items.length > 1) { e.preventDefault(); step(-1); }
-    else if (e.key === "ArrowRight" && items.length > 1) { e.preventDefault(); step(1); }
-    else if (e.key === "+" || e.key === "=") { e.preventDefault(); setZoom(zoom + 0.25); }
-    else if (e.key === "-" || e.key === "_") { e.preventDefault(); setZoom(zoom - 0.25); }
-    else if (e.key === "0") { e.preventDefault(); setZoom(1); }
+    dispatchShortcut("lightbox", e, {
+      typing: false,
+      items,
+      step,
+      setZoom,
+      getZoom: () => zoom,
+      closeLightbox,
+    });
   };
   document.addEventListener("keydown", _lbKeyHandler);
 
@@ -6939,7 +6948,10 @@ const btnRow = (label, onclick, cls) => h("button", { class: "irow btnrow" + (cl
 function muteRow(row, d) {
   const e = muteEntry(d, row);
   return selRow("Thông báo", MUTE_CHOICES, e ? (e.duration === -1 ? -1 : e.duration) : 0, false,
-    (v) => infoAct(v ? "Đã tắt thông báo" : "Đã bật thông báo", () => svcOn(row, "set_mute", { duration: v })));
+    (v) => infoAct(v ? "Đã tắt thông báo" : "Đã bật thông báo", async () => {
+      await svcOn(row, "set_mute", { duration: v });
+      if (typeof setLocalMute === "function") setLocalMute(row, v);
+    }));
 }
 // Lấy dữ liệu và dựng hai phần: «top» (nút nhanh, nằm dưới tên) và «rest» (các mục bên dưới). Phần tử được giữ nguyên giữa các lần vẽ lại để thao tác dở (đang chọn) không bị dựng lại.
 function infoExtras(row) {
@@ -6960,6 +6972,14 @@ async function buildExtras(row, x) {
   const isAdmin = !!(rl && mine && (rl.owner === mine || rl.admins.includes(mine)));
   const hidden = JSON.stringify((hi && hi.threads) || []).includes(row.id);
   const muted = muteEntry(mu, row);
+  if (mu && typeof applyMuteData === "function" && typeof muteSig === "function") {
+    const prevMute = muteSig();
+    applyMuteData(mu);
+    if (muteSig() !== prevMute) {
+      if (typeof renderBadges === "function") renderBadges();
+      if (S.tab === "chats" && typeof renderList === "function") renderList();
+    }
+  }
   const quick = [];
   if (g) {
     quick.push(h("button", { class: "iact", type: "button", onclick: () => { S.infoSub = "gsettings"; S.infoSubKey = rowKey(row); S.xs = null; syncInfo(); } }, h("span", { class: "c" }, svg("cog")), "Cài đặt nhóm"));
@@ -7000,7 +7020,11 @@ async function buildExtras(row, x) {
     quick.push(grpAvatarBtn, grpAvatarInput);
   }
   else if (!cloud) quick.push(h("button", { class: "iact", type: "button", onclick: () => showProfile(row, x) }, h("span", { class: "c" }, svg("user")), "Xem trang cá nhân"));
-  quick.push(h("button", { class: "iact", type: "button", onclick: () => infoAct(muted ? "Đã bật thông báo" : "Đã tắt thông báo", () => svcOn(row, "set_mute", { duration: muted ? 0 : -1 })) }, h("span", { class: "c" }, svg("bell")), muted ? "Bật thông báo" : "Tắt thông báo"));
+  quick.push(h("button", { class: "iact", type: "button", onclick: () => infoAct(muted ? "Đã bật thông báo" : "Đã tắt thông báo", async () => {
+    const dur = muted ? 0 : -1;
+    await svcOn(row, "set_mute", { duration: dur });
+    if (typeof setLocalMute === "function") setLocalMute(row, dur);
+  }) }, h("span", { class: "c" }, svg("bell")), muted ? "Bật thông báo" : "Tắt thông báo"));
   if (!g && !special) quick.push(h("button", { class: "iact", type: "button", onclick: () => makeGroupWith(row) }, h("span", { class: "c" }, svg("userplus")), "Tạo nhóm"));
   if (cloud || oa) quick.push(h("button", { class: "iact", type: "button", onclick: () => syncCloudHistory(row) }, h("span", { class: "c" }, svg("refresh")), cloud ? "Đồng bộ Cloud" : "Đồng bộ lịch sử"));
   put(x.top, quick);
@@ -11499,7 +11523,7 @@ const SET_GROUPS = [
   ["Liên hệ", [["contacts", "Chặn, biệt danh, gợi ý", "user"]]],
   ["Tin nhắn", [["history", "Đồng bộ tin nhắn", "refresh"], ["data", "Dữ liệu và tự xóa", "db"]]],
   ["Cuộc gọi", [["calls", "Cuộc gọi và thiết bị", "phone"]]],
-  ["Giao diện", [["ui", "Giao diện", "grid"]]],
+  ["Giao diện", [["ui", "Giao diện", "grid"], ["shortcuts", "Phím tắt", "keyboard"]]],
   ["Kết nối", [["webhook", "Webhook", "share"], ["proxy", "Proxy", "globe"]]],
   ["Hỗ trợ", [["diag", "Chẩn đoán", "help"]]]];
 const SET_SECS = SET_GROUPS.flatMap(([, items]) => items.map(([id, label]) => [id, label]));
@@ -11559,7 +11583,7 @@ async function renderSettings(focusId) {
   const label = setGroupItemLabel(sec, (SET_SECS.find(([id]) => id === sec) || [])[1] || "Cài đặt");
   document.querySelector("#pane-settings .head-name").textContent = phone && open ? label : "Cài đặt";
   if (!open) return;                                         // điện thoại, chưa chọn mục: chỉ danh sách
-  const build = { accounts: setAccounts, account: setAccount, contacts: setContacts, privacy: setPrivacy, history: setHistory, data: setData, calls: setCalls, ui: setUi, webhook: setWebhook, proxy: setProxy, security: setSecurity, diag: setDiag }[sec];
+  const build = { accounts: setAccounts, account: setAccount, contacts: setContacts, privacy: setPrivacy, history: setHistory, data: setData, calls: setCalls, ui: setUi, shortcuts: setShortcuts, webhook: setWebhook, proxy: setProxy, security: setSecurity, diag: setDiag }[sec];
   let body; try { body = await build(); } catch (e) { body = h("p", { class: "notice bad" }, "Không tải được mục này: " + (e && e.message || e)); }
   if (box.firstChild === wrap && S.setSec === sec) bodyBox.append(body);        // người dùng đã bấm mục khác trong lúc chờ thì bỏ kết quả cũ
 }
@@ -11570,6 +11594,137 @@ S.pins = new Set();
 const pinKeys = (d) => new Set(((Array.isArray(d) ? d : d && d.conversations) || []).map(String).filter((x) => /^[ug]\d/.test(x)).map((x) => (x[0] === "g" ? "group|" : "user|") + x.slice(1)));
 let pinsAt = 0;
 async function loadPins(force) { if (!force && Date.now() - pinsAt < 30000) return S.pins; pinsAt = Date.now(); try { S.pins = pinKeys(await svcRead("get_pin_conversations")); } catch (e) { /* chưa đăng nhập / máy chủ cũ: không ghim */ } return S.pins; }
+let mutesAt = 0;
+let mutesInflight = null;
+function muteKeyOf(typeOrRow, id) {
+  if (typeOrRow && typeof typeOrRow === "object") {
+    const tt = rowTypeOf(typeOrRow) === "group" ? "group" : "user";
+    const tid = rowIdOf(typeOrRow);
+    return tid ? (tt + "|" + tid) : "";
+  }
+  const tid = String(id || "");
+  if (!tid) return "";
+  return (typeOrRow === "group" ? "group" : "user") + "|" + tid;
+}
+function muteExpiryMs(e, fetchedAtMs) {
+  if (!e || typeof e !== "object") return 0;
+  const dur = Number(e.duration);
+  if (dur === -1) return Infinity;
+  if (!Number.isFinite(dur) || dur <= 0) return 0;
+  const nowMs = Number.isFinite(fetchedAtMs) ? fetchedAtMs : Date.now();
+  const durMs = dur >= 1e7 ? dur : dur * 1000;
+  const hasSt = e.startTime !== undefined && e.startTime !== null && e.startTime !== "" && Number.isFinite(Number(e.startTime)) && Number(e.startTime) > 0;
+  const hasCt = e.currentTime !== undefined && e.currentTime !== null && e.currentTime !== "" && Number.isFinite(Number(e.currentTime)) && Number(e.currentTime) > 0;
+  const st = hasSt ? Number(e.startTime) : 0;
+  const ct = hasCt ? Number(e.currentTime) : 0;
+  if (hasSt && hasCt) {
+    const stMs = st > 1e12 ? st : st * 1000;
+    const ctMs = ct > 1e12 ? ct : ct * 1000;
+    const remMs = stMs + durMs - ctMs;
+    return remMs > 0 ? nowMs + remMs : 0;
+  }
+  if (hasSt) {
+    const stMs = st > 1e12 ? st : st * 1000;
+    return stMs + durMs;
+  }
+  return nowMs + durMs;
+}
+function muteSig(nowMs) {
+  const t = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const keys = [];
+  for (const [k, untilMs] of (S.mutes instanceof Map ? S.mutes.entries() : [])) {
+    if (untilMs === Infinity || untilMs > t) keys.push(k + "=" + (untilMs === Infinity ? "inf" : Math.floor(untilMs / 1000)));
+  }
+  keys.sort();
+  return keys.join(",");
+}
+function applyMuteData(d, fetchedAtMs) {
+  const nowMs = Number.isFinite(fetchedAtMs) ? fetchedAtMs : Date.now();
+  const next = new Map();
+  if (d && typeof d === "object") {
+    for (const [tt, list] of [["user", d.chatEntries], ["group", d.groupChatEntries]]) {
+      for (const e of Array.isArray(list) ? list : []) {
+        if (!e || e.id === undefined || e.id === null) continue;
+        const untilMs = muteExpiryMs(e, nowMs);
+        if (untilMs === Infinity || untilMs > nowMs) next.set(tt + "|" + String(e.id), untilMs);
+      }
+    }
+  }
+  S.mutes = next;
+  mutesAt = nowMs;
+  return S.mutes;
+}
+function isConvMuted(typeOrRow, idOrNow, maybeNow) {
+  const isObj = typeOrRow && typeof typeOrRow === "object";
+  const rawNow = isObj ? idOrNow : maybeNow;
+  const nowMs = Number.isFinite(rawNow) ? rawNow : Date.now();
+  const key = muteKeyOf(typeOrRow, isObj ? undefined : idOrNow);
+  if (!key || !(S.mutes instanceof Map)) return false;
+  const untilMs = S.mutes.get(key);
+  if (untilMs === undefined) return false;
+  if (untilMs === Infinity || untilMs > nowMs) return true;
+  S.mutes.delete(key);
+  return false;
+}
+function setLocalMute(typeOrRow, idOrDur, durOrNow, maybeNow) {
+  const isObj = typeOrRow && typeof typeOrRow === "object";
+  const key = muteKeyOf(typeOrRow, isObj ? undefined : idOrDur);
+  const dur = Number(isObj ? idOrDur : durOrNow);
+  const nowMs = Number(isObj ? durOrNow : maybeNow);
+  const t = Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (!key) return S.mutes;
+  if (!(S.mutes instanceof Map)) S.mutes = new Map();
+  if (dur === -1) S.mutes.set(key, Infinity);
+  else if (Number.isFinite(dur) && dur > 0) S.mutes.set(key, t + (dur >= 1e7 ? dur : dur * 1000));
+  else S.mutes.delete(key);
+  if (typeof renderBadges === "function") renderBadges();
+  if (S.tab === "chats" && typeof renderList === "function") renderList();
+  return S.mutes;
+}
+async function loadMutes(force) {
+  if (!force && mutesInflight) return mutesInflight;
+  const nowMs = Date.now();
+  if (!force && mutesAt > 0 && nowMs - mutesAt < 30000) return S.mutes;
+  const uid = S.uid;
+  const p = (async () => {
+    try {
+      const prevSig = muteSig();
+      const d = await svcRead("get_mute");
+      if (S.uid === uid && d && typeof d === "object") {
+        applyMuteData(d, Date.now());
+        if (muteSig() !== prevSig) {
+          if (typeof renderBadges === "function") renderBadges();
+          if (S.tab === "chats" && typeof renderList === "function") renderList();
+        }
+      }
+    } catch (e) { /* chưa đăng nhập / lỗi mạng: giữ bản đang có, không khóa TTL */ }
+    finally {
+      if (mutesInflight === p) mutesInflight = null;
+    }
+    return S.mutes;
+  })();
+  mutesInflight = p;
+  return p;
+}
+function isMentionOfMe(msg, type) {
+  if (!msg || typeof msg !== "object") return false;
+  const tt = type !== undefined ? type : (msg._tt || msg.thread_type);
+  if (tt && tt !== "group") return false;
+  const myUid = String(S.uid || (S.me && S.me.id) || "");
+  if (!myUid) return false;
+  const raw = msg.raw && typeof msg.raw === "object" ? msg.raw : null;
+  let list = null;
+  if (Array.isArray(msg.mentions) && msg.mentions.length > 0) list = msg.mentions;
+  else if (raw && Array.isArray(raw.mentions) && raw.mentions.length > 0) list = raw.mentions;
+  else if (raw && typeof raw.mentionInfo === "string" && raw.mentionInfo.trim()) {
+    try {
+      const parsed = JSON.parse(raw.mentionInfo);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch (e) { list = null; }
+  }
+  if (!Array.isArray(list) || !list.length) return false;
+  return list.some((m) => m && String(m.uid ?? m.userId ?? m.id ?? "") === myUid);
+}
 async function svcRead(action, body) {
   const r = await api("/api/svc/" + action, "POST", body || {});
   if (r.error) throw new Error(r.error + (r.detail ? ": " + r.detail : ""));
@@ -12497,8 +12652,126 @@ function lookControls() {
   const L = Look, cur = L.get(), row = (label, ctl) => h("div", { class: "field" }, h("label", {}, label), ctl);
   const pick = (key, label) => { const sel = h("select", { id: "look-" + key, "aria-label": label }, L.OPTS[key].map(([v, t]) => h("option", { value: v, selected: v === cur[key] }, t)));
     sel.addEventListener("change", () => L.set({ [key]: sel.value })); return row(label, sel); };
+
+  const preview = h("div", { class: "look-preview", id: "look-preview" },
+    h("div", { class: "msg in" },
+      h("div", { class: "mcol" },
+        h("div", { class: "who" }, "Bạn bè"),
+        h("div", { class: "bub" },
+          h("div", { class: "quote" },
+            h("div", { class: "qwho" }, "Bạn"),
+            h("div", { class: "qtxt" }, "Tin nhắn trích dẫn")
+          ),
+          "Chào ",
+          h("button", { type: "button", class: "mention" }, "@bạn"),
+          " xem ",
+          h("a", { href: "#look-preview", onclick: (e) => e.preventDefault() }, "ralo.app"),
+          h("span", { class: "bt" }, "10:25")
+        ),
+        h("div", { class: "rchips" },
+          h("button", { type: "button", class: "rpill mine" },
+            h("span", { class: "rx-e" }, "👍"),
+            h("b", { class: "rpill-n" }, "2")
+          ),
+          h("button", { type: "button", class: "rquick", "aria-label": "Thả cảm xúc" }, "+")
+        )
+      )
+    ),
+    h("div", { class: "msg out" },
+      h("div", { class: "mcol" },
+        h("div", { class: "bub" },
+          "Ô tin trong suốt nhìn rõ hình nền ",
+          h("button", { type: "button", class: "mention" }, "@nhóm"),
+          h("span", { class: "bt" }, "10:26")
+        )
+      )
+    )
+  );
+
+  const bstyleCur = cur.bubble_style || "solid";
+  const balphaCur = typeof cur.bubble_alpha === "number" ? cur.bubble_alpha : 55;
+  const alphaIn = h("input", { type: "range", id: "look-balpha", min: "0", max: "100", step: "1", value: String(balphaCur), "aria-label": "Độ đục ô tin kính mờ" });
+  alphaIn.value = String(balphaCur);
+  const alphaVal = h("span", { id: "look-balpha-val", class: "inote", style: "margin-left:.5rem" }, balphaCur + "%");
+  alphaIn.addEventListener("input", () => {
+    L.set({ bubble_alpha: Number(alphaIn.value) });
+    alphaVal.textContent = alphaIn.value + "%";
+  });
+  const alphaWrap = h("div", { class: "field", id: "look-balpha-wrap", hidden: bstyleCur !== "glass" },
+    h("label", { for: "look-balpha" }, "Độ đục kính mờ"),
+    h("div", {}, alphaIn, alphaVal)
+  );
+  const tsIn = h("input", { type: "checkbox", id: "look-tshadow", checked: Boolean(cur.text_shadow) });
+  tsIn.checked = Boolean(cur.text_shadow);
+  tsIn.addEventListener("change", () => L.set({ text_shadow: tsIn.checked }));
+  const bstyleBtns = [];
+  const bstyleSeg = h("div", { class: "seg", id: "look-bstyle", role: "group", "aria-label": "Kiểu ô tin nhắn" },
+    (L.OPTS.bubble_style || [["solid", "Đặc"], ["glass", "Kính mờ"], ["clear", "Trong suốt"]]).map(([id, label]) => {
+      const btn = h("button", {
+        type: "button",
+        "data-bstyle": id,
+        "aria-pressed": String(bstyleCur === id),
+        onclick: () => {
+          L.set({ bubble_style: id });
+          for (const b of bstyleBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-bstyle") === id));
+          alphaWrap.hidden = id !== "glass";
+          tsIn.checked = Boolean(L.get().text_shadow);
+        }
+      }, label);
+      bstyleBtns.push(btn);
+      return btn;
+    })
+  );
+
+  const COLOR_ROWS = [
+    ["c_text", "Chữ tin đến", "#141824"],
+    ["c_text_out", "Chữ tin của mình", "#141824"],
+    ["c_mention", "Thẻ @tag", "#ce422b"],
+    ["c_link", "Liên kết", "#2563eb"],
+    ["c_quote", "Trích dẫn", "#ce422b"],
+    ["c_meta", "Giờ & tên người gửi", "#5c667a"],
+    ["c_bubble_in", "Nền ô tin đến", "#ffffff"],
+    ["c_bubble_out", "Nền ô tin của mình", "#f8e3df"]
+  ];
+  const colorGrid = h("div", { class: "look-colors" },
+    COLOR_ROWS.map(([k, label, fallback]) => {
+      const activeHex = L.strictHex ? L.strictHex(cur[k]) : (cur[k] || "");
+      const inp = h("input", { type: "color", id: "look-" + k, value: activeHex || fallback });
+      inp.value = activeHex || fallback;
+      const valSpan = h("span", { class: "look-cval mono", id: "look-" + k + "-val" }, activeHex || "Theo chủ đề");
+      const resetBtn = h("button", { type: "button", class: "btn sm look-creset", id: "look-" + k + "-reset", disabled: !activeHex }, "Theo chủ đề");
+      resetBtn.disabled = !activeHex;
+      inp.addEventListener("input", () => {
+        const next = L.set({ [k]: inp.value });
+        valSpan.textContent = next[k] || "Theo chủ đề";
+        resetBtn.disabled = !next[k];
+      });
+      resetBtn.addEventListener("click", () => {
+        L.set({ [k]: "" });
+        valSpan.textContent = "Theo chủ đề";
+        inp.value = fallback;
+        resetBtn.disabled = true;
+      });
+      return h("div", { class: "look-crow" },
+        h("label", { for: "look-" + k }, label),
+        inp,
+        valSpan,
+        resetBtn
+      );
+    })
+  );
+
   const reset = h("button", { class: "btn sm", type: "button", id: "look-reset", onclick: () => { L.reset(); applyScale(); renderSettings(); } }, "Đặt lại giao diện");
-  return h("div", { class: "look" }, h("h4", { style: "margin:.75rem 0 .25rem" }, "Khung chat"),
+  return h("div", { class: "look" },
+    preview,
+    h("h4", { style: "margin:.75rem 0 .25rem" }, "Ô tin nhắn"),
+    row("Kiểu ô tin nhắn", bstyleSeg),
+    alphaWrap,
+    h("label", { style: "display:flex;gap:.5rem;align-items:center;margin:.25rem 0 .5rem" }, tsIn, "Bóng chữ dễ đọc (khuyên dùng khi trong suốt)"),
+    h("h4", { style: "margin:.75rem 0 .25rem" }, "Màu riêng"),
+    h("p", { class: "inote" }, "Tách biệt khỏi chủ đề — đổi chủ đề vẫn giữ các màu bạn đã chọn."),
+    colorGrid,
+    h("h4", { style: "margin:.75rem 0 .25rem" }, "Khung chat"),
     ...fontBlock("look-"), pick("lh", "Giãn dòng"), pick("bubble", "Kiểu bong bóng"), pick("bg", "Nền khung chat"),
     h("h4", { style: "margin:.75rem 0 .25rem" }, "Màu"), pick("accent", "Màu nhấn"),
     h("p", { class: "inote" }, "Kéo mép phải cột danh sách (hoặc mép trái bảng thông tin) để đổi độ rộng; nhấp đúp để về mặc định."), reset);
@@ -12518,7 +12791,27 @@ async function setUi() {
     // P3-5: tự khởi động cùng macOS — chỉ hiện trên app macOS; trạng thái là
     // lần yêu cầu cuối (localStorage), phía Rust không trả trạng thái plist về.
     isMacDesktop() ? h("label", { style: "display:flex;gap:.5rem;align-items:center;margin-bottom:.5rem" }, h("input", { type: "checkbox", id: "set-autostart", checked: autostartOn(), onchange: (e) => { try { localStorage.setItem("zalo-autostart", e.target.checked ? "1" : "0"); } catch (x) { /* bỏ qua */ } postMacIpc({ type: "set_autostart", enabled: e.target.checked }); } }), "Tự khởi động cùng macOS (mở Ralo khi đăng nhập)") : null,
-    h("label", { style: "display:flex;gap:.5rem;align-items:center" }, h("input", { type: "checkbox", checked: S.sound, onchange: (e) => { S.sound = e.target.checked; try { localStorage.setItem("zalo-sound", S.sound ? "1" : "0"); } catch (x) { /* bỏ qua */ } } }), "Phát tiếng báo khi có tin mới lúc tab đang ẩn và khi có cuộc gọi đến"));
+    h("label", { style: "display:flex;gap:.5rem;align-items:center;margin-bottom:.5rem" }, h("input", { type: "checkbox", checked: S.sound, onchange: (e) => { S.sound = e.target.checked; try { localStorage.setItem("zalo-sound", S.sound ? "1" : "0"); } catch (x) { /* bỏ qua */ } } }), "Phát tiếng báo khi có tin mới lúc tab đang ẩn và khi có cuộc gọi đến"),
+    (() => {
+      const qh = typeof getQuietHours === "function" ? getQuietHours() : { enabled: false, from: "22:00", to: "07:00" };
+      const enEl = h("input", { type: "checkbox", id: "set-quiet-enabled", checked: !!qh.enabled });
+      const fromEl = h("input", { type: "time", id: "set-quiet-from", value: qh.from, "aria-label": "Giờ yên tĩnh từ" });
+      const toEl = h("input", { type: "time", id: "set-quiet-to", value: qh.to, "aria-label": "Giờ yên tĩnh đến" });
+      enEl.addEventListener("change", () => setQuietHours({ enabled: enEl.checked }));
+      fromEl.addEventListener("change", () => {
+        const next = setQuietHours({ from: fromEl.value });
+        fromEl.value = next.from;
+      });
+      toEl.addEventListener("change", () => {
+        const next = setQuietHours({ to: toEl.value });
+        toEl.value = next.to;
+      });
+      return h("div", { class: "field quiet-hours" },
+        h("label", { style: "display:flex;gap:.5rem;align-items:center" }, enEl, "Giờ yên tĩnh (tắt thông báo & âm thanh, vẫn đếm số chưa đọc)"),
+        h("div", { class: "quiet-hours-row" },
+          h("span", {}, "Từ"), fromEl, h("span", {}, "đến"), toEl),
+        h("p", { class: "inote" }, "Hỗ trợ khung giờ qua nửa đêm (ví dụ 22:00 đến 07:00)."));
+    })());
 }
 async function setWebhook() {
   let wh = S.webhooks; try { const r = await api("/api/webhooks"); if (r && !r.error) { wh = r; S.webhooks = r; } } catch (e) { /* giữ */ }
@@ -12583,6 +12876,271 @@ async function setSecurity() {
       h("button", { class: "btn danger", type: "button", onclick: async () => { if (await uiConfirm("Đăng xuất Ralo? Phải quét lại QR để vào lại.")) { const r = await api("/api/zalo/logout", "POST"); if (r && r.error) return toast("Lỗi: " + r.error, 5000); S.qrClient = null; location.reload(); } } }, "Đăng xuất Ralo (xoá phiên QR)")));
 }
 
+// ---- Tìm nhanh hội thoại (Ctrl/Cmd+K) & Bảng phím tắt dùng chung --------------------------------------------------
+let _qsEl = null, _qsPrevFocus = null, _qsItems = [], _qsIdx = 0, _qsQuery = "";
+function isTypingElement(el) {
+  return Boolean(el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || "") || el.isContentEditable));
+}
+function isQuickSwitcherBlocked() {
+  const qr = $("qr");
+  if (qr && !qr.hidden) return true;
+  if ($("privacy-lock")) return true;
+  return false;
+}
+function quickSwitcherItems(rawQuery) {
+  const q = plain(String(rawQuery || "").trim());
+  const convs = Object.values(S.conv || {}).filter((c) => c.count !== 0 || isCloudRow(c));
+  convs.sort((a, b) => {
+    const pinDiff = isPinnedConv(b) - isPinnedConv(a);
+    if (pinDiff) return pinDiff;
+    const ra = convRow(a), rb = convRow(b);
+    const cloudPinDiff = (isCloudRow(rb) && isPinnedConv(b)) - (isCloudRow(a) && isPinnedConv(a));
+    if (cloudPinDiff) return cloudPinDiff;
+    return (b.last_ts || 0) - (a.last_ts || 0);
+  });
+  const have = new Set();
+  const out = [];
+  for (const c of convs) {
+    const row = convRow(c);
+    const key = rowKey(row);
+    have.add(key);
+    const name = convName(c);
+    const sub = convSubtitle(c, row) || (row.type === "group" ? "Nhóm" : specialKindLabel(row));
+    if (q && !matchesQuery(row, q, [name, c.last_text, sub].filter(Boolean).join(" "))) continue;
+    out.push({ id: row.id, type: row.type, key, name, sub, row, isConv: true });
+    if (out.length >= 30) return out;
+  }
+  const extra = allRows()
+    .map((r, idx) => ({ r, idx, rk: rankOfRow(r) }))
+    .filter(({ r }) => !have.has(rowKey(r)) && (!q || matchesQuery(r, q)))
+    .sort((a, b) => (a.rk - b.rk) || (a.idx - b.idx));
+  for (const { r } of extra) {
+    const name = displayName(r);
+    const sub = r.type === "group" ? "Nhóm" : (r.description || specialKindLabel(r) || ("Bạn bè · " + r.id));
+    out.push({ id: r.id, type: r.type, key: rowKey(r), name, sub, row: r, isConv: false });
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+function isBlockingModalOpen() {
+  if (isQuickSwitcherBlocked()) return true;
+  if ($("ui-modal-dlg") || $("report-dlg") || $("rx-sheet")) return true;
+  return false;
+}
+function renderQuickSwitcherList() {
+  const listEl = $("qs-list");
+  if (!listEl) return;
+  _qsItems = quickSwitcherItems(_qsQuery);
+  if (!_qsItems.length) {
+    _qsIdx = 0;
+    listEl.replaceChildren(h("p", { class: "inote qs-empty" }, "Không tìm thấy hội thoại nào."));
+    return;
+  }
+  if (_qsIdx < 0) _qsIdx = 0;
+  if (_qsIdx >= _qsItems.length) _qsIdx = _qsItems.length - 1;
+  let activeBtn = null;
+  listEl.replaceChildren(..._qsItems.map((it, idx) => {
+    const active = idx === _qsIdx;
+    const btn = h("button", {
+      type: "button",
+      class: "fwd-row qs-item" + (active ? " active" : ""),
+      role: "option",
+      "aria-selected": active ? "true" : "false",
+      onclick: () => { closeQuickSwitcher(false); openThread(it.row); },
+    },
+      avatar(it.row),
+      h("div", { class: "row-main" },
+        h("div", { class: "row-name" }, it.name),
+        it.sub ? h("div", { class: "row-sub" }, it.sub) : null));
+    if (active) activeBtn = btn;
+    return btn;
+  }));
+  if (activeBtn && typeof activeBtn.scrollIntoView === "function") activeBtn.scrollIntoView({ block: "nearest" });
+}
+function moveQuickSwitcher(delta) {
+  if (!_qsItems.length) return;
+  _qsIdx = (_qsIdx + delta + _qsItems.length) % _qsItems.length;
+  renderQuickSwitcherList();
+}
+function confirmQuickSwitcher() {
+  if (!_qsItems.length) return;
+  const pick = _qsItems[_qsIdx] || _qsItems[0];
+  if (!pick) return;
+  closeQuickSwitcher(false);
+  openThread(pick.row);
+}
+function closeQuickSwitcher(restoreFocus) {
+  const el = _qsEl || $("quick-switcher");
+  if (el && el.remove) el.remove();
+  _qsEl = null;
+  _qsItems = [];
+  _qsIdx = 0;
+  _qsQuery = "";
+  const prev = _qsPrevFocus;
+  _qsPrevFocus = null;
+  if (restoreFocus !== false && prev && typeof prev.focus === "function" && prev.isConnected !== false) {
+    prev.focus();
+  }
+}
+function openQuickSwitcher() {
+  if (isQuickSwitcherBlocked()) return false;
+  if (_qsEl && _qsEl.isConnected !== false) {
+    const inp = $("qs-input");
+    if (inp && inp.focus) inp.focus();
+    return true;
+  }
+  _qsPrevFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  _qsQuery = "";
+  _qsIdx = 0;
+  const inp = h("input", { id: "qs-input", type: "search", placeholder: "Tìm nhanh hội thoại hoặc bạn bè…", autocomplete: "off", "aria-label": "Tìm nhanh hội thoại" });
+  const listEl = h("div", { id: "qs-list", class: "fwd-list qs-list", role: "listbox", "aria-label": "Kết quả hội thoại" });
+  inp.addEventListener("input", () => {
+    _qsQuery = inp.value;
+    _qsIdx = 0;
+    renderQuickSwitcherList();
+  });
+  inp.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || "").toLowerCase() === "k") {
+      e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      closeQuickSwitcher(true);
+      return;
+    }
+    if (dispatchShortcut("quick-switcher", e, { typing: false }) && e.stopPropagation) {
+      e.stopPropagation();
+    }
+  });
+  const dlg = h("div", {
+    id: "quick-switcher",
+    class: "fwd-dlg qs-dlg",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-label": "Tìm nhanh hội thoại",
+    onclick: (e) => { if (e.target === dlg) closeQuickSwitcher(true); },
+  },
+    h("div", { class: "fwd-box qs-box" },
+      h("div", { class: "fwd-t" }, "Chuyển nhanh hội thoại"),
+      inp,
+      listEl,
+      h("div", { class: "qs-hint" }, "↑ ↓ chọn · Enter mở · Esc đóng")));
+  _qsEl = dlg;
+  document.body.append(dlg);
+  renderQuickSwitcherList();
+  if (inp.focus) inp.focus();
+  return true;
+}
+function toggleQuickSwitcher() {
+  if (_qsEl && _qsEl.isConnected !== false) { closeQuickSwitcher(true); return false; }
+  return openQuickSwitcher();
+}
+function handleGlobalEscape(e) {
+  if (S.cm.devMenu) { e.preventDefault(); S.cm.devMenu = ""; renderCallCard(); return true; }
+  if (S.vv && (isVideoFullscreen(S.vv) || S.vv.expanded)) { e.preventDefault(); exitVideoZoom(S.vv); return true; }
+  if (S.chatSvcOpen) { closeChatSvcPanel(); return true; }
+  if (S.composerSvcAction) { closeComposerSvcForm(); return true; }
+  if (S.chatSearch.open) { closeChatSearch(); return true; }
+  if (document.activeElement === $("q")) { $("q").value = ""; S.q = ""; renderList(); $("q").blur(); return true; }
+  return false;
+}
+const SHORTCUTS = [
+  { id: "quick_switcher", scope: "global", group: "Điều hướng", keys: ["Ctrl/Cmd", "K"], label: "Mở / đóng tìm nhanh hội thoại", key: "k", ctrlOrMeta: true, shift: false, allowInInput: true, run: (e) => { if (isQuickSwitcherBlocked()) return false; e.preventDefault(); toggleQuickSwitcher(); } },
+  { id: "focus_list_search", scope: "global", group: "Điều hướng", keys: ["/"], label: "Tìm nhanh trong danh sách bên trái", key: "/", ctrlOrMeta: false, shift: false, allowInInput: false, when: () => !isBlockingModalOpen() && LIST_TABS.has(S.tab), run: (e) => { e.preventDefault(); $("q").focus(); } },
+  { id: "open_shortcuts", scope: "global", group: "Điều hướng", keys: ["?"], label: "Mở bảng phím tắt", key: "?", ctrlOrMeta: false, allowInInput: false, when: () => !isBlockingModalOpen(), run: (e) => { e.preventDefault(); openSettings("shortcuts"); } },
+  { id: "global_escape", scope: "global", group: "Điều hướng", keys: ["Esc"], label: "Đóng hộp thoại, menu hoặc thu nhỏ khung video", key: "escape", ctrlOrMeta: false, shift: false, allowInInput: true, run: (e) => handleGlobalEscape(e) },
+  { id: "qs_down", scope: "quick-switcher", group: "Tìm nhanh hội thoại (Ctrl/Cmd+K)", keys: ["↓"], label: "Chọn hội thoại tiếp theo", key: "arrowdown", ctrlOrMeta: false, allowInInput: true, run: (e) => { e.preventDefault(); moveQuickSwitcher(1); } },
+  { id: "qs_up", scope: "quick-switcher", group: "Tìm nhanh hội thoại (Ctrl/Cmd+K)", keys: ["↑"], label: "Chọn hội thoại trước đó", key: "arrowup", ctrlOrMeta: false, allowInInput: true, run: (e) => { e.preventDefault(); moveQuickSwitcher(-1); } },
+  { id: "qs_enter", scope: "quick-switcher", group: "Tìm nhanh hội thoại (Ctrl/Cmd+K)", keys: ["Enter"], label: "Mở hội thoại đang chọn", key: "enter", ctrlOrMeta: false, allowInInput: true, run: (e) => { e.preventDefault(); confirmQuickSwitcher(); } },
+  { id: "qs_esc", scope: "quick-switcher", group: "Tìm nhanh hội thoại (Ctrl/Cmd+K)", keys: ["Esc"], label: "Đóng hộp tìm nhanh", key: "escape", ctrlOrMeta: false, allowInInput: true, run: (e) => { e.preventDefault(); closeQuickSwitcher(true); } },
+  { id: "open_chat_search", scope: "global", group: "Tìm tin nhắn trong hội thoại", keys: ["Ctrl/Cmd", "F"], label: "Mở thanh tìm tin nhắn trong hội thoại đang xem", key: "f", ctrlOrMeta: true, shift: false, allowInInput: true, when: () => S.tab === "chats" && !!S.cur, run: (e) => { e.preventDefault(); openChatSearch(); } },
+  { id: "cs_prev", scope: "chat-search", group: "Tìm tin nhắn trong hội thoại", keys: ["Enter"], label: "Nhảy tới kết quả cũ hơn", key: "enter", ctrlOrMeta: false, shift: false, allowInInput: true, run: (e) => { e.preventDefault(); stepChatSearch(-1); } },
+  { id: "cs_next", scope: "chat-search", group: "Tìm tin nhắn trong hội thoại", keys: ["Shift", "Enter"], label: "Nhảy tới kết quả mới hơn", key: "enter", ctrlOrMeta: false, shift: true, allowInInput: true, run: (e) => { e.preventDefault(); stepChatSearch(1); } },
+  { id: "cs_esc", scope: "chat-search", group: "Tìm tin nhắn trong hội thoại", keys: ["Esc"], label: "Đóng thanh tìm tin nhắn", key: "escape", ctrlOrMeta: false, allowInInput: true, run: (e) => { e.preventDefault(); closeChatSearch(); } },
+  { id: "fmt_bold", scope: "composer", group: "Soạn tin nhắn", keys: ["Ctrl/Cmd", "B"], label: "In đậm chữ đang chọn", key: "b", ctrlOrMeta: true, shift: false, allowInInput: true, run: (e) => { e.preventDefault(); applyComposerFormat("bold"); } },
+  { id: "fmt_italic", scope: "composer", group: "Soạn tin nhắn", keys: ["Ctrl/Cmd", "I"], label: "In nghiêng chữ đang chọn", key: "i", ctrlOrMeta: true, shift: false, allowInInput: true, run: (e) => { e.preventDefault(); applyComposerFormat("italic"); } },
+  { id: "fmt_underline", scope: "composer", group: "Soạn tin nhắn", keys: ["Ctrl/Cmd", "U"], label: "Gạch chân chữ đang chọn", key: "u", ctrlOrMeta: true, shift: false, allowInInput: true, run: (e) => { e.preventDefault(); applyComposerFormat("underline"); } },
+  { id: "send_msg", scope: "composer", group: "Soạn tin nhắn", keys: ["Enter"], label: "Gửi tin nhắn", key: "enter", ctrlOrMeta: false, shift: false, allowInInput: true, run: (e) => { e.preventDefault(); sendText(); } },
+  { id: "newline_msg", scope: "composer", group: "Soạn tin nhắn", keys: ["Shift", "Enter"], label: "Xuống dòng khi soạn tin", key: "enter", ctrlOrMeta: false, shift: true, allowInInput: true, run: () => false },
+  { id: "composer_slash", scope: "composer", group: "Soạn tin nhắn", keys: ["/"], label: "Gõ / ở đầu từ để mở gợi ý tin nhắn nhanh hoặc dịch vụ", key: "/", ctrlOrMeta: false, allowInInput: true, when: () => false },
+  { id: "lb_prev", scope: "lightbox", group: "Xem ảnh (Lightbox)", keys: ["←"], label: "Xem ảnh trước", key: "arrowleft", ctrlOrMeta: false, allowInInput: true, when: (ctx) => !!(ctx && ctx.items && ctx.items.length > 1), run: (e, ctx) => { e.preventDefault(); ctx.step(-1); } },
+  { id: "lb_next", scope: "lightbox", group: "Xem ảnh (Lightbox)", keys: ["→"], label: "Xem ảnh tiếp theo", key: "arrowright", ctrlOrMeta: false, allowInInput: true, when: (ctx) => !!(ctx && ctx.items && ctx.items.length > 1), run: (e, ctx) => { e.preventDefault(); ctx.step(1); } },
+  { id: "lb_zoom_in", scope: "lightbox", group: "Xem ảnh (Lightbox)", keys: ["+"], label: "Phóng to ảnh", key: ["+", "="], ctrlOrMeta: false, allowInInput: true, run: (e, ctx) => { e.preventDefault(); ctx.setZoom(ctx.getZoom() + 0.25); } },
+  { id: "lb_zoom_out", scope: "lightbox", group: "Xem ảnh (Lightbox)", keys: ["-"], label: "Thu nhỏ ảnh", key: ["-", "_"], ctrlOrMeta: false, allowInInput: true, run: (e, ctx) => { e.preventDefault(); ctx.setZoom(ctx.getZoom() - 0.25); } },
+  { id: "lb_zoom_reset", scope: "lightbox", group: "Xem ảnh (Lightbox)", keys: ["0"], label: "Khôi phục kích thước ảnh gốc", key: "0", ctrlOrMeta: false, allowInInput: true, run: (e, ctx) => { e.preventDefault(); ctx.setZoom(1); } },
+  { id: "lb_close", scope: "lightbox", group: "Xem ảnh (Lightbox)", keys: ["Esc"], label: "Đóng trình xem ảnh", key: "escape", ctrlOrMeta: false, allowInInput: true, run: (e, ctx) => { e.preventDefault(); ctx.closeLightbox(); } },
+];
+function matchShortcutEntry(entry, e, typing) {
+  if (!entry || !e) return false;
+  if (typing && !entry.allowInInput) return false;
+  if (e.altKey && !entry.altKey) return false;
+  if (entry.altKey && !e.altKey) return false;
+  const hasMod = Boolean(e.ctrlKey || e.metaKey);
+  if (entry.ctrlOrMeta === true && !hasMod) return false;
+  if (entry.ctrlOrMeta === false && hasMod) return false;
+  if (entry.shift === true && !e.shiftKey) return false;
+  if (entry.shift === false && e.shiftKey) return false;
+  const k = String(e.key || "").toLowerCase();
+  if (Array.isArray(entry.key)) {
+    if (!entry.key.some((x) => String(x).toLowerCase() === k)) return false;
+  } else if (entry.key !== undefined) {
+    if (String(entry.key).toLowerCase() !== k) return false;
+  }
+  return true;
+}
+function dispatchShortcut(arg1, arg2, arg3) {
+  let scope = "global", e = arg1, ctx = arg3;
+  if (typeof arg1 === "string") {
+    scope = arg1;
+    e = arg2;
+    ctx = arg3;
+  } else {
+    scope = typeof arg2 === "string" ? arg2 : "global";
+  }
+  if (!e) return false;
+  const typing = ctx && typeof ctx.typing === "boolean" ? ctx.typing : isTypingElement(document.activeElement);
+  for (const entry of SHORTCUTS) {
+    if ((entry.scope || "global") !== scope) continue;
+    if (!matchShortcutEntry(entry, e, typing)) continue;
+    if (typeof entry.when === "function" && !entry.when(ctx)) continue;
+    let handler = null;
+    if (typeof entry.run === "function") handler = entry.run;
+    else if (typeof entry.action === "function") handler = entry.action;
+    if (!handler) continue;
+    const res = handler(e, ctx);
+    if (res !== false) return true;
+  }
+  return false;
+}
+function renderShortcutKeys(keys) {
+  const arr = Array.isArray(keys) ? keys : [String(keys || "")];
+  const nodes = [];
+  arr.forEach((k, i) => {
+    if (i > 0) nodes.push(h("span", { class: "sc-plus" }, "+"));
+    nodes.push(h("kbd", { class: "sc-kbd" }, String(k)));
+  });
+  return h("span", { class: "sc-keys" }, ...nodes);
+}
+async function setShortcuts() {
+  const groups = new Map();
+  for (const item of SHORTCUTS) {
+    if (!item) continue;
+    const g = item.group || "Khác";
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(item);
+  }
+  const blocks = [...groups.entries()].map(([title, items]) =>
+    h("div", { class: "sc-group" },
+      h("h4", { class: "sc-group-t" }, title),
+      h("div", { class: "sc-list" },
+        items.map((it) =>
+          h("div", { class: "sc-row" },
+            h("span", { class: "sc-desc" }, it.label || it.desc || it.title || it.id || ""),
+            renderShortcutKeys(it.keys || (it.key ? [it.key] : [])))))));
+  return section("set-shortcuts", "Phím tắt",
+    h("p", { class: "inote", style: "margin:0 0 .75rem" }, "Trên macOS dùng phím Cmd thay cho Ctrl. Bấm ? ngoài ô nhập để mở nhanh bảng này."),
+    ...blocks);
+}
+
 // ---- tin mới tức thì (SSE) -----------------------------------------------------------------------------------------------------------
 let beepCtx = null;
 // Chỉ tạo/resume AudioContext SAU thao tác đầu tiên của người dùng (Chrome policy): đặt cờ sau click/keydown đầu tiên, beep() chỉ hoạt động khi đã có cử chỉ.
@@ -12594,6 +13152,50 @@ document.addEventListener("keydown", _markGesture, { once: true, capture: true }
 // P3-5: trên app macOS, thông báo đi qua UNUserNotificationCenter (native)
 // nên chỉ cần cờ người dùng đã bật; quyền hệ thống do phía Rust xin (IPC
 // request_notification_permission). Trên trình duyệt vẫn cần quyền Notification.
+const QUIET_HOURS_KEY = "zalo-quiet-hours";
+const DEFAULT_QUIET_HOURS = { enabled: false, from: "22:00", to: "07:00" };
+function parseHmMinutes(str) {
+  if (typeof str !== "string") return null;
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(str.trim());
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+function normalizeQuietHours(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const enabled = typeof src.enabled === "boolean" ? src.enabled : false;
+  const from = parseHmMinutes(src.from) !== null ? String(src.from).trim() : DEFAULT_QUIET_HOURS.from;
+  const to = parseHmMinutes(src.to) !== null ? String(src.to).trim() : DEFAULT_QUIET_HOURS.to;
+  return { enabled, from, to };
+}
+function getQuietHours() {
+  try {
+    const raw = localStorage.getItem(QUIET_HOURS_KEY);
+    if (!raw) return { ...DEFAULT_QUIET_HOURS };
+    return normalizeQuietHours(JSON.parse(raw));
+  } catch (e) {
+    return { ...DEFAULT_QUIET_HOURS };
+  }
+}
+function setQuietHours(patch) {
+  const cur = getQuietHours();
+  const src = patch && typeof patch === "object" ? patch : {};
+  const next = normalizeQuietHours({
+    enabled: typeof src.enabled === "boolean" ? src.enabled : cur.enabled,
+    from: parseHmMinutes(src.from) !== null ? String(src.from).trim() : cur.from,
+    to: parseHmMinutes(src.to) !== null ? String(src.to).trim() : cur.to,
+  });
+  try { localStorage.setItem(QUIET_HOURS_KEY, JSON.stringify(next)); } catch (e) { /* riêng tư */ }
+  return next;
+}
+function isQuietHoursActive(nowDate, cfg) {
+  const q = cfg && typeof cfg === "object" ? normalizeQuietHours(cfg) : getQuietHours();
+  if (!q.enabled) return false;
+  const fromMin = parseHmMinutes(q.from);
+  const toMin = parseHmMinutes(q.to);
+  if (fromMin === null || toMin === null || fromMin === toMin) return false;
+  const d = nowDate instanceof Date ? nowDate : new Date();
+  const curMin = d.getHours() * 60 + d.getMinutes();
+  return fromMin < toMin ? (curMin >= fromMin && curMin < toMin) : (curMin >= fromMin || curMin < toMin);
+}
 const notifyOn = () => { try { if (isMacDesktop()) return localStorage.getItem("zalo-notify") === "1"; return localStorage.getItem("zalo-notify") === "1" && "Notification" in window && Notification.permission === "granted"; } catch (e) { return false; } };
 // P3-5: trạng thái tự khởi động macOS đã yêu cầu lần cuối (lưu localStorage;
 // phía Rust không trả trạng thái plist về trong phiên bản này).
@@ -12623,6 +13225,8 @@ async function setNotifyPref(on) {
 }
 function notifyIncoming(c, msg, type, id) {          // chỉ khi tab đang ẩn: tab đang xem thì đã thấy tin
   if (!document.hidden || !notifyOn()) return;
+  if (typeof isQuietHoursActive === "function" && isQuietHoursActive()) return;
+  if (typeof isConvMuted === "function" && isConvMuted(type, id) && !(typeof isMentionOfMe === "function" && isMentionOfMe(msg, type))) return;
   // P3-5: app macOS — gửi qua IPC để Rust hiện thông báo hệ thống
   // (UNUserNotificationCenter) thay vì Notification của trình duyệt.
   // typeof-guard: một số test eval notifyIncoming tách rời khỏi app.js.
@@ -12638,8 +13242,10 @@ function sendTyping() {                              // nhịp 4 giây, chỉ kh
   typingAt = Date.now();
   api("/api/svc/send_typing_event", "POST", { thread_id: String(S.cur.id), type: S.cur.type }).catch(() => {});
 }
-function beep() {
+function beep(opts) {
   if (!S.sound) return;
+  if (typeof isQuietHoursActive === "function" && isQuietHoursActive()) return;
+  if (opts && opts.type && opts.id && typeof isConvMuted === "function" && isConvMuted(opts.type, opts.id) && !(typeof isMentionOfMe === "function" && isMentionOfMe(opts.msg, opts.type))) return;
   // Chỉ dùng AudioContext sau khi người dùng đã thao tác (tránh lỗi "AudioContext not allowed to start").
   if (!_userGestured) return;   // chuông trước gesture đầu tiên: bỏ qua (thông báo hình đã thay thế)
   try { beepCtx = beepCtx || new (window.AudioContext || window.webkitAudioContext)(); if (beepCtx.state === "suspended") beepCtx.resume().catch(() => {}); const o = beepCtx.createOscillator(), g = beepCtx.createGain(); o.connect(g); g.connect(beepCtx.destination); o.frequency.value = 880; g.gain.value = 0.04; o.start(); o.stop(beepCtx.currentTime + 0.12); } catch (e) { /* không có âm thanh */ }
@@ -12655,7 +13261,7 @@ function onMessageEvent(ev) {
   const isSpecial = isSpecialRow(c) || isSpecialRow(convRow(c)) || isSpecialRow(msg);
   if (isSpecial) c.stranger = false;
   if (!m._out) notifyIncoming(c, msg, type, id);
-  if (!m._out && document.hidden) beep();
+  if (!m._out && document.hidden) beep({ type, id, msg });
   if (isCurThread) {
     const cur = S.cur;
     const box = $("msgs");
@@ -12921,6 +13527,16 @@ async function loadConversations() {
     const nextPinsSig = [...(S.pins || [])].sort().join(",");
     if (nextPinsSig !== prevPinsSig && S.tab === "chats") renderList();
   });
+  const prevMutesSig = typeof muteSig === "function" ? muteSig() : "";
+  if (typeof loadMutes === "function") {
+    loadMutes().then(() => {
+      const nextMutesSig = typeof muteSig === "function" ? muteSig() : "";
+      if (nextMutesSig !== prevMutesSig) {
+        if (typeof renderBadges === "function") renderBadges();
+        if (S.tab === "chats") renderList();
+      }
+    });
+  }
   let d; try { d = await api("/api/conversations"); } catch (e) { return; }
   if (d.error) return;
   if (d.send2me_id) S.send2meId = String(d.send2me_id);
@@ -13054,14 +13670,14 @@ async function boot() {
   S.status = st;
   syncSessionUi(st);
   const uid = String(st.uid || "");
-  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; S.phoneLookup = emptyPhoneLookup(); if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
+  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; S.mutes = new Map(); mutesAt = 0; mutesInflight = null; S.phoneLookup = emptyPhoneLookup(); if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
   S.uid = uid; if (st.send2me_id) S.send2meId = String(st.send2me_id); $("me-btn").replaceChildren(avatar(S.me));
   if (!st.login) return startQr();
   $("qr").hidden = true;
   syncAppearance();
   loadWallpapers();
   loadMyProfile();
-  await Promise.all([loadContacts(false), loadCalls(), loadConversations()]);
+  await Promise.all([loadContacts(false), loadCalls(), loadConversations(), typeof loadMutes === "function" ? loadMutes(true) : Promise.resolve()]);
   const m = /^#\/(user|group)\/(.+)$/.exec(location.hash);
   if (m) { const id = decodeURIComponent(m[2]), r = rowOf(m[1], id) || (S.conv[m[1] + "|" + id] ? convRow(S.conv[m[1] + "|" + id]) : null); if (r) openThread(r); }
   if (S.status && S.status.login && (!sseRecovery || sseUid !== S.uid)) {
@@ -13165,8 +13781,10 @@ if ($("btn-chat-search")) $("btn-chat-search").addEventListener("click", () => {
 if ($("chat-search-in")) {
   $("chat-search-in").addEventListener("input", (e) => { S.chatSearch.q = e.target.value; runChatSearch(); });
   $("chat-search-in").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); stepChatSearch(e.shiftKey ? 1 : -1); }
-    else if (e.key === "Escape") { e.preventDefault(); closeChatSearch(); }
+    if (e.isComposing || e.keyCode === 229) return;
+    if (dispatchShortcut("chat-search", e, { typing: true }) && e.stopPropagation) {
+      e.stopPropagation();
+    }
   });
 }
 if ($("chat-search-prev")) $("chat-search-prev").addEventListener("click", () => stepChatSearch(-1));
@@ -13246,13 +13864,7 @@ $("msg-in").addEventListener("keydown", (e) => {
     }
   }
   if (typeof handleMentionKeydown === "function" && handleMentionKeydown(e, $("msg-in"))) return;
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
-    const key = (e.key || "").toLowerCase();
-    if (key === "b") { e.preventDefault(); applyComposerFormat("bold"); return; }
-    if (key === "i") { e.preventDefault(); applyComposerFormat("italic"); return; }
-    if (key === "u") { e.preventDefault(); applyComposerFormat("underline"); return; }
-  }
-  if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); sendText(); }
+  dispatchShortcut("composer", e, { typing: true });
 });
 $("msg-in").addEventListener("paste", (e) => {
   const cd = e.clipboardData;
@@ -13284,27 +13896,96 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") { e.preventDefault(); closeQuickMsgModal(); }
     return;
   }
-  const ae = document.activeElement;
-  const typing = ae && (/INPUT|TEXTAREA|SELECT/.test(ae.tagName || "") || ae.isContentEditable);
-  if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); $("q").focus(); }
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || "").toLowerCase() === "f" && S.tab === "chats" && S.cur) {
-    e.preventDefault();
-    openChatSearch();
+  if (_qsEl && _qsEl.isConnected !== false) {
+    if (isQuickSwitcherBlocked()) { closeQuickSwitcher(false); return; }
+    if (e.isComposing || e.keyCode === 229) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || "").toLowerCase() === "k") {
+      e.preventDefault();
+      closeQuickSwitcher(true);
+      return;
+    }
+    dispatchShortcut("quick-switcher", e, { typing: false });
     return;
   }
-  if (e.key === "Escape") {
-    if (S.cm.devMenu) { e.preventDefault(); S.cm.devMenu = ""; renderCallCard(); return; }
-    if (S.vv && (isVideoFullscreen(S.vv) || S.vv.expanded)) { e.preventDefault(); exitVideoZoom(S.vv); return; }
-    if (S.chatSvcOpen) { closeChatSvcPanel(); return; }
-    if (S.composerSvcAction) { closeComposerSvcForm(); return; }
-    if (S.chatSearch.open) { closeChatSearch(); return; }
-    if (ae === $("q")) { $("q").value = ""; S.q = ""; renderList(); $("q").blur(); }
-  }
+  const typing = isTypingElement(document.activeElement);
+  dispatchShortcut("global", e, { typing });
 });
+const GLOBAL_ERR_COOLDOWN_MS = 10000;
+const GLOBAL_ERR_LOG_WINDOW_MS = 10000;
+const GLOBAL_ERR_MAX_LOGS = 5;
+const _globalErrState = { bannerShownAt: null, dismissedAt: null, logWindowStart: null, logCount: 0 };
+function isIgnorableGlobalError(_kind, evOrErr) {
+  if (evOrErr && evOrErr.target && evOrErr.target !== window && evOrErr.target.tagName) return true;
+  const rawMsg = typeof evOrErr === "string" ? evOrErr
+    : String((evOrErr && (evOrErr.message || (evOrErr.error && evOrErr.error.message) || (evOrErr.reason && evOrErr.reason.message) || evOrErr.reason)) || "");
+  if (/ResizeObserver loop/i.test(rawMsg)) return true;
+  return false;
+}
+function ensureGlobalErrorBanner() {
+  let bar = $("global-err-bar");
+  if (!bar) {
+    bar = h("div", { id: "global-err-bar", class: "err-banner", role: "alert", "aria-live": "polite", hidden: true },
+      h("span", { class: "err-banner-txt" }, "Có lỗi giao diện"),
+      h("button", { type: "button", class: "btn sm primary", onclick: () => reloadApp() }, "Tải lại"),
+      h("button", { type: "button", class: "icon-btn err-banner-close", "aria-label": "Đóng thông báo lỗi", title: "Đóng", onclick: () => hideGlobalErrorBanner() }, "×"));
+    if (document.body) document.body.append(bar);
+  }
+  return bar;
+}
+function hideGlobalErrorBanner(nowMs) {
+  const t = Number.isFinite(nowMs) ? nowMs : Date.now();
+  _globalErrState.dismissedAt = t;
+  const bar = $("global-err-bar");
+  if (bar) bar.hidden = true;
+}
+function resetGlobalErrorState() {
+  _globalErrState.bannerShownAt = null;
+  _globalErrState.dismissedAt = null;
+  _globalErrState.logWindowStart = null;
+  _globalErrState.logCount = 0;
+  const bar = $("global-err-bar");
+  if (bar) bar.hidden = true;
+}
+function reportGlobalUiError(kindOrErr, errOrNow, maybeNow) {
+  const hasKind = typeof kindOrErr === "string";
+  const kind = hasKind ? kindOrErr : "error";
+  const err = hasKind ? errOrNow : kindOrErr;
+  const nowArg = hasKind ? maybeNow : errOrNow;
+  const t = Number.isFinite(nowArg) ? nowArg : Date.now();
+  if (isIgnorableGlobalError(kind, err)) return false;
+  if (_globalErrState.logWindowStart === null || t - _globalErrState.logWindowStart >= GLOBAL_ERR_LOG_WINDOW_MS) {
+    _globalErrState.logWindowStart = t;
+    _globalErrState.logCount = 0;
+  }
+  if (_globalErrState.logCount < GLOBAL_ERR_MAX_LOGS) {
+    _globalErrState.logCount++;
+    try { console.error("[ralo-ui:" + kind + "]", err); } catch (e) { /* bỏ qua */ }
+  }
+  const bar = ensureGlobalErrorBanner();
+  if (!bar) return true;
+  const inDismissCooldown = _globalErrState.dismissedAt !== null && (t - _globalErrState.dismissedAt) < GLOBAL_ERR_COOLDOWN_MS;
+  if (bar.hidden && !inDismissCooldown) {
+    bar.hidden = false;
+    _globalErrState.bannerShownAt = t;
+  }
+  return true;
+}
+function onGlobalError(ev) {
+  if (isIgnorableGlobalError("error", ev)) return;
+  reportGlobalUiError("error", (ev && (ev.error || ev.message)) || ev);
+}
+function onGlobalRejection(ev) {
+  if (isIgnorableGlobalError("unhandledrejection", ev)) return;
+  reportGlobalUiError("unhandledrejection", ev && "reason" in ev ? ev.reason : ev);
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("error", onGlobalError);
+  window.addEventListener("unhandledrejection", onGlobalRejection);
+}
 try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, formatPhoneDisplay, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, formatPhoneDisplay, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState, SET_GROUPS, renderSettings, muteEntry, applyMuteData, loadMutes, setLocalMute, isConvMuted, isMentionOfMe, unreadTotal, parseHmMinutes, normalizeQuietHours, getQuietHours, setQuietHours, isQuietHoursActive, QUIET_HOURS_KEY, SHORTCUTS, dispatchShortcut, setShortcuts, quickSwitcherItems, openQuickSwitcher, closeQuickSwitcher, toggleQuickSwitcher, reportGlobalUiError, hideGlobalErrorBanner, resetGlobalErrorState, onGlobalError, onGlobalRejection });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

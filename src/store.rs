@@ -1613,12 +1613,18 @@ impl Store {
         Ok(settings)
     }
 
+    fn is_hex_color(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() == 7 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_hexdigit)
+    }
+
     fn appearance_checked(value: &Value) -> Result<Value, &'static str> {
         const CHOICES: [(&str, &[&str]); 8] = [
             ("theme", &["auto","light","dark","midnight","contrast","sepia","forest","amoled","rose","ocean"]), ("font", &["zalo","system","sans","serif","mono","arial","times","georgia","verdana","tahoma","trebuchet","segoe","roboto","calibri","cambria","palatino","garamond","couriernew","consolas","comic","dejavu","noto","liberation"]), ("fscope", &["chat","all"]), ("fsize", &["auto","sm","md","lg","xl"]),
             ("accent", &["ralo","blue","green","purple","orange","pink","teal"]), ("bubble", &["classic","rounded","compact"]),
             ("lh", &["compact","normal","relaxed"]), ("bg", &["plain","pattern","gradient"]),
         ];
+        const COLOR_KEYS: [&str; 8] = ["c_text", "c_text_out", "c_mention", "c_link", "c_quote", "c_meta", "c_bubble_in", "c_bubble_out"];
         let object = value.as_object().ok_or("giao_dien_phai_la_object")?;
         let mut out = serde_json::Map::new();
         for (key, v) in object {
@@ -1629,6 +1635,14 @@ impl Store {
                 out.insert(key.clone(), json!(v.as_u64().filter(|n| *n == 1).ok_or("giao_dien_khong_hop_le")?));
             } else if key == "size" {
                 out.insert(key.clone(), json!(v.as_u64().filter(|n| *n == 0 || (12..=22).contains(n)).ok_or("giao_dien_khong_hop_le")?));
+            } else if key == "bubble_style" {
+                out.insert(key.clone(), json!(v.as_str().filter(|s| matches!(*s, "solid" | "glass" | "clear")).ok_or("giao_dien_khong_hop_le")?));
+            } else if key == "bubble_alpha" {
+                out.insert(key.clone(), json!(v.as_u64().filter(|n| *n <= 100).ok_or("giao_dien_khong_hop_le")?));
+            } else if key == "text_shadow" {
+                out.insert(key.clone(), json!(v.as_bool().ok_or("giao_dien_khong_hop_le")?));
+            } else if COLOR_KEYS.contains(&key.as_str()) {
+                out.insert(key.clone(), json!(v.as_str().filter(|s| s.is_empty() || Self::is_hex_color(s)).ok_or("giao_dien_khong_hop_le")?));
             } else { return Err("giao_dien_khong_hop_le"); }
         }
         Ok(serde_json::Value::Object(out))
@@ -2110,6 +2124,91 @@ mod tests {
         }
         assert!(store.update_appearance(&json!({"fsize": "huge"})).is_err());
         assert!(store.update_appearance(&json!({"fsize": 18})).is_err());
+    }
+
+    #[test]
+    fn appearance_validates_bubble_style_alpha_text_shadow_and_hex_colors() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let color_keys = ["c_text", "c_text_out", "c_mention", "c_link", "c_quote", "c_meta", "c_bubble_in", "c_bubble_out"];
+
+        for style in ["solid", "glass", "clear"] {
+            let saved = store.update_appearance(&json!({"bubble_style": style})).unwrap();
+            assert_eq!(saved["bubble_style"], style);
+            assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance()["bubble_style"], style);
+        }
+        for alpha in [0_u64, 55, 100] {
+            let saved = store.update_appearance(&json!({"bubble_alpha": alpha})).unwrap();
+            assert_eq!(saved["bubble_alpha"], alpha);
+            assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance()["bubble_alpha"], alpha);
+        }
+        for shadow in [true, false] {
+            let saved = store.update_appearance(&json!({"text_shadow": shadow})).unwrap();
+            assert_eq!(saved["text_shadow"], shadow);
+            assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance()["text_shadow"], shadow);
+        }
+
+        for key in color_keys {
+            for valid_color in ["#a1b2c3", "#ABCDEF", "#000000", ""] {
+                let mut obj = serde_json::Map::new();
+                obj.insert(key.to_owned(), json!(valid_color));
+                let saved = store.update_appearance(&Value::Object(obj)).unwrap();
+                assert_eq!(saved[key], valid_color);
+                assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance()[key], valid_color);
+            }
+        }
+
+        let baseline = json!({
+            "bubble_style": "glass",
+            "bubble_alpha": 72,
+            "text_shadow": true,
+            "c_text": "#a1b2c3",
+            "c_text_out": "#ABCDEF",
+            "c_mention": "#000000",
+            "c_link": "#112233",
+            "c_quote": "#445566",
+            "c_meta": "#778899",
+            "c_bubble_in": "#102030",
+            "c_bubble_out": ""
+        });
+        assert_eq!(store.update_appearance(&baseline).unwrap(), baseline);
+        assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance(), baseline);
+
+        for bad_style in [json!("transparent"), json!(""), json!(123)] {
+            assert!(store.update_appearance(&json!({"bubble_style": bad_style})).is_err(), "{bad_style}");
+        }
+        for bad_alpha in [json!(-1), json!(101), json!(55.5), json!("55"), json!(true)] {
+            assert!(store.update_appearance(&json!({"bubble_alpha": bad_alpha})).is_err(), "{bad_alpha}");
+        }
+        for bad_shadow in [json!("true"), json!(1), json!(null)] {
+            assert!(store.update_appearance(&json!({"text_shadow": bad_shadow})).is_err(), "{bad_shadow}");
+        }
+        let bad_colors = [
+            json!("#fff"),
+            json!("#12345"),
+            json!("#1234567"),
+            json!("123456"),
+            json!("#gggggg"),
+            json!("red"),
+            json!("rgba(0,0,0,0.5)"),
+            json!("#112233;background:red"),
+            json!("url(https://x)"),
+            json!("url(javascript:alert(1))"),
+            json!(" #112233"),
+            json!(123),
+            json!(null),
+        ];
+        for key in color_keys {
+            for bad_color in &bad_colors {
+                let mut obj = serde_json::Map::new();
+                obj.insert(key.to_owned(), bad_color.clone());
+                assert!(store.update_appearance(&Value::Object(obj)).is_err(), "{key}: {bad_color}");
+            }
+        }
+        assert!(store.update_appearance(&json!({"c_unknown": "#112233"})).is_err());
+
+        assert_eq!(store.appearance(), baseline, "invalid writes must not corrupt previously saved appearance");
+        assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance(), baseline);
     }
 
     #[test]

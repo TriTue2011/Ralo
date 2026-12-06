@@ -59,7 +59,7 @@ test("thanh thao tác dưới tin có khoảng chừa ổn định và giữ hov
   assert.match(css, /\.msg:hover \.macts, \.msg\.acts \.macts, \.mcol:focus-within \.macts/);
 });
 test("tag tin đi có nền chip và cặp màu tương phản theo chủ đề", () => {
-  assert.match(css, /\.msg\.out \.bub \.mention\s*\{[^}]*color:\s*var\(--mention-out-fg\)[^}]*background:\s*var\(--surface\)/);
+  assert.match(css, /\.msg\.out \.bub \.mention\s*\{[^}]*color:\s*var\(--u-mention,\s*var\(--mention-out-fg\)\)[^}]*background:\s*var\(--surface\)/);
 });
 
 

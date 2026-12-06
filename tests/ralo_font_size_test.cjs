@@ -39,7 +39,11 @@ const APPEARANCE_ENUMS = {
   bubble: new Set(["classic", "rounded", "compact"]),
   lh: new Set(["compact", "normal", "relaxed"]),
   bg: new Set(["plain", "pattern", "gradient"]),
+  bubble_style: new Set(["solid", "glass", "clear"]),
 };
+const APPEARANCE_COLOR_KEYS = new Set([
+  "c_text", "c_text_out", "c_mention", "c_link", "c_quote", "c_meta", "c_bubble_in", "c_bubble_out",
+]);
 
 function validateAppearance(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -55,6 +59,19 @@ function validateAppearance(raw) {
       out[k] = v;
     } else if (k === "size") {
       if (typeof v !== "number" || !Number.isInteger(v) || !(v === 0 || (v >= 12 && v <= 22))) {
+        return { error: "giao_dien_khong_hop_le" };
+      }
+      out[k] = v;
+    } else if (k === "bubble_alpha") {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 100) {
+        return { error: "giao_dien_khong_hop_le" };
+      }
+      out[k] = v;
+    } else if (k === "text_shadow") {
+      if (typeof v !== "boolean") return { error: "giao_dien_khong_hop_le" };
+      out[k] = v;
+    } else if (APPEARANCE_COLOR_KEYS.has(k)) {
+      if (typeof v !== "string" || (v !== "" && !/^#[0-9a-fA-F]{6}$/.test(v))) {
         return { error: "giao_dien_khong_hop_le" };
       }
       out[k] = v;

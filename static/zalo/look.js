@@ -14,9 +14,26 @@
     accent: [["ralo", "Ralo (cam gỉ)"], ["blue", "Xanh dương"], ["green", "Xanh lá"], ["purple", "Tím"], ["orange", "Cam"], ["pink", "Hồng"], ["teal", "Xanh ngọc"]],
     bubble: [["classic", "Cổ điển"], ["rounded", "Bo tròn"], ["compact", "Gọn"]],
     lh: [["compact", "Chặt"], ["normal", "Vừa"], ["relaxed", "Thoáng"]],
-    bg: [["plain", "Phẳng"], ["pattern", "Chấm"], ["gradient", "Chuyển màu"]]
+    bg: [["plain", "Phẳng"], ["pattern", "Chấm"], ["gradient", "Chuyển màu"]],
+    bubble_style: [["solid", "Đặc"], ["glass", "Kính mờ"], ["clear", "Trong suốt"]]
   };
-  var DEFAULT = { theme: "auto", font: "zalo", fscope: "chat", size: 0, fsize: "auto", accent: "ralo", bubble: "classic", lh: "normal", bg: "plain", rv: 1 };
+  var COLOR_KEYS = ["c_text", "c_text_out", "c_mention", "c_link", "c_quote", "c_meta", "c_bubble_in", "c_bubble_out"];
+  var COLOR_VARS = {
+    c_text: "--u-text",
+    c_text_out: "--u-text-out",
+    c_mention: "--u-mention",
+    c_link: "--u-link",
+    c_quote: "--u-quote",
+    c_meta: "--u-meta",
+    c_bubble_in: "--u-bubble-in",
+    c_bubble_out: "--u-bubble-out"
+  };
+  var DEFAULT = {
+    theme: "auto", font: "zalo", fscope: "chat", size: 0, fsize: "auto", accent: "ralo", bubble: "classic", lh: "normal", bg: "plain",
+    bubble_style: "solid", bubble_alpha: 55, text_shadow: false,
+    c_text: "", c_text_out: "", c_mention: "", c_link: "", c_quote: "", c_meta: "", c_bubble_in: "", c_bubble_out: "",
+    rv: 1
+  };
   var FONTS = {
     system: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
     sans: '"IBM Plex Sans", "Segoe UI", Roboto, sans-serif',
@@ -103,6 +120,16 @@
     var c = parseHex(hex);
     return c[0] + ", " + c[1] + ", " + c[2];
   }
+  function strictHex(val) {
+    return typeof val === "string" && /^#[0-9a-fA-F]{6}$/.test(val) ? val : "";
+  }
+  function shadowForHex(hex) {
+    var c = parseHex(hex);
+    var l = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
+    return l >= 0.45
+      ? "0 1px 3px rgba(0, 0, 0, .75), 0 0 2px rgba(0, 0, 0, .55)"
+      : "0 1px 2px rgba(255, 255, 255, .85), 0 0 6px rgba(255, 255, 255, .55)";
+  }
   function mixHex(hexA, pctA, hexB) {
     var a = parseHex(hexA);
     var b = parseHex(hexB);
@@ -115,15 +142,15 @@
     );
   }
   var THEME_MIX = {
-    light: { surface: "#ffffff", text: "#141824", soft: 12, rail: 86, ha: 82, hb: 96, bub: 15, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
-    dark: { surface: "#131a23", text: "#e8edf5", soft: 22, rail: 58, ha: 56, hb: 72, bub: 32, mout: 36, fgMode: "white", fgPct: 68, pillBg: "mix16", pillInk: "mix82" },
-    midnight: { surface: "#0b0f16", text: "#dfe6f1", soft: 20, rail: 44, ha: 46, hb: 62, bub: 28, mout: 36, fgMode: "white", fgPct: 64, pillBg: "mix16", pillInk: "mix82" },
-    contrast: { surface: "#ffffff", text: "#000000", soft: 14, rail: 0, ha: 0, hb: 0, bub: 16, mout: 58, fgMode: "black", fgPct: 85, pillBg: "#ffffff", pillInk: "#000000" },
-    sepia: { surface: "#fbf6e9", text: "#3b2f1e", soft: 14, rail: 72, ha: 74, hb: 86, bub: 18, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
-    forest: { surface: "#111c16", text: "#dcebe1", soft: 22, rail: 48, ha: 50, hb: 66, bub: 30, mout: 36, fgMode: "white", fgPct: 68, pillBg: "#dcfce7", pillInk: "#064e24" },
-    amoled: { surface: "#000000", text: "#e8e8e8", soft: 20, rail: 22, ha: 18, hb: 30, bub: 26, mout: 36, fgMode: "white", fgPct: 66, pillBg: "mix16", pillInk: "mix82" },
-    rose: { surface: "#ffffff", text: "#3a1f27", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
-    ocean: { surface: "#ffffff", text: "#12313a", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" }
+    light: { surface: "#ffffff", text: "#141824", bubbleIn: "#ffffff", soft: 12, rail: 86, ha: 82, hb: 96, bub: 15, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
+    dark: { surface: "#131a23", text: "#e8edf5", bubbleIn: "#1c2532", soft: 22, rail: 58, ha: 56, hb: 72, bub: 32, mout: 36, fgMode: "white", fgPct: 68, pillBg: "mix16", pillInk: "mix82" },
+    midnight: { surface: "#0b0f16", text: "#dfe6f1", bubbleIn: "#121925", soft: 20, rail: 44, ha: 46, hb: 62, bub: 28, mout: 36, fgMode: "white", fgPct: 64, pillBg: "mix16", pillInk: "mix82" },
+    contrast: { surface: "#ffffff", text: "#000000", bubbleIn: "#ffffff", soft: 14, rail: 0, ha: 0, hb: 0, bub: 16, mout: 58, fgMode: "black", fgPct: 85, pillBg: "#ffffff", pillInk: "#000000" },
+    sepia: { surface: "#fbf6e9", text: "#3b2f1e", bubbleIn: "#fffaf0", soft: 14, rail: 72, ha: 74, hb: 86, bub: 18, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
+    forest: { surface: "#111c16", text: "#dcebe1", bubbleIn: "#14211a", soft: 22, rail: 48, ha: 50, hb: 66, bub: 30, mout: 36, fgMode: "white", fgPct: 68, pillBg: "#dcfce7", pillInk: "#064e24" },
+    amoled: { surface: "#000000", text: "#e8e8e8", bubbleIn: "#101010", soft: 20, rail: 22, ha: 18, hb: 30, bub: 26, mout: 36, fgMode: "white", fgPct: 66, pillBg: "mix16", pillInk: "mix82" },
+    rose: { surface: "#ffffff", text: "#3a1f27", bubbleIn: "#ffffff", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
+    ocean: { surface: "#ffffff", text: "#12313a", bubbleIn: "#ffffff", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" }
   };
   function effectiveTheme(theme) {
     if (theme === "auto") {
@@ -178,13 +205,19 @@
     var out = {}, k;
     for (k in DEFAULT) out[k] = DEFAULT[k];
     if (!raw || typeof raw !== "object") return out;
-    ["theme", "font", "fscope", "fsize", "accent", "bubble", "lh", "bg"].forEach(function (key) { if (valid(OPTS[key], raw[key])) out[key] = raw[key]; });
+    ["theme", "font", "fscope", "fsize", "accent", "bubble", "lh", "bg", "bubble_style"].forEach(function (key) { if (valid(OPTS[key], raw[key])) out[key] = raw[key]; });
     // Chuyển một lần (27/11): cài đặt lưu trước khi có màu Ralo mang accent «blue» là MẶC ĐỊNH CŨ, không phải lựa chọn ⇒ sang «ralo».
     // Có rv=1 nghĩa là đã chuyển — chọn lại «blue» sau đó vẫn giữ.
     if (raw.rv !== 1 && raw.accent === "blue") out.accent = "ralo";
     out.rv = 1;
     var n = Number(raw.size);
     if (n === 0 || (n >= SIZE_MIN && n <= SIZE_MAX && n === Math.round(n))) out.size = n;
+    if (typeof raw.bubble_alpha === "number" && isFinite(raw.bubble_alpha) && raw.bubble_alpha >= 0 && raw.bubble_alpha <= 100 && raw.bubble_alpha === Math.round(raw.bubble_alpha)) {
+      out.bubble_alpha = raw.bubble_alpha;
+    }
+    if (typeof raw.text_shadow === "boolean") out.text_shadow = raw.text_shadow;
+    else out.text_shadow = out.bubble_style === "clear";
+    COLOR_KEYS.forEach(function (ck) { out[ck] = strictHex(raw[ck]); });
     return out;
   }
   function load() {
@@ -225,7 +258,42 @@
     st.setProperty("--mention-out-fg", pal.mentionOutFg);
     st.setProperty("--mention-tag-fg", pal.mentionTagFg);
     st.setProperty("--callcard-tg-on", pal.callcardTgOn);
+    var bstyle = (v.bubble_style === "glass" || v.bubble_style === "clear") ? v.bubble_style : "solid";
+    var balpha = (typeof v.bubble_alpha === "number" && isFinite(v.bubble_alpha)) ? Math.max(0, Math.min(100, Math.round(v.bubble_alpha))) : DEFAULT.bubble_alpha;
+    var tshadow = typeof v.text_shadow === "boolean" ? v.text_shadow : (bstyle === "clear");
+    COLOR_KEYS.forEach(function (ck) {
+      var cv = strictHex(v[ck]);
+      if (cv) st.setProperty(COLOR_VARS[ck], cv);
+      else st.removeProperty(COLOR_VARS[ck]);
+    });
+    var qHex = strictHex(v.c_quote);
+    if (qHex) st.setProperty("--u-quote-rgb", hexToRgbStr(qHex));
+    else st.removeProperty("--u-quote-rgb");
+    if (bstyle === "glass") {
+      var tInfo = THEME_MIX[effectiveTheme(v.theme)];
+      var effIn = strictHex(v.c_bubble_in) || tInfo.bubbleIn;
+      var effOut = strictHex(v.c_bubble_out) || pal.bubbleOut;
+      st.setProperty("--u-bubble-alpha", (balpha / 100).toFixed(2));
+      st.setProperty("--u-bubble-in-rgb", hexToRgbStr(effIn));
+      st.setProperty("--u-bubble-out-rgb", hexToRgbStr(effOut));
+    } else {
+      st.removeProperty("--u-bubble-alpha");
+      st.removeProperty("--u-bubble-in-rgb");
+      st.removeProperty("--u-bubble-out-rgb");
+    }
+    if (tshadow) {
+      var ct = strictHex(v.c_text);
+      var cto = strictHex(v.c_text_out);
+      if (ct) st.setProperty("--u-tshadow", shadowForHex(ct));
+      else st.removeProperty("--u-tshadow");
+      if (cto) st.setProperty("--u-tshadow-out", shadowForHex(cto));
+      else st.removeProperty("--u-tshadow-out");
+    } else {
+      st.removeProperty("--u-tshadow");
+      st.removeProperty("--u-tshadow-out");
+    }
     root.dataset.theme = v.theme; root.dataset.bubble = v.bubble; root.dataset.chatbg = v.bg; root.dataset.fsize = v.fsize;
+    root.dataset.bstyle = bstyle; root.dataset.tshadow = tshadow ? "1" : "0";
     var isCallPage = typeof document !== "undefined" && document.body && document.body.classList && document.body.classList.contains("callpage");
     if (!isCallPage) {
       if (FSIZE_PX[v.fsize]) {
@@ -267,7 +335,17 @@
     sendNow({ keepalive: true });
   }
   function get() { return Object.assign({}, current); }
-  function set(patch) { rev++; dirty = true; current = normalize(Object.assign({}, current, patch, { rv: 1 })); save(current); apply(current); push(); return get(); }
+  function set(patch) {
+    rev++; dirty = true;
+    var merged = Object.assign({}, current, patch, { rv: 1 });
+    if (patch && typeof patch.text_shadow !== "boolean") {
+      if (patch.bubble_style === "clear" && current.bubble_style !== "clear") merged.text_shadow = true;
+      else if (patch.bubble_style && patch.bubble_style !== "clear" && current.bubble_style === "clear") merged.text_shadow = false;
+    }
+    current = normalize(merged);
+    save(current); apply(current); push();
+    return get();
+  }
   function reset() { rev++; dirty = true; current = normalize(null); save(current); apply(current); push(); return get(); }
   function attach(r) {
     var acct = (r && typeof r.account === "string") ? r.account : "";
@@ -341,5 +419,5 @@
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("pagehide", flush);
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") flush(); });
   if (typeof document !== "undefined") { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", installResizers); else installResizers(); }
-  global.Look = { fontAvailable: fontAvailable, FONTS: FONTS, attach: attach, flush: flush, OPTS: OPTS, DEFAULT: DEFAULT, SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, FSIZE_PX: FSIZE_PX, autoFontPx: autoFontPx, resolveFontPx: resolveFontPx, get: get, set: set, reset: reset, apply: apply, normalize: normalize, clamp: clamp, installResizers: installResizers, mixHex: mixHex, computeAccentPalette: computeAccentPalette };
+  global.Look = { fontAvailable: fontAvailable, FONTS: FONTS, attach: attach, flush: flush, OPTS: OPTS, DEFAULT: DEFAULT, SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, FSIZE_PX: FSIZE_PX, COLOR_KEYS: COLOR_KEYS, COLOR_VARS: COLOR_VARS, strictHex: strictHex, autoFontPx: autoFontPx, resolveFontPx: resolveFontPx, get: get, set: set, reset: reset, apply: apply, normalize: normalize, clamp: clamp, installResizers: installResizers, mixHex: mixHex, computeAccentPalette: computeAccentPalette };
 })(typeof window !== "undefined" ? window : globalThis);
