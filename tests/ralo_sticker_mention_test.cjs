@@ -713,9 +713,12 @@ function loadLookModule({ isDark = false } = {}) {
 
 test("Bug 3.1: mention tin đi dùng chip màu tag trên surface, không cần color-mix", () => {
   const incoming = declMap(extractCssBlock(cssSrc, /(?:^|\n)\.mention\s*\{/));
-  assert.equal(incoming.get("color"), "var(--accent-fg)");
+  // Màu riêng của người dùng (--u-mention, 05/12) đứng trước; không đặt thì rơi về đúng màu chủ đề như cũ.
+  const theoChuDe = (v, goc) => v === goc || v === `var(--u-mention, ${goc})`;
+  assert.ok(theoChuDe(incoming.get("color"), "var(--accent-fg)"), incoming.get("color"));
   const chip = declMap(extractCssBlock(cssSrc, /(?:^|\n)\.msg\.out\s+\.bub\s+\.mention\s*\{/));
-  assert.equal(chip.get("color"), "var(--mention-out-fg)");
+  assert.ok(theoChuDe(chip.get("color"), "var(--mention-out-fg)"), chip.get("color"));
+  assert.ok(!/color-mix/.test(String(incoming.get("color")) + String(chip.get("color"))));
   assert.equal(chip.get("background"), "var(--surface)");
   assert.ok(chip.get("border-radius"));
 });

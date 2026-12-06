@@ -165,8 +165,10 @@ function createMockDom() {
     return el;
   }
 
+  const DYNAMIC_OVERLAY_IDS = new Set(["privacy-lock", "ui-modal-dlg", "report-dlg", "rx-sheet"]);
   const getEl = (id) => {
     const key = String(id);
+    if (DYNAMIC_OVERLAY_IDS.has(key)) return null;
     if (!elements.has(key)) {
       const tag = key === "q" || key === "chat-search-in" ? "input" : "div";
       elements.set(key, makeEl(key, tag));
@@ -174,6 +176,7 @@ function createMockDom() {
     return elements.get(key);
   };
   getEl("msg-in").isContentEditable = true;
+  getEl("qr").hidden = true;
 
   const document = {
     getElementById: getEl,
