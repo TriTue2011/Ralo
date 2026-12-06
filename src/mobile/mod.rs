@@ -640,7 +640,7 @@ async fn mark_session_expired_inner(
     expected_gen: Option<u64>,
 ) {
     let _store_guard = inner.store_lock.lock().await;
-    let (old_sock, snapshot) = {
+    let (old_sock, reconnect_task, push_task, snapshot) = {
         let mut sock_guard = inner.socket.lock().await;
         let mut core = inner.core.lock().unwrap();
         if expected_gen.is_some_and(|g| g != core.session_gen) {
@@ -669,24 +669,26 @@ async fn mark_session_expired_inner(
             .lock()
             .unwrap()
             .trip("session_expired");
-        if let Some(h) = inner.reconnect_task.lock().unwrap().take() {
-            h.abort();
-        }
-        if let Some(h) = inner.push_task.lock().unwrap().take() {
-            h.abort();
-        }
+        let reconnect_task = inner.reconnect_task.lock().unwrap().take();
+        let push_task = inner.push_task.lock().unwrap().take();
         let cur_gen = core.session_gen;
         let old_sock = if sock_guard.as_ref().is_some_and(|a| a.session_gen == cur_gen) {
             sock_guard.take().map(|a| a.sock)
         } else {
             None
         };
-        (old_sock, core.file.clone())
+        (old_sock, reconnect_task, push_task, core.file.clone())
     };
     if let Some(sock) = old_sock {
         sock.close();
     }
     let _ = inner.store.save_async(&snapshot).await;
+    if let Some(h) = reconnect_task {
+        h.abort();
+    }
+    if let Some(h) = push_task {
+        h.abort();
+    }
 }
 
 async fn try_refresh_session_key_set(
@@ -2140,6 +2142,142 @@ mod tests {
         assert!(rt.session_snapshot().is_none());
         assert!(rt.inner.store.load().unwrap().session.is_none());
         assert!(!rt.status().pending_otp);
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn background_reconnect_session_expired_persists_before_aborting_self() {
+        let root = Fixture::new();
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let srv_priv = [0x42_u8; 32];
+        let srv_pub_b64 = STANDARD.encode(x25519_public_key(srv_priv));
+        let key_set_id = "ks_bg_expire_1";
+        let key_32 = [0x61_u8; 32];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 4096];
+
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_crlf_crlf(&buf) {
+                    buf.drain(..pos + 4);
+                    break;
+                }
+            }
+
+            while buf.len() < 4 {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let auth_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            while buf.len() < auth_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let auth_wire: Vec<u8> = buf.drain(..auth_len).collect();
+            let (ce_auth, _, _) = SocketCrypto::open_authen_frame(&auth_wire, srv_priv, |id| {
+                if id == key_set_id { Some(key_32) } else { None }
+            })
+            .unwrap();
+            let unpacked_auth = unpack_chat_element_frame(&ce_auth, SOCKET_KEY_DATA).unwrap();
+
+            let srv_crypto = SocketCrypto::new(key_set_id, &STANDARD.encode(key_32)).unwrap();
+            let auth_ack_ce = pack_chat_element_frame(
+                b"",
+                100_000_101,
+                3,
+                3,
+                1,
+                5,
+                unpacked_auth.seq_id,
+                0,
+                0,
+                0,
+                0,
+                ERR_SESSION_EXPIRED,
+                CHAT_ELEMENT_VERSION,
+                SOCKET_KEY_DATA,
+            );
+            let auth_ack_wire = srv_crypto.seal_data_frame(&auth_ack_ce).unwrap();
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nServer: Zalo\r\n\r\n").await;
+            let _ = sock.write_all(&auth_ack_wire).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let mut sess = test_session(100_000_101, &dev.zcid);
+        sess.key_set_id = Some(key_set_id.into());
+        sess.key_set_value = Some(STANDARD.encode(key_32));
+        sess.socket_servers = vec![SocketServerEntry {
+            host_name: "127.0.0.1".into(),
+            host_port: addr.port(),
+            key: 5,
+            pub_key: srv_pub_b64,
+            tag_name: String::new(),
+            aes_key: String::new(),
+        }];
+
+        let store = MobileSessionStore::new(&root.0);
+        store
+            .save(&MobileStateFile {
+                device: Some(dev),
+                session: Some(sess),
+                updated_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = Arc::new(MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            events,
+            None,
+        ));
+        rt.start_background();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while rt.status().expired_code != Some(ERR_SESSION_EXPIRED) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _g = rt.inner.store_lock.lock().await;
+        drop(_g);
+
+        assert_eq!(rt.status().expired_code, Some(ERR_SESSION_EXPIRED));
+        assert!(rt.inner.core.lock().unwrap().reconnect_stopped);
+        assert!(rt.inner.reconnect_supervisor.lock().unwrap().is_tripped());
+        assert!(rt.inner.reconnect_task.lock().unwrap().is_none());
+
+        let persisted = rt.inner.store.load().unwrap().session.unwrap();
+        assert_eq!(persisted.expired_code, Some(ERR_SESSION_EXPIRED));
+        assert!(persisted.expired_reason.as_deref().is_some_and(|r| !r.is_empty()));
+
+        let rt_restarted = MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            Arc::new(crate::events::EventHub::default()),
+            None,
+        );
+        assert_eq!(rt_restarted.status().expired_code, Some(ERR_SESSION_EXPIRED));
+        assert!(rt_restarted.session_snapshot().unwrap().is_expired());
 
         srv_task.abort();
     }

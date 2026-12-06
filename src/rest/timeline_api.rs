@@ -898,24 +898,188 @@ async fn transcode_jxl_via_ffmpeg_bin(
     Some(output.stdout)
 }
 
-async fn transcode_jxl_to_jpeg(jxl_bytes: &[u8]) -> Option<Vec<u8>> {
-    if jxl_bytes.is_empty() {
-        return None;
-    }
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_major_version(raw: &str) -> Option<u32> {
+    let first = raw.trim().split('.').next()?;
+    let major: u32 = first.parse().ok()?;
+    (major > 0).then_some(major)
+}
+
+async fn detect_macos_major_version() -> Option<u32> {
     #[cfg(target_os = "macos")]
-    if let Some(jpg) =
-        transcode_jxl_via_sips_bin(std::ffi::OsStr::new("/usr/bin/sips"), jxl_bytes).await
     {
-        return Some(jpg);
+        static MACOS_MAJOR: tokio::sync::OnceCell<Option<u32>> =
+            tokio::sync::OnceCell::const_new();
+        *MACOS_MAJOR
+            .get_or_init(|| async {
+                use std::process::Stdio;
+                let child = tokio::process::Command::new("/usr/bin/sw_vers")
+                    .arg("-productVersion")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .ok()?;
+                let out = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    child.wait_with_output(),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                parse_macos_major_version(&String::from_utf8_lossy(&out.stdout))
+            })
+            .await
     }
-    let bin = crate::calls::video::ffmpeg_bin();
-    transcode_jxl_via_ffmpeg_bin(&bin, jxl_bytes).await
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+async fn ffmpeg_supports_libjxl(ffmpeg_bin: &std::ffi::OsStr) -> bool {
+    use std::process::Stdio;
+    let Ok(child) = tokio::process::Command::new(ffmpeg_bin)
+        .args(["-hide_banner", "-decoders"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return false;
+    };
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        child.wait_with_output(),
+    )
+    .await
+    else {
+        return false;
+    };
+    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("libjxl")
+}
+
+#[derive(Debug, Clone)]
+struct JxlDecoderEnv {
+    macos_major: Option<u32>,
+    sips_bin: Option<std::path::PathBuf>,
+    ffmpeg_bin: std::ffi::OsString,
+    ffmpeg_has_libjxl: bool,
+}
+
+impl JxlDecoderEnv {
+    async fn detect() -> Self {
+        let macos_major = detect_macos_major_version().await;
+        #[cfg(target_os = "macos")]
+        let sips_bin = Some(std::path::PathBuf::from("/usr/bin/sips"));
+        #[cfg(not(target_os = "macos"))]
+        let sips_bin = None;
+        let ffmpeg_bin = crate::calls::video::ffmpeg_bin();
+        let ffmpeg_has_libjxl = ffmpeg_supports_libjxl(&ffmpeg_bin).await;
+        Self {
+            macos_major,
+            sips_bin,
+            ffmpeg_bin,
+            ffmpeg_has_libjxl,
+        }
+    }
+
+    fn sips_jxl_supported(&self) -> bool {
+        self.macos_major.is_some_and(|v| v >= 14)
+            && self.sips_bin.as_deref().is_some_and(std::path::Path::is_file)
+    }
+
+    fn has_capable_decoder(&self) -> bool {
+        self.sips_jxl_supported() || self.ffmpeg_has_libjxl
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JxlTranscodeError {
+    DecoderUnavailable { macos_major: Option<u32> },
+    DecodeFailed,
+}
+
+async fn transcode_jxl_to_jpeg_with_env(
+    env: &JxlDecoderEnv,
+    jxl_bytes: &[u8],
+) -> Result<Vec<u8>, JxlTranscodeError> {
+    if jxl_bytes.is_empty() {
+        return Err(JxlTranscodeError::DecodeFailed);
+    }
+    if !env.has_capable_decoder() {
+        return Err(JxlTranscodeError::DecoderUnavailable {
+            macos_major: env.macos_major,
+        });
+    }
+    let mut attempted = false;
+    if env.sips_jxl_supported() {
+        if let Some(ref sips) = env.sips_bin {
+            attempted = true;
+            if let Some(jpg) = transcode_jxl_via_sips_bin(sips.as_os_str(), jxl_bytes).await {
+                return Ok(jpg);
+            }
+        }
+    }
+    if env.ffmpeg_has_libjxl {
+        attempted = true;
+        if let Some(jpg) = transcode_jxl_via_ffmpeg_bin(&env.ffmpeg_bin, jxl_bytes).await {
+            return Ok(jpg);
+        }
+    }
+    if attempted {
+        Err(JxlTranscodeError::DecodeFailed)
+    } else {
+        Err(JxlTranscodeError::DecoderUnavailable {
+            macos_major: env.macos_major,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimelineImageError {
+    status: StatusCode,
+    error: &'static str,
+    code: Option<&'static str>,
+    detail: Option<&'static str>,
+}
+
+impl TimelineImageError {
+    const fn simple(status: StatusCode, error: &'static str) -> Self {
+        Self {
+            status,
+            error,
+            code: None,
+            detail: None,
+        }
+    }
+
+    fn into_response(self) -> Response {
+        if let (Some(code), Some(detail)) = (self.code, self.detail) {
+            (
+                self.status,
+                Json(json!({
+                    "error": self.error,
+                    "code": code,
+                    "detail": detail,
+                })),
+            )
+                .into_response()
+        } else {
+            error(self.status, self.error)
+        }
+    }
 }
 
 async fn fetch_single_image(
     client: &reqwest::Client,
     url: reqwest::Url,
-) -> Result<(String, Vec<u8>), (StatusCode, &'static str)> {
+) -> Result<(String, Vec<u8>), TimelineImageError> {
     let fetch_fut = async {
         let resp = client
             .get(url)
@@ -925,22 +1089,31 @@ async fn fetch_single_image(
             .await
             .map_err(|e| {
                 if e.is_timeout() {
-                    (StatusCode::GATEWAY_TIMEOUT, "het_gio_tai_anh")
+                    TimelineImageError::simple(StatusCode::GATEWAY_TIMEOUT, "het_gio_tai_anh")
                 } else {
-                    (StatusCode::BAD_GATEWAY, "khong_tai_duoc_anh")
+                    TimelineImageError::simple(StatusCode::BAD_GATEWAY, "khong_tai_duoc_anh")
                 }
             })?;
 
         let status = resp.status();
         if status.is_redirection() {
-            return Err((StatusCode::FORBIDDEN, "chuyen_huong_bi_chan"));
+            return Err(TimelineImageError::simple(
+                StatusCode::FORBIDDEN,
+                "chuyen_huong_bi_chan",
+            ));
         }
         if !status.is_success() {
-            return Err((StatusCode::BAD_GATEWAY, "zalo_tra_loi_anh"));
+            return Err(TimelineImageError::simple(
+                StatusCode::BAD_GATEWAY,
+                "zalo_tra_loi_anh",
+            ));
         }
         if let Some(len) = resp.content_length() {
             if len > MAX_TIMELINE_PHOTO_BYTES as u64 {
-                return Err((StatusCode::PAYLOAD_TOO_LARGE, "anh_qua_lon"));
+                return Err(TimelineImageError::simple(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "anh_qua_lon",
+                ));
             }
         }
         let ctype = resp
@@ -957,9 +1130,14 @@ async fn fetch_single_image(
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|_| (StatusCode::BAD_GATEWAY, "loi_doc_anh"))?;
+            let chunk = chunk_res.map_err(|_| {
+                TimelineImageError::simple(StatusCode::BAD_GATEWAY, "loi_doc_anh")
+            })?;
             if buf.len().saturating_add(chunk.len()) > MAX_TIMELINE_PHOTO_BYTES {
-                return Err((StatusCode::PAYLOAD_TOO_LARGE, "anh_qua_lon"));
+                return Err(TimelineImageError::simple(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "anh_qua_lon",
+                ));
             }
             buf.extend_from_slice(&chunk);
         }
@@ -968,14 +1146,18 @@ async fn fetch_single_image(
 
     match tokio::time::timeout(Duration::from_secs(20), fetch_fut).await {
         Ok(res) => res,
-        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "het_gio_tai_anh")),
+        Err(_) => Err(TimelineImageError::simple(
+            StatusCode::GATEWAY_TIMEOUT,
+            "het_gio_tai_anh",
+        )),
     }
 }
 
-async fn fetch_browser_compatible_image(
+async fn fetch_browser_compatible_image_with_env(
     client: &reqwest::Client,
     url: reqwest::Url,
-) -> Result<(&'static str, Vec<u8>), (StatusCode, &'static str)> {
+    env_override: Option<&JxlDecoderEnv>,
+) -> Result<(&'static str, Vec<u8>), TimelineImageError> {
     let fallbacks = jxl_fallback_urls(&url);
     for fb_url in fallbacks {
         if let Ok((fb_mime, fb_data)) = fetch_single_image(client, fb_url).await {
@@ -990,12 +1172,53 @@ async fn fetch_browser_compatible_image(
         return Ok((mime, data));
     }
     if upstream_mime == "image/jxl" || sniff_image_mime(&data) == Some("image/jxl") {
-        if let Some(jpg) = transcode_jxl_to_jpeg(&data).await {
-            return Ok(("image/jpeg", jpg));
-        }
-        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong_ho_tro_anh_jxl"));
+        let detected;
+        let env = match env_override {
+            Some(env) => env,
+            None => {
+                detected = JxlDecoderEnv::detect().await;
+                &detected
+            }
+        };
+        return match transcode_jxl_to_jpeg_with_env(env, &data).await {
+            Ok(jpg) => Ok(("image/jpeg", jpg)),
+            Err(JxlTranscodeError::DecoderUnavailable { macos_major: Some(v) }) if v < 14 => {
+                Err(TimelineImageError {
+                    status: StatusCode::NOT_IMPLEMENTED,
+                    error: "jxl_can_macos_14_tro_len",
+                    code: Some("jxl_requires_macos_14"),
+                    detail: Some(
+                        "Ảnh JPEG XL (.jxl) không có bản dự phòng JPG/WebP không được hỗ trợ trên macOS dưới 14 (cần macOS 14+ hoặc FFmpeg có libjxl qua FFMPEG_BIN).",
+                    ),
+                })
+            }
+            Err(JxlTranscodeError::DecoderUnavailable { .. }) => Err(TimelineImageError {
+                status: StatusCode::NOT_IMPLEMENTED,
+                error: "thieu_bo_giai_ma_jxl",
+                code: Some("jxl_decoder_unavailable"),
+                detail: Some(
+                    "Máy chủ thiếu bộ giải mã JPEG XL (.jxl); cần macOS 14+ (sips) hoặc FFmpeg biên dịch kèm libjxl (FFMPEG_BIN).",
+                ),
+            }),
+            Err(JxlTranscodeError::DecodeFailed) => Err(TimelineImageError {
+                status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                error: "khong_ho_tro_anh_jxl",
+                code: Some("jxl_decode_failed"),
+                detail: Some("Không giải mã được dữ liệu ảnh JPEG XL từ máy chủ nguồn."),
+            }),
+        };
     }
-    Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong_phai_anh"))
+    Err(TimelineImageError::simple(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "khong_phai_anh",
+    ))
+}
+
+async fn fetch_browser_compatible_image(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+) -> Result<(&'static str, Vec<u8>), TimelineImageError> {
+    fetch_browser_compatible_image_with_env(client, url, None).await
 }
 
 pub(super) async fn image(
@@ -1026,7 +1249,7 @@ pub(super) async fn image(
 
     let (mime, data) = match fetch_browser_compatible_image(&client, url).await {
         Ok(pair) => pair,
-        Err((st, code)) => return error(st, code),
+        Err(err) => return err.into_response(),
     };
 
     let mut out_headers = HeaderMap::new();
@@ -1165,33 +1388,6 @@ mod tests {
     }
 
     const VALID_1X1_JXL_B64: &str = "/woIELASCAgQAFwASxLFgkWAHL0xqnCBCV0qDp901Te/5QM=";
-
-    async fn release_jxl_decoder_available() -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            let sips = std::path::Path::new("/usr/bin/sips");
-            if !sips.is_file() {
-                return false;
-            }
-            let valid_jxl = STANDARD.decode(VALID_1X1_JXL_B64).unwrap();
-            transcode_jxl_via_sips_bin(sips.as_os_str(), &valid_jxl)
-                .await
-                .is_some()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let bin = crate::calls::video::ffmpeg_bin();
-            let Ok(out) = tokio::process::Command::new(&bin)
-                .args(["-hide_banner", "-decoders"])
-                .output()
-                .await
-            else {
-                return false;
-            };
-            out.status.success()
-                && String::from_utf8_lossy(&out.stdout).contains("libjxl")
-        }
-    }
 
     #[tokio::test]
     async fn fetch_browser_compatible_image_rewrites_jxl_and_blocks_raw_jxl() {
@@ -1336,21 +1532,337 @@ mod tests {
         assert_eq!(mime_q, "image/jpeg");
         assert_eq!(data_q, jpeg_bytes);
 
-        // 4. Raw JXL with no valid fallback and un-transcodable bytes must fail with 415, never return image/jxl
+        let env = JxlDecoderEnv::detect().await;
         let url_only = reqwest::Url::parse(&format!("http://{addr}/only_jxl.jxl")).unwrap();
-        let err = fetch_browser_compatible_image(&client, url_only).await.unwrap_err();
-        assert_eq!(err, (StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong_ho_tro_anh_jxl"));
+        let url_valid = reqwest::Url::parse(&format!("http://{addr}/only_valid_jxl.jxl")).unwrap();
 
-        // 5. Valid JXL with no fallback decodes to JPEG when release decoder is available
-        if release_jxl_decoder_available().await {
-            let url_valid =
-                reqwest::Url::parse(&format!("http://{addr}/only_valid_jxl.jxl")).unwrap();
+        if env.has_capable_decoder() {
+            // 4. Raw JXL with no valid fallback and un-transcodable bytes must fail with 415, never return image/jxl
+            let err = fetch_browser_compatible_image(&client, url_only)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert_eq!(err.error, "khong_ho_tro_anh_jxl");
+            assert_eq!(err.code, Some("jxl_decode_failed"));
+
+            // 5. Valid JXL with no fallback decodes to JPEG when capable decoder is available
             let (mime_valid, jpg) = fetch_browser_compatible_image(&client, url_valid)
                 .await
                 .unwrap();
             assert_eq!(mime_valid, "image/jpeg");
             assert_eq!(sniff_image_mime(&jpg), Some("image/jpeg"));
+        } else {
+            let expected_code = if env.macos_major.is_some_and(|v| v < 14) {
+                Some("jxl_requires_macos_14")
+            } else {
+                Some("jxl_decoder_unavailable")
+            };
+            for url in [url_only, url_valid] {
+                let err = fetch_browser_compatible_image(&client, url)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.status, StatusCode::NOT_IMPLEMENTED);
+                assert_eq!(err.code, expected_code);
+                assert!(
+                    err.detail.is_some_and(|d| d.contains("macOS 14")),
+                    "unexpected detail: {:?}",
+                    err.detail
+                );
+            }
         }
+
+        srv_task.abort();
+    }
+
+    #[test]
+    fn parse_macos_major_version_handles_release_strings() {
+        assert_eq!(parse_macos_major_version("12.7.6"), Some(12));
+        assert_eq!(parse_macos_major_version("13.6.9\n"), Some(13));
+        assert_eq!(parse_macos_major_version("14.5"), Some(14));
+        assert_eq!(parse_macos_major_version("15.0.1"), Some(15));
+        assert_eq!(parse_macos_major_version(""), None);
+        assert_eq!(parse_macos_major_version("0.1"), None);
+        assert_eq!(parse_macos_major_version("invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn jxl_policy_returns_explicit_501_when_macos_below_14_or_decoder_missing() {
+        let jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF".to_vec();
+        let bad_jxl_bytes = b"\xff\x0a\x00\x01\x02\x03".to_vec();
+        let valid_jxl_bytes = STANDARD.decode(VALID_1X1_JXL_B64).unwrap();
+        assert_eq!(valid_jxl_bytes.len(), 35);
+
+        let jpg_clone = jpeg_bytes.clone();
+        let bad_jxl_clone = bad_jxl_bytes.clone();
+        let valid_jxl_clone = valid_jxl_bytes.clone();
+
+        let app = Router::new()
+            .route(
+                "/only_valid_jxl.jxl",
+                get(move || {
+                    let body = valid_jxl_clone.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/jxl")],
+                            Bytes::from(body),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/fallback.jxl",
+                get(move || {
+                    let body = bad_jxl_clone.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/jxl")],
+                            Bytes::from(body),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/fallback.jpg",
+                get(move || {
+                    let body = jpg_clone.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/jpeg")],
+                            Bytes::from(body),
+                        )
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let valid_url =
+            reqwest::Url::parse(&format!("http://{addr}/only_valid_jxl.jxl")).unwrap();
+        let fallback_url =
+            reqwest::Url::parse(&format!("http://{addr}/fallback.jxl")).unwrap();
+
+        let env_macos12 = JxlDecoderEnv {
+            macos_major: Some(12),
+            sips_bin: None,
+            ffmpeg_bin: std::ffi::OsString::from("ffmpeg"),
+            ffmpeg_has_libjxl: false,
+        };
+        let err12 = fetch_browser_compatible_image_with_env(
+            &client,
+            valid_url.clone(),
+            Some(&env_macos12),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err12.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(err12.error, "jxl_can_macos_14_tro_len");
+        assert_eq!(err12.code, Some("jxl_requires_macos_14"));
+        let resp12 = err12.into_response();
+        assert_eq!(resp12.status(), StatusCode::NOT_IMPLEMENTED);
+        let body12 = axum::body::to_bytes(resp12.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json12: Value = serde_json::from_slice(&body12).unwrap();
+        assert_eq!(json12["error"], "jxl_can_macos_14_tro_len");
+        assert_eq!(json12["code"], "jxl_requires_macos_14");
+        assert!(json12["detail"].as_str().is_some_and(|s| s.contains("macOS 14")));
+
+        let env_macos13 = JxlDecoderEnv {
+            macos_major: Some(13),
+            sips_bin: None,
+            ffmpeg_bin: std::ffi::OsString::from("ffmpeg"),
+            ffmpeg_has_libjxl: false,
+        };
+        let err13 = fetch_browser_compatible_image_with_env(
+            &client,
+            valid_url.clone(),
+            Some(&env_macos13),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err13.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(err13.error, "jxl_can_macos_14_tro_len");
+        assert_eq!(err13.code, Some("jxl_requires_macos_14"));
+
+        let env_non_macos = JxlDecoderEnv {
+            macos_major: None,
+            sips_bin: None,
+            ffmpeg_bin: std::ffi::OsString::from("ffmpeg"),
+            ffmpeg_has_libjxl: false,
+        };
+        let err_non_macos = fetch_browser_compatible_image_with_env(
+            &client,
+            valid_url,
+            Some(&env_non_macos),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_non_macos.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(err_non_macos.error, "thieu_bo_giai_ma_jxl");
+        assert_eq!(err_non_macos.code, Some("jxl_decoder_unavailable"));
+
+        let (fb_mime, fb_data) = fetch_browser_compatible_image_with_env(
+            &client,
+            fallback_url,
+            Some(&env_macos12),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fb_mime, "image/jpeg");
+        assert_eq!(fb_data, jpeg_bytes);
+
+        srv_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jxl_policy_uses_sips_only_on_macos_14_plus_and_allows_libjxl_ffmpeg() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = crate::test_support::Fixture::new();
+        let dir = std::fs::canonicalize(&root.0).unwrap();
+        let valid_jxl = STANDARD.decode(VALID_1X1_JXL_B64).unwrap();
+        assert_eq!(valid_jxl.len(), 35);
+
+        let expected_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xd9".to_vec();
+        let jpg_src = dir.join("sample.jpg");
+        std::fs::write(&jpg_src, &expected_jpg).unwrap();
+
+        let write_exec = |path: &std::path::Path, script: &str| {
+            std::fs::write(path, script).unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+
+        let marker = dir.join("sips_invoked.marker");
+        let sips_ok = dir.join("sips_ok.sh");
+        write_exec(
+            &sips_ok,
+            &format!(
+                "#!/bin/sh\nset -eu\ntouch \"{}\"\ncp \"{}\" \"$6\"\n",
+                marker.display(),
+                jpg_src.display(),
+            ),
+        );
+
+        let sips_fail = dir.join("sips_fail.sh");
+        write_exec(&sips_fail, "#!/bin/sh\nexit 1\n");
+
+        let ffmpeg_ok = dir.join("ffmpeg_ok.sh");
+        write_exec(
+            &ffmpeg_ok,
+            &format!(
+                "#!/bin/sh\nset -eu\ncat >/dev/null\ncat \"{}\"\n",
+                jpg_src.display(),
+            ),
+        );
+
+        // Case 1: macOS 12 never invokes sips even if sips_bin is present
+        let env12 = JxlDecoderEnv {
+            macos_major: Some(12),
+            sips_bin: Some(sips_ok.clone()),
+            ffmpeg_bin: std::ffi::OsString::from("ffmpeg"),
+            ffmpeg_has_libjxl: false,
+        };
+        let res12 = transcode_jxl_to_jpeg_with_env(&env12, &valid_jxl).await;
+        assert_eq!(
+            res12,
+            Err(JxlTranscodeError::DecoderUnavailable {
+                macos_major: Some(12),
+            })
+        );
+        assert!(!marker.exists(), "sips must not be invoked on macOS < 14");
+
+        // Case 2: macOS 13 with FFmpeg libjxl succeeds via ffmpeg_ok without invoking sips
+        let env13_ffmpeg = JxlDecoderEnv {
+            macos_major: Some(13),
+            sips_bin: Some(sips_ok.clone()),
+            ffmpeg_bin: ffmpeg_ok.into_os_string(),
+            ffmpeg_has_libjxl: true,
+        };
+        let res13 = transcode_jxl_to_jpeg_with_env(&env13_ffmpeg, &valid_jxl).await;
+        assert_eq!(res13.as_deref(), Ok(expected_jpg.as_slice()));
+        assert!(!marker.exists(), "sips must not be invoked on macOS 13");
+
+        // Case 3: macOS 14 invokes sips and succeeds with the 35-byte JXL fixture
+        let env14 = JxlDecoderEnv {
+            macos_major: Some(14),
+            sips_bin: Some(sips_ok),
+            ffmpeg_bin: std::ffi::OsString::from("ffmpeg"),
+            ffmpeg_has_libjxl: false,
+        };
+        let res14 = transcode_jxl_to_jpeg_with_env(&env14, &valid_jxl).await;
+        assert_eq!(res14.as_deref(), Ok(expected_jpg.as_slice()));
+        assert!(marker.exists(), "sips should be invoked on macOS 14+");
+
+        // Case 4: macOS 14 when sips fails on corrupt JXL returns DecodeFailed -> 415
+        let corrupt_jxl = b"\xff\x0a\x00\x01\x02\x03".to_vec();
+        let env14_fail = JxlDecoderEnv {
+            macos_major: Some(14),
+            sips_bin: Some(sips_fail),
+            ffmpeg_bin: std::ffi::OsString::from("ffmpeg"),
+            ffmpeg_has_libjxl: false,
+        };
+        let res_fail = transcode_jxl_to_jpeg_with_env(&env14_fail, &corrupt_jxl).await;
+        assert_eq!(res_fail, Err(JxlTranscodeError::DecodeFailed));
+
+        let corrupt_clone = corrupt_jxl.clone();
+        let app = Router::new().route(
+            "/corrupt.jxl",
+            get(move || {
+                let body = corrupt_clone.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "image/jxl")],
+                        Bytes::from(body),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let corrupt_url = reqwest::Url::parse(&format!("http://{addr}/corrupt.jxl")).unwrap();
+        let err_fail = fetch_browser_compatible_image_with_env(
+            &client,
+            corrupt_url,
+            Some(&env14_fail),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_fail.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(err_fail.error, "khong_ho_tro_anh_jxl");
+        assert_eq!(err_fail.code, Some("jxl_decode_failed"));
+        let resp_fail = err_fail.into_response();
+        assert_eq!(resp_fail.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let body_fail = axum::body::to_bytes(resp_fail.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json_fail: Value = serde_json::from_slice(&body_fail).unwrap();
+        assert_eq!(json_fail["error"], "khong_ho_tro_anh_jxl");
+        assert_eq!(json_fail["code"], "jxl_decode_failed");
 
         srv_task.abort();
     }

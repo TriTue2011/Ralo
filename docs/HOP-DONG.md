@@ -235,7 +235,7 @@ Nhóm đường dành cho WebUI tab **Tường nhà** và điều khiển phiên
 | `POST /api/mobile/otp/verify` | `code:string` | Giống `POST /api/mobile/login` | Xác nhận mã OTP. |
 | `POST /api/mobile/logout` | `{}` | `{"ok":true}` | Đăng xuất phiên điện thoại, giữ phiên Web/PC. |
 | `GET /api/timeline/feed` | Query `cursor?` (hoặc tham số phân trang) | `posts:array`, `next_cursor?:string\|object\|null` | Tải dòng thời gian Nhật ký (text, ảnh, album, link, video, typofeed). |
-| `GET /api/timeline/image` | Query `url:string` | Nhị phân ảnh qua proxy (`no-referrer`) | Mọi ảnh Tường nhà trong WebUI đều đi qua proxy này. |
+| `GET /api/timeline/image` | Query `url:string` | Nhị phân ảnh qua proxy (`no-referrer`) | Mọi ảnh Tường nhà trong WebUI đều đi qua proxy này; ảnh `.jxl`/`?format=jxl` thử bản dự phòng `.jpg`/`.webp` trước, JXL thô yêu cầu macOS 14+ hoặc `FFMPEG_BIN` có `libjxl`. |
 | `GET /api/timeline/notifications` | Không thân | `notifications:array` | Danh sách thông báo tương tác Tường nhà gần đây. |
 | `POST /api/timeline/post` | `text:string`, `privacy?:"only_me"\|"friends"` | `ok:bool,fid?...` | Đăng bài chữ; UI mặc định `only_me`. |
 | `POST /api/timeline/post_photo` | Multipart `file`, `caption?:string`, `privacy?:"only_me"\|"friends"` | `ok:bool,fid?...` | Đăng bài kèm ảnh; UI mặc định `only_me`. |
@@ -246,3 +246,7 @@ Nhóm đường dành cho WebUI tab **Tường nhà** và điều khiển phiên
 | `POST /api/timeline/post/<fid>/delete` | `{}` | `ok:bool` | Xoá bài viết của chính mình. |
 
 - **Sự kiện SSE `/api/events`:** Khi nhận thông báo push Tường nhà mới từ socket điện thoại, máy chủ phát sự kiện `event: mobile_notification` với payload JSON `{"type":"mobile_notification","data":{...}}` để tab **Tường nhà** cập nhật dải thông báo trực tiếp mà không cần tải lại trang.
+- **Chính sách hỗ trợ ảnh JXL (`GET /api/timeline/image`):**
+  - Ảnh `.jxl` / `?format=jxl` luôn thử bản dự phòng `.jpg` / `.webp` trước (hoạt động trên mọi nền tảng).
+  - Giải mã JXL thô không có bản dự phòng yêu cầu **macOS 14+** (`/usr/bin/sips`) hoặc FFmpeg có `libjxl` (`FFMPEG_BIN`; bản FFmpeg LGPL đóng gói sẵn cho macOS không kèm `libjxl`).
+  - Phản hồi lỗi tường minh: trên macOS < 14 thiếu `libjxl` trả HTTP `501` `{"error":"jxl_can_macos_14_tro_len","code":"jxl_requires_macos_14","detail":"..."}`; trên nền tảng khác thiếu bộ giải mã JXL trả HTTP `501` `{"error":"thieu_bo_giai_ma_jxl","code":"jxl_decoder_unavailable","detail":"..."}`; khi có bộ giải mã nhưng dữ liệu JXL hỏng trả HTTP `415` `{"error":"khong_ho_tro_anh_jxl","code":"jxl_decode_failed","detail":"..."}`.
