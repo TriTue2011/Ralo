@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex, OnceLock
 use serde_json::{Value,json};
 use crate::{auth, events::EventHub, store::{self,Store,first}, webhooks::Webhooks, zalo::{contacts::{ContactBook, PLACEHOLDER_GROUP_MEMBER, is_valid_display_name, placeholder_for}, cursor::text}};
 
-pub fn parsed(value: &Value) -> Value {
+pub(crate) fn parsed(value: &Value) -> Value {
     value.as_str().and_then(|s|serde_json::from_str(s).ok()).unwrap_or_else(||value.clone())
 }
 
@@ -1023,6 +1023,72 @@ fn heal_reply_to(msg: &mut Value) {
     } else if msg["reply_to"].is_null() {
         msg["reply_to"] = enriched;
     }
+}
+
+fn mention_entry_matches(item: &Value, uid: &str) -> bool {
+    for key in ["uid", "userId", "id"] {
+        let val = text(&item[key]);
+        if !val.is_empty() && val != "-1" && val == uid {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn message_mentions_uid(msg: &Value, uid: &str) -> bool {
+    let uid = uid.trim();
+    if uid.is_empty() || uid == "-1" {
+        return false;
+    }
+    for source in [&msg["mentions"], &msg["raw"]["mentions"], &msg["raw"]["mentionInfo"]] {
+        let matched = if let Some(list) = source.as_array() {
+            list.iter().any(|item| mention_entry_matches(item, uid))
+        } else if let Some(s) = source.as_str() {
+            serde_json::from_str::<Value>(s)
+                .ok()
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|item| mention_entry_matches(item, uid)))
+        } else {
+            false
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_friend_request_message(msg: &Value) -> bool {
+    let msg_type = first(&msg["raw"], &["msgType", "type"]).to_ascii_lowercase();
+    let content = parsed(&msg["raw"]["content"]);
+    let action = first(&content, &["action"]).to_ascii_lowercase();
+    let msg_kind = msg["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        msg_type.as_str(),
+        "friend_request"
+            | "chat.friend.req"
+            | "chat.friend_request"
+            | "friend.request"
+            | "event.friend"
+            | "chat.addfriend"
+            | "friend.add"
+            | "chat.friend"
+            | "friend"
+    ) || matches!(
+        action.as_str(),
+        "recommened.friend"
+            | "recommended.friend"
+            | "friend.request"
+            | "friend_request"
+            | "recommened.addfriend"
+            | "recommended.addfriend"
+    ) || msg_kind == "friend_request"
+        || msg_type.contains("friend_req")
+        || msg_type.contains("friendreq")
+        || action.contains("friend_req")
+        || action.contains("friendreq")
+        || (msg_type == "chat.recommended" && action.contains("friend"))
 }
 
 /// Tin đã lưu TRƯỚC khi app biết loại tin hệ thống (chữ giữ chỗ «sendBubbleMessage», chữ rỗng): tính lại từ `raw` (port `_heal` của message_store.py).
@@ -2138,6 +2204,115 @@ impl Ingress {
             let contact_status = self.contact_status(&kind, &thread);
             let stranger = contact_status == "stranger";
             self.events.publish_for(&self.own,json!({"type":"message","thread_type":kind,"thread_id":thread,"msg":msg,"stranger":stranger,"contact_status":contact_status,"received_at":auth::now()}));
+            if msg["is_self"] != true && msg["recalled"] != true {
+                let mut notifs: Vec<(String, &'static str, String, String, String, String, String, f64)> =
+                    Vec::new();
+                let ts = msg["time"]
+                    .as_f64()
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or_else(auth::now);
+                let msg_id = text(&msg["id"]);
+                let dedup_key = store::dedup_key(&msg);
+                let sender_name = text(&msg["sender_name"]);
+                let preview = {
+                    let t = text(&msg["text"]);
+                    let raw_text = if t.is_empty() {
+                        text(&msg["file_name"])
+                    } else {
+                        t
+                    };
+                    raw_text.chars().take(240).collect::<String>()
+                };
+                if kind == "group" && message_mentions_uid(&msg, &self.own) {
+                    let group_name = book
+                        .as_deref()
+                        .and_then(|b| b.name("group", &thread))
+                        .unwrap_or_default();
+                    let title = if !sender_name.is_empty() && !group_name.is_empty() {
+                        format!("{sender_name} · {group_name}")
+                    } else if !sender_name.is_empty() {
+                        sender_name.clone()
+                    } else if !group_name.is_empty() {
+                        group_name
+                    } else {
+                        "Nhắc đến bạn".to_owned()
+                    };
+                    notifs.push((
+                        format!("mention:{kind}:{thread}:{dedup_key}"),
+                        "mention",
+                        title,
+                        preview.clone(),
+                        kind.clone(),
+                        thread.clone(),
+                        msg_id.clone(),
+                        ts,
+                    ));
+                }
+                if msg["call_record"].is_object() && msg["call_record"]["missed"] == true {
+                    let call_id = text(&msg["call_record"]["call_id"]);
+                    let nid = if !call_id.is_empty() {
+                        format!("missed_call:{call_id}")
+                    } else {
+                        format!("missed_call:{kind}:{thread}:{dedup_key}")
+                    };
+                    let title = if !sender_name.is_empty() {
+                        sender_name.clone()
+                    } else {
+                        "Cuộc gọi nhỡ".to_owned()
+                    };
+                    let body = {
+                        let ct = text(&msg["call_record"]["text"]);
+                        if ct.is_empty() {
+                            "Cuộc gọi nhỡ".to_owned()
+                        } else {
+                            ct
+                        }
+                    };
+                    notifs.push((
+                        nid,
+                        "missed_call",
+                        title,
+                        body,
+                        kind.clone(),
+                        thread.clone(),
+                        msg_id.clone(),
+                        ts,
+                    ));
+                }
+                if is_friend_request_message(&msg) {
+                    let title = if !sender_name.is_empty() {
+                        sender_name.clone()
+                    } else {
+                        "Lời mời kết bạn".to_owned()
+                    };
+                    let body = if preview.is_empty() {
+                        "Đã gửi lời mời kết bạn".to_owned()
+                    } else {
+                        preview.clone()
+                    };
+                    notifs.push((
+                        format!("friend_request:{kind}:{thread}:{dedup_key}"),
+                        "friend_request",
+                        title,
+                        body,
+                        kind.clone(),
+                        thread.clone(),
+                        msg_id.clone(),
+                        ts,
+                    ));
+                }
+                if !notifs.is_empty() {
+                    let store = self.store.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for (id, nkind, title, body, ttype, tid, mid, ts) in notifs {
+                            let _ = store.record_notification(
+                                &id, nkind, &title, &body, &ttype, &tid, &mid, ts,
+                            );
+                        }
+                    })
+                    .await;
+                }
+            }
             // Bản ghi cuộc gọi đã có sự kiện call.*; đẩy sang HA sẽ khiến trợ lý AI «trả lời» nó (server.py:2334 của bản Python).
             if msg["is_self"]!=true && msg["call_record"].is_null() {
                 let mut payload=json!({"event":"message","type":"message.received","account_id":self.own,"account":self.own,"sent_at":auth::now() as u64,
@@ -2492,6 +2667,24 @@ mod tests {
         // Tin thường không bị đụng.
         let plain = json!({"id":"x","kind":"text","text":"xin chào","thread_type":"user","raw":{}});
         assert_eq!(heal(&plain, "fake-own"), plain);
+    }
+
+    #[tokio::test]
+    async fn ordinary_stranger_message_does_not_create_friend_request() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "fake-own").unwrap());
+        let ingress = Ingress::new(store.clone(), Arc::new(EventHub::default()),
+            Webhooks::open(&root.0, &json!({})), "fake-own".into());
+        *ingress.friends.lock().unwrap() = Some(Default::default());
+        assert_eq!(ingress.contact_status("user", "unknown-peer"), "stranger");
+        assert_eq!(ingress.handle(json!({"msgs":[{"msgId":"stranger-normal",
+            "uidFrom":"unknown-peer","idTo":"fake-own","msgType":"webchat",
+            "content":"Xin chào","ts":1700000001000_i64}]})).await.unwrap(), 1);
+        assert_eq!(store.list_notifications(Some("friend_request"), false, 50).unwrap().0.len(), 0);
+        assert_eq!(ingress.handle(json!({"msgs":[{"msgId":"actual-request",
+            "uidFrom":"unknown-peer","idTo":"fake-own","msgType":"chat.friend.req",
+            "content":"Kết bạn nhé","ts":1700000002000_i64}]})).await.unwrap(), 1);
+        assert_eq!(store.list_notifications(Some("friend_request"), false, 50).unwrap().0.len(), 1);
     }
 
     /// Bản ghi cuộc gọi vẫn tới WebUI (sự kiện «message») nhưng KHÔNG đẩy sang HA qua webhook (nếu không trợ lý AI «trả lời» nó).

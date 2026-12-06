@@ -31,6 +31,9 @@ mod file_inbox;
 mod desktop_api;
 mod feed;
 mod ai_api;
+mod export_api;
+mod backup_api;
+mod notifications_api;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -207,7 +210,13 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/ai/pin",post(ai_api::set_pin))
         .route("/api/ai/models",post(ai_api::list_models))
         .route("/api/ai/test",post(ai_api::test_source))
-        .route("/api/ai/suggest",post(ai_api::suggest));
+        .route("/api/ai/suggest",post(ai_api::suggest))
+        .route("/api/notifications", get(notifications_api::list))
+        .route("/api/notifications/read", post(notifications_api::mark_read))
+        .route("/api/thread/{id}/export", get(export_api::export_thread))
+        .route("/api/backup", get(backup_api::get_config).post(backup_api::save_config))
+        .route("/api/backup/run", post(backup_api::run_now))
+        .route("/api/backup/download/{name}", get(backup_api::download));
     for path in GET_STUBS { routes = routes.route(path, get(stub)); }
     for path in POST_STUBS { routes = routes.route(path, post(stub)); }
     for path in GET_ZALO_STUBS { routes = routes.route(path, get(zalo_stub)); }
@@ -759,3 +768,4 @@ mod p0_b1_tests;
 mod wallpaper_tests;
 #[cfg(test)]
 mod ai_tests;
+mod mefun1_tests;

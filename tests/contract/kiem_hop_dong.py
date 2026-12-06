@@ -241,7 +241,7 @@ def account_list_shape(body):
     defaults = []
     for account in body["accounts"]:
         shape(account, {"uid": str, "phonenum": str, "login": bool, "default": bool, "label": str},
-              "account", {"client": str, "send2me_id": str})
+              "account", {"client": str, "send2me_id": str, "unread": int, "display_name": str, "avatar": str})
         require(account["uid"] and len(account["uid"]) <= 64, "account: sai UID")
         uids.append(account["uid"])
         if account["default"]:

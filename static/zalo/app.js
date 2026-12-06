@@ -25,7 +25,8 @@ const ICONS = {
   eye_off: '<path d="M17.9 17.9A10.9 10.9 0 0 1 12 19c-6.4 0-10-7-10-7a18.5 18.5 0 0 1 5.1-5.9M9.9 5.2A10.6 10.6 0 0 1 12 5c6.4 0 10 7 10 7a18.5 18.5 0 0 1-2.2 3.2M14.1 14.1a3 3 0 0 1-4.2-4.2M3 3l18 18"/>',
   feed: '<rect class="duo" x="3.5" y="4" width="17" height="16" rx="2.5"/><rect x="3.5" y="4" width="17" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M12 9.5h4.5M7.5 14h9M7.5 17.5h6"/>',
   feed_fill: '<path class="fill" fill-rule="evenodd" d="M6 4h12a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 18 20H6a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 6 4z M8.5 8a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z M12 8.7a.8.8 0 0 0 0 1.6h4.5a.8.8 0 0 0 0-1.6H12z M7.5 13.2a.8.8 0 0 0 0 1.6h9a.8.8 0 0 0 0-1.6h-9z M7.5 16.7a.8.8 0 0 0 0 1.6h6a.8.8 0 0 0 0-1.6h-6z"/>',
-  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>',
+  bell: '<path class="duo" d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>',
+  bell_fill: '<path class="fill" d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0" stroke-width="2"/>',
   cog: '<path class="duo" d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   cog_fill: '<path class="fill" fill-rule="evenodd" d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z M8.8 12a3.2 3.2 0 1 0 6.4 0 3.2 3.2 0 1 0-6.4 0z"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-3.6-3.6"/>',
@@ -87,6 +88,7 @@ const ICONS = {
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
   eye_off: '<path d="M3 3l18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.9 5.1A9.8 9.8 0 0 1 12 5c6.4 0 10 7 10 7a16.7 16.7 0 0 1-3.3 4.3"/><path d="M6.6 6.6C4.2 8.2 2 12 2 12s3.6 7 10 7c1.6 0 3-.4 4.3-1"/>',
   external: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 19V8a1.5 1.5 0 0 1 1.5-1.5H10"/>',
+  download: '<path d="M12 4v11M7 11l5 5 5-5"/><path d="M4 19h16"/>',
 };
 function svg(name) {
   const s = document.createElementNS(NS, "svg");
@@ -257,6 +259,8 @@ const S = {
   quickMsgs: null, quickMsgsUid: "", quickMsgsErr: "", qmIdx: 0,
   desktop: "", desktopDevs: null,
   send2meId: "", unpinnedLocal: new Set(), mutes: new Map(), syncingCloud: false,
+  accounts: [],
+  notif: { items: [], counts: null, unread: 0, filter: "all", loading: false, loaded: false, err: "" },
   phoneLookup: emptyPhoneLookup(),
 };
 const isMacDesktop = () => S.desktop === "macos";
@@ -559,8 +563,19 @@ function closePop() {
 }
 function popup(anchor, items, opts) {
   closePop();
-  const el = h("div", { class: "pop", role: "menu" }, items.map((it) => it === "-" ? h("hr") :
-    h("button", { type: "button", role: "menuitem", class: it.red ? "red" : "", onclick: () => { closePop(); it.run(); } }, it.icon ? svg(it.icon) : null, it.label)));
+  const el = h("div", { class: "pop", role: "menu" }, items.map((it) => {
+    if (it === "-") return h("hr");
+    if (it && (it.avatarRow || it.sub || it.badge)) {
+      const badgeNum = Number(it.badge || 0);
+      return h("button", { type: "button", role: "menuitem", class: "pop-acc" + (it.red ? " red" : ""), onclick: () => { closePop(); it.run(); } },
+        it.avatarRow ? avatar(it.avatarRow, "sm") : (it.icon ? svg(it.icon) : null),
+        h("span", { class: "pop-acc-main" },
+          h("span", { class: "pop-acc-name" }, it.label),
+          it.sub ? h("span", { class: "pop-acc-sub" }, it.sub) : null),
+        badgeNum > 0 ? h("span", { class: "pop-acc-badge" }, badgeNum > 99 ? "99+" : String(badgeNum)) : null);
+    }
+    return h("button", { type: "button", role: "menuitem", class: it.red ? "red" : "", onclick: () => { closePop(); it.run(); } }, it.icon ? svg(it.icon) : null, it.label);
+  }));
   document.body.append(el); popEl = el;
   const r = anchor.getBoundingClientRect(), w = el.offsetWidth, hgt = el.offsetHeight;
   let left = (opts && opts.right) ? r.right + 6 : r.left, top = (opts && opts.up) ? r.bottom - hgt : r.bottom + 4;
@@ -572,7 +587,7 @@ document.addEventListener("click", (e) => { if (popEl && !popEl.contains(e.targe
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePop(); });
 
 // ---- điều hướng ---------------------------------------------------------------------
-const WIDE = new Set(["feed", "watch", "services", "settings", "cloud"]);
+const WIDE = new Set(["feed", "watch", "services", "settings", "cloud", "notifications"]);
 const LIST_TABS = new Set(["chats", "contacts", "calls"]);
 function syncRailButtons(tab) {
   const btns = [...document.querySelectorAll(".rail-btn[data-tab]")];
@@ -619,6 +634,7 @@ function setTab(tab) {
   if (tab === "feed") renderFeed();
   if (tab === "watch") renderWatch();
   if (tab === "cloud") renderCloud();
+  if (tab === "notifications") renderNotifications();
   syncInfo();
   if (tab === "chats" && S.cur) onVisibilityOrFocus();
 }
@@ -6993,11 +7009,113 @@ function muteRow(row, d) {
       if (typeof setLocalMute === "function") setLocalMute(row, v);
     }));
 }
+function parseDispositionFilename(headerVal) {
+  if (!headerVal) return "";
+  const utf8 = /filename\*=UTF-8''([^;\s]+)/i.exec(headerVal);
+  if (utf8) {
+    try { return decodeURIComponent(utf8[1]).replace(/[/\\:*?"<>|]+/g, "_"); } catch (e) { /* bỏ qua tên lỗi */ }
+  }
+  const plainMatch = /filename="?([^";\n]+)"?/i.exec(headerVal);
+  return plainMatch ? plainMatch[1].trim().replace(/[/\\:*?"<>|]+/g, "_") : "";
+}
+async function downloadApiBlob(url, fallbackName) {
+  const r = await fetch(url);
+  if (r.status === 401) {
+    const data = await r.json().catch(() => ({}));
+    if (data.error === "chua_dang_nhap_app") { location.href = (window.__zIng || "") + "/login"; throw new Error("chua_dang_nhap_app"); }
+    throw new Error((data && data.error) || "HTTP 401");
+  }
+  if (r.status === 423) { showPrivacyLock(); throw new Error("privacy_locked"); }
+  if (!r.ok) {
+    const data = await r.json().catch(() => null);
+    throw new Error((data && (data.error || data.detail || data.message)) || ("HTTP " + r.status));
+  }
+  const disp = r.headers && typeof r.headers.get === "function" ? r.headers.get("Content-Disposition") : "";
+  const fname = parseDispositionFilename(disp) || fallbackName || "ralo-download";
+  const blob = await r.blob();
+  const bUrl = URL.createObjectURL(blob);
+  const a = h("a", { href: bUrl, download: fname });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => { try { URL.revokeObjectURL(bUrl); } catch (e) { /* đã thu hồi */ } }, 1500);
+  return fname;
+}
+function buildExportUrl(row, opts) {
+  if (!row || !row.id) return "";
+  const o = opts || {};
+  const qs = new URLSearchParams();
+  if (location.origin && /^https?:\/\//i.test(location.origin)) qs.set("origin", location.origin);
+  qs.set("type", row.type === "group" ? "group" : "user");
+  qs.set("format", o.format || "html");
+  qs.set("tz_offset_min", String(-new Date().getTimezoneOffset()));
+  if (o.from) qs.set("from", String(o.from));
+  if (o.to) qs.set("to", String(o.to));
+  return withAcct("/api/thread/" + encodeURIComponent(String(row.id)) + "/export?" + qs.toString());
+}
+function openExportModal(row) {
+  if (!row || !row.id) return;
+  const old = $("exp-dlg");
+  if (old) { if (old._close) old._close(); else old.remove(); }
+  const fmtSel = h("select", { id: "exp-format", "aria-label": "Định dạng xuất" },
+    h("option", { value: "html", selected: true }, "HTML (mở xem trên trình duyệt)"),
+    h("option", { value: "txt" }, "Văn bản thuần (.txt)"),
+    h("option", { value: "json" }, "JSON (dữ liệu đầy đủ)"));
+  const fromIn = h("input", { type: "date", id: "exp-from", "aria-label": "Từ ngày" });
+  const toIn = h("input", { type: "date", id: "exp-to", "aria-label": "Đến ngày" });
+  const statusEl = h("p", { class: "inote", id: "exp-status", role: "status" });
+  let dlg;
+  const closeDlg = () => { document.removeEventListener("keydown", onKey, true); if (dlg) dlg.remove(); };
+  const isAlive = () => !!(dlg && dlg.parentNode && dlg.isConnected !== false);
+  const dlBtn = h("button", { type: "button", class: "btn primary", id: "exp-download", onclick: async () => {
+    const format = fmtSel.value || "html";
+    const from = fromIn.value || "";
+    const to = toIn.value || "";
+    if (from && to && from > to) {
+      statusEl.textContent = "Ngày bắt đầu phải trước hoặc bằng ngày kết thúc.";
+      return;
+    }
+    const url = buildExportUrl(row, { format, from, to });
+    const safeId = String(row.id).replace(/[^A-Za-z0-9_-]/g, "_");
+    const fallbackName = "ralo-" + (row.type === "group" ? "nhom" : "hoi-thoai") + "-" + safeId + "." + format;
+    dlBtn.disabled = true;
+    statusEl.textContent = "Đang xuất hội thoại…";
+    try {
+      await downloadApiBlob(url, fallbackName);
+      if (!isAlive()) return;
+      closeDlg();
+      toast("Đã tải tệp xuất hội thoại.");
+    } catch (e) {
+      if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) { closeDlg(); return; }
+      if (!isAlive()) return;
+      statusEl.textContent = "Không xuất được: " + ((e && e.message) || e);
+    } finally {
+      if (isAlive()) dlBtn.disabled = false;
+    }
+  } }, "Tải xuống");
+  const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); if (e.stopPropagation) e.stopPropagation(); closeDlg(); } };
+  dlg = h("div", { class: "fwd-dlg", id: "exp-dlg", role: "dialog", "aria-modal": "true", "aria-label": "Xuất hội thoại" },
+    h("div", { class: "fwd-box" },
+      h("div", { class: "fwd-t" }, "Xuất hội thoại — " + displayName(row)),
+      h("div", { class: "exp-grid" },
+        h("div", { class: "field" }, h("label", { for: "exp-format" }, "Định dạng"), fmtSel),
+        h("div", { class: "field" }, h("label", { for: "exp-from" }, "Từ ngày (tuỳ chọn)"), fromIn),
+        h("div", { class: "field" }, h("label", { for: "exp-to" }, "Đến ngày (tuỳ chọn)"), toIn)),
+      statusEl,
+      h("div", { class: "wp-actions" },
+        h("button", { type: "button", class: "btn", onclick: closeDlg }, "Đóng"),
+        dlBtn)));
+  dlg._close = closeDlg;
+  document.body.append(dlg);
+  document.addEventListener("keydown", onKey, true);
+  fmtSel.focus();
+}
+const exportActionBtn = (row) => h("button", { class: "iact", type: "button", id: "btn-info-export", onclick: () => openExportModal(row) }, h("span", { class: "c" }, svg("download")), "Xuất hội thoại");
 // Lấy dữ liệu và dựng hai phần: «top» (nút nhanh, nằm dưới tên) và «rest» (các mục bên dưới). Phần tử được giữ nguyên giữa các lần vẽ lại để thao tác dở (đang chọn) không bị dựng lại.
 function infoExtras(row) {
   const key = rowKey(row), c = S.xi;
   if (c && c.key === key && Date.now() - c.at < 60000) return c;
-  const x = { key, at: Date.now(), top: h("div", { class: "info-acts" }), rest: h("div", { class: "ixtra" }, h("p", { class: "inote isec" }, "Đang tải cài đặt…")) };
+  const x = { key, at: Date.now(), top: h("div", { class: "info-acts" }, exportActionBtn(row)), rest: h("div", { class: "ixtra" }, h("p", { class: "inote isec" }, "Đang tải cài đặt…")) };
   S.xi = x;
   buildExtras(row, x).catch((e) => { if (S.xi === x) put(x.rest, h("p", { class: "notice bad isec" }, "Không tải được: " + (e && e.message || e))); });
   return x;
@@ -7067,6 +7185,7 @@ async function buildExtras(row, x) {
   }) }, h("span", { class: "c" }, svg("bell")), muted ? "Bật thông báo" : "Tắt thông báo"));
   if (!g && !special) quick.push(h("button", { class: "iact", type: "button", onclick: () => makeGroupWith(row) }, h("span", { class: "c" }, svg("userplus")), "Tạo nhóm"));
   if (cloud || oa) quick.push(h("button", { class: "iact", type: "button", onclick: () => syncCloudHistory(row) }, h("span", { class: "c" }, svg("refresh")), cloud ? "Đồng bộ Cloud" : "Đồng bộ lịch sử"));
+  quick.push(exportActionBtn(row));
   put(x.top, quick);
   const out = [];
   if (g) {
@@ -10598,6 +10717,256 @@ async function renderWatch() {
         })))));
 }
 
+// ---- trung tâm thông báo ---------------------------------------------------------------------------------------------
+const NOTIF_FILTERS = [
+  ["all", "Tất cả"],
+  ["unread", "Chưa đọc"],
+  ["mention", "Nhắc đến"],
+  ["missed_call", "Cuộc gọi nhỡ"],
+  ["friend_request", "Lời mời kết bạn"],
+  ["sync_error", "Lỗi đồng bộ"],
+];
+function notifKindMeta(kind) {
+  if (kind === "mention") return { icon: "chat", label: "Nhắc đến" };
+  if (kind === "missed_call") return { icon: "phone", label: "Cuộc gọi nhỡ" };
+  if (kind === "friend_request") return { icon: "userplus", label: "Lời mời kết bạn" };
+  if (kind === "sync_error") return { icon: "flag", label: "Lỗi đồng bộ" };
+  return { icon: "bell", label: "Thông báo" };
+}
+function notifCountsOf(notif) {
+  const items = Array.isArray(notif && notif.items) ? notif.items : [];
+  const c = (notif && notif.counts && typeof notif.counts === "object") ? notif.counts : null;
+  const unread = (notif && typeof notif.unread === "number") ? notif.unread : items.filter((x) => x && x.unread).length;
+  const byKind = (k) => (c && typeof c[k] === "number") ? c[k] : items.filter((x) => x && x.kind === k).length;
+  return {
+    all: (c && typeof c.all === "number") ? c.all : items.length,
+    unread: (c && typeof c.unread === "number") ? c.unread : unread,
+    mention: byKind("mention"),
+    missed_call: byKind("missed_call"),
+    friend_request: byKind("friend_request"),
+    sync_error: byKind("sync_error"),
+  };
+}
+function syncNotifBadge() {
+  const dot = $("dot-notifications");
+  if (!dot) return;
+  const unread = Number((S.notif && S.notif.unread) || 0);
+  dot.hidden = unread <= 0;
+  dot.textContent = unread > 99 ? "99+" : (unread > 0 ? String(unread) : "");
+}
+let notifLoadSeq = 0;
+async function loadNotifications(silent) {
+  const reqUid = S.uid;
+  const seq = ++notifLoadSeq;
+  if (!S.notif) S.notif = { items: [], counts: null, unread: 0, filter: "all", loading: false, loaded: false, err: "" };
+  if (!silent) {
+    S.notif.loading = true;
+    S.notif.err = "";
+    if (S.tab === "notifications") renderNotifications();
+  }
+  let d;
+  try {
+    d = await api("/api/notifications?limit=100");
+  } catch (e) {
+    if (seq !== notifLoadSeq || S.uid !== reqUid) return null;
+    S.notif.loading = false;
+    if (!silent) S.notif.err = "Không tải được thông báo: " + ((e && e.message) || "lỗi mạng");
+    if (S.tab === "notifications") renderNotifications();
+    return null;
+  }
+  if (seq !== notifLoadSeq || S.uid !== reqUid) return null;
+  S.notif.loading = false;
+  if (!d || d.error) {
+    if (!silent) S.notif.err = (d && d.error) ? String(d.error) : "Không tải được thông báo";
+  } else {
+    const items = Array.isArray(d.items) ? d.items : [];
+    const unread = typeof d.unread === "number" ? Math.max(0, d.unread) : items.filter((x) => x && x.unread).length;
+    S.notif.items = items;
+    S.notif.counts = d.counts && typeof d.counts === "object" ? d.counts : null;
+    S.notif.unread = unread;
+    S.notif.loaded = true;
+    S.notif.err = "";
+  }
+  syncNotifBadge();
+  if (S.tab === "notifications") renderNotifications();
+  return d;
+}
+async function markNotificationRead(idOrAll, kind) {
+  const reqUid = S.uid;
+  const isAll = idOrAll === true || idOrAll === "all";
+  const body = isAll
+    ? Object.assign({ all: true }, kind && kind !== "all" && kind !== "unread" ? { kind } : null)
+    : { id: idOrAll };
+  let r;
+  try {
+    r = await api("/api/notifications/read", "POST", body);
+  } catch (e) {
+    if (S.uid !== reqUid) return false;
+    toast("Không cập nhật được thông báo: " + ((e && e.message) || "lỗi mạng"), 4000);
+    return false;
+  }
+  if (S.uid !== reqUid) return false;
+  if (!r || r.error) {
+    toast("Không cập nhật được: " + ((r && r.error) || "lỗi không rõ"), 4000);
+    return false;
+  }
+  if (S.notif && Array.isArray(S.notif.items)) {
+    let flipped = 0;
+    for (const it of S.notif.items) {
+      if (!it) continue;
+      if (isAll) {
+        if (!kind || kind === "all" || kind === "unread" || it.kind === kind) {
+          if (it.unread) flipped++;
+          it.unread = false;
+        }
+      } else if (it.id === idOrAll) {
+        if (it.unread) flipped++;
+        it.unread = false;
+      }
+    }
+    const localUnread = S.notif.items.filter((x) => x && x.unread).length;
+    const prevUnread = typeof S.notif.unread === "number" ? S.notif.unread : localUnread;
+    S.notif.unread = typeof r.unread === "number"
+      ? Math.max(0, r.unread)
+      : (isAll && (!kind || kind === "all" || kind === "unread") ? 0 : Math.max(localUnread, prevUnread - flipped));
+    if (r.counts && typeof r.counts === "object") {
+      S.notif.counts = r.counts;
+    } else if (S.notif.counts && typeof S.notif.counts === "object") {
+      S.notif.counts = Object.assign({}, S.notif.counts, { unread: S.notif.unread });
+    }
+    syncNotifBadge();
+    if (S.tab === "notifications") renderNotifications();
+  }
+  await loadNotifications(true);
+  return true;
+}
+function openNotificationTarget(item) {
+  if (!item) return;
+  if (item.unread && item.id != null) markNotificationRead(item.id).catch(() => {});
+  if (item.thread_type && item.thread_id) {
+    const tt = item.thread_type === "group" ? "group" : "user";
+    const tid = String(item.thread_id);
+    if (S.tab !== "chats") setTab("chats");
+    const row = rowOf(tt, tid)
+      || (S.conv[tt + "|" + tid] ? convRow(S.conv[tt + "|" + tid]) : null)
+      || { type: tt, id: tid, name: item.title || "" };
+    openThread(row);
+    return;
+  }
+  if (item.kind === "sync_error") {
+    openSettings("diag");
+  }
+}
+function renderNotifications() {
+  const box = $("notif-page");
+  if (!box) return;
+  if (!S.notif) S.notif = { items: [], counts: null, unread: 0, filter: "all", loading: false, loaded: false, err: "" };
+  if (!S.notif.loaded && !S.notif.loading && !S.notif.err) {
+    loadNotifications(false);
+    return;
+  }
+  const counts = notifCountsOf(S.notif);
+  const sub = $("notif-sub");
+  if (sub) {
+    if (S.notif.loading && !S.notif.loaded) sub.textContent = "Đang tải…";
+    else if (S.notif.err && !S.notif.loaded) sub.textContent = "Không tải được";
+    else sub.textContent = counts.unread > 0 ? (counts.unread + " chưa đọc · " + counts.all + " thông báo") : (counts.all + " thông báo");
+  }
+  const filter = S.notif.filter || "all";
+  const allItems = Array.isArray(S.notif.items) ? S.notif.items : [];
+  const filtered = allItems.filter((it) => {
+    if (!it) return false;
+    if (filter === "all") return true;
+    if (filter === "unread") return !!it.unread;
+    return it.kind === filter;
+  });
+  const headBar = h("div", { class: "notif-head-bar" },
+    h("div", { class: "chips", role: "group", "aria-label": "Lọc thông báo" },
+      NOTIF_FILTERS.map(([id, label]) => {
+        const cnt = Number(counts[id] || 0);
+        return h("button", {
+          class: "chip",
+          type: "button",
+          "data-notif-filter": id,
+          "aria-pressed": String(filter === id),
+          onclick: () => { S.notif.filter = id; renderNotifications(); },
+        }, label + (cnt > 0 ? " (" + cnt + ")" : ""));
+      })),
+    h("button", {
+      class: "btn sm",
+      type: "button",
+      id: "btn-notif-read-all",
+      disabled: counts.unread <= 0,
+      onclick: () => markNotificationRead(true, filter),
+    }, "Đánh dấu tất cả đã xem"));
+
+  const kids = [headBar];
+  if (S.notif.loading && !S.notif.loaded) {
+    kids.push(h("div", { class: "card wide" }, h("p", { class: "inote" }, "Đang tải thông báo…")));
+    put(box, kids);
+    return;
+  }
+  if (S.notif.err) {
+    kids.push(h("div", { class: "card wide" },
+      h("p", { class: "notice bad", style: "margin:0" }, S.notif.err),
+      h("button", { class: "btn sm", type: "button", style: "margin-top:.5rem", onclick: () => loadNotifications(false) }, "Thử lại")));
+  }
+  if (!filtered.length) {
+    kids.push(h("div", { class: "card wide" }, h("p", { class: "inote" },
+      filter === "unread" ? "Không có thông báo chưa đọc." : "Chưa có thông báo nào.")));
+    put(box, kids);
+    return;
+  }
+  const now = new Date();
+  const todayKey = now.getFullYear() + "-" + now.getMonth() + "-" + now.getDate();
+  const todayItems = [], earlierItems = [];
+  for (const it of filtered) {
+    const rawTs = Number(it.ts || 0);
+    const tsSec = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+    const d = tsSec > 0 ? new Date(tsSec * 1000) : null;
+    const k = d ? (d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate()) : "";
+    if (k === todayKey) todayItems.push({ it, tsSec });
+    else earlierItems.push({ it, tsSec });
+  }
+  const renderCard = ({ it, tsSec }) => {
+    const meta = notifKindMeta(it.kind);
+    return h("div", {
+      class: "notif-card" + (it.unread ? " unread" : ""),
+      role: "button",
+      tabindex: "0",
+      onclick: () => openNotificationTarget(it),
+      onkeydown: (e) => {
+        if (e.target && e.target.closest && e.target.closest("button,a,input,select,textarea")) return;
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openNotificationTarget(it); }
+      },
+    },
+      h("span", { class: "notif-ico" }, svg(meta.icon)),
+      h("div", { class: "notif-main" },
+        h("div", { class: "notif-title" }, it.title || meta.label),
+        it.body ? h("div", { class: "notif-body" }, String(it.body)) : null,
+        h("div", { class: "notif-meta" },
+          h("span", { class: "pill" + (it.unread ? " wip" : "") }, meta.label),
+          tsSec > 0 ? h("span", {}, fmtDT(tsSec)) : null)),
+      it.unread ? h("div", { class: "notif-acts" },
+        h("button", {
+          class: "btn sm",
+          type: "button",
+          onclick: (e) => { e.stopPropagation(); markNotificationRead(it.id); },
+        }, "Đã xem")) : null);
+  };
+  if (todayItems.length) {
+    kids.push(h("section", { class: "notif-group" },
+      h("h3", { class: "notif-group-title" }, "Hôm nay"),
+      todayItems.map(renderCard)));
+  }
+  if (earlierItems.length) {
+    kids.push(h("section", { class: "notif-group" },
+      h("h3", { class: "notif-group-title" }, "Trước đó"),
+      earlierItems.map(renderCard)));
+  }
+  put(box, kids);
+}
+
 // ---- Cloud của tôi (chỉ đọc) --------------------------------------------------------------------------------------------------
 // Tab Cloud chỉ HIỂN THỊ dung lượng + cấu hình qua backend Ralo (POST /api/svc/<action>).
 // Không gọi viewer key/khóa giải mã, không gọi upload URL, di trú, reset queue, không gọi thẳng route PC cũ.
@@ -12074,7 +12443,63 @@ function profileForm(pr) {
 }
 // ---- Nhiều tài khoản Ralo: danh sách, đặt tài khoản đang dùng, đổi tên gọi, đăng xuất từng tài khoản, THÊM tài khoản bằng QR -------------------------------------
 // «Đang dùng» = tài khoản mặc định của app (áp cho MỌI trình duyệt dùng app này). Home Assistant chọn tài khoản riêng theo từng mục cấu hình nên không bị ảnh hưởng.
-const accName = (a) => a.label || a.phonenum || a.uid;
+const accName = (a) => (a && (a.label || a.display_name || a.phonenum || a.uid)) || "";
+function accountSubtitle(a) {
+  if (!a) return "";
+  const parts = [];
+  const name = accName(a);
+  if (a.display_name && a.display_name !== name) parts.push(a.display_name);
+  if (a.phonenum && a.phonenum !== name && a.phonenum !== a.display_name) parts.push(a.phonenum);
+  if (!a.login) parts.push("chưa đăng nhập");
+  return parts.join(" · ");
+}
+function currentAccountLabel() {
+  const list = Array.isArray(S.accounts) ? S.accounts : [];
+  const uid = String(S.uid || "");
+  const a = uid ? list.find((x) => x && String(x.uid) === uid) : null;
+  if (a) {
+    const lbl = accName(a);
+    if (lbl) return lbl;
+  }
+  if (S.me && S.me.name && S.me.name !== "Tôi") return S.me.name;
+  return "";
+}
+function syncAccountBadge() {
+  const meBtn = $("me-btn");
+  if (!meBtn) return;
+  const uid = String(S.uid || "");
+  const total = (Array.isArray(S.accounts) ? S.accounts : []).reduce((sum, a) => {
+    if (!a || String(a.uid || "") === uid) return sum;
+    const n = Number(a.unread || 0);
+    return sum + (n > 0 ? n : 0);
+  }, 0);
+  let dot = $("dot-accounts");
+  if (total > 0) {
+    const txt = total > 99 ? "99+" : String(total);
+    if (!dot) {
+      dot = h("span", { class: "me-dot", id: "dot-accounts" }, txt);
+      meBtn.append(dot);
+    } else {
+      dot.hidden = false;
+      dot.textContent = txt;
+    }
+    dot.setAttribute("aria-label", total + " tin chưa đọc ở tài khoản khác");
+  } else if (dot) {
+    dot.remove();
+  }
+}
+async function refreshAccounts() {
+  try {
+    const r = await api("/api/accounts");
+    if (r && !r.error && Array.isArray(r.accounts)) {
+      S.accounts = r.accounts;
+      syncAccountBadge();
+    }
+    return r;
+  } catch (e) {
+    return null;
+  }
+}
 const VALID_QR_CLIENTS = new Set(["web", "pc"]);
 const normQrClient = (c) => VALID_QR_CLIENTS.has(c) ? c : null;
 const clientKindLabel = (c) => c === "pc" ? "PC" : c === "web" ? "Web" : "";
@@ -12112,34 +12537,88 @@ function qrNewPayload(client, extra) {
   }
   return body;
 }
-let reloadApp = () => location.reload();
+let reloadApp = (uid) => {
+  try {
+    if (typeof location !== "undefined" && location.search) {
+      const u = new URL(location.href);
+      if (u.searchParams.has("account")) {
+        if (uid) u.searchParams.set("account", String(uid));
+        else u.searchParams.delete("account");
+        location.href = u.toString();
+        return;
+      }
+    }
+  } catch (e) { /* bỏ qua URL không hợp lệ */ }
+  location.reload();
+};
 async function setAccounts() {
   const list = h("div", { id: "acc-list" }), note = h("p", { class: "inote", role: "status" }), addBox = h("div", { id: "acc-add" });
   let pollT = null, gen = 0;
   const stopPoll = () => { gen++; if (pollT) { clearInterval(pollT); pollT = null; } };
   const draw = async () => {
-    const r = await api("/api/accounts"), rows = (r && r.accounts) || [];
-    list.replaceChildren(...(rows.length ? rows : [null]).map((a) => !a ? h("p", { class: "inote" }, "Chưa có tài khoản nào. Bấm «Thêm tài khoản» để quét mã QR.") :
-      h("div", { class: "acc-row", "data-uid": a.uid, style: "display:grid;gap:.35rem;padding:.6rem 0;border-top:1px solid var(--line)" },
-        h("div", { style: "display:flex;gap:.5rem;align-items:center;flex-wrap:wrap" }, h("strong", {}, accName(a)),
+    let r;
+    try { r = await api("/api/accounts"); } catch (e) {
+      if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) return;
+      note.textContent = "Không tải được danh sách tài khoản: " + ((e && e.message) || "lỗi mạng");
+      return;
+    }
+    const rows = (r && Array.isArray(r.accounts)) ? r.accounts : [];
+    if (r && !r.error && Array.isArray(r.accounts)) {
+      S.accounts = rows;
+      syncAccountBadge();
+    }
+    list.replaceChildren(...(rows.length ? rows : [null]).map((a) => {
+      if (!a) return h("p", { class: "inote" }, "Chưa có tài khoản nào. Bấm «Thêm tài khoản» để quét mã QR.");
+      const name = accName(a);
+      const subParts = [];
+      if (a.display_name && a.display_name !== name) subParts.push(a.display_name);
+      if (a.phonenum && a.phonenum !== name && a.phonenum !== a.display_name) subParts.push(a.phonenum);
+      subParts.push("Mã Ralo: " + a.uid);
+      const unreadNum = Number(a.unread || 0);
+      return h("div", { class: "acc-row", "data-uid": a.uid, style: "display:grid;gap:.35rem;padding:.6rem 0;border-top:1px solid var(--line)" },
+        h("div", { style: "display:flex;gap:.5rem;align-items:center;flex-wrap:wrap" },
+          avatar({ id: a.uid, name, avatar: a.avatar || "" }, "sm"),
+          h("strong", {}, name),
+          unreadNum > 0 ? h("span", { class: "pop-acc-badge", title: unreadNum + " tin chưa đọc" }, unreadNum > 99 ? "99+" : String(unreadNum)) : null,
           a.default ? h("span", { class: "pill ok" }, "Đang dùng") : null,
           h("span", { class: "pill " + (a.login ? "ok" : "warn") }, a.login ? (clientKindLabel(a.client) ? "Đã đăng nhập kiểu " + clientKindLabel(a.client) : "Đã đăng nhập") : "Chưa đăng nhập")),
-        h("div", { class: "inote" }, "Mã Ralo: " + a.uid + (a.phonenum ? " · " + a.phonenum : "")),
+        h("div", { class: "inote" }, subParts.join(" · ")),
         h("div", { class: "field-row", style: "flex-wrap:wrap;gap:.4rem" },
           a.default ? null : h("button", { class: "btn sm primary", type: "button", onclick: async () => {
-            const x = await api("/api/accounts/default", "POST", { uid: a.uid });
-            if (x.error) { note.textContent = "Không đổi được: " + x.error; return; }
-            toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400); } }, "Dùng tài khoản này"),
+            try {
+              const x = await api("/api/accounts/default", "POST", { uid: a.uid });
+              if (!x || x.error) { note.textContent = "Không đổi được: " + ((x && x.error) || "lỗi không rõ"); return; }
+              toast("Đã chuyển tài khoản"); setTimeout(() => reloadApp(a.uid), 400);
+            } catch (e) {
+              if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) return;
+              note.textContent = "Không đổi được: " + ((e && e.message) || "lỗi mạng");
+            }
+          } }, "Dùng tài khoản này"),
           a.login ? null : h("button", { class: "btn sm", type: "button", "data-relogin": "pc", onclick: () => showAdd("pc", a) }, "Đăng nhập lại (PC)"),
           a.login ? null : h("button", { class: "btn sm", type: "button", "data-relogin": "web", onclick: () => showAdd("web", a) }, "Đăng nhập lại (Web)"),
           h("button", { class: "btn sm", type: "button", onclick: async () => {
             const v = await uiPrompt("Tên gọi cho tài khoản này:", a.label || ""); if (v === null) return;
-            const x = await api("/api/accounts/label", "POST", { uid: a.uid, label: v.trim() });
-            note.textContent = x.error ? "Không đổi được tên: " + x.error : "Đã đổi tên gọi."; draw(); } }, "Đổi tên gọi"),
+            try {
+              const x = await api("/api/accounts/label", "POST", { uid: a.uid, label: v.trim() });
+              if (!x || x.error) { note.textContent = "Không đổi được tên: " + ((x && x.error) || "lỗi không rõ"); return; }
+              note.textContent = "Đã đổi tên gọi."; draw();
+            } catch (e) {
+              if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) return;
+              note.textContent = "Không đổi được tên: " + ((e && e.message) || "lỗi mạng");
+            }
+          } }, "Đổi tên gọi"),
           h("button", { class: "btn sm danger", type: "button", onclick: async () => {
-            if (!(await uiConfirm("Đăng xuất tài khoản «" + accName(a) + "» khỏi app? Muốn dùng lại phải quét QR."))) return;
-            const x = await api("/api/zalo/logout", "POST", { account: a.uid });
-            note.textContent = x.error ? "Không đăng xuất được: " + x.error : "Đã đăng xuất."; draw(); } }, "Đăng xuất")))));
+            if (!(await uiConfirm("Đăng xuất tài khoản «" + name + "» khỏi app? Muốn dùng lại phải quét QR."))) return;
+            try {
+              const x = await api("/api/zalo/logout", "POST", { account: a.uid });
+              if (!x || x.error) { note.textContent = "Không đăng xuất được: " + ((x && x.error) || "lỗi không rõ"); return; }
+              note.textContent = "Đã đăng xuất."; draw();
+            } catch (e) {
+              if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) return;
+              note.textContent = "Không đăng xuất được: " + ((e && e.message) || "lỗi mạng");
+            }
+          } }, "Đăng xuất")));
+    }));
   };
   const showAdd = (client, reloginAcc) => {
     const chosen = normQrClient(client);
@@ -12796,7 +13275,112 @@ async function setData() {
     h("p", { class: "inote" }, "Đổi là áp dụng ngay. App dọn mỗi 6 giờ; tin cũ bị xóa vĩnh viễn khỏi máy chủ này (tin trên Ralo vẫn còn, chạy lại Đồng bộ lịch sử để lấy lại nếu cần)."),
     h("dl", { class: "kv" }, h("dt", {}, "Tin nhắn đang lưu"), h("dd", {}, (u.messages || 0) + " tin · " + (u.threads || 0) + " cuộc trò chuyện · " + sz(u.messages_bytes || 0)),
       h("dt", {}, "Ảnh/tệp đã tải"), h("dd", {}, sz(u.files_bytes || 0)), h("dt", {}, "Dữ liệu đồng bộ đã giải mã"), h("dd", {}, sz(u.sync_bytes || 0))),
-    ...rows, h("div", { style: "margin-top:.75rem" }, clean), note);
+    ...rows, h("div", { style: "margin-top:.75rem" }, clean), note,
+    typeof renderBackupSection === "function" ? renderBackupSection() : null);
+}
+function renderBackupSection() {
+  const wrap = h("div", { id: "bak-section", class: "bak-card" },
+    h("h4", {}, "Sao lưu tự động hằng ngày"),
+    h("p", { class: "inote" }, "Đang tải cấu hình sao lưu…"));
+  const drawList = (listEl, backups, noteEl) => {
+    const arr = Array.isArray(backups) ? backups : [];
+    if (!arr.length) {
+      put(listEl, h("p", { class: "inote" }, "Chưa có bản sao lưu nào."));
+      return;
+    }
+    put(listEl, arr.map((b) => {
+      const name = String((b && b.name) || "");
+      const sizeBytes = Number((b && (b.size != null ? b.size : b.bytes != null ? b.bytes : b.size_bytes)) || 0);
+      const rawTs = Number((b && (b.ts != null ? b.ts : b.created_at != null ? b.created_at : b.mtime)) || 0);
+      const tsSec = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+      const meta = [sizeBytes > 0 ? fmtSize(sizeBytes) : "", tsSec > 0 ? fmtDT(tsSec) : ""].filter(Boolean).join(" · ");
+      const dlBtn = h("button", { class: "btn sm", type: "button", onclick: async () => {
+        dlBtn.disabled = true;
+        try {
+          await downloadApiBlob(withAcct("/api/backup/download/" + encodeURIComponent(name)), name || "ralo-backup.tar.gz");
+        } catch (e) {
+          if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) return;
+          noteEl.textContent = "Không tải được bản sao lưu: " + ((e && e.message) || e);
+        } finally {
+          dlBtn.disabled = false;
+        }
+      } }, "Tải về");
+      return h("div", { class: "bak-item" },
+        h("div", { class: "bak-item-info" },
+          h("div", { style: "font-weight:500" }, name),
+          meta ? h("div", { class: "inote" }, meta) : null),
+        dlBtn);
+    }));
+  };
+  const load = async () => {
+    let r;
+    try { r = await api("/api/backup"); } catch (e) { r = { error: (e && e.message) || "lỗi mạng" }; }
+    if (!r || r.error) {
+      put(wrap, h("h4", {}, "Sao lưu tự động hằng ngày"),
+        h("p", { class: "inote" }, "Chưa sẵn sàng: " + ((r && r.error) || "không rõ")));
+      return;
+    }
+    const cfg = (r.config && typeof r.config === "object") ? r.config : (r.settings && typeof r.settings === "object") ? r.settings : r;
+    const enabledIn = h("input", { type: "checkbox", id: "bak-enabled" });
+    enabledIn.checked = !!cfg.enabled;
+    const timeIn = h("input", { type: "time", id: "bak-time" });
+    timeIn.value = String(cfg.time || cfg.schedule_time || "03:00");
+    const keepIn = h("input", { type: "number", id: "bak-keep", min: "1", max: "30", style: "width:5.5rem" });
+    keepIn.value = String(cfg.keep != null ? cfg.keep : (cfg.keep_days != null ? cfg.keep_days : 7));
+    const noteEl = h("p", { class: "inote", role: "status" });
+    const listEl = h("div", { id: "bak-list", class: "bak-list" });
+    const saveCfg = async () => {
+      const keepNum = Math.max(1, Math.min(30, parseInt(keepIn.value || "7", 10) || 7));
+      keepIn.value = String(keepNum);
+      const body = {
+        enabled: !!enabledIn.checked,
+        time: timeIn.value || "03:00",
+        keep: keepNum,
+        tz_offset_min: -new Date().getTimezoneOffset(),
+      };
+      try {
+        const x = await api("/api/backup", "POST", body);
+        if (!x || x.error) { noteEl.textContent = "Không lưu được cấu hình sao lưu: " + ((x && x.error) || "lỗi không rõ"); return; }
+        noteEl.textContent = "Đã lưu cấu hình sao lưu.";
+      } catch (e) {
+        if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) return;
+        noteEl.textContent = "Không lưu được cấu hình sao lưu: " + ((e && e.message) || e);
+      }
+    };
+    enabledIn.addEventListener("change", saveCfg);
+    timeIn.addEventListener("change", saveCfg);
+    keepIn.addEventListener("change", saveCfg);
+    const runBtn = h("button", { class: "btn sm", type: "button", id: "bak-run-now", onclick: async () => {
+      runBtn.disabled = true;
+      noteEl.textContent = "Đang sao lưu…";
+      try {
+        const x = await api("/api/backup/run", "POST", {});
+        if (x && x.error) { noteEl.textContent = "Không sao lưu được: " + x.error; return; }
+        noteEl.textContent = "Đã tạo bản sao lưu mới.";
+        const ref = await api("/api/backup");
+        if (ref && !ref.error) drawList(listEl, ref.backups || ref.files || ref.items || [], noteEl);
+      } catch (e) {
+        noteEl.textContent = "Không sao lưu được: " + ((e && e.message) || e);
+      } finally {
+        runBtn.disabled = false;
+      }
+    } }, "Sao lưu ngay");
+    drawList(listEl, r.backups || r.files || r.items || [], noteEl);
+    put(wrap,
+      h("h4", {}, "Sao lưu tự động hằng ngày"),
+      h("p", { class: "inote" }, "Tự động đóng gói dữ liệu theo lịch hằng ngày và giữ số bản gần nhất."),
+      h("label", { class: "field-row", style: "padding:.5rem 0;border-top:1px solid var(--line);align-items:center;justify-content:space-between" },
+        h("span", {}, "Bật sao lưu tự động"), enabledIn),
+      h("div", { class: "field-row", style: "padding:.5rem 0;border-top:1px solid var(--line);align-items:center;justify-content:space-between" },
+        h("label", { for: "bak-time" }, "Giờ chạy hằng ngày"), timeIn),
+      h("div", { class: "field-row", style: "padding:.5rem 0;border-top:1px solid var(--line);align-items:center;justify-content:space-between" },
+        h("label", { for: "bak-keep" }, "Giữ tối đa (ngày/bản)"), keepIn),
+      h("div", { class: "field-row", style: "margin-top:.625rem;gap:.5rem" }, runBtn),
+      listEl,
+      noteEl);
+  };
+  load();
+  return wrap;
 }
 // «Thiết bị của máy này»: mic/camera/loa của máy đang mở WebUI (macOS, Windows, điện thoại). Nhãn thiết bị chỉ hiện sau khi cấp quyền một lần.
 async function requestMediaPermission() {
@@ -13538,14 +14122,18 @@ function notifyIncoming(c, msg, type, id) {          // chỉ khi tab đang ẩn
   if (!document.hidden || !notifyOn()) return;
   if (typeof isQuietHoursActive === "function" && isQuietHoursActive()) return;
   if (typeof isConvMuted === "function" && isConvMuted(type, id) && !(typeof isMentionOfMe === "function" && isMentionOfMe(msg, type))) return;
+  const acct = typeof currentAccountLabel === "function" ? currentAccountLabel() : "";
+  const title = acct ? "[" + acct + "] " + convName(c) : convName(c);
+  const body = (msg.text || "[tệp]").slice(0, 120);
+  const tag = (S.uid ? (S.uid + "|") : "") + type + "|" + id;
   // P3-5: app macOS — gửi qua IPC để Rust hiện thông báo hệ thống
   // (UNUserNotificationCenter) thay vì Notification của trình duyệt.
   // typeof-guard: một số test eval notifyIncoming tách rời khỏi app.js.
   if (typeof macVideoWinSupported === "function" && macVideoWinSupported()) {
-    postMacIpc({ type: "notify_message", title: convName(c), body: (msg.text || "[tệp]").slice(0, 120), tag: type + "|" + id });
+    postMacIpc({ type: "notify_message", title, body, tag });
     return;
   }
-  try { const n = new Notification(convName(c), { body: (msg.text || "[tệp]").slice(0, 120), tag: type + "|" + id }); n.onclick = () => { window.focus(); n.close(); }; } catch (e) { /* trình duyệt từ chối */ }
+  try { const n = new Notification(title, { body, tag }); n.onclick = () => { window.focus(); n.close(); }; } catch (e) { /* trình duyệt từ chối */ }
 }
 let typingAt = 0;
 function sendTyping() {                              // nhịp 4 giây, chỉ khi ô soạn có chữ; lỗi mạng bỏ qua (không quan trọng)
@@ -13572,6 +14160,7 @@ function onMessageEvent(ev) {
   const isSpecial = isSpecialRow(c) || isSpecialRow(convRow(c)) || isSpecialRow(msg);
   if (isSpecial) c.stranger = false;
   if (!m._out) notifyIncoming(c, msg, type, id);
+  if (!m._out && typeof isMentionOfMe === "function" && isMentionOfMe(msg, type) && typeof loadNotifications === "function") loadNotifications(true);
   if (!m._out && document.hidden) beep({ type, id, msg });
   if (isCurThread) {
     const cur = S.cur;
@@ -13768,6 +14357,7 @@ function connectSse() {
           }
         } catch (x) { /* bỏ sự kiện hỏng */ }
         loadCalls();
+        if (typeof loadNotifications === "function") loadNotifications(true);
       },         // cuộc gọi vừa đến/đổi trạng thái: hiện popup ngay, không chờ vòng hỏi 2 giây
       video_upgrade_request: (e) => {
         try {
@@ -13785,6 +14375,7 @@ function connectSse() {
           }
         } catch (x) { /* bỏ sự kiện hỏng */ }
       },
+      notifications_updated: () => { if (typeof loadNotifications === "function") loadNotifications(true); },
       board: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
       pin: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
       pin_topic: () => { if (S.cur && S.cur.type === "group") loadGroupPins(S.cur, true); },
@@ -13926,9 +14517,14 @@ async function loadQrSwitch() {
   box.replaceChildren(h("p", { class: "inote" }, "Hoặc dùng tài khoản khác đang đăng nhập sẵn:"),
     ...others.map((a) => h("button", { class: "btn sm", type: "button", onclick: async () => {
       if (!(await uiConfirm("Chuyển sang tài khoản «" + accName(a) + "»? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi)."))) return;
-      const x = await api("/api/accounts/default", "POST", { uid: a.uid });
-      if (x.error) { toast("Không đổi được: " + x.error); return; }
-      toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400);
+      try {
+        const x = await api("/api/accounts/default", "POST", { uid: a.uid });
+        if (!x || x.error) { toast("Không đổi được: " + ((x && x.error) || "lỗi không rõ")); return; }
+        toast("Đã chuyển tài khoản"); setTimeout(() => reloadApp(a.uid), 400);
+      } catch (e) {
+        if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) return;
+        toast("Không đổi được: " + ((e && e.message) || "lỗi mạng"));
+      }
     } }, accName(a))));
 }
 function startQr(client) {
@@ -13986,6 +14582,12 @@ function syncSessionUi(st) {
   syncCallButtons();
 }
 async function boot() {
+  if (!S.uid && typeof location !== "undefined" && location.search) {
+    try {
+      const urlAcct = new URLSearchParams(location.search).get("account") || "";
+      if (/^[A-Za-z0-9_-]{1,64}$/.test(urlAcct)) S.uid = urlAcct;
+    } catch (e) { /* bỏ qua query không hợp lệ */ }
+  }
   const [appSt, st] = await Promise.all([
     api("/api/app/status").catch(() => null),
     api("/api/status").catch(() => null),
@@ -13997,13 +14599,16 @@ async function boot() {
   S.status = st;
   syncSessionUi(st);
   const uid = String(st.uid || "");
-  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; S.mutes = new Map(); mutesAt = 0; mutesInflight = null; S.phoneLookup = emptyPhoneLookup(); if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
-  S.uid = uid; if (st.send2me_id) S.send2meId = String(st.send2me_id); $("me-btn").replaceChildren(avatar(S.me));
+  if (S.uid !== uid) { S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); S.notif = { items: [], counts: null, unread: 0, filter: "all", loading: false, loaded: false, err: "" }; notifLoadSeq++; S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; S.mutes = new Map(); mutesAt = 0; mutesInflight = null; S.phoneLookup = emptyPhoneLookup(); if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); }
+  if (!S.me || S.me.id !== uid) S.me = { id: uid, name: "Tôi", avatar: "" };
+  S.uid = uid; if (st.send2me_id) S.send2meId = String(st.send2me_id); $("me-btn").replaceChildren(avatar(S.me)); syncAccountBadge(); syncNotifBadge();
   if (!st.login) return startQr();
   $("qr").hidden = true;
   syncAppearance();
   loadWallpapers();
   loadMyProfile();
+  refreshAccounts();
+  loadNotifications(true);
   await Promise.all([loadContacts(false), loadCalls(), loadConversations(), typeof loadMutes === "function" ? loadMutes(true) : Promise.resolve()]);
   const m = /^#\/(user|group)\/(.+)$/.exec(location.hash);
   if (m) { const id = decodeURIComponent(m[2]), r = rowOf(m[1], id) || (S.conv[m[1] + "|" + id] ? convRow(S.conv[m[1] + "|" + id]) : null); if (r) openThread(r); }
@@ -14019,11 +14624,23 @@ async function boot() {
   setInterval(noOverlap(async () => {
     try {
       const wasLogin = !!(S.status && S.status.login);
+      const prevUid = String(S.uid || "");
       const st = await api("/api/status");
       if (!st || st.error || typeof st.login !== "boolean") return;
+      const nextUid = String(st.uid || "");
+      if (nextUid !== prevUid) {
+        if (wasLogin && !st.login) {
+          if (sseRecovery) { sseRecovery.stop(); sseRecovery = null; }
+          S.qrClient = null;
+          toast(sessionEndText(st) || "Phiên Ralo đã kết thúc.", 8000);
+        }
+        await boot();
+        return;
+      }
       S.status = st;
-      S.uid = String(st.uid || "");
+      S.uid = nextUid;
       syncSessionUi(st);
+      if (!document.hidden) refreshAccounts();
       if (wasLogin && !S.status.login) {
         if (sseRecovery) { sseRecovery.stop(); sseRecovery = null; }
         S.qrClient = null;
@@ -14041,7 +14658,7 @@ async function loadMyProfile() {
     S.me = { id: uid, name: profile.displayName || profile.dName || profile.zaloName || profile.name || S.me.name || "Tôi", avatar: profile.avatar || profile.avt || profile.fullAvt || "" };
     const meBtn = $("me-btn"), curAv = meBtn && meBtn.querySelector ? meBtn.querySelector(".av") : null;
     if (curAv) syncAvatarEl(curAv, S.me, "");
-    else if (meBtn) meBtn.replaceChildren(avatar(S.me));
+    else if (meBtn) { meBtn.replaceChildren(avatar(S.me)); syncAccountBadge(); }
   } catch (e) { /* Hồ sơ lỗi không chặn danh bạ; giữ ảnh/tên đã có. */ }
 }
 async function loadContacts(force) {
@@ -14082,16 +14699,36 @@ document.querySelectorAll(".rail-btn[data-tab]").forEach((b) => b.addEventListen
 async function avatarMenu(anchor) {
   // Bấm avatar ⇒ chuyển tài khoản NGAY tại chỗ (một cú bấm), không phải đi vào Cài đặt.
   let r; try { r = await api("/api/accounts"); } catch (e) { r = null; }
-  const rows = (r && r.accounts) || [];
+  const rows = (r && Array.isArray(r.accounts)) ? r.accounts : [];
+  if (r && !r.error && Array.isArray(r.accounts)) {
+    S.accounts = rows;
+    syncAccountBadge();
+  }
   const switchTo = (uid) => async () => {
     if (!(await uiConfirm("Chuyển sang tài khoản đã chọn? Việc này áp cho mọi trình duyệt đang dùng app (Home Assistant chọn tài khoản riêng nên không đổi)."))) return;
-    const x = await api("/api/accounts/default", "POST", { uid });
-    if (x.error) { toast("Không đổi được: " + x.error); return; }
-    toast("Đã chuyển tài khoản"); setTimeout(reloadApp, 400);
+    try {
+      const x = await api("/api/accounts/default", "POST", { uid });
+      if (!x || x.error) { toast("Không đổi được: " + ((x && x.error) || "lỗi không rõ")); return; }
+      toast("Đã chuyển tài khoản"); setTimeout(() => reloadApp(uid), 400);
+    } catch (e) {
+      if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) return;
+      toast("Không đổi được: " + ((e && e.message) || "lỗi mạng"));
+    }
   };
+  const curUid = (typeof S !== "undefined" && S && S.uid) ? String(S.uid) : "";
+  const isCurrent = (a) => curUid ? String((a && a.uid) || "") === curUid : !!(a && a.default);
   const items = rows.length < 2
     ? [{ label: "Chưa có tài khoản khác để chuyển", icon: "user", run: () => {} }]
-    : rows.map((a) => ({ label: (a.default ? "✓ " : "") + accName(a) + (a.login ? "" : " · chưa đăng nhập"), icon: "user", run: a.default ? () => {} : switchTo(a.uid) }));
+    : rows.map((a) => {
+        const cur = isCurrent(a);
+        return {
+          avatarRow: { id: a.uid, name: accName(a), avatar: a.avatar || "" },
+          label: (cur ? "✓ " : "") + accName(a),
+          sub: accountSubtitle(a),
+          badge: Number(a.unread || 0) > 0 ? Number(a.unread) : 0,
+          run: cur ? () => {} : switchTo(a.uid),
+        };
+      });
   popup(anchor || $("me-btn"), [...items, "-", { label: "Quản lý tài khoản…", icon: "cog", run: () => openSettings("accounts") }]);
 }
 $("me-btn").addEventListener("click", () => avatarMenu()); $("me-btn").dataset.pop = "1";
@@ -14105,6 +14742,7 @@ $("chat-back").addEventListener("click", toList);
 $("q").addEventListener("input", (e) => { S.q = e.target.value; if (S.tab === "calls") { renderCallRows($("list")); renderCallsPage(); } else if (S.tab === "contacts") renderContactsPage(); else renderList(); });
 $("btn-reload").addEventListener("click", async () => { toast("Đang tải lại…"); await Promise.all([loadContacts(true), loadConversations()]); });
 if ($("btn-feed-refresh")) $("btn-feed-refresh").addEventListener("click", () => loadFeed(true));
+if ($("btn-notif-refresh")) $("btn-notif-refresh").addEventListener("click", () => loadNotifications(false));
 $("btn-font").addEventListener("mousedown", (e) => { e.preventDefault(); saveComposerSelection($("msg-in")); });
 $("btn-font").addEventListener("click", toggleFontPop);
 $("btn-call").addEventListener("click", () => startCall(false)); $("btn-video").addEventListener("click", () => startCall(true));
@@ -14325,6 +14963,6 @@ try {
   if (!window.Look) applyTheme(localStorage.getItem("zalo-theme") || "auto");
   S.sound = localStorage.getItem("zalo-sound") !== "0";
 } catch (e) { /* mặc định */ }
-if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, formatPhoneDisplay, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState, SET_GROUPS, renderSettings, muteEntry, applyMuteData, loadMutes, setLocalMute, isConvMuted, isMentionOfMe, unreadTotal, parseHmMinutes, normalizeQuietHours, getQuietHours, setQuietHours, isQuietHoursActive, QUIET_HOURS_KEY, SHORTCUTS, dispatchShortcut, setShortcuts, quickSwitcherItems, openQuickSwitcher, closeQuickSwitcher, toggleQuickSwitcher, reportGlobalUiError, hideGlobalErrorBanner, resetGlobalErrorState, onGlobalError, onGlobalRejection, requestVideoUpgrade, respondVideoUpgrade, getVideoUpgradeState, applyVideoUpgradeEvent, secretInput, fillComposerDraft, openFeaturesMenu, setAi });   // chỉ để kiểm thử giao diện
+if (typeof window.__ZALO_TEST_HOOK__ === "function") window.__ZALO_TEST_HOOK__({ S, noOverlap, setCapped, addCapped, trimPeople, releaseMsgMedia, drainProfiles, ICONS, svg, setTab, syncRailButtons, displayName, peerName, convName, refreshPeople, avatar, loadMyProfile, memberRows, bubbleBody, renderMsgs, openMsgMenu, msgMenuItems, canReply, loadReactions, reactKeys, reactKey, reactionsForMsg, reactChips, myReactionKey, reactTo, removeReaction, normalizeReaction, summarizeReactions, openReactionSheet, closeReactionSheet, QUICK_KEYS, REACTIONS, reactionBarFor, REACT_EMOJI, applyReactionEvent, enterSelect, exitSelect, renderSelBar, selectedMsgs, normMsg, sendFiles, mediaToggles, startBrowserMic, toggleRecord, changeGain, mergeMsgs, startCall, openThread, videoView, showVideoWin, renderCallCard, applyCm, openCallWindow, closeCallWindow, callWinOpen, answerCall, setContacts, renderInfo, infoExtras, infoGroupSettings, infoGroupMembers, loadConversations, loadCalls, connectSse, onMessageEvent, renderCallsPage, renderWatch, renderFeed, loadFeed, feedImgUrl, toggleFeedBlock, renderCloud, cloudUsageNumbers, cloudFmtBytes, cloudSafeEntries, renderCloudMediaSearch, renderCloudDownloads, renderCloudVerify, cloudMediaList, cloudParseNoiseIds, cloudMediaUrls, openForward, openContactDialog, sessionEndText, runPill, wsPill, setAccount, setWebhook, startQr, boot, clearComposer, loadGroupPins, renderPinBar, jumpToPinMessage, hidePinBar, getPinBar, pinItemTitle, renderTray, isVideoFile, isVideoMsg, mediaSrc, albumOf, albumBody, beep, checkIncomingCallStale, removeThreadLocal, renderChips, renderList, syncChatHeadShadow, photoSrc, localSrc, viewUrl, downloadUrl, loadHistory, loadFiles, pickCallDevices, setCalls, setMacCallDevices, listDevices, loadDesktopDevices, matchDesktopTransport, pickAutoDevice, resolveCallDevice, getMedia, devPref, devPrefLabel, setDevPref, callDevices, startListen, startBrowserCam, applyCallDevices, loadMoreHistory, matchChatMessages, openChatSearch, closeChatSearch, runChatSearch, stepChatSearch, normalizeQuickMessages, loadQuickMessages, updateQuickMsgSuggest, pickQuickMessage, openQuickMsgModal, saveQuickMessage, deleteQuickMessage, collectThreadPhotos, collectThreadMedia, openLightbox, closeLightbox, withAcct, safeUrl, uiConfirm, uiPrompt, cancelRecord, callWinPref, saveToDevice, apiForm, applyComposerFormat, syncInfo, sendText, sendReply, undoMsg, undoMulti, deleteMine, toList, renderContactsPage, phoneLookupProfile, lookupPhoneByNumber, renderPhoneLookupCard, formatPhoneDisplay, toggleFontPop, setData, setUi, setDiag, setSecurity, cogMenu, setAccounts, svcBody, startListenWithSink, stopBrowserMic, stopBrowserCam, stopListen, replyAutoTag, setReply, syncAppearance, loadWallpapers, openWallpaperPicker, retryViewUrl, MEDIA_SLOW_MSG, MEDIA_PROCESSING_MSG, parseRetryAfterMs, mediaBoxSize, redownload, api, stickerMeta, isStickerMsg, resolveStickerUrl, openPinExternalUrl, cacheStickerItem, stickerSpecFromObj, createStickerVisual, loadStickers, toggleStickers, quoteBlock, msgThumbSrc, quoteThumbSrc, quoteMsgTypeOf, quoteContentOf, findQuotedMsg, applyScale, autoScale, setScale, scalePref, extractComposerContent, autoMentions, pickMention, updateMentions, createMentionTag, convertTypedMentions, syncMentionsFromEditor, handleMentionKeydown, insertPlainTextAtCursor, prepareMentionsForSend, reactionIconUrl, reactionIconEl, stickerDurationMs, STICKER_EXT, builtInStickerSpec, isCloudRow, isBotRow, isOaRow, isVerifiedRow, isSpecialRow, isPinnedConv, convRow, loadContacts, syncCloudHistory, strangerList, matchesQuery, specialKindLabel, threadKindLabel, isTabActive, distanceFromBottom, isNearBottom, isActivelyViewingBottom, isStickBottom, setStickBottom, keepMsgsBottomIfSticking, syncScrollDownBtn, scrollToBottom, flushPendingSeen, onMsgsScroll, onVisibilityOrFocus, resetScrollDownState, clearUnreadNewBadge, renderServices, updateServiceCountLabels, renderP2Invites, renderP2Pending, renderP2Labels, renderP2AutoReply, renderP2Catalog, renderP2Board, renderP2Screen, p2Hub, p2ListItems, p2ItemName, p2ItemId, normalizePollOptions, pollCardModel, P2_SCREENS, svcVerifyInfo, svcItem, encodeCanvasJpeg, dataUrlToJpegBytes, reportCamTrace, attachCamVideo, avatarSig, syncMsgsIncremental, patchMsgReactions, patchListTimes, patchListFootStatus, renderBadges, notifyIncoming, notifyOn, setNotifyPref, autostartOn, startPoll, pollQr, qrBack, SVC_PURPOSE_GROUPS, SVC_GROUP_MAP, svcPurposeGroup, svcHasSideEffect, isChatSvcAvailable, openServicesForContext, ensureCatalog, ensureSvcStatus, svcStatusBox, toggleChatSvcPanel, openChatSvcPanel, closeChatSvcPanel, chatSvcItemsFor, CHAT_SLASH_SERVICES, matchedSlashServices, openComposerSvcForm, closeComposerSvcForm, renderSvcResult, findCloudRow, saveMsgToCloud, webQrUserAgent, contactMenu, syncCallButtons, isWebSession, WEB_CALL_TOOLTIP, syncSelfVideo, setVideoSwap, setPipCorner, toggleVideoFullscreen, exitVideoZoom, shrinkVideoView, cleanupVideoView, macVideoWinSupported, macVideoWinOpen, isVideoCallActive, syncMacVideoWindow, openMacVideoWindow, focusMacVideoWindow, dockMacVideoWindow, supportsSpeakerSinkSelect, setCallGain, selectMacCallDevice, toggleMacSpeaker, buildMacVideoControlState, syncMacVideoControlState, handleMacVideoControl, macCallControlBar, FFMPEG_MISSING_MSG, isVideoFfmpegMissing, MEDIA_ERR, boardItemTopicId, boardItemTitle, boardItemTypeLabel, isBoardItemPinned, toggleBoardPin, unpinPinBarItem, normalizeBoardItem, p2HexToInt, p2IntToHex, rebasePartialComposerState, SET_GROUPS, renderSettings, muteEntry, applyMuteData, loadMutes, setLocalMute, isConvMuted, isMentionOfMe, unreadTotal, parseHmMinutes, normalizeQuietHours, getQuietHours, setQuietHours, isQuietHoursActive, QUIET_HOURS_KEY, SHORTCUTS, dispatchShortcut, setShortcuts, quickSwitcherItems, openQuickSwitcher, closeQuickSwitcher, toggleQuickSwitcher, reportGlobalUiError, hideGlobalErrorBanner, resetGlobalErrorState, onGlobalError, onGlobalRejection, requestVideoUpgrade, respondVideoUpgrade, getVideoUpgradeState, applyVideoUpgradeEvent, secretInput, fillComposerDraft, openFeaturesMenu, setAi, accName, accountSubtitle, avatarMenu, buildExportUrl, currentAccountLabel, downloadApiBlob, loadNotifications, markNotificationRead, openExportModal, openNotificationTarget, refreshAccounts, reloadApp, renderBackupSection, renderNotifications, syncAccountBadge, syncNotifBadge });   // chỉ để kiểm thử giao diện
 applyScale(); setTab("chats"); updateSendButtons(); privacyInit(); boot();
 })();

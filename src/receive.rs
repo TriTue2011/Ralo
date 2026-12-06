@@ -26,6 +26,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Settings {
     pub dir: PathBuf,
+    pub data_dir: PathBuf,
     pub cookie_name: String,
     pub ws_enabled: bool,
     pub ping: Duration,
@@ -53,6 +54,7 @@ impl Settings {
     pub fn from_config(config: &Config) -> Self {
         Self {
             dir: config.data_dir.clone(),
+            data_dir: config.data_dir.clone(),
             cookie_name: config.zalo_cookie_name.clone(),
             ws_enabled: config.ws_enabled,
             ping: Duration::from_secs(config.ws_ping_seconds),
@@ -1799,6 +1801,21 @@ impl Receive {
                 })
                 .await;
                 tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        }));
+        let (backup_store, backup_valid, backup_data_dir) =
+            (ingress.store.clone(), valid.clone(), settings.data_dir.clone());
+        workers.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            loop {
+                if !backup_valid.load(Ordering::Acquire) { break; }
+                let store = backup_store.clone();
+                let data_dir = backup_data_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::backup::maybe_run_scheduled(&store, &data_dir, crate::auth::now());
+                })
+                .await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
             }
         }));
 
