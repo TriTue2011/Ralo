@@ -555,7 +555,7 @@ test("CSS parser (kiểm chứng ĐỎ trên mã cũ): bắt được >= 87 dòn
 // =============================================================================
 // 2. Mô phỏng Safari 15 (tước toàn bộ @supports color-mix) + look.js trong VM
 // =============================================================================
-test("look.js: không chứa color-mix( và hoạt động đúng trên Safari 15 giả lập cho cả 12 chủ đề x 7 màu nhấn", () => {
+test("look.js: không chứa color-mix( và hoạt động đúng trên Safari 15 giả lập cho cả 12 chủ đề x 8 màu nhấn", () => {
   assert.equal(/color-mix\s*\(/i.test(lookSrc), false, "look.js không được chứa color-mix(");
 
   const colorVars = [
@@ -591,7 +591,7 @@ test("look.js: không chứa color-mix( và hoạt động đúng trên Safari 1
 
   const vmEnv = createSafari15LookVm(false);
   const accents = Array.from(vmEnv.Look.OPTS.accent, (a) => a[0]);
-  assert.deepEqual(accents, ["ralo", "blue", "green", "purple", "orange", "pink", "teal"]);
+  assert.deepEqual(accents, ["ralo", "blue", "green", "purple", "orange", "pink", "teal", "indigo"]);
   assert.equal(themeCases.length, 12);
 
   for (const tc of themeCases) {

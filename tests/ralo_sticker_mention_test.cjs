@@ -723,7 +723,7 @@ test("Bug 3.1: mention tin đi dùng chip màu tag trên surface, không cần c
   assert.ok(chip.get("border-radius"));
 });
 
-test("Bug 3.2: chip mention đạt WCAG AA >= 4.5:1 trên 10 chủ đề x 7 màu nhấn (dynamic & fixed)", () => {
+test("Bug 3.2: chip mention đạt WCAG AA >= 4.5:1 trên 11 chủ đề x 8 màu nhấn (dynamic & fixed)", () => {
   const rootBlock = extractCssBlock(cssSrc, /(?:^|\n):root\s*\{/);
   const darkBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="dark"\]\s*\{/);
   const autoDarkOuter = extractCssBlock(cssSrc, /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{/);
@@ -760,7 +760,7 @@ test("Bug 3.2: chip mention đạt WCAG AA >= 4.5:1 trên 10 chủ đề x 7 mà
     key: m[1],
     hex: m[2],
   }));
-  assert.equal(accents.length, 7, `expected 7 accents in look.js, got ${accents.length}`);
+  assert.equal(accents.length, 8, `expected 8 accents in look.js, got ${accents.length}`);
 
   const themes = [
     ["light", rootBlock, rootSupportsBlock],
