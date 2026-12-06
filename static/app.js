@@ -3632,10 +3632,10 @@ async function loadDevices() {
     $("dev-echo-guard").checked = !!d.echo_guard;
     $("dev-camera-url").value = d.camera_url || "";
     const v = d.video || {};
-    $("dev-width").value = v.width || 640;
-    $("dev-height").value = v.height || 360;
-    $("dev-fps").value = v.fps || 15;
-    $("dev-bitrate").value = v.bitrate_kbps || 300;
+    $("dev-width").value = v.width || 1280;
+    $("dev-height").value = v.height || 720;
+    $("dev-fps").value = v.fps || 24;
+    $("dev-bitrate").value = v.bitrate_kbps || 900;
     $("dev-auto-video").checked = !!d.auto_video_on_request;
     $("dev-auto-delay").value = d.auto_video_delay || 0;
     $("devices-note").textContent = "";

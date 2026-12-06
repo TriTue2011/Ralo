@@ -266,6 +266,9 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
         if let Some(kbps) = src.kbps {
             counters["video_kbps"] = json!(kbps);
         }
+        counters["video_level"] = json!(src.level);
+        counters["video_restarts"] = json!(src.restarts);
+        counters["video_pli_restarts"] = json!(src.pli_restarts);
     }
     if let Some(reason) = stats.srtp_fail_reason {
         counters["srtp_fail_reason"] = json!(reason);
@@ -291,6 +294,7 @@ struct Shared {
     relay_selected:tokio::sync::watch::Sender<Option<RelayEndpoint>>,
     video_feedback:Arc<Mutex<video::Feedback>>,
     video_source_info:Arc<Mutex<Option<(u64, VideoSourceInfo)>>>,
+    video_key_req: Arc<video::KeyRequest>,
     mic_gain:Mutex<f64>, speaker_gain:Mutex<f64>,
     mic_gain_set:Mutex<bool>, speaker_gain_set:Mutex<bool>,
     camera:Mutex<Option<bool>>,peer_camera:Mutex<Option<bool>>,control_tx:Mutex<VecDeque<(u8,Option<String>)>>,
@@ -422,6 +426,7 @@ impl MediaTransport for UdpMedia {
             relay_selected:tokio::sync::watch::channel(None).0,
             video_feedback:Default::default(),
             video_source_info:Arc::new(Mutex::new(None)),
+            video_key_req: Arc::new(video::KeyRequest::new()),
             mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(None),control_tx:Mutex::new(VecDeque::new()),pictures,video_token,keyframe:AtomicBool::new(false),ffmpeg_missing:AtomicBool::new(false)});
         let crypto_rx = relay.srtp_key.as_deref().and_then(Srtp::new);
         let probe_srtp = relay.srtp_auto_plain && crypto_rx.is_some();
@@ -597,7 +602,7 @@ impl MediaTransport for UdpMedia {
                 s.state.lock().unwrap().video=Some(json!({"alive":false}));
                 let shared=s.clone();let allow_loopback=self.config.allow_source_loopback();
                 *job=Some(handle.spawn(async move {
-                    let res=video::source(source,profile,generation,allow_loopback,shared.video_tx.clone(),shared.video_feedback.clone(),shared.video_source_info.clone()).await;
+                    let res=video::source(source,profile,generation,allow_loopback,shared.video_tx.clone(),shared.video_feedback.clone(),shared.video_source_info.clone(),shared.video_key_req.clone()).await;
                     let missing=matches!(res,Err(video::VideoError::FfmpegMissing));
                     if missing {
                         shared.ffmpeg_missing.store(true,Ordering::Release);
@@ -795,12 +800,13 @@ impl VideoRtxCache {
 }
 
 fn should_drop_until_keyframe(
-    last_key_tx: Option<Instant>,
+    _last_key_tx: Option<Instant>,
     last_pli_drop: Option<Instant>,
     now: Instant,
 ) -> bool {
-    last_key_tx.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(500))
-        && last_pli_drop.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1000))
+    // A just-sent IDR may have been lost. Forward the first PLI immediately;
+    // the encoder retains requests received during its restart cooldown.
+    last_pli_drop.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1000))
 }
 
 struct Relay {rtp:SocketAddr,rtcp:SocketAddr,session:Option<[u8;4]>,dropped:bool,sent:bool,join_sent:bool}
@@ -1037,11 +1043,13 @@ impl Worker {
                                 }
                             }
                         }
-                        if wire::video_key_requested(&p[5..], peer, self.own)
-                            && should_drop_until_keyframe(self.last_video_key_tx, self.last_video_pli_rx, now)
-                        {
-                            self.video_key_sent = false;
-                            self.last_video_pli_rx = Some(now);
+                        if wire::video_key_requested(&p[5..], peer, self.own) {
+                            if should_drop_until_keyframe(self.last_video_key_tx, self.last_video_pli_rx, now) {
+                                self.video_key_sent = false;
+                                self.last_video_pli_rx = Some(now);
+                            }
+                            // Do not lose feedback during cooldown: the encoder coalesces it.
+                            self.shared.video_key_req.request();
                         }
                     }else{
                         self.shared.stats.lock().unwrap().rtcp+=1;
@@ -1316,7 +1324,7 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()))
             .and_then(|(g, info)| (g == active_gen).then_some(info));
-            if let Some(info) = current_info {
+            if let Some(info) = current_info.filter(|info| info.width > 0 && info.height > 0) {
                 let changed = self.last_video_source_reported != Some((active_gen, info));
                 let periodic = self
                     .last_video_stats_at
@@ -1384,8 +1392,7 @@ impl Worker {
                 self.last_video_key_tx = None;
                 self.last_video_pli_rx = None;
             }
-            // The encoder emits SPS/PPS/IDR every second. After PLI/FIR wait for that IDR,
-            // as Python does with its subprocess encoder, without resetting SRTP sequence.
+            // GOP 3s; sau PLI/FIR khởi động lại bộ mã hoá (giới hạn >= 1 s) để phát IDR mới.
             if !self.video_key_sent && !frame.key {
                 return;
             }
@@ -1403,7 +1410,7 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()))
             .and_then(|(g, info)| (g == frame.generation).then_some(f64::from(info.fps)))
-            .unwrap_or(15.0);
+            .unwrap_or(24.0);
             let budget = pacing_budget(chunks.len(), fps);
             self.video_pacer = Some(PendingVideoFrame {
                 chunks,

@@ -2388,6 +2388,9 @@ async fn video_source_event_records_calltrace_with_mode_resolution_and_rtcp_stat
                 height: 1080,
                 fps: 25,
                 kbps: Some(3400),
+                level: 1,
+                restarts: 2,
+                pli_restarts: 1,
             },
             tx_packets: 192,
             tx_frames: 1,
@@ -2404,7 +2407,7 @@ async fn video_source_event_records_calltrace_with_mode_resolution_and_rtcp_stat
     let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
     assert!(
         log.contains(
-            "stage=video_source mode=passthrough w=1920 h=1080 fps=25 kbps=3400 video_tx=192 video_frames_tx=1 video_keyframes_tx=1 rtcp_blocks=2 rtcp_loss=5 rtcp_nack=3 rtcp_pli=1 rtcp_jitter=420"
+            "stage=video_source mode=passthrough w=1920 h=1080 fps=25 kbps=3400 video_tx=192 video_frames_tx=1 video_keyframes_tx=1 rtcp_blocks=2 rtcp_loss=5 rtcp_nack=3 rtcp_pli=1 rtcp_jitter=420 level=1 restarts=2 pli_restarts=1"
         ),
         "missing expected calltrace line in:\n{log}"
     );

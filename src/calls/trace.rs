@@ -1094,6 +1094,8 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "rtcp_nack"
                     | "rtcp_pli"
                     | "rtcp_jitter"
+                    | "level"
+                    | "pli_restarts"
                     | "nguoi_xem"
             ) {
                 let valid = v.len() <= 20
@@ -1972,7 +1974,7 @@ mod tests {
             "video_source",
             "mode=passthrough w=1920 h=1080 fps=25 kbps=3400 video_tx=192 video_frames_tx=1 \
              video_keyframes_tx=1 rtcp_blocks=2 rtcp_loss=5 rtcp_nack=3 rtcp_pli=1 rtcp_jitter=420 \
-             rtsp://user:pass@10.0.0.1/cam",
+             level=1 restarts=2 pli_restarts=1 rtsp://user:pass@10.0.0.1/cam",
         );
         let body = trace.read("803").unwrap();
         for expected in [
@@ -1990,6 +1992,9 @@ mod tests {
             "rtcp_nack=3",
             "rtcp_pli=1",
             "rtcp_jitter=420",
+            "level=1",
+            "restarts=2",
+            "pli_restarts=1",
             "<url>",
         ] {
             assert!(body.contains(expected), "missing `{expected}` in:\n{body}");

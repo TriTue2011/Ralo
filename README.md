@@ -12,7 +12,7 @@
 - **Phiên Ralo & đa tài khoản:** Đăng nhập bằng mã QR (`/api/qr/new`, `/api/qr/status`), quản lý nhiều tài khoản trong cùng tiến trình (`/api/accounts`, chọn mặc định, gắn nhãn, chuyển/đăng xuất độc lập từng tài khoản).
 - **Nhận tin & lưu trữ:** Kết nối WebSocket và hai kênh long-poll song song, lưu lịch sử tin nhắn cục bộ bằng SQLite, phát sự kiện thời gian thực qua SSE (`/api/events`) và gửi webhook HTTP cho tin nhắn, sự kiện nhóm, biểu cảm và cuộc gọi.
 - **Gửi tin, danh bạ & dịch vụ:** Gửi tin chữ, liên kết, ảnh, tệp, tin thoại (chuyển mã AAC qua FFmpeg), tra cứu danh bạ/hồ sơ và các action qua `/api/svc/<action>`.
-- **Cuộc gọi thoại & video 1-1:** Báo hiệu cuộc gọi đi/đến, truyền thông qua UDP relay/P2P với SRTP, Opus và H.264/HEVC, luồng audio `out`/`tap`/`in`, luồng video `view`/`snapshot` và cấu hình thiết bị.
+- **Cuộc gọi thoại & video 1-1:** Báo hiệu cuộc gọi đi/đến, truyền thông qua UDP relay/P2P với SRTP, Opus và H.264/HEVC, luồng audio `out`/`tap`/`in`, luồng video `view`/`snapshot` và cấu hình thiết bị. Video phát đi mặc định `1280×720@24 fps, 900 kbps` (GOP 3 giây, chèn keyframe theo PLI, thang thích ứng `720p24 → 540p24 → 360p24 → 360p15`, bitrate tối đa `2000 kbps`; cấu hình mặc định cũ `{640,360,15,300}` tự nâng cấp khi nạp).
 - **Giao diện web nhúng:** Tài nguyên tĩnh được nhúng trực tiếp vào nhị phân (tắt được qua `ZALO_PC_UI=0`).
 - **Lưu ý kiểm chứng:** Bộ kiểm thử tự động sử dụng máy chủ giả lập và dữ liệu tổng hợp; các kịch bản gọi thật, đa thiết bị và tương thích tài khoản cần tự kiểm chứng trên tài khoản thử riêng.
 

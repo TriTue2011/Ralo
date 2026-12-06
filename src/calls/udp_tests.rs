@@ -1080,6 +1080,9 @@ fn large_200kb_keyframe_is_paced_over_time_and_tracks_keyframes_and_rtcp_feedbac
         height: 1080,
         fps: 25,
         kbps: Some(3400),
+        level: 0,
+        restarts: 0,
+        pli_restarts: 0,
     };
     let (video_tx, active_gen) = media
         .with(call_id, |s| {
@@ -1155,6 +1158,9 @@ fn large_200kb_keyframe_is_paced_over_time_and_tracks_keyframes_and_rtcp_feedbac
     assert_eq!(counters["video_h"], 1080);
     assert_eq!(counters["video_fps"], 25);
     assert_eq!(counters["video_kbps"], 3400);
+    assert_eq!(counters["video_level"], 0);
+    assert_eq!(counters["video_restarts"], 0);
+    assert_eq!(counters["video_pli_restarts"], 0);
 
     let mut rtcp = wire::video_rr(0x22222222, 0x11111111, [7; 4], 42, 0);
     rtcp[17] = 13;
@@ -1901,19 +1907,20 @@ fn video_rtx_cache_respects_gap_retries_age_wrap_and_context() {
 }
 
 #[test]
-fn should_drop_until_keyframe_enforces_idr_and_pli_cooldowns() {
+fn should_drop_until_keyframe_allows_pli_immediately_after_idr() {
     let t0 = Instant::now();
     assert!(should_drop_until_keyframe(None, None, t0));
 
-    // Ignore PLI within 500 ms after sending a keyframe.
-    assert!(!should_drop_until_keyframe(Some(t0), None, t0 + Duration::from_millis(499)));
+    // A lone PLI after a lost IDR must be delivered immediately.
+    assert!(should_drop_until_keyframe(Some(t0), None, t0 + Duration::from_millis(100)));
+    assert!(should_drop_until_keyframe(Some(t0), None, t0 + Duration::from_millis(499)));
     assert!(should_drop_until_keyframe(Some(t0), None, t0 + Duration::from_millis(500)));
 
     // Ignore repeated PLI within 1000 ms cooldown.
     assert!(!should_drop_until_keyframe(None, Some(t0), t0 + Duration::from_millis(999)));
     assert!(should_drop_until_keyframe(None, Some(t0), t0 + Duration::from_millis(1000)));
 
-    // Both cooldowns must have elapsed.
+    // Repeated requests still limit how often UDP discards delta frames.
     let pli_at = t0 + Duration::from_millis(200);
     assert!(!should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(600)));
     assert!(should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(1200)));
@@ -2033,4 +2040,123 @@ fn udp_send_control_emits_three_packet_burst_and_receives_peer_control() {
     }
     assert_eq!(sends, vec![(2,1,true),(2,2,true),(2,3,true),(10,1,true),(10,2,true),(10,3,true),(11,1,true),(11,2,true),(11,3,true)]);
     media.stop(4140).unwrap();
+}
+
+#[test]
+fn rtcp_pli_retains_repeat_for_encoder_cooldown() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, _events) = mpsc::unbounded_channel();
+    let call_id = 308u32;
+    media.start(call_id, &info, CallRole::Caller, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let key_rx = media.with(call_id, |s| Ok(s.video_key_req.subscribe())).unwrap();
+    assert_eq!(*key_rx.borrow(), 0u64);
+
+    let pli = wire::video_pli(0x22222222, 0x11111111, [7; 4]);
+    assert_eq!(pli[0], 15);
+    relay.send_to(&pli, client).unwrap();
+    wait_until(|| *key_rx.borrow() == 1u64);
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_rtcp_pli"] == 1);
+
+    // Retain the second PLI too: only the encoder knows whether the new IDR was sent.
+    relay.send_to(&pli, client).unwrap();
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_rtcp_pli"] == 2);
+    assert_eq!(*key_rx.borrow(), 2u64);
+
+    media.stop(call_id).unwrap();
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lone_pli_after_idr_reaches_udp_within_one_second_without_reopening_slow_source() {
+    use tokio::io::AsyncWriteExt;
+    struct AbortTask(tokio::task::JoinHandle<()>);
+    impl Drop for AbortTask { fn drop(&mut self) { self.0.abort(); } }
+    let jpeg = std::process::Command::new(video::ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15",
+            "-frames:v", "1", "-threads", "1", "-f", "mjpeg", "pipe:1"])
+        .output().expect("FFmpeg required");
+    assert!(jpeg.status.success());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/camera", listener.local_addr().unwrap());
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let opened = opens.clone();
+    let _server = AbortTask(tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            opened.fetch_add(1, Ordering::Relaxed);
+            // Model the reported RTSP reconnect delay with a local streaming source.
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            if socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n").await.is_err() { continue; }
+            let header = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.stdout.len());
+            loop {
+                if socket.write_all(header.as_bytes()).await.is_err()
+                    || socket.write_all(&jpeg.stdout).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err() { break; }
+                tokio::time::sleep(Duration::from_millis(66)).await;
+            }
+        }
+    }));
+    let relay = fake();
+    let info = info(&relay, None);
+    let mut cfg = config();
+    cfg.dead_media = Duration::from_secs(30);
+    let media = UdpMedia::new(cfg);
+    let (events, _) = mpsc::unbounded_channel();
+    let call = 309;
+    media.start(call, &info, CallRole::Caller, options(false, false), events).unwrap();
+    media.send_init(call).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    media.control(call, &MediaCommand { target: "video".into(), action: "start".into(),
+        settings: json!({"camera_url":url}) }).unwrap();
+    relay.set_nonblocking(true).unwrap();
+    let mut crypto = Srtp::new(info.srtp_key.as_ref().unwrap()).unwrap();
+    let mut video_rx = h264::Receiver::default();
+    async fn keyframe(relay: &UdpSocket, crypto: &mut Srtp, video_rx: &mut h264::Receiver, deadline: Instant) {
+        let mut bytes = [0u8; 4096];
+        while Instant::now() < deadline {
+            match relay.recv(&mut bytes) {
+                Ok(n) if n > 5 && bytes[0] == 0x0d => {
+                    let rtp = crypto.unprotect(&bytes[5..n]).unwrap();
+                    let seq = u16::from_be_bytes(rtp[2..4].try_into().unwrap());
+                    let ts = u32::from_be_bytes(rtp[4..8].try_into().unwrap());
+                    if video_rx.push(seq, ts, rtp[1] & 128 != 0, wire::rtp_payload(&rtp).unwrap(), Instant::now())
+                        .into_iter().any(|frame| frame.key) { return; }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::time::sleep(Duration::from_millis(2)).await,
+                Err(e) => panic!("UDP receive: {e}"),
+            }
+        }
+        panic!("no complete IDR received over UDP before deadline");
+    }
+    keyframe(&relay, &mut crypto, &mut video_rx, Instant::now() + Duration::from_secs(15)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pli = wire::video_pli(0x22222222, 0x11111111, [7; 4]);
+    let requested = Instant::now();
+    relay.send_to(&pli, client).unwrap(); // exactly one PLI, 100 ms after first IDR
+    keyframe(&relay, &mut crypto, &mut video_rx, requested + Duration::from_secs(1)).await;
+    assert!(requested.elapsed() <= Duration::from_secs(1));
+    assert_eq!(opens.load(Ordering::Relaxed), 1, "PLI must not reopen capture");
+    let counters = media.snapshot(call).unwrap().counters;
+    assert_eq!(counters["video_pli_restarts"], 1);
+    assert_eq!((counters["video_w"].as_u64(), counters["video_h"].as_u64()), (Some(640), Some(360)));
+
+    // A lone request during the encoder's cooldown must remain pending too.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let requested = Instant::now();
+    relay.send_to(&pli, client).unwrap();
+    keyframe(&relay, &mut crypto, &mut video_rx, requested + Duration::from_secs(1)).await;
+    assert!(requested.elapsed() <= Duration::from_secs(1));
+    assert_eq!(opens.load(Ordering::Relaxed), 1);
+    assert_eq!(media.snapshot(call).unwrap().counters["video_pli_restarts"], 2);
+    media.stop(call).unwrap();
 }
