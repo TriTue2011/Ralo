@@ -1141,10 +1141,10 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
       call_id: "401",
       thread_id: "u-v",
       peer: "Video Peer",
-      type: "video",
+      type: "user",
       status: "answered",
       answered_at: 990,
-      media: { settling: false, counters: { rtp_tx: 3, rtp_rx: 3, video_rx: 1 } },
+      media: { settling: false, counters: { rtp_tx: 3, rtp_rx: 3, video_rx: 0 } },
       diag: { video_upgrade: { direction: "in", status: "pending", requested_at: 1000, expires_at: 1030 } },
     };
     const env = createCallVideoHarness({ search: "?call_id=401&account=accB", nowMs: 1000000, activeCall: videoCall });
@@ -1176,12 +1176,14 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     assert.equal(vupBox.hidden, true);
   });
 
-  it("5. static/app.html & static/app.js: #call-vup-box exists, #btn-upgrade-video hides on group/video, and renderCallMedia supports { direction, status, reason, at }", () => {
+  it("5. static/app.html & static/app.js: #call-vup-box exists, #btn-upgrade-video hides on group/video, and renderCallMedia supports { direction, status, reason, at }", async () => {
     const legacyHtml = fs.readFileSync(LEGACY_HTML_PATH, "utf8");
     const legacyJs = fs.readFileSync(LEGACY_JS_PATH, "utf8");
     assert.match(legacyHtml, /id="call-vup-box"/);
     assert.match(legacyJs, /\$\("btn-upgrade-video"\)\.onclick\s*=\s*\(\)\s*=>\s*mediaCall\("\/api\/call\/upgrade_video",\s*\{\s*action:\s*"request"\s*\},\s*"Đang chờ bên kia đồng ý bật video…"\)/);
 
+    for (const account of ["accA", "accB"]) {
+    const requests = [];
     const { makeEl } = makeMockDom();
     const els = new Map();
     const getEl = (id) => {
@@ -1212,18 +1214,39 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
         removeEventListener() {},
       },
       localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-      location: { origin: "http://127.0.0.1:8080", href: "http://127.0.0.1:8080/", search: "", pathname: "/", protocol: "http:" },
+      location: { origin: "http://127.0.0.1:8080", href: "http://127.0.0.1:8080/classic?account=" + account, search: "?account=" + account, pathname: "/classic", protocol: "http:" },
       addEventListener() {},
       removeEventListener() {},
-      fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, login: false, friends: { rows: [] }, groups: { rows: [] }, calls: [], active: null }) }),
+      fetch: async (url, opts = {}) => {
+        requests.push({ url, method: opts.method || "GET", body: opts.body && JSON.parse(opts.body) });
+        const selected = new URLSearchParams(url.split("?")[1] || "").get("account");
+        const id = selected === "accB" ? "502" : "501";
+        return { ok: true, status: 200, json: async () => ({ ok: true, login: false,
+          friends: { rows: [] }, groups: { rows: [] }, calls: [], active: {
+            call_id: id, peer: selected || "default", type: "user", status: "answered",
+            diag: { video_upgrade: { direction: "in", status: "pending", at: 1000 } },
+          } }) };
+      },
     };
     sandbox.window = sandbox;
     sandbox.self = sandbox;
     sandbox.globalThis = sandbox;
     vm.createContext(sandbox);
-    vm.runInContext(legacyJs + "\nthis.__TEST_RENDER_CALL_MEDIA__ = renderCallMedia;", sandbox);
+    vm.runInContext(legacyJs + "\nthis.__TEST_RENDER_CALL_MEDIA__ = renderCallMedia; this.__TEST_LOAD_CALLS__ = loadCalls; renderCalls = () => {}; renderCallDetail = () => {};", sandbox);
 
     const renderCallMedia = sandbox.__TEST_RENDER_CALL_MEDIA__;
+    await sandbox.__TEST_LOAD_CALLS__();
+    assert.ok(requests.some((r) => r.url === "/api/calls?account=" + account));
+    vm.runInContext("renderCallMedia(callsData.active)", sandbox);
+    assert.match(getEl("call-vup-box").textContent, new RegExp(account + " muốn bật video"));
+    getEl("call-vup-box").children[1].click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.method === "POST" && r.url === "/api/call/upgrade_video?account=" + account
+      && r.body.call_id === (account === "accB" ? "502" : "501") && r.body.action === "accept"));
+    getEl("call-vup-box").children[2].click();
+    await flushMicrotasks();
+    assert.ok(requests.some((r) => r.method === "POST" && r.url === "/api/call/upgrade_video?account=" + account
+      && r.body.action === "reject"));
     // Incoming backend payload { direction, status, reason, at } without requested_at/expires_at/timeout_s -> 20s remaining
     renderCallMedia({
       call_id: "501",
@@ -1261,6 +1284,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
 
     renderCallMedia({ call_id: "504", type: "video", peer: "Video G", status: "answered" });
     assert.equal(getEl("btn-upgrade-video").hidden, true);
+    }
   });
 
   it("6. Backend { direction, status, reason, at } payload & repeat-request cycle (no optimistic shadowing or stale suppression)", async () => {

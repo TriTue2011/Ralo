@@ -1489,10 +1489,15 @@ function historyRow(c) {
   return tr;
 }
 
+function callAccountPath(path) {
+  const account = new URLSearchParams(window.location.search || "").get("account");
+  return account ? path + (path.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(account) : path;
+}
+
 async function loadCalls() {
   let updated = false;
   try {
-    const next = await api("/api/calls");
+    const next = await api(callAccountPath("/api/calls"));
     if (next && Array.isArray(next.calls)) { callsData = next; updated = true; }
   } catch (e) { /* keep the last good data; the rail stays as-is */ }
   renderCalls();
@@ -3446,7 +3451,7 @@ async function mediaCall(path, body, okNote) {
   if (mediaBusy) return;
   mediaBusy = true;
   try {
-    const r = await api(path, "POST", Object.assign({ call_id: liveCallId() }, body));
+    const r = await api(callAccountPath(path), "POST", Object.assign({ call_id: liveCallId() }, body));
     $("call-media-state").textContent = r.ok === false
       ? ("Lỗi: " + (r.error || "không rõ"))
       : (okNote || "Đã gửi lệnh.");

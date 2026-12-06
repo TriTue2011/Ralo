@@ -1159,7 +1159,8 @@ function render() {
   const a = S.call;
   const wrongTarget = !!(S.targetCallId && a && String(a.call_id) !== S.targetCallId);
   const answered = !!a && (a.status === "answered" || !!a.answered_at);
-  const downgraded = !!a && answered && !isVideoCallActive(a);
+  const upgradePending = a?.diag?.video_upgrade?.direction === "in" && a.diag.video_upgrade.status === "pending";
+  const downgraded = !!a && answered && !isVideoCallActive(a) && !upgradePending;
 
   if (!a || wrongTarget || downgraded) {
     endAndClose();

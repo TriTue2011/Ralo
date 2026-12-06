@@ -1230,6 +1230,12 @@ impl CallService {
     }
     fn video_request(self:&Arc<Self>,id:u32) {
         let Some(call)=self.store.find(id).filter(|call|call.status=="answered")else{return;};
+        let request_token = self.video_upgrade.lock().unwrap().get(&id)
+            .filter(|st| st.direction == "in" && st.status == "pending").map(|st| st.token);
+        let Some(request_token) = request_token else {
+            self.handle_peer_control(id, "camera", super::wire::CTRL_VIDEO_UPGRADE_REQUEST, None);
+            return;
+        };
         self.events.publish_for(&self.own,json!({"type":"call","at":crate::auth::now()}));
         let peer=self.resolve_peer(&call.call_type,&call.thread_id,&call.peer);
         let contact_status=self.contact_status(&call.call_type,&call.thread_id);
@@ -1249,7 +1255,7 @@ impl CallService {
                 let Some(service)=weak.upgrade() else{return;};
                 if service.store.find(id).is_some_and(|entry|entry.status=="answered"&&entry.answered_at==at) {
                     let settings=service.call_devices(id,Value::Null);
-                    let res=service.control_media(id,"start","accept_video",settings).await;
+                    let res=service.respond_video_upgrade_for(id,true,None,Some(settings),Some(request_token)).await;
                     service.trace.note(id, "auto_answer_decision", &format!("rule=auto_video_on_request action=accept_video ok={}", res.is_ok()));
                 } else {
                     service.trace.note(id, "auto_answer_decision", "rule=auto_video_on_request action=skip reason=call_ended");
@@ -2372,6 +2378,19 @@ impl CallService {
             .is_some_and(|st| st.direction == "out" && st.status == "pending")
     }
 
+    fn finish_outgoing_video_upgrade(&self, call_id: u32, status: &'static str, reason: Option<String>) -> Option<VideoUpgradeState> {
+        let mut map = self.video_upgrade.lock().unwrap();
+        let state = map.get_mut(&call_id)?;
+        let now = crate::auth::now();
+        if state.direction != "out" || state.status != "pending" || state.expires_at <= now {
+            return None;
+        }
+        state.status = status;
+        state.reason = reason;
+        state.at = now;
+        Some(state.clone())
+    }
+
     fn start_home_camera_if_configured(
         &self,
         call_id: u32,
@@ -2435,20 +2454,6 @@ impl CallService {
                     );
                     return;
                 }
-                if self
-                    .video_upgrade
-                    .lock()
-                    .unwrap()
-                    .get(&call_id)
-                    .is_some_and(|st| {
-                        st.direction == "in"
-                            && (st.status == "pending"
-                                || st.status == "accepted"
-                                || (st.status == "rejected" && (now - st.at) < 1.0))
-                    })
-                {
-                    return;
-                }
                 let parsed_reason = parse_control_reason(json_payload);
                 let trace_reason = parsed_reason
                     .as_deref()
@@ -2467,7 +2472,16 @@ impl CallService {
                     timeout_s,
                     token,
                 };
-                self.video_upgrade.lock().unwrap().insert(call_id, state.clone());
+                {
+                    let mut map = self.video_upgrade.lock().unwrap();
+                    if map.get(&call_id).is_some_and(|st| {
+                        st.direction == "in" && (st.status == "pending" || st.status == "accepted"
+                            || (st.status == "rejected" && (now - st.at) < 1.0))
+                    }) {
+                        return;
+                    }
+                    map.insert(call_id, state.clone());
+                }
                 self.store.diagnostic(call_id, json!({"video_upgrade": state.to_json()}));
                 self.trace.note(
                     call_id,
@@ -2501,31 +2515,13 @@ impl CallService {
                 }
             }
             super::wire::CTRL_VIDEO_UPGRADE_ACCEPT => {
-                if self
-                    .video_upgrade
-                    .lock()
-                    .unwrap()
-                    .get(&call_id)
-                    .is_some_and(|st| st.direction == "out" && st.status == "accepted")
-                {
+                let Some(state) = self.finish_outgoing_video_upgrade(call_id, "accepted", None) else {
                     return;
-                }
+                };
                 self.store.set_call_type(call_id, "video");
                 if let Some(media) = &self.media {
                     media.peer_video_state(call_id, true);
                 }
-                let token = self.video_upgrade_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                let timeout_s = self.video_upgrade_timeout.as_secs();
-                let state = VideoUpgradeState {
-                    direction: "out",
-                    status: "accepted",
-                    reason: None,
-                    at: now,
-                    expires_at: now,
-                    timeout_s,
-                    token,
-                };
-                self.video_upgrade.lock().unwrap().insert(call_id, state.clone());
                 self.store.diagnostic(
                     call_id,
                     json!({"video_upgrade": state.to_json(), "video_accepted": true, "peer_video": true}),
@@ -2555,18 +2551,9 @@ impl CallService {
                 let parsed_reason = parse_control_reason(json_payload)
                     .unwrap_or_else(|| "RejectSwitchVideo".to_owned());
                 let trace_reason = trace_reason_token(Some(&parsed_reason));
-                let token = self.video_upgrade_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                let timeout_s = self.video_upgrade_timeout.as_secs();
-                let state = VideoUpgradeState {
-                    direction: "out",
-                    status: "rejected",
-                    reason: Some(parsed_reason.clone()),
-                    at: now,
-                    expires_at: now,
-                    timeout_s,
-                    token,
+                let Some(state) = self.finish_outgoing_video_upgrade(call_id, "rejected", Some(parsed_reason.clone())) else {
+                    return;
                 };
-                self.video_upgrade.lock().unwrap().insert(call_id, state.clone());
                 self.store.diagnostic(call_id, json!({"video_upgrade": state.to_json()}));
                 self.trace.note(
                     call_id,
@@ -2587,20 +2574,8 @@ impl CallService {
             }
             super::wire::CTRL_CAMERA_ON | super::wire::CTRL_CAMERA_OFF => {
                 let camera_on = code == super::wire::CTRL_CAMERA_ON || via != "relay";
-                if camera_on && self.has_pending_outgoing_video_upgrade(call_id) {
+                if let Some(state) = camera_on.then(|| self.finish_outgoing_video_upgrade(call_id, "accepted", None)).flatten() {
                     self.store.set_call_type(call_id, "video");
-                    let token = self.video_upgrade_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                    let timeout_s = self.video_upgrade_timeout.as_secs();
-                    let state = VideoUpgradeState {
-                        direction: "out",
-                        status: "accepted",
-                        reason: None,
-                        at: now,
-                        expires_at: now,
-                        timeout_s,
-                        token,
-                    };
-                    self.video_upgrade.lock().unwrap().insert(call_id, state.clone());
                     self.store.diagnostic(
                         call_id,
                         json!({"video_upgrade": state.to_json(), "video_accepted": true}),
@@ -2676,7 +2651,7 @@ impl CallService {
             self.trace.note(
                 call_id,
                 "video_upgrade",
-                &format!("via=timer act=timeout direction=in code=11 role={role} reason=user_timeout ok={ok}"),
+                &format!("via=timer act=timeout direction=in code=11 role={role} reason=user_timeout queued={ok}"),
             );
         } else {
             self.trace.note(
@@ -2775,7 +2750,7 @@ impl CallService {
         self.trace.note(
             call_id,
             "video_upgrade",
-            &format!("via=relay act=request code=2 direction=out role={role} ok=true"),
+            &format!("via=relay act=request code=2 direction=out role={role} queued=true"),
         );
         self.events.publish_for(&self.own, json!({
             "type": "video_upgrade_request",
@@ -2809,6 +2784,13 @@ impl CallService {
         reason: Option<&str>,
         settings: Option<Value>,
     ) -> Result<Value, CallServiceError> {
+        self.respond_video_upgrade_for(call_id, accept, reason, settings, None).await
+    }
+
+    async fn respond_video_upgrade_for(
+        self: &Arc<Self>, call_id: u32, accept: bool, reason: Option<&str>,
+        settings: Option<Value>, expected_token: Option<u64>,
+    ) -> Result<Value, CallServiceError> {
         self.ensure_pc_session()?;
         let call = self
             .store
@@ -2817,36 +2799,39 @@ impl CallService {
             .ok_or(CallServiceError::Business("chua_nghe_may"))?;
         let role = self.call_role_str(&call);
         let now = crate::auth::now();
-        let timeout_s = self.video_upgrade_timeout.as_secs();
         let media = self
             .media
             .as_ref()
             .ok_or(CallServiceError::Business("media_transport_chua_san_sang"))?;
+        let reason_str = reason.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("RejectSwitchVideo");
+        let payload_json = if reason_str == "RejectSwitchVideo" {
+            super::wire::VIDEO_UPGRADE_REJECT_JSON.to_owned()
+        } else {
+            json!({"reason": reason_str}).to_string()
+        };
+        let state = {
+            let mut map = self.video_upgrade.lock().unwrap();
+            let pending = map.get_mut(&call_id)
+                .filter(|st| st.direction == "in" && st.status == "pending"
+                    && st.expires_at > crate::auth::now()
+                    && expected_token.is_none_or(|token| token == st.token))
+                .ok_or(CallServiceError::Conflict("no_pending_video_upgrade"))?;
+            let code = if accept { super::wire::CTRL_VIDEO_UPGRADE_ACCEPT } else { super::wire::CTRL_VIDEO_UPGRADE_REJECT };
+            media.send_control(call_id, code as u8, if accept { None } else { Some(&payload_json) })
+                .map_err(|_| {
+                    let act = if accept { "accept" } else { "reject" };
+                    self.trace.note(call_id, "video_upgrade", &format!(
+                        "via=relay act={act} code={code} direction=in role={role} queued=false reason=media_control_failed"));
+                    CallServiceError::Business("media_control_failed")
+                })?;
+            pending.status = if accept { "accepted" } else { "rejected" };
+            pending.reason = if accept { None } else { Some(reason_str.to_owned()) };
+            pending.at = now;
+            pending.clone()
+        };
         if accept {
-            if media
-                .send_control(call_id, super::wire::CTRL_VIDEO_UPGRADE_ACCEPT as u8, None)
-                .is_err()
-            {
-                self.trace.note(
-                    call_id,
-                    "video_upgrade",
-                    &format!("via=relay act=accept code=10 direction=in role={role} ok=false reason=media_control_failed"),
-                );
-                return Err(CallServiceError::Business("media_control_failed"));
-            }
             self.store.set_call_type(call_id, "video");
             media.peer_video_state(call_id, true);
-            let token = self.video_upgrade_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            let state = VideoUpgradeState {
-                direction: "in",
-                status: "accepted",
-                reason: None,
-                at: now,
-                expires_at: now,
-                timeout_s,
-                token,
-            };
-            self.video_upgrade.lock().unwrap().insert(call_id, state.clone());
             self.store.diagnostic(
                 call_id,
                 json!({"video_upgrade": state.to_json(), "video_accepted": true, "peer_video": true}),
@@ -2854,7 +2839,7 @@ impl CallService {
             self.trace.note(
                 call_id,
                 "video_upgrade",
-                &format!("via=relay act=accept code=10 direction=in role={role} ok=true"),
+                &format!("via=relay act=accept code=10 direction=in role={role} queued=true"),
             );
             if let Some(ref s) = settings {
                 self.remember_devices(call_id, s.clone());
@@ -2875,47 +2860,12 @@ impl CallService {
                 .unwrap_or_else(|| self.call_devices(call_id, super::devices::defaults()));
             Ok(self.media_response(call_id, &effective_settings))
         } else {
-            let reason_str = reason
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("RejectSwitchVideo");
-            let payload_json = if reason_str == "RejectSwitchVideo" {
-                super::wire::VIDEO_UPGRADE_REJECT_JSON.to_owned()
-            } else {
-                json!({"reason": reason_str}).to_string()
-            };
-            if media
-                .send_control(
-                    call_id,
-                    super::wire::CTRL_VIDEO_UPGRADE_REJECT as u8,
-                    Some(&payload_json),
-                )
-                .is_err()
-            {
-                self.trace.note(
-                    call_id,
-                    "video_upgrade",
-                    &format!("via=relay act=reject code=11 direction=in role={role} ok=false reason=media_control_failed"),
-                );
-                return Err(CallServiceError::Business("media_control_failed"));
-            }
-            let token = self.video_upgrade_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            let state = VideoUpgradeState {
-                direction: "in",
-                status: "rejected",
-                reason: Some(reason_str.to_owned()),
-                at: now,
-                expires_at: now,
-                timeout_s,
-                token,
-            };
-            self.video_upgrade.lock().unwrap().insert(call_id, state.clone());
             self.store.diagnostic(call_id, json!({"video_upgrade": state.to_json()}));
             let trace_reason = trace_reason_token(Some(reason_str));
             self.trace.note(
                 call_id,
                 "video_upgrade",
-                &format!("via=relay act=reject code=11 direction=in role={role} reason={trace_reason} ok=true"),
+                &format!("via=relay act=reject code=11 direction=in role={role} reason={trace_reason} queued=true"),
             );
             self.events.publish_for(&self.own, json!({
                 "type": "video_upgrade_response",
@@ -3194,6 +3144,10 @@ impl CallService {
                     }
                     MediaEvent::PeerControl { code, json } => {
                         service.handle_peer_control(call_id, "relay", code, json.as_deref());
+                    }
+                    MediaEvent::ControlSent { code, attempt, ok } => {
+                        service.trace.note(call_id, "video_upgrade",
+                            &format!("via=relay act=send code={code} attempt={attempt} ok={ok}"));
                     }
                     MediaEvent::LocalCamera { enabled } => {
                         let Some(call)=service.store.find(call_id).filter(|entry|entry.status=="answered") else{continue;};

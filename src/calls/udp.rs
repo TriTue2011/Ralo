@@ -1658,7 +1658,10 @@ impl Worker {
                 let relay=&self.relays[self.selected];
                 if now>=at && !self.shared.hold.load(Ordering::Acquire) {
                     if let Some(session)=relay.session.filter(|_|!relay.dropped) {
-                        self.send(&wire::relay_control(self.own,session,code,json.as_deref()),relay.rtp);
+                        let ok = self.peer.is_some_and(|peer| {
+                            self.send(&wire::relay_control_421(self.own,peer,self.call,session,code,json.as_deref()),relay.rtp)
+                        });
+                        let _ = self.events.send(MediaEvent::ControlSent { code, attempt: n + 1, ok });
                         if n<2 {
                             ctrl_burst=Some((code,json,now+Duration::from_millis(if n==0{60}else{90}),n+1));
                         }

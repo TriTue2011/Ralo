@@ -1693,7 +1693,7 @@ async fn incoming_relay_code2_dedups_emits_sse_and_accept_or_reject_sends_contro
     flush().await;
 
     let mut req_events = Vec::new();
-    while let Ok(ev) = sse.try_recv() {
+    while let Ok(ev) = tokio::time::timeout(Duration::from_millis(10), sse.next()).await {
         if ev["type"] == "video_upgrade_request" {
             req_events.push(ev);
         }
@@ -1717,7 +1717,7 @@ async fn incoming_relay_code2_dedups_emits_sse_and_accept_or_reject_sends_contro
     assert!(media.actions.lock().unwrap().iter().any(|a| a == "start:accept_video"));
 
     let mut resp_events = Vec::new();
-    while let Ok(ev) = sse.try_recv() {
+    while let Ok(ev) = tokio::time::timeout(Duration::from_millis(10), sse.next()).await {
         if ev["type"] == "video_upgrade_response" {
             resp_events.push(ev);
         }
@@ -1728,7 +1728,7 @@ async fn incoming_relay_code2_dedups_emits_sse_and_accept_or_reject_sends_contro
 
     let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
     assert!(log.contains("stage=video_upgrade via=relay act=request code=2 direction=in role=callee reason=home_app"), "{log}");
-    assert!(log.contains("stage=video_upgrade via=relay act=accept code=10 direction=in role=callee ok=true"), "{log}");
+    assert!(log.contains("stage=video_upgrade via=relay act=accept code=10 direction=in role=callee queued=true"), "{log}");
     service.shutdown();
 }
 
@@ -1784,7 +1784,7 @@ async fn outgoing_and_incoming_video_upgrade_reject_cmd421_peer_camera_timeout_a
 
     let mut saw_reject = false;
     let mut saw_accept = false;
-    while let Ok(ev) = sse.try_recv() {
+    while let Ok(ev) = tokio::time::timeout(Duration::from_millis(10), sse.next()).await {
         if ev["type"] == "video_upgrade_response" && ev["status"] == "rejected" { saw_reject = true; }
         if ev["type"] == "video_upgrade_response" && ev["status"] == "accepted" { saw_accept = true; }
     }
@@ -1824,12 +1824,93 @@ async fn outgoing_and_incoming_video_upgrade_reject_cmd421_peer_camera_timeout_a
     let rej_id: u32 = 976;
     service.handle_batch(&event("request", rej_id));
     service.answer(Some(rej_id)).await.unwrap();
+    service.handle_peer_control(rej_id, "relay", 2, None);
     service.respond_video_upgrade(rej_id, false, None, None).await.unwrap();
     assert!(media.controls.lock().unwrap().iter().any(|(cid, code, body)| {
         *cid == rej_id && *code == 11 && body.as_deref() == Some(crate::calls::wire::VIDEO_UPGRADE_REJECT_JSON)
     }));
     assert_eq!(service.store.find(rej_id).unwrap().call_type, "user");
     service.shutdown();
+}
+
+#[tokio::test]
+async fn late_or_unsolicited_code10_never_upgrades_or_starts_camera() {
+    let (service, media, _wire, _root, _server) = setup(0, 0, false, true).await;
+    let id = 978;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+    service.remember_devices(id, json!({"camera_url": "test"}));
+    service.handle_peer_control(id, "relay", 10, None);
+    assert_eq!(service.store.find(id).unwrap().call_type, "user");
+    service.request_video_upgrade(id).await.unwrap();
+    let token = {
+        let mut states = service.video_upgrade.lock().unwrap();
+        let state = states.get_mut(&id).unwrap();
+        state.expires_at = crate::auth::now() - 1.0;
+        state.token
+    };
+    // Even before the timeout task runs, a response past expires_at is invalid.
+    service.handle_peer_control(id, "relay", 10, None);
+    assert_eq!(service.store.find(id).unwrap().call_type, "user");
+    service.expire_video_upgrade(id, token);
+    service.handle_peer_control(id, "relay", 10, None);
+    let call = service.store.find(id).unwrap();
+    assert_eq!(call.call_type, "user");
+    assert_eq!(call.diag["video_upgrade"]["status"], "timeout");
+    assert!(!media.actions.lock().unwrap().iter().any(|a| a == "start:video"));
+    assert!(media.peer_video_states.lock().unwrap().is_empty());
+    // Code 10 is invalid for an incoming request as well.
+    service.handle_peer_control(id, "relay", 2, None);
+    service.handle_peer_control(id, "relay", 10, None);
+    assert_eq!(service.store.find(id).unwrap().call_type, "user");
+    assert_eq!(service.store.find(id).unwrap().diag["video_upgrade"]["status"], "pending");
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn incoming_upgrade_first_decision_wins_and_old_auto_timer_cannot_accept_new_request() {
+    for accept_first in [false, true] {
+        let (service, media, _wire, root, _server) = setup(0, 0, false, true).await;
+        let id = 979;
+        service.handle_batch(&event("request", id));
+        service.answer(Some(id)).await.unwrap();
+        service.remember_devices(id, json!({"camera_url":"test", "auto_video_on_request":true, "auto_video_delay":1}));
+        service.handle_peer_control(id, "relay", 2, None);
+        let old_token = service.video_upgrade.lock().unwrap().get(&id).unwrap().token;
+        let (first, second) = tokio::join!(
+            service.respond_video_upgrade(id, accept_first, None, None),
+            service.respond_video_upgrade(id, !accept_first, None, None),
+        );
+        assert!(first.is_ok());
+        assert!(matches!(second, Err(CallServiceError::Conflict("no_pending_video_upgrade"))));
+        assert_eq!(media.controls.lock().unwrap().len(), 1);
+        if !accept_first {
+            assert_eq!(service.store.find(id).unwrap().call_type, "user");
+            // A later request must not inherit the old request's automatic decision.
+            service.video_upgrade.lock().unwrap().get_mut(&id).unwrap().at -= 2.0;
+            service.remember_devices(id, json!({"camera_url":"test", "auto_video_on_request":false}));
+            service.handle_peer_control(id, "relay", 2, None);
+            assert_ne!(service.video_upgrade.lock().unwrap().get(&id).unwrap().token, old_token);
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(media.controls.lock().unwrap().len(), 1);
+        assert_eq!(service.store.find(id).unwrap().call_type, if accept_first { "video" } else { "user" });
+        assert_eq!(media.actions.lock().unwrap().iter().filter(|a| a.as_str() == "start:accept_video").count(), usize::from(accept_first));
+        if !accept_first {
+            assert_eq!(service.store.find(id).unwrap().diag["video_upgrade"]["status"], "pending");
+            let token = service.video_upgrade.lock().unwrap().get(&id).unwrap().token;
+            service.expire_video_upgrade(id, token);
+            assert!(matches!(service.respond_video_upgrade(id, true, None, None).await,
+                Err(CallServiceError::Conflict("no_pending_video_upgrade"))));
+        }
+        media.emit(id, MediaEvent::ControlSent { code: 10, attempt: 1, ok: false });
+        media.emit(id, MediaEvent::ControlSent { code: 11, attempt: 2, ok: true });
+        flush().await;
+        let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+        assert!(log.contains("act=send code=10 attempt=1 ok=false"));
+        assert!(log.contains("act=send code=11 attempt=2 ok=true"));
+        service.shutdown();
+    }
 }
 
 #[tokio::test]
@@ -1898,7 +1979,7 @@ async fn video_upgrade_guards_relay_code8_stray_reject_and_post_accept_burst_cod
     assert_eq!(after_c11.diag["video_upgrade"]["status"], "accepted");
 
     // Drain SSE events emitted so far.
-    while sse.try_recv().is_ok() {}
+    while tokio::time::timeout(Duration::from_millis(10), sse.next()).await.is_ok() {}
 
     // 3. Burst code 2 after accept must NOT re-open or emit video_upgrade_request.
     media.emit(id, MediaEvent::PeerControl {
@@ -1907,7 +1988,7 @@ async fn video_upgrade_guards_relay_code8_stray_reject_and_post_accept_burst_cod
     });
     flush().await;
     let mut reopened = false;
-    while let Ok(ev) = sse.try_recv() {
+    while let Ok(ev) = tokio::time::timeout(Duration::from_millis(10), sse.next()).await {
         if ev["type"] == "video_upgrade_request" {
             reopened = true;
         }

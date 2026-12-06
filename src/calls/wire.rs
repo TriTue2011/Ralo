@@ -267,6 +267,27 @@ pub fn relay_control(ssrc: u32, session: [u8; 4], code: u8, json: Option<&str>) 
     p
 }
 
+/// Carry the captured 421 payload over the existing relay forward channel.
+pub fn relay_control_421(ssrc: u32, peer: u32, call: u32, session: [u8; 4], code: u8, json: Option<&str>) -> Vec<u8> {
+    let payload = encode_control_421(&CallControl421 {
+        peer_uid: peer, call_id: call, flag: u32::from(code == CTRL_VIDEO_UPGRADE_ACCEPT as u8),
+        json: json.unwrap_or("").to_owned(), code: u32::from(code),
+    });
+    let mut packet = vec![0u8; 25];
+    packet[..2].copy_from_slice(&[1, 1]);
+    packet[10..14].copy_from_slice(&ssrc.to_le_bytes());
+    packet[14..18].copy_from_slice(&session);
+    packet[18] = 32;
+    packet[20] = code;
+    packet[21..25].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    packet.extend(payload);
+    packet
+}
+
+fn valid_control_json(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| value.is_object())
+}
+
 /// Parse incoming relay forward kind 32 control packet (`[2, 1, ..., 32, 0, code, ...]`).
 pub fn parse_relay_control(p: &[u8], own: u32, peer: Option<u32>) -> Option<RelayControl> {
     if p.len() <= 25 || p[..2] != [2, 1] || p[18..20] != [32, 0] {
@@ -282,11 +303,8 @@ pub fn parse_relay_control(p: &[u8], own: u32, peer: Option<u32>) -> Option<Rela
     }
     let len32 = u32::from_le_bytes(p[21..25].try_into().ok()?) as usize;
     if 25usize.checked_add(len32) == Some(p.len()) {
-        // Guard against forwarded 45-byte ping (`code == 10, len32 == 20` with binary body).
-        if code == 10 && len32 == 20 && !p[25..].starts_with(b"{") {
-            return None;
-        }
         if let Some(c421) = decode_control_421(&p[25..]) {
+            if !c421.json.is_empty() && !valid_control_json(&c421.json) { return None; }
             return Some(RelayControl {
                 sender,
                 code: c421.code,
@@ -294,17 +312,19 @@ pub fn parse_relay_control(p: &[u8], own: u32, peer: Option<u32>) -> Option<Rela
             });
         }
         if let Ok(s) = std::str::from_utf8(&p[25..]) {
+            if !valid_control_json(s) { return None; }
             return Some(RelayControl {
                 sender,
                 code,
                 json: (!s.is_empty()).then(|| s.to_owned()),
             });
         }
-        return Some(RelayControl { sender, code, json: None });
+        return None;
     }
     let len16 = u16::from_le_bytes([p[21], p[22]]) as usize;
     if len16 > 0 && 23usize.checked_add(len16) == Some(p.len()) {
         if let Ok(s) = std::str::from_utf8(&p[23..]) {
+            if !valid_control_json(s) { return None; }
             return Some(RelayControl {
                 sender,
                 code,
@@ -313,6 +333,7 @@ pub fn parse_relay_control(p: &[u8], own: u32, peer: Option<u32>) -> Option<Rela
         }
     }
     if let Some(c421) = decode_control_421(&p[21..]) {
+        if !c421.json.is_empty() && !valid_control_json(&c421.json) { return None; }
         return Some(RelayControl {
             sender,
             code: c421.code,
@@ -1132,6 +1153,13 @@ mod tests {
         for n in 0..req_pkt.len() {
             assert_eq!(parse_relay_control(&req_pkt[..n], own, Some(peer)), None);
         }
+        // u32 JSON length truncated by two bytes must not be reinterpreted as u16 JSON.
+        let mut truncated = req_pkt.clone();
+        truncated.truncate(truncated.len() - 2);
+        assert_eq!(parse_relay_control(&truncated, own, Some(peer)), None);
+        let mut invalid_json = relay_control(peer, session, 2, Some("not JSON"));
+        invalid_json[0] = 2;
+        assert_eq!(parse_relay_control(&invalid_json, own, Some(peer)), None);
         assert_eq!(parse_relay_control(&req_pkt, peer, None), None);
         assert_eq!(parse_relay_control(&req_pkt, own, Some(0x33333333)), None);
 

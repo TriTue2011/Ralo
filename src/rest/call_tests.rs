@@ -1026,6 +1026,7 @@ async fn upgrade_video_rest_request_accept_reject_and_account_isolation() {
         (status, serde_json::from_slice(&raw).unwrap())
     }
 
+    for peer_accept in [false, true] {
     // 1. Incoming voice call 777 -> action=request works without camera_url, duplicate returns 409 already_pending, accept sends code 10.
     let polls1 = Arc::new(AtomicUsize::new(0));
     let signals1 = Arc::new(AtomicUsize::new(0));
@@ -1145,7 +1146,15 @@ async fn upgrade_video_rest_request_accept_reject_and_account_isolation() {
     ).await;
     assert_eq!(bad_rej_code, 400, "{bad_rej_body}");
 
-    // Reject sends code 11 + RejectSwitchVideo JSON.
+    // A local response cannot decide an outgoing request.
+    let (wrong_direction, _) = send_ha(&app1, "/api/call/upgrade_video", &cookie1,
+        r#"{"call_id":777,"action":"reject"}"#).await;
+    assert_eq!(wrong_direction, 409);
+    if let Some(tx) = media1.events.lock().unwrap().as_ref() {
+        tx.send(crate::calls::MediaEvent::PeerControl { code: 2, json: None }).unwrap();
+    }
+    for _ in 0..10 { tokio::task::yield_now().await; }
+    // Reject the incoming pending request: code 11 + RejectSwitchVideo JSON.
     let (rej_code, rej_body) = send_ha(
         &app1,
         "/api/call/upgrade_video",
@@ -1166,20 +1175,16 @@ async fn upgrade_video_rest_request_accept_reject_and_account_isolation() {
     assert_eq!(req_cam_code, 200, "{req_cam_body}");
     assert_eq!(req_cam_body["ok"], true);
     if let Some(tx) = media1.events.lock().unwrap().as_ref() {
-        let _ = tx.send(crate::calls::MediaEvent::PeerControl { code: 10, json: None });
+        tx.send(crate::calls::MediaEvent::PeerControl { code: if peer_accept { 10 } else { 2 }, json: None }).unwrap();
     }
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(
-        media1.commands.lock().unwrap().iter().any(|(a, t, s)| {
-            a == "start" && t == "video" && s["camera_url"] == "test" && s["video"]["width"] == 1280
-        }),
-        "{:?}",
-        media1.commands.lock().unwrap()
-    );
-
+    if peer_accept {
+        assert!(media1.commands.lock().unwrap().iter().any(|(a,t,s)|
+            a == "start" && t == "video" && s["camera_url"] == "test" && s["video"]["width"] == 1280));
+    }
     // Accept with camera_url="test" sends code 10, upgrades call_type to "video", and starts camera.
     let (acc_code, acc_body) = send_ha(
         &app1,
@@ -1187,21 +1192,35 @@ async fn upgrade_video_rest_request_accept_reject_and_account_isolation() {
         &cookie1,
         r#"{"call_id":777,"action":"accept","camera_url":"test"}"#,
     ).await;
-    assert_eq!(acc_code, 200, "{acc_body}");
-    assert_eq!(acc_body["ok"], true);
-    assert!(media1.controls.lock().unwrap().contains(&(777, 10, None)));
-    assert!(media1.commands.lock().unwrap().iter().any(|(a, t, _)| a == "start" && t == "accept_video"));
+    if peer_accept {
+        assert_eq!(acc_code, 409, "{acc_body}");
+        assert!(!media1.controls.lock().unwrap().iter().any(|(_,code,_)| *code == 10));
+    } else {
+        assert_eq!(acc_code, 200, "{acc_body}");
+        assert_eq!(acc_body["ok"], true);
+        assert!(media1.controls.lock().unwrap().contains(&(777, 10, None)));
+        assert!(media1.commands.lock().unwrap().iter().any(|(a,t,s)|
+            a == "start" && t == "accept_video" && s["camera_url"] == "test" && s["video"]["width"] == 1280));
+    }
+    let (duplicate_accept, _) = send_ha(&app1, "/api/call/upgrade_video", &cookie1,
+        r#"{"call_id":777,"action":"accept"}"#).await;
+    assert_eq!(duplicate_accept, 409);
     let snapshot1 = send(&app1, "GET", "/api/calls?account=fake-own", &cookie1, "").await.2;
     assert_eq!(snapshot1["active"]["type"], "video");
 
     let trace1 = std::fs::read_to_string(root1.0.join("calltrace/777.log")).unwrap();
-    assert!(trace1.contains("stage=video_upgrade via=relay act=request code=2 direction=out role=callee ok=true"), "{trace1}");
-    assert!(trace1.contains("stage=video_upgrade via=relay act=accept code=10 direction=in role=callee ok=true"), "{trace1}");
-    assert!(trace1.contains("stage=rest_call caller=ha path=/api/call/upgrade_video http_status=200 call_id=777 action=accept target=upgrade"), "{trace1}");
+    assert!(trace1.contains("stage=video_upgrade via=relay act=request code=2 direction=out role=callee queued=true"), "{trace1}");
+    if peer_accept {
+        assert!(trace1.contains("stage=video_upgrade via=relay act=accept code=10 direction=out role=callee ok=true"), "{trace1}");
+    } else {
+        assert!(trace1.contains("stage=video_upgrade via=relay act=accept code=10 direction=in role=callee queued=true"), "{trace1}");
+        assert!(trace1.contains("stage=rest_call caller=ha path=/api/call/upgrade_video http_status=200 call_id=777 action=accept target=upgrade"), "{trace1}");
+    }
 
     send(&app1, "POST", "/api/call/end", &cookie1, r#"{"call_id":777}"#).await;
     send(&app1, "POST", "/api/zalo/logout", &cookie1, r#"{"account":"fake-own"}"#).await;
     send(&app1, "POST", "/api/zalo/logout", &cookie1, r#"{"account":"two"}"#).await;
+    }
 }
 
 #[tokio::test]

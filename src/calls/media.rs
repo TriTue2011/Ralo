@@ -55,6 +55,7 @@ pub enum MediaEvent {
     MediaLost,
     PeerVideo { enabled:bool },
     PeerControl { code: u32, json: Option<String> },
+    ControlSent { code: u8, attempt: u8, ok: bool },
     LocalCamera { enabled:bool },
     VideoFfmpegMissing,
     VideoSource {
