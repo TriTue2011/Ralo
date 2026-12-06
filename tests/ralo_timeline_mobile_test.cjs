@@ -343,6 +343,8 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
       createSseRecovery(cfg) {
         const es = new MockEventSource(cfg.url);
         for (const [k, fn] of Object.entries(cfg.listeners || {})) es.addEventListener(k, fn);
+        es.triggerOpen = (reconnected = false) => { if (typeof cfg.onOpen === "function") cfg.onOpen(reconnected); };
+        es.triggerRecover = () => { if (typeof cfg.onRecover === "function") cfg.onRecover(); };
         return { start() {}, stop() {} };
       },
       bindResumeEvents() {},
@@ -955,4 +957,84 @@ test("Helpers & edges: argbToCss, safeExternalHttpsUrl, rejected login, notifica
   assert.equal(errModal.querySelector(".tl-modal-title").textContent, "Chi tiết bài viết");
   assert.ok(errModal.querySelector(".tl-modal-post").textContent.includes("khong_tim_thay_bai_viet"));
   assert.equal(errModal.querySelector(".tl-modal-title").textContent.includes("Bạn E"), false);
+});
+
+test("SSE onOpen/onRecover chỉ bỏ qua loadConversations khi biết chắc không có phiên web", async () => {
+  // Subcase A: S.status là null/chưa gán -> phải gọi loadConversations ở onOpen(false) và onRecover(), không gọi lại ở onOpen(true)
+  const unsetVm = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { error: "not_loaded" };
+      if (url.startsWith("/api/conversations")) return { threads: [] };
+      return undefined;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(unsetVm.appHooks.S.status, null);
+  unsetVm.apiCalls.length = 0;
+  unsetVm.appHooks.connectSse();
+  const unsetEs = unsetVm.sseSources.at(-1);
+  assert.ok(unsetEs, "phải tạo EventSource khi gọi connectSse()");
+  unsetEs.triggerOpen(false);
+  await new Promise((r) => setTimeout(r, 15));
+  unsetEs.triggerRecover();
+  await new Promise((r) => setTimeout(r, 15));
+  unsetEs.triggerOpen(true);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    unsetVm.apiCalls.filter((c) => c.url.startsWith("/api/conversations")).length,
+    2,
+    "khi S.status chưa gán, phải gọi /api/conversations 1 lần ở onOpen(false) và 1 lần ở onRecover()"
+  );
+
+  // Subcase B: chỉ có phiên điện thoại (S.status = { login: false, uid: "" }) -> bỏ qua loadConversations
+  const mobileOnlyVm = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/mobile/status")) {
+        return { logged_in: true, connected: true, uid: 1001, display_name: "Tester" };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      if (url.startsWith("/api/conversations")) return { threads: [] };
+      return undefined;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(mobileOnlyVm.sseSources.length >= 1, "mobile-only mode phải mở SSE");
+  mobileOnlyVm.apiCalls.length = 0;
+  const mobileEs = mobileOnlyVm.sseSources.at(-1);
+  mobileEs.triggerOpen(false);
+  await new Promise((r) => setTimeout(r, 15));
+  mobileEs.triggerRecover();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    mobileOnlyVm.apiCalls.filter((c) => c.url.startsWith("/api/conversations")).length,
+    0,
+    "khi S.status.login === false (mobile-only), không được gọi /api/conversations"
+  );
+
+  // Subcase C: đã đăng nhập web (S.status = { login: true, uid: "1001" }) -> vẫn gọi loadConversations
+  const webVm = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { login: true, uid: "1001" };
+      if (url.startsWith("/api/conversations")) return { threads: [] };
+      return undefined;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(webVm.sseSources.length >= 1, "web logged-in mode phải mở SSE");
+  webVm.apiCalls.length = 0;
+  const webEs = webVm.sseSources.at(-1);
+  webEs.triggerOpen(false);
+  await new Promise((r) => setTimeout(r, 15));
+  webEs.triggerRecover();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    webVm.apiCalls.filter((c) => c.url.startsWith("/api/conversations")).length,
+    2,
+    "khi S.status.login === true, phải gọi /api/conversations ở onOpen(false) và onRecover()"
+  );
 });

@@ -13419,10 +13419,10 @@ function connectSse() {
     url: "/api/events" + (S.uid ? "?account=" + encodeURIComponent(S.uid) : ""),
     isVisible: () => !document.hidden,
     onSeen: (at) => { S.sseSeen = at; },
-    onOpen: (reconnected) => { S.sse = true; if (typeof patchListFootStatus === "function") patchListFootStatus(); else if (S.tab === "chats") renderList(); if (!reconnected && S.status && S.status.login) loadConversations(); },
+    onOpen: (reconnected) => { S.sse = true; if (typeof patchListFootStatus === "function") patchListFootStatus(); else if (S.tab === "chats") renderList(); if (!reconnected && (!S.status || S.status.login)) loadConversations(); },
     onClose: () => { S.sse = false; if (typeof patchListFootStatus === "function") patchListFootStatus(); else if (S.tab === "chats") renderList(); },
     onRecover: () => {
-      if (S.status && S.status.login) loadConversations();
+      if (!S.status || S.status.login) loadConversations();
       if (S.cur) {
         window.ZaloSse.catchUpThread({
           current: () => S.cur,
