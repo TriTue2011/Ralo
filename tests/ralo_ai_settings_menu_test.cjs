@@ -557,10 +557,11 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(putClear.body.confirm, "my-app-pass");
   });
 
-  it("hỗ trợ luồng need_ai_pin gọi POST /api/ai/pin và chế độ addon_supervisor cho Home Assistant", async () => {
+  it("hỗ trợ luồng need_ai_pin gọi POST /api/ai/pin, chế độ addon_supervisor và giữ agent_id khi API trả type:\"ha\"", async () => {
     const env = createMockEnv();
     const calls = [];
     const toasts = [];
+    let savedHa = null;
 
     const api = async (url, method = "GET", body) => {
       calls.push({ url, method, body });
@@ -568,14 +569,28 @@ describe("RaloAiSettings.renderAiSettings", () => {
         return {
           addon_supervisor: true,
           confirm_mode: "need_ai_pin",
-          sources: [],
+          sources: savedHa ? [savedHa] : [],
         };
       }
       if (url === "/api/ai/pin" && method === "POST") {
         return { ok: true };
       }
       if (url === "/api/ai/sources/home_assistant" && method === "PUT") {
-        return { id: "home_assistant", type: "home_assistant", name: "Home Assistant AI", agent_id: body.agent_id, state: "ok", is_lan: true };
+        savedHa = {
+          id: "home_assistant",
+          type: "ha",
+          name: "Home Assistant AI",
+          base_url: "http://supervisor/core",
+          model: "",
+          agent_id: body.agent_id,
+          has_key: true,
+          key_hint: "",
+          state: "ready",
+          is_default: true,
+          is_lan: true,
+          uses_supervisor: true,
+        };
+        return savedHa;
       }
       return { ok: true };
     };
@@ -632,6 +647,206 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.ok(haPut);
     assert.equal(haPut.body.agent_id, "conversation.claude_ha");
     assert.equal(haPut.body.confirm, "123456");
+
+    // Tải lại trang với dữ liệu API Rust thật (type: "ha")
+    const env2 = createMockEnv();
+    const calls2 = [];
+    const api2 = async (url, method = "GET", body) => {
+      calls2.push({ url, method, body });
+      if (url === "/api/ai/sources") {
+        return {
+          default: "home_assistant",
+          default_source_id: "home_assistant",
+          addon_supervisor: true,
+          confirm_mode: "pin",
+          sources: [savedHa],
+        };
+      }
+      if (url === "/api/ai/test" && method === "POST") {
+        return { ok: true, step: "chat", latency_ms: 64, http_status: 200 };
+      }
+      if (url === "/api/ai/sources/home_assistant" && method === "PUT") {
+        savedHa = Object.assign({}, savedHa, { agent_id: body.agent_id });
+        return savedHa;
+      }
+      return { ok: true };
+    };
+
+    const root2 = await env2.RaloAiSettings.renderAiSettings({
+      h: env2.h,
+      svg: env2.svg,
+      put: env2.put,
+      section: env2.section,
+      api: api2,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env2.document.body.append(root2);
+
+    const topHaAgentIn = env2.document.getElementById("ai-ha-agent-input");
+    assert.ok(topHaAgentIn, "Reloaded HA default source must render #ai-ha-agent-input");
+    assert.equal(topHaAgentIn.value, "conversation.claude_ha");
+    assert.equal(env2.document.getElementById("ai-model-select"), null);
+    assert.equal(env2.document.getElementById("ai-model-input"), null);
+
+    topHaAgentIn.value = "conversation.gemini_ha";
+    topHaAgentIn.dispatchEvent({ type: "input" });
+    assert.equal(env2.document.getElementById("ai-src-agent-home_assistant").value, "conversation.gemini_ha");
+
+    env2.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const haTest = calls2.find((c) => c.url === "/api/ai/test" && c.method === "POST");
+    assert.ok(haTest);
+    assert.equal(haTest.body.agent_id, "conversation.gemini_ha");
+
+    env2.document.getElementById("ai-src-home_assistant").querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const dlgReload = env2.document.querySelector(".fwd-dlg");
+    assert.ok(dlgReload);
+    env2.document.getElementById("ai-confirm-input").value = "123456";
+    dlgReload.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const haPutReload = calls2.find((c) => c.url === "/api/ai/sources/home_assistant" && c.method === "PUT");
+    assert.ok(haPutReload);
+    assert.equal(haPutReload.body.agent_id, "conversation.gemini_ha");
+    assert.equal(haPutReload.body.confirm, "123456");
+  });
+
+  it("cập nhật ô URL từ resolved_base_url qua tải model/thử kết nối -> lưu -> gợi ý và không ghi đè khi người dùng đổi URL giữa chừng", async () => {
+    const env = createMockEnv();
+    const calls = [];
+    const upstreamUrls = [];
+    let savedCustom = null;
+    let resolveSlowTest = null;
+    let slowTestMode = false;
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources") {
+        return {
+          default_source_id: "gemini",
+          addon_supervisor: false,
+          sources: [
+            { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…ab12", state: "ok", is_lan: false },
+          ],
+        };
+      }
+      if (url === "/api/ai/models" && method === "POST") {
+        return { models: ["glm-5.3", "glm-5.0"], resolved_base_url: "http://c2a:8080/v1" };
+      }
+      if (url === "/api/ai/test" && method === "POST") {
+        if (slowTestMode) {
+          return new Promise((resolve) => {
+            resolveSlowTest = resolve;
+          });
+        }
+        return {
+          ok: true,
+          step: "chat",
+          latency_ms: 52,
+          http_status: 200,
+          models: ["glm-5.3"],
+          resolved_base_url: "http://c2a:8080/v1",
+        };
+      }
+      if (url === "/api/ai/sources/custom" && method === "PUT") {
+        savedCustom = {
+          id: "custom",
+          type: "openai",
+          name: "Máy chủ riêng / Proxy",
+          base_url: body.base_url,
+          model: body.model,
+          has_key: true,
+          key_hint: "…xyz9",
+          state: "ok",
+          is_lan: true,
+        };
+        return savedCustom;
+      }
+      if (url === "/api/ai/suggest" && method === "POST") {
+        const cleanBase = String((savedCustom && savedCustom.base_url) || "").replace(/\/+$/, "");
+        const endpoint = cleanBase + "/chat/completions";
+        upstreamUrls.push(endpoint);
+        return { text: "Gợi ý thử", endpoint };
+      }
+      return { ok: true };
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+
+    const platCards = root.querySelectorAll(".ai-plat-card");
+    const customPlatCard = platCards.find((c) => c.getAttribute("data-source-id") === "custom");
+    assert.ok(customPlatCard);
+    customPlatCard.click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const urlIn = env.document.getElementById("ai-src-url-custom");
+    const keyIn = env.document.getElementById("ai-src-key-custom");
+    const modelIn = env.document.getElementById("ai-src-model-custom");
+    urlIn.value = "http://c2a:8080";
+    keyIn.value = "sk-custom-test-key";
+    modelIn.value = "glm-5.3";
+    modelIn.dispatchEvent({ type: "input" });
+
+    // 1. Tải model trả resolved_base_url -> cập nhật ô URL
+    env.document.getElementById("ai-load-models-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(urlIn.value, "http://c2a:8080/v1");
+
+    // 2. Đặt lại URL thiếu /v1, bấm Kiểm tra kết nối AI -> cập nhật ô URL
+    urlIn.value = "http://c2a:8080";
+    env.document.getElementById("ai-test-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(urlIn.value, "http://c2a:8080/v1");
+
+    // 3. Lưu -> PUT gửi base_url đã chuẩn hoá có /v1
+    const customCard = env.document.getElementById("ai-src-custom");
+    customCard.querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const dlg = env.document.querySelector(".fwd-dlg");
+    assert.ok(dlg);
+    env.document.getElementById("ai-confirm-input").value = "pass-custom";
+    dlg.querySelector(".btn.primary").click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const putCustom = calls.find((c) => c.url === "/api/ai/sources/custom" && c.method === "PUT");
+    assert.ok(putCustom);
+    assert.equal(putCustom.body.base_url, "http://c2a:8080/v1");
+    assert.equal(putCustom.body.model, "glm-5.3");
+
+    // 4. Gọi gợi ý từ cấu hình đã lưu -> đúng endpoint /v1/chat/completions
+    const suggestRes = await api("/api/ai/suggest", "POST", { cmd: "suggest_reply" });
+    assert.equal(suggestRes.endpoint, "http://c2a:8080/v1/chat/completions");
+    assert.deepEqual(upstreamUrls, ["http://c2a:8080/v1/chat/completions"]);
+
+    // 5. Probe chậm về trễ không ghi đè URL mới mà người dùng đã sửa
+    slowTestMode = true;
+    urlIn.value = "http://c2a:8080";
+    env.document.getElementById("ai-test-btn").click();
+    assert.equal(typeof resolveSlowTest, "function");
+    urlIn.value = "http://new-proxy:9090/v1";
+    resolveSlowTest({
+      ok: true,
+      step: "chat",
+      latency_ms: 120,
+      http_status: 200,
+      models: ["glm-5.3"],
+      resolved_base_url: "http://c2a:8080/v1",
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(urlIn.value, "http://new-proxy:9090/v1");
   });
 });
 

@@ -328,6 +328,7 @@ struct AiState {
     config: AiFile,
     secrets: SecretsFile,
     ai_pin: Option<Password>,
+    version: u64,
 }
 
 pub struct AiStore {
@@ -352,6 +353,7 @@ impl AiStore {
                 config,
                 secrets,
                 ai_pin,
+                version: 0,
             }),
             probe_limiter: Mutex::new(HashMap::new()),
             suggest_slots: Arc::new(Semaphore::new(SUGGEST_CONCURRENCY)),
@@ -431,7 +433,7 @@ impl AiStore {
         })
     }
 
-    pub fn get_source_with_secret(&self, id: &str) -> Option<(SourceConfig, Option<String>)> {
+    pub fn get_source_snapshot(&self, id: &str) -> Option<(SourceConfig, Option<String>, u64)> {
         let guard = self.state.lock().unwrap();
         let src = guard.config.sources.iter().find(|s| s.id == id)?.clone();
         let secret = guard
@@ -440,7 +442,12 @@ impl AiStore {
             .get(id)
             .filter(|k| !k.is_empty())
             .cloned();
-        Some((src, secret))
+        Some((src, secret, guard.version))
+    }
+
+    pub fn get_source_with_secret(&self, id: &str) -> Option<(SourceConfig, Option<String>)> {
+        self.get_source_snapshot(id)
+            .map(|(src, secret, _)| (src, secret))
     }
 
     pub fn resolve_default_source(&self, requested_id: Option<&str>) -> Result<(SourceConfig, Option<String>), &'static str> {
@@ -699,6 +706,7 @@ impl AiStore {
         persist_ai_state(&self.dir, &next_config, &next_secrets)?;
         guard.config = next_config;
         guard.secrets = next_secrets;
+        guard.version = guard.version.wrapping_add(1);
         let sup_avail = ha::supervisor_token().is_some();
         Ok(public_source_json(
             &source,
@@ -731,6 +739,7 @@ impl AiStore {
         persist_ai_state(&self.dir, &next_config, &next_secrets)?;
         guard.config = next_config;
         guard.secrets = next_secrets;
+        guard.version = guard.version.wrapping_add(1);
         Ok(())
     }
 
@@ -748,27 +757,44 @@ impl AiStore {
         write_private_atomic(&self.dir.join("ai.json"), &bytes)
             .map_err(|_| "khong_luu_duoc_ai")?;
         guard.config = next_config;
+        guard.version = guard.version.wrapping_add(1);
         Ok(())
     }
 
-    pub fn update_resolved_base_url(&self, id: &str, resolved_url: &str) {
+    pub fn update_resolved_base_url(
+        &self,
+        id: &str,
+        expected_version: u64,
+        expected_base_url: &str,
+        resolved_url: &str,
+    ) -> bool {
         let trimmed = resolved_url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
-            return;
+            return false;
         }
         let mut guard = self.state.lock().unwrap();
+        if guard.version != expected_version {
+            return false;
+        }
         let mut next_config = guard.config.clone();
         let Some(src) = next_config.sources.iter_mut().find(|s| s.id == id) else {
-            return;
+            return false;
         };
-        if src.kind != SourceKind::Openai || src.base_url == trimmed {
-            return;
+        if src.kind != SourceKind::Openai
+            || src.base_url != expected_base_url
+            || src.base_url == trimmed
+        {
+            return false;
         }
         src.base_url = trimmed.to_owned();
         if let Ok(bytes) = serde_json::to_vec_pretty(&next_config)
             && write_private_atomic(&self.dir.join("ai.json"), &bytes).is_ok()
         {
             guard.config = next_config;
+            guard.version = guard.version.wrapping_add(1);
+            true
+        } else {
+            false
         }
     }
 
@@ -779,6 +805,7 @@ impl AiStore {
         };
         src.use_for_automation = false;
         src.state = "disabled".to_owned();
+        guard.version = guard.version.wrapping_add(1);
         if let Ok(bytes) = serde_json::to_vec_pretty(&guard.config) {
             let _ = write_private_atomic(&self.dir.join("ai.json"), &bytes);
         }

@@ -195,6 +195,18 @@
     return false;
   }
 
+  function normalizeSourceType(rawType, fallbackType) {
+    const t = String(rawType || "").trim().toLowerCase();
+    if (t === "ha" || t === "home_assistant") return "home_assistant";
+    if (t === "openai" || t === "openai_compat") return "openai_compat";
+    return fallbackType || t;
+  }
+
+  function isHaSource(srcOrDef) {
+    if (!srcOrDef) return false;
+    return normalizeSourceType(srcOrDef.type, "") === "home_assistant" || srcOrDef.id === "home_assistant";
+  }
+
   function normalizeSourcesResponse(data) {
     const rawList = Array.isArray(data)
       ? data
@@ -219,7 +231,7 @@
         : (def.id === "custom" ? (baseUrl ? isLocalOrLanUrl(baseUrl) : def.defaultIsLan) : def.defaultIsLan);
       const src = Object.assign({}, srv || {}, {
         id: def.id,
-        type: (srv && srv.type) || def.type,
+        type: normalizeSourceType(srv && srv.type, def.type),
         name: (srv && srv.name) || def.name,
         base_url: baseUrl,
         model: (srv && typeof srv.model === "string") ? srv.model : "",
@@ -242,7 +254,7 @@
   function isSourceConfigured(src, addonSupervisor) {
     if (!src) return false;
     if (src.configured === true || src.state === "ok" || src.state === "active" || src.state === "ready") return true;
-    if (src.id === "home_assistant") {
+    if (isHaSource(src)) {
       const hasAgent = Boolean((src.agent_id || src.model || "").trim());
       if (addonSupervisor) return hasAgent;
       return Boolean(src.base_url && src.has_key && hasAgent);
@@ -509,12 +521,28 @@
       selectEl.value = currentVal || "";
     }
 
+    function applyResolvedBaseUrl(targetId, startUrl, resolvedUrl, persistToSrc) {
+      const ctrl = cardCtrls[targetId];
+      const src = byId[targetId];
+      const def = defById[targetId];
+      if (!ctrl || !src || !def) return;
+      if (isHaSource(def) || isHaSource(src)) return;
+      const clean = typeof resolvedUrl === "string" ? resolvedUrl.trim().replace(/\/+$/, "") : "";
+      if (!clean) return;
+      if (ctrl.urlInput && ctrl.urlInput.value.trim() === startUrl) {
+        ctrl.urlInput.value = clean;
+      }
+      if (persistToSrc && src.base_url === startUrl) {
+        src.base_url = clean;
+      }
+    }
+
     function syncSelectedModelRow() {
       const src = byId[selectedId];
       const ctrl = cardCtrls[selectedId];
       if (!src || !ctrl) return;
 
-      if (src.type === "home_assistant") {
+      if (isHaSource(src)) {
         const agentIn = h("input", {
           id: "ai-ha-agent-input",
           type: "text",
@@ -559,17 +587,26 @@
         modelSelect.value = modelInput.value;
       });
       loadBtn.addEventListener("click", async () => {
+        const targetId = selectedId;
+        const targetCtrl = cardCtrls[targetId];
+        const targetSrc = byId[targetId];
+        const startUrl = targetCtrl && targetCtrl.urlInput ? targetCtrl.urlInput.value.trim() : ((targetSrc && targetSrc.base_url) || "");
+        const payload = buildDraftOrSavedPayload(targetId);
+
         loadBtn.disabled = true;
-        const res = await runWithOptionalConfirm(ctx, "/api/ai/models", "POST", buildDraftOrSavedPayload(selectedId), "Xác nhận tải danh sách model", (m) => { confirmModeState = m; }, () => confirmModeState);
+        const res = await runWithOptionalConfirm(ctx, "/api/ai/models", "POST", payload, "Xác nhận tải danh sách model", (m) => { confirmModeState = m; }, () => confirmModeState);
         loadBtn.disabled = false;
         if (!res) return;
         if (res.error) {
           if (ctx.toast) ctx.toast("Không tải được model: " + res.error, 4500);
           return;
         }
+        applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, false);
         const models = Array.isArray(res.models) ? res.models : [];
-        loadedModelsById[selectedId] = models;
-        populateModelSelect(modelSelect, models, modelInput.value.trim());
+        loadedModelsById[targetId] = models;
+        if (selectedId === targetId && targetCtrl && targetCtrl.topModelSelect) {
+          populateModelSelect(targetCtrl.topModelSelect, models, targetCtrl.topModelInput ? targetCtrl.topModelInput.value.trim() : "");
+        }
         if (ctx.toast) ctx.toast("Đã tải " + models.length + " model");
       });
 
@@ -611,8 +648,9 @@
       const model = ctrl && ctrl.modelInput ? ctrl.modelInput.value.trim() : (src.model || "");
       const agentId = ctrl && ctrl.agentInput ? ctrl.agentInput.value.trim() : (src.agent_id || "");
 
+      const isHa = isHaSource(def) || isHaSource(src);
       const sameUrl = baseUrl === (src.base_url || "");
-      const sameModel = def.type === "home_assistant" ? (agentId === (src.agent_id || src.model || "")) : (model === (src.model || ""));
+      const sameModel = isHa ? (agentId === (src.agent_id || src.model || "")) : (model === (src.model || ""));
       if (isSourceConfigured(src, addonSupervisor) && sameUrl && sameModel && !apiKey) {
         return { source_id: id };
       }
@@ -622,7 +660,7 @@
         name: src.name,
         base_url: baseUrl,
       };
-      if (def.type === "home_assistant") {
+      if (isHa) {
         payload.agent_id = agentId;
       } else {
         payload.model = model;
@@ -664,12 +702,18 @@
     }
 
     testBtn.addEventListener("click", async () => {
+      const targetId = selectedId;
+      const targetCtrl = cardCtrls[targetId];
+      const targetSrc = byId[targetId];
+      const startUrl = targetCtrl && targetCtrl.urlInput ? targetCtrl.urlInput.value.trim() : ((targetSrc && targetSrc.base_url) || "");
+      const payload = buildDraftOrSavedPayload(targetId);
+      const isSavedProbe = !hasOwn(payload, "base_url");
+
       testBtn.disabled = true;
       testResultEl.hidden = false;
       testResultEl.className = "ai-test-result notice";
       putNodes(ctx, testResultEl, h("span", {}, "Đang kiểm tra kết nối AI…"));
 
-      const payload = buildDraftOrSavedPayload(selectedId);
       const res = await runWithOptionalConfirm(
         ctx,
         "/api/ai/test",
@@ -686,6 +730,7 @@
       }
 
       if (res.ok) {
+        applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, isSavedProbe);
         testResultEl.className = "ai-test-result notice ok";
         const parts = ["Kết nối thành công"];
         if (res.latency_ms != null) parts.push(res.latency_ms + " ms");
@@ -693,10 +738,9 @@
         if (res.http_status) parts.push("HTTP " + res.http_status);
         putNodes(ctx, testResultEl, h("strong", {}, parts[0]), parts.length > 1 ? h("span", {}, " · " + parts.slice(1).join(" · ")) : null);
         if (Array.isArray(res.models) && res.models.length) {
-          loadedModelsById[selectedId] = res.models;
-          const ctrl = cardCtrls[selectedId];
-          if (ctrl && ctrl.topModelSelect) {
-            populateModelSelect(ctrl.topModelSelect, res.models, ctrl.topModelInput ? ctrl.topModelInput.value.trim() : "");
+          loadedModelsById[targetId] = res.models;
+          if (selectedId === targetId && targetCtrl && targetCtrl.topModelSelect) {
+            populateModelSelect(targetCtrl.topModelSelect, res.models, targetCtrl.topModelInput ? targetCtrl.topModelInput.value.trim() : "");
           }
         }
       } else {
@@ -910,7 +954,10 @@
           if (ctx.toast) ctx.toast("Lưu lỗi: " + res.error, 5000);
           return;
         }
-        Object.assign(src, res, { _fromServer: true });
+        Object.assign(src, res, {
+          type: normalizeSourceType(res.type, def.type),
+          _fromServer: true,
+        });
         if (ctrl.keyInput) {
           ctrl.keyInput.value = "";
           ctrl.keyInput.placeholder = keyPlaceholderFor(src, def);

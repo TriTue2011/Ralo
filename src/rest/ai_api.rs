@@ -213,6 +213,7 @@ pub(super) async fn set_pin(
 
 struct ProbeTarget {
     saved_source_id: Option<String>,
+    saved_version: Option<u64>,
     kind: SourceKind,
     base_url: String,
     api_key: Option<String>,
@@ -234,8 +235,8 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
     let is_draft = source_id.is_none() || has_draft_fields;
 
     let saved = if let Some(sid) = source_id {
-        match app.ai.get_source_with_secret(sid) {
-            Some(pair) => Some(pair),
+        match app.ai.get_source_snapshot(sid) {
+            Some(snap) => Some(snap),
             None if !has_draft_fields => return Err(error(StatusCode::NOT_FOUND, "khong_tim_thay")),
             None => None,
         }
@@ -244,7 +245,8 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
     };
 
     if !is_draft {
-        let (src, key) = saved.ok_or_else(|| error(StatusCode::NOT_FOUND, "khong_tim_thay"))?;
+        let (src, key, version) =
+            saved.ok_or_else(|| error(StatusCode::NOT_FOUND, "khong_tim_thay"))?;
         let model = body
             .get("model")
             .and_then(Value::as_str)
@@ -260,6 +262,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
         return Ok((
             ProbeTarget {
                 saved_source_id: Some(src.id),
+                saved_version: Some(version),
                 kind: src.kind,
                 base_url: src.base_url,
                 api_key: key,
@@ -276,7 +279,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
             .ok_or_else(|| error(StatusCode::BAD_REQUEST, "ai_loai_khong_hop_le"))?,
         None => saved
             .as_ref()
-            .map(|(s, _)| s.kind)
+            .map(|(s, _, _)| s.kind)
             .ok_or_else(|| error(StatusCode::BAD_REQUEST, "ai_loai_khong_hop_le"))?,
     };
 
@@ -290,18 +293,18 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
             {
                 let matches_saved = saved
                     .as_ref()
-                    .is_some_and(|(s, _)| s.base_url == ha::SUPERVISOR_BASE);
+                    .is_some_and(|(s, _, _)| s.base_url == ha::SUPERVISOR_BASE);
                 (ha::SUPERVISOR_BASE.to_owned(), matches_saved)
             } else {
                 // Mượn khoá cũ chỉ khi `base_url` trong nháp trùng từng byte với bản đã lưu.
                 let matches_saved = saved
                     .as_ref()
-                    .is_some_and(|(s, _)| s.kind == kind && raw == s.base_url);
+                    .is_some_and(|(s, _, _)| s.kind == kind && raw == s.base_url);
                 (trimmed.trim_end_matches('/').to_owned(), matches_saved)
             }
         }
         None => match saved.as_ref() {
-            Some((s, _)) => (s.base_url.clone(), s.kind == kind),
+            Some((s, _, _)) => (s.base_url.clone(), s.kind == kind),
             None => {
                 if kind == SourceKind::Ha && ha::supervisor_token().is_some() {
                     (ha::SUPERVISOR_BASE.to_owned(), false)
@@ -328,7 +331,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
     let api_key = if draft_key.is_some() {
         draft_key
     } else if url_matches_saved {
-        saved.as_ref().and_then(|(_, k)| k.clone())
+        saved.as_ref().and_then(|(_, k, _)| k.clone())
     } else {
         None
     };
@@ -341,7 +344,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
         .unwrap_or_else(|| {
             saved
                 .as_ref()
-                .map(|(s, _)| s.model.clone())
+                .map(|(s, _, _)| s.model.clone())
                 .unwrap_or_default()
         });
 
@@ -350,7 +353,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
             Some(s) => s,
             None => saved
                 .as_ref()
-                .map(|(s, _)| s.agent_id.as_str())
+                .map(|(s, _, _)| s.agent_id.as_str())
                 .unwrap_or(""),
         };
         ha::validate_agent_id(raw_agent).map_err(|c| error(StatusCode::BAD_REQUEST, c))?
@@ -364,14 +367,15 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
         .unwrap_or_else(|| {
             saved
                 .as_ref()
-                .map(|(s, _)| s.timeout_s)
+                .map(|(s, _, _)| s.timeout_s)
                 .unwrap_or(crate::ai::DEFAULT_TIMEOUT_S)
         })
         .clamp(1, crate::ai::MAX_TIMEOUT_S);
 
     Ok((
         ProbeTarget {
-            saved_source_id: saved.map(|(s, _)| s.id),
+            saved_source_id: saved.map(|(s, _, _)| s.id),
+            saved_version: None,
             kind,
             base_url,
             api_key,
@@ -545,12 +549,19 @@ pub(super) async fn test_source(
                     if !is_draft
                         && models_res.resolved_base_url != target.base_url
                         && let Some(ref sid) = target.saved_source_id
+                        && let Some(expected_version) = target.saved_version
                     {
                         let ai = app.ai.clone();
                         let sid = sid.clone();
+                        let expected_base_url = target.base_url.clone();
                         let resolved = models_res.resolved_base_url.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            ai.update_resolved_base_url(&sid, &resolved);
+                            ai.update_resolved_base_url(
+                                &sid,
+                                expected_version,
+                                &expected_base_url,
+                                &resolved,
+                            );
                         })
                         .await;
                     }
