@@ -1834,6 +1834,7 @@ async fn outgoing_and_incoming_video_upgrade_reject_cmd421_peer_camera_timeout_a
     assert!(media.controls.lock().unwrap().iter().any(|(cid, code, body)| {
         *cid == in_id && *code == 11 && body.as_deref() == Some(crate::calls::wire::VIDEO_UPGRADE_REJECT_JSON)
     }));
+    service.end(Some(in_id)).await.unwrap();
 
     // 5. Reject helper sends code 11 with RejectSwitchVideo JSON.
     let rej_id: u32 = 976;

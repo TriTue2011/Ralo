@@ -291,6 +291,25 @@ async fn real_video_snapshot_mjpeg_tokens_upgrade_and_end_contract() {
     drop(streams.remove(0));
     assert_eq!(send(&app,"GET",&snap_path,&cookie,"").await.0,204);
     let ending_view=app.clone().oneshot(HttpRequest::builder().uri(&view_path).body(Body::empty()).unwrap()).await.unwrap();streams.push(ending_view.into_body().into_data_stream());
+    let mut req_pkt = [0u8; 29];
+    req_pkt[..2].copy_from_slice(&[2, 1]);
+    req_pkt[10..14].copy_from_slice(&0x22222222u32.to_le_bytes());
+    req_pkt[14..18].copy_from_slice(&[7; 4]);
+    req_pkt[18] = 32;
+    req_pkt[20] = 2;
+    req_pkt[21] = 4;
+    relay.send_to(&req_pkt, client).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let state = send(&app, "GET", "/api/calls", &cookie, "").await.2;
+            if state["active"]["diag"]["video_upgrade"]["direction"] == "in"
+                && state["active"]["diag"]["video_upgrade"]["status"] == "pending"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
     let accepted=send(&app,"POST","/api/call/media",&cookie,json!({"call_id":id,"target":"accept_video"}).to_string()).await.2;assert_eq!(accepted["ok"],true);
     let upgraded=send(&app,"POST","/api/call/upgrade_video",&cookie,json!({"call_id":id,"camera_url":"off"}).to_string()).await.2;assert_eq!(upgraded["ok"],true);
     assert!(signals.lock().unwrap().is_empty());
@@ -298,7 +317,17 @@ async fn real_video_snapshot_mjpeg_tokens_upgrade_and_end_contract() {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while std::time::Instant::now() < deadline {
         if let Ok((n, _)) = relay.recv_from(&mut buf) {
-            if n == 29 && buf[..2] == [1, 1] && buf[18] == 32 && buf[20] == 10 {
+            if n == 43
+                && buf[..2] == [1, 1]
+                && buf[18..20] == [32, 0]
+                && buf[20] == 10
+                && u32::from_le_bytes(buf[21..25].try_into().unwrap()) == 18u32
+                && u32::from_le_bytes(buf[25..29].try_into().unwrap()) == 0x22222222u32
+                && u32::from_le_bytes(buf[29..33].try_into().unwrap()) == id
+                && u32::from_le_bytes(buf[33..37].try_into().unwrap()) == 1u32
+                && u16::from_le_bytes([buf[37], buf[38]]) == 0u16
+                && u32::from_le_bytes(buf[39..43].try_into().unwrap()) == 10u32
+            {
                 saw_ctrl_10 = true;
                 break;
             }
