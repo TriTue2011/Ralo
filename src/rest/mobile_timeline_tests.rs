@@ -153,3 +153,44 @@ fn post_privacy_default_is_only_me() {
     assert_eq!(PostPrivacy::from_str_or_default(None), PostPrivacy::OnlyMe);
     assert_eq!(PostPrivacy::from_str_or_default(Some("friends")), PostPrivacy::Friends);
 }
+
+#[tokio::test]
+async fn fresh_install_qr_attach_updates_mobile_sse_routing_uid() {
+    let root = Fixture::new();
+    let config = root.config(&[("ZALO_PC_WS", "0")]).unwrap();
+    let events = std::sync::Arc::new(crate::events::EventHub::default());
+    let runtime = super::zalo_login::AccountRuntime::load(
+        &config,
+        &root.0,
+        None,
+        crate::zalo::http::ZaloEndpoints::default(),
+        None,
+        std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        events.clone(),
+    );
+
+    let sub = events.subscribe(Some("111111".into())).unwrap();
+
+    let session: crate::zalo::session::Session = serde_json::from_value(json!({
+        "uid": "111111",
+        "zpw_sek": "fake-cookie-111111",
+        "zpw_enk": "MDEyMzQ1Njc4OWFiY2RlZg==",
+        "device_id": "device-111111",
+        "client": "pc"
+    }))
+    .unwrap();
+    runtime
+        .install(session, crate::zalo::qr_login::ClientKind::Pc.identity())
+        .unwrap();
+
+    runtime
+        .mobile
+        .push_notification(json!({"id": 77, "body": "hello qr"}), None);
+
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), sub.next())
+        .await
+        .unwrap();
+    assert_eq!(ev["type"], "mobile_notification");
+    assert_eq!(ev["account"], "111111");
+    assert_eq!(ev["data"]["id"], 77);
+}

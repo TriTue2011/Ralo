@@ -249,16 +249,19 @@ impl MobileLoginClient {
             }
         }
 
-        let hw_model = if identity.hardware_model.trim().is_empty() {
-            "iPhone17,1"
-        } else {
-            identity.hardware_model.trim()
+        let hw_model = {
+            let trimmed = identity.hardware_model.trim();
+            if trimmed.is_empty() {
+                "iPhone17,1".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
         };
         let osv = identity.os_version();
         let screen_size = format!("{}x{}", identity.width, identity.height);
         let device_json = serde_json::to_string(&json!({
             "dId": identity.vendor_id,
-            "mod": hw_model,
+            "mod": &hw_model,
         }))
         .map_err(|e| MobileError::Crypto(format!("json encode device failed: {e}")))?;
         let ua = user_agent_for_platform(&identity.short_model(), &osv);
@@ -276,7 +279,7 @@ impl MobileLoginClient {
 
         if sdk_id.is_empty() {
             sdk_id = self
-                .register_zdk_sdk(hw_model, &osv, &screen_size, &device_json, &ua)
+                .register_zdk_sdk(&hw_model, &osv, &screen_size, &device_json, &ua)
                 .await;
             if !sdk_id.is_empty() {
                 identity.zdk_sdk_id = Some(sdk_id.clone());
@@ -290,7 +293,7 @@ impl MobileLoginClient {
             .mint_zdk_device_id(
                 identity,
                 &sdk_id,
-                hw_model,
+                &hw_model,
                 &osv,
                 &screen_size,
                 &device_json,
@@ -303,7 +306,7 @@ impl MobileLoginClient {
             Err(true) if had_cached_sdk => {
                 identity.zdk_sdk_id = None;
                 let fresh_sdk = self
-                    .register_zdk_sdk(hw_model, &osv, &screen_size, &device_json, &ua)
+                    .register_zdk_sdk(&hw_model, &osv, &screen_size, &device_json, &ua)
                     .await;
                 if fresh_sdk.is_empty() {
                     return Ok(String::new());
@@ -313,7 +316,7 @@ impl MobileLoginClient {
                     .mint_zdk_device_id(
                         identity,
                         &fresh_sdk,
-                        hw_model,
+                        &hw_model,
                         &osv,
                         &screen_size,
                         &device_json,
@@ -1616,12 +1619,12 @@ impl MobileLoginClient {
                         d.get("crypt_key_b64"),
                     ])
                     .unwrap_or_default();
-                    let crypt_key = if let Ok(b64) = STANDARD.decode(ck_raw.trim()) {
-                        if b64.len() == 16 { b64 } else { Vec::new() }
-                    } else if ck_raw.len() == 16 {
-                        ck_raw.into_bytes()
-                    } else {
-                        Vec::new()
+                    let ck_trimmed = ck_raw.trim();
+                    let crypt_key = match STANDARD.decode(ck_trimmed) {
+                        Ok(b64) if b64.len() == 16 => b64,
+                        _ if ck_raw.len() == 16 => ck_raw.into_bytes(),
+                        _ if ck_trimmed.len() == 16 => ck_trimmed.as_bytes().to_vec(),
+                        _ => Vec::new(),
                     };
 
                     let profile = d.get("profile");
@@ -2338,5 +2341,137 @@ mod tests {
             other => panic!("expected Authenticated after OTP, got {other:?}"),
         }
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_device_identifier_fresh_and_cached_sdk_retry() {
+        #[derive(Default)]
+        struct MockZdkState {
+            fail_next_id: bool,
+            sdk_seq: usize,
+            sdk_calls: Vec<String>,
+            id_calls: Vec<String>,
+        }
+
+        async fn zdk_handler(
+            State(st): State<Arc<Mutex<MockZdkState>>>,
+            uri: axum::http::Uri,
+            body: String,
+        ) -> Json<Value> {
+            let mut g = st.lock().unwrap();
+            match uri.path() {
+                "/sdk/mobile/ios" => {
+                    g.sdk_calls.push(body);
+                    g.sdk_seq += 1;
+                    Json(json!({
+                        "error_code": 0,
+                        "data": { "sdkId": format!("sdk_mock_{}", g.sdk_seq) }
+                    }))
+                }
+                "/id/mobile/ios" => {
+                    g.id_calls.push(body);
+                    if g.fail_next_id {
+                        g.fail_next_id = false;
+                        return Json(json!({
+                            "error_code": -1,
+                            "error_message": "stale sdkId"
+                        }));
+                    }
+                    let seq = g.id_calls.len();
+                    Json(json!({
+                        "error_code": 0,
+                        "data": {
+                            "deviceId": format!("2001.MOCK.DEV.{seq}"),
+                            "expire": 4_102_444_800_i64
+                        }
+                    }))
+                }
+                _ => Json(json!({"error_code": -1})),
+            }
+        }
+
+        let state = Arc::new(Mutex::new(MockZdkState::default()));
+        let app = Router::new()
+            .route("/sdk/mobile/ios", post(zdk_handler))
+            .route("/id/mobile/ios", post(zdk_handler))
+            .with_state(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = MobileLoginClient::with_hosts(&base, &base, None).unwrap();
+        let mut dev = MobileDeviceIdentity::generate_new().unwrap();
+        dev.zdk_sdk_id = None;
+        dev.device_identifier = None;
+        dev.device_identifier_expires_at_ms = None;
+
+        // Fresh registration + mint
+        let dev_id_fresh = client.ensure_device_identifier(&mut dev).await.unwrap();
+        assert_eq!(dev_id_fresh, "2001.MOCK.DEV.1");
+        assert_eq!(dev.zdk_sdk_id.as_deref(), Some("sdk_mock_1"));
+        assert_eq!(dev.device_identifier.as_deref(), Some("2001.MOCK.DEV.1"));
+
+        // Cached-SDK invalidation retry: first /id/mobile/ios fails -> re-registers -> second mint succeeds
+        state.lock().unwrap().fail_next_id = true;
+        dev.zdk_sdk_id = Some("stale_sdk_cached".to_owned());
+        dev.device_identifier = None;
+        dev.device_identifier_expires_at_ms = None;
+
+        let dev_id_retry = client.ensure_device_identifier(&mut dev).await.unwrap();
+        assert_eq!(dev_id_retry, "2001.MOCK.DEV.3");
+        assert_eq!(dev.zdk_sdk_id.as_deref(), Some("sdk_mock_2"));
+        assert_eq!(dev.device_identifier.as_deref(), Some("2001.MOCK.DEV.3"));
+
+        let g = state.lock().unwrap();
+        assert_eq!(g.sdk_calls.len(), 2);
+        assert_eq!(g.id_calls.len(), 3);
+        assert!(g.id_calls[1].contains("sdkId=stale_sdk_cached"));
+        assert!(g.id_calls[2].contains("sdkId=sdk_mock_2"));
+        drop(g);
+        task.abort();
+    }
+
+    #[test]
+    fn parse_login_response_preserves_raw_16_char_crypt_key_and_decodes_b64() {
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let client = MobileLoginClient::with_hosts("http://127.0.0.1:1", "http://127.0.0.1:1", None).unwrap();
+
+        // 16-char raw CrypKey that is also valid Base64 (decodes to 12 bytes) must be kept as 16 raw bytes.
+        let raw_obj = json!({
+            "error_code": 0,
+            "data": {
+                "user_id": 100_000_101_i64,
+                "session_key": "p-5E.100000101.a1.RAW_CK",
+                "CrypKey": "0123456789ABCDEF"
+            }
+        });
+        let (outcome_raw, chal_raw) =
+            client.parse_login_response(&dev, "+84912345678", Some(&raw_obj), "", None);
+        assert!(chal_raw.is_none());
+        let LoginOutcome::Authenticated { session: session_raw } = outcome_raw else {
+            panic!("expected Authenticated, got {outcome_raw:?}");
+        };
+        assert_eq!(session_raw.crypt_key, b"0123456789ABCDEF");
+
+        // 24-char Base64-encoded 16-byte CrypKey must still decode to the expected 16 raw bytes.
+        let expected_b64_bytes = [0xAB_u8; 16];
+        let b64_obj = json!({
+            "error_code": 0,
+            "data": {
+                "user_id": 100_000_101_i64,
+                "session_key": "p-5E.100000101.a1.B64_CK",
+                "CrypKey": STANDARD.encode(expected_b64_bytes)
+            }
+        });
+        let (outcome_b64, chal_b64) =
+            client.parse_login_response(&dev, "+84912345678", Some(&b64_obj), "", None);
+        assert!(chal_b64.is_none());
+        let LoginOutcome::Authenticated { session: session_b64 } = outcome_b64 else {
+            panic!("expected Authenticated, got {outcome_b64:?}");
+        };
+        assert_eq!(session_b64.crypt_key, expected_b64_bytes);
     }
 }

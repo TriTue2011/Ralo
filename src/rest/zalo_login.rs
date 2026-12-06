@@ -394,7 +394,8 @@ impl AccountRuntime {
     }
 
     pub(super) fn install(&self, session: Session, protocol: (i64, i64)) -> Result<(), &'static str> {
-        if !crate::accounts::valid_uid(&session.uid_text()) {
+        let uid_text = session.uid_text();
+        if !crate::accounts::valid_uid(&uid_text) {
             return Err("uid_khong_hop_le");
         }
         let client_name = {
@@ -420,6 +421,7 @@ impl AccountRuntime {
             state.keepalive_state = "unknown";
             state.client.name()
         };
+        self.mobile.set_account_uid_hint(Some(uid_text));
         self.feed_cache.clear();
         self.health.record("login", client_name);
         Ok(())

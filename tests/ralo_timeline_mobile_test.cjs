@@ -221,6 +221,10 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
     }
     bodyEl.append(el);
   }
+  const qrTimelineBox = makeEl("qr-timeline-box");
+  const qrOpenTimelineBtn = makeEl("qr-open-timeline", "button");
+  qrTimelineBox.append(qrOpenTimelineBtn);
+  byId.get("qr-choose").append(qrTimelineBox);
 
   const rail = byId.get("rail");
   for (const spec of [
@@ -777,6 +781,105 @@ test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, c
   assert.equal(appHooks.RaloTimeline.getState().status.logged_in, false);
 });
 
+test("Issue 6: boot() tự vào Tường nhà khi chỉ đăng nhập điện thoại, hoặc mở QR có nút vào Tường nhà", async () => {
+  // Case 1: Web/PC logged out, mobile logged in -> auto open timeline, hide #qr, no /api/conversations
+  const mobileOnlyVm = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/mobile/status")) {
+        return { logged_in: true, connected: true, uid: 1001, display_name: "Tester" };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) {
+        return {
+          posts: [{ fid: 501, ftype: 0, author_uid: 1001, author_name: "Tester", caption: "Bài mobile-only" }],
+          next_cursor: null,
+        };
+      }
+      return undefined;
+    },
+  });
+  await mobileOnlyVm.appHooks.boot();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(mobileOnlyVm.byId.get("qr").hidden, true);
+  assert.equal(mobileOnlyVm.appHooks.S.tab, "timeline");
+  assert.ok(mobileOnlyVm.byId.get("timeline-page").textContent.includes("Bài mobile-only"));
+  assert.equal(
+    mobileOnlyVm.apiCalls.some((c) => c.url.startsWith("/api/conversations")),
+    false,
+    "mobile-only mode không được gọi /api/conversations khi Web/PC chưa đăng nhập"
+  );
+
+  // Case 2: Both Web/PC and mobile logged out -> show #qr and #qr-open-timeline inside #qr-choose, clicking enters timeline
+  const loggedOutVm = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
+      return undefined;
+    },
+  });
+  await loggedOutVm.appHooks.boot();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(loggedOutVm.byId.get("qr").hidden, false);
+  const qrChoose = loggedOutVm.byId.get("qr-choose");
+  const openTlBtn = qrChoose.querySelector("#qr-open-timeline");
+  assert.ok(openTlBtn, "phải có #qr-open-timeline bên trong #qr-choose");
+  openTlBtn.click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(loggedOutVm.byId.get("qr").hidden, true);
+  assert.equal(loggedOutVm.appHooks.S.tab, "timeline");
+  assert.ok(loggedOutVm.byId.get("timeline-page").querySelector(".tl-warn"));
+});
+
+test("Issue 11: /api/mobile/otp/request trả về error_code 2048 + secure_url chuyển sang bước xác minh bảo mật", async () => {
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
+      if (url.startsWith("/api/mobile/login")) {
+        return { status: "otp_required", otp_length: 6, sms_content_hint: "Nhập OTP" };
+      }
+      if (url.startsWith("/api/mobile/otp/request")) {
+        return {
+          sent: false,
+          method: "sms",
+          error_code: 2048,
+          error_message: "Cần xác minh",
+          secure_url: "https://verify.zalo.me/otp-2048",
+        };
+      }
+      return undefined;
+    },
+  });
+  const { appHooks, byId } = vmEnv;
+  appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 20));
+  const riskBox = byId.get("tl-risk-ack");
+  riskBox.checked = true;
+  riskBox.dispatchEvent({ type: "change", target: riskBox });
+  byId.get("tl-phone").value = "0900000011";
+  byId.get("tl-phone").dispatchEvent({ type: "input", target: byId.get("tl-phone") });
+  byId.get("tl-password").value = "pw";
+  byId.get("tl-password").dispatchEvent({ type: "input", target: byId.get("tl-password") });
+  const page = byId.get("timeline-page");
+  page.querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(appHooks.RaloTimeline.getState().loginStep, "otp");
+  assert.ok(page.querySelector("#tl-otp-code"));
+
+  const smsBtn = page.querySelectorAll("button").find((b) => b.dataset.otpMethod === "sms");
+  smsBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(appHooks.RaloTimeline.getState().loginStep, "secure_verification");
+  assert.equal(page.querySelector("#tl-otp-code"), null);
+  const secLink = page.querySelector("#tl-secure-link");
+  assert.ok(secLink);
+  assert.equal(secLink.getAttribute("href"), "https://verify.zalo.me/otp-2048");
+  assert.equal(secLink.getAttribute("target"), "_blank");
+  assert.equal(secLink.getAttribute("rel"), "noopener noreferrer");
+});
+
 test("Helpers & edges: argbToCss, safeExternalHttpsUrl, rejected login, notification click & tải thêm bình luận", async () => {
   const vmEnv = createTimelineDomAndVm({
     fetchHandler: async (url) => {
@@ -787,6 +890,12 @@ test("Helpers & edges: argbToCss, safeExternalHttpsUrl, rejected login, notifica
         if (url.includes("cursor=c2")) return { comments: [{ id: 2, author_name: "C2", text: "Cũ hơn" }], has_more: false };
         return { comments: [{ id: 1, author_name: "C1", text: "Mới nhất" }], next_cursor: "c2", has_more: true };
       }
+      if (url.startsWith("/api/timeline/post/303")) {
+        return { fid: 303, author_name: "Tác giả gốc", caption: "Nội dung thật của bài 303", created_at_ms: 1700000000000 };
+      }
+      if (url.startsWith("/api/timeline/post/404/reactions")) return { users: [] };
+      if (url.startsWith("/api/timeline/post/404/comments")) return { comments: [], has_more: false };
+      if (url.startsWith("/api/timeline/post/404")) return { error: "khong_tim_thay_bai_viet" };
       return undefined;
     },
   });
@@ -813,7 +922,7 @@ test("Helpers & edges: argbToCss, safeExternalHttpsUrl, rejected login, notifica
   assert.ok(vmEnv.byId.get("tl-login-err"));
   assert.ok(vmEnv.byId.get("tl-login-err").textContent.includes("Tài khoản bị từ chối thử nghiệm"));
 
-  // Bấm vào thông báo trực tiếp mở modal chi tiết và tải thêm bình luận
+  // Bấm vào thông báo bài chưa tải (303) phải fetch chi tiết bài viết thay vì giả mạo người tương tác làm tác giả
   tl.getState().status = { logged_in: true, connected: true, uid: 1001, display_name: "Tester" };
   tl.getState().statusLoaded = true;
   tl.getState().feedLoaded = true;
@@ -822,10 +931,28 @@ test("Helpers & edges: argbToCss, safeExternalHttpsUrl, rejected login, notifica
   const notifBtn = vmEnv.byId.get("tl-notif-strip").querySelector(".tl-notif-item");
   assert.ok(notifBtn);
   notifBtn.click();
-  await new Promise((r) => setTimeout(r, 25));
-  assert.ok(vmEnv.byId.get("tl-modal"));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(vmEnv.apiCalls.some((c) => c.url === "/api/timeline/post/303" || c.url.startsWith("/api/timeline/post/303?")));
+  const modal = vmEnv.byId.get("tl-modal");
+  assert.ok(modal);
+  assert.ok(modal.querySelector(".tl-modal-title").textContent.includes("Bài viết của Tác giả gốc"));
+  assert.ok(modal.querySelector(".tl-caption").textContent.includes("Nội dung thật của bài 303"));
+  assert.equal(modal.querySelector(".tl-modal-title").textContent.includes("Bài viết của Bạn D"), false);
+  assert.equal(modal.querySelector(".tl-modal-post").textContent.includes("đã bình luận"), false);
   assert.ok(vmEnv.byId.get("tl-modal-comments").textContent.includes("Mới nhất"));
   vmEnv.byId.get("tl-comments-more").click();
   await new Promise((r) => setTimeout(r, 25));
   assert.ok(vmEnv.byId.get("tl-modal-comments").textContent.includes("Cũ hơn"));
+  vmEnv.byId.get("tl-modal-close").click();
+
+  // Trường hợp lỗi tải chi tiết bài viết (404) hiện thông báo lỗi, không giả mạo người tương tác làm tác giả
+  tl.onSseNotification({ id: "n404", feed_id: 404, actor_name: "Bạn E", message: "đã thích" });
+  const notif404 = vmEnv.byId.get("tl-notif-strip").querySelector(".tl-notif-item");
+  notif404.click();
+  await new Promise((r) => setTimeout(r, 30));
+  const errModal = vmEnv.byId.get("tl-modal");
+  assert.ok(errModal);
+  assert.equal(errModal.querySelector(".tl-modal-title").textContent, "Chi tiết bài viết");
+  assert.ok(errModal.querySelector(".tl-modal-post").textContent.includes("khong_tim_thay_bai_viet"));
+  assert.equal(errModal.querySelector(".tl-modal-title").textContent.includes("Bạn E"), false);
 });

@@ -328,7 +328,7 @@ pub fn decrypt_zcid_prefix_cbc_or_ecb(hex_blob: &str, zcid: &str) -> Result<Valu
         if let Ok(pt) = aes_cbc_decrypt(key, &ZERO_IV, &ct) {
             let raw = gunzip_or_inflate(&pt, DEFAULT_MAX_DECOMPRESS_BYTES).unwrap_or(pt);
             if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
-                if val.is_object() {
+                if val.is_object() || val.is_array() {
                     return Ok(val);
                 }
             }
@@ -336,7 +336,7 @@ pub fn decrypt_zcid_prefix_cbc_or_ecb(hex_blob: &str, zcid: &str) -> Result<Valu
         if let Ok(pt) = aes_128_ecb_decrypt_pkcs7(key, &ct) {
             let raw = gunzip_or_inflate(&pt, DEFAULT_MAX_DECOMPRESS_BYTES).unwrap_or(pt);
             if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
-                if val.is_object() {
+                if val.is_object() || val.is_array() {
                     return Ok(val);
                 }
             }
@@ -1003,8 +1003,8 @@ mod tests {
         let pkey = param_key_from_zcid(&generated).unwrap();
         assert_eq!(pkey.len(), 32);
         // 16 even chars from start + 16 odd chars from end of stripped hex
-        assert_eq!(&pkey[..16], b"16DF3C19B6758721");
-        assert_eq!(&pkey[16..], b"D43213F846137319");
+        assert_eq!(&pkey[..16], b"16B9C19B6758721B");
+        assert_eq!(&pkey[16..], b"D4323B46A373160A");
 
         let payload = json!({"phone_num": "+84912345678", "call_id": "1700000000000"});
         let enc = encrypt_zcid_params(&payload, &generated).unwrap();

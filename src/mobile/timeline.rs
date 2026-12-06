@@ -829,6 +829,9 @@ fn is_feed_entry(val: &Value) -> bool {
 }
 
 fn find_feed_entries(data: &Value) -> Vec<Value> {
+    if let Some(arr) = data.as_array() {
+        return arr.clone();
+    }
     let Some(obj) = data.as_object() else {
         return Vec::new();
     };
@@ -938,6 +941,12 @@ pub fn parse_timeline_feed(data: &Value, previous: Option<&TimelineCursor>) -> T
 }
 
 pub fn parse_feed_detail(data: &Value) -> Option<TimelinePost> {
+    if let Some(arr) = data.as_array() {
+        if let Some(first) = arr.first() {
+            return parse_feed_detail(first);
+        }
+        return None;
+    }
     if let Some(feed) = data.get("feed") {
         if let Some(item) = feed.get("item") {
             if let Some(p) = parse_post_from_item(item, &val_str(feed.get("holder_title"))) {
@@ -1079,7 +1088,11 @@ pub fn parse_reactions_list(data: &Value) -> TimelineReactionsPage {
         .is_some_and(|v| val_i32(Some(v)) == 1 || v.as_bool() == Some(true));
 
     let mut list = Vec::new();
-    if let Some(arr) = data.get("list").and_then(Value::as_array) {
+    if let Some(arr) = data
+        .get("list")
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array())
+    {
         for item in arr {
             let Some(obj) = item.as_object() else {
                 continue;
@@ -1528,5 +1541,54 @@ mod tests {
         assert_eq!(notifs[0].feed_id, 20_964_017_079);
         assert_eq!(notifs[0].reaction_id, 2);
         assert_eq!(ack_ids, vec![9_007_199_254_740_993]);
+    }
+
+    #[test]
+    fn parses_direct_array_feed_detail_and_reactions() {
+        let arr_feed = json!([
+            {
+                "holder_type": 0,
+                "item": {
+                    "fid": 610,
+                    "ftype": 1,
+                    "cts": 1_793_886_000_000_i64,
+                    "header": {"uid": 11, "dpn": "Author One", "avt": ""},
+                    "content": {"caption": "Wrapped item"},
+                    "footer": {"numlike": 1, "numcmt": 0}
+                }
+            },
+            {
+                "fid": 605,
+                "ftype": 1,
+                "cts": 1_793_885_000_000_i64,
+                "header": {"uid": 12, "dpn": "Author Two", "avt": ""},
+                "content": {"caption": "Direct item"},
+                "footer": {"numlike": 0, "numcmt": 0}
+            }
+        ]);
+
+        let page = parse_timeline_feed(&arr_feed, None);
+        assert_eq!(page.posts.iter().map(|p| p.fid).collect::<Vec<_>>(), vec![610, 605]);
+        assert!(page.has_more);
+        assert_eq!(
+            page.next_cursor,
+            Some(TimelineCursor {
+                page: 1,
+                last_feed_id: 605,
+                max_feed_id: 610,
+                feed_version: 0,
+            })
+        );
+
+        let detail = parse_feed_detail(&arr_feed).expect("detail from array");
+        assert_eq!(detail.fid, 610);
+        assert_eq!(detail.caption, "Wrapped item");
+
+        let reacts = parse_reactions_list(&json!([
+            {"uid": 88, "dpn": "Reactor 1", "avt": "", "reaction_id": 3}
+        ]));
+        assert_eq!(reacts.list.len(), 1);
+        assert_eq!(reacts.list[0].uid, 88);
+        assert_eq!(reacts.list[0].reaction_id, 3);
     }
 }

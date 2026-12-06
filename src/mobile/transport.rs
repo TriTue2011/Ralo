@@ -539,8 +539,25 @@ impl MobileSocket {
             armed: true,
         };
 
+        let record_trace = |resp_bytes: usize, error_code: i32, ok: bool, note: &str| {
+            if let Some(ref tr) = self.trace {
+                tr.record(TraceEntry {
+                    at_ms: started,
+                    cmd,
+                    sub_cmd,
+                    req_bytes: req_len,
+                    resp_bytes,
+                    error_code,
+                    elapsed_ms: now_ms().saturating_sub(started),
+                    ok,
+                    note: note.into(),
+                });
+            }
+        };
+
         let send_res = tokio::time::timeout(Duration::from_secs(5), self.outbound_tx.send(wire)).await;
         if send_res.is_err() || matches!(send_res, Ok(Err(_))) {
+            record_trace(0, -1, false, "send_failed");
             return Err(MobileError::Transport(format!("Gửi lệnh {cmd} thất bại")));
         }
 
@@ -551,52 +568,61 @@ impl MobileSocket {
             }
             Ok(Ok(Err(e))) => {
                 guard_waiter.armed = false;
+                record_trace(0, e.code().unwrap_or(-1), false, "recv_error");
                 return Err(e);
             }
             Ok(Err(_)) => {
                 guard_waiter.armed = false;
+                record_trace(0, -1, false, "channel_closed");
                 return Err(MobileError::Transport(format!("Kênh phản hồi lệnh {cmd} bị đóng")));
             }
             Err(_) => {
+                record_trace(0, -1, false, "timeout");
                 return Err(MobileError::Timeout(format!(
                     "Quá thời gian chờ phản hồi lệnh {cmd}"
                 )));
             }
         };
 
-        let elapsed = now_ms().saturating_sub(started);
-        if let Some(ref tr) = self.trace {
-            tr.record(TraceEntry {
-                at_ms: started,
-                cmd,
-                sub_cmd,
-                req_bytes: req_len,
-                resp_bytes: resp.frame_size as usize,
-                error_code: resp.ret_code,
-                elapsed_ms: elapsed,
-                ok: resp.ret_code == 0,
-                note: "cmd".into(),
-            });
-        }
+        let resp_bytes = resp.frame_size as usize;
 
         if resp.ret_code == ERR_SESSION_EXPIRED || resp.ret_code == ERR_FEMC_INVALID_SESSION {
+            record_trace(resp_bytes, resp.ret_code, false, "session_expired");
             return Err(MobileError::SessionExpired {
                 code: resp.ret_code,
                 message: format!("Phiên Zalo đã hết hạn (retCode={})", resp.ret_code),
             });
         }
         if resp.ret_code != 0 {
+            record_trace(resp_bytes, resp.ret_code, false, "frame_error");
             return Err(MobileError::Server {
                 code: resp.ret_code,
                 message: format!("Lệnh {cmd} trả mã lỗi {}", resp.ret_code),
             });
         }
         if resp.decoded_body_data.is_empty() {
+            record_trace(resp_bytes, 0, true, "cmd");
             return Ok(json!({"ok": true, "ret_code": 0}));
         }
-        serde_json::from_slice(&resp.decoded_body_data).map_err(|e| {
-            MobileError::Transport(format!("Phản hồi JSON lệnh {cmd} không hợp lệ: {e}"))
-        })
+        match serde_json::from_slice::<Value>(&resp.decoded_body_data) {
+            Ok(val) => {
+                let body_ec = json_body_error_code(&val);
+                let ok = body_ec == 0;
+                record_trace(
+                    resp_bytes,
+                    body_ec,
+                    ok,
+                    if ok { "cmd" } else { "body_error" },
+                );
+                Ok(val)
+            }
+            Err(e) => {
+                record_trace(resp_bytes, -1, false, "invalid_json");
+                Err(MobileError::Transport(format!(
+                    "Phản hồi JSON lệnh {cmd} không hợp lệ: {e}"
+                )))
+            }
+        }
     }
 
     pub async fn send_fire_and_forget(
@@ -785,6 +811,20 @@ fn fail_all_waiters(waiters: &Mutex<Vec<WaiterEntry>>, reason: &str) {
 
 fn now_ms() -> u64 {
     (crate::auth::now() * 1000.0) as u64
+}
+
+fn json_body_error_code(val: &Value) -> i32 {
+    let raw = val.get("error_code").or_else(|| val.get("e"));
+    match raw {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .or_else(|| n.as_u64().and_then(|v| i32::try_from(v).ok()))
+            .or_else(|| n.as_f64().map(|v| v as i32))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i32>().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -979,6 +1019,167 @@ mod tests {
 
         socket.close();
         assert!(socket.is_closed());
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn send_command_records_trace_on_body_error_and_timeout() {
+        let srv_priv = [0x42_u8; 32];
+        let srv_pub_b64 = STANDARD.encode(x25519_public_key(srv_priv));
+        let key_set_id = "ks_test_00000001";
+        let key_32 = [0x61_u8; 32];
+        let key_b64 = STANDARD.encode(key_32);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 4096];
+
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_crlf_crlf(&buf) {
+                    buf.drain(..pos + 4);
+                    break;
+                }
+            }
+
+            while buf.len() < 4 {
+                let n = sock.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let auth_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            while buf.len() < auth_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let auth_wire: Vec<u8> = buf.drain(..auth_len).collect();
+            let (ce_auth, _, _) = SocketCrypto::open_authen_frame(&auth_wire, srv_priv, |id| {
+                if id == key_set_id { Some(key_32) } else { None }
+            })
+            .unwrap();
+            let unpacked_auth = unpack_chat_element_frame(&ce_auth, SOCKET_KEY_DATA).unwrap();
+
+            let srv_crypto = SocketCrypto::new(key_set_id, &STANDARD.encode(key_32)).unwrap();
+            let auth_ack_ce = pack_chat_element_frame(
+                b"",
+                100_000_101,
+                3,
+                3,
+                1,
+                5,
+                unpacked_auth.seq_id,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CHAT_ELEMENT_VERSION,
+                SOCKET_KEY_DATA,
+            );
+            let auth_ack_wire = srv_crypto.seal_data_frame(&auth_ack_ce).unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nServer: Zalo\r\n\r\n").await.unwrap();
+            sock.write_all(&auth_ack_wire).await.unwrap();
+
+            loop {
+                while buf.len() < 4 {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let flen = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                while buf.len() < flen {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let wire: Vec<u8> = buf.drain(..flen).collect();
+                let ce = srv_crypto.open_data_frame(&wire).unwrap();
+                let req = unpack_chat_element_frame(&ce, SOCKET_KEY_DATA).unwrap();
+                if req.cmd == 1230 {
+                    let resp_ce = pack_chat_element_frame(
+                        br#"{"error_code": 502, "error_message": "fail"}"#,
+                        100_000_101,
+                        3,
+                        3,
+                        1230,
+                        6,
+                        req.seq_id,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        CHAT_ELEMENT_VERSION,
+                        SOCKET_KEY_DATA,
+                    );
+                    sock.write_all(&srv_crypto.seal_data_frame(&resp_ce).unwrap())
+                        .await
+                        .unwrap();
+                }
+                // Intentionally ignore cmd 1231 so client times out.
+            }
+        });
+
+        let trace = Arc::new(MobileTrace::new());
+        let cfg = MobileSocketConfig {
+            uid: 100_000_101,
+            session_key: "p-5E.100000101.a1.MOCK".into(),
+            zcid: "1_ABCDEF".into(),
+            device_model: "iP16Pro_@26.3.1_@NJ".into(),
+            imei: DEFAULT_IDFA.into(),
+            key_set_id: key_set_id.into(),
+            key_set_value: key_b64,
+            previous_key_set_value: None,
+            endpoints: vec![("127.0.0.1".into(), addr.port(), srv_pub_b64)],
+            heartbeat_interval: Duration::from_secs(30),
+            per_endpoint_timeout: Duration::from_secs(3),
+        };
+
+        let (socket, _push_rx) = MobileSocket::connect(cfg, Some(trace.clone())).await.unwrap();
+
+        let resp = socket
+            .send_command(1230, 6, b"req_body_err", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(resp["error_code"], 502);
+
+        let err = socket
+            .send_command(1231, 1, b"req_timeout", Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MobileError::Timeout(_)));
+
+        let entries = trace.snapshot();
+        let err_entry = entries
+            .iter()
+            .find(|e| e.cmd == 1230 && !e.note.starts_with("rx "))
+            .expect("trace for cmd 1230");
+        assert!(err_entry.req_bytes > 0);
+        assert!(err_entry.resp_bytes > 0);
+        assert_eq!(err_entry.error_code, 502);
+        assert!(!err_entry.ok);
+        assert_eq!(err_entry.note, "body_error");
+
+        let to_entry = entries
+            .iter()
+            .find(|e| e.cmd == 1231 && !e.note.starts_with("rx "))
+            .expect("trace for cmd 1231");
+        assert!(to_entry.req_bytes > 0);
+        assert_eq!(to_entry.resp_bytes, 0);
+        assert_eq!(to_entry.error_code, -1);
+        assert!(!to_entry.ok);
+        assert_eq!(to_entry.note, "timeout");
+
+        socket.close();
         server_task.abort();
     }
 }

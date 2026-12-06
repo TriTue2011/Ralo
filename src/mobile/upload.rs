@@ -544,8 +544,8 @@ mod tests {
     use axum::{
         Json, Router,
         body::Bytes,
-        extract::{Query, State},
-        http::HeaderMap,
+        extract::State,
+        http::{HeaderMap, Uri},
         routing::{get, post},
     };
     use tokio::net::TcpListener;
@@ -569,8 +569,17 @@ mod tests {
 
         async fn handle_config(
             State(st): State<Arc<Mutex<MockUploadState>>>,
-            Query(q): Query<BTreeMap<String, String>>,
+            uri: Uri,
         ) -> Json<Value> {
+            let q: BTreeMap<String, String> = uri
+                .query()
+                .and_then(|qs| reqwest::Url::parse(&format!("http://local.invalid/?{qs}")).ok())
+                .map(|u| {
+                    u.query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
             let (mode, base_url) = {
                 let mut g = st.lock().unwrap();
                 g.config_query = q;

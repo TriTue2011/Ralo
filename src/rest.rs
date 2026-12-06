@@ -86,6 +86,9 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let events = Arc::new(crate::events::EventHub::default());
     let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
     let metadata=crate::accounts::Accounts::open(&config.data_dir,crate::zalo::session::SessionStore::new(&config.data_dir).load().as_ref());
+    if !metadata.root_uid().is_empty() && zalo.uid().is_none() {
+        zalo.mobile.set_account_uid_hint(Some(metadata.root_uid().to_owned()));
+    }
     let additional=metadata.additional().into_iter().map(|(uid,dir)| {
         let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
         runtime.hooks.inherit_if_empty(&zalo.hooks.config());
@@ -95,6 +98,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let runtimes: Vec<_> = accounts.lock().unwrap().runtimes().cloned().collect();
     for runtime in runtimes {
         runtime.start_receiving(Arc::downgrade(&accounts));
+        runtime.mobile.start_background();
     }
     let devices=zalo.devices.clone();
     let qr=Arc::new(account_qr::AccountQr::new(endpoints));

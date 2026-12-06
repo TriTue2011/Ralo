@@ -97,6 +97,8 @@ function makeInitialState() {
     composeBusy: false,
     composeErr: "",
     activePost: null,
+    activePostLoading: false,
+    activePostErr: "",
     comments: [],
     commentsCursor: null,
     commentsHasMore: false,
@@ -458,6 +460,11 @@ async function requestOtp(method) {
     state.loginBusy = false;
     if (!res || res.error) {
       state.loginErr = (res && res.error) ? String(res.error) : "Không gửi được yêu cầu OTP.";
+    } else if (res.status === "secure_verification" || res.error_code === 2048 || res.secure_url) {
+      state.loginStep = "secure_verification";
+      state.secureUrl = String(res.secure_url || "");
+      state.otpInfo = res;
+      state.loginErr = "";
     } else {
       state.otpInfo = res;
       if (res.error_message) state.loginErr = String(res.error_message);
@@ -741,6 +748,8 @@ async function submitComment() {
 
 function closePostModal() {
   state.activePost = null;
+  state.activePostLoading = false;
+  state.activePostErr = "";
   state.comments = [];
   state.commentsCursor = null;
   state.commentsHasMore = false;
@@ -759,6 +768,8 @@ function openPostModal(post, focusSection) {
   var fid = postIdOf(post);
   if (!fid) return;
   state.activePost = post;
+  state.activePostLoading = false;
+  state.activePostErr = "";
   state.comments = [];
   state.commentsCursor = null;
   state.commentsHasMore = false;
@@ -773,6 +784,54 @@ function openPostModal(post, focusSection) {
   renderModalBody();
   loadPostLikers(fid);
   if (focusSection !== "likers_only") loadPostComments(fid, false);
+}
+
+async function openPostByFid(fid) {
+  var idStr = fid != null ? String(fid) : "";
+  if (!idStr) return;
+  var placeholder = { fid: idStr };
+  state.activePost = placeholder;
+  state.activePostLoading = true;
+  state.activePostErr = "";
+  state.comments = [];
+  state.commentsCursor = null;
+  state.commentsHasMore = false;
+  state.commentsLoading = false;
+  state.commentsErr = "";
+  state.commentInput = "";
+  state.commentBusy = false;
+  state.likers = [];
+  state.likersLoading = false;
+  state.likersErr = "";
+  ensureModalElement();
+  renderModalBody();
+  loadPostLikers(idStr);
+  loadPostComments(idStr, false);
+  if (typeof ctx.api !== "function") {
+    if (state.activePost !== placeholder) return;
+    state.activePostLoading = false;
+    state.activePostErr = "Không tải được chi tiết bài viết.";
+    renderModalBody();
+    return;
+  }
+  try {
+    var res = await ctx.api("/api/timeline/post/" + encodeURIComponent(idStr));
+    if (state.activePost !== placeholder) return;
+    state.activePostLoading = false;
+    if (!res || res.error) {
+      state.activePostErr = (res && res.error) ? String(res.error) : "Không tải được chi tiết bài viết.";
+    } else {
+      var detail = (res && (res.post || res.data)) || res;
+      if (!detail || typeof detail !== "object") detail = { fid: idStr };
+      else if (detail.fid == null && detail.id == null) detail = Object.assign({ fid: idStr }, detail);
+      state.activePost = detail;
+    }
+  } catch (e) {
+    if (state.activePost !== placeholder) return;
+    state.activePostLoading = false;
+    state.activePostErr = (e && e.message) ? String(e.message) : "Lỗi tải chi tiết bài viết.";
+  }
+  renderModalBody();
 }
 
 function ensureModalElement() {
@@ -880,9 +939,29 @@ function renderModalBody() {
     commentsMoreBtn.disabled = Boolean(state.commentsLoading);
   }
 
+  var modalTitle = (state.activePostLoading || state.activePostErr)
+    ? "Chi tiết bài viết"
+    : ("Bài viết của " + authorName);
+  var postNode;
+  if (state.activePostLoading) {
+    postNode = h("div", { class: "tl-modal-post" },
+      h("p", { class: "inote" }, "Đang tải chi tiết bài viết…"));
+  } else if (state.activePostErr) {
+    postNode = h("div", { class: "tl-modal-post" },
+      h("p", { class: "notice bad" }, state.activePostErr));
+  } else {
+    postNode = h("div", { class: "tl-modal-post" },
+      created ? h("div", { class: "tl-author-time" }, created) : null,
+      caption ? h("div", { class: "tl-caption" }, caption) : null,
+      photos.length ? h("div", { class: "tl-photo-grid" + (photos.length === 1 ? " single" : "") },
+        photos.map(function (u) {
+          return h("img", { class: "tl-photo", src: u, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
+        })) : null);
+  }
+
   var box = h("div", { class: "fwd-box tl-modal-box" },
     h("div", { class: "tl-modal-head" },
-      h("div", { class: "tl-modal-title" }, "Bài viết của " + authorName),
+      h("div", { class: "tl-modal-title" }, modalTitle),
       h("button", {
         id: "tl-modal-close",
         type: "button",
@@ -890,13 +969,7 @@ function renderModalBody() {
         onclick: closePostModal,
       }, "Đóng")),
     h("div", { class: "tl-modal-scroll" },
-      h("div", { class: "tl-modal-post" },
-        created ? h("div", { class: "tl-author-time" }, created) : null,
-        caption ? h("div", { class: "tl-caption" }, caption) : null,
-        photos.length ? h("div", { class: "tl-photo-grid" + (photos.length === 1 ? " single" : "") },
-          photos.map(function (u) {
-            return h("img", { class: "tl-photo", src: u, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
-          })) : null),
+      postNode,
       h("div", { class: "tl-modal-sec", id: "tl-modal-likers" },
         h("h4", {}, "Người đã thích"),
         likersNode),
@@ -935,7 +1008,8 @@ function drawNotificationStrip() {
           onclick: function () {
             if (!fid) return;
             var found = state.posts.find(function (p) { return postIdOf(p) === String(fid); });
-            openPostModal(found || { fid: fid, author_name: actor, caption: text });
+            if (found) openPostModal(found);
+            else openPostByFid(String(fid));
           },
         },
           h("span", { class: "tl-notif-actor" }, actor),
