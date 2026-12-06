@@ -1,7 +1,7 @@
 //! Camera encoding and shared latest JPEG with bounded FFmpeg workers.
 use std::{collections::HashMap,process::Stdio,sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,AtomicU64,Ordering},mpsc},thread,time::{Duration,Instant}};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt,AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader};
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 use super::{h264,media::{MediaEvent,VideoPicture,VideoViewer},source::{self,Source}};
 
@@ -176,7 +176,7 @@ struct PliGate {
 
 impl PliGate {
     fn allow(&mut self, now: Instant, first_key_sent: bool) -> bool {
-        // A slow RTSP reconnect must finish before another PLI can restart it.
+        // Wait for the replacement encoder to emit its first IDR before replacing it again.
         if !first_key_sent {
             return false;
         }
@@ -581,7 +581,7 @@ fn resolved_source_info(
             pli_restarts,
         },
         _ => {
-            let (width, height) = effective_transcode_size(profile, probe);
+            let (width, height) = probe.map(|_| effective_transcode_size(profile, probe)).unwrap_or((0, 0));
             super::media::VideoSourceInfo {
                 passthrough: false,
                 width,
@@ -608,9 +608,10 @@ fn same_aspect_ratio(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
 fn build_video_filter(profile: Profile, probe: Option<&VideoProbe>) -> String {
     if probe.is_none() {
         let Profile { width, height, fps, .. } = profile;
-        // Resolve input dimensions in FFmpeg when no probe is available; never upscale or pad.
+        // Pad only oversized sources before scaling, retaining the original dimensions
+        // for the decision. Small sources keep their own canvas without upscaling.
         return format!(
-            "scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps={fps},format=yuv420p"
+            "pad=w='if(gt(iw,{width})+gt(ih,{height}),ceil(max(iw,ih*{width}/{height})/2)*2,iw)':h='if(gt(iw,{width})+gt(ih,{height}),ceil(max(ih,iw*{height}/{width})/2)*2,ih)':x=(ow-iw)/2:y=(oh-ih)/2,scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps={fps},format=yuv420p"
         );
     }
     let (width, height) = effective_transcode_size(profile, probe);
@@ -840,11 +841,7 @@ pub async fn source(
     let mut previous = *feedback.lock().unwrap_or_else(|e| e.into_inner());
     let mut restarts: u32 = 0u32;
     let mut pli_restarts: u32 = 0u32;
-    let mut pli_gate = PliGate::default();
-    let mut key_req_rx = key_req.subscribe();
-    let mut key_req_open = true;
     loop {
-        let _ = key_req_rx.borrow_and_update();
         let replayed = source.replay().map_err(|_| VideoError::Failed)?;
         // Fresh for every encoder, including restarts caused by adaptation.
         let first_key_sent = AtomicBool::new(false);
@@ -859,29 +856,12 @@ pub async fn source(
             restarts,
             pli_restarts,
             &first_key_sent,
+            &key_req,
         );
         tokio::pin!(encode_fut);
         loop {
             tokio::select! {
                 result = &mut encode_fut => return result,
-                changed = key_req_rx.changed(), if key_req_open => {
-                    match changed {
-                        Err(_) => key_req_open = false,
-                        Ok(()) => {
-                            let is_passthrough = source_info
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .is_some_and(|(g, info)| g == generation && info.passthrough);
-                            if !is_passthrough
-                                && pli_gate.allow(Instant::now(), first_key_sent.load(Ordering::Relaxed))
-                            {
-                                restarts = restarts.saturating_add(1u32);
-                                pli_restarts = pli_restarts.saturating_add(1u32);
-                                break;
-                            }
-                        }
-                    }
-                }
                 _ = timer.tick() => {
                     let current = *feedback.lock().unwrap_or_else(|e| e.into_inner());
                     if adapt_enabled {
@@ -894,6 +874,10 @@ pub async fn source(
                                     .unwrap_or_else(|e| e.into_inner())
                                     .is_some_and(|(g, info)| g == generation && info.passthrough);
                             if !keep_passthrough {
+                                if let Some((_, info)) = *source_info.lock().unwrap_or_else(|e| e.into_inner()) {
+                                    restarts = info.restarts;
+                                    pli_restarts = info.pli_restarts;
+                                }
                                 restarts = restarts.saturating_add(1u32);
                                 break;
                             }
@@ -1059,6 +1043,233 @@ async fn probe_source(source: Source, allow_loopback: bool) -> Option<VideoProbe
     }
 }
 
+// Keep capture/RTSP and decoding alive across PLI. Only the raw-frame encoder is replaced.
+// A watch slot bounds buffering to the latest decoded frame while an encoder starts.
+async fn run_transcoder(
+    source: Source,
+    profile: Profile,
+    generation: u64,
+    allow_loopback: bool,
+    encoder: VideoEncoder,
+    probe: Option<&VideoProbe>,
+    tx: &tokio_mpsc::Sender<VideoFrame>,
+    first_key_sent: &AtomicBool,
+    key_req: &KeyRequest,
+    source_info: &Arc<Mutex<Option<(u64, super::media::VideoSourceInfo)>>>,
+) -> (Result<(), VideoError>, u64) {
+    let result = async {
+        let mut input = source::Input::prepare(source, allow_loopback).await.map_err(|_| VideoError::Failed)?;
+        let input_args = if input.test {
+            vec!["-re".into(), "-f".into(), "lavfi".into(), "-i".into(),
+                format!("testsrc2=size={}x{}:rate={}", profile.width, profile.height, profile.fps)]
+        } else { std::mem::take(&mut input.args) };
+        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1", "-max_alloc", "16777216"]
+            .into_iter().map(str::to_owned).collect();
+        args.extend(input_args);
+        args.extend(["-an", "-sws_flags", "fast_bilinear", "-vf"].into_iter().map(str::to_owned));
+        args.push(build_video_filter(profile, probe));
+        args.extend(["-threads:v", "1", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-flush_packets", "1", "pipe:1"].into_iter().map(str::to_owned));
+        let mut capture = input.spawn_io(args).map_err(ffmpeg_spawn_error)?;
+        let stdin = capture.stdin.take();
+        let _feed = AbortOnDrop(tokio::spawn(async move { let _ = input.feed(stdin).await; }));
+        let stdout = capture.stdout.take().ok_or(VideoError::Failed)?;
+        let mut reader = BufReader::new(stdout);
+        let mut header = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_until(b'\n', &mut header))
+            .await.map_err(|_| VideoError::Failed)?.map_err(|_| VideoError::Failed)?;
+        let text = std::str::from_utf8(&header).map_err(|_| VideoError::Failed)?;
+        let dimension = |prefix: char| text.split_whitespace().find_map(|v| v.strip_prefix(prefix)?.parse::<usize>().ok());
+        let (width, height) = (dimension('W').ok_or(VideoError::Failed)?, dimension('H').ok_or(VideoError::Failed)?);
+        if !text.starts_with("YUV4MPEG2 ") || width == 0 || height == 0
+            || width > profile.width as usize || height > profile.height as usize {
+            return Err(VideoError::Failed);
+        }
+        let frame_size = width * height * 3 / 2;
+        let (raw_tx, raw_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+        let _reader = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                // FFmpeg emits FRAME\n without per-frame tags for this output.
+                let mut marker = [0u8; 6];
+                let mut bytes = vec![0u8; frame_size];
+                if reader.read_exact(&mut marker).await.is_err() || marker != *b"FRAME\n"
+                    || reader.read_exact(&mut bytes).await.is_err() { break; }
+                if raw_tx.send(Some(Arc::new(bytes))).is_err() { break; }
+            }
+        }));
+        let mut requests = key_req.subscribe();
+        let mut request_open = true;
+        let mut gate = PliGate::default();
+        let mut pending = false;
+        let mut retry = tokio::time::interval(Duration::from_millis(10));
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            first_key_sent.store(false, Ordering::Relaxed);
+            let mut frames = raw_rx.clone();
+            let mut args = source_args_for_mode(
+                ["-probesize", "32", "-analyzeduration", "0", "-f", "yuv4mpegpipe", "-i", "pipe:0"]
+                    .into_iter().map(str::to_owned).collect(), profile, VideoMode::Transcode(encoder), probe);
+            // Capture already applied sizing and FPS; a second fps filter delays IDR.
+            if let Some(i) = args.iter().position(|v| v == "-vf") { args.drain(i..i + 2); }
+            let mut child = tokio::process::Command::new(ffmpeg_bin()).args(args)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+                .kill_on_drop(true).spawn().map_err(ffmpeg_spawn_error)?;
+            let mut stdin = child.stdin.take().ok_or(VideoError::Failed)?;
+            let mut stdout = child.stdout.take().ok_or(VideoError::Failed)?;
+            let feed = async {
+                stdin.write_all(&header).await.map_err(|_| VideoError::Failed)?;
+                loop {
+                    let frame = frames.borrow_and_update().clone();
+                    if let Some(frame) = frame {
+                        stdin.write_all(b"FRAME\n").await.map_err(|_| VideoError::Failed)?;
+                        stdin.write_all(&frame).await.map_err(|_| VideoError::Failed)?;
+                    }
+                    if frames.changed().await.is_err() { return Ok::<(), VideoError>(()); }
+                }
+            };
+            let read = async {
+                let mut buffer = Vec::with_capacity(65536);
+                let mut chunk = [0u8; 65536];
+                loop {
+                    let n = tokio::time::timeout(Duration::from_secs(10), stdout.read(&mut chunk))
+                        .await.map_err(|_| VideoError::Failed)?.map_err(|_| VideoError::Failed)?;
+                    buffer.extend_from_slice(&chunk[..n]);
+                    for frame in access_units(&mut buffer, n == 0, generation) {
+                        update_encoded_size(source_info, generation, &frame.bytes);
+                        let key = frame.key;
+                        tx.send(frame).await.map_err(|_| VideoError::Failed)?;
+                        if key { first_key_sent.store(true, Ordering::Relaxed); }
+                    }
+                    if n == 0 { return Ok::<(), VideoError>(()); }
+                }
+            };
+            let encode = async { tokio::try_join!(feed, read).map(|_| ()) };
+            tokio::pin!(encode);
+            loop {
+                tokio::select! {
+                    result = &mut encode => return result,
+                    changed = requests.changed(), if request_open => {
+                        if changed.is_err() { request_open = false; }
+                        // Requests before the first IDR are fulfilled by that IDR.
+                        else if first_key_sent.load(Ordering::Relaxed) { pending = true; }
+                    }
+                    _ = retry.tick(), if pending => {
+                        if gate.allow(Instant::now(), first_key_sent.load(Ordering::Relaxed)) {
+                            pending = false;
+                            let mut info = source_info.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some((_, info)) = info.as_mut().filter(|(g, _)| *g == generation) {
+                                info.restarts = info.restarts.saturating_add(1);
+                                info.pli_restarts = info.pli_restarts.saturating_add(1);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            // Reap the encoder; its IO futures leave scope at the end of this iteration.
+            // Capture and its latest frame survive.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }.await;
+    (result, 0)
+}
+
+fn ffmpeg_spawn_error(err: std::io::Error) -> VideoError {
+    if err.kind() == std::io::ErrorKind::NotFound { VideoError::FfmpegMissing } else { VideoError::Failed }
+}
+
+// Parse only SPS geometry, including cropping, from our H.264 encoder output.
+fn encoded_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    struct Bits { data: Vec<u8>, bit: usize }
+    impl Bits {
+        fn read(&mut self, count: usize) -> Option<u32> {
+            let mut value = 0;
+            for _ in 0..count {
+                value = (value << 1) | u32::from((self.data.get(self.bit / 8)? >> (7 - self.bit % 8)) & 1);
+                self.bit += 1;
+            }
+            Some(value)
+        }
+        fn ue(&mut self) -> Option<u32> {
+            let mut zeros = 0;
+            while self.read(1)? == 0 { zeros += 1; if zeros > 30 { return None; } }
+            Some((1 << zeros) - 1 + self.read(zeros)?)
+        }
+        fn se(&mut self) -> Option<i32> {
+            let n = self.ue()?;
+            Some(if n & 1 == 0 { -((n / 2) as i32) } else { (n / 2 + 1) as i32 })
+        }
+    }
+    let start = bytes.windows(4).position(|v| v[..3] == [0, 0, 1] && v[3] & 31 == 7)? + 4;
+    let tail = &bytes[start..];
+    let end = tail.windows(3).position(|v| v == [0, 0, 1]).unwrap_or(tail.len());
+    let mut data = Vec::new();
+    let mut zeros = 0;
+    for &b in &tail[..end] {
+        if zeros >= 2 && b == 3 { zeros = 0; continue; }
+        data.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    let mut b = Bits { data, bit: 0 };
+    let profile = b.read(8)?;
+    b.read(16)?; b.ue()?;
+    let mut chroma = 1;
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        chroma = b.ue()?;
+        if chroma > 3 { return None; }
+        if chroma == 3 && b.read(1)? == 1 { chroma = 0; }
+        b.ue()?; b.ue()?; b.read(1)?;
+        if b.read(1)? != 0 {
+            for i in 0..if chroma == 3 { 12 } else { 8 } {
+                if b.read(1)? == 0 { continue; }
+                let (mut last, mut next) = (8i32, 8i32);
+                for _ in 0..if i < 6 { 16 } else { 64 } {
+                    if next != 0 { next = (last + b.se()?).rem_euclid(256); }
+                    if next != 0 { last = next; }
+                }
+            }
+        }
+    }
+    b.ue()?;
+    match b.ue()? {
+        0 => { b.ue()?; }
+        1 => { b.read(1)?; b.se()?; b.se()?; let count = b.ue()?; if count > 255 { return None; } for _ in 0..count { b.se()?; } }
+        2 => {}
+        _ => return None,
+    }
+    b.ue()?; b.read(1)?;
+    let width = b.ue()?.checked_add(1)?.checked_mul(16)?;
+    let map_height = b.ue()?.checked_add(1)?;
+    let frame_only = b.read(1)?;
+    let height = map_height.checked_mul(16 * (2 - frame_only))?;
+    if frame_only == 0 { b.read(1)?; }
+    b.read(1)?;
+    let (mut crop_w, mut crop_h) = (0u32, 0u32);
+    if b.read(1)? != 0 {
+        crop_w = b.ue()?.checked_add(b.ue()?)?;
+        crop_h = b.ue()?.checked_add(b.ue()?)?;
+    }
+    let sub_w = if chroma == 1 || chroma == 2 { 2 } else { 1 };
+    let sub_h = if chroma == 1 { 2 } else { 1 };
+    let width = width.checked_sub(crop_w.checked_mul(sub_w)?)?;
+    let height = height.checked_sub(crop_h.checked_mul(sub_h * (2 - frame_only))?)?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn update_encoded_size(
+    source_info: &Mutex<Option<(u64, super::media::VideoSourceInfo)>>,
+    generation: u64,
+    bytes: &[u8],
+) {
+    if let Some((width, height)) = encoded_size(bytes) {
+        if let Some((_, info)) = source_info.lock().unwrap_or_else(|e| e.into_inner())
+            .as_mut().filter(|(g, info)| *g == generation && !info.passthrough) {
+            info.width = width;
+            info.height = height;
+        }
+    }
+}
+
 async fn run_ffmpeg_once(
     source: Source,
     profile: Profile,
@@ -1068,7 +1279,13 @@ async fn run_ffmpeg_once(
     probe: Option<&VideoProbe>,
     tx: &tokio_mpsc::Sender<VideoFrame>,
     first_key_sent: &AtomicBool,
+    key_req: &KeyRequest,
+    source_info: &Arc<Mutex<Option<(u64, super::media::VideoSourceInfo)>>>,
 ) -> (Result<(), VideoError>, u64) {
+    if let VideoMode::Transcode(encoder) = mode {
+        return run_transcoder(source, profile, generation, allow_loopback, encoder, probe,
+            tx, first_key_sent, key_req, source_info).await;
+    }
     let mut input = match source::Input::prepare(source, allow_loopback).await {
         Ok(input) => input,
         Err(()) => return (Err(VideoError::Failed), 0u64),
@@ -1141,6 +1358,7 @@ async fn encode(
     restarts: u32,
     pli_restarts: u32,
     first_key_sent: &AtomicBool,
+    key_req: &KeyRequest,
 ) -> Result<(), VideoError> {
     let binary = ffmpeg_bin();
     let encoder = tokio::task::spawn_blocking(move || detect_video_encoder_cached(&binary, cfg!(target_os = "macos")))
@@ -1190,6 +1408,8 @@ async fn encode(
             probe.as_ref(),
             tx,
             first_key_sent,
+            key_req,
+            source_info,
         )
         .await;
         if emitted == 0u64 && !tx.is_closed() && !matches!(res, Err(VideoError::FfmpegMissing)) {
@@ -1217,6 +1437,8 @@ async fn encode(
                 probe.as_ref(),
                 tx,
                 first_key_sent,
+                key_req,
+                source_info,
             )
             .await
             .0;
@@ -1233,6 +1455,8 @@ async fn encode(
         probe.as_ref(),
         tx,
         first_key_sent,
+        key_req,
+        source_info,
     )
     .await
     .0
@@ -2616,7 +2840,7 @@ mod tests {
         let disabled=source_args_with_probe(input.clone(),profile,VideoEncoder::Libx264,Some(&eligible),false);
         assert!(disabled.windows(2).any(|w|w==["-c:v","libx264"]));
         let no_probe=source_args_with_probe(input,profile,VideoEncoder::Libx264,None,true);
-        assert!(no_probe.windows(2).any(|w|w==["-vf","scale='min(640,iw)':'min(360,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15,format=yuv420p"]));
+        assert!(no_probe.windows(2).any(|w|w==["-vf","pad=w='if(gt(iw,640)+gt(ih,360),ceil(max(iw,ih*640/360)/2)*2,iw)':h='if(gt(iw,640)+gt(ih,360),ceil(max(ih,iw*360/640)/2)*2,ih)':x=(ow-iw)/2:y=(oh-ih)/2,scale='min(640,iw)':'min(360,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15,format=yuv420p"]));
     }
 
     #[test]
@@ -3150,7 +3374,7 @@ mod tests {
         };
         assert_eq!(
             resolved_source_info(VideoMode::Passthrough, profile, None, 2, 3, 1),
-            expected_transcode
+            super::super::media::VideoSourceInfo { width: 0, height: 0, ..expected_transcode }
         );
         assert_eq!(
             resolved_source_info(VideoMode::Transcode(VideoEncoder::Libx264), profile, Some(&probe), 2, 3, 1),
@@ -3158,7 +3382,7 @@ mod tests {
         );
         assert_eq!(
             resolved_source_info(VideoMode::Transcode(VideoEncoder::H264VideoToolbox), profile, None, 2, 3, 1),
-            expected_transcode
+            super::super::media::VideoSourceInfo { width: 0, height: 0, ..expected_transcode }
         );
 
         let large_profile = Profile {
@@ -3868,14 +4092,14 @@ mod tests {
     }
 
     #[test]
-    fn build_video_filter_without_probe_does_not_upscale_or_pad() {
+    fn build_video_filter_without_probe_only_pads_oversized_sources() {
         let profile = Profile {
             width: 1280,
             height: 720,
             fps: 24,
             bitrate: 900,
         };
-        let expected = "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24,format=yuv420p";
+        let expected = "pad=w='if(gt(iw,1280)+gt(ih,720),ceil(max(iw,ih*1280/720)/2)*2,iw)':h='if(gt(iw,1280)+gt(ih,720),ceil(max(ih,iw*720/1280)/2)*2,ih)':x=(ow-iw)/2:y=(oh-ih)/2,scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24,format=yuv420p";
         assert_eq!(build_video_filter(profile, None), expected);
         for encoder in [VideoEncoder::Libx264, VideoEncoder::H264VideoToolbox] {
             let args = source_args_with_probe(
@@ -4030,7 +4254,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         key_req.request();
 
-        let got_new_key = tokio::time::timeout(Duration::from_secs(2), async {
+        let got_new_key = tokio::time::timeout(Duration::from_millis(980), async {
             while let Some(frame) = rx.recv().await {
                 if frame.key {
                     return true;
@@ -4040,7 +4264,7 @@ mod tests {
         })
         .await
         .unwrap_or(false);
-        assert!(got_new_key, "expected a new keyframe within 2s after PLI");
+        assert!(got_new_key, "expected a new keyframe within 1s after PLI");
 
         let info = source_info
             .lock()
@@ -4053,4 +4277,32 @@ mod tests {
         task.abort();
         let _ = task.await;
     }
+
+    #[test]
+    fn encoded_sps_reports_unprobed_geometry_and_preserves_padding() {
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 900 };
+        for (width, height, expected) in [(640, 360, (640, 360)), (480, 640, (480, 640)), (1920, 1440, (1280, 720))] {
+            let probe = VideoProbe { codec_name: "mjpeg".into(), profile: String::new(), has_b_frames: 0,
+                width, height, fps: Some(24.0), bit_rate_kbps: None, pix_fmt: None };
+            for measured in [None, Some(&probe)] {
+                let mut args = source_args_for_mode(
+                    vec!["-f".into(), "lavfi".into(), "-i".into(), format!("testsrc2=size={width}x{height}:rate=24:duration=0.15")],
+                    profile, VideoMode::Transcode(VideoEncoder::Libx264), measured);
+                args.splice(args.len()-1..args.len()-1, ["-frames:v".into(), "2".into()]);
+                let output = std::process::Command::new(ffmpeg_bin()).args(args).output().expect("FFmpeg required");
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                assert_eq!(encoded_size(&output.stdout), Some(expected), "source={width}x{height}, probe={}", measured.is_some());
+                let info = Mutex::new(Some((7, resolved_source_info(VideoMode::Transcode(VideoEncoder::Libx264), profile, measured, 0, 0, 0))));
+                update_encoded_size(&info, 7, &output.stdout);
+                let actual = info.lock().unwrap().unwrap().1;
+                assert_eq!((actual.width, actual.height), expected);
+                info.lock().unwrap().as_mut().unwrap().1.width = 123;
+                update_encoded_size(&info, 8, &output.stdout); // stale generations cannot overwrite live info
+                assert_eq!(info.lock().unwrap().unwrap().1.width, 123);
+            }
+        }
+        assert_eq!(encoded_size(&[]), None);
+        assert_eq!(encoded_size(&[0, 0, 1, 0x67, 0x42]), None);
+    }
+
 }

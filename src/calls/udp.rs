@@ -792,12 +792,13 @@ impl VideoRtxCache {
 }
 
 fn should_drop_until_keyframe(
-    last_key_tx: Option<Instant>,
+    _last_key_tx: Option<Instant>,
     last_pli_drop: Option<Instant>,
     now: Instant,
 ) -> bool {
-    last_key_tx.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(500))
-        && last_pli_drop.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1000))
+    // A just-sent IDR may have been lost. Forward the first PLI immediately;
+    // the encoder retains requests received during its restart cooldown.
+    last_pli_drop.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1000))
 }
 
 struct Relay {rtp:SocketAddr,rtcp:SocketAddr,session:Option<[u8;4]>,dropped:bool,sent:bool,join_sent:bool}
@@ -1027,11 +1028,12 @@ impl Worker {
                                 }
                             }
                         }
-                        if wire::video_key_requested(&p[5..], peer, self.own)
-                            && should_drop_until_keyframe(self.last_video_key_tx, self.last_video_pli_rx, now)
-                        {
-                            self.video_key_sent = false;
-                            self.last_video_pli_rx = Some(now);
+                        if wire::video_key_requested(&p[5..], peer, self.own) {
+                            if should_drop_until_keyframe(self.last_video_key_tx, self.last_video_pli_rx, now) {
+                                self.video_key_sent = false;
+                                self.last_video_pli_rx = Some(now);
+                            }
+                            // Do not lose feedback during cooldown: the encoder coalesces it.
                             self.shared.video_key_req.request();
                         }
                     }else{
@@ -1307,7 +1309,7 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()))
             .and_then(|(g, info)| (g == active_gen).then_some(info));
-            if let Some(info) = current_info {
+            if let Some(info) = current_info.filter(|info| info.width > 0 && info.height > 0) {
                 let changed = self.last_video_source_reported != Some((active_gen, info));
                 let periodic = self
                     .last_video_stats_at
