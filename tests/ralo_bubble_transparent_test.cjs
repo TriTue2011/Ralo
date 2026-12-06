@@ -29,7 +29,7 @@ const COLOR_KEYS = [
 ];
 
 const APPEARANCE_ENUMS = {
-  theme: new Set(["auto", "light", "dark", "midnight", "contrast", "sepia", "forest", "amoled", "rose", "ocean"]),
+  theme: new Set(["auto", "light", "dark", "midnight", "contrast", "sepia", "forest", "amoled", "rose", "ocean", "workspace"]),
   font: new Set([
     "zalo", "system", "sans", "serif", "mono", "arial", "times", "georgia", "verdana", "tahoma", "trebuchet",
     "segoe", "roboto", "calibri", "cambria", "palatino", "garamond", "couriernew", "consolas", "comic",

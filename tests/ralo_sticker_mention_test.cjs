@@ -735,6 +735,7 @@ test("Bug 3.2: chip mention đạt WCAG AA >= 4.5:1 trên 10 chủ đề x 7 mà
   const amoledBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="amoled"\]\s*\{/);
   const roseBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="rose"\]\s*\{/);
   const oceanBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="ocean"\]\s*\{/);
+  const workspaceBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="workspace"\]\s*\{/);
 
   const supportsBody = extractAllCssBlocks(
     cssSrc,
@@ -772,6 +773,7 @@ test("Bug 3.2: chip mention đạt WCAG AA >= 4.5:1 trên 10 chủ đề x 7 mà
     ["amoled", amoledBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="amoled"\]\s*\{/)],
     ["rose", roseBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="rose"\]\s*\{/)],
     ["ocean", oceanBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="ocean"\]\s*\{/)],
+    ["workspace", workspaceBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="workspace"\]\s*\{/)],
   ];
 
   const { Look, props, setDark } = loadLookModule();

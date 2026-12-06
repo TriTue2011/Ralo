@@ -1620,7 +1620,7 @@ impl Store {
 
     fn appearance_checked(value: &Value) -> Result<Value, &'static str> {
         const CHOICES: [(&str, &[&str]); 8] = [
-            ("theme", &["auto","light","dark","midnight","contrast","sepia","forest","amoled","rose","ocean"]), ("font", &["zalo","system","sans","serif","mono","arial","times","georgia","verdana","tahoma","trebuchet","segoe","roboto","calibri","cambria","palatino","garamond","couriernew","consolas","comic","dejavu","noto","liberation"]), ("fscope", &["chat","all"]), ("fsize", &["auto","sm","md","lg","xl"]),
+            ("theme", &["auto","light","dark","midnight","contrast","sepia","forest","amoled","rose","ocean","workspace"]), ("font", &["zalo","system","sans","serif","mono","arial","times","georgia","verdana","tahoma","trebuchet","segoe","roboto","calibri","cambria","palatino","garamond","couriernew","consolas","comic","dejavu","noto","liberation"]), ("fscope", &["chat","all"]), ("fsize", &["auto","sm","md","lg","xl"]),
             ("accent", &["ralo","blue","green","purple","orange","pink","teal"]), ("bubble", &["classic","rounded","compact"]),
             ("lh", &["compact","normal","relaxed"]), ("bg", &["plain","pattern","gradient"]),
         ];
@@ -2109,7 +2109,7 @@ mod tests {
         let saved = store.update_appearance(&json!({"theme":"midnight","font":"times","fscope":"all","size":17,"accent":"teal","bubble":"rounded","lh":"relaxed","bg":"gradient"})).unwrap();
         assert_eq!((saved["theme"].as_str(), saved["font"].as_str(), saved["fscope"].as_str()), (Some("midnight"), Some("times"), Some("all")));
         assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance()["size"], 17, "lưu bền qua khởi động lại");
-        for theme in ["sepia","forest","amoled","rose","ocean"] { assert_eq!(store.update_appearance(&json!({"theme":theme})).unwrap()["theme"], theme, "chủ đề mới phải lưu được"); }
+        for theme in ["sepia","forest","amoled","rose","ocean","workspace"] { assert_eq!(store.update_appearance(&json!({"theme":theme})).unwrap()["theme"], theme, "chủ đề mới phải lưu được"); }
         store.update_appearance(&json!({"theme":"midnight"})).unwrap();
         for bad in [json!({"font":"wingdings"}), json!({"fscope":"world"}), json!({"theme":"neon"}), json!({"size":99}), json!({"size":"15"}), json!({"font":3}), json!({"extra":1}), json!([1])] {
             assert!(store.update_appearance(&bad).is_err(), "{bad}");

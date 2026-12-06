@@ -1709,6 +1709,7 @@ test("7. CSS contrast: .cinput .msg-in .mention-tag checks both Safari 15 fallba
   const amoledBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="amoled"\]\s*\{/);
   const roseBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="rose"\]\s*\{/);
   const oceanBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="ocean"\]\s*\{/);
+  const workspaceBlock = extractCssBlock(cssSrc, /(?:^|\n):root\[data-theme="workspace"\]\s*\{/);
 
   const rootSupportsBlock = extractCssBlock(supportsBody, /:root\s*\{/);
   const autoDarkSupportsOuter = tryExtractCssBlock(supportsBody, /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{/);
@@ -1734,6 +1735,7 @@ test("7. CSS contrast: .cinput .msg-in .mention-tag checks both Safari 15 fallba
     ["amoled", amoledBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="amoled"\]\s*\{/)],
     ["rose", roseBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="rose"\]\s*\{/)],
     ["ocean", oceanBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="ocean"\]\s*\{/)],
+    ["workspace", workspaceBlock, tryExtractCssBlock(supportsBody, /:root\[data-theme="workspace"\]\s*\{/)],
   ];
 
   const { Look, props, setDark } = loadLookModule();
