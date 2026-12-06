@@ -3375,9 +3375,13 @@ function liveCallId() {
 function renderCallMedia(rec) {
   const box = $("call-media");
   if (!box) return;
+  const vupBox = $("call-vup-box");
   const answered = rec && rec.status === "answered";
   box.hidden = !answered;
-  if (!answered) return;
+  if (!answered) {
+    if (vupBox) { vupBox.hidden = true; vupBox.replaceChildren(); }
+    return;
+  }
   loadHaDevices(false);
   const m = rec.media || {};
   const mic = m.mic, vid = m.video, spk = m.speaker;
@@ -3390,7 +3394,52 @@ function renderCallMedia(rec) {
   $("call-media-state").textContent = parts.join(" · ");
   const audio = $("call-audio");
   if (m.audio_token && audio) audio.dataset.src = "/api/call/audio/out/" + m.audio_token;
-  $("btn-upgrade-video").hidden = (rec.type === "video");
+  const vu = rec.diag && rec.diag.video_upgrade;
+  const noUpgrade = rec.type === "video" || rec.type === "group";
+  $("btn-upgrade-video").hidden = noUpgrade;
+  $("btn-upgrade-video").disabled = !!(vu && vu.status === "pending");
+  if (vupBox) {
+    vupBox.replaceChildren();
+    if (!vu || noUpgrade) {
+      vupBox.hidden = true;
+    } else if (vu.direction === "in" && vu.status === "pending") {
+      vupBox.hidden = false;
+      const toSec = (v) => { const n = Number(v) || 0; return n > 1e12 ? n / 1000 : n; };
+      const req = toSec(vu.requested_at || vu.at);
+      const exp = toSec(vu.expires_at) || (req ? req + (Number(vu.timeout_s) || 30) : 0);
+      const rem = exp ? Math.max(0, Math.ceil(exp - Date.now() / 1000)) : 30;
+      const msg = document.createElement("span");
+      msg.textContent = callPeerName(rec) + " muốn bật video (" + rem + "s)";
+      const ok = document.createElement("button");
+      ok.type = "button";
+      ok.className = "btn btn-primary";
+      ok.textContent = "Đồng ý";
+      ok.onclick = () => mediaCall("/api/call/upgrade_video", { action: "accept" }, "Đã chuyển sang cuộc gọi video.");
+      const no = document.createElement("button");
+      no.type = "button";
+      no.className = "btn btn-secondary";
+      no.textContent = "Từ chối";
+      no.onclick = () => mediaCall("/api/call/upgrade_video", { action: "reject" }, "Đã từ chối bật video.");
+      vupBox.append(msg, ok, no);
+    } else if (vu.direction === "out" && vu.status === "pending") {
+      vupBox.hidden = false;
+      const msg = document.createElement("span");
+      msg.textContent = "Đang chờ bên kia đồng ý bật video…";
+      vupBox.append(msg);
+    } else if (vu.direction === "out" && vu.status === "rejected") {
+      vupBox.hidden = false;
+      const msg = document.createElement("span");
+      msg.textContent = "Bên kia đã từ chối bật video.";
+      vupBox.append(msg);
+    } else if (vu.direction === "out" && vu.status === "timeout") {
+      vupBox.hidden = false;
+      const msg = document.createElement("span");
+      msg.textContent = "Bên kia không phản hồi yêu cầu bật video.";
+      vupBox.append(msg);
+    } else {
+      vupBox.hidden = true;
+    }
+  }
 }
 
 async function mediaCall(path, body, okNote) {
@@ -3444,7 +3493,7 @@ $("btn-dev-apply").onclick = async () => {
     await mediaCall("/api/call/media", { target, ha_device: id }, "Đã nối " + id + ".");
   }
 };
-$("btn-upgrade-video").onclick = () => mediaCall("/api/call/upgrade_video", {}, "Đã xin chuyển sang video…");
+$("btn-upgrade-video").onclick = () => mediaCall("/api/call/upgrade_video", { action: "request" }, "Đang chờ bên kia đồng ý bật video…");
 $("btn-video-default").onclick = () => mediaCall("/api/call/media", { target: "video" }, "Đang phát camera mặc định…");
 $("btn-video-test").onclick = () => mediaCall("/api/call/video", { source: "test" }, "Đang phát hình thử…");
 $("btn-video-stop").onclick = () => mediaCall("/api/call/media", { action: "stop", target: "video" }, "Đã tắt hình.");

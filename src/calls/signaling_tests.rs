@@ -13,6 +13,8 @@ struct FakeMedia {
     actions:Arc<Mutex<Vec<String>>>,audio:Mutex<Vec<u8>>,first:bool,
     fail_first: std::sync::atomic::AtomicBool,
     state:Mutex<Option<super::super::media::MediaState>>,
+    controls: Mutex<Vec<(u32, u8, Option<String>)>>,
+    peer_video_states: Mutex<Vec<(u32, bool)>>,
 }
 impl MediaTransport for FakeMedia {
     fn start(&self,id:u32,relay:&RelayInfo,role:CallRole,options:MediaOptions,events:tokio::sync::mpsc::UnboundedSender<MediaEvent>)->Result<(),MediaError>{
@@ -30,6 +32,11 @@ impl MediaTransport for FakeMedia {
     fn stop(&self,id:u32)->Result<(),MediaError>{self.actions.lock().unwrap().push(format!("stop={id}"));self.events.lock().unwrap().remove(&id);Ok(())}
     fn send_audio(&self,_:u32,audio:&[u8])->Result<(),MediaError>{*self.audio.lock().unwrap()=audio.to_vec();Ok(())}
     fn snapshot(&self,_:u32)->Option<super::super::media::MediaState>{self.state.lock().unwrap().clone()}
+    fn peer_video_state(&self,id:u32,enabled:bool){self.peer_video_states.lock().unwrap().push((id,enabled));}
+    fn send_control(&self,id:u32,code:u8,json:Option<&str>)->Result<(),MediaError>{
+        self.controls.lock().unwrap().push((id,code,json.map(str::to_owned)));
+        Ok(())
+    }
     fn control(&self,_:u32,command:&super::super::media::MediaCommand)->Result<super::super::media::MediaState,MediaError>{
         self.actions.lock().unwrap().push(format!("{}:{}",command.action,command.target));
         Ok(super::super::media::MediaState {mic:if command.action=="start"{Some(json!({"alive":true}))}else{None},..Default::default()})
@@ -327,11 +334,10 @@ async fn camera_toggle_and_upgrade_requests_keep_live_state_and_notify_ha_once()
     {let hooks=wire.hooks.lock().unwrap();let request=hooks.iter().find(|v|v["status"]=="video_request").unwrap();assert_eq!(request["type"],"call.answered");assert_eq!(request["answer_source"],"api");}
     service.handle_batch(&camera("onoff_camera",0));assert_eq!(service.store.find(95).unwrap().diag["peer_video"],false);
     assert_eq!(service.control_media(95,"start","accept_video",json!({"camera_url":""})).await.unwrap()["ok"],true);
-    let upgrade_err=service.control_media(95,"start","upgrade",json!({"camera_url":""})).await.unwrap_err();
-    assert!(matches!(upgrade_err,CallServiceError::Conflict("upgrade_video_unsupported")));
-    let requests=wire.requests.lock().unwrap();let upgrades:Vec<_>=requests.iter().filter(|(path,_)|path.ends_with("requestaudio2video")).collect();
-    assert_eq!(upgrades.len(),1);assert_eq!(upgrades[0].1,json!({"uidTo":"fake-peer","callId":95,"status":2}));drop(requests);
-    assert!(!media.actions.lock().unwrap().iter().any(|action|action=="start:upgrade"));
+    assert_eq!(service.store.find(95).unwrap().call_type,"video");
+    assert_eq!(media.controls.lock().unwrap().as_slice(),&[(95,10,None)]);
+    assert_eq!(service.control_media(95,"start","upgrade",json!({"camera_url":""})).await.unwrap()["ok"],true);
+    assert!(wire.requests.lock().unwrap().iter().all(|(path,_)|!path.ends_with("requestaudio2video")));
     media.emit(95,MediaEvent::PeerVideo {enabled:true});flush().await;assert_eq!(service.store.find(95).unwrap().diag["peer_video"],true);
     let log=std::fs::read_to_string(root.0.join("calltrace/95.log")).unwrap();for secret in [wire.token.as_str(),"fake-cookie","127.0.0.1:4400"]{assert!(!log.contains(secret));}
     service.end(Some(95)).await.unwrap();service.handle_batch(&camera("onoff_camera",1));assert_eq!(service.store.find(95).unwrap().status,"ended");
@@ -1667,113 +1673,168 @@ async fn cross_via_duplicate_and_dead_media_trace_record_diagnostics_without_sec
 }
 
 #[tokio::test]
-async fn incoming_voice_upgrade_video_returns_conflict_without_signal_or_media() {
+async fn incoming_relay_code2_dedups_emits_sse_and_accept_or_reject_sends_control() {
     let (service, media, wire, root, _server) = setup(0, 0, false, true).await;
     let id: u32 = 970;
     service.handle_batch(&event("request", id));
     service.answer(Some(id)).await.unwrap();
-    let entry = service.store.find(id).unwrap();
-    assert_eq!(entry.direction, "in");
-    assert_eq!(entry.call_type, "user");
-    assert_eq!(entry.status, "answered");
+    service.remember_devices(id, json!({"camera_url": "test"}));
+    let mut sse = service.events.subscribe(None).unwrap();
 
-    let err1 = service.upgrade_video(id).await.unwrap_err();
-    assert!(matches!(err1, CallServiceError::Conflict("upgrade_video_unsupported")));
-    let err2 = service.control_media(id, "start", "upgrade", json!({"camera_url": "test"})).await.unwrap_err();
-    assert!(matches!(err2, CallServiceError::Conflict("upgrade_video_unsupported")));
+    // Burst code 2 from relay (sent twice) -> deduplicated to 1 SSE video_upgrade_request.
+    media.emit(id, MediaEvent::PeerControl {
+        code: 2,
+        json: Some(crate::calls::wire::VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
+    });
+    media.emit(id, MediaEvent::PeerControl {
+        code: 2,
+        json: Some(crate::calls::wire::VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
+    });
+    flush().await;
 
-    assert!(!wire.requests.lock().unwrap().iter().any(|(path, _)| path.ends_with("requestaudio2video")));
-    assert!(!media.actions.lock().unwrap().iter().any(|action| action == "start:upgrade"));
-    assert_eq!(trace::safe_reason("upgrade_video_unsupported"), "upgrade_video_unsupported");
+    let mut req_events = Vec::new();
+    while let Ok(ev) = sse.try_recv() {
+        if ev["type"] == "video_upgrade_request" {
+            req_events.push(ev);
+        }
+    }
+    assert_eq!(req_events.len(), 1);
+    assert_eq!(req_events[0]["call_id"], id.to_string());
+    assert_eq!(req_events[0]["direction"], "in");
+    assert_eq!(req_events[0]["status"], "pending");
+    assert_eq!(req_events[0]["reason"], "HomeApp");
+    assert_eq!(wire.hooks.lock().unwrap().iter().filter(|v| v["status"] == "video_request").count(), 1);
+    let diag = service.store.find(id).unwrap().diag;
+    assert_eq!(diag["video_upgrade"]["direction"], "in");
+    assert_eq!(diag["video_upgrade"]["status"], "pending");
+
+    // Accept -> sends code 10, upgrades call_type to "video", starts home camera, sets peer_video_state(true), emits SSE.
+    let res = service.respond_video_upgrade(id, true, None, None).await.unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(service.store.find(id).unwrap().call_type, "video");
+    assert!(media.controls.lock().unwrap().contains(&(id, 10, None)));
+    assert!(media.peer_video_states.lock().unwrap().contains(&(id, true)));
+    assert!(media.actions.lock().unwrap().iter().any(|a| a == "start:accept_video"));
+
+    let mut resp_events = Vec::new();
+    while let Ok(ev) = sse.try_recv() {
+        if ev["type"] == "video_upgrade_response" {
+            resp_events.push(ev);
+        }
+    }
+    assert_eq!(resp_events.len(), 1);
+    assert_eq!(resp_events[0]["accepted"], true);
+    assert_eq!(resp_events[0]["status"], "accepted");
 
     let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
-    assert!(
-        log.contains("stage=video_signal op=skip target=upgrade ok=false reason=upgrade_video_unsupported direction=in"),
-        "missing expected log line in:\n{log}"
-    );
+    assert!(log.contains("stage=video_upgrade via=relay act=request code=2 direction=in role=callee reason=home_app"), "{log}");
+    assert!(log.contains("stage=video_upgrade via=relay act=accept code=10 direction=in role=callee ok=true"), "{log}");
     service.shutdown();
 }
 
 #[tokio::test]
-async fn outgoing_upgrade_video_minus100_maps_to_conflict_caches_and_skips_media() {
-    let root = Fixture::new();
-    let wire = Wire {
-        requests: Arc::new(Mutex::new(Vec::new())),
-        hooks: Arc::new(Mutex::new(Vec::new())),
-        answer_code: 0,
-        answer_data: Arc::new(Mutex::new(None)),
-        cancel_data: Arc::new(Mutex::new(None)),
-        request_status: 0,
-        redirect: false,
-        token: URL_SAFE_NO_PAD.encode([31u8; 115]),
-        allocation_key: Arc::new(Mutex::new(None)),
-        timeline: Default::default(),
-    };
-    async fn signal_a2v_minus100(State(wire): State<Wire>, request: Request) -> axum::response::Response {
-        let path = request.uri().path().to_owned();
-        let url = reqwest::Url::parse(&format!("http://fixture.invalid{}", request.uri())).unwrap();
-        let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
-        let body = crypto::postlogin(&json!({"data": query["params"]}), KEY).unwrap();
-        wire.requests.lock().unwrap().push((path.clone(), body));
-        let code: i64 = if path.ends_with("/requestaudio2video") { -100 } else { 0 };
-        let response = if path.ends_with("/requestcall") {
-            json!({"status": 0, "sessId": wire.token, "fromId": 21, "toId": 22, "servers": [{"rtpaddr": "127.0.0.1:4200", "rtcpaddr": "127.0.0.1:4201"}, {"rtpaddr": "127.0.0.1:4300", "rtcpaddr": "127.0.0.1:4301"}]})
-        } else if path.ends_with("/request") {
-            json!({"status": 0})
-        } else {
-            json!({"ok": true})
-        };
-        Json(json!({"error_code": 0, "data": crypto::session_encrypt(KEY, &json!({"error_code": code, "data": response})).unwrap()})).into_response()
-    }
-    let server = FakeZalo::spawn(
-        Router::new()
-            .route("/api/voicecall/{*path}", get(signal_a2v_minus100))
-            .route("/hook", post(hook))
-            .with_state(wire.clone()),
-    ).await;
-    let endpoints = ZaloEndpoints::loopback(server.addr);
-    let mut http = ZaloHttp::new(endpoints.clone(), "synthetic-agent").unwrap();
-    http.session_cookie("zpw_sek", "fake-cookie").unwrap();
-    let session: Session = serde_json::from_value(json!({"zpw_sek": "fake-cookie", "zpw_enk": KEY, "device_id": "synthetic-device", "uid": "fake-own", "client": "pc"})).unwrap();
-    let chat = Arc::new(Chat::new(Arc::new(http), endpoints, session, (24, 697), Arc::new(std::sync::atomic::AtomicBool::new(true)), Arc::new(crate::zalo::file_async::FileAsync::default())));
-    let hooks = Webhooks::open(&root.0, &json!({"call_webhook_url": format!("http://{}/hook", server.addr)}));
-    let media = Arc::new(FakeMedia { first: false, actions: wire.timeline.clone(), ..Default::default() });
-    let mut service = CallService::new(chat, hooks, Arc::new(EventHub::default()), Some(media.clone()), &root.0);
-    let inner = Arc::get_mut(&mut service).unwrap();
-    inner.min_ring = Duration::ZERO;
-    inner.connect_wait = Duration::from_millis(100);
-
-    let requested = service.request(&json!({"callee_id": "fake-peer"})).await.unwrap();
-    let id = requested["call_id"].as_u64().unwrap() as u32;
-    media.emit(id, MediaEvent::FirstPhonePacket);
+async fn outgoing_and_incoming_video_upgrade_reject_cmd421_peer_camera_timeout_and_unknown() {
+    // 1. Caller (direction="out") requests upgrade -> code 2, duplicate returns already_pending, peer rejects (code 11).
+    let (mut service, media, _wire, root, _server) = setup(0, 0, false, true).await;
+    Arc::get_mut(&mut service).unwrap().video_upgrade_timeout = Duration::from_millis(60);
+    let out = service.request(&json!({"callee_id": "fake-peer"})).await.unwrap();
+    let out_id = out["call_id"].as_u64().unwrap() as u32;
+    media.emit(out_id, MediaEvent::FirstPhonePacket);
     flush().await;
-    assert_eq!(service.store.find(id).unwrap().status, "answered");
+    assert_eq!(service.store.find(out_id).unwrap().status, "answered");
 
-    let err1 = service.control_media(id, "start", "upgrade", json!({"camera_url": "test"})).await.unwrap_err();
-    assert!(matches!(err1, CallServiceError::Conflict("upgrade_video_unsupported")));
-    {
-        let requests = wire.requests.lock().unwrap();
-        let upgrades: Vec<_> = requests.iter().filter(|(path, _)| path.ends_with("requestaudio2video")).collect();
-        assert_eq!(upgrades.len(), 1);
-        assert_eq!(upgrades[0].1["status"], 1);
-    }
-    assert!(!media.actions.lock().unwrap().iter().any(|action| action == "start:upgrade"));
-    assert_eq!(service.store.find(id).unwrap().diag["upgrade_video_unsupported"], true);
-    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
-    assert!(log.contains("code=-100 reason=upgrade_video_unsupported"), "missing expected text in:\n{log}");
-
-    let err2 = service.control_media(id, "start", "upgrade", json!({"camera_url": "test"})).await.unwrap_err();
-    assert!(matches!(err2, CallServiceError::Conflict("upgrade_video_unsupported")));
+    let mut sse = service.events.subscribe(None).unwrap();
+    let req_res = service.request_video_upgrade(out_id).await.unwrap();
+    assert_eq!(req_res["ok"], true);
     assert_eq!(
-        wire.requests.lock().unwrap().iter().filter(|(path, _)| path.ends_with("requestaudio2video")).count(),
-        1
+        media.controls.lock().unwrap().as_slice(),
+        &[(out_id, 2, Some(crate::calls::wire::VIDEO_UPGRADE_REQUEST_JSON.to_owned()))]
     );
+    let dup_err = service.request_video_upgrade(out_id).await.unwrap_err();
+    assert!(matches!(dup_err, CallServiceError::Conflict("already_pending")));
+
+    media.emit(out_id, MediaEvent::PeerControl {
+        code: 11,
+        json: Some(crate::calls::wire::VIDEO_UPGRADE_REJECT_JSON.to_owned()),
+    });
+    flush().await;
+    assert_eq!(service.store.find(out_id).unwrap().call_type, "user");
+    assert_eq!(service.store.find(out_id).unwrap().diag["video_upgrade"]["status"], "rejected");
+    assert_eq!(service.store.find(out_id).unwrap().diag["video_upgrade"]["reason"], "RejectSwitchVideo");
+
+    // 2. Same caller retries -> peer accepts via cmd-421 JSON without "act" (reason=8), upgrades to video & starts camera.
+    service.remember_devices(out_id, json!({"camera_url": "test"}));
+    service.request_video_upgrade(out_id).await.unwrap();
+    let cmd421_r8 = json!({"controls": [{"content": {"act_type": "voip", "data": json!({
+        "reason": 8, "receiverId": 12, "data": "", "id": out_id, "type": 1, "ts": crate::auth::now() * 1000.0
+    }).to_string()}}]});
+    service.handle_batch_from(&cmd421_r8, "ws");
+    flush().await;
+    assert_eq!(service.store.find(out_id).unwrap().call_type, "video");
+    assert_eq!(service.store.find(out_id).unwrap().diag["video_upgrade"]["status"], "accepted");
+    assert!(media.actions.lock().unwrap().iter().any(|a| a == "start:video"));
+
+    // Unknown control code must trace cleanly without panic.
+    media.emit(out_id, MediaEvent::PeerControl { code: 99, json: None });
+    flush().await;
+    let log_out = std::fs::read_to_string(root.0.join(format!("calltrace/{out_id}.log"))).unwrap();
+    assert!(log_out.contains("stage=video_upgrade via=relay act=reject code=11 direction=out role=caller reason=reject_switch_video ok=true"), "{log_out}");
+    assert!(log_out.contains("stage=video_upgrade via=ws act=peer_camera code=8 direction=out role=caller ok=true"), "{log_out}");
+    assert!(log_out.contains("stage=video_upgrade via=relay act=unknown code=99 role=caller"), "{log_out}");
+
+    let mut saw_reject = false;
+    let mut saw_accept = false;
+    while let Ok(ev) = sse.try_recv() {
+        if ev["type"] == "video_upgrade_response" && ev["status"] == "rejected" { saw_reject = true; }
+        if ev["type"] == "video_upgrade_response" && ev["status"] == "accepted" { saw_accept = true; }
+    }
+    assert!(saw_reject && saw_accept);
+    service.end(Some(out_id)).await.unwrap();
+
+    // 3. Callee (direction="in") can ALSO initiate upgrade -> peer timeout ("peer_timeout").
+    let in_id: u32 = 975;
+    service.handle_batch(&event("request", in_id));
+    service.answer(Some(in_id)).await.unwrap();
+    service.request_video_upgrade(in_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service.store.find(in_id).unwrap().diag["video_upgrade"]["status"] != "timeout" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(service.store.find(in_id).unwrap().diag["video_upgrade"]["reason"], "peer_timeout");
+
+    // 4. Incoming cmd-421 code 2 without "act" -> local user timeout sends code 11 ("user_timeout").
+    let cmd421_r2 = json!({"controls": [{"content": {"act_type": "voip", "data": json!({
+        "reason": 2, "receiverId": 12, "data": crate::calls::wire::VIDEO_UPGRADE_REQUEST_JSON, "id": in_id, "type": 0, "ts": crate::auth::now() * 1000.0
+    }).to_string()}}]});
+    service.handle_batch_from(&cmd421_r2, "ws");
+    assert_eq!(service.store.find(in_id).unwrap().diag["video_upgrade"]["direction"], "in");
+    assert_eq!(service.store.find(in_id).unwrap().diag["video_upgrade"]["status"], "pending");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service.store.find(in_id).unwrap().diag["video_upgrade"]["status"] != "timeout" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(service.store.find(in_id).unwrap().diag["video_upgrade"]["reason"], "user_timeout");
+    assert!(media.controls.lock().unwrap().iter().any(|(cid, code, body)| {
+        *cid == in_id && *code == 11 && body.as_deref() == Some(crate::calls::wire::VIDEO_UPGRADE_REJECT_JSON)
+    }));
+
+    // 5. Reject helper sends code 11 with RejectSwitchVideo JSON.
+    let rej_id: u32 = 976;
+    service.handle_batch(&event("request", rej_id));
+    service.answer(Some(rej_id)).await.unwrap();
+    service.respond_video_upgrade(rej_id, false, None, None).await.unwrap();
+    assert!(media.controls.lock().unwrap().iter().any(|(cid, code, body)| {
+        *cid == rej_id && *code == 11 && body.as_deref() == Some(crate::calls::wire::VIDEO_UPGRADE_REJECT_JSON)
+    }));
+    assert_eq!(service.store.find(rej_id).unwrap().call_type, "user");
     service.shutdown();
 }
 
 #[tokio::test]
 async fn video_call_upgrade_skips_redundant_a2v_signal() {
-    let (service, media, wire, _root, _server) = setup(0, 0, false, true).await;
+    let (service, media, wire, root, _server) = setup(0, 0, false, true).await;
     let id: u32 = 971;
     let mut batch = event("request", id);
     let mut raw: Value = serde_json::from_str(batch["controls"][0]["content"]["data"].as_str().unwrap()).unwrap();
@@ -1783,6 +1844,10 @@ async fn video_call_upgrade_skips_redundant_a2v_signal() {
     service.answer(Some(id)).await.unwrap();
     assert_eq!(service.store.find(id).unwrap().call_type, "video");
 
+    let skip_res = service.request_video_upgrade(id).await.unwrap();
+    assert_eq!(skip_res["ok"], true);
+    assert!(media.controls.lock().unwrap().is_empty());
+
     let res = service.control_media(id, "start", "upgrade", json!({"camera_url": "test"})).await.unwrap();
     assert_eq!(res["ok"], true);
     assert_eq!(
@@ -1790,6 +1855,67 @@ async fn video_call_upgrade_skips_redundant_a2v_signal() {
         0
     );
     assert!(media.actions.lock().unwrap().iter().any(|action| action == "start:upgrade"));
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(log.contains("reason=already_video"), "{log}");
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn video_upgrade_guards_relay_code8_stray_reject_and_post_accept_burst_code2() {
+    let (service, media, _wire, root, _server) = setup(0, 0, false, true).await;
+    let id: u32 = 977;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+    let mut sse = service.events.subscribe(None).unwrap();
+
+    // 1. Pending outgoing request: relay code 8 (CTRL_CAMERA_OFF) must NOT accept or upgrade to video.
+    service.request_video_upgrade(id).await.unwrap();
+    let diag_pending = service.store.find(id).unwrap().diag;
+    assert!(diag_pending["video_upgrade"]["requested_at"].as_f64().is_some());
+    assert!(diag_pending["video_upgrade"]["expires_at"].as_f64().is_some());
+    assert_eq!(diag_pending["video_upgrade"]["timeout_s"], 30);
+
+    media.emit(id, MediaEvent::PeerControl { code: 8, json: None });
+    flush().await;
+    let after_c8 = service.store.find(id).unwrap();
+    assert_eq!(after_c8.call_type, "user");
+    assert_eq!(after_c8.diag["video_upgrade"]["status"], "pending");
+    assert_eq!(after_c8.diag["peer_video"], false);
+
+    // 2. Peer accepts via code 10 -> stray code 11 must NOT overwrite accepted video call.
+    media.emit(id, MediaEvent::PeerControl { code: 10, json: None });
+    flush().await;
+    assert_eq!(service.store.find(id).unwrap().call_type, "video");
+    assert_eq!(service.store.find(id).unwrap().diag["video_upgrade"]["status"], "accepted");
+
+    media.emit(id, MediaEvent::PeerControl {
+        code: 11,
+        json: Some(crate::calls::wire::VIDEO_UPGRADE_REJECT_JSON.to_owned()),
+    });
+    flush().await;
+    let after_c11 = service.store.find(id).unwrap();
+    assert_eq!(after_c11.call_type, "video");
+    assert_eq!(after_c11.diag["video_upgrade"]["status"], "accepted");
+
+    // Drain SSE events emitted so far.
+    while sse.try_recv().is_ok() {}
+
+    // 3. Burst code 2 after accept must NOT re-open or emit video_upgrade_request.
+    media.emit(id, MediaEvent::PeerControl {
+        code: 2,
+        json: Some(crate::calls::wire::VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
+    });
+    flush().await;
+    let mut reopened = false;
+    while let Ok(ev) = sse.try_recv() {
+        if ev["type"] == "video_upgrade_request" {
+            reopened = true;
+        }
+    }
+    assert!(!reopened);
+    assert_eq!(service.store.find(id).unwrap().diag["video_upgrade"]["status"], "accepted");
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(log.contains("stage=video_upgrade via=relay act=skip code=2 direction=in reason=already_video"), "{log}");
     service.shutdown();
 }
 

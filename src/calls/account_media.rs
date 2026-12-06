@@ -101,6 +101,10 @@ impl MediaTransport for AccountMedia {
         self.with(call, |media| media.camera_state(call, on)).ok_or(MediaError::Control)?
     }
 
+    fn send_control(&self, call: u32, code: u8, json: Option<&str>) -> Result<(), MediaError> {
+        self.with(call, |media| media.send_control(call, code, json)).ok_or(MediaError::Control)?
+    }
+
     fn video_snapshot(&self, call: u32) -> Option<Option<Vec<u8>>> {
         self.with(call, |media| media.video_snapshot(call)).flatten()
     }

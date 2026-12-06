@@ -54,6 +54,7 @@ pub enum MediaEvent {
     PeerEnded,
     MediaLost,
     PeerVideo { enabled:bool },
+    PeerControl { code: u32, json: Option<String> },
     LocalCamera { enabled:bool },
     VideoFfmpegMissing,
     VideoSource {
@@ -191,6 +192,7 @@ pub trait MediaTransport: Send + Sync {
     fn self_video_snapshot(&self, _call_id: u32) -> Option<Option<Vec<u8>>> { None }
     fn subscribe_self_video(&self, _call_id: u32) -> Option<VideoViewer> { None }
     fn peer_video_state(&self,_call_id:u32,_enabled:bool){}
+    fn send_control(&self, _call_id: u32, _code: u8, _json: Option<&str>) -> Result<(), MediaError> { Err(MediaError::Control) }
 }
 
 #[cfg(test)]

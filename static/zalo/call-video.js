@@ -94,6 +94,11 @@ const S = {
   },
   _suppressClick: false,
   _dragCleanup: null,
+  vupBusy: false,
+  vupAutoRejKey: "",
+  vupLocalStatus: null,
+  vupRenderSig: "",
+  vupError: null,
 };
 
 function setCssVar(el, name, val) {
@@ -911,6 +916,8 @@ function toggleFullscreen() {
 
 function dockWindow() {
   S.docked = true;
+  S.vupError = null;
+  S.vupRenderSig = "";
   clearTimeout(S.closeTimer);
   S.closeTimer = null;
   clearTimeout(S.volDebounceTimer);
@@ -926,25 +933,205 @@ function dockWindow() {
   }
 }
 
+function toVupSec(t) {
+  const n = Number(t);
+  return Number.isFinite(n) && n > 0 ? (n > 1e12 ? n / 1000 : n) : 0;
+}
+
 function updateTimerText() {
   const tm = $("cv-tm");
-  if (!tm) return;
   const a = S.call;
-  if (a && (a.status === "answered" || a.answered_at)) {
-    const since = a.answered_at || a.started_at;
-    tm.textContent = since ? fmtDur(Date.now() / 1000 - since) : "";
+  if (tm) {
+    if (a && (a.status === "answered" || a.answered_at)) {
+      const since = a.answered_at || a.started_at;
+      tm.textContent = since ? fmtDur(Date.now() / 1000 - since) : "";
+    } else {
+      tm.textContent = "";
+    }
+  }
+  const vu = a && a.diag && a.diag.video_upgrade;
+  const vupBox = $("cv-vup");
+  if (a && vu && vu.status === "pending" && vupBox && !vupBox.hidden) {
+    const reqAt = toVupSec(vu.requested_at || vu.at);
+    const exp = toVupSec(vu.expires_at) || (reqAt ? reqAt + (Number(vu.timeout_s) || 30) : 0);
+    if (exp > 0) {
+      const rem = Math.max(0, Math.ceil(exp - Date.now() / 1000));
+      const cd = vupBox.querySelector ? vupBox.querySelector(".vup-cd") : null;
+      if (cd) cd.textContent = " (" + rem + "s)";
+      if (rem <= 0 && vu.direction === "in") {
+        const autoKey = String(a.call_id) + "|" + String(reqAt || exp);
+        if (S.vupAutoRejKey !== autoKey && !S.vupBusy) {
+          S.vupAutoRejKey = autoKey;
+          respondVideoUpgrade(false);
+        }
+      }
+    }
+  }
+}
+
+function clearVupBox() {
+  S.vupRenderSig = "";
+  const vup = $("cv-vup");
+  if (!vup) return;
+  vup.hidden = true;
+  if (typeof vup.replaceChildren === "function") vup.replaceChildren();
+  else vup.textContent = "";
+}
+
+function renderVideoUpgrade(a) {
+  const box = $("cv-vup");
+  if (!box) return;
+  const cid = String((a && a.call_id) || "");
+  if (S.vupError && S.vupError.id !== cid) S.vupError = null;
+  const vu = a && a.diag && a.diag.video_upgrade;
+  const reqAt = toVupSec(vu && (vu.requested_at || vu.at));
+  if (S.vupError && S.vupError.reqAt && reqAt && S.vupError.reqAt !== reqAt) S.vupError = null;
+  const errMsg = (S.vupError && S.vupError.id === cid) ? S.vupError.msg : "";
+  if (!a || !vu || vu.status !== "pending") {
+    if (errMsg && S.call && String(S.call.call_id) === cid) {
+      const errSig = [cid, "err", errMsg].join("|");
+      if (!box.hidden && S.vupRenderSig === errSig) return;
+      S.vupRenderSig = errSig;
+      const wrap = document.createElement("div");
+      wrap.className = "vup-box";
+      const errEl = document.createElement("div");
+      errEl.className = "vup-err";
+      errEl.setAttribute("role", "alert");
+      errEl.textContent = errMsg;
+      wrap.appendChild(errEl);
+      box.hidden = false;
+      if (typeof box.replaceChildren === "function") box.replaceChildren(wrap);
+      else { box.textContent = ""; box.appendChild(wrap); }
+      return;
+    }
+    clearVupBox();
+    return;
+  }
+  if (S.vupLocalStatus && S.vupLocalStatus.id === cid && S.vupLocalStatus.requested_at === reqAt && S.vupLocalStatus.status !== "pending") {
+    clearVupBox();
+    return;
+  }
+  const exp = toVupSec(vu.expires_at) || (reqAt ? reqAt + (Number(vu.timeout_s) || 30) : 0);
+  const rem = exp > 0 ? Math.max(0, Math.ceil(exp - Date.now() / 1000)) : 30;
+  const name = peerName(a);
+  const sig = [cid, vu.direction || "", vu.status || "", reqAt, name, S.vupBusy ? 1 : 0, errMsg].join("|");
+  if (!box.hidden && S.vupRenderSig === sig) {
+    const cd = box.querySelector ? box.querySelector(".vup-cd") : null;
+    if (cd) cd.textContent = " (" + rem + "s)";
+    return;
+  }
+  S.vupRenderSig = sig;
+  const wrap = document.createElement("div");
+  wrap.className = "vup-box" + (vu.direction === "out" ? " vup-wait" : "");
+  wrap.setAttribute("data-vup", vu.direction === "in" ? "incoming" : "outgoing");
+  wrap.setAttribute("role", vu.direction === "in" ? "alertdialog" : "status");
+  if (vu.direction === "in") {
+    const msg = document.createElement("div");
+    msg.className = "vup-msg";
+    const txt = document.createElement("span");
+    txt.className = "vup-txt";
+    txt.textContent = name + " muốn bật video";
+    const cd = document.createElement("span");
+    cd.className = "vup-cd";
+    cd.textContent = " (" + rem + "s)";
+    msg.appendChild(txt);
+    msg.appendChild(cd);
+    const acts = document.createElement("div");
+    acts.className = "vup-acts";
+    const okBtn = document.createElement("button");
+    okBtn.type = "button";
+    okBtn.className = "vup-ok";
+    okBtn.setAttribute("data-vup-act", "accept");
+    okBtn.disabled = !!S.vupBusy;
+    okBtn.textContent = "Đồng ý";
+    okBtn.addEventListener("click", (e) => {
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      respondVideoUpgrade(true);
+    });
+    const noBtn = document.createElement("button");
+    noBtn.type = "button";
+    noBtn.className = "vup-no";
+    noBtn.setAttribute("data-vup-act", "reject");
+    noBtn.disabled = !!S.vupBusy;
+    noBtn.textContent = "Từ chối";
+    noBtn.addEventListener("click", (e) => {
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      respondVideoUpgrade(false);
+    });
+    acts.appendChild(okBtn);
+    acts.appendChild(noBtn);
+    wrap.appendChild(msg);
+    wrap.appendChild(acts);
   } else {
-    tm.textContent = "";
+    const txt = document.createElement("span");
+    txt.className = "vup-txt";
+    txt.textContent = "Đang chờ bên kia đồng ý bật video…";
+    const cd = document.createElement("span");
+    cd.className = "vup-cd";
+    cd.textContent = " (" + rem + "s)";
+    wrap.appendChild(txt);
+    wrap.appendChild(cd);
+  }
+  if (errMsg) {
+    const errEl = document.createElement("div");
+    errEl.className = "vup-err";
+    errEl.setAttribute("role", "alert");
+    errEl.textContent = errMsg;
+    wrap.appendChild(errEl);
+  }
+  box.hidden = false;
+  if (typeof box.replaceChildren === "function") box.replaceChildren(wrap);
+  else {
+    box.textContent = "";
+    box.appendChild(wrap);
+  }
+}
+
+async function respondVideoUpgrade(accept) {
+  const a = S.call;
+  if (!a || S.vupBusy) return null;
+  const cid = String(a.call_id);
+  const vu = a.diag && a.diag.video_upgrade;
+  const reqAt = toVupSec(vu && (vu.requested_at || vu.at));
+  S.vupBusy = true;
+  S.vupError = null;
+  renderVideoUpgrade(a);
+  try {
+    const r = await api("/api/call/upgrade_video", "POST", { call_id: a.call_id, action: accept ? "accept" : "reject" });
+    if (r && !r.error && r.ok !== false) {
+      if (S.call && String(S.call.call_id) === cid) {
+        S.vupLocalStatus = { id: cid, requested_at: reqAt, status: accept ? "accepted" : "rejected" };
+        if (S.call.diag && S.call.diag.video_upgrade) {
+          S.call.diag.video_upgrade.status = accept ? "accepted" : "rejected";
+        }
+        await loadCalls();
+      }
+    } else if (S.call && String(S.call.call_id) === cid) {
+      const detail = (r && (r.error || r.detail)) || "không rõ";
+      S.vupError = { id: cid, reqAt, msg: (accept ? "Không đồng ý bật video được: " : "Không từ chối bật video được: ") + detail };
+    }
+    return r;
+  } catch (e) {
+    const msg = (e && e.message) || "network_error";
+    if (S.call && String(S.call.call_id) === cid) {
+      S.vupError = { id: cid, reqAt, msg: "Lỗi mạng khi phản hồi yêu cầu bật video" };
+    }
+    return { error: msg };
+  } finally {
+    if (!S.call || String(S.call.call_id) === cid) S.vupBusy = false;
+    renderVideoUpgrade(S.call);
   }
 }
 
 function endAndClose() {
   clearTimeout(S.volDebounceTimer);
   S.volDebounceTimer = null;
+  S.vupError = null;
   closeDeviceMenu();
   resetControlsVisibility();
   stopRemoteVideo();
   stopSelfVideo();
+  clearVupBox();
   S.lastMediaVideo = false;
   const stage = $("cv-stage"), waitEl = $("cv-wait"), tm = $("cv-tm");
   if (stage) stage.dataset.state = "end";
@@ -1011,6 +1198,7 @@ function render() {
     }
   }
   updateTimerText();
+  renderVideoUpgrade(a);
   if (!S.ctrl.synced && a && a.media && a.media.gain && typeof a.media.gain.speaker === "number") {
     S.ctrl.volume = clampVolume(a.media.gain.speaker);
     syncControlsUi();
@@ -1046,7 +1234,14 @@ function bindEvents() {
   const stage = $("cv-stage"), box = $("cv-box"), bar = $("cv-bar"), dockBar = $("cv-dock-bar");
   const btnFit = $("cv-fit"), btnSwap = $("cv-swap"), btnFs = $("cv-fs"), btnDock = $("cv-dock");
   const btnMic = $("cv-mic"), btnCam = $("cv-cam"), btnSpk = $("cv-spk"), btnHang = $("cv-hang"), volEl = $("cv-vol");
-  const selfBox = $("cv-self"), remoteImg = $("cv-remote"), waitEl = $("cv-wait");
+  const selfBox = $("cv-self"), remoteImg = $("cv-remote"), waitEl = $("cv-wait"), vupEl = $("cv-vup");
+
+  if (vupEl) {
+    vupEl.addEventListener("click", (e) => {
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      showControls();
+    });
+  }
 
   if (bar) {
     bar.addEventListener("click", (e) => {
@@ -1208,6 +1403,8 @@ if (typeof window !== "undefined" && typeof window.__CALL_VIDEO_TEST_HOOK__ === 
     isVideoFfmpegMissing,
     FFMPEG_MISSING_MSG,
     peerName,
+    renderVideoUpgrade,
+    respondVideoUpgrade,
   });
 }
 })();

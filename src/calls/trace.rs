@@ -543,6 +543,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "answer_ack" => "answer_ack",
         "logendcall" => "logendcall",
         "video_signal" => "video_signal",
+        "video_upgrade" => "video_upgrade",
         "video_ffmpeg_missing" => "video_ffmpeg_missing",
         "video_source" => "video_source",
         "video_receive" => "video_receive",
@@ -634,6 +635,13 @@ pub fn safe_reason(reason: &str) -> String {
         | "chua_co_speaker_url"
         | "chua_co_camera"
         | "upgrade_video_unsupported"
+        | "home_app"
+        | "reject_switch_video"
+        | "peer_timeout"
+        | "user_timeout"
+        | "already_video"
+        | "already_pending"
+        | "no_pending_upgrade"
         | "video_ffmpeg_missing"
         | "khong_tim_thay_ffmpeg"
         | "nguoi_xem"
@@ -1247,6 +1255,7 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "has_rtp"
                     | "has_camera"
                     | "has_audio"
+                    | "has_json"
                     | "caller"
                     | "source"
                     | "role"

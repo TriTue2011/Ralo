@@ -1,5 +1,5 @@
 //! One bounded media worker per call. UDP and codecs never block Tokio workers.
-use std::{net::{SocketAddr,UdpSocket}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
+use std::{collections::VecDeque, net::{SocketAddr,UdpSocket}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, thread, time::{Duration,Instant}};
 use serde_json::json;
 use tokio::sync::{broadcast,mpsc};
 use super::{media::*,wire,srtp::{Srtp,SrtpFailKind},audio,echo,h264,p2p,twcc,video};
@@ -293,7 +293,7 @@ struct Shared {
     video_source_info:Arc<Mutex<Option<(u64, VideoSourceInfo)>>>,
     mic_gain:Mutex<f64>, speaker_gain:Mutex<f64>,
     mic_gain_set:Mutex<bool>, speaker_gain_set:Mutex<bool>,
-    camera:Mutex<Option<bool>>,peer_camera:Mutex<Option<bool>>,
+    camera:Mutex<Option<bool>>,peer_camera:Mutex<Option<bool>>,control_tx:Mutex<VecDeque<(u8,Option<String>)>>,
     pictures:Arc<video::Pictures>,video_token:String,keyframe:AtomicBool,ffmpeg_missing:AtomicBool,
 }
 struct Session {id:u32,shared:Arc<Shared>, worker:thread::JoinHandle<()>}
@@ -422,7 +422,7 @@ impl MediaTransport for UdpMedia {
             relay_selected:tokio::sync::watch::channel(None).0,
             video_feedback:Default::default(),
             video_source_info:Arc::new(Mutex::new(None)),
-            mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(None),pictures,video_token,keyframe:AtomicBool::new(false),ffmpeg_missing:AtomicBool::new(false)});
+            mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(None),control_tx:Mutex::new(VecDeque::new()),pictures,video_token,keyframe:AtomicBool::new(false),ffmpeg_missing:AtomicBool::new(false)});
         let crypto_rx = relay.srtp_key.as_deref().and_then(Srtp::new);
         let probe_srtp = relay.srtp_auto_plain && crypto_rx.is_some();
         let srtp_key_probe = if crypto_rx.is_some() { SrtpKeyProbe::new(relay) } else { SrtpKeyProbe::default() };
@@ -670,6 +670,14 @@ impl MediaTransport for UdpMedia {
         }).ok().flatten()
     }
     fn peer_video_state(&self,id:u32,enabled:bool){let _=self.with(id,|s|{*s.peer_camera.lock().unwrap()=Some(enabled);Ok(())});}
+    fn send_control(&self,id:u32,code:u8,json:Option<&str>)->Result<(),MediaError>{
+        self.with(id,|s|{
+            let mut queue=s.control_tx.lock().unwrap();
+            if queue.len()>=8{queue.pop_front();}
+            queue.push_back((code,json.map(str::to_owned)));
+            Ok(())
+        })
+    }
 }
 
 /// Số khung 20 ms tối đa được phép nằm chờ gửi từ mic trình duyệt (8 khung = 160 ms).
@@ -894,8 +902,15 @@ impl Worker {
         }
         if self.relays[i].dropped{return;}
         if p[0]==2 {
-            if i==self.selected&&self.relays[i].session.is_some(){if let Some(enabled)=wire::peer_camera(p,self.own,self.peer){
-                self.peer_video_changed(enabled);return;}}
+            if i==self.selected&&self.relays[i].session.is_some(){
+                if let Some(enabled)=wire::peer_camera(p,self.own,self.peer){
+                    self.peer_video_changed(enabled);return;
+                }
+                if let Some(ctrl)=wire::parse_relay_control(p,self.own,self.peer){
+                    let _=self.events.send(MediaEvent::PeerControl {code:ctrl.code,json:ctrl.json});
+                    return;
+                }
+            }
             if wire::peer_end(p,self.own,self.call) && self.peer(u32::from_le_bytes(p[10..14].try_into().unwrap())) {
                 self.relays[i].dropped=true;
                 let _=self.events.send(MediaEvent::RelayDropped {index:i});
@@ -1556,7 +1571,7 @@ impl Worker {
     fn run(mut self) {
         let start=Instant::now();let mut init_at=None;let mut setup=false;let mut last_ping=Instant::now();let mut last_refresh=Instant::now();let mut last_report=Instant::now();let mut due=Instant::now();let mut armed=None;let mut retries=0;
         let mut buf=[0;4096];let mut rx_mark=(Instant::now(),0u32);let mut rx_rate=0u32;let mut ping_seq=0u16;
-        let mut camera=None::<(bool,Instant,usize)>;let mut announced=false;
+        let mut camera=None::<(bool,Instant,usize)>;let mut ctrl_burst=None::<(u8,Option<String>,Instant,usize)>;let mut announced=false;
         let mut selected_at=None;
         let mut requery=None;
         let mut last_twcc=Instant::now();
@@ -1634,6 +1649,26 @@ impl Worker {
                 if let Some(session)=relay.session.filter(|_|!relay.dropped){self.send(&wire::camera(self.own,session,on),relay.rtp);
                     camera=if n==2{None}else{Some((on,now+Duration::from_millis(if n==0{60}else{90}),n+1))};}
             }}
+            if ctrl_burst.is_none() {
+                if let Some((code,json))=self.shared.control_tx.lock().unwrap().pop_front() {
+                    ctrl_burst=Some((code,json,now,0));
+                }
+            }
+            if let Some((code,json,at,n))=ctrl_burst.take() {
+                let relay=&self.relays[self.selected];
+                if now>=at && !self.shared.hold.load(Ordering::Acquire) {
+                    if let Some(session)=relay.session.filter(|_|!relay.dropped) {
+                        self.send(&wire::relay_control(self.own,session,code,json.as_deref()),relay.rtp);
+                        if n<2 {
+                            ctrl_burst=Some((code,json,now+Duration::from_millis(if n==0{60}else{90}),n+1));
+                        }
+                    } else {
+                        ctrl_burst=Some((code,json,at,n));
+                    }
+                } else {
+                    ctrl_burst=Some((code,json,at,n));
+                }
+            }
             let ping_gap=if self.first_packet {self.config.ping_interval().max(self.config.connected_ping_interval())}else{self.config.ping_interval()};
             if setup && now.duration_since(last_ping)>=ping_gap {
                 if now.duration_since(rx_mark.0)>=Duration::from_secs(1){let received=self.shared.stats.lock().unwrap().rx;rx_rate=received.wrapping_sub(rx_mark.1);rx_mark=(now,received);}

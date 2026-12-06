@@ -1918,3 +1918,105 @@ fn should_drop_until_keyframe_enforces_idr_and_pli_cooldowns() {
     assert!(!should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(600)));
     assert!(should_drop_until_keyframe(Some(t0), Some(pli_at), t0 + Duration::from_millis(1200)));
 }
+
+#[test]
+fn udp_send_control_emits_three_packet_burst_and_receives_peer_control() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let session = [0xaa, 0xbb, 0xcc, 0xdd];
+    media.start(4140, &info, CallRole::Caller, options(false, false), events).unwrap();
+    media.send_init(4140).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, session);
+    wait_until(|| media.relay_selected(4140).is_some_and(|r| r.borrow().is_some()));
+
+    // 1. Outgoing code 2 burst (3 identical packets matching wire::relay_control).
+    media
+        .send_control(4140, wire::CTRL_VIDEO_UPGRADE_REQUEST as u8, Some(wire::VIDEO_UPGRADE_REQUEST_JSON))
+        .unwrap();
+    let expected_req = wire::relay_control(0x11111111, session, 2, Some(wire::VIDEO_UPGRADE_REQUEST_JSON));
+    for _ in 0..3 {
+        let (pkt, _) = next(&relay, |p| p.len() > 25 && p[..2] == [1, 1] && p[18] == 32 && p[20] == 2);
+        assert_eq!(pkt, expected_req);
+    }
+
+    // 2. Outgoing code 10 (empty JSON -> 29 bytes) followed immediately by code 11 (with reject JSON):
+    //    code 11 must not overwrite code 10's 3-packet burst; all 3 code-10 packets emit before code 11.
+    media.send_control(4140, wire::CTRL_VIDEO_UPGRADE_ACCEPT as u8, None).unwrap();
+    media
+        .send_control(4140, wire::CTRL_VIDEO_UPGRADE_REJECT as u8, Some(wire::VIDEO_UPGRADE_REJECT_JSON))
+        .unwrap();
+    let expected_acc = wire::relay_control(0x11111111, session, 10, None);
+    assert_eq!(expected_acc.len(), 29);
+    let expected_rej = wire::relay_control(0x11111111, session, 11, Some(wire::VIDEO_UPGRADE_REJECT_JSON));
+    let mut ctrl_codes = Vec::new();
+    for _ in 0..6 {
+        let (pkt, _) = next(&relay, |p| {
+            p.len() > 25 && p[..2] == [1, 1] && p[18] == 32 && (p[20] == 10 || p[20] == 11)
+        });
+        if pkt[20] == 10 {
+            assert_eq!(pkt, expected_acc);
+        } else {
+            assert_eq!(pkt, expected_rej);
+        }
+        ctrl_codes.push(pkt[20]);
+    }
+    assert_eq!(ctrl_codes, vec![10, 10, 10, 11, 11, 11]);
+
+    // 3. Incoming relay forward kind 32 -> PeerControl (codes 2, 10, 11, 99), while ping is ignored and 7/8 emit PeerVideo.
+    let mut ping_fwd = wire::ping(0x22222222, session, 1, 0);
+    ping_fwd[0] = 2;
+    relay.send_to(&ping_fwd, client).unwrap();
+
+    let mut in_req = wire::relay_control(0x22222222, session, 2, Some(wire::VIDEO_UPGRADE_REQUEST_JSON));
+    in_req[0] = 2;
+    relay.send_to(&in_req, client).unwrap();
+
+    let mut in_acc = wire::relay_control(0x22222222, session, 10, None);
+    in_acc[0] = 2;
+    relay.send_to(&in_acc, client).unwrap();
+
+    let mut in_rej = wire::relay_control(0x22222222, session, 11, Some(wire::VIDEO_UPGRADE_REJECT_JSON));
+    in_rej[0] = 2;
+    relay.send_to(&in_rej, client).unwrap();
+
+    let mut in_unk = wire::relay_control(0x22222222, session, 99, None);
+    in_unk[0] = 2;
+    relay.send_to(&in_unk, client).unwrap();
+
+    let mut in_cam = wire::camera(0x22222222, session, true);
+    in_cam[0] = 2;
+    relay.send_to(&in_cam, client).unwrap();
+
+    let mut got = Vec::new();
+    let start = Instant::now();
+    while got.len() < 5 && start.elapsed() < Duration::from_secs(2) {
+        if let Ok(ev) = rx.try_recv() {
+            if matches!(ev, MediaEvent::PeerControl { .. } | MediaEvent::PeerVideo { .. }) {
+                got.push(ev);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(
+        got,
+        vec![
+            MediaEvent::PeerControl {
+                code: 2,
+                json: Some(wire::VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
+            },
+            MediaEvent::PeerControl { code: 10, json: None },
+            MediaEvent::PeerControl {
+                code: 11,
+                json: Some(wire::VIDEO_UPGRADE_REJECT_JSON.to_owned()),
+            },
+            MediaEvent::PeerControl { code: 99, json: None },
+            MediaEvent::PeerVideo { enabled: true },
+        ]
+    );
+
+    media.stop(4140).unwrap();
+}
