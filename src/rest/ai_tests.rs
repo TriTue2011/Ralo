@@ -1691,3 +1691,345 @@ async fn saved_models_probe_persists_resolved_v1_url_and_blocks_stale_overwrite(
     assert_eq!(race_listed["sources"][0]["base_url"], new_url);
     assert_eq!(race_listed["sources"][0]["key_hint"], "…9999");
 }
+
+#[tokio::test]
+async fn custom_ai_sources_crud_auto_id_default_preset_protection_and_secret_safety() {
+    let root = Fixture::new();
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    // 1) POST /api/ai/sources thiếu confirm -> 403, không rò rỉ khoá; có "account" -> 400.
+    let (code, _, body) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "name": "Blocked No Confirm",
+            "base_url": "http://c2a:8080/v1",
+            "api_key": "sk-no-confirm-secret"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((code, body.clone()), (403, json!({"error": "can_xac_nhan_lai"})));
+    assert!(!body.to_string().contains("sk-no-confirm-secret"));
+
+    let (code, _, body) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "account": "two",
+            "name": "Account Mismatch",
+            "base_url": "http://c2a:8080/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((code, body), (400, json!({"error": "account_khong_khop"})));
+
+    // 2) POST /api/ai/sources không có id -> tự sinh slug custom-glm-5-3-proxy, type mặc định openai.
+    let (code, _, created) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "name": "GLM-5.3 Proxy",
+            "base_url": "http://c2a:8080/v1",
+            "api_key": "sk-custom-glm-7788",
+            "model": "glm-5.3",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert_eq!(created["id"], "custom-glm-5-3-proxy");
+    assert_eq!(created["type"], "openai");
+    assert_eq!(created["name"], "GLM-5.3 Proxy");
+    assert_eq!(created["model"], "glm-5.3");
+    assert_eq!(created["is_preset"], false);
+    assert_eq!(created["is_lan"], true);
+    assert_eq!(created["has_key"], true);
+    assert_eq!(created["key_hint"], "…7788");
+    assert!(!created.to_string().contains("sk-custom-glm-7788"));
+
+    let (code, _, listed) = send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(!listed.to_string().contains("sk-custom-glm-7788"));
+    assert_eq!(listed["sources"][0]["id"], "custom-glm-5-3-proxy");
+
+    let (code, _, single) = send(
+        &app,
+        "GET",
+        "/api/ai/sources/custom-glm-5-3-proxy",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(single["id"], "custom-glm-5-3-proxy");
+    assert_eq!(single["key_hint"], "…7788");
+    assert!(!single.to_string().contains("sk-custom-glm-7788"));
+
+    let (code, _, diag) = send(&app, "GET", "/api/diagnostics", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(!diag.to_string().contains("sk-custom-glm-7788"));
+
+    // 3) POST lần 2 trùng tên -> tự sinh id duy nhất custom-glm-5-3-proxy-2.
+    let (code, _, created_dup_name) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "name": "GLM-5.3 Proxy",
+            "base_url": "http://c2a:8080/v1",
+            "model": "glm-5.3",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert_eq!(created_dup_name["id"], "custom-glm-5-3-proxy-2");
+    assert_eq!(created_dup_name["is_preset"], false);
+
+    // 4) POST có id tường minh và dùng trường "label".
+    let (code, _, cf) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "id": "cf_llama_1",
+            "label": "Cloudflare Llama",
+            "base_url": "https://api.example.invalid/v1",
+            "api_key": "sk-cf-llama-4321",
+            "model": "llama-3.3-70b",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert_eq!(cf["id"], "cf_llama_1");
+    assert_eq!(cf["name"], "Cloudflare Llama");
+    assert_eq!(cf["is_preset"], false);
+    assert_eq!(cf["is_lan"], false);
+    assert_eq!(cf["has_key"], true);
+    assert_eq!(cf["key_hint"], "…4321");
+    assert!(!cf.to_string().contains("sk-cf-llama-4321"));
+
+    // 5) POST trùng id hiện có hoặc trùng preset id -> 409 ai_id_da_ton_tai.
+    let (code, _, dup_err) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "id": "cf_llama_1",
+            "name": "Dup",
+            "base_url": "https://api.example.invalid/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((code, dup_err), (409, json!({"error": "ai_id_da_ton_tai"})));
+
+    let (code, _, preset_err) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "id": "gemini",
+            "name": "Gemini Override",
+            "base_url": "https://api.example.invalid/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (code, preset_err),
+        (409, json!({"error": "ai_id_da_ton_tai"}))
+    );
+
+    // 6) id không hợp lệ -> 400 ai_id_khong_hop_le trên POST, GET, PUT, DELETE.
+    let (code, _, bad_post) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "id": "bad id!",
+            "name": "Bad",
+            "base_url": "https://api.example.invalid/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((code, bad_post), (400, json!({"error": "ai_id_khong_hop_le"})));
+
+    let (code, _, bad_get) = send(&app, "GET", "/api/ai/sources/bad!id", &cookie, "").await;
+    assert_eq!((code, bad_get), (400, json!({"error": "ai_id_khong_hop_le"})));
+
+    let (code, _, bad_put) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/bad!id",
+        &cookie,
+        json!({
+            "type": "openai",
+            "base_url": "https://api.example.invalid/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((code, bad_put), (400, json!({"error": "ai_id_khong_hop_le"})));
+
+    let (code, _, bad_del) = send(
+        &app,
+        "DELETE",
+        "/api/ai/sources/bad!id",
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!((code, bad_del), (400, json!({"error": "ai_id_khong_hop_le"})));
+
+    // 7) SSRF bị chặn trên POST -> 400 ai_dich_bi_chan.
+    let (code, _, ssrf_err) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "name": "Metadata",
+            "base_url": "http://169.254.169.254/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((code, ssrf_err), (400, json!({"error": "ai_dich_bi_chan"})));
+
+    // 8) GET nguồn đơn hợp lệ & không tồn tại.
+    let (code, _, cf_get) = send(&app, "GET", "/api/ai/sources/cf_llama_1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(cf_get["key_hint"], "…4321");
+    assert!(!cf_get.to_string().contains("sk-cf-llama-4321"));
+
+    let (code, _, missing_get) =
+        send(&app, "GET", "/api/ai/sources/nonexistent", &cookie, "").await;
+    assert_eq!((code, missing_get), (404, json!({"error": "khong_tim_thay"})));
+
+    // 9) PUT cập nhật name & model, giữ nguyên khoá cũ khi bỏ trống api_key & giữ base_url.
+    let (code, _, cf_upd) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/cf_llama_1",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "Cloudflare Llama Updated",
+            "base_url": "https://api.example.invalid/v1",
+            "model": "llama-3.3-70b-instruct",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(cf_upd["name"], "Cloudflare Llama Updated");
+    assert_eq!(cf_upd["model"], "llama-3.3-70b-instruct");
+    assert_eq!(cf_upd["has_key"], true);
+    assert_eq!(cf_upd["key_hint"], "…4321");
+    assert!(!cf_upd.to_string().contains("sk-cf-llama-4321"));
+
+    // 10) Đặt cf_llama_1 làm mặc định.
+    let (code, _, def_resp) = send(
+        &app,
+        "POST",
+        "/api/ai/default",
+        &cookie,
+        json!({"id": "cf_llama_1", "confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!((code, def_resp), (200, json!({"ok": true, "default": "cf_llama_1"})));
+
+    let (code, _, listed_def) = send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(listed_def["default"], "cf_llama_1");
+
+    // 11) Preset cốt lõi có is_preset: true và không được xoá.
+    let (code, _, gem) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/gemini",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "Gemini",
+            "base_url": "https://api.example.invalid/v1",
+            "api_key": "sk-gem-9999",
+            "model": "gemini-2.5-flash",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(gem["is_preset"], true);
+
+    let (code, _, del_preset) = send(
+        &app,
+        "DELETE",
+        "/api/ai/sources/gemini",
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        (code, del_preset),
+        (400, json!({"error": "khong_duoc_xoa_preset"}))
+    );
+
+    // 12) Xoá nguồn custom cf_llama_1 -> 200, GET -> 404, default rơi về nguồn còn lại, xoá khỏi ai_secrets.json.
+    let (code, _, del_cf) = send(
+        &app,
+        "DELETE",
+        "/api/ai/sources/cf_llama_1",
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!((code, del_cf), (200, json!({"ok": true})));
+
+    let (code, _, get_deleted) =
+        send(&app, "GET", "/api/ai/sources/cf_llama_1", &cookie, "").await;
+    assert_eq!((code, get_deleted), (404, json!({"error": "khong_tim_thay"})));
+
+    let (code, _, listed_after) = send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(listed_after["default"], "custom-glm-5-3-proxy");
+    assert!(
+        !listed_after["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "cf_llama_1")
+    );
+
+    let secrets_raw = fs::read_to_string(root.0.join("ai_secrets.json")).unwrap();
+    assert!(!secrets_raw.contains("cf_llama_1"));
+    assert!(!secrets_raw.contains("sk-cf-llama-4321"));
+}

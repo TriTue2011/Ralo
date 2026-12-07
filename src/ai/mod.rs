@@ -18,7 +18,18 @@ pub mod mcp;
 pub mod openai;
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_SOURCES: usize = 20;
+pub const MAX_SOURCES: usize = 50;
+pub const PRESET_SOURCE_IDS: &[&str] = &[
+    "gemini",
+    "openai",
+    "custom",
+    "ollama",
+    "home_assistant",
+];
+
+pub fn is_preset_source_id(id: &str) -> bool {
+    PRESET_SOURCE_IDS.contains(&id)
+}
 pub const DEFAULT_TIMEOUT_S: u64 = 45;
 pub const MAX_TIMEOUT_S: u64 = 120;
 pub const DEFAULT_MAX_TOKENS: u32 = 512;
@@ -179,6 +190,48 @@ pub fn valid_source_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn slugify_source_id(name: &str) -> String {
+    let folded = crate::store::fold_search_text(name);
+    let mut slug = String::with_capacity(folded.len().min(40));
+    let mut prev_dash = true;
+    for b in folded.bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            slug.push(b as char);
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let capped = &trimmed[..trimmed.len().min(40)];
+    let clean = capped.trim_end_matches('-');
+    if clean.is_empty() {
+        "custom".to_owned()
+    } else {
+        format!("custom-{clean}")
+    }
+}
+
+fn generate_unique_source_id(name: &str, existing: &[SourceConfig]) -> Result<String, &'static str> {
+    let base = slugify_source_id(name);
+    let taken = |cand: &str| is_preset_source_id(cand) || existing.iter().any(|s| s.id == cand);
+    if !taken(&base) {
+        return Ok(base);
+    }
+    let start: usize = if base == "custom" { 1_usize } else { 2_usize };
+    for idx in start..=500_usize {
+        let suffix = format!("-{idx}");
+        let max_prefix = 64_usize.saturating_sub(suffix.len());
+        let prefix = base[..base.len().min(max_prefix)].trim_end_matches('-');
+        let cand = format!("{prefix}{suffix}");
+        if !taken(&cand) && valid_source_id(&cand) {
+            return Ok(cand);
+        }
+    }
+    Err("ai_id_da_ton_tai")
 }
 
 pub fn error_contains_blocked(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -436,6 +489,22 @@ impl AiStore {
         })
     }
 
+    pub fn public_source_view(&self, id: &str) -> Result<Value, &'static str> {
+        if !valid_source_id(id) {
+            return Err("ai_id_khong_hop_le");
+        }
+        let guard = self.state.lock().unwrap();
+        let Some(src) = guard.config.sources.iter().find(|s| s.id == id) else {
+            return Err("khong_tim_thay");
+        };
+        Ok(public_source_json(
+            src,
+            &guard.config.default,
+            &guard.secrets,
+            ha::supervisor_token().is_some(),
+        ))
+    }
+
     pub fn get_source_snapshot(&self, id: &str) -> Option<(SourceConfig, Option<String>, u64)> {
         let guard = self.state.lock().unwrap();
         let src = guard.config.sources.iter().find(|s| s.id == id)?.clone();
@@ -492,37 +561,97 @@ impl AiStore {
         Ok((src, secret))
     }
 
+    pub fn create_source(&self, body: &Value) -> Result<Value, &'static str> {
+        let requested_id = match body.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else if !valid_source_id(t) {
+                    return Err("ai_id_khong_hop_le");
+                } else {
+                    Some(t.to_owned())
+                }
+            }
+            Some(_) => return Err("ai_id_khong_hop_le"),
+        };
+        let kind = match body.get("type") {
+            None | Some(Value::Null) => SourceKind::Openai,
+            Some(Value::String(s)) if s.trim().is_empty() => SourceKind::Openai,
+            Some(Value::String(s)) => SourceKind::parse(s).ok_or("ai_loai_khong_hop_le")?,
+            Some(_) => return Err("ai_loai_khong_hop_le"),
+        };
+        self.save_source_inner(None, requested_id.as_deref(), kind, true, body)
+    }
+
     pub fn upsert_source(&self, id: &str, body: &Value) -> Result<Value, &'static str> {
         if !valid_source_id(id) {
             return Err("ai_id_khong_hop_le");
         }
-        let Some(kind) = body.get("type").and_then(Value::as_str).and_then(SourceKind::parse) else {
+        let Some(kind) = body
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(SourceKind::parse)
+        else {
             return Err("ai_loai_khong_hop_le");
         };
+        self.save_source_inner(Some(id), None, kind, false, body)
+    }
+
+    fn save_source_inner(
+        &self,
+        target_id: Option<&str>,
+        requested_id: Option<&str>,
+        kind: SourceKind,
+        create_only: bool,
+        body: &Value,
+    ) -> Result<Value, &'static str> {
         let raw_name = body
             .get("name")
+            .or_else(|| body.get("label"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let name: String = if raw_name.is_empty() {
-            id.to_owned()
-        } else {
-            raw_name.chars().take(80).collect()
-        };
+            .unwrap_or("");
+        let clean_name_full: String = raw_name.chars().filter(|c| !c.is_control()).collect();
+        let clean_name: String = clean_name_full.trim().chars().take(80).collect();
         let raw_url = body
             .get("base_url")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .trim_end_matches('/');
-        let clear_key = body
-            .get("clear_key")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let existing_prev = {
-            let guard = self.state.lock().unwrap();
-            guard.config.sources.iter().find(|s| s.id == id).cloned()
+        let clear_key = !create_only
+            && body
+                .get("clear_key")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let mut guard = self.state.lock().unwrap();
+        let (final_id, existing_idx) = if create_only {
+            let resolved_id = match requested_id {
+                Some(req) => {
+                    if is_preset_source_id(req)
+                        || guard.config.sources.iter().any(|s| s.id == req)
+                    {
+                        return Err("ai_id_da_ton_tai");
+                    }
+                    req.to_owned()
+                }
+                None => generate_unique_source_id(&clean_name, &guard.config.sources)?,
+            };
+            if guard.config.sources.len() >= MAX_SOURCES {
+                return Err("ai_qua_nhieu_nguon");
+            }
+            (resolved_id, None)
+        } else {
+            let id = target_id.ok_or("ai_id_khong_hop_le")?;
+            let idx = guard.config.sources.iter().position(|s| s.id == id);
+            if idx.is_none() && guard.config.sources.len() >= MAX_SOURCES {
+                return Err("ai_qua_nhieu_nguon");
+            }
+            (id.to_owned(), idx)
         };
+        let prev = existing_idx.map(|i| guard.config.sources[i].clone());
+        let existing_prev = prev.as_ref();
 
         let base_url = match kind {
             SourceKind::Openai => {
@@ -627,16 +756,10 @@ impl AiStore {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let mut guard = self.state.lock().unwrap();
-        let existing_idx = guard.config.sources.iter().position(|s| s.id == id);
-        if existing_idx.is_none() && guard.config.sources.len() >= MAX_SOURCES {
-            return Err("ai_qua_nhieu_nguon");
-        }
-        let prev = existing_idx.map(|i| guard.config.sources[i].clone());
         let prev_key = guard
             .secrets
             .keys
-            .get(id)
+            .get(&final_id)
             .filter(|k| !k.is_empty())
             .cloned();
 
@@ -658,9 +781,11 @@ impl AiStore {
                     prev.as_ref().is_some_and(|p| p.use_for_automation)
                 });
                 if want_auto {
-                    let was_auto = prev
-                        .as_ref()
-                        .is_some_and(|p| p.kind == SourceKind::Ha && p.use_for_automation && p.agent_id == agent_id);
+                    let was_auto = prev.as_ref().is_some_and(|p| {
+                        p.kind == SourceKind::Ha
+                            && p.use_for_automation
+                            && p.agent_id == agent_id
+                    });
                     if !automation_ack && !was_auto {
                         return Err("ha_can_xac_nhan_khong_dieu_khien");
                     }
@@ -671,8 +796,14 @@ impl AiStore {
             }
         };
 
+        let name = if clean_name.is_empty() {
+            final_id.clone()
+        } else {
+            clean_name
+        };
+
         let source = SourceConfig {
-            id: id.to_owned(),
+            id: final_id.clone(),
             kind,
             name,
             base_url,
@@ -700,10 +831,13 @@ impl AiStore {
         }
 
         let mut next_secrets = guard.secrets.clone();
-        if clear_key || (kind == SourceKind::Ha && ha::is_supervisor_url(&source.base_url)) {
-            next_secrets.keys.remove(id);
+        if clear_key
+            || (create_only && new_key.is_none())
+            || (kind == SourceKind::Ha && ha::is_supervisor_url(&source.base_url))
+        {
+            next_secrets.keys.remove(&final_id);
         } else if let Some(k) = new_key {
-            next_secrets.keys.insert(id.to_owned(), k);
+            next_secrets.keys.insert(final_id.clone(), k);
         }
 
         persist_ai_state(&self.dir, &next_config, &next_secrets)?;
@@ -721,7 +855,10 @@ impl AiStore {
 
     pub fn delete_source(&self, id: &str) -> Result<(), &'static str> {
         if !valid_source_id(id) {
-            return Err("khong_tim_thay");
+            return Err("ai_id_khong_hop_le");
+        }
+        if is_preset_source_id(id) {
+            return Err("khong_duoc_xoa_preset");
         }
         let mut guard = self.state.lock().unwrap();
         let Some(idx) = guard.config.sources.iter().position(|s| s.id == id) else {
@@ -839,7 +976,13 @@ fn public_source_json(
     } else {
         reqwest::Url::parse(&src.base_url)
             .ok()
-            .and_then(|u| u.host_str().map(net_guard::is_lan_or_loopback_host))
+            .and_then(|u| {
+                u.host_str().map(|host| {
+                    let h = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+                    net_guard::is_lan_or_loopback_host(h)
+                        || (!h.is_empty() && !h.contains('.') && !h.contains(':'))
+                })
+            })
             .unwrap_or(false)
     };
     json!({
@@ -856,6 +999,7 @@ fn public_source_json(
         "state": src.state,
         "use_for_automation": src.use_for_automation,
         "is_default": src.id == default_id,
+        "is_preset": is_preset_source_id(&src.id),
         "is_lan": is_lan,
         "uses_supervisor": uses_supervisor,
     })

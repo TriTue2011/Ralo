@@ -2956,7 +2956,40 @@ kbd.sc-kbd { display: inline-block; padding: 0.125rem 0.4375rem; border: 1px sol
 .ai-eye-btn { flex: none; padding: 0.35rem 0.5rem; }
 .ai-adv { margin-bottom: 0.65rem; }
 .ai-adv summary { cursor: pointer; font-size: 0.82rem; color: var(--muted); margin-bottom: 0.4rem; }
-.ai-src-actions { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
+.ai-src-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
+.ai-src-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0.9rem 0 0.6rem;
+}
+.ai-src-toolbar h3 { margin: 0; font-size: 0.98rem; }
+.ai-add-form { margin-bottom: 0.75rem; }
+.ai-add-form .field-row { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+.ai-add-form .field-row input { flex: 1; min-width: 12rem; }
+.ai-custom-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+  margin-bottom: 0.45rem;
+}
+.ai-custom-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin-bottom: 0.45rem;
+  word-break: break-word;
+}
+.ai-custom-edit-box {
+  margin-top: 0.65rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--line);
+}
 
 .ai-assist-pop { min-width: 14.5rem; }
 .ai-assist-pop button[disabled] { opacity: 0.5; cursor: not-allowed; }

@@ -87,6 +87,48 @@ pub(super) async fn list_sources(State(app): State<Arc<App>>, headers: HeaderMap
     Json(view).into_response()
 }
 
+pub(super) async fn get_source(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authenticated(&app, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    match app.ai.public_source_view(&id) {
+        Ok(v) => Json(v).into_response(),
+        Err(code @ "khong_tim_thay") => error(StatusCode::NOT_FOUND, code),
+        Err(code) => error(StatusCode::BAD_REQUEST, code),
+    }
+}
+
+pub(super) async fn create_source(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match read_json_object(request, false).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if body.get("account").is_some() {
+        return error(StatusCode::BAD_REQUEST, "account_khong_khop");
+    }
+    if let Err(e) = verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+    let ai = app.ai.clone();
+    match tokio::task::spawn_blocking(move || ai.create_source(&body)).await {
+        Ok(Ok(view)) => (StatusCode::CREATED, Json(view)).into_response(),
+        Ok(Err(code @ "ai_id_da_ton_tai")) => error(StatusCode::CONFLICT, code),
+        Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
 pub(super) async fn put_source(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -133,6 +175,9 @@ pub(super) async fn delete_source(
     };
     if body.get("account").is_some() {
         return error(StatusCode::BAD_REQUEST, "account_khong_khop");
+    }
+    if !valid_source_id(&id) {
+        return error(StatusCode::BAD_REQUEST, "ai_id_khong_hop_le");
     }
     if let Err(e) = verify_confirm(&app, peer.ip(), body.get("confirm")).await {
         return e;

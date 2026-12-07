@@ -207,6 +207,30 @@
     return normalizeSourceType(srcOrDef.type, "") === "home_assistant" || srcOrDef.id === "home_assistant";
   }
 
+  function isPresetId(id) {
+    for (let i = 0; i < PLATFORM_DEFS.length; i++) {
+      if (PLATFORM_DEFS[i].id === id) return true;
+    }
+    return false;
+  }
+
+  function makeCustomSourceDef(src) {
+    const label = (src && (src.name || src.label || src.id)) ? String(src.name || src.label || src.id) : "Nguồn tuỳ biến";
+    return {
+      id: src && src.id ? String(src.id) : "",
+      type: "openai_compat",
+      name: label,
+      cardTitle: label,
+      shortDesc: "OpenAI tương thích (tuỳ biến)",
+      urlPlaceholder: "http://c2a:8080/v1",
+      keyPlaceholder: "Khoá API (tuỳ chọn nếu máy chủ không yêu cầu)",
+      modelPlaceholder: "glm-5.3",
+      defaultBaseUrl: "",
+      defaultIsLan: false,
+      isCustom: true,
+    };
+  }
+
   function normalizeSourcesResponse(data) {
     const rawList = Array.isArray(data)
       ? data
@@ -219,7 +243,7 @@
     const addonSupervisor = Boolean(data && !Array.isArray(data) && data.addon_supervisor === true);
     let defaultId = "";
     if (data && !Array.isArray(data)) {
-      defaultId = String(data.default_source_id || data.default_id || data.default_source || "");
+      defaultId = String(data.default_source_id || data.default_id || data.default_source || data.default || "");
     }
     const merged = [];
     for (let i = 0; i < PLATFORM_DEFS.length; i++) {
@@ -231,6 +255,7 @@
         : (def.id === "custom" ? (baseUrl ? isLocalOrLanUrl(baseUrl) : def.defaultIsLan) : def.defaultIsLan);
       const src = Object.assign({}, srv || {}, {
         id: def.id,
+        is_preset: true,
         type: normalizeSourceType(srv && srv.type, def.type),
         name: (srv && srv.name) || def.name,
         base_url: baseUrl,
@@ -245,6 +270,29 @@
       if (!defaultId && srv && (srv.is_default || srv.default)) defaultId = def.id;
       merged.push(src);
     }
+    const seenCustom = Object.create(null);
+    for (let i = 0; i < rawList.length; i++) {
+      const item = rawList[i];
+      if (!item || !item.id || isPresetId(item.id) || seenCustom[item.id]) continue;
+      seenCustom[item.id] = true;
+      const baseUrl = typeof item.base_url === "string" ? item.base_url : "";
+      const src = Object.assign({}, item, {
+        id: String(item.id),
+        is_preset: false,
+        _fromServer: true,
+        type: normalizeSourceType(item.type, "openai_compat"),
+        name: String(item.name || item.label || item.id),
+        base_url: baseUrl,
+        model: typeof item.model === "string" ? item.model : "",
+        agent_id: typeof item.agent_id === "string" ? item.agent_id : "",
+        has_key: Boolean(item.has_key),
+        key_hint: item.key_hint ? String(item.key_hint) : "",
+        state: item.state ? String(item.state) : "",
+        is_lan: typeof item.is_lan === "boolean" ? item.is_lan : isLocalOrLanUrl(baseUrl),
+      });
+      if (!defaultId && (item.is_default || item.default)) defaultId = src.id;
+      merged.push(src);
+    }
     const confirmMode = (data && !Array.isArray(data))
       ? (data.need_ai_pin || data.needs_ai_pin ? "need_ai_pin" : String(data.confirm_mode || ""))
       : "";
@@ -254,6 +302,7 @@
   function isSourceConfigured(src, addonSupervisor) {
     if (!src) return false;
     if (src.configured === true || src.state === "ok" || src.state === "active" || src.state === "ready") return true;
+    if (src.is_preset === false && src._fromServer && Boolean(src.base_url)) return true;
     if (isHaSource(src)) {
       const hasAgent = Boolean((src.agent_id || src.model || "").trim());
       if (addonSupervisor) return hasAgent;
@@ -500,8 +549,14 @@
 
     const cardCtrls = Object.create(null);
     const loadedModelsById = Object.create(null);
+    let platCards = Object.create(null);
 
-    const platCards = {};
+    function getDef(id) {
+      if (defById[id]) return defById[id];
+      if (byId[id]) return makeCustomSourceDef(byId[id]);
+      return null;
+    }
+
     const testBtn = h("button", { id: "ai-test-btn", type: "button", class: "btn primary" }, makeIcon(ctx, "bolt"), " Kiểm tra kết nối AI");
     const testResultEl = h("div", { id: "ai-test-result", class: "ai-test-result", hidden: true });
 
@@ -527,7 +582,7 @@
     function applyResolvedBaseUrl(targetId, startUrl, resolvedUrl, persistToSrc) {
       const ctrl = cardCtrls[targetId];
       const src = byId[targetId];
-      const def = defById[targetId];
+      const def = getDef(targetId);
       if (!ctrl || !src || !def) return;
       if (isHaSource(def) || isHaSource(src)) return;
       const clean = typeof resolvedUrl === "string" ? resolvedUrl.trim().replace(/\/+$/, "") : "";
@@ -537,13 +592,15 @@
       }
       if (persistToSrc && src.base_url === startUrl) {
         src.base_url = clean;
+        if (ctrl.urlMetaEl) ctrl.urlMetaEl.textContent = "Base URL: " + (clean || "—");
       }
     }
 
     function syncSelectedModelRow() {
       const src = byId[selectedId];
+      const def = getDef(selectedId);
       const ctrl = cardCtrls[selectedId];
-      if (!src || !ctrl) return;
+      if (!src || !def || !ctrl) return;
 
       if (isHaSource(src)) {
         const agentIn = h("input", {
@@ -573,7 +630,7 @@
         id: "ai-model-input",
         type: "text",
         value: curModel,
-        placeholder: defById[selectedId].modelPlaceholder || "Nhập tên model…",
+        placeholder: def.modelPlaceholder || "Nhập tên model…",
         "aria-label": "Tên model AI sử dụng",
       });
 
@@ -627,19 +684,26 @@
     }
 
     function updatePlatformCardsUi() {
-      for (let i = 0; i < PLATFORM_DEFS.length; i++) {
-        const id = PLATFORM_DEFS[i].id;
+      for (let i = 0; i < sources.length; i++) {
+        const id = sources[i].id;
         const src = byId[id];
         const card = platCards[id];
-        if (!card || !src) continue;
-        const isSel = id === selectedId;
-        const isDef = id === defaultId;
-        card.setAttribute("aria-pressed", isSel ? "true" : "false");
-        if (card.classList && card.classList.toggle) {
-          card.classList.toggle("is-selected", isSel);
-          card.classList.toggle("is-default", isDef);
-        } else {
-          card.className = "ai-plat-card" + (isSel ? " is-selected" : "") + (isDef ? " is-default" : "");
+        if (card && src) {
+          const isSel = id === selectedId;
+          const isDef = id === defaultId;
+          card.setAttribute("aria-pressed", isSel ? "true" : "false");
+          if (card.classList && card.classList.toggle) {
+            card.classList.toggle("is-selected", isSel);
+            card.classList.toggle("is-default", isDef);
+          } else {
+            card.className = "ai-plat-card" + (isSel ? " is-selected" : "") + (isDef ? " is-default" : "");
+          }
+        }
+        const ctrl = cardCtrls[id];
+        if (ctrl && src && src.is_preset === false) {
+          const isDef = id === defaultId;
+          if (ctrl.defaultBadgeEl) ctrl.defaultBadgeEl.hidden = !isDef;
+          if (ctrl.setDefaultBtn) ctrl.setDefaultBtn.disabled = isDef;
         }
       }
       syncSelectedModelRow();
@@ -647,12 +711,14 @@
 
     function buildDraftOrSavedPayload(id) {
       const src = byId[id];
-      const def = defById[id];
+      const def = getDef(id);
       const ctrl = cardCtrls[id];
+      if (!src || !def) return { source_id: id };
       const baseUrl = ctrl && ctrl.urlInput ? ctrl.urlInput.value.trim() : (src.base_url || "");
       const apiKey = ctrl && ctrl.keyInput ? ctrl.keyInput.value.trim() : "";
       const model = ctrl && ctrl.modelInput ? ctrl.modelInput.value.trim() : (src.model || "");
       const agentId = ctrl && ctrl.agentInput ? ctrl.agentInput.value.trim() : (src.agent_id || "");
+      const name = (ctrl && ctrl.nameInput ? ctrl.nameInput.value.trim() : "") || src.name;
 
       const isHa = isHaSource(def) || isHaSource(src);
       const sameUrl = baseUrl === (src.base_url || "");
@@ -666,7 +732,7 @@
       const payload = {
         source_id: id,
         type: def.type,
-        name: src.name,
+        name: name,
         base_url: baseUrl,
       };
       if (isHa) {
@@ -723,18 +789,57 @@
       return res;
     }
 
-    testBtn.addEventListener("click", async () => {
-      const targetId = selectedId;
+    async function setDefaultSource(targetId, displayName) {
+      const res = await runWithOptionalConfirm(
+        ctx,
+        "/api/ai/default",
+        "POST",
+        { source_id: targetId },
+        "Xác nhận đổi nền tảng AI mặc định",
+        (m) => { confirmModeState = m; },
+        () => confirmModeState
+      );
+      if (!res) return false;
+      if (res.error) {
+        if (ctx.toast) ctx.toast("Không đổi được mặc định: " + res.error, 4500);
+        return false;
+      }
+      defaultId = targetId;
+      updatePlatformCardsUi();
+      const label = displayName || (byId[targetId] && byId[targetId].name) || targetId;
+      if (ctx.toast) ctx.toast("Đã chọn nền tảng mặc định: " + label);
+      return true;
+    }
+
+    function renderResultInto(el, baseClass, statusClass, titleText, detailText) {
+      if (!el) return;
+      el.hidden = false;
+      el.className = baseClass + " " + statusClass;
+      putNodes(ctx, el, h("strong", {}, titleText), detailText ? h("span", {}, " · " + detailText) : null);
+    }
+
+    let topProbeSeq = 0;
+
+    async function runProbeTest(targetId, extraResultEl) {
       const targetCtrl = cardCtrls[targetId];
       const targetSrc = byId[targetId];
       const startUrl = targetCtrl && targetCtrl.urlInput ? targetCtrl.urlInput.value.trim() : ((targetSrc && targetSrc.base_url) || "");
       const payload = buildDraftOrSavedPayload(targetId);
       const isSavedProbe = !hasOwn(payload, "base_url");
+      const myTopSeq = ++topProbeSeq;
+      const myCardSeq = targetCtrl ? ((targetCtrl.probeSeq || 0) + 1) : 1;
+      if (targetCtrl) targetCtrl.probeSeq = myCardSeq;
 
       testBtn.disabled = true;
+      if (targetCtrl && targetCtrl.testBtn) targetCtrl.testBtn.disabled = true;
       testResultEl.hidden = false;
       testResultEl.className = "ai-test-result notice";
       putNodes(ctx, testResultEl, h("span", {}, "Đang kiểm tra kết nối AI…"));
+      if (extraResultEl) {
+        extraResultEl.hidden = false;
+        extraResultEl.className = "ai-test-result ai-src-test-result notice";
+        putNodes(ctx, extraResultEl, h("span", {}, "Đang kiểm tra kết nối AI…"));
+      }
 
       const res = await runWithOptionalConfirm(
         ctx,
@@ -745,9 +850,13 @@
         (m) => { confirmModeState = m; },
         () => confirmModeState
       );
-      testBtn.disabled = false;
+      const isLatestTop = myTopSeq === topProbeSeq;
+      const isLatestCard = !targetCtrl || targetCtrl.probeSeq === myCardSeq;
+      if (isLatestTop) testBtn.disabled = false;
+      if (isLatestCard && targetCtrl && targetCtrl.testBtn) targetCtrl.testBtn.disabled = false;
       if (!res) {
-        testResultEl.hidden = true;
+        if (isLatestTop) testResultEl.hidden = true;
+        if (extraResultEl && isLatestCard) extraResultEl.hidden = true;
         return;
       }
 
@@ -755,12 +864,13 @@
         if (!isSavedProbe || res.resolved_base_url_persisted !== false) {
           applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, isSavedProbe);
         }
-        testResultEl.className = "ai-test-result notice ok";
-        const parts = ["Kết nối thành công"];
+        const parts = [];
         if (res.latency_ms != null) parts.push(res.latency_ms + " ms");
         if (Array.isArray(res.models)) parts.push(res.models.length + " model");
         if (res.http_status) parts.push("HTTP " + res.http_status);
-        putNodes(ctx, testResultEl, h("strong", {}, parts[0]), parts.length > 1 ? h("span", {}, " · " + parts.slice(1).join(" · ")) : null);
+        const detail = parts.join(" · ");
+        if (isLatestTop) renderResultInto(testResultEl, "ai-test-result", "notice ok", "Kết nối thành công", detail);
+        if (extraResultEl && isLatestCard) renderResultInto(extraResultEl, "ai-test-result ai-src-test-result", "notice ok", "Kết nối thành công", detail);
         if (Array.isArray(res.models) && res.models.length) {
           loadedModelsById[targetId] = res.models;
           if (selectedId === targetId && targetCtrl && targetCtrl.topModelSelect) {
@@ -768,68 +878,23 @@
           }
         }
       } else {
-        testResultEl.className = "ai-test-result notice bad";
         const errBits = [];
         if (res.step) errBits.push("Bước: " + res.step);
         if (res.error_code) errBits.push("Mã lỗi: " + res.error_code);
         else if (res.error) errBits.push(String(res.error));
         if (res.http_status) errBits.push("HTTP " + res.http_status);
         if (res.latency_ms != null) errBits.push(res.latency_ms + " ms");
-        putNodes(ctx, testResultEl,
-          h("strong", {}, "Kiểm tra thất bại"),
-          errBits.length ? h("span", {}, " · " + errBits.join(" · ")) : null);
+        const detail = errBits.join(" · ");
+        if (isLatestTop) renderResultInto(testResultEl, "ai-test-result", "notice bad", "Kiểm tra thất bại", detail);
+        if (extraResultEl && isLatestCard) renderResultInto(extraResultEl, "ai-test-result ai-src-test-result", "notice bad", "Kiểm tra thất bại", detail);
       }
-    });
+    }
 
-    const platGrid = h("div", { class: "ai-plat-grid" }, PLATFORM_DEFS.map((def) => {
-      const src = byId[def.id];
-      const dotCls = src.state === "paused"
-        ? "ai-dot paused"
-        : (isSourceConfigured(src, addonSupervisor) ? "ai-dot ok" : "ai-dot");
-      const scopeText = src.is_lan ? "Trong LAN" : "Ngoài Internet";
-      const btn = h("button", {
-        type: "button",
-        class: "ai-plat-card",
-        "data-source-id": def.id,
-        "aria-pressed": def.id === selectedId ? "true" : "false",
-        onclick: async () => {
-          selectedId = def.id;
-          updatePlatformCardsUi();
-          if (!isSourceConfigured(src, addonSupervisor)) {
-            if (ctx.toast) ctx.toast("Nguồn " + def.name + " chưa cấu hình — điền thông tin bên dưới rồi bấm Lưu.");
-            const ctrl = cardCtrls[def.id];
-            const focusTarget = ctrl && (ctrl.keyInput || ctrl.urlInput || ctrl.agentInput);
-            if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
-            return;
-          }
-          const res = await runWithOptionalConfirm(
-            ctx,
-            "/api/ai/default",
-            "POST",
-            { source_id: def.id },
-            "Xác nhận đổi nền tảng AI mặc định",
-            (m) => { confirmModeState = m; },
-            () => confirmModeState
-          );
-          if (!res) return;
-          if (res.error) {
-            if (ctx.toast) ctx.toast("Không đổi được mặc định: " + res.error, 4500);
-            return;
-          }
-          defaultId = def.id;
-          updatePlatformCardsUi();
-          if (ctx.toast) ctx.toast("Đã chọn nền tảng mặc định: " + def.name);
-        },
-      },
-      h("div", { class: "ai-plat-top" },
-        h("span", { class: "ai-plat-name" }, def.name),
-        h("span", { class: dotCls, "aria-label": src.state === "paused" ? "Đang tạm dừng" : (isSourceConfigured(src, addonSupervisor) ? "Đã cấu hình" : "Chưa cấu hình") })),
-      h("div", { class: "ai-plat-desc" }, def.shortDesc),
-      h("span", { class: "pill ai-scope-pill" + (src.is_lan ? " ok" : "") }, scopeText));
+    testBtn.addEventListener("click", () => runProbeTest(selectedId, null));
 
-      platCards[def.id] = btn;
-      return btn;
-    }));
+    const platGrid = h("div", { class: "ai-plat-grid" });
+    const sourceCardsWrap = h("div", { class: "ai-src-list" });
+    let autoReplyLoaded = false;
 
     const block1 = makeSection(ctx, "ai-default-card", "Nền tảng AI mặc định",
       h("div", { class: "ai-default-head" },
@@ -839,8 +904,41 @@
       modelRowWrap,
       testResultEl);
 
-    const sourceCards = PLATFORM_DEFS.map((def) => {
-      const src = byId[def.id];
+    function buildPlatCard(src) {
+      const def = getDef(src.id);
+      const dotCls = src.state === "paused"
+        ? "ai-dot paused"
+        : (isSourceConfigured(src, addonSupervisor) ? "ai-dot ok" : "ai-dot");
+      const scopeText = src.is_lan ? "Trong LAN" : "Ngoài Internet";
+      const displayName = src.is_preset === false ? src.name : def.name;
+      const btn = h("button", {
+        type: "button",
+        class: "ai-plat-card",
+        "data-source-id": src.id,
+        "aria-pressed": src.id === selectedId ? "true" : "false",
+        onclick: async () => {
+          selectedId = src.id;
+          updatePlatformCardsUi();
+          if (!isSourceConfigured(src, addonSupervisor)) {
+            if (ctx.toast) ctx.toast("Nguồn " + displayName + " chưa cấu hình — điền thông tin bên dưới rồi bấm Lưu.");
+            const ctrl = cardCtrls[src.id];
+            const focusTarget = ctrl && (ctrl.keyInput || ctrl.urlInput || ctrl.agentInput);
+            if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
+            return;
+          }
+          await setDefaultSource(src.id, displayName);
+        },
+      },
+      h("div", { class: "ai-plat-top" },
+        h("span", { class: "ai-plat-name" }, displayName),
+        h("span", { class: dotCls, "aria-label": src.state === "paused" ? "Đang tạm dừng" : (isSourceConfigured(src, addonSupervisor) ? "Đã cấu hình" : "Chưa cấu hình") })),
+      h("div", { class: "ai-plat-desc" }, def.shortDesc),
+      h("span", { class: "pill ai-scope-pill" + (src.is_lan ? " ok" : "") }, scopeText));
+      platCards[src.id] = btn;
+      return btn;
+    }
+
+    function buildPresetSourceCard(def, src) {
       const ctrl = {};
       cardCtrls[def.id] = ctrl;
       const bodyKids = [];
@@ -986,6 +1084,8 @@
           ctrl.keyInput.value = "";
           ctrl.keyInput.placeholder = keyPlaceholderFor(src, def);
         }
+        autoReplyLoaded = false;
+        rebuildSourcesUi();
         if (ctx.toast) ctx.toast("Đã lưu cấu hình " + def.name);
         if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
       });
@@ -1014,6 +1114,8 @@
             ctrl.keyInput.value = "";
             ctrl.keyInput.placeholder = keyPlaceholderFor(src, def);
           }
+          autoReplyLoaded = false;
+          rebuildSourcesUi();
           if (ctx.toast) ctx.toast("Đã xoá khoá " + def.name);
           if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
         });
@@ -1025,19 +1127,426 @@
         h("div", { class: "field-row ai-src-actions" }, actionKids));
       card.setAttribute("data-source-id", def.id);
       return card;
+    }
+
+    function buildCustomSourceCard(src) {
+      const def = getDef(src.id);
+      const ctrl = {};
+      cardCtrls[src.id] = ctrl;
+
+      const scopeText = src.is_lan ? "Trong LAN" : "Ngoài Internet";
+      const defaultBadgeEl = h("span", { class: "pill ok ai-default-pill", hidden: src.id !== defaultId }, "Mặc định");
+      ctrl.defaultBadgeEl = defaultBadgeEl;
+
+      const badgesEl = h("div", { class: "ai-custom-badges" },
+        h("span", { class: "pill" }, "Tuỳ biến"),
+        h("span", { class: "pill ai-scope-pill" + (src.is_lan ? " ok" : "") }, scopeText),
+        defaultBadgeEl);
+
+      const keyStatusText = src.has_key ? ("Đã lưu (" + (src.key_hint || "…") + ")") : "Chưa đặt khoá";
+      const urlMetaEl = h("div", {}, "Base URL: " + (src.base_url || "—"));
+      ctrl.urlMetaEl = urlMetaEl;
+      const metaEl = h("div", { class: "ai-custom-meta" },
+        urlMetaEl,
+        h("div", {}, "Model: " + (src.model || "—")),
+        h("div", {}, "Khoá API: " + keyStatusText));
+
+      const cardTestResultEl = h("div", { class: "ai-test-result ai-src-test-result", hidden: true });
+      ctrl.testResultEl = cardTestResultEl;
+
+      const nameIn = h("input", {
+        id: "ai-src-name-" + src.id,
+        type: "text",
+        value: src.name || "",
+        placeholder: "Tên nguồn AI",
+      });
+      const urlIn = h("input", {
+        id: "ai-src-url-" + src.id,
+        type: "url",
+        value: src.base_url || "",
+        placeholder: def.urlPlaceholder,
+      });
+      const keyField = createPasswordField(ctx, {
+        id: "ai-src-key-" + src.id,
+        label: "API Key",
+        placeholder: keyPlaceholderFor(src, def),
+      });
+      const modelIn = h("input", {
+        id: "ai-src-model-" + src.id,
+        type: "text",
+        value: src.model || "",
+        placeholder: def.modelPlaceholder,
+      });
+      modelIn.addEventListener("input", () => {
+        if (selectedId === src.id) {
+          if (ctrl.topModelInput) ctrl.topModelInput.value = modelIn.value;
+          if (ctrl.topModelSelect) ctrl.topModelSelect.value = modelIn.value;
+        }
+      });
+
+      ctrl.nameInput = nameIn;
+      ctrl.urlInput = urlIn;
+      ctrl.keyInput = keyField.input;
+      ctrl.modelInput = modelIn;
+
+      const editSaveBtn = h("button", { type: "button", class: "btn primary sm ai-save-btn" }, "Lưu");
+      const editCancelBtn = h("button", { type: "button", class: "btn sm ai-edit-cancel-btn" }, "Huỷ");
+      const editActionKids = [editSaveBtn, editCancelBtn];
+
+      const editBox = h("div", { class: "ai-custom-edit-box", hidden: true },
+        h("div", { class: "field" }, h("label", { for: "ai-src-name-" + src.id }, "Tên nguồn"), nameIn),
+        h("div", { class: "field" }, h("label", { for: "ai-src-url-" + src.id }, "Base URL"), urlIn),
+        h("div", { class: "field" }, h("label", { for: "ai-src-key-" + src.id }, "API Key"), keyField.row),
+        h("div", { class: "field" }, h("label", { for: "ai-src-model-" + src.id }, "Model mặc định"), modelIn),
+        h("div", { class: "field-row ai-src-actions" }, editActionKids));
+
+      editSaveBtn.addEventListener("click", async () => {
+        const nameVal = nameIn.value.trim();
+        const urlVal = urlIn.value.trim();
+        if (!nameVal) {
+          if (ctx.toast) ctx.toast("Vui lòng nhập tên nguồn AI.", 4000);
+          return;
+        }
+        if (!urlVal) {
+          if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
+          return;
+        }
+        const body = {
+          type: src.type || "openai_compat",
+          name: nameVal,
+          base_url: urlVal,
+          model: modelIn.value.trim(),
+        };
+        const keyVal = keyField.input.value.trim();
+        if (keyVal) body.api_key = keyVal;
+
+        editSaveBtn.disabled = true;
+        const res = await runWithRequiredConfirm(ctx, "/api/ai/sources/" + encodeURIComponent(src.id), "PUT", body, "Xác nhận lưu " + nameVal);
+        editSaveBtn.disabled = false;
+        if (!res) return;
+        if (res.error) {
+          if (ctx.toast) ctx.toast("Lưu lỗi: " + res.error, 5000);
+          return;
+        }
+        const updated = (res && res.source && typeof res.source === "object" && res.source.id) ? res.source : res;
+        const nextUrl = typeof updated.base_url === "string" ? updated.base_url : urlVal;
+        Object.assign(src, updated, {
+          id: src.id,
+          is_preset: false,
+          _fromServer: true,
+          type: normalizeSourceType(updated.type, "openai_compat"),
+          name: String(updated.name || updated.label || nameVal),
+          base_url: nextUrl,
+          model: typeof updated.model === "string" ? updated.model : body.model,
+          is_lan: typeof updated.is_lan === "boolean" ? updated.is_lan : isLocalOrLanUrl(nextUrl),
+        });
+        keyField.input.value = "";
+        editBox.hidden = true;
+        autoReplyLoaded = false;
+        rebuildSourcesUi();
+        if (ctx.toast) ctx.toast("Đã lưu cấu hình " + src.name);
+        if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
+      });
+
+      editCancelBtn.addEventListener("click", () => {
+        nameIn.value = src.name || "";
+        urlIn.value = src.base_url || "";
+        keyField.input.value = "";
+        modelIn.value = src.model || "";
+        editBox.hidden = true;
+      });
+
+      if (src.has_key) {
+        const clearBtn = h("button", { type: "button", class: "btn sm danger ai-clear-key-btn" }, "Xoá khoá");
+        clearBtn.addEventListener("click", async () => {
+          clearBtn.disabled = true;
+          const res = await runWithRequiredConfirm(
+            ctx,
+            "/api/ai/sources/" + encodeURIComponent(src.id),
+            "PUT",
+            { type: src.type || "openai_compat", name: src.name, clear_key: true },
+            "Xác nhận xoá khoá " + src.name
+          );
+          clearBtn.disabled = false;
+          if (!res) return;
+          if (res.error) {
+            if (ctx.toast) ctx.toast("Xoá khoá lỗi: " + res.error, 5000);
+            return;
+          }
+          src.has_key = false;
+          src.key_hint = "";
+          keyField.input.value = "";
+          keyField.input.placeholder = keyPlaceholderFor(src, def);
+          autoReplyLoaded = false;
+          rebuildSourcesUi();
+          if (ctx.toast) ctx.toast("Đã xoá khoá " + src.name);
+          if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
+        });
+        editActionKids.push(clearBtn);
+      }
+
+      const editBtn = h("button", {
+        type: "button",
+        class: "btn sm ai-edit-btn",
+        onclick: () => {
+          editBox.hidden = !editBox.hidden;
+        },
+      }, "Sửa");
+
+      const cardTestBtn = h("button", {
+        type: "button",
+        class: "btn sm ai-src-test-btn",
+        onclick: async () => {
+          selectedId = src.id;
+          updatePlatformCardsUi();
+          await runProbeTest(src.id, cardTestResultEl);
+        },
+      }, "Kiểm tra kết nối");
+      ctrl.testBtn = cardTestBtn;
+
+      const setDefBtn = h("button", {
+        type: "button",
+        class: "btn sm ai-set-default-btn",
+        disabled: src.id === defaultId,
+        onclick: async () => {
+          setDefBtn.disabled = true;
+          try {
+            const ok = await setDefaultSource(src.id, src.name);
+            if (ok) {
+              selectedId = src.id;
+              updatePlatformCardsUi();
+            }
+          } finally {
+            setDefBtn.disabled = src.id === defaultId;
+          }
+        },
+      }, "Đặt mặc định");
+      ctrl.setDefaultBtn = setDefBtn;
+
+      const delBtn = h("button", {
+        type: "button",
+        class: "btn sm danger ai-delete-src-btn",
+        onclick: async () => {
+          delBtn.disabled = true;
+          try {
+            if (typeof ctx.uiConfirm === "function") {
+              const ok = await ctx.uiConfirm("Xoá nguồn AI \"" + src.name + "\"?");
+              if (!ok) return;
+            }
+            const res = await runWithRequiredConfirm(
+              ctx,
+              "/api/ai/sources/" + encodeURIComponent(src.id),
+              "DELETE",
+              {},
+              "Xác nhận xoá nguồn AI " + src.name
+            );
+            if (!res) return;
+            if (res.error) {
+              if (ctx.toast) ctx.toast("Xoá nguồn lỗi: " + res.error, 5000);
+              return;
+            }
+            const idx = sources.findIndex((item) => item && item.id === src.id);
+            if (idx >= 0) sources.splice(idx, 1);
+            delete byId[src.id];
+            delete loadedModelsById[src.id];
+            delete cardCtrls[src.id];
+            if (res.default_source_id) {
+              defaultId = String(res.default_source_id);
+            } else if (defaultId === src.id) {
+              const fallbackDef = sources.find((item) => item && item._fromServer);
+              defaultId = fallbackDef ? fallbackDef.id : "";
+            }
+            if (selectedId === src.id) {
+              selectedId = (defaultId && byId[defaultId]) ? defaultId : (sources[0] ? sources[0].id : "gemini");
+            }
+            autoReplyLoaded = false;
+            rebuildSourcesUi();
+            if (ctx.toast) ctx.toast("Đã xoá nguồn AI " + src.name);
+            if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
+          } finally {
+            delBtn.disabled = false;
+          }
+        },
+      }, "Xoá");
+
+      const card = makeSection(ctx, "ai-src-" + src.id, src.name,
+        badgesEl,
+        metaEl,
+        h("div", { class: "field-row ai-src-actions" }, editBtn, cardTestBtn, setDefBtn, delBtn),
+        editBox,
+        cardTestResultEl);
+      card.setAttribute("data-source-id", src.id);
+      card.setAttribute("data-custom-source", "true");
+      return card;
+    }
+
+    function rebuildSourcesUi() {
+      platCards = Object.create(null);
+      const ctrlKeys = Object.keys(cardCtrls);
+      for (let i = 0; i < ctrlKeys.length; i++) delete cardCtrls[ctrlKeys[i]];
+
+      const platEls = [];
+      const cardEls = [];
+      for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
+        if (!src || !src.id) continue;
+        platEls.push(buildPlatCard(src));
+        if (src.is_preset === false && !defById[src.id]) {
+          cardEls.push(buildCustomSourceCard(src));
+        } else {
+          const def = defById[src.id];
+          if (def) cardEls.push(buildPresetSourceCard(def, src));
+        }
+      }
+      putNodes(ctx, platGrid, platEls);
+      putNodes(ctx, sourceCardsWrap, cardEls);
+      updatePlatformCardsUi();
+    }
+
+    const newNameIn = h("input", {
+      id: "ai-new-name",
+      type: "text",
+      placeholder: "vd: GLM-5.3 Proxy, Cloudflare Llama…",
+    });
+    const newUrlIn = h("input", {
+      id: "ai-new-url",
+      type: "url",
+      placeholder: "http://c2a:8080/v1",
+    });
+    const newScopePill = h("span", {
+      id: "ai-new-scope-pill",
+      class: "pill ai-scope-pill",
+    }, "Ngoài Internet");
+    const syncNewScopePill = () => {
+      const isLan = isLocalOrLanUrl(newUrlIn.value);
+      newScopePill.textContent = isLan ? "Trong LAN" : "Ngoài Internet";
+      newScopePill.className = "pill ai-scope-pill" + (isLan ? " ok" : "");
+    };
+    newUrlIn.addEventListener("input", syncNewScopePill);
+
+    const newKeyField = createPasswordField(ctx, {
+      id: "ai-new-key",
+      label: "Khoá API",
+      placeholder: "Khoá API (tuỳ chọn nếu máy chủ không yêu cầu)",
+    });
+    const newModelIn = h("input", {
+      id: "ai-new-model",
+      type: "text",
+      placeholder: "vd: glm-5.3",
+    });
+    const newSaveBtn = h("button", { id: "ai-new-save-btn", type: "button", class: "btn primary sm" }, "Lưu nguồn mới");
+    const newCancelBtn = h("button", { id: "ai-new-cancel-btn", type: "button", class: "btn sm" }, "Huỷ");
+
+    const addForm = h("div", { id: "ai-add-source-form", class: "card ai-add-form", hidden: true },
+      h("h3", {}, "Thêm nguồn AI OpenAI tương thích"),
+      h("div", { class: "field" }, h("label", { for: "ai-new-name" }, "Tên nguồn"), newNameIn),
+      h("div", { class: "field" },
+        h("label", { for: "ai-new-url" }, "Base URL"),
+        h("div", { class: "field-row" }, newUrlIn, newScopePill)),
+      h("div", { class: "field" }, h("label", { for: "ai-new-key" }, "API Key"), newKeyField.row),
+      h("div", { class: "field" }, h("label", { for: "ai-new-model" }, "Model mặc định"), newModelIn),
+      h("div", { class: "field-row ai-src-actions" }, newSaveBtn, newCancelBtn));
+
+    const addSourceBtn = h("button", {
+      id: "ai-add-source-btn",
+      type: "button",
+      class: "btn primary sm",
+      onclick: () => {
+        addForm.hidden = !addForm.hidden;
+        if (!addForm.hidden && typeof newNameIn.focus === "function") newNameIn.focus();
+      },
+    }, "+ Thêm nguồn AI");
+
+    newCancelBtn.addEventListener("click", () => {
+      addForm.hidden = true;
     });
 
-    updatePlatformCardsUi();
+    newSaveBtn.addEventListener("click", async () => {
+      const nameVal = newNameIn.value.trim();
+      const urlVal = newUrlIn.value.trim();
+      if (!nameVal) {
+        if (ctx.toast) ctx.toast("Vui lòng nhập tên nguồn AI.", 4000);
+        return;
+      }
+      if (!urlVal) {
+        if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
+        return;
+      }
+      const modelVal = newModelIn.value.trim();
+      const keyVal = newKeyField.input.value.trim();
+      const body = {
+        type: "openai_compat",
+        name: nameVal,
+        base_url: urlVal,
+        model: modelVal,
+      };
+      if (keyVal) body.api_key = keyVal;
+
+      newSaveBtn.disabled = true;
+      const res = await runWithRequiredConfirm(ctx, "/api/ai/sources", "POST", body, "Xác nhận thêm nguồn AI mới");
+      newSaveBtn.disabled = false;
+      if (!res) return;
+      if (res.error) {
+        if (ctx.toast) ctx.toast("Thêm nguồn lỗi: " + res.error, 5000);
+        return;
+      }
+      const item = (res && res.source && typeof res.source === "object" && res.source.id) ? res.source : res;
+      const newId = String((item && item.id) || "");
+      if (!newId) {
+        if (ctx.toast) ctx.toast("Phản hồi máy chủ thiếu ID nguồn AI.", 4500);
+        return;
+      }
+      const resolvedUrl = typeof item.base_url === "string" ? item.base_url : urlVal;
+      const newSrc = Object.assign({}, item, {
+        id: newId,
+        is_preset: false,
+        _fromServer: true,
+        type: normalizeSourceType(item.type, "openai_compat"),
+        name: String(item.name || item.label || nameVal),
+        base_url: resolvedUrl,
+        model: typeof item.model === "string" ? item.model : modelVal,
+        agent_id: typeof item.agent_id === "string" ? item.agent_id : "",
+        has_key: item.has_key !== undefined ? Boolean(item.has_key) : Boolean(keyVal),
+        key_hint: item.key_hint ? String(item.key_hint) : "",
+        state: item.state ? String(item.state) : "ok",
+        is_lan: typeof item.is_lan === "boolean" ? item.is_lan : isLocalOrLanUrl(resolvedUrl),
+      });
+      const existingIdx = sources.findIndex((s) => s && s.id === newSrc.id);
+      if (existingIdx >= 0) sources[existingIdx] = newSrc;
+      else sources.push(newSrc);
+      byId[newSrc.id] = newSrc;
+      selectedId = newSrc.id;
+      if (res.is_default || item.is_default || !defaultId) {
+        defaultId = newSrc.id;
+      }
+      newNameIn.value = "";
+      newUrlIn.value = "";
+      newKeyField.input.value = "";
+      newModelIn.value = "";
+      syncNewScopePill();
+      addForm.hidden = true;
+      autoReplyLoaded = false;
+      rebuildSourcesUi();
+      if (ctx.toast) ctx.toast("Đã thêm nguồn AI " + newSrc.name);
+      if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
+    });
+
+    const srcToolbar = h("div", { class: "ai-src-toolbar" },
+      h("h3", {}, "Danh sách nguồn AI"),
+      addSourceBtn);
+
+    rebuildSourcesUi();
 
     const activeSubTab = (ctx.S && ctx.S.aiSubTab === "autoreply") ? "autoreply" : "sources";
     const sourcesPanel = h("div", { id: "ai-sources-panel", hidden: activeSubTab !== "sources" },
       block1,
-      h("div", { class: "ai-src-list" }, sourceCards));
+      srcToolbar,
+      addForm,
+      sourceCardsWrap);
     const autoReplyPanel = h("div", { id: "ai-autoreply-panel", hidden: activeSubTab !== "autoreply" });
 
     let tabSourcesBtn = null;
     let tabAutoReplyBtn = null;
-    let autoReplyLoaded = false;
 
     async function activateSubTab(nextTab) {
       const tab = nextTab === "autoreply" ? "autoreply" : "sources";
@@ -1122,7 +1631,7 @@
     return h("div", { id: "set-ai", class: "ai-settings" },
       h("div", { class: "ai-settings-hdr" },
         h("h2", {}, "AI & API Keys"),
-        h("p", { class: "inote" }, "Cấu hình khoá kết nối Gemini, OpenAI, Máy chủ riêng, Ollama và Home Assistant.")),
+        h("p", { class: "inote" }, "Cấu hình khoá kết nối Gemini, OpenAI, Máy chủ riêng, Ollama, Home Assistant và thêm các nguồn OpenAI tương thích tuỳ biến.")),
       subTabBar,
       autoReplyPanel,
       sourcesPanel);

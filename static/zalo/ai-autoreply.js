@@ -1569,7 +1569,8 @@
     const h = ctx.h;
     const o = (opts && typeof opts === "object") ? opts : {};
     const targetEl = o.targetEl;
-    const sources = Array.isArray(o.sources) ? o.sources : [];
+    const hasProvidedSources = Array.isArray(o.sources);
+    let sources = hasProvidedSources ? o.sources : [];
     const runConfirm = typeof o.runWithRequiredConfirm === "function"
       ? o.runWithRequiredConfirm
       : ((path, method, body) => {
@@ -1650,14 +1651,33 @@
         .catch((err) => ({
           error: String((err && err.message) || err || "Không tải được nhật ký"),
         }));
+      const shouldFetchSources = !hasProvidedSources && (o.sources === undefined || o.sources === null);
+      const sourcesPromise = shouldFetchSources
+        ? Promise.resolve()
+            .then(() => ctx.api("/api/ai/sources"))
+            .catch(() => null)
+        : Promise.resolve(null);
       const results = await Promise.all([
         ctx.api("/api/ai/autoreply"),
         ctx.api("/api/ai/kb/categories"),
         logPromise,
+        sourcesPromise,
       ]);
       const arRes = results[0];
       const catRes = results[1];
       const logRes = results[2];
+      const srcRes = results[3];
+      if (shouldFetchSources && srcRes) {
+        if (Array.isArray(srcRes)) {
+          sources = srcRes;
+        } else if (Array.isArray(srcRes.sources)) {
+          sources = srcRes.sources;
+        } else if (Array.isArray(srcRes.items)) {
+          sources = srcRes.items;
+        } else {
+          sources = [];
+        }
+      }
 
       if (!arRes || arRes.error) {
         throw new Error(String((arRes && arRes.error) || "Không tải được cấu hình tự trả lời"));
@@ -1749,10 +1769,11 @@
         const s = sources[i];
         if (!s || !s.id || seen[s.id]) continue;
         seen[s.id] = true;
-        optEls.push(h("option", { value: s.id, selected: s.id === selectedSourceId }, s.name || s.id));
+        const label = String(s.name || s.label || s.id);
+        optEls.push(h("option", { value: s.id, selected: s.id === selectedSourceId }, label));
       }
       if (selectedSourceId && !seen[selectedSourceId]) {
-        optEls.push(h("option", { value: selectedSourceId, selected: true }, selectedSourceId));
+        optEls.push(h("option", { value: selectedSourceId, selected: true }, selectedSourceId + " (không tồn tại)"));
       }
       const sel = h("select", { "data-ar-field": "ai_source_id", "aria-label": "Nguồn AI" }, optEls);
       sel.value = selectedSourceId || "";
@@ -3047,6 +3068,11 @@
       testOutEl);
 
     // ---- Section 5: Nhật ký tự gửi ----
+    const sourceNameById = Object.create(null);
+    for (let i = 0; i < sources.length; i++) {
+      const s = sources[i];
+      if (s && s.id) sourceNameById[s.id] = String(s.name || s.label || s.id);
+    }
     const logsRefreshBtn = h("button", { id: "ai-ar-logs-refresh", type: "button", class: "btn sm" }, "Làm mới");
     const logsClearBtn = h("button", { id: "ai-ar-logs-clear", type: "button", class: "btn sm danger" }, "Xoá nhật ký");
     const logsListEl = h("div", { id: "ai-ar-logs-list", class: "ai-log-list" });
@@ -3063,7 +3089,8 @@
       const rows = state.logs.map((entry) => {
         const outInfo = formatLogOutcome(entry.outcome || entry.status);
         const targetText = entry.target_label || entry.thread_name || entry.sender_name || entry.thread_id || entry.sender_id || "—";
-        const aiText = entry.ai_source_name || entry.ai_source_id || entry.source_id || "mặc định";
+        const rawAiId = entry.ai_source_id || entry.source_id || "";
+        const aiText = entry.ai_source_name || (rawAiId && sourceNameById[rawAiId]) || rawAiId || "mặc định";
         const catText = entry.routed_category_label || entry.category_label || entry.routed_category_id || entry.category_id || "—";
         const grounded = Boolean(entry.grounded);
         const isToolsEntry = Boolean(entry.dung_cong_cu);
