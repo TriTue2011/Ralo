@@ -1317,7 +1317,7 @@ impl Worker {
             let _=self.events.send(MediaEvent::VideoFfmpegMissing);
         }
         if self.shared.pictures.need_key.swap(false,Ordering::AcqRel){self.video.need_key=true;}
-        let target = if let (Some(peer), Some(i)) = self
+        let target = if let Some((peer, i)) = self
             .video_peer
             .zip(self.video_relay)
             .filter(|&(_, i)| {
