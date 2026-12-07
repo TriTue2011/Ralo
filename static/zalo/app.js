@@ -587,7 +587,7 @@ document.addEventListener("click", (e) => { if (popEl && !popEl.contains(e.targe
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePop(); });
 
 // ---- điều hướng ---------------------------------------------------------------------
-const WIDE = new Set(["feed", "watch", "services", "settings", "cloud", "notifications"]);
+const WIDE = new Set(["feed", "services", "settings", "cloud", "notifications"]);
 const LIST_TABS = new Set(["chats", "contacts", "calls"]);
 function syncRailButtons(tab) {
   const btns = [...document.querySelectorAll(".rail-btn[data-tab]")];
@@ -927,8 +927,6 @@ function renderList() {
 function renderBadges() {
   const total = unreadTotal(), dot = $("dot-chats");
   dot.hidden = total <= 0; dot.textContent = total > 99 ? "99+" : String(total);
-  const st = strangerList().reduce((n, c) => n + (c.unread || 0), 0), w = $("dot-watch");
-  w.hidden = st <= 0; w.textContent = st > 99 ? "99+" : String(st);
   document.title = (total > 0 ? "(" + total + ") " : "") + "Ralo";
   // P3-5: app macOS — đẩy số chưa đọc lên badge Dock (chỉ gửi khi số đổi).
   // typeof-guard: một số test eval renderBadges tách rời khỏi app.js.
@@ -12231,6 +12229,9 @@ async function renderSettings(focusId) {
     // Điện thoại: #me-btn bị ẩn (thanh tab dưới không đủ chỗ) ⇒ dòng đầu danh sách Cài đặt mở CÙNG menu ảnh đại diện (avatarMenu).
     phone ? h("div", { class: "setgrp" }, h("button", { class: "setitem set-me", id: "set-me", type: "button", "aria-haspopup": "menu", "data-pop": "1", onclick: (e) => avatarMenu(e.currentTarget) }, avatar(S.me), h("span", {}, (S.me && S.me.name || "Tôi") + " · Tài khoản đang dùng"), svg("chev"))) : null,
     SET_GROUPS.map(([title, items]) => h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, title), items.map(item))),
+    h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, "Tiện ích"),
+      h("button", { class: "setitem", type: "button", onclick: () => setTab("services") }, svg("grid"), h("span", {}, "Dịch vụ"), svg("chev")),
+      h("button", { class: "setitem", type: "button", onclick: () => setTab("cloud") }, svg("cloud_folder"), h("span", {}, "Cloud của tôi"), svg("chev"))),
     h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, "Khác"),
       h("button", { class: "setitem", type: "button", onclick: () => toast("Hiện chỉ có Tiếng Việt.") }, svg("globe"), h("span", {}, "Ngôn ngữ: Tiếng Việt"), svg("chev")),
       h("button", { class: "setitem", type: "button", onclick: () => window.open("https://github.com/TriTue2011/Raling/issues", "_blank", "noopener") }, svg("help"), h("span", {}, "Hỗ trợ"), svg("chev"))));

@@ -190,8 +190,6 @@ function createRailAppVm(customSrc) {
     { tab: "chats", icon: "chat" },
     { tab: "contacts", icon: "contact" },
     { tab: "calls", icon: "phone" },
-    { tab: "watch", icon: "eye" },
-    { tab: "services", icon: "grid" },
     { id: "btn-cog", icon: "cog" },
   ];
   const initialIcons = [];
@@ -303,13 +301,11 @@ test("HTML: index.html, login.html, app.html dùng img ralo-192.png (không còn
   const digest = crypto.createHash("sha256").update(loginScript, "utf8").digest("base64");
   assert.ok(webuiRs.includes(`'sha256-${digest}'`), `hash script login.html (${digest}) phải khớp CSP trong src/rest/webui.rs`);
 
-  // Thanh bên index.html đủ 6 mục với .rail-ico + .rail-lbl
+  // Thanh bên index.html: các mục cốt lõi với .rail-ico + .rail-lbl (Theo dõi đã bỏ; Dịch vụ/Cloud đưa vào Cài đặt)
   for (const [icon, label] of [
     ["chat", "Tin nhắn"],
     ["contact", "Danh bạ"],
     ["phone", "Cuộc gọi"],
-    ["eye", "Theo dõi"],
-    ["grid", "Dịch vụ"],
     ["cog", "Cài đặt"],
   ]) {
     assert.ok(
@@ -346,7 +342,7 @@ test("RUST & PNG: webui.rs nhúng đủ /ui/img/ralo-*.png Public, /favicon.ico 
 
 test("RAIL JS: 6 icon hai tông + biến thể tô đầy, setTab() bật tô đầy cho mục đang chọn (+ đột biến)", () => {
   const { hooks, railButtons, cogBtn } = createRailAppVm();
-  const baseIcons = ["chat", "contact", "phone", "eye", "grid", "cog"];
+  const baseIcons = ["chat", "contact", "phone", "cog"];
   for (const name of baseIcons) {
     assert.ok(hooks.ICONS[name].includes('class="duo"'), `ICONS.${name} thiếu lớp hai tông .duo`);
     assert.ok(hooks.ICONS[name + "_fill"], `ICONS thiếu biến thể tô đầy ${name}_fill`);
@@ -365,8 +361,6 @@ test("RAIL JS: 6 icon hai tông + biến thể tô đầy, setTab() bật tô đ
   for (const [tab, icon] of [
     ["contacts", "contact"],
     ["calls", "phone"],
-    ["watch", "eye"],
-    ["services", "grid"],
     ["settings", "cog"],
     ["chats", "chat"],
   ]) {
@@ -382,8 +376,6 @@ test("RAIL JS: 6 icon hai tông + biến thể tô đầy, setTab() bật tô đ
       ["chats", "chat"],
       ["contacts", "contact"],
       ["calls", "phone"],
-      ["watch", "eye"],
-      ["services", "grid"],
       ["settings", "cog"],
     ]) {
       if (otherTab === tab) continue;

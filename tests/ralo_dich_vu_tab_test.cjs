@@ -572,11 +572,12 @@ function createServicesAppVm(catalogProvider, options = {}) {
   };
 }
 
-test("1. HTML: index.html bỏ số cứng 96 ở nút rail Dịch vụ & tiêu đề tab Dịch vụ", () => {
+test("1. HTML: Dịch vụ KHÔNG còn nút rail (đã đưa vào Cài đặt), vẫn còn pane + tiêu đề", () => {
   assert.equal(indexHtml.includes("Dịch vụ (96)"), false, "index.html không được còn 'Dịch vụ (96)'");
   assert.equal(indexHtml.includes("96 dịch vụ"), false, "index.html không được còn '96 dịch vụ'");
-  assert.match(indexHtml, /data-tab="services"[^>]*aria-label="Dịch vụ"[^>]*title="Dịch vụ"/);
+  assert.equal(/data-tab="services"/.test(indexHtml), false, "Dịch vụ không còn nút rail");
   assert.match(indexHtml, /<div class="head-name" id="svc-title">Dịch vụ Ralo<\/div>/);
+  assert.match(appJs, /onclick: \(\) => setTab\("services"\)/);   // vào Dịch vụ từ menu Cài đặt
 });
 
 test("2. JSON: svc_kiem_chung.json đủ 328 khoá khớp svc_actions.txt và svc_catalog.json, đúng số lượng 8 nhóm trạng thái & 3 manual", () => {
@@ -704,8 +705,6 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
   assert.equal(hooks.S.svcShowDead, false);
 
   // Mặc định ẩn 6 zalo_404_bo + 198 nâng cao (doanh_nghiep / có tác dụng) -> 124 dịch vụ thường
-  assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (322)");
-  assert.equal(svcRailBtn.getAttribute("title"), "322 / 328 dịch vụ");
   assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (322/328)");
 
   const subText = byId.get("svc-sub").textContent;
@@ -780,7 +779,6 @@ test("4. APP JS VM: Phân nhóm mục đích (0 ungrouped), ẩn mặc định 6
   await flush();
 
   assert.equal(hooks.S.svcShowDead, true);
-  assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (328)");
   assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (328)");
 
   const cardsAll = svcPage.querySelectorAll(".svc");
@@ -1407,5 +1405,5 @@ test("10. APP JS VM: Chế độ Nâng cao (#svc-advanced) ẩn mặc định 19
   advChk.dispatchEvent({ type: "change" });
   await flush();
   assert.equal(cardsOf().length, 328);
-  assert.equal(svcRailBtn.getAttribute("aria-label"), "Dịch vụ (328)");
+  assert.equal(byId.get("svc-title").textContent, "Dịch vụ Ralo (328)");
 });

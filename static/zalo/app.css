@@ -1273,8 +1273,9 @@ html[data-bp="phone"] .resz { display: none; }
 .wp-actions { display: flex; gap: .5rem; justify-content: flex-end; flex-wrap: wrap; }
 
 .wp-night { position: absolute; z-index: 2; top: .4rem; right: .4rem; border: 0; border-radius: 99px; width: 2rem; height: 2rem; background: rgba(255,255,255,.75); font-size: 1rem; }
-.wp-preview[data-night="1"] .wp-dim::after, :root[data-theme="dark"] .wp-wrap .wp-dim::after, :root[data-theme="midnight"] .wp-wrap .wp-dim::after, :root[data-theme="forest"] .wp-wrap .wp-dim::after, :root[data-theme="amoled"] .wp-wrap .wp-dim::after, :root[data-theme="workspace"] .wp-wrap .wp-dim::after { content: ""; position: absolute; inset: 0; background: rgba(0,0,0,.3); }
-@media (prefers-color-scheme: dark) { :root[data-theme="auto"] .wp-wrap .wp-dim::after { content: ""; position: absolute; inset: 0; background: rgba(0,0,0,.3); } }
+/* Lớp phủ tối 30% chỉ áp khi THẬT SỰ có hình nền ([data-wp="on"]); không hình nền thì nền chat = --bg (khớp theme/Cài đặt), không bị tối thêm. */
+.wp-preview[data-night="1"] .wp-dim::after, :root[data-theme="dark"] .wp-wrap[data-wp="on"] .wp-dim::after, :root[data-theme="midnight"] .wp-wrap[data-wp="on"] .wp-dim::after, :root[data-theme="forest"] .wp-wrap[data-wp="on"] .wp-dim::after, :root[data-theme="amoled"] .wp-wrap[data-wp="on"] .wp-dim::after, :root[data-theme="workspace"] .wp-wrap[data-wp="on"] .wp-dim::after { content: ""; position: absolute; inset: 0; background: rgba(0,0,0,.3); }
+@media (prefers-color-scheme: dark) { :root[data-theme="auto"] .wp-wrap[data-wp="on"] .wp-dim::after { content: ""; position: absolute; inset: 0; background: rgba(0,0,0,.3); } }
 .wp-preview[data-night="1"] .wp-sample.in { background: #1c2532; color: #e8edf5; border-color: #243040; } .wp-preview[data-night="1"] .wp-sample.out { background: linear-gradient(rgba(var(--accent-rgb), .32), rgba(var(--accent-rgb), .32)), #131a23; color: #f2f7ff; }
 .wp-pr { aspect-ratio: 3 / 4; height: auto; } .wp-pr.cam { background: var(--accent); color: var(--accent-ink); align-items: center; justify-content: center; }
 .wp-pr.none { background: var(--surface-2); color: var(--muted); align-items: center; justify-content: center; border-style: dashed; }

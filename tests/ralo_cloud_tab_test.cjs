@@ -440,12 +440,13 @@ const USAGE_OK = { ok: true, data: { used: 1073741824, total: 5368709120 } };
 const INFO_OK = { ok: true, data: { goi: "Cloud Miễn phí", han_muc: "5 GB" } };
 const SETTINGS_OK = { ok: true, data: { gioi_han_tep: "100 MB", dong_bo_anh: "bật" } };
 
-test("1. HTML: index.html có nút rail Cloud + pane #pane-cloud (#cloud-sub, #cloud-page)", () => {
-  assert.match(indexHtml, /data-tab="cloud"[^>]*aria-label="Cloud của tôi"[^>]*title="Cloud của tôi"/);
+test("1. HTML: Cloud KHÔNG còn nút rail (đã đưa vào Cài đặt), vẫn còn pane #pane-cloud", () => {
+  assert.equal(/data-tab="cloud"/.test(indexHtml), false, "Cloud không còn nút rail");
   assert.match(indexHtml, /<div class="pane" id="pane-cloud">/);
   assert.match(indexHtml, /<div class="head-name">Cloud của tôi<\/div>/);
   assert.match(indexHtml, /id="cloud-sub"/);
   assert.match(indexHtml, /id="cloud-page"/);
+  assert.match(appJs, /onclick: \(\) => setTab\("cloud"\)/);   // vào Cloud từ menu Cài đặt
 });
 
 test("2. app.js: 'cloud' trong WIDE, setTab('cloud') gọi renderCloud(), hook xuất renderCloud + helper", async () => {
