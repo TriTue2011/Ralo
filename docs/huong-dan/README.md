@@ -1,0 +1,10 @@
+# Hướng dẫn Ralo
+
+Hướng dẫn chi tiết từng tính năng. Mỗi tính năng một tệp riêng.
+
+| Tính năng | Tệp | Tóm tắt |
+|---|---|---|
+| Cloudflare Tunnel | [tunnel-cloudflare.md](tunnel-cloudflare.md) | Đưa Ralo ra internet qua tên miền, miễn phí, không mở cổng; có cả bản tích hợp trong Ralo và add-on. |
+
+> Các tính năng đang làm sẽ bổ sung tệp hướng dẫn tại đây: tự-trả-lời AI qua MCP,
+> tên miền công khai, Turnstile, nguồn AI (Workers AI/ai-proxy), MCP server…
