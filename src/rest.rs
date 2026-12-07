@@ -215,6 +215,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/ai/autoreply", get(ai_autoreply_api::get_config).put(ai_autoreply_api::put_config))
         .route("/api/ai/autoreply/logs", get(ai_autoreply_api::list_logs).delete(ai_autoreply_api::clear_logs))
         .route("/api/ai/autoreply/test", post(ai_autoreply_api::test_autoreply))
+        .route("/api/ai/autoreply/mcp/test", post(ai_autoreply_api::test_mcp_server))
         .route("/api/ai/kb/categories", get(ai_autoreply_api::list_categories).post(ai_autoreply_api::create_category))
         .route("/api/ai/kb/categories/{id}", axum::routing::put(ai_autoreply_api::update_category).delete(ai_autoreply_api::delete_category))
         .route("/api/ai/kb/categories/{id}/docs", get(ai_autoreply_api::list_docs).post(ai_autoreply_api::upload_doc))

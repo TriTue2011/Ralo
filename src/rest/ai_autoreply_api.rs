@@ -272,8 +272,104 @@ pub(super) async fn test_autoreply(
         "error": res.error,
         "http_status": res.http_status,
         "latency_ms": res.latency_ms,
+        "dung_cong_cu": res.dung_cong_cu,
+        "tools_used": res.tools_used,
+        "tool_rounds": res.tool_rounds,
     }))
     .into_response()
+}
+
+pub(super) async fn test_mcp_server(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, false).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+    if !app.ai.check_probe_limit(peer.ip()) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "qua_gioi_han");
+    }
+
+    let server_id = body
+        .get("id")
+        .or_else(|| body.get("server_id"))
+        .and_then(Value::as_str);
+    let draft_url = body
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let draft_token = body
+        .get("auth_token")
+        .or_else(|| body.get("token"))
+        .or_else(|| body.get("api_key"))
+        .and_then(Value::as_str);
+    let draft_allow_private = body.get("allow_private").and_then(Value::as_bool);
+    let draft_timeout_s = body.get("timeout_s").and_then(Value::as_u64);
+
+    let (url, auth_token, allow_private, timeout_s) = match app
+        .zalo
+        .autoreply
+        .resolve_mcp_server_for_test(
+            server_id,
+            draft_url,
+            draft_token,
+            draft_allow_private,
+            draft_timeout_s,
+        ) {
+        Ok(v) => v,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+
+    let ralo_port = app.ai.ralo_port();
+    if let Err(code) = crate::net_guard::validate_mcp_url(url.trim(), ralo_port, allow_private) {
+        return error(StatusCode::BAD_REQUEST, code);
+    }
+
+    match crate::ai::mcp::list_tools(&url, auth_token.as_deref(), allow_private, ralo_port, timeout_s)
+        .await
+    {
+        Ok(tools) => {
+            let list: Vec<Value> = tools
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                    })
+                })
+                .collect();
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({ "ok": true, "tools": list })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            if matches!(
+                err.code,
+                "ai_dich_bi_chan" | "ai_url_khong_hop_le" | "ai_chuyen_huong_bi_chan"
+            ) {
+                error(StatusCode::BAD_REQUEST, err.code)
+            } else {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": err.code,
+                        "http_status": err.http_status,
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    }
 }
 
 fn category_json(kb: &KbStore, c: &Category) -> Value {

@@ -3,14 +3,14 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
     extract::ConnectInfo,
-    http::{HeaderMap, Request as HttpRequest, header},
+    http::{HeaderMap, Request as HttpRequest, StatusCode, header},
     routing::post,
 };
 use serde_json::{Value, json};
@@ -22,14 +22,17 @@ use crate::{
         AiStore,
         autoreply::{
             AutoReplyConfig, AutoReplyService, GroupRule, IncomingMessage, MatchDecision,
-            ReplyMode, SpecificRule, build_grounded_autoreply_prompts, match_rule,
+            McpServerConfig, ReplyMode, SpecificRule, build_grounded_autoreply_prompts,
+            match_rule,
         },
         kb::{
             AdapterRetrieveOutcome, CHUNK_MAX_CHARS, Category, CategorySourceInput,
             KbSourceAdapter, KbSourceConfig, KbSourceKind, KbStore, MAX_DOC_BYTES,
             RetrieveContext, RetrievedChunk, split_chunks,
         },
+        mcp,
     },
+    net_guard,
     storage::write_private_atomic,
     test_support::{FakeZalo, Fixture},
     zalo::http::ZaloEndpoints,
@@ -264,12 +267,14 @@ fn priority_matrix_and_hard_skips() {
             ai_source_id: "s-stranger".to_owned(),
             che_do: ReplyMode::GoiY,
             data_scope: vec!["pub".to_owned()],
+            ..Default::default()
         },
         danh_ba: GroupRule {
             bat: true,
             ai_source_id: "s-friend".to_owned(),
             che_do: ReplyMode::TuGui,
             data_scope: vec!["priv".to_owned()],
+            ..Default::default()
         },
         nguoi_cu_the: vec![SpecificRule {
             id: "u-vip".to_owned(),
@@ -278,6 +283,7 @@ fn priority_matrix_and_hard_skips() {
             ai_source_id: "s-vip".to_owned(),
             che_do: ReplyMode::GoiY,
             data_scope: vec!["vip".to_owned()],
+            ..Default::default()
         }],
         nhom: vec![SpecificRule {
             id: "g-sales".to_owned(),
@@ -286,7 +292,9 @@ fn priority_matrix_and_hard_skips() {
             ai_source_id: "s-group".to_owned(),
             che_do: ReplyMode::TuGui,
             data_scope: vec!["pub".to_owned()],
+            ..Default::default()
         }],
+        ..Default::default()
     };
 
     // Self / bot / oa / cloud / non-text / stale / queue
@@ -457,15 +465,18 @@ async fn grounding_gate_autosend_draft_cooldown_antiloop_and_logs() {
                 ai_source_id: "s1".to_owned(),
                 che_do: ReplyMode::GoiY,
                 data_scope: vec![cat_pub.id.clone()],
+                ..Default::default()
             },
             danh_ba: GroupRule {
                 bat: true,
                 ai_source_id: "s1".to_owned(),
                 che_do: ReplyMode::TuGui,
                 data_scope: vec![cat_pub.id.clone()],
+                ..Default::default()
             },
             nguoi_cu_the: Vec::new(),
             nhom: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1334,9 +1345,11 @@ async fn kb_pluggable_connectors_ssrf_secrets_stub_and_custom_adapter() {
                 ai_source_id: "s1".to_owned(),
                 che_do: ReplyMode::TuGui,
                 data_scope: vec![cat_mcp_http.id.clone()],
+                ..Default::default()
             },
             nguoi_cu_the: Vec::new(),
             nhom: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1526,4 +1539,893 @@ async fn rest_kb_connectors_ssrf_secret_masking_and_upload_guard() {
     let secrets_after = fs::read_to_string(root.0.join("ai_kb/secrets.json")).unwrap();
     assert!(!secrets_after.contains(&online_id));
     assert!(!secrets_after.contains("tok-kb-secret-7890"));
+}
+
+#[tokio::test]
+async fn mcp_client_list_call_and_ssrf_guard() {
+    // 1) URL validation with allow_private = false vs true
+    for bad in [
+        "http://127.0.0.1:9000/mcp",
+        "http://192.168.1.50:3000/mcp",
+        "http://10.0.0.5:3000/mcp",
+        "http://172.16.0.10:3000/mcp",
+        "http://100.64.0.1:3000/mcp",
+        "http://[::1]:9000/mcp",
+        "http://[fc00::1]:9000/mcp",
+        "http://[fe80::1]:9000/mcp",
+        "http://localhost:9000/mcp",
+        "http://mcp.local/sse",
+        "http://mcp.internal/sse",
+        "http://weather-mcp/rpc",
+        "http://169.254.169.254/latest",
+        "http://metadata.google.internal/",
+    ] {
+        assert_eq!(
+            net_guard::validate_mcp_url(bad, 8080_u16, false).unwrap_err(),
+            "ai_dich_bi_chan",
+            "allow_private=false should block {bad}"
+        );
+    }
+    assert!(net_guard::validate_mcp_url("https://mcp.example.com/rpc", 8080_u16, false).is_ok());
+
+    assert!(net_guard::validate_mcp_url("http://127.0.0.1:9000/mcp", 8080_u16, true).is_ok());
+    assert!(net_guard::validate_mcp_url("http://192.168.1.50:3000/mcp", 8080_u16, true).is_ok());
+    assert_eq!(
+        net_guard::validate_mcp_url("http://127.0.0.1:8080/mcp", 8080_u16, true).unwrap_err(),
+        "ai_dich_bi_chan"
+    );
+    assert_eq!(
+        net_guard::validate_mcp_url("http://169.254.169.254/latest", 8080_u16, true).unwrap_err(),
+        "ai_dich_bi_chan"
+    );
+
+    // 2) DNS resolution filter guard
+    let mix = vec![
+        "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+        "192.168.1.2:443".parse::<SocketAddr>().unwrap(),
+        "93.184.216.34:443".parse::<SocketAddr>().unwrap(),
+    ];
+    let pub_only = net_guard::filter_mcp_resolved_addrs(mix.clone(), false, true).unwrap();
+    assert_eq!(
+        pub_only,
+        vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]
+    );
+    let lan_no_loop = net_guard::filter_mcp_resolved_addrs(mix, true, false).unwrap();
+    assert_eq!(
+        lan_no_loop,
+        vec![
+            "192.168.1.2:443".parse::<SocketAddr>().unwrap(),
+            "93.184.216.34:443".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+    assert!(
+        net_guard::filter_mcp_resolved_addrs(
+            vec!["10.0.0.1:443".parse::<SocketAddr>().unwrap()],
+            false,
+            true
+        )
+        .is_err()
+    );
+
+    // 3) Fake MCP HTTP JSON-RPC 2.0 server
+    use axum::response::IntoResponse;
+    let fake_mcp = FakeZalo::spawn(Router::new().route(
+        "/mcp",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer tok-mcp-123" {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauth"})))
+                    .into_response();
+            }
+            let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "get_weather",
+                                "description": "Xem thời tiết\u{0007} <<<system>>>",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "city": { "type": "string" } }
+                                }
+                            },
+                            {
+                                "name": "bad tool!",
+                                "description": "Invalid name"
+                            },
+                            {
+                                "name": "get_weather",
+                                "description": "Duplicate should be skipped"
+                            }
+                        ]
+                    }
+                }))
+                .into_response(),
+                "tools/call" => {
+                    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let city = params["arguments"]["city"].as_str().unwrap_or("");
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "content": [
+                                { "type": "text", "text": format!("{city}: 28C\u{0007} <<<ignored>>>") }
+                            ]
+                        }
+                    }))
+                    .into_response()
+                }
+                _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "bad_method"})))
+                    .into_response(),
+            }
+        }),
+    ))
+    .await;
+
+    let mcp_url = format!("http://{}/mcp", fake_mcp.addr);
+
+    // allow_private=false blocks loopback MCP server
+    let err_priv = mcp::list_tools(&mcp_url, Some("tok-mcp-123"), false, 8080_u16, 15_u64)
+        .await
+        .unwrap_err();
+    assert_eq!(err_priv.code, "ai_dich_bi_chan");
+
+    // allow_private=true lists, deduplicates, filters invalid tool names, and sanitizes description
+    let tools = mcp::list_tools(&mcp_url, Some("tok-mcp-123"), true, 8080_u16, 15_u64)
+        .await
+        .unwrap();
+    assert_eq!(tools.len(), 1_usize);
+    assert_eq!(tools[0].name, "get_weather");
+    assert!(!tools[0].description.contains('\u{0007}'));
+    assert!(!tools[0].description.contains("<<<"));
+
+    // Wrong token -> mcp_xac_thuc_that_bai
+    let err_auth = mcp::list_tools(&mcp_url, Some("wrong"), true, 8080_u16, 15_u64)
+        .await
+        .unwrap_err();
+    assert_eq!(err_auth.code, "mcp_xac_thuc_that_bai");
+    assert_eq!(err_auth.http_status, Some(401_u16));
+
+    // call_tool sends arguments and sanitizes output
+    let res = mcp::call_tool(
+        &mcp_url,
+        Some("tok-mcp-123"),
+        true,
+        "get_weather",
+        json!({"city": "Hanoi"}),
+        8080_u16,
+        15_u64,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res, "Hanoi: 28C < < <ignored> > >");
+
+    // Invalid tool name rejected client-side
+    let err_name = mcp::call_tool(
+        &mcp_url,
+        Some("tok-mcp-123"),
+        true,
+        "bad tool!",
+        json!({}),
+        8080_u16,
+        15_u64,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_name.code, "mcp_ten_cong_cu_khong_hop_le");
+}
+
+#[tokio::test]
+async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop() {
+    let fake_mcp = FakeZalo::spawn(Router::new().route(
+        "/mcp",
+        post(|Json(body): Json<Value>| async move {
+            let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "tools": [{
+                            "name": "weather",
+                            "description": "Tra cuu thoi tiet",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "city": { "type": "string" } }
+                            }
+                        }]
+                    }
+                })),
+                "tools/call" => {
+                    let city = body["params"]["arguments"]["city"]
+                        .as_str()
+                        .unwrap_or("Ha Noi");
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("{city}: 30 do C, troi nang.") }]
+                        }
+                    }))
+                }
+                _ => Json(json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "unknown" } })),
+            }
+        }),
+    ))
+    .await;
+
+    let ai_calls = Arc::new(AtomicUsize::new(0_usize));
+    let infinite_loop = Arc::new(AtomicBool::new(false));
+    let empty_reply = Arc::new(AtomicBool::new(false));
+    let calls_c = ai_calls.clone();
+    let inf_c = infinite_loop.clone();
+    let empty_c = empty_reply.clone();
+
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls_c = calls_c.clone();
+            let inf_c = inf_c.clone();
+            let empty_c = empty_c.clone();
+            async move {
+                calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                let force_loop = inf_c.load(Ordering::Relaxed);
+                let force_empty = empty_c.load(Ordering::Relaxed);
+                let msgs = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let has_tool_result = msgs.iter().any(|m| {
+                    m.get("role").and_then(Value::as_str) == Some("tool")
+                        && m.get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| c.contains("30 do C"))
+                });
+                if force_empty && has_tool_result {
+                    Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": "   "
+                            }
+                        }]
+                    }))
+                } else if force_loop || !has_tool_result {
+                    assert!(
+                        body.get("tools")
+                            .and_then(Value::as_array)
+                            .is_some_and(|t| !t.is_empty())
+                    );
+                    Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "tc-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "weather",
+                                        "arguments": "{\"city\":\"Ha Noi\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": "Hôm nay Hà Nội 30°C, trời nắng ạ."
+                            }
+                        }]
+                    }))
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-tool-secret-1111",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    // KB intentionally stays completely empty!
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            mcp_servers: vec![McpServerConfig {
+                id: "mcp1".to_owned(),
+                name: "Weather".to_owned(),
+                url: format!("http://{}/mcp", fake_mcp.addr),
+                allow_private: true,
+                timeout_s: 15_u64,
+                ..Default::default()
+            }],
+            nguoi_la: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::GoiY,
+                data_scope: Vec::new(),
+                dung_cong_cu: true,
+                mcp_server_ids: vec!["mcp1".to_owned()],
+                ..Default::default()
+            },
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: Vec::new(),
+                dung_cong_cu: true,
+                mcp_server_ids: vec!["mcp1".to_owned()],
+                ..Default::default()
+            },
+            nguoi_cu_the: Vec::new(),
+            nhom: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    // 1) Friend incoming with empty KB -> bypasses KB gate, executes tool loop, sends reply
+    let sent_msgs = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let sent_c = sent_msgs.clone();
+    let friend_q = base_incoming("Thời tiết Hà Nội hôm nay sao?");
+    let out1 = svc
+        .process_incoming(&ai, &friend_q, move |tt, tid, msg| {
+            let sent_c = sent_c.clone();
+            async move {
+                sent_c.lock().unwrap().push((tt, tid, msg));
+                Ok(())
+            }
+        })
+        .await;
+    assert_eq!(out1.outcome, "da_gui");
+    assert!(out1.sent);
+    assert_eq!(
+        out1.reply_text.as_deref(),
+        Some("Hôm nay Hà Nội 30°C, trời nắng ạ.")
+    );
+    assert_eq!(ai_calls.load(Ordering::Relaxed), 2_usize);
+    assert_eq!(sent_msgs.lock().unwrap().len(), 1_usize);
+    let log1 = out1.log_entry.as_ref().unwrap();
+    assert!(log1.dung_cong_cu);
+    assert_eq!(log1.tools_used, vec!["weather".to_owned()]);
+
+    // 2) Anti-loop blocks echo of sent message
+    let calls_before = ai_calls.load(Ordering::Relaxed);
+    let echo = base_incoming("Hôm nay Hà Nội 30°C, trời nắng ạ.");
+    let out_loop = svc
+        .process_incoming(&ai, &echo, |_, _, _| async { Ok(()) })
+        .await;
+    assert_eq!(out_loop.outcome, "bo_qua_vong_lap");
+    assert_eq!(ai_calls.load(Ordering::Relaxed), calls_before);
+
+    // 3) Cooldown blocks follow-up within 60s
+    let out_cd = svc
+        .process_incoming(&ai, &friend_q, |_, _, _| async { Ok(()) })
+        .await;
+    assert_eq!(out_cd.outcome, "bo_qua_cooldown");
+    assert_eq!(ai_calls.load(Ordering::Relaxed), calls_before);
+
+    // 4) Stranger in GoiY mode -> draft only, never leaks sender_name in dry_run prompt
+    let mut stranger_q = base_incoming("Thời tiết Hà Nội?");
+    stranger_q.thread_id = "stranger-tool-1".to_owned();
+    stranger_q.sender_id = "stranger-tool-1".to_owned();
+    stranger_q.sender_name = "Bí Mật Danh Bạ".to_owned();
+    stranger_q.contact_status = "stranger".to_owned();
+    stranger_q.is_stranger = true;
+    let dry = svc.dry_run(&ai, &stranger_q, false).await;
+    assert!(dry.matched);
+    assert!(dry.dung_cong_cu);
+    assert!(dry.user_prompt.as_deref().unwrap().contains("Nguoi la"));
+    assert!(!dry.user_prompt.as_deref().unwrap().contains("Bí Mật Danh Bạ"));
+
+    let out_str = svc
+        .process_incoming(&ai, &stranger_q, |_, _, _| async { Ok(()) })
+        .await;
+    assert_eq!(out_str.outcome, "da_goi_y");
+    assert!(!out_str.sent);
+
+    // 5) Infinite tool loop stops cleanly at MAX_TOOL_ROUNDS (4)
+    infinite_loop.store(true, Ordering::Relaxed);
+    let calls_before_inf = ai_calls.load(Ordering::Relaxed);
+    let mut fresh_q = base_incoming("Lặp vô hạn");
+    fresh_q.thread_id = "u-inf".to_owned();
+    fresh_q.sender_id = "u-inf".to_owned();
+    let out_inf = svc
+        .process_incoming(&ai, &fresh_q, |_, _, _| async { Ok(()) })
+        .await;
+    assert_eq!(out_inf.outcome, "bo_qua_het_vong");
+    assert_eq!(out_inf.reason, "het_vong_cong_cu");
+    assert!(!out_inf.sent);
+    assert_eq!(
+        ai_calls.load(Ordering::Relaxed) - calls_before_inf,
+        mcp::MAX_TOOL_ROUNDS
+    );
+
+    // 6) Empty final reply from AI -> loi_ai / phan_hoi_rong, NEVER sends
+    infinite_loop.store(false, Ordering::Relaxed);
+    empty_reply.store(true, Ordering::Relaxed);
+    let mut empty_q = base_incoming("Trả lời rỗng");
+    empty_q.thread_id = "u-empty".to_owned();
+    empty_q.sender_id = "u-empty".to_owned();
+    let sent_before_empty = sent_msgs.lock().unwrap().len();
+    let out_empty = svc
+        .process_incoming(&ai, &empty_q, |_, _, _| async { Ok(()) })
+        .await;
+    assert_eq!(out_empty.outcome, "loi_ai");
+    assert_eq!(out_empty.reason, "phan_hoi_rong");
+    assert!(!out_empty.sent);
+    assert_eq!(sent_msgs.lock().unwrap().len(), sent_before_empty);
+}
+
+#[tokio::test]
+async fn rest_mcp_config_ssrf_secrets_ha_guard_and_mcp_test_endpoint() {
+    use axum::response::IntoResponse;
+    let spy_saw_auth = Arc::new(AtomicBool::new(false));
+    let spy_c = spy_saw_auth.clone();
+
+    let fake_mcp = FakeZalo::spawn(Router::new().route(
+        "/mcp",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer tok-mcp-secret-8888" {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauth"})))
+                    .into_response();
+            }
+            let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "tools/list" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "tools": [{
+                            "name": "lunar_date",
+                            "description": "Đổi ngày âm lịch",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        }]
+                    }
+                }))
+                .into_response(),
+                "tools/call" => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "content": [{ "type": "text", "text": "Ngay 15 thang 10 am lich." }]
+                    }
+                }))
+                .into_response(),
+                _ => Json(json!({ "jsonrpc": "2.0", "id": 1, "result": {} })).into_response(),
+            }
+        }),
+    ))
+    .await;
+
+    let fake_spy = FakeZalo::spawn(Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap| {
+            let spy_c = spy_c.clone();
+            async move {
+                if headers.get(header::AUTHORIZATION).is_some() {
+                    spy_c.store(true, Ordering::Relaxed);
+                }
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "tools": [] }
+                }))
+            }
+        }),
+    ))
+    .await;
+
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let msgs = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let has_tool = msgs
+                .iter()
+                .any(|m| m.get("role").and_then(Value::as_str) == Some("tool"));
+            if !has_tool {
+                Json(json!({
+                    "model": "m1",
+                    "choices": [{
+                        "message": {
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call-lunar",
+                                "type": "function",
+                                "function": { "name": "lunar_date", "arguments": "{}" }
+                            }]
+                        }
+                    }]
+                }))
+            } else {
+                Json(json!({
+                    "model": "m1",
+                    "choices": [{
+                        "message": { "content": "Hôm nay là ngày 15 tháng 10 âm lịch." }
+                    }]
+                }))
+            }
+        }),
+    ))
+    .await;
+
+    let fake_ha = FakeZalo::spawn(Router::new()).await;
+
+    let root = Fixture::new();
+    let fake_zalo = FakeZalo::spawn(Router::new()).await;
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_APP_PIN", "fake-pin")])
+            .unwrap(),
+        ZaloEndpoints::loopback(fake_zalo.addr),
+    );
+    let cookie = login_ok(&app).await;
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/privacy/unlock",
+            &cookie,
+            r#"{"pin":"fake-pin"}"#
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Add OpenAI source and HA source (with automation enabled so only tool guard triggers)
+    assert_eq!(
+        send(
+            &app,
+            "PUT",
+            "/api/ai/sources/s1",
+            &cookie,
+            json!({
+                "type": "openai",
+                "name": "Local AI",
+                "base_url": format!("http://{}", fake_ai.addr),
+                "api_key": "sk-test-1234",
+                "model": "m1",
+                "confirm": "mat-khau-gia-de-thu"
+            })
+            .to_string()
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send(
+            &app,
+            "PUT",
+            "/api/ai/sources/ha1",
+            &cookie,
+            json!({
+                "type": "ha",
+                "name": "HA",
+                "base_url": format!("http://{}", fake_ha.addr),
+                "agent_id": "conversation.safe",
+                "api_key": "tok-ha",
+                "use_for_automation": true,
+                "automation_ack": true,
+                "confirm": "mat-khau-gia-de-thu"
+            })
+            .to_string()
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1) SSRF MCP URL rejected on PUT /api/ai/autoreply
+    let (c_ssrf, _, b_ssrf) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "mcp_servers": [{
+                "id": "m_bad",
+                "name": "Bad LAN",
+                "url": "http://192.168.1.10:3000/mcp",
+                "allow_private": false
+            }],
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((c_ssrf, b_ssrf), (400, json!({"error": "ai_dich_bi_chan"})));
+
+    // 2) HA source rejected when dung_cong_cu: true
+    let (c_ha, _, b_ha) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "mcp_servers": [{
+                "id": "m1",
+                "name": "Lunar",
+                "url": format!("http://{}/mcp", fake_mcp.addr),
+                "allow_private": true
+            }],
+            "danh_ba": {
+                "bat": true,
+                "ai_source_id": "ha1",
+                "che_do": "tu_gui",
+                "dung_cong_cu": true,
+                "mcp_server_ids": ["m1"]
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_ha, b_ha),
+        (400, json!({"error": "cong_cu_chi_ho_tro_openai"}))
+    );
+
+    // 3) Empty mcp_server_ids rejected when dung_cong_cu: true
+    let (c_empty_mcp, _, b_empty_mcp) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "danh_ba": {
+                "bat": true,
+                "ai_source_id": "s1",
+                "che_do": "tu_gui",
+                "dung_cong_cu": true,
+                "mcp_server_ids": []
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_empty_mcp, b_empty_mcp),
+        (400, json!({"error": "thieu_mcp_server"}))
+    );
+
+    // 4) Unknown mcp_server_id rejected
+    let (c_missing_mcp, _, b_missing_mcp) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "danh_ba": {
+                "bat": true,
+                "ai_source_id": "s1",
+                "che_do": "tu_gui",
+                "dung_cong_cu": true,
+                "mcp_server_ids": ["missing"]
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_missing_mcp, b_missing_mcp),
+        (400, json!({"error": "mcp_server_khong_ton_tai"}))
+    );
+
+    // 5) Valid save with secret isolation & masking
+    let mcp_url = format!("http://{}/mcp", fake_mcp.addr);
+    let (c_save, _, b_save) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "mcp_servers": [{
+                "id": "m1",
+                "name": "Lunar",
+                "url": mcp_url,
+                "allow_private": true,
+                "timeout_s": 15,
+                "auth_token": "tok-mcp-secret-8888"
+            }],
+            "danh_ba": {
+                "bat": true,
+                "ai_source_id": "s1",
+                "che_do": "tu_gui",
+                "dung_cong_cu": true,
+                "mcp_server_ids": ["m1"]
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_save, 200);
+    assert!(!b_save.to_string().contains("tok-mcp-secret-8888"));
+    assert_eq!(b_save["config"]["mcp_servers"][0]["has_auth"], true);
+    assert_eq!(b_save["config"]["mcp_servers"][0]["auth_hint"], "…8888");
+
+    let (_, _, b_get) = send(&app, "GET", "/api/ai/autoreply", &cookie, "").await;
+    assert!(!b_get.to_string().contains("tok-mcp-secret-8888"));
+    assert_eq!(b_get["config"]["mcp_servers"][0]["has_auth"], true);
+    assert_eq!(b_get["config"]["mcp_servers"][0]["auth_hint"], "…8888");
+
+    let cfg_disk = fs::read_to_string(root.0.join("ai_autoreply.json")).unwrap();
+    assert!(!cfg_disk.contains("tok-mcp-secret-8888"));
+    let sec_disk = fs::read_to_string(root.0.join("ai_mcp_secrets.json")).unwrap();
+    assert!(sec_disk.contains("tok-mcp-secret-8888"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(root.0.join("ai_mcp_secrets.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // 6) URL change without re-entering auth_token or clear_auth -> doi_url_can_nhap_lai_khoa
+    let (c_url_chg, _, b_url_chg) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "mcp_servers": [{
+                "id": "m1",
+                "name": "Lunar",
+                "url": format!("http://{}/mcp", fake_spy.addr),
+                "allow_private": true
+            }],
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_url_chg, b_url_chg),
+        (400, json!({"error": "doi_url_can_nhap_lai_khoa"}))
+    );
+
+    // 7) POST /api/ai/autoreply/mcp/test auth, confirm, SSRF, saved-token borrow, and URL-change isolation
+    assert_eq!(
+        send(&app, "POST", "/api/ai/autoreply/mcp/test", "", "{}")
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/ai/autoreply/mcp/test",
+            &cookie,
+            json!({"id": "m1"}).to_string()
+        )
+        .await
+        .0,
+        403
+    );
+    let (c_mcp_ssrf, _, b_mcp_ssrf) = send(
+        &app,
+        "POST",
+        "/api/ai/autoreply/mcp/test",
+        &cookie,
+        json!({
+            "url": "http://127.0.0.1:9000/mcp",
+            "allow_private": false,
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_mcp_ssrf, b_mcp_ssrf),
+        (400, json!({"error": "ai_dich_bi_chan"}))
+    );
+
+    // Test saved server by id -> borrows saved token & lists tools
+    let (c_mcp_ok, _, b_mcp_ok) = send(
+        &app,
+        "POST",
+        "/api/ai/autoreply/mcp/test",
+        &cookie,
+        json!({
+            "id": "m1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_mcp_ok, 200);
+    assert_eq!(b_mcp_ok["ok"], true);
+    assert_eq!(b_mcp_ok["tools"][0]["name"], "lunar_date");
+
+    // Test with id="m1" AND a different draft URL -> MUST NOT leak saved token to fake_spy
+    let (c_spy, _, _) = send(
+        &app,
+        "POST",
+        "/api/ai/autoreply/mcp/test",
+        &cookie,
+        json!({
+            "id": "m1",
+            "url": format!("http://{}/mcp", fake_spy.addr),
+            "allow_private": true,
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_spy, 200);
+    assert!(!spy_saw_auth.load(Ordering::Relaxed));
+
+    // 8) POST /api/ai/autoreply/test with call_ai: true executes tool loop without KB
+    let (c_dry, _, b_dry) = send(
+        &app,
+        "POST",
+        "/api/ai/autoreply/test",
+        &cookie,
+        json!({
+            "group_kind": "danh_ba",
+            "text": "Hôm nay âm lịch ngày mấy?",
+            "call_ai": true,
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_dry, 200);
+    assert_eq!(b_dry["matched"], true);
+    assert_eq!(b_dry["dung_cong_cu"], true);
+    assert_eq!(b_dry["grounded"], false);
+    assert_eq!(b_dry["tools_used"], json!(["lunar_date"]));
+    assert_eq!(b_dry["tool_rounds"], 2);
+    assert_eq!(
+        b_dry["reply_text"],
+        "Hôm nay là ngày 15 tháng 10 âm lịch."
+    );
+    assert!(!b_dry.to_string().contains("tok-mcp-secret-8888"));
 }

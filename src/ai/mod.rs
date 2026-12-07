@@ -14,6 +14,7 @@ use crate::{auth::Password, net_guard, storage::write_private_atomic};
 pub mod autoreply;
 pub mod ha;
 pub mod kb;
+pub mod mcp;
 pub mod openai;
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;

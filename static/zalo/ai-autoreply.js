@@ -130,15 +130,40 @@
     return out;
   }
 
+  function normalizeMcpServer(raw) {
+    const s = (raw && typeof raw === "object") ? raw : {};
+    const rawT = Number(s.timeout_s);
+    const timeout_s = (
+      s.timeout_s !== undefined &&
+      s.timeout_s !== null &&
+      s.timeout_s !== "" &&
+      Number.isFinite(rawT)
+    ) ? Math.max(1, Math.min(60, Math.round(rawT))) : 15;
+    return {
+      id: String(s.id || "").trim(),
+      name: String(s.name || s.ten || "").trim(),
+      url: String(s.url || "").trim(),
+      allow_private: Boolean(s.allow_private),
+      timeout_s: timeout_s,
+      has_auth: Boolean(s.has_auth),
+      auth_hint: String(s.auth_hint || ""),
+    };
+  }
+
   function normalizeRule(raw) {
     const r = (raw && typeof raw === "object") ? raw : {};
     const cheDo = (r.che_do === "goi_y" || r.che_do === "nhap_truoc") ? "goi_y" : "tu_gui";
     const isBat = r.bat !== undefined ? Boolean(r.bat) : Boolean(r.enabled);
+    const mcpIdsRaw = Array.isArray(r.mcp_server_ids)
+      ? r.mcp_server_ids
+      : (r.mcp_server_id ? [r.mcp_server_id] : []);
     return {
       bat: isBat,
       ai_source_id: String(r.ai_source_id || "").trim(),
       che_do: cheDo,
       data_scope: normalizeScopeList(r.data_scope),
+      dung_cong_cu: Boolean(r.dung_cong_cu),
+      mcp_server_ids: normalizeScopeList(mcpIdsRaw),
     };
   }
 
@@ -152,6 +177,8 @@
       ai_source_id: base.ai_source_id,
       che_do: base.che_do,
       data_scope: base.data_scope,
+      dung_cong_cu: base.dung_cong_cu,
+      mcp_server_ids: base.mcp_server_ids,
     };
   }
 
@@ -200,11 +227,22 @@
       nhom.push(normalizeSpecificRule(specificGroupsRaw[i]));
     }
 
+    const mcpRaw = Array.isArray(src.mcp_servers) ? src.mcp_servers : [];
+    const mcp_servers = [];
+    const seenMcp = Object.create(null);
+    for (let i = 0; i < mcpRaw.length; i++) {
+      const srv = normalizeMcpServer(mcpRaw[i]);
+      if (!srv.id || seenMcp[srv.id]) continue;
+      seenMcp[srv.id] = true;
+      mcp_servers.push(srv);
+    }
+
     return {
       bat_tong: Boolean(src.bat_tong),
       cooldown_s: cooldown_s,
       min_confidence: min_confidence,
       max_tre_giay: max_tre_giay,
+      mcp_servers: mcp_servers,
       nguoi_la: normalizeRule(src.nguoi_la),
       danh_ba: normalizeRule(src.danh_ba),
       nguoi_cu_the: nguoi_cu_the,
@@ -1133,8 +1171,10 @@
     cooldown: { label: "Bỏ qua (chờ cooldown)", cls: "muted" },
     bo_qua_vong_lap: { label: "Bỏ qua (tránh vòng lặp)", cls: "muted" },
     bo_qua_qua_tai: { label: "Bỏ qua (quá tải)", cls: "warn" },
+    bo_qua_het_vong: { label: "Bỏ qua (hết vòng công cụ)", cls: "warn" },
     bo_qua: { label: "Bỏ qua", cls: "muted" },
     loi_ai: { label: "Lỗi AI", cls: "bad" },
+    loi_mcp: { label: "Lỗi MCP", cls: "bad" },
     loi_gui: { label: "Lỗi gửi", cls: "bad" },
   };
 
@@ -1147,13 +1187,55 @@
     return { label: key || "Không rõ", cls: "muted" };
   }
 
+  const REASON_LABELS = {
+    nguon_can_p2b: "Nguồn dữ liệu này cần P2b (chưa truy hồi trực tiếp trong P2a) · nguon_can_p2b",
+    het_vong_cong_cu: "AI vượt quá số vòng gọi công cụ MCP cho phép · het_vong_cong_cu",
+    thieu_mcp_server: "Chưa chọn máy chủ MCP cho chế độ công cụ · thieu_mcp_server",
+    cong_cu_chi_ho_tro_openai: "Chế độ công cụ MCP chỉ hỗ trợ nguồn OpenAI tương thích · cong_cu_chi_ho_tro_openai",
+    mcp_khong_co_cong_cu: "Máy chủ MCP không trả về công cụ khả dụng · mcp_khong_co_cong_cu",
+  };
+
   function formatReasonLabel(reason) {
     const r = String(reason || "").trim();
     if (!r) return "";
-    if (r === "nguon_can_p2b") {
-      return "Nguồn dữ liệu này cần P2b (chưa truy hồi trực tiếp trong P2a) · nguon_can_p2b";
+    if (hasOwn(REASON_LABELS, r)) {
+      return REASON_LABELS[r];
     }
     return r;
+  }
+
+  function slugifyMcpId(name) {
+    const tokens = tokenizeFolded(foldText(name));
+    if (tokens.length === 0) return "";
+    return tokens.join("_").slice(0, 48);
+  }
+
+  function serializeMcpServersForPut(list) {
+    const arr = Array.isArray(list) ? list : [];
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+      const s = arr[i];
+      if (!s || !s.id) continue;
+      const rawT = Number(s.timeout_s);
+      const timeoutS = (s.timeout_s !== undefined && s.timeout_s !== null && s.timeout_s !== "" && Number.isFinite(rawT))
+        ? Math.max(1, Math.min(60, Math.round(rawT)))
+        : 15;
+      const item = {
+        id: String(s.id).trim(),
+        name: String(s.name || s.id).trim(),
+        url: String(s.url || "").trim(),
+        allow_private: Boolean(s.allow_private),
+        timeout_s: timeoutS,
+      };
+      if (s.auth_token && String(s.auth_token).trim()) {
+        item.auth_token = String(s.auth_token).trim();
+      }
+      if (s.clear_auth === true) {
+        item.clear_auth = true;
+      }
+      out.push(item);
+    }
+    return out;
   }
 
   function validateConnectorConfig(sourceType, cfg) {
@@ -1686,6 +1768,43 @@
       return sel;
     }
 
+    function buildSourceModeSelect(dungCongCu) {
+      const val = dungCongCu ? "tools" : "kb";
+      const sel = h("select", { "data-ar-field": "dung_cong_cu", "aria-label": "Chế độ nguồn" },
+        h("option", { value: "kb", selected: val === "kb" }, "Kho dữ liệu (KB nối đất)"),
+        h("option", { value: "tools", selected: val === "tools" }, "Chế độ: Dùng công cụ (MCP)"));
+      sel.value = val;
+      return sel;
+    }
+
+    function buildMcpCheckboxes(selectedIds) {
+      const servers = Array.isArray(state.config.mcp_servers) ? state.config.mcp_servers : [];
+      if (servers.length === 0) {
+        return {
+          el: h("p", { class: "inote ai-ar-mcp-empty" }, "Chưa có máy chủ MCP — thêm ở mục Máy chủ công cụ (MCP) phía trên."),
+          checkboxes: [],
+        };
+      }
+      const selectedMap = Object.create(null);
+      for (let i = 0; i < selectedIds.length; i++) selectedMap[selectedIds[i]] = true;
+
+      const checkboxes = [];
+      const chips = servers.map((srv) => {
+        const cb = h("input", {
+          type: "checkbox",
+          value: srv.id,
+          "data-mcp-server": srv.id,
+        });
+        cb.checked = Boolean(hasOwn(selectedMap, srv.id));
+        checkboxes.push(cb);
+        return h("label", { class: "ai-ar-scope-chip" },
+          cb,
+          h("span", {}, srv.name || srv.id),
+          h("span", { class: "pill muted" }, srv.id));
+      });
+      return { el: h("div", { class: "ai-ar-scope-list" }, chips), checkboxes: checkboxes };
+    }
+
     function buildScopeCheckboxes(groupKind, selectedIds) {
       const eligible = filterScopesForGroup(state.categories, groupKind);
       if (eligible.length === 0) {
@@ -1720,11 +1839,20 @@
         const cb = ref.scopeCheckboxes[i];
         if (cb.checked) dataScope.push(String(cb.value || cb.getAttribute("data-scope-cat") || ""));
       }
+      const mcpServerIds = [];
+      if (Array.isArray(ref.mcpCheckboxes)) {
+        for (let i = 0; i < ref.mcpCheckboxes.length; i++) {
+          const cb = ref.mcpCheckboxes[i];
+          if (cb.checked) mcpServerIds.push(String(cb.value || cb.getAttribute("data-mcp-server") || ""));
+        }
+      }
       const base = {
         bat: Boolean(ref.batCb.checked),
         ai_source_id: String(ref.sourceSel.value || "").trim(),
         che_do: ref.modeSel.value === "goi_y" ? "goi_y" : "tu_gui",
         data_scope: normalizeScopeList(dataScope),
+        dung_cong_cu: Boolean(ref.sourceModeSel && ref.sourceModeSel.value === "tools"),
+        mcp_server_ids: normalizeScopeList(mcpServerIds),
       };
       if (!isSpecific) return base;
       return Object.assign({
@@ -1749,13 +1877,32 @@
       batCb.checked = Boolean(rule.bat);
       const sourceSel = buildSourceSelect(rule.ai_source_id);
       const modeSel = buildModeSelect(rule.che_do);
+      const sourceModeSel = buildSourceModeSelect(rule.dung_cong_cu);
       const scopeUi = buildScopeCheckboxes(groupKind, rule.data_scope);
+      const mcpUi = buildMcpCheckboxes(rule.mcp_server_ids || []);
+
+      const scopeWrap = h("div", { class: "ai-ar-scope-wrap" },
+        h("span", { class: "ai-ar-sub-label" }, "Phạm vi dữ liệu được phép dùng:"),
+        scopeUi.el);
+      const mcpWrap = h("div", { class: "ai-ar-mcp-wrap" },
+        h("span", { class: "ai-ar-sub-label" }, "Máy chủ MCP được phép dùng:"),
+        mcpUi.el);
+
+      function syncModeVisibility() {
+        const useTools = sourceModeSel.value === "tools";
+        scopeWrap.hidden = useTools;
+        mcpWrap.hidden = !useTools;
+      }
+      syncModeVisibility();
+      sourceModeSel.addEventListener("change", syncModeVisibility);
 
       rowRefs[groupKind] = {
         batCb: batCb,
         sourceSel: sourceSel,
         modeSel: modeSel,
+        sourceModeSel: sourceModeSel,
         scopeCheckboxes: scopeUi.checkboxes,
+        mcpCheckboxes: mcpUi.checkboxes,
       };
 
       return h("div", {
@@ -1771,10 +1918,10 @@
             : h("span", { class: "pill" }, "Tất cả phạm trù")),
         h("div", { class: "ai-ar-group-controls" },
           h("div", { class: "field" }, h("label", {}, "Nguồn AI"), sourceSel),
-          h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel)),
-        h("div", { class: "ai-ar-scope-wrap" },
-          h("span", { class: "ai-ar-sub-label" }, "Phạm vi dữ liệu được phép dùng:"),
-          scopeUi.el));
+          h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel),
+          h("div", { class: "field" }, h("label", {}, "Chế độ nguồn"), sourceModeSel)),
+        scopeWrap,
+        mcpWrap);
     }
 
     function createSpecificRow(groupKind, item, idx) {
@@ -1797,7 +1944,24 @@
       batCb.checked = Boolean(item.bat);
       const sourceSel = buildSourceSelect(item.ai_source_id);
       const modeSel = buildModeSelect(item.che_do);
+      const sourceModeSel = buildSourceModeSelect(item.dung_cong_cu);
       const scopeUi = buildScopeCheckboxes(groupKind, item.data_scope);
+      const mcpUi = buildMcpCheckboxes(item.mcp_server_ids || []);
+
+      const scopeWrap = h("div", { class: "ai-ar-scope-wrap" },
+        h("span", { class: "ai-ar-sub-label" }, "Phạm vi dữ liệu:"),
+        scopeUi.el);
+      const mcpWrap = h("div", { class: "ai-ar-mcp-wrap" },
+        h("span", { class: "ai-ar-sub-label" }, "Máy chủ MCP được phép dùng:"),
+        mcpUi.el);
+
+      function syncModeVisibility() {
+        const useTools = sourceModeSel.value === "tools";
+        scopeWrap.hidden = useTools;
+        mcpWrap.hidden = !useTools;
+      }
+      syncModeVisibility();
+      sourceModeSel.addEventListener("change", syncModeVisibility);
 
       const removeBtn = h("button", {
         type: "button",
@@ -1815,7 +1979,9 @@
         batCb: batCb,
         sourceSel: sourceSel,
         modeSel: modeSel,
+        sourceModeSel: sourceModeSel,
         scopeCheckboxes: scopeUi.checkboxes,
+        mcpCheckboxes: mcpUi.checkboxes,
       };
       rowRefs[groupKind].push(ref);
 
@@ -1827,10 +1993,10 @@
           h("div", { class: "field" }, h("label", {}, isUser ? "ID người dùng" : "ID nhóm"), idIn),
           h("div", { class: "field" }, h("label", {}, "Tên gợi nhớ"), tenIn),
           h("div", { class: "field" }, h("label", {}, "Nguồn AI"), sourceSel),
-          h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel)),
-        h("div", { class: "ai-ar-scope-wrap" },
-          h("span", { class: "ai-ar-sub-label" }, "Phạm vi dữ liệu:"),
-          scopeUi.el));
+          h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel),
+          h("div", { class: "field" }, h("label", {}, "Chế độ nguồn"), sourceModeSel)),
+        scopeWrap,
+        mcpWrap);
     }
 
     function renderMatrix() {
@@ -1893,9 +2059,16 @@
         specificGroupsSec);
     }
 
-    renderMatrix();
+    function pruneRuleMcpId(rule, deletedId) {
+      if (!deletedId) return rule;
+      const nextIds = Array.isArray(rule.mcp_server_ids)
+        ? rule.mcp_server_ids.filter((id) => id !== deletedId)
+        : [];
+      return Object.assign({}, rule, { mcp_server_ids: nextIds });
+    }
 
-    saveCfgBtn.addEventListener("click", async () => {
+    function buildConfigPayload(extraOpts) {
+      const eo = (extraOpts && typeof extraOpts === "object") ? extraOpts : {};
       syncMatrixDraftToState();
       const rawCdStr = String(cooldownInput.value == null ? "" : cooldownInput.value).trim();
       const rawCd = rawCdStr === "" ? NaN : Number(rawCdStr);
@@ -1916,15 +2089,365 @@
         if (hasOwn(publicSet, sid)) strangerScopes.push(sid);
       }
 
-      const payload = {
+      const deletedMcpId = String(eo.pruneMcpId || "").trim();
+      const nguoiLaRule = pruneRuleMcpId(Object.assign({}, state.config.nguoi_la, { data_scope: strangerScopes }), deletedMcpId);
+      const danhBaRule = pruneRuleMcpId(state.config.danh_ba, deletedMcpId);
+      const nguoiCuTheRules = state.config.nguoi_cu_the.filter((r) => Boolean(r.id)).map((r) => pruneRuleMcpId(r, deletedMcpId));
+      const nhomRules = state.config.nhom.filter((r) => Boolean(r.id)).map((r) => pruneRuleMcpId(r, deletedMcpId));
+      const mcpServers = Array.isArray(eo.mcpServers)
+        ? eo.mcpServers
+        : serializeMcpServersForPut(state.config.mcp_servers);
+
+      return {
         bat_tong: Boolean(masterToggle.checked),
         cooldown_s: cooldownVal,
         min_confidence: minConfVal,
-        nguoi_la: Object.assign({}, state.config.nguoi_la, { data_scope: strangerScopes }),
-        danh_ba: state.config.danh_ba,
-        nguoi_cu_the: state.config.nguoi_cu_the.filter((r) => Boolean(r.id)),
-        nhom: state.config.nhom.filter((r) => Boolean(r.id)),
+        mcp_servers: mcpServers,
+        nguoi_la: nguoiLaRule,
+        danh_ba: danhBaRule,
+        nguoi_cu_the: nguoiCuTheRules,
+        nhom: nhomRules,
       };
+    }
+
+    // ---- Section 1b: Máy chủ công cụ (MCP) ----
+    const mcpListWrap = h("div", { id: "ai-ar-mcp-list", class: "ai-ar-mcp-list" });
+    let editingMcpId = "";
+
+    const mcpIdIn = h("input", {
+      id: "ai-ar-mcp-id",
+      type: "text",
+      placeholder: "ID (tự tạo từ tên nếu để trống)",
+    });
+    const mcpNameIn = h("input", {
+      id: "ai-ar-mcp-name",
+      type: "text",
+      placeholder: "Tên máy chủ (vd: Thời tiết / CRM)",
+    });
+    const mcpUrlIn = h("input", {
+      id: "ai-ar-mcp-url",
+      type: "text",
+      placeholder: "https://mcp.example.com/mcp",
+    });
+    const mcpTokenIn = h("input", {
+      id: "ai-ar-mcp-token",
+      type: "password",
+      autocomplete: "off",
+      placeholder: "Bearer token tuỳ chọn",
+    });
+    const mcpTimeoutIn = h("input", {
+      id: "ai-ar-mcp-timeout",
+      type: "number",
+      min: "1",
+      max: "60",
+      value: "15",
+    });
+    mcpTimeoutIn.value = "15";
+    const mcpAllowPrivateCb = h("input", {
+      id: "ai-ar-mcp-allow-private",
+      type: "checkbox",
+    });
+    const mcpClearAuthCb = h("input", {
+      id: "ai-ar-mcp-clear-auth",
+      type: "checkbox",
+    });
+    const mcpClearWrap = h("div", { id: "ai-ar-mcp-clear-wrap", class: "ai-ar-mcp-clear-wrap", hidden: true },
+      h("label", { class: "ai-ar-toggle-row", for: "ai-ar-mcp-clear-auth" },
+        mcpClearAuthCb,
+        h("span", {}, "Xoá khoá xác thực đã lưu")));
+    mcpClearWrap.hidden = true;
+
+    const mcpSaveBtn = h("button", {
+      id: "ai-ar-mcp-save-btn",
+      type: "button",
+      class: "btn primary sm",
+    }, "Lưu máy chủ MCP");
+    const mcpCancelBtn = h("button", {
+      id: "ai-ar-mcp-cancel-btn",
+      type: "button",
+      class: "btn sm",
+      hidden: true,
+    }, "Huỷ sửa");
+    mcpCancelBtn.hidden = true;
+
+    function resetMcpForm() {
+      editingMcpId = "";
+      mcpIdIn.value = "";
+      mcpIdIn.disabled = false;
+      mcpNameIn.value = "";
+      mcpUrlIn.value = "";
+      mcpTokenIn.value = "";
+      mcpTokenIn.placeholder = "Bearer token tuỳ chọn";
+      mcpTimeoutIn.value = "15";
+      mcpAllowPrivateCb.checked = false;
+      mcpClearAuthCb.checked = false;
+      mcpClearWrap.hidden = true;
+      mcpCancelBtn.hidden = true;
+    }
+
+    function startEditMcp(srv) {
+      editingMcpId = srv.id;
+      mcpIdIn.value = srv.id;
+      mcpIdIn.disabled = true;
+      mcpNameIn.value = srv.name || "";
+      mcpUrlIn.value = srv.url || "";
+      mcpTokenIn.value = "";
+      mcpTokenIn.placeholder = srv.has_auth
+        ? ("Đã lưu (" + (srv.auth_hint || "…") + ") — để trống giữ nguyên")
+        : "Bearer token tuỳ chọn";
+      mcpTimeoutIn.value = String(srv.timeout_s || 15);
+      mcpAllowPrivateCb.checked = Boolean(srv.allow_private);
+      mcpClearAuthCb.checked = false;
+      mcpClearWrap.hidden = !srv.has_auth;
+      mcpCancelBtn.hidden = false;
+    }
+
+    function renderMcpList() {
+      const servers = Array.isArray(state.config.mcp_servers) ? state.config.mcp_servers : [];
+      if (servers.length === 0) {
+        putNodes(ctx, mcpListWrap, h("p", { class: "inote" }, "Chưa có máy chủ MCP nào. Thêm máy chủ HTTP MCP để AI gọi công cụ khi trả lời."));
+        return;
+      }
+      const cards = servers.map((srv) => {
+        const testOut = h("div", { class: "ai-ar-mcp-test-out", hidden: true });
+        testOut.hidden = true;
+
+        const testMcpBtn = h("button", {
+          type: "button",
+          class: "btn sm ai-mcp-test-btn",
+          onclick: async () => {
+            testMcpBtn.disabled = true;
+            testOut.hidden = false;
+            putNodes(ctx, testOut, h("p", { class: "inote" }, "Đang kiểm tra máy chủ MCP…"));
+            let res = null;
+            let errMsg = "";
+            try {
+              res = await runConfirm(
+                "/api/ai/autoreply/mcp/test",
+                "POST",
+                { server_id: srv.id },
+                "Xác nhận kiểm tra máy chủ MCP " + (srv.name || srv.id)
+              );
+            } catch (e) {
+              errMsg = String((e && (e.error || e.message)) || e || "Lỗi kiểm tra MCP");
+            } finally {
+              testMcpBtn.disabled = false;
+            }
+            if (errMsg) {
+              putNodes(ctx, testOut, h("p", { class: "notice bad" }, "Lỗi kiểm tra MCP: " + errMsg));
+              return;
+            }
+            if (!res) {
+              testOut.hidden = true;
+              putNodes(ctx, testOut);
+              return;
+            }
+            if (res.error) {
+              putNodes(ctx, testOut, h("p", { class: "notice bad" }, "Lỗi kiểm tra MCP: " + String(res.error)));
+              return;
+            }
+            const tools = Array.isArray(res.tools) ? res.tools : [];
+            if (tools.length === 0) {
+              putNodes(ctx, testOut, h("p", { class: "notice warn" }, "Kết nối thành công nhưng không có công cụ nào (0 công cụ)."));
+              return;
+            }
+            putNodes(ctx, testOut,
+              h("div", { class: "ai-ar-mcp-test-summary" },
+                h("span", { class: "pill ok" }, "Kết nối OK · " + tools.length + " công cụ")),
+              h("div", { class: "ai-ar-mcp-tools-list" },
+                tools.map((t) => h("div", { class: "ai-ar-mcp-tool-item" },
+                  h("strong", {}, String((t && t.name) || "")),
+                  (t && t.description) ? h("span", { class: "inote" }, " — " + String(t.description)) : null))));
+          },
+        }, "Kiểm tra");
+
+        const editMcpBtn = h("button", {
+          type: "button",
+          class: "btn sm ai-mcp-edit-btn",
+          onclick: () => {
+            startEditMcp(srv);
+          },
+        }, "Sửa");
+
+        const delMcpBtn = h("button", {
+          type: "button",
+          class: "btn sm danger ai-mcp-del-btn",
+          onclick: async () => {
+            delMcpBtn.disabled = true;
+            try {
+              if (typeof ctx.uiConfirm === "function") {
+                const ok = await ctx.uiConfirm("Xoá máy chủ MCP \"" + (srv.name || srv.id) + "\"?");
+                if (!ok) return;
+              }
+              const nextServers = serializeMcpServersForPut(
+                state.config.mcp_servers.filter((item) => item.id !== srv.id)
+              );
+              const payload = buildConfigPayload({ mcpServers: nextServers, pruneMcpId: srv.id });
+              const res = await runConfirm(
+                "/api/ai/autoreply",
+                "PUT",
+                payload,
+                "Xác nhận xoá máy chủ MCP " + (srv.name || srv.id)
+              );
+              if (!res) return;
+              if (res.error) {
+                if (ctx.toast) ctx.toast("Xoá máy chủ MCP thất bại: " + res.error, 4500);
+                return;
+              }
+              state.config = normalizeConfig(res);
+              masterToggle.checked = state.config.bat_tong;
+              cooldownInput.value = String(state.config.cooldown_s);
+              minConfInput.value = String(state.config.min_confidence);
+              if (editingMcpId === srv.id) resetMcpForm();
+              renderMcpList();
+              renderMatrix();
+              if (ctx.toast) ctx.toast("Đã xoá máy chủ MCP " + (srv.name || srv.id));
+            } catch (err) {
+              if (ctx.toast) ctx.toast("Xoá máy chủ MCP thất bại: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+            } finally {
+              delMcpBtn.disabled = false;
+            }
+          },
+        }, "Xoá");
+
+        return h("div", { class: "ai-ar-mcp-card", "data-mcp-id": srv.id },
+          h("div", { class: "ai-ar-mcp-head" },
+            h("div", { class: "ai-ar-mcp-meta" },
+              h("strong", {}, srv.name || srv.id),
+              h("span", { class: "pill muted" }, srv.id),
+              h("span", { class: "pill" }, srv.timeout_s + "s"),
+              srv.has_auth ? h("span", { class: "pill ok" }, "Đã lưu khoá (" + (srv.auth_hint || "…") + ")") : null,
+              srv.allow_private ? h("span", { class: "pill warn" }, "Cho phép LAN/nội bộ") : null),
+            h("div", { class: "ai-ar-mcp-actions" }, testMcpBtn, editMcpBtn, delMcpBtn)),
+          h("div", { class: "inote ai-ar-mcp-url" }, srv.url),
+          testOut);
+      });
+      putNodes(ctx, mcpListWrap, cards);
+    }
+
+    async function handleSaveMcpServer() {
+      const name = String(mcpNameIn.value || "").trim();
+      let id = String(mcpIdIn.value || "").trim();
+      if (!editingMcpId && !id) {
+        id = slugifyMcpId(name);
+      }
+      if (!name) {
+        if (ctx.toast) ctx.toast("Vui lòng nhập tên máy chủ MCP.", 4000);
+        return;
+      }
+      if (!id || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+        if (ctx.toast) ctx.toast("ID máy chủ MCP không hợp lệ (chỉ gồm chữ, số, _ hoặc -).", 4000);
+        return;
+      }
+      if (!editingMcpId && state.config.mcp_servers.some((s) => s.id === id)) {
+        if (ctx.toast) ctx.toast("ID máy chủ MCP đã tồn tại: " + id, 4000);
+        return;
+      }
+      const url = String(mcpUrlIn.value || "").trim();
+      if (!/^https?:\/\/\S+$/i.test(url)) {
+        if (ctx.toast) ctx.toast("Vui lòng nhập URL HTTP(S) hợp lệ cho máy chủ MCP.", 4000);
+        return;
+      }
+      const rawT = Number(mcpTimeoutIn.value);
+      const timeoutS = (mcpTimeoutIn.value !== "" && Number.isFinite(rawT))
+        ? Math.max(1, Math.min(60, Math.round(rawT)))
+        : 15;
+      const allowPrivate = Boolean(mcpAllowPrivateCb.checked);
+      const authToken = String(mcpTokenIn.value || "").trim();
+      const clearAuth = Boolean(editingMcpId && !mcpClearWrap.hidden && mcpClearAuthCb.checked);
+
+      const nextEntry = {
+        id: id,
+        name: name,
+        url: url,
+        allow_private: allowPrivate,
+        timeout_s: timeoutS,
+      };
+      if (authToken) {
+        nextEntry.auth_token = authToken;
+      } else if (clearAuth) {
+        nextEntry.clear_auth = true;
+      }
+
+      const existing = serializeMcpServersForPut(state.config.mcp_servers);
+      let nextServers;
+      if (editingMcpId) {
+        let replaced = false;
+        nextServers = existing.map((item) => {
+          if (item.id === editingMcpId) {
+            replaced = true;
+            return nextEntry;
+          }
+          return item;
+        });
+        if (!replaced) nextServers.push(nextEntry);
+      } else {
+        nextServers = existing.concat([nextEntry]);
+      }
+
+      const payload = buildConfigPayload({ mcpServers: nextServers });
+      const wasEditing = Boolean(editingMcpId);
+      mcpSaveBtn.disabled = true;
+      try {
+        const res = await runConfirm(
+          "/api/ai/autoreply",
+          "PUT",
+          payload,
+          wasEditing ? ("Xác nhận cập nhật máy chủ MCP " + name) : ("Xác nhận thêm máy chủ MCP " + name)
+        );
+        if (!res) return;
+        if (res.error) {
+          if (ctx.toast) ctx.toast("Lưu máy chủ MCP thất bại: " + res.error, 4500);
+          return;
+        }
+        state.config = normalizeConfig(res);
+        masterToggle.checked = state.config.bat_tong;
+        cooldownInput.value = String(state.config.cooldown_s);
+        minConfInput.value = String(state.config.min_confidence);
+        resetMcpForm();
+        renderMcpList();
+        renderMatrix();
+        if (ctx.toast) ctx.toast(wasEditing ? ("Đã cập nhật máy chủ MCP " + name) : ("Đã thêm máy chủ MCP " + name));
+      } catch (err) {
+        if (ctx.toast) ctx.toast("Lưu máy chủ MCP thất bại: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+      } finally {
+        mcpSaveBtn.disabled = false;
+      }
+    }
+
+    mcpSaveBtn.addEventListener("click", handleSaveMcpServer);
+    mcpCancelBtn.addEventListener("click", resetMcpForm);
+
+    const mcpForm = h("form", {
+      id: "ai-ar-mcp-form",
+      class: "ai-ar-mcp-form",
+      onsubmit: (e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        handleSaveMcpServer();
+      },
+    },
+    h("div", { class: "ai-ar-group-controls" },
+      h("div", { class: "field" }, h("label", { for: "ai-ar-mcp-name" }, "Tên máy chủ *"), mcpNameIn),
+      h("div", { class: "field" }, h("label", { for: "ai-ar-mcp-id" }, "ID máy chủ (tuỳ chọn)"), mcpIdIn),
+      h("div", { class: "field" }, h("label", { for: "ai-ar-mcp-url" }, "URL MCP (HTTP/HTTPS) *"), mcpUrlIn),
+      h("div", { class: "field" }, h("label", { for: "ai-ar-mcp-token" }, "Bearer token (tuỳ chọn)"), mcpTokenIn),
+      h("div", { class: "field" }, h("label", { for: "ai-ar-mcp-timeout" }, "Timeout (1–60 giây)"), mcpTimeoutIn)),
+    h("label", { class: "ai-ar-toggle-row", for: "ai-ar-mcp-allow-private" },
+      mcpAllowPrivateCb,
+      h("span", {}, "Cho phép IP nội bộ / LAN (chỉ dùng cho máy chủ tin cậy)")),
+    mcpClearWrap,
+    h("div", { class: "ai-src-actions" }, mcpSaveBtn, mcpCancelBtn));
+
+    renderMcpList();
+    const sectionMcp = makeSection(ctx, "ai-ar-mcp-servers", "Máy chủ công cụ (MCP)",
+      h("p", { class: "inote" }, "Khai báo máy chủ MCP qua HTTP để AI tự gọi công cụ khi trả lời (tối đa 4 vòng gọi)."),
+      mcpListWrap,
+      mcpForm);
+
+    renderMatrix();
+
+    saveCfgBtn.addEventListener("click", async () => {
+      const payload = buildConfigPayload();
 
       saveCfgBtn.disabled = true;
       try {
@@ -1938,6 +2461,7 @@
         masterToggle.checked = state.config.bat_tong;
         cooldownInput.value = String(state.config.cooldown_s);
         minConfInput.value = String(state.config.min_confidence);
+        renderMcpList();
         renderMatrix();
         if (ctx.toast) ctx.toast("Đã lưu cấu hình tự trả lời");
       } catch (err) {
@@ -2486,15 +3010,31 @@
         : [h("p", { class: "inote" }, "Không tìm thấy đoạn trích khớp.")];
 
       const reasonCode = res.reason || (res.retrieval && res.retrieval.reason) || "";
-      putNodes(ctx, testOutEl,
-        h("div", { class: "ai-ar-test-summary" },
-          h("span", { class: "pill " + (isMatched ? "ok" : "muted") }, isMatched ? "Khớp quy tắc" : "Không khớp quy tắc"),
+      const isToolsMode = Boolean(res.dung_cong_cu);
+      const toolsUsed = Array.isArray(res.tools_used) ? res.tools_used.filter(Boolean) : [];
+      const summaryBadges = [
+        h("span", { class: "pill " + (isMatched ? "ok" : "muted") }, isMatched ? "Khớp quy tắc" : "Không khớp quy tắc"),
+      ];
+      if (isToolsMode) {
+        summaryBadges.push(h("span", { class: "pill ok" }, "Chế độ: Công cụ (MCP)"));
+        if (res.tool_rounds != null) {
+          summaryBadges.push(h("span", { class: "pill" }, "Số vòng công cụ: " + String(res.tool_rounds)));
+        }
+      } else {
+        summaryBadges.push(
           h("span", { class: "pill " + (isGrounded ? "ok" : "bad") }, isGrounded ? "ĐẠT nối đất" : "CHƯA ĐẠT nối đất"),
           h("span", { class: "pill" }, "Độ tin cậy: " + confText),
-          h("span", { class: "pill" }, "Phạm trù: " + catLabel)),
+          h("span", { class: "pill" }, "Phạm trù: " + catLabel)
+        );
+      }
+      putNodes(ctx, testOutEl,
+        h("div", { class: "ai-ar-test-summary" }, summaryBadges),
+        (isToolsMode && toolsUsed.length > 0)
+          ? h("p", { class: "inote" }, "Công cụ đã dùng: " + toolsUsed.join(", "))
+          : null,
         reasonCode ? h("p", { class: "inote" }, "Lý do: " + formatReasonLabel(reasonCode)) : null,
         res.reply_preview ? h("div", { class: "ai-ar-reply-preview" }, h("strong", {}, "Xem trước trả lời: "), res.reply_preview) : null,
-        h("div", { class: "ai-ar-snippets" }, snippetNodes));
+        !isToolsMode ? h("div", { class: "ai-ar-snippets" }, snippetNodes) : null);
     });
 
     const section4 = makeSection(ctx, "ai-ar-dryrun", "Kiểm thử nhanh nối đất",
@@ -2526,6 +3066,8 @@
         const aiText = entry.ai_source_name || entry.ai_source_id || entry.source_id || "mặc định";
         const catText = entry.routed_category_label || entry.category_label || entry.routed_category_id || entry.category_id || "—";
         const grounded = Boolean(entry.grounded);
+        const isToolsEntry = Boolean(entry.dung_cong_cu);
+        const toolsUsed = Array.isArray(entry.tools_used) ? entry.tools_used.filter(Boolean) : [];
         const msgText = entry.incoming_preview || entry.message || entry.text || "";
         const replyText = entry.reply_text || entry.reply || entry.draft || "";
         const reasonText = entry.reason ? formatReasonLabel(entry.reason) : "";
@@ -2534,12 +3076,17 @@
           h("div", { class: "ai-log-top" },
             h("strong", {}, targetText),
             h("div", { class: "ai-log-badges" },
-              h("span", { class: "pill " + (grounded ? "ok" : "bad") }, grounded ? "Nối đất ĐẠT" : "Nối đất CHƯA ĐẠT"),
+              isToolsEntry
+                ? h("span", { class: "pill ok" }, "Công cụ MCP")
+                : h("span", { class: "pill " + (grounded ? "ok" : "bad") }, grounded ? "Nối đất ĐẠT" : "Nối đất CHƯA ĐẠT"),
               h("span", { class: "pill " + outInfo.cls }, outInfo.label))),
           h("div", { class: "ai-log-meta" },
             h("span", {}, formatLogTime(entry.at || entry.timestamp || entry.created_at)),
             h("span", {}, "AI: " + aiText),
-            h("span", {}, "Phạm trù: " + catText)),
+            isToolsEntry
+              ? h("span", {}, "Chế độ: Công cụ MCP")
+              : h("span", {}, "Phạm trù: " + catText)),
+          toolsUsed.length > 0 ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Công cụ đã dùng: "), toolsUsed.join(", ")) : null,
           reasonText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Lý do: "), reasonText) : null,
           msgText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Tin đến: "), msgText) : null,
           replyText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Trả lời/Nháp: "), replyText) : null);
@@ -2588,7 +3135,7 @@
       h("div", { class: "ai-log-head-actions" }, logsRefreshBtn, logsClearBtn),
       logsListEl);
 
-    putNodes(ctx, targetEl, section1, section2, section3, section4, section5);
+    putNodes(ctx, targetEl, section1, sectionMcp, section2, section3, section4, section5);
     return targetEl;
   }
 
@@ -2596,6 +3143,7 @@
     window.RaloAiAutoReply = {
       renderAutoReplyPanel: renderAutoReplyPanel,
       normalizeConfig: normalizeConfig,
+      normalizeMcpServer: normalizeMcpServer,
       filterScopesForGroup: filterScopesForGroup,
       foldText: foldText,
       matchGroupRule: matchGroupRule,
