@@ -2714,6 +2714,7 @@ impl CallService {
                 self.events.publish_for(&self.own, json!({"type": "call", "at": now}));
             }
             super::wire::CTRL_CAMERA_ON | super::wire::CTRL_CAMERA_OFF => {
+                // Non-relay (cmd-421 WS without "act") uses code/reason 8 for peer video acceptance, so only relay treats CTRL_CAMERA_OFF as off.
                 let camera_on = code == super::wire::CTRL_CAMERA_ON || via != "relay";
                 if let Some(state) = camera_on.then(|| self.finish_outgoing_video_upgrade(call_id, "accepted", None)).flatten() {
                     self.store.set_call_type(call_id, "video");
@@ -2744,8 +2745,14 @@ impl CallService {
                     self.events.publish_for(&self.own, json!({"type": "call", "at": now}));
                 } else if camera_on {
                     self.peer_video(call_id, true, false);
+                    if let Some(media) = &self.media {
+                        media.peer_video_state(call_id, true);
+                    }
                 } else {
                     self.peer_video(call_id, false, false);
+                    if let Some(media) = &self.media {
+                        media.peer_video_state(call_id, false);
+                    }
                 }
             }
             _ => {

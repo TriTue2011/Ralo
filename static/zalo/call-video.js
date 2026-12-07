@@ -158,7 +158,7 @@ const FFMPEG_MISSING_MSG = "Thiếu ffmpeg — không gửi/nhận được hìn
 
 function isVideoCallActive(a) {
   const mc = a && a.media && a.media.counters;
-  return !!a && (a.type === "video" || !!(mc && mc.video_rx > 0));
+  return !!a && (a.type === "video" || !!(mc && mc.video_rx > 0) || !!(a.media && a.media.peer_video && a.media.peer_video.on));
 }
 
 function isVideoFfmpegMissing(a) {
@@ -270,23 +270,45 @@ function startRemoteVideo(a) {
   const enc = encodeURIComponent(a.call_id);
   const streamUrl = () => withAcct("/api/call/video/view?call_id=" + enc + "&t=" + Date.now());
   const snapUrl = () => withAcct("/api/call/video/snapshot?call_id=" + enc + "&t=" + Date.now());
+  const initPeerOn = (a.media && a.media.peer_video && typeof a.media.peer_video.on === "boolean") ? a.media.peer_video.on : null;
 
-  const rv = S.remote = { id, mode: "stream", errors: 0, timer: null, dead: false };
+  const rv = S.remote = { id, mode: "stream", errors: 0, timer: null, probeTimer: null, peerVideoOn: initPeerOn, dead: false };
   box.classList.remove("on");
+  if (stage) stage.dataset.state = "wait";
   const live = () => S.remote === rv && !rv.dead;
+  const stopProbe = () => {
+    if (rv.probeTimer) {
+      clearInterval(rv.probeTimer);
+      rv.probeTimer = null;
+    }
+  };
+  const markReady = () => {
+    if (!live() || rv.peerVideoOn === false) return;
+    clearTimeout(rv.timer);
+    stopProbe();
+    box.classList.add("on");
+    if (stage) stage.dataset.state = "live";
+  };
+  const startProbe = () => {
+    stopProbe();
+    rv.probeTimer = setInterval(() => {
+      if (!live() || rv.mode !== "stream" || rv.peerVideoOn === false) return stopProbe();
+      if (el.naturalWidth > 0 && el.naturalHeight > 0) markReady();
+    }, 250);
+  };
 
   const snapLoop = () => {
-    if (!live() || rv.mode !== "snap") return;
+    if (!live() || rv.mode !== "snap" || rv.peerVideoOn === false) return;
     const img = new Image();
     img.onload = () => {
-      if (!live()) return;
+      if (!live() || rv.peerVideoOn === false) return;
       el.src = img.src;
       box.classList.add("on");
       if (stage) stage.dataset.state = "live";
       rv.timer = setTimeout(snapLoop, 250);
     };
     img.onerror = () => {
-      if (!live()) return;
+      if (!live() || rv.peerVideoOn === false) return;
       rv.timer = setTimeout(snapLoop, 700);
     };
     img.src = snapUrl();
@@ -296,43 +318,73 @@ function startRemoteVideo(a) {
     if (!live() || rv.mode === "snap") return;
     rv.mode = "snap";
     clearTimeout(rv.timer);
+    stopProbe();
     clearImg(el);
-    snapLoop();
+    if (rv.peerVideoOn !== false) snapLoop();
   };
 
-  el.onload = () => {
-    if (!live()) return;
-    if (rv.mode === "stream") {
+  const bindStreamHandlers = () => {
+    el.onload = () => {
+      if (!live()) return;
+      if (rv.mode === "stream") markReady();
+    };
+
+    el.onerror = () => {
+      if (!live() || rv.mode !== "stream" || rv.peerVideoOn === false) return;
+      stopProbe();
+      box.classList.remove("on");
+      if (stage) stage.dataset.state = "wait";
+      rv.errors++;
+      if (rv.errors >= 2) return rv.fallback();
       clearTimeout(rv.timer);
-      box.classList.add("on");
-      if (stage) stage.dataset.state = "live";
+      rv.timer = setTimeout(() => {
+        if (!live() || rv.mode !== "stream" || rv.peerVideoOn === false) return;
+        startStreamAttempt();
+      }, 3000);
+    };
+  };
+
+  const startStreamAttempt = () => {
+    if (!live() || rv.mode !== "stream" || rv.peerVideoOn === false) return;
+    bindStreamHandlers();
+    el.src = streamUrl();
+    startProbe();
+    clearTimeout(rv.timer);
+    rv.timer = setTimeout(() => {
+      if (live() && rv.peerVideoOn !== false && !box.classList.contains("on")) rv.fallback();
+    }, 6000);
+  };
+
+  rv.setPeerVideo = (on) => {
+    if (!live() || typeof on !== "boolean" || on === rv.peerVideoOn) return;
+    const prev = rv.peerVideoOn;
+    rv.peerVideoOn = on;
+    if (on === false) {
+      clearTimeout(rv.timer);
+      rv.timer = null;
+      stopProbe();
+      box.classList.remove("on");
+      if (stage) stage.dataset.state = "wait";
+      clearImg(el);
+    } else if (prev === false && on === true) {
+      rv.errors = 0;
+      clearTimeout(rv.timer);
+      rv.timer = null;
+      if (rv.mode === "snap") snapLoop();
+      else startStreamAttempt();
     }
   };
 
-  el.onerror = () => {
-    if (!live() || rv.mode !== "stream") return;
-    box.classList.remove("on");
-    rv.errors++;
-    if (rv.errors >= 2) return rv.fallback();
-    clearTimeout(rv.timer);
-    rv.timer = setTimeout(() => {
-      if (!live() || rv.mode !== "stream") return;
-      el.src = streamUrl();
-      rv.timer = setTimeout(() => {
-        if (live() && !box.classList.contains("on")) rv.fallback();
-      }, 6000);
-    }, 3000);
-  };
-
-  el.src = streamUrl();
-  rv.timer = setTimeout(() => {
-    if (live() && !box.classList.contains("on")) rv.fallback();
-  }, 6000);
+  if (rv.peerVideoOn !== false) startStreamAttempt();
 }
 
 function stopRemoteVideo() {
   if (S.remote) {
     clearTimeout(S.remote.timer);
+    if (S.remote.probeTimer) {
+      clearInterval(S.remote.probeTimer);
+      S.remote.probeTimer = null;
+    }
     S.remote.dead = true;
     S.remote = null;
   }
@@ -1178,13 +1230,16 @@ function render() {
 
   const stage = $("cv-stage"), waitEl = $("cv-wait");
   if (answered) {
+    startRemoteVideo(a);
+    if (S.remote && S.remote.id === String(a.call_id) && isVideoCallActive(a) && a.media && a.media.peer_video && typeof a.media.peer_video.on === "boolean" && typeof S.remote.setPeerVideo === "function") {
+      S.remote.setPeerVideo(a.media.peer_video.on);
+    }
     const ffmpegMissing = isVideoFfmpegMissing(a);
     if (stage && !$("cv-box")?.classList.contains("on")) stage.dataset.state = "wait";
     if (waitEl) {
       waitEl.textContent = ffmpegMissing ? FFMPEG_MISSING_MSG : "Đang chờ hình…";
       if (waitEl.classList) waitEl.classList.toggle("warn", ffmpegMissing);
     }
-    startRemoteVideo(a);
     startSelfVideo(a);
     const mediaVideo = !!(a.media && a.media.video && a.media.video.alive !== false);
     if (!S.lastMediaVideo && mediaVideo && !S.selfCamOn && S.self && typeof S.self.retryNow === "function") {

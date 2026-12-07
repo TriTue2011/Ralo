@@ -2160,3 +2160,257 @@ async fn lone_pli_after_idr_reaches_udp_within_one_second_without_reopening_slow
     assert_eq!(media.snapshot(call).unwrap().counters["video_pli_restarts"], 2);
     media.stop(call).unwrap();
 }
+
+#[test]
+fn video_pli_sent_on_upgrade_and_viewer_attach_before_first_video_packet() {
+    let call_id = 310u32;
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    media.mark_answered(call_id);
+
+    media
+        .control(
+            call_id,
+            &MediaCommand {
+                target: "upgrade".into(),
+                action: "start".into(),
+                settings: json!({}),
+            },
+        )
+        .unwrap();
+
+    let is_pli = |p: &[u8]| p[0] == 15 && p.windows(2).any(|w| w == [0x81, 206]);
+    let (pli1, _) = next(&relay, is_pli);
+    assert_eq!(pli1, wire::video_pli(0x11111111, 0x22222222, [7; 4]));
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_pli_tx"] == 1);
+
+    let mut saw_receive = false;
+    wait_until(|| {
+        while let Ok(ev) = events.try_recv() {
+            if let MediaEvent::VideoReceive { packets, pli, .. } = ev {
+                if packets == 0 && pli >= 1 {
+                    saw_receive = true;
+                }
+            }
+        }
+        saw_receive
+    });
+
+    thread::sleep(Duration::from_millis(1550));
+    relay.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 4096];
+    while let Ok((n, _)) = relay.recv_from(&mut buf) {
+        let pkt = &buf[..n];
+        assert!(!(pkt.first() == Some(&15) && pkt.windows(2).any(|w| w == [0x81, 201])), "unexpected RR before video packet");
+        assert!(!is_pli(pkt), "unexpected extra PLI without new viewer/request");
+    }
+    relay.set_nonblocking(false).unwrap();
+
+    let token = media.snapshot(call_id).unwrap().video_token.unwrap();
+    let _viewer = media.subscribe_video(&token).unwrap();
+    let (pli2, _) = next(&relay, is_pli);
+    assert_eq!(pli2, wire::video_pli(0x11111111, 0x22222222, [7; 4]));
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_pli_tx"] == 2);
+
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn video_receive_recovers_after_camera_off_on_and_authenticated_ssrc_switch() {
+    let call_id = 311u32;
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, _events) = mpsc::unbounded_channel();
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    phone(&relay, client, &info, false);
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"] == 1);
+
+    let token = media.snapshot(call_id).unwrap().video_token.unwrap();
+    let _viewer = media.subscribe_video(&token).unwrap();
+
+    let key_frame = video::synthetic_frames().remove(0);
+    let send_keyframe = |seq: &mut u16, ts: u32, ssrc: u32, crypto: &mut Option<Srtp>| {
+        let parts = wire::packetize_video_frame(&key_frame);
+        for (i, part) in parts.iter().enumerate() {
+            relay
+                .send_to(
+                    &video_packet(*seq, ts, part, i + 1 == parts.len(), ssrc, crypto),
+                    client,
+                )
+                .unwrap();
+            *seq = seq.wrapping_add(1);
+        }
+    };
+
+    let mut crypto1 = info.srtp_key.as_deref().and_then(Srtp::new);
+    let mut seq1 = 200u16;
+    send_keyframe(&mut seq1, 9000, 0x22222222, &mut crypto1);
+    wait_until(|| {
+        media.snapshot(call_id).unwrap().peer_video.as_ref().unwrap()["frames"] == 1
+            && media.video_snapshot(call_id).flatten().is_some()
+    });
+
+    let mut off = wire::camera(0x22222222, [7; 4], false);
+    off[0] = 2;
+    relay.send_to(&off, client).unwrap();
+    wait_until(|| media.snapshot(call_id).unwrap().peer_video.as_ref().unwrap()["on"] == false);
+    assert!(media.video_snapshot(call_id).flatten().is_none());
+
+    let mut on = wire::camera(0x22222222, [7; 4], true);
+    on[0] = 2;
+    relay.send_to(&on, client).unwrap();
+    wait_until(|| media.snapshot(call_id).unwrap().peer_video.as_ref().unwrap()["on"] == true);
+
+    let mut crypto_restarted = info.srtp_key.as_deref().and_then(Srtp::new);
+    let mut seq_restarted = 1u16;
+    send_keyframe(&mut seq_restarted, 18000, 0x22222222, &mut crypto_restarted);
+    wait_until(|| {
+        media.snapshot(call_id).unwrap().peer_video.as_ref().unwrap()["frames"] == 2
+            && media.video_snapshot(call_id).flatten().is_some()
+    });
+
+    // Advance rx seq past replay window, then queue rapid off+on via peer_video_state so Reset cannot be dropped.
+    let mut rx_before = media.snapshot(call_id).unwrap().counters["video_rx"].as_u64().unwrap();
+    relay
+        .send_to(
+            &video_packet(250, 27000, &[0x41, 1], true, 0x22222222, &mut crypto_restarted),
+            client,
+        )
+        .unwrap();
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_rx"].as_u64().unwrap() > rx_before);
+
+    media.peer_video_state(call_id, false);
+    media.peer_video_state(call_id, true);
+    let mut crypto_rapid = info.srtp_key.as_deref().and_then(Srtp::new);
+    let mut seq_rapid = 1u16;
+    // Wait until the worker drains the queued off+on pair before sending seq=1 on the same SSRC.
+    wait_until(|| media.video_snapshot(call_id).flatten().is_none());
+    send_keyframe(&mut seq_rapid, 36000, 0x22222222, &mut crypto_rapid);
+    wait_until(|| {
+        media.snapshot(call_id).unwrap().peer_video.as_ref().unwrap()["frames"] == 3
+            && media.video_snapshot(call_id).flatten().is_some()
+    });
+
+    // Roll SSRC1 SRTP across ROC 0 -> 1 and leave last >= 0x8000 so guess_roc(1) predicts roc=2 (AuthTag on new SSRC).
+    for (seq, ts) in [
+        (0x6000u16, 45000u32),
+        (0x9000u16, 54000u32),
+        (0x0100u16, 63000u32),
+        (0x6000u16, 72000u32),
+        (0x9000u16, 81000u32),
+    ] {
+        rx_before = media.snapshot(call_id).unwrap().counters["video_rx"].as_u64().unwrap();
+        relay
+            .send_to(
+                &video_packet(seq, ts, &[0x41, 1], true, 0x22222222, &mut crypto_rapid),
+                client,
+            )
+            .unwrap();
+        wait_until(|| media.snapshot(call_id).unwrap().counters["video_rx"].as_u64().unwrap() > rx_before);
+    }
+
+    // Unauthenticated packet on a new SSRC must fail auth and never reset SRTP state.
+    let mut fake_crypto = info.srtp_key.as_deref().and_then(Srtp::new);
+    let mut tampered = video_packet(1, 90000, &[0x65, 1], true, 0x33333333, &mut fake_crypto);
+    *tampered.last_mut().unwrap() ^= 1;
+    relay.send_to(&tampered, client).unwrap();
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_bad"] == 1);
+
+    let frames_before = media.snapshot(call_id).unwrap().peer_video.as_ref().unwrap()["frames"].as_u64().unwrap();
+    let mut crypto2 = info.srtp_key.as_deref().and_then(Srtp::new);
+    let mut seq2 = 1u16;
+    send_keyframe(&mut seq2, 90000, 0x33333333, &mut crypto2);
+    wait_until(|| {
+        media.snapshot(call_id).unwrap().peer_video.as_ref().unwrap()["frames"].as_u64().unwrap()
+            == frames_before + 1
+    });
+
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn video_receive_recovers_multipacket_annexb_idr_after_packet_loss() {
+    let call_id = 312u32;
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, _events) = mpsc::unbounded_channel();
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    phone(&relay, client, &info, false);
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"] == 1);
+
+    let token = media.snapshot(call_id).unwrap().video_token.unwrap();
+    let _viewer = media.subscribe_video(&token).unwrap();
+
+    let mut crypto = info.srtp_key.as_deref().and_then(Srtp::new);
+    let synthetic = video::synthetic_frames().remove(0);
+    let parts: Vec<_> = synthetic.chunks(400).collect();
+    assert!(parts.len() >= 2);
+    let mut seq = 1u16;
+    for (i, part) in parts.iter().enumerate() {
+        let flag = if i == 0 {
+            0x80
+        } else if i + 1 == parts.len() {
+            0x40
+        } else {
+            0
+        };
+        let mut payload = vec![0x1c, flag];
+        payload.extend_from_slice(part);
+        relay
+            .send_to(
+                &video_packet(seq, 9000, &payload, i + 1 == parts.len(), 0x22222222, &mut crypto),
+                client,
+            )
+            .unwrap();
+        seq = seq.wrapping_add(1);
+    }
+    wait_until(|| {
+        media.snapshot(call_id).unwrap().peer_video.as_ref().unwrap()["frames"] == 1
+            && media.video_snapshot(call_id).flatten().is_some()
+    });
+
+    // Drop one packet before sending the next multi-packet Annex-B FU-A IDR.
+    seq = seq.wrapping_add(1);
+    for (i, part) in parts.iter().enumerate() {
+        let flag = if i == 0 {
+            0x80
+        } else if i + 1 == parts.len() {
+            0x40
+        } else {
+            0
+        };
+        let mut payload = vec![0x1c, flag];
+        payload.extend_from_slice(part);
+        relay
+            .send_to(
+                &video_packet(seq, 18000, &payload, i + 1 == parts.len(), 0x22222222, &mut crypto),
+                client,
+            )
+            .unwrap();
+        seq = seq.wrapping_add(1);
+    }
+    wait_until(|| {
+        let pv = media.snapshot(call_id).unwrap().peer_video.unwrap();
+        pv["frames"] == 2 && pv["key"] == 2 && pv["on"] == true
+    });
+    assert!(media.video_snapshot(call_id).flatten().is_some());
+
+    media.stop(call_id).unwrap();
+}

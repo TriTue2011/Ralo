@@ -54,6 +54,10 @@ impl Srtp {
         self.salt.clone_from(&receiver.salt);
         self.tag_len = receiver.tag_len;
     }
+    pub(crate) fn reset_rx(&mut self) {
+        self.highest = None;
+        self.replay = 0;
+    }
     fn iv(&self,ssrc:u32,roc:u32,seq:u16)->[u8;16] {
         let mut iv=[0;16];iv[..14].copy_from_slice(&self.salt);
         for (i,b) in ssrc.to_be_bytes().iter().enumerate(){iv[4+i]^=b;}
@@ -247,5 +251,41 @@ mod tests {
         assert!(rx.unprotect(&underflow).is_none());
         assert_eq!(rx.diagnose_fail(&underflow), SrtpFailKind::RocUnderflow);
         assert_eq!(rx.unprotect(&unhex(AUDIO_113_ENC)).unwrap(), unhex(AUDIO_113_PLAIN));
+    }
+
+    #[test]
+    fn reset_rx_allows_restarted_sequence_without_disturbing_sender_state() {
+        let key = KEY_EXPLICIT_RAW.as_bytes();
+        let mut peer_tx = Srtp::new(key).unwrap();
+        let mut rx = Srtp::new(key).unwrap();
+        let mut tx = Srtp::new(key).unwrap();
+        let mut peer_rx = Srtp::new(key).unwrap();
+
+        let p200 = super::super::wire::rtp(200, 180_000, 0x22334455, &[0x65, 1], true, 0);
+        let enc200 = peer_tx.protect(&p200).unwrap();
+        assert_eq!(rx.unprotect(&enc200).unwrap(), p200);
+
+        for seq in [u16::MAX - 1, u16::MAX, 0u16] {
+            let out_plain = super::super::wire::rtp(seq, u32::from(seq), 0x11223344, &[0x65, 2], true, 0);
+            let out_enc = tx.protect(&out_plain).unwrap();
+            assert_eq!(peer_rx.unprotect(&out_enc).unwrap(), out_plain);
+        }
+        assert_eq!(tx.unprotect(&enc200).unwrap(), p200);
+        tx.reset_rx();
+
+        let mut restarted_tx = Srtp::new(key).unwrap();
+        let p1 = super::super::wire::rtp(1, 900, 0x22334455, &[0x65, 3], true, 0);
+        let enc1 = restarted_tx.protect(&p1).unwrap();
+        assert!(rx.unprotect(&enc1).is_none());
+        assert_eq!(rx.diagnose_fail(&enc1), SrtpFailKind::Replay);
+
+        rx.reset_rx();
+        assert_eq!(rx.unprotect(&enc1).unwrap(), p1);
+        assert!(rx.unprotect(&enc1).is_none());
+        assert_eq!(rx.diagnose_fail(&enc1), SrtpFailKind::Replay);
+
+        let out_after = super::super::wire::rtp(1, 900, 0x11223344, &[0x65, 4], true, 0);
+        let out_after_enc = tx.protect(&out_after).unwrap();
+        assert_eq!(peer_rx.unprotect(&out_after_enc).unwrap(), out_after);
     }
 }

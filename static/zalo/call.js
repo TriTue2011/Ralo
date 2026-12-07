@@ -115,38 +115,78 @@
     el.src = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
     el.removeAttribute("src");
   }
+  function isVideoCallActive(a, mc) {
+    const counters = mc || (a && a.media && a.media.counters);
+    return !!a && (a.type === "video" || !!(counters && counters.video_rx > 0) || !!(a.media && a.media.peer_video && a.media.peer_video.on));
+  }
   function startVideo(a) {
     const id = String(a.call_id);
     if (S.vid && S.vid.id === id) return;
     const el = $("cw-vview"), box = $("cw-vbox"), enc = encodeURIComponent(a.call_id);
-    if (S.vid) { clearTimeout(S.vid.timer); S.vid.dead = true; clearImg(el); }
-    const vv = S.vid = { id, mode: "stream", errors: 0, timer: null, dead: false };
+    if (S.vid) { clearTimeout(S.vid.timer); if (S.vid.probeTimer) { clearInterval(S.vid.probeTimer); S.vid.probeTimer = null; } S.vid.dead = true; clearImg(el); }
+    const initPeerOn = (a.media && a.media.peer_video && typeof a.media.peer_video.on === "boolean") ? a.media.peer_video.on : null;
+    const vv = S.vid = { id, mode: "stream", errors: 0, timer: null, probeTimer: null, peerVideoOn: initPeerOn, dead: false };
     box.classList.remove("on"); el.hidden = false;
     const live = () => S.vid === vv && !vv.dead;
+    const streamUrl = () => withAcct("/api/call/video/view?call_id=" + enc + "&t=" + Date.now());
+    const stopProbe = () => { if (vv.probeTimer) { clearInterval(vv.probeTimer); vv.probeTimer = null; } };
+    const markReady = () => { if (!live() || vv.peerVideoOn === false) return; clearTimeout(vv.timer); stopProbe(); box.classList.add("on"); };
+    const startProbe = () => {
+      stopProbe();
+      vv.probeTimer = setInterval(() => {
+        if (!live() || vv.mode !== "stream" || vv.peerVideoOn === false) return stopProbe();
+        if (el.naturalWidth > 0 && el.naturalHeight > 0) markReady();
+      }, 250);
+    };
     const snapLoop = () => {
-      if (!live() || vv.mode !== "snap") return;
+      if (!live() || vv.mode !== "snap" || vv.peerVideoOn === false) return;
       const img = new Image();
-      img.onload = () => { if (!live()) return; el.src = img.src; box.classList.add("on"); vv.timer = setTimeout(snapLoop, 250); };
-      img.onerror = () => { if (!live()) return; vv.timer = setTimeout(snapLoop, 700); };
+      img.onload = () => { if (!live() || vv.peerVideoOn === false) return; el.src = img.src; box.classList.add("on"); vv.timer = setTimeout(snapLoop, 250); };
+      img.onerror = () => { if (!live() || vv.peerVideoOn === false) return; vv.timer = setTimeout(snapLoop, 700); };
       img.src = withAcct("/api/call/video/snapshot?call_id=" + enc + "&t=" + Date.now());
     };
-    vv.fallback = () => { if (!live() || vv.mode === "snap") return; vv.mode = "snap"; clearTimeout(vv.timer); clearImg(el); snapLoop(); };
-    el.onload = () => { if (!live()) return; if (vv.mode === "stream") { clearTimeout(vv.timer); box.classList.add("on"); } };
-    el.onerror = () => {
-      if (!live() || vv.mode !== "stream") return;
-      box.classList.remove("on"); vv.errors++;
-      if (vv.errors >= 2) return vv.fallback();
-      clearTimeout(vv.timer);
-      vv.timer = setTimeout(() => {
-        if (!live() || vv.mode !== "stream") return;
-        el.src = withAcct("/api/call/video/view?call_id=" + enc + "&t=" + Date.now());
-        vv.timer = setTimeout(() => { if (live() && !box.classList.contains("on")) vv.fallback(); }, 6000);
-      }, 3000);
+    vv.fallback = () => { if (!live() || vv.mode === "snap") return; vv.mode = "snap"; clearTimeout(vv.timer); stopProbe(); clearImg(el); if (vv.peerVideoOn !== false) snapLoop(); };
+    const bindStreamHandlers = () => {
+      el.onload = () => { if (!live()) return; if (vv.mode === "stream") markReady(); };
+      el.onerror = () => {
+        if (!live() || vv.mode !== "stream" || vv.peerVideoOn === false) return;
+        stopProbe();
+        box.classList.remove("on"); vv.errors++;
+        if (vv.errors >= 2) return vv.fallback();
+        clearTimeout(vv.timer);
+        vv.timer = setTimeout(() => {
+          if (!live() || vv.mode !== "stream" || vv.peerVideoOn === false) return;
+          startStreamAttempt();
+        }, 3000);
+      };
     };
-    el.src = withAcct("/api/call/video/view?call_id=" + enc + "&t=" + Date.now());
-    vv.timer = setTimeout(() => { if (live() && !box.classList.contains("on")) vv.fallback(); }, 6000);
+    const startStreamAttempt = () => {
+      if (!live() || vv.mode !== "stream" || vv.peerVideoOn === false) return;
+      bindStreamHandlers();
+      el.src = streamUrl();
+      startProbe();
+      clearTimeout(vv.timer);
+      vv.timer = setTimeout(() => { if (live() && vv.peerVideoOn !== false && !box.classList.contains("on")) vv.fallback(); }, 6000);
+    };
+    vv.setPeerVideo = (on) => {
+      if (!live() || typeof on !== "boolean" || on === vv.peerVideoOn) return;
+      const prev = vv.peerVideoOn;
+      vv.peerVideoOn = on;
+      if (on === false) {
+        clearTimeout(vv.timer); vv.timer = null;
+        stopProbe();
+        box.classList.remove("on");
+        clearImg(el);
+      } else if (prev === false && on === true) {
+        vv.errors = 0;
+        clearTimeout(vv.timer); vv.timer = null;
+        if (vv.mode === "snap") snapLoop();
+        else startStreamAttempt();
+      }
+    };
+    if (vv.peerVideoOn !== false) startStreamAttempt();
   }
-  function stopVideo() { if (S.vid) { clearTimeout(S.vid.timer); S.vid.dead = true; S.vid = null; } const el = $("cw-vview"); el.hidden = true; clearImg(el); $("cw-vbox").classList.remove("on"); }
+  function stopVideo() { if (S.vid) { clearTimeout(S.vid.timer); if (S.vid.probeTimer) { clearInterval(S.vid.probeTimer); S.vid.probeTimer = null; } S.vid.dead = true; S.vid = null; } const el = $("cw-vview"); el.hidden = true; clearImg(el); $("cw-vbox").classList.remove("on"); }
 
   // ---- điều khiển ----
   async function refreshMedia() {
@@ -436,7 +476,10 @@
     $("cw-nm").textContent = (a.type === "video" ? "Video · " : "") + peerName(a); document.title = peerName(a) + " — Ralo";
     $("cw-st").textContent = incoming ? (a.type === "video" ? "Cuộc gọi video đến…" : "Cuộc gọi đến…") : answered ? "Đang trong cuộc gọi" : "Đang đổ chuông…";
     const mc = a.media && a.media.counters;
-    if (answered && (a.type === "video" || (mc && mc.video_rx > 0))) startVideo(a); else if (!answered) stopVideo();
+    if (answered && isVideoCallActive(a, mc)) startVideo(a); else stopVideo();
+    if (answered && S.vid && S.vid.id === String(a.call_id) && a.media && a.media.peer_video && typeof a.media.peer_video.on === "boolean" && typeof S.vid.setPeerVideo === "function") {
+      S.vid.setPeerVideo(a.media.peer_video.on);
+    }
     if (!S.cm.id || S.cm.id !== String(a.call_id)) {
       clearTimeout(S.cm.pollT); S.cm.pollT = 0; clearTimeout(S.cm.waitT); S.cm.waitT = 0;
       S.cm.id = String(a.call_id); S.cm.busy = ""; S.cm.mic = S.cm.speaker = S.cm.video = false; S.cm.ffmpegMissing = false; S.cm.gain = { mic: 100, speaker: 100 }; S.cm.loaded = false; S.cm.t0 = performance.now();
@@ -461,5 +504,5 @@
   setInterval(noOverlap(loadCalls), 1500);
   setInterval(noOverlap(() => { const a = S.call; if (a && (a.status === "answered" || a.answered_at)) return refreshMedia(); }), 3000);
   loadContacts(); loadCalls();
-  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, withAcct, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, requestVideoUpgrade, respondVideoUpgrade, renderVideoUpgrade, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
+  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, withAcct, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, stopVideo, isVideoCallActive, applyCm, isVideoFfmpegMissing, requestVideoUpgrade, respondVideoUpgrade, renderVideoUpgrade, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
 })();
