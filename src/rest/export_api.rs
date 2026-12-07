@@ -164,6 +164,18 @@ fn download_base(headers: &HeaderMap, uri: &Uri, prefix: Option<&str>) -> Option
     Some(format!("{origin}{}", prefix.unwrap_or("")))
 }
 
+fn download_base_with_public_domain(
+    headers: &HeaderMap,
+    uri: &Uri,
+    prefix: Option<&str>,
+    public_domain: Option<&str>,
+) -> Option<String> {
+    if let Some(domain) = public_domain.and_then(crate::store::Store::normalize_public_domain) {
+        return Some(format!("https://{domain}"));
+    }
+    download_base(headers, uri, prefix)
+}
+
 fn attachment_info(msg: &Value, kind: &str, thread_id: &str, base: Option<&str>, account: &str) -> Option<(String, String)> {
     let msg_kind = msg["kind"].as_str().unwrap_or("");
     let raw_url = [
@@ -566,11 +578,11 @@ pub(super) async fn export_thread(
     let book = receive.contacts.book();
     let own = receive.chat.own();
     let uid = receive.ingress.store.uid().to_owned();
-    let (account_label, account_name) = {
+    let (account_label, account_name, root_runtime) = {
         let accounts = app.accounts.lock().unwrap();
         let label = accounts.metadata.label(&uid);
         let (display_name, _avatar) = accounts.metadata.profile(&uid);
-        (label.to_owned(), display_name.to_owned())
+        (label.to_owned(), display_name.to_owned(), accounts.root.clone())
     };
     let account_display = if !account_label.is_empty() && !account_name.is_empty() {
         format!("{account_label} ({account_name})")
@@ -584,7 +596,15 @@ pub(super) async fn export_thread(
     let thread_title = book.name(&kind, &id).unwrap_or_else(|| id.clone());
     let now = crate::auth::now();
     let exported_at_local = format_local_dmy_hms(now, tz_offset_min);
-    let download_base = download_base(&headers, &uri, app.ingress_prefix.as_deref());
+    let public_domain = receive.ingress.store.public_domain().or_else(|| {
+        root_runtime.receive().and_then(|r| r.ingress.store.public_domain())
+    });
+    let download_base = download_base_with_public_domain(
+        &headers,
+        &uri,
+        app.ingress_prefix.as_deref(),
+        public_domain.as_deref(),
+    );
     let rows = build_rows(
         &messages,
         &kind,
@@ -726,5 +746,33 @@ mod regression_tests {
         let remote = json!({"kind":"file","file_url":"https://cdn.example/doc.pdf"});
         assert_eq!(attachment_info(&remote, "user", "peer", None, "two").unwrap().1,
             "https://cdn.example/doc.pdf");
+    }
+
+    #[test]
+    fn public_domain_overrides_lan_host_and_ingress_in_export() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::REFERER, HeaderValue::from_static("http://172.16.10.200:8095/"));
+        headers.insert(header::HOST, HeaderValue::from_static("172.16.10.200:8095"));
+        let uri: Uri = "/api/thread/peer/export".parse().unwrap();
+        let prefix = Some("/api/hassio_ingress/abcdefgh");
+
+        assert_eq!(
+            download_base_with_public_domain(&headers, &uri, prefix, Some("  Ralo.Home-Labs.IO.VN ")).as_deref(),
+            Some("https://ralo.home-labs.io.vn")
+        );
+        assert_eq!(
+            download_base_with_public_domain(&headers, &uri, prefix, Some("ralo.home-labs.io.vn")).as_deref(),
+            Some("https://ralo.home-labs.io.vn")
+        );
+
+        let fallback = download_base(&headers, &uri, prefix);
+        assert_eq!(fallback.as_deref(), Some("http://172.16.10.200:8095/api/hassio_ingress/abcdefgh"));
+        for raw in [None, Some(""), Some("http://bad")] {
+            assert_eq!(
+                download_base_with_public_domain(&headers, &uri, prefix, raw),
+                fallback,
+                "expected fallback for {raw:?}"
+            );
+        }
     }
 }

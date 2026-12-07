@@ -181,3 +181,85 @@ async fn appearance_and_wallpapers_persist_per_account_with_query_or_body_and_re
     send(&restarted, "POST", "/api/zalo/logout", &cookie, "{}").await;
     send(&restarted, "POST", "/api/zalo/logout", &cookie, r#"{"account":"two"}"#).await;
 }
+
+#[tokio::test]
+async fn public_domain_saved_validated_cleared_and_requires_auth() {
+    let root = Fixture::new();
+    seed(&root);
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+
+    let (code, _, body) = send(
+        &app,
+        "POST",
+        "/api/settings/appearance",
+        "",
+        r#"{"ten_mien_cong_khai":"ralo.home-labs.io.vn"}"#,
+    )
+    .await;
+    assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap_app"})));
+
+    let cookie = login_ok(&app).await;
+
+    let (code, _, body) = send(
+        &app,
+        "POST",
+        "/api/settings/appearance",
+        &cookie,
+        r#"{"ten_mien_cong_khai":"  Ralo.Home-Labs.IO.VN "}"#,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["settings"]["ten_mien_cong_khai"], "ralo.home-labs.io.vn");
+
+    let restarted = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let (code, _, body) = send(&restarted, "GET", "/api/settings/appearance", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["settings"]["ten_mien_cong_khai"], "ralo.home-labs.io.vn");
+
+    let (code, _, body) = send(
+        &restarted,
+        "POST",
+        "/api/settings/appearance",
+        &cookie,
+        r#"{"accent":"green"}"#,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body["settings"]["accent"], "green");
+    assert_eq!(body["settings"]["ten_mien_cong_khai"], "ralo.home-labs.io.vn");
+
+    let (code, _, body) = send(
+        &restarted,
+        "POST",
+        "/api/settings/appearance",
+        &cookie,
+        r#"{"ten_mien_cong_khai":"https://ralo.home-labs.io.vn"}"#,
+    )
+    .await;
+    assert_eq!((code, body), (400, json!({"error":"ten_mien_khong_hop_le"})));
+
+    let (code, _, body) = send(&restarted, "GET", "/api/settings/appearance", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["settings"]["ten_mien_cong_khai"], "ralo.home-labs.io.vn");
+
+    let (code, _, body) = send(
+        &restarted,
+        "POST",
+        "/api/settings/appearance",
+        &cookie,
+        r#"{"ten_mien_cong_khai":""}"#,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body["settings"]["ten_mien_cong_khai"], "");
+
+    let (code, _, body) = send(&restarted, "GET", "/api/settings/appearance", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["settings"]["ten_mien_cong_khai"], "");
+
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+    send(&app, "POST", "/api/zalo/logout", &cookie, r#"{"account":"two"}"#).await;
+    send(&restarted, "POST", "/api/zalo/logout", &cookie, "{}").await;
+    send(&restarted, "POST", "/api/zalo/logout", &cookie, r#"{"account":"two"}"#).await;
+}

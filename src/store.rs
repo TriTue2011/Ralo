@@ -1942,6 +1942,41 @@ impl Store {
         Ok(json!(out))
     }
 
+    /// Chuẩn hóa và kiểm tra tên miền công khai (chỉ hostname thuần, không giao thức/cổng/đường dẫn/IP).
+    pub fn normalize_public_domain(raw: &str) -> Option<String> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() || s.len() > 253_usize {
+            return None;
+        }
+        if !s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.')) {
+            return None;
+        }
+        let labels: Vec<&str> = s.split('.').collect();
+        if labels.len() < 2_usize {
+            return None;
+        }
+        for label in &labels {
+            let bytes = label.as_bytes();
+            if bytes.is_empty() || bytes.len() > 63_usize || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+                return None;
+            }
+        }
+        let tld = labels[labels.len() - 1];
+        let valid_tld = (tld.len() >= 2_usize && tld.bytes().all(|b| b.is_ascii_lowercase()))
+            || (tld.starts_with("xn--") && tld.len() >= 6_usize);
+        if !valid_tld {
+            return None;
+        }
+        Some(s)
+    }
+
+    pub fn public_domain(&self) -> Option<String> {
+        self.appearance()
+            .get("ten_mien_cong_khai")
+            .and_then(Value::as_str)
+            .and_then(Self::normalize_public_domain)
+    }
+
     /// Giao diện theo tài khoản (đồng bộ giữa các trình duyệt, như Tele). Mọi trường đều tùy chọn; giá trị lạ bị từ chối.
     pub fn appearance(&self) -> Value {
         fs::read(self.dir.join("appearance.json")).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
@@ -1949,7 +1984,14 @@ impl Store {
     }
 
     pub fn update_appearance(&self, value: &Value) -> Result<Value, &'static str> {
-        let settings = Self::appearance_checked(value)?;
+        let mut settings = Self::appearance_checked(value)?;
+        if let Some(obj) = settings.as_object_mut() {
+            if !obj.contains_key("ten_mien_cong_khai") {
+                if let Some(existing) = self.public_domain() {
+                    obj.insert("ten_mien_cong_khai".to_owned(), json!(existing));
+                }
+            }
+        }
         crate::storage::write_private_atomic(&self.dir.join("appearance.json"), &serde_json::to_vec(&settings).unwrap()).map_err(|_| "khong_luu_duoc_giao_dien")?;
         Ok(settings)
     }
@@ -1984,6 +2026,15 @@ impl Store {
                 out.insert(key.clone(), json!(v.as_bool().ok_or("giao_dien_khong_hop_le")?));
             } else if COLOR_KEYS.contains(&key.as_str()) {
                 out.insert(key.clone(), json!(v.as_str().filter(|s| s.is_empty() || Self::is_hex_color(s)).ok_or("giao_dien_khong_hop_le")?));
+            } else if key == "ten_mien_cong_khai" {
+                let raw = v.as_str().ok_or("ten_mien_khong_hop_le")?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    out.insert(key.clone(), json!(""));
+                } else {
+                    let norm = Self::normalize_public_domain(trimmed).ok_or("ten_mien_khong_hop_le")?;
+                    out.insert(key.clone(), json!(norm));
+                }
             } else { return Err("giao_dien_khong_hop_le"); }
         }
         Ok(serde_json::Value::Object(out))
@@ -2559,6 +2610,83 @@ mod tests {
 
         assert_eq!(store.appearance(), baseline, "invalid writes must not corrupt previously saved appearance");
         assert_eq!(Store::open(&root.0, "fake-own").unwrap().appearance(), baseline);
+    }
+
+    #[test]
+    fn appearance_validates_and_preserves_public_domain() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        assert_eq!(store.public_domain(), None);
+        assert_eq!(store.appearance(), json!({}));
+
+        for (raw, expected) in [
+            ("  Ralo.Home-Labs.IO.VN ", "ralo.home-labs.io.vn"),
+            ("sub.domain.co.uk", "sub.domain.co.uk"),
+            ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+            ("a1-b2.my-host.vn", "a1-b2.my-host.vn"),
+        ] {
+            let saved = store.update_appearance(&json!({"ten_mien_cong_khai": raw})).unwrap();
+            assert_eq!(saved["ten_mien_cong_khai"], expected);
+            assert_eq!(store.public_domain().as_deref(), Some(expected));
+            let reopened = Store::open(&root.0, "fake-own").unwrap();
+            assert_eq!(reopened.public_domain().as_deref(), Some(expected));
+            assert_eq!(reopened.appearance()["ten_mien_cong_khai"], expected);
+        }
+
+        let partial = store.update_appearance(&json!({"theme": "dark"})).unwrap();
+        assert_eq!(partial["theme"], "dark");
+        assert_eq!(partial["ten_mien_cong_khai"], "a1-b2.my-host.vn");
+        assert_eq!(store.public_domain().as_deref(), Some("a1-b2.my-host.vn"));
+
+        let over_253 = format!(
+            "{}.{}.{}.{}.{}.com",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(10)
+        );
+        let over_63_label = format!("{}.com", "a".repeat(64));
+        let invalid_inputs = [
+            json!("http://ralo.home-labs.io.vn"),
+            json!("https://ralo.home-labs.io.vn"),
+            json!("ralo.home-labs.io.vn/path"),
+            json!("ralo.home-labs.io.vn:8095"),
+            json!("ralo.home-labs.io.vn?a=1"),
+            json!("ralo.home-labs.io.vn#frag"),
+            json!("user@ralo.home-labs.io.vn"),
+            json!("172.16.10.200"),
+            json!("127.0.0.1"),
+            json!("localhost"),
+            json!("-bad.example.com"),
+            json!("bad-.example.com"),
+            json!("a..b.com"),
+            json!("a b.com"),
+            json!("<script>.com"),
+            json!(123),
+            json!(true),
+            json!(over_253),
+            json!(over_63_label),
+        ];
+        for bad in &invalid_inputs {
+            assert_eq!(
+                store.update_appearance(&json!({"ten_mien_cong_khai": bad})),
+                Err("ten_mien_khong_hop_le"),
+                "expected invalid for {bad}"
+            );
+        }
+        assert_eq!(store.public_domain().as_deref(), Some("a1-b2.my-host.vn"));
+        assert_eq!(store.appearance()["theme"], "dark");
+
+        let cleared = store.update_appearance(&json!({"ten_mien_cong_khai": ""})).unwrap();
+        assert_eq!(cleared["ten_mien_cong_khai"], "");
+        assert_eq!(store.public_domain(), None);
+        assert_eq!(Store::open(&root.0, "fake-own").unwrap().public_domain(), None);
+
+        store.update_appearance(&json!({"ten_mien_cong_khai": "ralo.home-labs.io.vn"})).unwrap();
+        let cleared_ws = store.update_appearance(&json!({"ten_mien_cong_khai": "   "})).unwrap();
+        assert_eq!(cleared_ws["ten_mien_cong_khai"], "");
+        assert_eq!(store.public_domain(), None);
     }
 
     #[test]

@@ -470,9 +470,20 @@ pub(super) async fn appearance(State(app):State<Arc<App>>,headers:HeaderMap)->Re
     ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({"settings":receive.ingress.store.appearance()}))).into_response()
 }
 pub(super) async fn save_appearance(State(app):State<Arc<App>>,request:Request)->Response {
-    let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};let mut value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
-    if let Some(obj) = value.as_object_mut() { obj.remove("account"); }
-    match receive.ingress.store.update_appearance(&value){Ok(settings)=>Json(json!({"ok":true,"settings":settings})).into_response(),Err(code)=>error(StatusCode::BAD_REQUEST,code)}
+    let is_admin = app.ingress_prefix.is_some()
+        || app.auth.lock().unwrap().validate(super::token(request.headers()), &app.config.username, crate::auth::now());
+    let receive=match receiving(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};
+    let mut value=match body(request).await{Ok(v)=>v,Err(e)=>return e};
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("account");
+        if obj.contains_key("ten_mien_cong_khai") && !is_admin {
+            return error(StatusCode::FORBIDDEN, "chi_quan_tri");
+        }
+    }
+    match receive.ingress.store.update_appearance(&value){
+        Ok(settings)=>Json(json!({"ok":true,"settings":settings})).into_response(),
+        Err(code)=>error(StatusCode::BAD_REQUEST,code),
+    }
 }
 /// Hình nền khung chat theo từng hội thoại + mặc định (màu, chuyển màu, mẫu, ảnh tự gán) — xem `crate::wallpaper`.
 pub(super) async fn wallpapers(State(app):State<Arc<App>>,headers:HeaderMap)->Response {
