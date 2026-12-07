@@ -2461,8 +2461,8 @@ impl Drop for Decoder {fn drop(&mut self){self.stop.store(true,Ordering::Release
 
 /// Giải mã MỘT khung khoá thành JPEG ngay (ffmpeg một lần): hiện hình đầu tiên tức thì trong lúc tiến trình liên tục còn đang dò luồng (~1 giây).
 pub fn decode_args(index:usize,codec:h264::Codec)->Vec<String> {
-    ["-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1","-max_alloc","16777216",
-        "-protocol_whitelist","pipe","-max_pixels","2073600","-f",codec.demuxer(),"-i","pipe:0","-an","-vf"].into_iter().map(str::to_owned)
+    ["-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1","-max_alloc","33554432",
+        "-protocol_whitelist","pipe","-max_pixels","4194304","-f",codec.demuxer(),"-i","pipe:0","-an","-vf"].into_iter().map(str::to_owned)
         .chain([format!("select=eq(n\\,{index}),scale=640:360:force_original_aspect_ratio=decrease,format=yuvj420p")])
         .chain(["-frames:v","1","-q:v","7","-c:v","mjpeg","-threads","1","-f","image2pipe","pipe:1"].into_iter().map(str::to_owned)).collect()
 }
@@ -2492,9 +2492,9 @@ async fn decode_with_cancel(bytes:Vec<u8>,index:usize,codec:h264::Codec,stop:&At
 /// ffmpeg đọc luồng Annex-B từ stdin (chỉ `pipe`), ra JPEG 640×360 liên tiếp; không đệm, giải mã một luồng.
 pub fn stream_args(codec:h264::Codec)->Vec<String> {
     // Mức warning: lần đứng hình 05/12 ffmpeg không in gì ở mức error; stderr đã lọc và chỉ giữ dòng cuối.
-    ["-hide_banner","-loglevel","warning","-nostdin","-threads","1","-filter_threads","1","-max_alloc","16777216",
+    ["-hide_banner","-loglevel","warning","-nostdin","-threads","1","-filter_threads","1","-max_alloc","33554432",
         "-fflags","nobuffer","-flags","low_delay","-probesize","4096","-analyzeduration","0",
-        "-protocol_whitelist","pipe","-max_pixels","2073600","-flags2","+showall","-f",codec.demuxer(),"-i","pipe:0","-an","-fps_mode","passthrough","-vf",
+        "-protocol_whitelist","pipe","-max_pixels","4194304","-flags2","+showall","-f",codec.demuxer(),"-i","pipe:0","-an","-fps_mode","passthrough","-vf",
         "scale=640:360:force_original_aspect_ratio=decrease,format=yuvj420p",
         "-q:v","7","-c:v","mjpeg","-threads","1","-flush_packets","1","-f","image2pipe","pipe:1"].into_iter().map(str::to_owned).collect()
 }
@@ -4303,6 +4303,25 @@ mod tests {
         }
         assert_eq!(encoded_size(&[]), None);
         assert_eq!(encoded_size(&[0, 0, 1, 0x67, 0x42]), None);
+    }
+
+    #[test]
+    fn decode_and_stream_args_allow_macroblock_aligned_1080p_and_stay_pipe_only() {
+        for codec in [h264::Codec::H264, h264::Codec::Hevc] {
+            for args in [decode_args(0, codec), stream_args(codec)] {
+                assert!(args.windows(2).any(|w| w == ["-protocol_whitelist", "pipe"]));
+                let max_pixels: u64 = args
+                    .windows(2)
+                    .find_map(|w| (w[0] == "-max_pixels").then(|| w[1].parse::<u64>().unwrap()))
+                    .expect("missing -max_pixels");
+                assert!(max_pixels >= 2_088_960u64 && max_pixels <= 4_194_304u64);
+                let max_alloc: u64 = args
+                    .windows(2)
+                    .find_map(|w| (w[0] == "-max_alloc").then(|| w[1].parse::<u64>().unwrap()))
+                    .expect("missing -max_alloc");
+                assert_eq!(max_alloc, 33_554_432u64);
+            }
+        }
     }
 
 }

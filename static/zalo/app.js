@@ -8734,10 +8734,15 @@ function cleanupVideoView(vv) {
   if (!vv) return;
   clearTimeout(vv.timer);
   clearInterval(vv.fitTimer);
+  if (vv.probeTimer) { clearInterval(vv.probeTimer); vv.probeTimer = null; }
   if (typeof vv._dragCleanup === "function") { vv._dragCleanup(); vv._dragCleanup = null; }
   if (typeof vv._fsCleanup === "function") { vv._fsCleanup(); vv._fsCleanup = null; }
   if (vv.selfVid) vv.selfVid.srcObject = null;
   if (vv.img) {
+    if (typeof vv.img.removeEventListener === "function") {
+      if (vv._onLoad) vv.img.removeEventListener("load", vv._onLoad);
+      if (vv._onError) vv.img.removeEventListener("error", vv._onError);
+    }
     vv.img.src = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
     if (typeof vv.img.removeAttribute === "function") vv.img.removeAttribute("src");
     else vv.img.src = "";
@@ -8843,14 +8848,14 @@ function bindPipInteraction(vv, targetEl, isActivePip) {
 // Hai đường lấy hình: luồng liên tục (MJPEG, trễ thấp) và, nếu luồng không lên sau 6 giây hoặc lỗi 2 lần (proxy/tunnel gom bộ đệm), từng ảnh mới nhất
 // (/api/call/video/snapshot, hỏi ~4 lần/giây, chạy qua mọi proxy).
 function videoView(a, mc) {
-  if (!(a.type === "video" || (mc && mc.video_rx > 0))) { cleanupVideoView(S.vv); S.vv = null; return null; }
+  if (!(a.type === "video" || (mc && mc.video_rx > 0) || (a.media && a.media.peer_video && a.media.peer_video.on))) { cleanupVideoView(S.vv); S.vv = null; return null; }
   if (!S.vv || S.vv.id !== String(a.call_id)) {
     if (S.vv) cleanupVideoView(S.vv);
     const id = encodeURIComponent(a.call_id);
     const streamUrl = () => withAcct("/api/call/video/view?call_id=" + id + "&t=" + Date.now());
     const snapUrl = () => withAcct("/api/call/video/snapshot?call_id=" + id + "&t=" + Date.now());
     const wait = h("div", { class: "vv-wait" }, "Đang chờ hình từ điện thoại…");
-    const el = h("img", { class: "vview", alt: "Hình từ điện thoại", src: streamUrl() });
+    const el = h("img", { class: "vview", alt: "Hình từ điện thoại" });
     const selfOffLbl = h("span", { class: "vv-self-off-lbl" }, "Camera tắt");
     const selfOff = h("div", { class: "vv-self-off" }, selfOffLbl);
     const selfTag = h("span", { class: "vv-self-tag" }, "Bạn");
@@ -8860,13 +8865,37 @@ function videoView(a, mc) {
     const btnFs = h("button", { type: "button", class: "vv-btn vv-fs", "data-action": "fullscreen", "aria-pressed": "false", title: "Phóng to toàn màn hình", "aria-label": "Phóng to toàn màn hình" }, svg("expand"));
     const ctrls = h("div", { class: "vv-ctrls", role: "toolbar", "aria-label": "Điều khiển khung hình video" }, btnFit, btnShrink, btnFs);
     const box = h("div", { class: "vvbox" }, el, wait, selfBox, ctrls);
-    const vv = { id: String(a.call_id), el: box, img: el, wait, selfBox, selfOff, selfOffLbl, selfAv: null, selfAvSig: "", selfVid: null, btnFit, btnShrink, btnFs, mode: "stream", errors: 0, timer: null, ratio: 0, swapped: false, corner: "br", compact: false, expanded: false, zoom: "normal", _suppressClick: false, _dragCleanup: null, _fsCleanup: null };
+    const initPeerOn = (a.media && a.media.peer_video && typeof a.media.peer_video.on === "boolean") ? a.media.peer_video.on : null;
+    const vv = { id: String(a.call_id), el: box, img: el, wait, selfBox, selfOff, selfOffLbl, selfAv: null, selfAvSig: "", selfVid: null, btnFit, btnShrink, btnFs, mode: "stream", errors: 0, timer: null, probeTimer: null, peerVideoOn: initPeerOn, ratio: 0, swapped: false, corner: "br", compact: false, expanded: false, zoom: "normal", _suppressClick: false, _dragCleanup: null, _fsCleanup: null, _onLoad: null, _onError: null };
     const current = () => S.vv === vv;
+    const resetImgSrc = () => {
+      el.src = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+      if (typeof el.removeAttribute === "function") el.removeAttribute("src");
+      else el.src = "";
+    };
+    const stopProbe = () => {
+      if (vv.probeTimer) { clearInterval(vv.probeTimer); vv.probeTimer = null; }
+    };
+    const markReady = () => {
+      if (!current() || vv.peerVideoOn === false) return;
+      clearTimeout(vv.timer);
+      stopProbe();
+      box.classList.add("on");
+      fit();
+    };
+    const startProbe = () => {
+      stopProbe();
+      vv.probeTimer = setInterval(() => {
+        if (!current() || vv.mode !== "stream" || vv.peerVideoOn === false) return stopProbe();
+        if (el.naturalWidth > 0 && el.naturalHeight > 0) markReady();
+      }, 250);
+    };
     // Khung theo ĐÚNG chiều của hình: điện thoại quay dọc (khung đứng), máy tính nằm ngang. Hình dọc: khung đứng cao tối đa --vcap (70% màn hình; điện thoại 40%), căn giữa; hình ngang: rộng hết thẻ.
     // Kiểm lại mỗi giây vì luồng liên tục không báo khi người kia xoay điện thoại.
     const fit = () => {
       const w = el.naturalWidth, h = el.naturalHeight;
       if (!w || !h || !current()) return;
+      if (vv.mode === "stream" && vv.peerVideoOn !== false && !box.classList.contains("on")) markReady();
       const r = Math.max(0.5, Math.min(2, w / h));
       if (Math.abs(vv.ratio - r) < 0.01) return;
       vv.ratio = r; box.dataset.ratio = r.toFixed(4);
@@ -8897,27 +8926,61 @@ function videoView(a, mc) {
       }
     };
     const snapLoop = () => {
-      if (!current() || vv.mode !== "snap") return;
+      if (!current() || vv.mode !== "snap" || vv.peerVideoOn === false) return;
       const img = new Image();
-      img.onload = () => { if (!current()) return; el.src = img.src; box.classList.add("on"); fit(); vv.timer = setTimeout(snapLoop, 250); };
-      img.onerror = () => { if (!current()) return; vv.timer = setTimeout(snapLoop, 700); };      // 204 = chưa có ảnh: thử lại
+      img.onload = () => { if (!current() || vv.peerVideoOn === false) return; el.src = img.src; box.classList.add("on"); fit(); vv.timer = setTimeout(snapLoop, 250); };
+      img.onerror = () => { if (!current() || vv.peerVideoOn === false) return; vv.timer = setTimeout(snapLoop, 700); };      // 204 = chưa có ảnh: thử lại
       img.src = snapUrl();
     };
-    vv.fallback = () => { if (vv.mode === "snap" || !current()) return; vv.mode = "snap"; clearTimeout(vv.timer); box.dataset.mode = "snap"; if (typeof el.removeAttribute === "function") el.removeAttribute("src"); else el.src = ""; snapLoop(); };
-    el.addEventListener("load", () => { fit(); if (vv.mode === "stream") { clearTimeout(vv.timer); box.classList.add("on"); } });
-    el.addEventListener("error", () => {
-      if (vv.mode !== "stream") return;
+    vv.fallback = () => { if (vv.mode === "snap" || !current()) return; vv.mode = "snap"; clearTimeout(vv.timer); stopProbe(); box.dataset.mode = "snap"; resetImgSrc(); if (vv.peerVideoOn !== false) snapLoop(); };
+    const startStreamAttempt = () => {
+      if (!current() || vv.mode !== "stream" || vv.peerVideoOn === false) return;
+      if (typeof el.setAttribute === "function") el.setAttribute("src", streamUrl());
+      else el.src = streamUrl();
+      startProbe();
+      clearTimeout(vv.timer);
+      vv.timer = setTimeout(() => { if (current() && vv.peerVideoOn !== false && !box.classList.contains("on")) vv.fallback(); }, 6000);      // luồng không ra hình sau 6 giây
+    };
+    vv._onLoad = () => { if (!current()) return; if (vv.mode === "stream") markReady(); else fit(); };
+    vv._onError = () => {
+      if (!current() || vv.mode !== "stream" || vv.peerVideoOn === false) return;
+      stopProbe();
+      clearTimeout(vv.timer);
       box.classList.remove("on"); vv.errors++;
       if (vv.errors >= 2) return vv.fallback();
-      setTimeout(() => { if (current() && vv.mode === "stream") el.src = streamUrl(); }, 3000);      // chưa có hình (409) / ffmpeg đang dậy: thử lại một lần
-    });
-    vv.timer = setTimeout(() => { if (current() && !box.classList.contains("on")) vv.fallback(); }, 6000);      // luồng không ra hình sau 6 giây
+      vv.timer = setTimeout(() => {
+        if (!current() || vv.mode !== "stream" || vv.peerVideoOn === false) return;
+        startStreamAttempt();
+      }, 3000);      // chưa có hình (409) / ffmpeg đang dậy: thử lại một lần
+    };
+    el.addEventListener("load", vv._onLoad);
+    el.addEventListener("error", vv._onError);
+    vv.setPeerVideo = (on) => {
+      if (!current() || typeof on !== "boolean" || on === vv.peerVideoOn) return;
+      const prev = vv.peerVideoOn;
+      vv.peerVideoOn = on;
+      if (on === false) {
+        clearTimeout(vv.timer); vv.timer = null;
+        stopProbe();
+        box.classList.remove("on");
+        resetImgSrc();
+      } else if (prev === false && on === true) {
+        vv.errors = 0;
+        clearTimeout(vv.timer); vv.timer = null;
+        if (vv.mode === "snap") snapLoop();
+        else startStreamAttempt();
+      }
+    };
     setPipCorner(vv, "br");
     setVideoSwap(vv, false);
     syncSelfVideo(vv);
     syncVideoZoomUi(vv);
     S.vv = vv;
+    if (vv.peerVideoOn !== false) startStreamAttempt();
   } else {
+    if (a.media && a.media.peer_video && typeof a.media.peer_video.on === "boolean" && typeof S.vv.setPeerVideo === "function") {
+      S.vv.setPeerVideo(a.media.peer_video.on);
+    }
     syncSelfVideo(S.vv);
     syncVideoZoomUi(S.vv);
   }
@@ -9227,7 +9290,7 @@ function reportMacPermissionDenied(kind) {
 }
 function isVideoCallActive(a, mc) {
   const counters = mc || (a && a.media && a.media.counters);
-  return !!a && (a.type === "video" || !!(counters && counters.video_rx > 0));
+  return !!a && (a.type === "video" || !!(counters && counters.video_rx > 0) || !!(a.media && a.media.peer_video && a.media.peer_video.on));
 }
 function syncMacVideoWindow(a, answered, mc) {
   if (!a || !answered || !isVideoCallActive(a, mc)) {

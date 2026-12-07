@@ -297,7 +297,7 @@ struct Shared {
     video_key_req: Arc<video::KeyRequest>,
     mic_gain:Mutex<f64>, speaker_gain:Mutex<f64>,
     mic_gain_set:Mutex<bool>, speaker_gain_set:Mutex<bool>,
-    camera:Mutex<Option<bool>>,peer_camera:Mutex<Option<bool>>,control_tx:Mutex<VecDeque<(u8,Option<String>)>>,
+    camera:Mutex<Option<bool>>,peer_camera:Mutex<VecDeque<bool>>,control_tx:Mutex<VecDeque<(u8,Option<String>)>>,
     pictures:Arc<video::Pictures>,video_token:String,keyframe:AtomicBool,ffmpeg_missing:AtomicBool,
 }
 struct Session {id:u32,shared:Arc<Shared>, worker:thread::JoinHandle<()>}
@@ -427,7 +427,7 @@ impl MediaTransport for UdpMedia {
             video_feedback:Default::default(),
             video_source_info:Arc::new(Mutex::new(None)),
             video_key_req: Arc::new(video::KeyRequest::new()),
-            mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(None),control_tx:Mutex::new(VecDeque::new()),pictures,video_token,keyframe:AtomicBool::new(false),ffmpeg_missing:AtomicBool::new(false)});
+            mic_gain:Mutex::new(100.0),speaker_gain:Mutex::new(100.0),mic_gain_set:Mutex::new(false),speaker_gain_set:Mutex::new(false),camera:Mutex::new(None),peer_camera:Mutex::new(VecDeque::new()),control_tx:Mutex::new(VecDeque::new()),pictures,video_token,keyframe:AtomicBool::new(false),ffmpeg_missing:AtomicBool::new(false)});
         let crypto_rx = relay.srtp_key.as_deref().and_then(Srtp::new);
         let probe_srtp = relay.srtp_auto_plain && crypto_rx.is_some();
         let srtp_key_probe = if crypto_rx.is_some() { SrtpKeyProbe::new(relay) } else { SrtpKeyProbe::default() };
@@ -674,7 +674,14 @@ impl MediaTransport for UdpMedia {
             Ok(s.cam_feed.lock().unwrap().as_ref().and_then(|feed|feed.subscribe_preview()))
         }).ok().flatten()
     }
-    fn peer_video_state(&self,id:u32,enabled:bool){let _=self.with(id,|s|{*s.peer_camera.lock().unwrap()=Some(enabled);Ok(())});}
+    fn peer_video_state(&self, id: u32, enabled: bool) {
+        let _ = self.with(id, |s| {
+            let mut q = s.peer_camera.lock().unwrap();
+            if q.len() >= 16 { q.pop_front(); }
+            q.push_back(enabled);
+            Ok(())
+        });
+    }
     fn send_control(&self,id:u32,code:u8,json:Option<&str>)->Result<(),MediaError>{
         self.with(id,|s|{
             let mut queue=s.control_tx.lock().unwrap();
@@ -1242,7 +1249,22 @@ impl Worker {
             if selected { self.srtp_key_probe.reset_streaks(); }
             return;
         }
-        let plain = self.unprotect_media(&p[1..], SrtpStream::Video, selected);
+        let mut plain = self.unprotect_media(&p[1..], SrtpStream::Video, selected);
+        if plain.is_none() && self.video_peer.is_some_and(|prev| prev != raw_ssrc) {
+            if let Some(crypto) = self.video_crypto.as_ref() {
+                if matches!(
+                    crypto.diagnose_fail(&p[1..]),
+                    SrtpFailKind::Replay | SrtpFailKind::RocUnderflow | SrtpFailKind::AuthTag
+                ) {
+                    let mut trial = crypto.clone();
+                    trial.reset_rx();
+                    if let Some(ok) = trial.unprotect(&p[1..]) {
+                        self.video_crypto = Some(trial);
+                        plain = Some(ok);
+                    }
+                }
+            }
+        }
         let Some(plain)=plain else{self.note_video_bad();return;};
         if !matches!(plain[1]&127,97|98|121){self.note_video_bad();return;}
         let Some(payload)=wire::rtp_payload(&plain)else{
@@ -1261,7 +1283,18 @@ impl Worker {
         self.video_frames(frames);
     }
     fn peer_video_changed(&mut self,enabled:bool) {
-        if !enabled {self.video.restart();self.video_decoder.reset();self.video_relay=None;self.video_peer=None;}
+        if !enabled {
+            if let Some(crypto) = &mut self.video_crypto {
+                crypto.reset_rx();
+            }
+            self.video.restart();
+            self.video_decoder.reset();
+            self.video_relay=None;
+            self.video_peer=None;
+        } else {
+            self.video.need_key = true;
+            self.shared.keyframe.store(true, Ordering::Release);
+        }
         if self.video_on!=enabled {self.video_on=enabled;let _=self.events.send(MediaEvent::PeerVideo {enabled});}
     }
     fn video_frames(&mut self,frames:Vec<h264::Frame>) {
@@ -1284,7 +1317,27 @@ impl Worker {
             let _=self.events.send(MediaEvent::VideoFfmpegMissing);
         }
         if self.shared.pictures.need_key.swap(false,Ordering::AcqRel){self.video.need_key=true;}
-        if let (Some(peer),Some(i))=(self.video_peer,self.video_relay) {
+        let target = if let Some((peer, i)) = self
+            .video_peer
+            .zip(self.video_relay)
+            .filter(|&(_, i)| {
+                self.relays
+                    .get(i)
+                    .is_some_and(|r| !r.dropped && r.session.is_some() && self.video_relay_allowed(i))
+            })
+        {
+            Some((peer, i, true))
+        } else if let Some(peer) = self.peer {
+            let wants_video = self.video_on
+                || self.shared.keyframe.load(Ordering::Acquire)
+                || self.shared.pictures.want_pli.load(Ordering::Acquire);
+            let media_ready = !self.shared.hold.load(Ordering::Acquire)
+                && (self.first_packet || self.shared.answered.load(Ordering::Acquire));
+            (wants_video && media_ready).then_some((peer, self.selected, false))
+        } else {
+            None
+        };
+        if let Some((peer, i, confirmed_video)) = target {
             let relay=&self.relays[i];
             // Recovery feedback goes to the confirmed relay that delivered the video, even before selection.
             if let Some(session)=relay.session.filter(|_|!relay.dropped&&self.video_relay_allowed(i)) {
@@ -1298,7 +1351,7 @@ impl Worker {
                         } else {self.shared.pictures.want_pli.store(true,Ordering::Release);}
                     }
                 }
-                if now.duration_since(self.last_video_report)>=Duration::from_secs(1){self.last_video_report=now;self.send(&wire::video_rr(self.own,peer,session,self.video.highest,self.video.lost),relay.rtcp);}
+                if confirmed_video && now.duration_since(self.last_video_report)>=Duration::from_secs(1){self.last_video_report=now;self.send(&wire::video_rr(self.own,peer,session,self.video.highest,self.video.lost),relay.rtcp);}
             }
         }
         let (at, previous)=*self.video_rx_report.get_or_insert((now,0));
@@ -1306,7 +1359,7 @@ impl Worker {
             let decoded=self.shared.pictures.decoded.load(Ordering::Relaxed);
             let fps=(decoded.saturating_sub(previous) as f64/now.duration_since(at).as_secs_f64()*1000.0) as u32;
             let stats=self.shared.stats.lock().unwrap();
-            if stats.video_rx>0 || stats.video_bad>0 || self.video_on || self.shared.video_active.load(Ordering::Acquire) {
+            if stats.video_rx>0 || stats.video_bad>0 || self.video_on || self.shared.video_active.load(Ordering::Acquire) || stats.video_pli>0 {
                 let _=self.events.send(MediaEvent::VideoReceive {
                     packets:stats.video_rx,assembled:self.video.assembled,frames:self.video.frames,keys:self.video.keys,
                     dropped:self.video.dropped,damaged:self.video.damaged,bad:self.video.bad,lost:self.video.lost,reordered:self.video.reordered,
@@ -1626,7 +1679,10 @@ impl Worker {
                 if self.p2p.candidates.is_empty(){self.p2p.candidates=std::mem::take(&mut *self.shared.p2p_candidates.lock().unwrap());}
                 self.p2p.tick(self.call,now,&self.socket);
             }
-            let peer_camera=self.shared.peer_camera.lock().unwrap().take();if let Some(enabled)=peer_camera{self.peer_video_changed(enabled);}
+            let peer_camera: Vec<bool> = self.shared.peer_camera.lock().unwrap().drain(..).collect();
+            for enabled in peer_camera {
+                self.peer_video_changed(enabled);
+            }
             self.video_tick(now);
             let local_camera=self.shared.state.lock().unwrap().video.as_ref().is_some_and(|state|state["alive"]==true);
             match (local_camera,announcement) {

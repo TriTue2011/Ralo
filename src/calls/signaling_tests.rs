@@ -3308,3 +3308,40 @@ async fn ctrl_poll_valid_incoming_call_within_ring_window_is_ringing_and_answera
 
     service.shutdown();
 }
+
+#[tokio::test]
+async fn video_upgrade_accept_and_peer_camera_controls_open_and_reset_receive_path() {
+    let (service, media, _wire, _root, _server) = setup(0, 0, false, true).await;
+    let id: u32 = 981;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+
+    service.handle_peer_control(
+        id,
+        "relay",
+        crate::calls::wire::CTRL_VIDEO_UPGRADE_REQUEST,
+        Some(crate::calls::wire::VIDEO_UPGRADE_REQUEST_JSON),
+    );
+    let res = service.respond_video_upgrade(id, true, None, None).await.unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(service.store.find(id).unwrap().call_type, "video");
+    assert_eq!(service.store.find(id).unwrap().diag["peer_video"], true);
+    assert_eq!(media.peer_video_states.lock().unwrap().as_slice(), &[(id, true)]);
+
+    service.handle_peer_control(id, "relay", crate::calls::wire::CTRL_CAMERA_OFF, None);
+    assert_eq!(service.store.find(id).unwrap().diag["peer_video"], false);
+    assert_eq!(
+        media.peer_video_states.lock().unwrap().as_slice(),
+        &[(id, true), (id, false)]
+    );
+
+    service.handle_peer_control(id, "relay", crate::calls::wire::CTRL_CAMERA_ON, None);
+    assert_eq!(service.store.find(id).unwrap().diag["peer_video"], true);
+    assert_eq!(
+        media.peer_video_states.lock().unwrap().as_slice(),
+        &[(id, true), (id, false), (id, true)]
+    );
+
+    service.end(Some(id)).await.unwrap();
+    service.shutdown();
+}

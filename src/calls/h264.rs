@@ -16,6 +16,47 @@ impl Codec {
         if nal.len()>=2&&nal[1]==1&&matches!(nal[0],0x40|0x42|0x44|0x46|0x26|0x28|0x02|0x4e){Self::Hevc}else{Self::H264}
     }
 }
+fn starts_access_unit(pl: &[u8], annex_b: bool, marker: bool, codec: Option<Codec>) -> bool {
+    if marker && annex_b {
+        return true;
+    }
+    if pl.len() >= 5
+        && pl[0] & 0x80 == 0
+        && (pl[0] & 31) == 28
+        && pl[1] == 0x80
+        && (pl[2..].starts_with(&[0, 0, 1]) || pl[2..].starts_with(&[0, 0, 0, 1]))
+    {
+        return true;
+    }
+    if annex_b {
+        let off = if pl.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+        let nal = &pl[off..];
+        if !nal.is_empty() && nal[0] & 0x80 == 0 {
+            return if Codec::detect(nal) == Codec::Hevc {
+                matches!(nal[0] >> 1, 32 | 33 | 35)
+            } else {
+                matches!(nal[0] & 31, 7 | 9)
+            };
+        }
+        return false;
+    }
+    if pl.is_empty() || pl[0] & 0x80 != 0 {
+        return false;
+    }
+    let kind = pl[0] & 31;
+    if kind == 24 && codec != Some(Codec::Hevc) && Codec::detect(pl) != Codec::Hevc {
+        return true;
+    }
+    if kind == 28 {
+        return false;
+    }
+    if codec.unwrap_or_else(|| Codec::detect(pl)) == Codec::Hevc {
+        matches!(pl[0] >> 1, 32 | 33 | 35)
+    } else {
+        matches!(kind, 7 | 9)
+    }
+}
+
 pub struct Frame {pub bytes:Vec<u8>,pub key:bool,pub codec:Codec}
 pub struct Receiver {
     expected:Option<u16>,pending:Vec<Packet>,timestamp:Option<u32>,started:Instant,last:Option<u16>,
@@ -61,6 +102,37 @@ impl Receiver {
         if self.timestamp.is_some()&&now.duration_since(self.started)>Duration::from_millis(500){self.dropped+=1;self.damaged+=1;self.need_key=true;self.reset();}
         frames
     }
+    fn cache_params(&mut self) -> bool {
+        if self.nals.is_empty() {
+            return false;
+        }
+        let codec = *self.codec.get_or_insert_with(|| Codec::detect(&self.nals[0]));
+        let (sps, pps) = match codec {
+            Codec::H264 => (7, 8),
+            Codec::Hevc => (33, 34),
+        };
+        let mut vcl = false;
+        for nal in &self.nals {
+            let kind = match codec {
+                Codec::H264 => nal[0] & 31,
+                Codec::Hevc => nal[0] >> 1,
+            };
+            if kind == sps && nal.len() <= 65536 {
+                self.sps = Some(nal.clone());
+            }
+            if kind == pps && nal.len() <= 65536 {
+                self.pps = Some(nal.clone());
+            }
+            if codec == Codec::Hevc && kind == 32 && nal.len() <= 65536 {
+                self.vps = Some(nal.clone());
+            }
+            vcl |= match codec {
+                Codec::H264 => (1..=5).contains(&kind),
+                Codec::Hevc => kind < 32,
+            };
+        }
+        vcl
+    }
     fn consume(&mut self,p:Packet,now:Instant)->Option<Frame> {
         let gap=self.last.is_some_and(|last|p.seq!=last.wrapping_add(1));
         let annex_b = p.payload.starts_with(&[0, 0, 1]) || p.payload.starts_with(&[0, 0, 0, 1]);
@@ -68,11 +140,16 @@ impl Receiver {
         self.highest=(self.highest&0xffff0000)|u32::from(p.seq);self.last=Some(p.seq);
         if gap {self.need_key=true;if self.timestamp==Some(p.ts){self.broken=true;self.fu=None;}}
         if self.timestamp!=Some(p.ts) {
-            if self.timestamp.is_some(){self.dropped+=1;self.damaged+=1;self.need_key=true;}
+            if self.timestamp.is_some() {
+                let had_vcl = if !self.broken && self.fu.is_none() { self.cache_params() } else { true };
+                if self.broken || self.fu.is_some() || had_vcl {
+                    self.dropped += 1;
+                    self.damaged += 1;
+                    self.need_key = true;
+                }
+            }
             self.reset();self.timestamp=Some(p.ts);self.started=now;
-            // Zalo can send a complete Annex-B access unit in one marked packet.
-            // For packetized NALs a gap can hide earlier slices of the new timestamp.
-            self.broken = gap && !(p.marker && annex_b);
+            self.broken = gap && !starts_access_unit(&p.payload, annex_b, p.marker, self.codec);
         }
         self.bytes=self.bytes.saturating_add(p.payload.len()+4);
         if self.bytes>MAX_FRAME {self.broken=true;self.fu=None;self.nals.clear();}
@@ -103,20 +180,14 @@ impl Receiver {
         if now.duration_since(self.frame_at)>=Duration::from_secs(1){self.frame_at=now;self.frame_rate=0;}
         self.frame_rate+=1;if self.frame_rate>60{self.invalidate();return None;}
         if self.broken||self.fu.is_some(){self.dropped+=1;self.damaged+=1;self.need_key=true;self.reset();return None;}
-        let Some(first)=self.nals.first() else{self.reset();return None;};
-        let codec=*self.codec.get_or_insert_with(||Codec::detect(first));
+        if !self.cache_params() {self.reset();return None;}
+        let codec=self.codec.unwrap();
         let nal_type=|nal:&[u8]|match codec{Codec::H264=>nal[0]&31,Codec::Hevc=>nal[0]>>1};
         let (sps,pps)=match codec{Codec::H264=>(7,8),Codec::Hevc=>(33,34)};
-        let mut key=false;let mut vcl=false;
-        for nal in &self.nals {
-            let kind=nal_type(nal);
-            if kind==sps&&nal.len()<=65536{self.sps=Some(nal.clone());}
-            if kind==pps&&nal.len()<=65536{self.pps=Some(nal.clone());}
-            if codec==Codec::Hevc&&kind==32&&nal.len()<=65536{self.vps=Some(nal.clone());}
-            match codec {Codec::H264=>{key|=kind==5;vcl|=(1..=5).contains(&kind);},
-                Codec::Hevc=>{key|=(16..=21).contains(&kind);vcl|=kind<32;}}
-        }
-        if !vcl {self.reset();return None;}
+        let key=self.nals.iter().any(|nal|match codec {
+            Codec::H264=>nal_type(nal)==5,
+            Codec::Hevc=>(16..=21).contains(&nal_type(nal)),
+        });
         self.assembled+=1;
         if self.need_key&&!key||key&&(self.sps.is_none()||self.pps.is_none()||codec==Codec::Hevc&&self.vps.is_none()) {self.dropped+=1;self.need_key=true;self.reset();return None;}
         let mut bytes=Vec::new();
@@ -223,5 +294,61 @@ mod tests {
         assert!(frames[0].key);
         assert!(!rx.need_key);
         assert_eq!(rx.dropped,0);
+    }
+
+    #[test]
+    fn multipacket_zalo_annexb_idr_recovers_after_packet_gap() {
+        let now = Instant::now();
+        let mut rx = Receiver::default();
+        assert!(rx.push(1, 1, true, &[0x41, 1], now).is_empty());
+
+        let au = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3];
+        let mut start = vec![0x1c, 0x80];
+        start.extend_from_slice(&au[..10]);
+        let mut end = vec![0x1c, 0x40];
+        end.extend_from_slice(&au[10..]);
+
+        // Skip seq 2 so seq 3 observes a packet gap on the new timestamp.
+        assert!(rx.push(3, 2, false, &start, now).is_empty());
+        assert!(rx.push(4, 2, true, &end, now).is_empty());
+        let frames = rx.drain(now + HOLD);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].key);
+        assert_eq!(frames[0].bytes, au);
+        assert_eq!(rx.lost, 1);
+        assert!(!rx.need_key);
+    }
+
+    #[test]
+    fn non_marked_parameter_sets_survive_timestamp_change_for_next_idr() {
+        let now = Instant::now();
+        let mut rx = Receiver::default();
+        let params_annexb = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2];
+        assert!(rx.push(1, 1, false, &params_annexb, now).is_empty());
+
+        let frames = rx.push(2, 2, true, &[0x65, 3], now);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].key);
+        assert_eq!(frames[0].bytes, [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3]);
+        assert_eq!(rx.dropped, 0);
+        assert_eq!(rx.damaged, 0);
+        assert!(!rx.need_key);
+    }
+
+    #[test]
+    fn rfc6184_stap_a_idr_recovers_after_packet_gap() {
+        let now = Instant::now();
+        let mut rx = Receiver::default();
+        assert!(rx.push(1, 1, true, &[0x41, 1], now).is_empty());
+
+        // Skip seq 2, then send STAP-A (SPS+PPS) + IDR on ts=2.
+        assert!(rx.push(3, 2, false, &[0x78, 0, 2, 0x67, 1, 0, 2, 0x68, 2], now).is_empty());
+        assert!(rx.push(4, 2, true, &[0x65, 3], now).is_empty());
+        let frames = rx.drain(now + HOLD);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].key);
+        assert_eq!(frames[0].bytes, [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3]);
+        assert_eq!(rx.lost, 1);
+        assert!(!rx.need_key);
     }
 }
