@@ -3018,3 +3018,295 @@ kbd.sc-kbd { display: inline-block; padding: 0.125rem 0.4375rem; border: 1px sol
   border-radius: var(--r-sm); background: var(--surface-2);
 }
 .bak-item-info { flex: 1; min-width: 0; font-size: 0.8438rem; overflow-wrap: break-word; overflow-wrap: anywhere; }
+
+/* ---- AI sub-tabs & Tự trả lời (Safari 15 compatible) ---- */
+.ai-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.875rem;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0.625rem;
+}
+.ai-subtab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.45rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.8438rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.ai-subtab:hover {
+  border-color: var(--accent);
+}
+.ai-subtab.is-active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.ai-ar-safety-banner {
+  margin: 0 0 0.75rem;
+}
+.ai-ar-toggle-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+.ai-ar-toggle-row input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  flex: none;
+}
+.ai-ar-settings-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.625rem;
+  margin-top: 0.75rem;
+}
+.ai-ar-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.ai-ar-priority-note {
+  margin-bottom: 0.125rem;
+}
+.ai-ar-group-card {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  padding: 0.75rem 0.875rem;
+}
+.ai-ar-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.625rem;
+}
+.ai-ar-group-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.5rem 0.75rem;
+}
+.ai-ar-scope-wrap {
+  margin-top: 0.375rem;
+}
+.ai-ar-sub-label {
+  display: block;
+  font-size: 0.7812rem;
+  color: var(--muted);
+  margin-bottom: 0.3125rem;
+}
+.ai-ar-scope-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4375rem;
+}
+.ai-ar-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.ai-ar-scope-empty {
+  margin: 0.25rem 0 0;
+}
+.ai-ar-specific-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.375rem;
+}
+.ai-ar-specific-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ai-kb-form {
+  padding-bottom: 0.75rem;
+  margin-bottom: 0.75rem;
+  border-bottom: 1px solid var(--line);
+}
+.ai-kb-form-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.ai-kb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.ai-kb-cat-card {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  padding: 0.75rem 0.875rem;
+}
+.ai-kb-cat-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.ai-kb-cat-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4375rem;
+  min-width: 0;
+}
+.ai-kb-cat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+.ai-kb-cat-desc {
+  margin: 0.375rem 0 0;
+}
+.ai-kb-doc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  margin-top: 0.625rem;
+}
+.ai-kb-doc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.375rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.ai-kb-doc-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.ai-kb-doc-name {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.ai-kb-upload-row {
+  margin-top: 0.625rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--line);
+}
+.ai-kb-upload-row input[type="file"] {
+  font-size: 0.8125rem;
+  max-width: 100%;
+}
+
+.ai-ar-dryrun-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+.ai-ar-test-out {
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+.ai-ar-test-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin-bottom: 0.5rem;
+}
+.ai-ar-reply-preview {
+  margin: 0.375rem 0 0.5rem;
+  font-size: 0.8438rem;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.ai-ar-snippets {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  margin-top: 0.5rem;
+}
+.ai-ar-snippet {
+  padding: 0.4375rem 0.625rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  font-size: 0.8125rem;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+
+.ai-log-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.625rem;
+}
+.ai-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.ai-log-item {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  padding: 0.625rem 0.75rem;
+}
+.ai-log-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4375rem;
+}
+.ai-log-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+.ai-log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+  margin-top: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.ai-log-text {
+  margin-top: 0.3125rem;
+  font-size: 0.8125rem;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}

@@ -13,7 +13,7 @@ use crate::ai::{
 };
 use super::{App, MAX_JSON, auth, authenticated, error, read_body};
 
-async fn read_json_object(request: Request, allow_empty: bool) -> Result<Value, Response> {
+pub(super) async fn read_json_object(request: Request, allow_empty: bool) -> Result<Value, Response> {
     let raw = read_body(request.into_body(), MAX_JSON)
         .await
         .map_err(|e| e.response("json_qua_lon"))?;
@@ -28,7 +28,7 @@ async fn read_json_object(request: Request, allow_empty: bool) -> Result<Value, 
     Ok(value)
 }
 
-async fn verify_confirm(
+pub(super) async fn verify_confirm(
     app: &Arc<App>,
     peer: IpAddr,
     confirm_raw: Option<&Value>,

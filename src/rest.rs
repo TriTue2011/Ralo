@@ -31,6 +31,7 @@ mod file_inbox;
 mod desktop_api;
 mod feed;
 mod ai_api;
+mod ai_autoreply_api;
 mod export_api;
 mod backup_api;
 mod notifications_api;
@@ -84,10 +85,11 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let auth = Arc::new(Mutex::new(Auth::load(&config)));
     let media_slot=Arc::new(tokio::sync::Semaphore::new(1));
     let events = Arc::new(crate::events::EventHub::default());
-    let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
+    let ai=Arc::new(crate::ai::AiStore::new(&config.data_dir, config.port, config.ingress));
+    let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone(),ai.clone()));
     let metadata=crate::accounts::Accounts::open(&config.data_dir,crate::zalo::session::SessionStore::new(&config.data_dir).load().as_ref());
     let additional=metadata.additional().into_iter().map(|(uid,dir)| {
-        let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
+        let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone(),ai.clone()));
         runtime.hooks.inherit_if_empty(&zalo.hooks.config());
         (uid,runtime)
     }).collect();
@@ -99,7 +101,6 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let devices=zalo.devices.clone();
     let qr=Arc::new(account_qr::AccountQr::new(endpoints));
     let proxy=Arc::new(crate::proxy::ProxyStore::new(&config.data_dir));
-    let ai=Arc::new(crate::ai::AiStore::new(&config.data_dir, config.port, config.ingress));
     let privacy=Arc::new(Mutex::new(privacy::Gate::default()));
     let app = Arc::new(App { config:Arc::new(config), auth, zalo,devices,accounts,qr,privacy,proxy, ai, ingress_prefix: None });
     let mut routes = webui::routes()
@@ -211,6 +212,13 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/ai/models",post(ai_api::list_models))
         .route("/api/ai/test",post(ai_api::test_source))
         .route("/api/ai/suggest",post(ai_api::suggest))
+        .route("/api/ai/autoreply", get(ai_autoreply_api::get_config).put(ai_autoreply_api::put_config))
+        .route("/api/ai/autoreply/logs", get(ai_autoreply_api::list_logs).delete(ai_autoreply_api::clear_logs))
+        .route("/api/ai/autoreply/test", post(ai_autoreply_api::test_autoreply))
+        .route("/api/ai/kb/categories", get(ai_autoreply_api::list_categories).post(ai_autoreply_api::create_category))
+        .route("/api/ai/kb/categories/{id}", axum::routing::put(ai_autoreply_api::update_category).delete(ai_autoreply_api::delete_category))
+        .route("/api/ai/kb/categories/{id}/docs", get(ai_autoreply_api::list_docs).post(ai_autoreply_api::upload_doc))
+        .route("/api/ai/kb/categories/{id}/docs/{doc_id}", axum::routing::delete(ai_autoreply_api::delete_doc))
         .route("/api/notifications", get(notifications_api::list))
         .route("/api/notifications/read", post(notifications_api::mark_read))
         .route("/api/thread/{id}/export", get(export_api::export_thread))
@@ -768,5 +776,7 @@ mod p0_b1_tests;
 mod wallpaper_tests;
 #[cfg(test)]
 mod ai_tests;
+#[cfg(test)]
+mod ai_autoreply_tests;
 #[cfg(test)]
 mod mefun1_tests;

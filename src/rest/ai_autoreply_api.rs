@@ -1,0 +1,558 @@
+//! REST API cho AI tự trả lời nối đất (`/api/ai/autoreply*`) và Kho dữ liệu theo phạm trù (`/api/ai/kb/*`).
+use std::{net::SocketAddr, sync::Arc};
+use axum::{
+    Json,
+    extract::{ConnectInfo, Path, Request, State},
+    http::{HeaderMap, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use crate::ai::autoreply::{AutoReplyConfig, IncomingMessage};
+use super::{App, authenticated, error};
+
+pub(super) async fn get_config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let cfg = app.zalo.autoreply.get_config();
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "config": cfg }))).into_response()
+}
+
+pub(super) async fn put_config(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, false).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+
+    let mut cfg_val = body
+        .get("config")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| body.clone());
+    if let Some(obj) = cfg_val.as_object_mut() {
+        obj.remove("confirm");
+        obj.remove("account");
+    }
+    let next: AutoReplyConfig = match serde_json::from_value(cfg_val) {
+        Ok(c) => c,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "cau_hinh_khong_hop_le"),
+    };
+
+    let svc = app.zalo.autoreply.clone();
+    let ai = app.ai.clone();
+    match tokio::task::spawn_blocking(move || svc.save_config(&ai, next)).await {
+        Ok(Ok(saved)) => Json(json!({ "ok": true, "config": saved })).into_response(),
+        Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
+pub(super) async fn list_logs(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !authenticated(&app, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let limit = super::receive::query(&uri)
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let logs = app.zalo.autoreply.list_logs(limit);
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "logs": logs }))).into_response()
+}
+
+pub(super) async fn clear_logs(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, true).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+    let svc = app.zalo.autoreply.clone();
+    match tokio::task::spawn_blocking(move || svc.clear_logs()).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(code)) => error(StatusCode::INTERNAL_SERVER_ERROR, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
+pub(super) async fn test_autoreply(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, false).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+
+    let call_ai = body
+        .get("call_ai")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if call_ai && !app.ai.check_probe_limit(peer.ip()) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "qua_gioi_han");
+    }
+
+    let group_hint = body
+        .get("group_kind")
+        .or_else(|| body.get("group"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let thread_type = body
+        .get("thread_type")
+        .and_then(Value::as_str)
+        .unwrap_or(match group_hint {
+            "group" | "nhom" => "group",
+            _ => "user",
+        })
+        .to_owned();
+    if !matches!(thread_type.as_str(), "user" | "group") {
+        return error(StatusCode::BAD_REQUEST, "thread_type_khong_hop_le");
+    }
+
+    let target_id = body
+        .get("target_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let thread_id = body
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if target_id.is_empty() {
+            "test-thread"
+        } else {
+            target_id
+        })
+        .to_owned();
+    let sender_id = body
+        .get("sender_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if target_id.is_empty() {
+            &thread_id
+        } else {
+            target_id
+        })
+        .to_owned();
+    let contact_status = body
+        .get("contact_status")
+        .and_then(Value::as_str)
+        .unwrap_or(match group_hint {
+            "friend" | "danh_ba" | "nguoi_cu_the" => "friend",
+            _ => "stranger",
+        })
+        .to_owned();
+    let is_stranger = body
+        .get("is_stranger")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| contact_status == "stranger");
+
+    let incoming = IncomingMessage {
+        account_id: app.zalo.uid().unwrap_or_default(),
+        thread_type,
+        thread_id,
+        sender_id,
+        sender_name: body
+            .get("sender_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        message_id: body
+            .get("message_id")
+            .and_then(Value::as_str)
+            .unwrap_or("dry-run")
+            .trim()
+            .to_owned(),
+        kind: body
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("text")
+            .to_owned(),
+        text: body
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        is_self: body.get("is_self").and_then(Value::as_bool).unwrap_or(false),
+        is_stranger,
+        contact_status,
+        is_bot: body.get("is_bot").and_then(Value::as_bool).unwrap_or(false),
+        is_oa: body.get("is_oa").and_then(Value::as_bool).unwrap_or(false),
+        tre_giay: body.get("tre_giay").and_then(Value::as_u64).unwrap_or(0),
+        tu_hang_cho: body
+            .get("tu_hang_cho")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+
+    let res = app
+        .zalo
+        .autoreply
+        .dry_run(&app.ai, &incoming, call_ai)
+        .await;
+    if res.error == Some("ai_dich_bi_chan") {
+        return error(StatusCode::BAD_REQUEST, "ai_dich_bi_chan");
+    }
+
+    let grounded = res.retrieval.as_ref().is_some_and(|r| r.grounded);
+    let confidence = res.retrieval.as_ref().map_or(0.0_f64, |r| r.confidence);
+    let routed_category_id = res
+        .retrieval
+        .as_ref()
+        .and_then(|r| r.routed_category_id.clone());
+    let routed_category_label = res
+        .retrieval
+        .as_ref()
+        .and_then(|r| r.routed_category_label.clone());
+    let snippets = res
+        .retrieval
+        .as_ref()
+        .map(|r| r.chunks.clone())
+        .unwrap_or_default();
+    let reason = res
+        .skip_reason
+        .or_else(|| res.retrieval.as_ref().map(|r| r.reason))
+        .unwrap_or("");
+
+    Json(json!({
+        "matched": res.matched,
+        "group_kind": res.group_kind,
+        "mode": res.mode,
+        "public_only": res.public_only,
+        "skip_reason": res.skip_reason,
+        "ai_source_id": res.ai_source_id,
+        "grounded": grounded,
+        "confidence": confidence,
+        "routed_category_id": routed_category_id,
+        "routed_category_label": routed_category_label,
+        "snippets": snippets,
+        "retrieval": res.retrieval,
+        "reason": reason,
+        "system_prompt": res.system_prompt,
+        "user_prompt": res.user_prompt,
+        "reply_text": res.reply_text,
+        "reply_preview": res.reply_text,
+        "would_send": res.would_send,
+        "outcome": res.outcome,
+        "error": res.error,
+        "http_status": res.http_status,
+        "latency_ms": res.latency_ms,
+    }))
+    .into_response()
+}
+
+pub(super) async fn list_categories(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let kb = app.zalo.autoreply.kb();
+    let cats = kb.list_categories();
+    let items: Vec<Value> = cats
+        .into_iter()
+        .map(|c| {
+            let (doc_count, total_bytes) = kb.category_stats(&c.id);
+            json!({
+                "id": c.id,
+                "label": c.label,
+                "cong_khai": c.cong_khai,
+                "description": c.description,
+                "created_at": c.created_at,
+                "updated_at": c.updated_at,
+                "doc_count": doc_count,
+                "total_bytes": total_bytes,
+            })
+        })
+        .collect();
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "categories": items }))).into_response()
+}
+
+pub(super) async fn create_category(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, false).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+
+    let label = body
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let cong_khai = body
+        .get("cong_khai")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let description = body
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let requested_id = body.get("id").and_then(Value::as_str).map(str::to_owned);
+
+    let svc = app.zalo.autoreply.clone();
+    match tokio::task::spawn_blocking(move || {
+        svc.kb()
+            .create_category(&label, cong_khai, &description, requested_id.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(cat)) => Json(json!({ "ok": true, "category": cat })).into_response(),
+        Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
+pub(super) async fn update_category(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, false).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+
+    let label = body.get("label").and_then(Value::as_str).map(str::to_owned);
+    let cong_khai = body.get("cong_khai").and_then(Value::as_bool);
+    let description = body
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let svc = app.zalo.autoreply.clone();
+    let id_clone = id.clone();
+    match tokio::task::spawn_blocking(move || {
+        let updated = svc.kb().update_category(
+            &id_clone,
+            label.as_deref(),
+            cong_khai,
+            description.as_deref(),
+        )?;
+        if !updated.cong_khai {
+            svc.prune_private_from_stranger(&id_clone);
+        }
+        Ok::<_, &'static str>(updated)
+    })
+    .await
+    {
+        Ok(Ok(cat)) => Json(json!({ "ok": true, "category": cat })).into_response(),
+        Ok(Err(code @ "khong_tim_thay")) => error(StatusCode::NOT_FOUND, code),
+        Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
+pub(super) async fn delete_category(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, true).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+
+    let svc = app.zalo.autoreply.clone();
+    let id_clone = id.clone();
+    match tokio::task::spawn_blocking(move || {
+        svc.kb().delete_category(&id_clone)?;
+        svc.prune_category(&id_clone);
+        Ok::<_, &'static str>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(code @ "khong_tim_thay")) => error(StatusCode::NOT_FOUND, code),
+        Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
+pub(super) async fn list_docs(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(cat_id): Path<String>,
+) -> Response {
+    if !authenticated(&app, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let svc = app.zalo.autoreply.clone();
+    match tokio::task::spawn_blocking(move || svc.kb().list_docs(&cat_id)).await {
+        Ok(Ok(docs)) => ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "docs": docs }))).into_response(),
+        Ok(Err(code @ "khong_tim_thay")) => error(StatusCode::NOT_FOUND, code),
+        Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
+pub(super) async fn upload_doc(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(cat_id): Path<String>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+
+    let is_multipart = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.as_bytes()
+                .get(..10)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"multipart/"))
+        });
+
+    let (filename, bytes): (String, Vec<u8>) = if is_multipart {
+        const MAX_MULTIPART_KB_BYTES: u64 = 512_u64 * 1024_u64;
+        if request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|len| len > MAX_MULTIPART_KB_BYTES)
+        {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "tai_lieu_qua_lon");
+        }
+        let query_acc = super::account_registry::query_account(request.uri());
+        let attachment = match super::attachment::read(request).await {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        if let Some(field_acc) = attachment.fields.get("account") {
+            let selected_uid = app.zalo.uid().or_else(|| {
+                let uid = app.accounts.lock().unwrap().selected_uid();
+                if uid.is_empty() { None } else { Some(uid) }
+            });
+            if query_acc.as_deref().is_some_and(|q| q != field_acc)
+                || (query_acc.is_none() && selected_uid.as_deref() != Some(field_acc.as_str()))
+            {
+                return error(StatusCode::BAD_REQUEST, "account_khong_khop");
+            }
+        }
+        let confirm_val = attachment
+            .fields
+            .get("confirm")
+            .map(|s| Value::String(s.clone()));
+        if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), confirm_val.as_ref()).await {
+            return e;
+        }
+        let Some(file) = attachment.files.get("file") else {
+            return error(StatusCode::BAD_REQUEST, "thieu_file");
+        };
+        (file.filename.clone(), file.data.clone())
+    } else {
+        let body = match super::ai_api::read_json_object(request, false).await {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+            return e;
+        }
+        let filename = body
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let Some(content) = body
+            .get("content")
+            .or_else(|| body.get("text"))
+            .and_then(Value::as_str)
+        else {
+            return error(StatusCode::BAD_REQUEST, "tai_lieu_rong");
+        };
+        (filename, content.as_bytes().to_vec())
+    };
+
+    let svc = app.zalo.autoreply.clone();
+    match tokio::task::spawn_blocking(move || svc.kb().add_doc(&cat_id, &filename, &bytes)).await {
+        Ok(Ok(doc)) => Json(json!({ "ok": true, "doc": doc })).into_response(),
+        Ok(Err(code @ "khong_tim_thay")) => error(StatusCode::NOT_FOUND, code),
+        Ok(Err(code @ "tai_lieu_qua_lon")) => error(StatusCode::PAYLOAD_TOO_LARGE, code),
+        Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
+pub(super) async fn delete_doc(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((cat_id, doc_id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, true).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+
+    let svc = app.zalo.autoreply.clone();
+    match tokio::task::spawn_blocking(move || svc.kb().delete_doc(&cat_id, &doc_id)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(code @ "khong_tim_thay")) => error(StatusCode::NOT_FOUND, code),
+        Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}

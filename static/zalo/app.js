@@ -13688,7 +13688,7 @@ async function setUi() {
 }
 async function setAi() {
   if (typeof window !== "undefined" && window.RaloAiSettings && typeof window.RaloAiSettings.renderAiSettings === "function") {
-    return window.RaloAiSettings.renderAiSettings({ h, svg, api, toast, uiConfirm, put, section, S, renderSettings });
+    return window.RaloAiSettings.renderAiSettings({ h, svg, api, apiForm, toast, uiConfirm, put, section, S, renderSettings });
   }
   return section("set-ai", "AI & API Keys", h("p", { class: "notice bad" }, "Không tải được mô-đun cài đặt AI."));
 }

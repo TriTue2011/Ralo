@@ -26,6 +26,7 @@ struct State {
     receive: Option<Arc<Receive>>,
     receive_error: String,
     monitor: Option<JoinHandle<()>>,
+    autoreply_worker: Option<JoinHandle<()>>,
     last_sync: &'static str,
     last_ctrl: &'static str,
     last_sync_error: String,
@@ -66,6 +67,8 @@ pub(super) struct AccountRuntime {
     pub(super) trace: Arc<crate::calls::trace::CallTrace>,
     pub(super) feed_cache: Arc<super::feed::FeedCache>,
     pub(super) feed_history: Arc<super::feed::FeedHistory>,
+    pub(super) ai: Arc<crate::ai::AiStore>,
+    pub(super) autoreply: Arc<crate::ai::autoreply::AutoReplyService>,
 }
 
 impl AccountRuntime {
@@ -77,6 +80,7 @@ impl AccountRuntime {
         media: Option<Arc<dyn crate::calls::MediaTransport>>,
         media_slot: Arc<tokio::sync::Semaphore>,
         events: Arc<crate::events::EventHub>,
+        ai: Arc<crate::ai::AiStore>,
     ) -> Self {
         let store = SessionStore::new(dir);
         let session = if let Some(uid) = expected_uid {
@@ -128,6 +132,7 @@ impl AccountRuntime {
                 receive: None,
                 receive_error: String::new(),
                 monitor: None,
+                autoreply_worker: None,
                 last_sync,
                 last_ctrl,
                 last_sync_error,
@@ -153,6 +158,8 @@ impl AccountRuntime {
             trace: Arc::new(crate::calls::trace::CallTrace::new(dir)),
             feed_cache: Arc::new(super::feed::FeedCache::new()),
             feed_history: Arc::new(super::feed::FeedHistory::new(dir)),
+            autoreply: Arc::new(crate::ai::autoreply::AutoReplyService::new(dir)),
+            ai,
         }
     }
 
@@ -184,6 +191,31 @@ impl AccountRuntime {
                 let valid = receive.valid.clone();
                 let revoked = receive.revoked_notifier();
                 state.receive = Some(receive.clone());
+                if let Some(w) = state.autoreply_worker.take() {
+                    w.abort();
+                }
+                let (ar_tx, mut ar_rx) = tokio::sync::mpsc::channel::<crate::ai::autoreply::IncomingMessage>(64);
+                receive.ingress.set_autoreply(ar_tx);
+                let ar_valid = valid.clone();
+                let ar_recv = Arc::downgrade(&receive);
+                let ar_svc = self.autoreply.clone();
+                let ar_ai = self.ai.clone();
+                state.autoreply_worker = Some(tokio::spawn(async move {
+                    while let Some(incoming) = ar_rx.recv().await {
+                        if !ar_valid.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(recv) = ar_recv.upgrade() {
+                            let svc = ar_svc.clone();
+                            let ai_store = ar_ai.clone();
+                            tokio::spawn(async move {
+                                svc.handle_incoming_with_receive(&ai_store, &recv, incoming).await;
+                            });
+                        } else {
+                            break;
+                        }
+                    }
+                }));
                 state.receive_error.clear();
                 let weak = Arc::downgrade(self);
                 let receiver = Arc::downgrade(&receive);
@@ -331,6 +363,7 @@ impl AccountRuntime {
             self.media.clone(),
             self.media_slot.clone(),
             self.events.clone(),
+            self.ai.clone(),
         )
     }
 
@@ -392,6 +425,9 @@ impl AccountRuntime {
             self.store.save(&session).map_err(|_| "khong_luu_duoc_phien_zalo")?;
             if let Some(monitor) = state.monitor.take() {
                 monitor.abort();
+            }
+            if let Some(w) = state.autoreply_worker.take() {
+                w.abort();
             }
             if let Some(receive) = &state.receive {
                 receive.stop();
@@ -479,6 +515,9 @@ impl AccountRuntime {
             let had = state.session.is_some();
             if let Some(monitor) = state.monitor.take() {
                 monitor.abort();
+            }
+            if let Some(w) = state.autoreply_worker.take() {
+                w.abort();
             }
             if let Some(receive) = &state.receive {
                 receive.stop();

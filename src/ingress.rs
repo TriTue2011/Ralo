@@ -1621,6 +1621,7 @@ pub struct Ingress {
     contacts: Mutex<Option<Arc<ContactBook>>>,
     send2me_id: Mutex<String>,
     receipts: Mutex<Option<tokio::sync::mpsc::Sender<(String,String,Value)>>>,
+    autoreply_tx: Mutex<Option<tokio::sync::mpsc::Sender<crate::ai::autoreply::IncomingMessage>>>,
 }
 
 impl Ingress {
@@ -1629,7 +1630,7 @@ impl Ingress {
     pub fn own_uid(&self) -> &str { &self.own }
     pub fn new(store: Arc<Store>,events: Arc<EventHub>,hooks: Arc<Webhooks>,own: String) -> Self {
         Self {store,events,hooks,own,files:Arc::new(crate::zalo::file_async::FileAsync::default()),gate:tokio::sync::Mutex::new(()),seen:Mutex::new(HashMap::new()),
-            pending_ws_events: Arc::default(), read_marker_events: Mutex::new(HashMap::new()),call_service:Mutex::new(None),phone_sync_ctrl:Mutex::new(None),missing_msg_catchup:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),send2me_id:Mutex::new(String::new()),receipts:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
+            pending_ws_events: Arc::default(), read_marker_events: Mutex::new(HashMap::new()),call_service:Mutex::new(None),phone_sync_ctrl:Mutex::new(None),missing_msg_catchup:Mutex::new(None),friends:Mutex::new(None),contacts:Mutex::new(None),send2me_id:Mutex::new(String::new()),receipts:Mutex::new(None),autoreply_tx:Mutex::new(None),reactions:Arc::default(),voice2text:Default::default(),file_downloads:None}
     }
     pub(crate) fn with_reactions(mut self, dir: &std::path::Path) -> Self {
         self.reactions = Arc::new(crate::zalo::reaction::Reactions::open(dir, &self.own));
@@ -1643,6 +1644,7 @@ impl Ingress {
     pub fn set_phone_sync_hook(&self, hook: Arc<dyn Fn(&Value) + Send + Sync>) { *self.phone_sync_ctrl.lock().unwrap() = Some(hook); }
     pub fn set_missing_msg_catchup(&self, hook: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>) { *self.missing_msg_catchup.lock().unwrap() = Some(hook); }
     pub fn set_receipts(&self, sender: tokio::sync::mpsc::Sender<(String,String,Value)>) { *self.receipts.lock().unwrap()=Some(sender); }
+    pub fn set_autoreply(&self, sender: tokio::sync::mpsc::Sender<crate::ai::autoreply::IncomingMessage>) { *self.autoreply_tx.lock().unwrap() = Some(sender); }
     pub fn set_send2me_id(&self, id: &str) {
         let trimmed = id.trim().to_owned();
         *self.send2me_id.lock().unwrap() = trimmed.clone();
@@ -2331,6 +2333,25 @@ impl Ingress {
                 payload["tre_giay"]=json!(tre);
                 payload["tu_hang_cho"]=json!(via=="phone_sync_lp");
                 self.hooks.enqueue("message",payload);
+                if let Some(tx) = self.autoreply_tx.lock().unwrap().clone() {
+                    let _ = tx.try_send(crate::ai::autoreply::IncomingMessage {
+                        account_id: self.own.clone(),
+                        thread_type: kind.clone(),
+                        thread_id: thread.clone(),
+                        sender_id: text(&msg["sender_id"]),
+                        sender_name: text(&msg["sender_name"]),
+                        message_id: text(&msg["id"]),
+                        kind: text(&msg["kind"]),
+                        text: text(&msg["text"]),
+                        is_self: false,
+                        is_stranger: stranger,
+                        contact_status: contact_status.to_owned(),
+                        is_bot: msg["is_bot"] == true || contact_status == "bot",
+                        is_oa: msg["is_oa"] == true || contact_status == "oa",
+                        tre_giay: tre,
+                        tu_hang_cho: via == "phone_sync_lp",
+                    });
+                }
             }
         }
         if count>0 { eprintln!("[tin] {} nhận {count} tin mới (tài khoản {})", auth::now() as u64, self.own); }

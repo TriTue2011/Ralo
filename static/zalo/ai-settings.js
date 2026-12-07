@@ -274,10 +274,9 @@
     return "";
   }
 
-  async function callApiSafe(ctx, path, method, body) {
+  async function callApiWith(fn) {
     try {
-      const res = await ctx.api(path, method, body);
-      return res;
+      return await fn();
     } catch (e) {
       if (e && (e.message === "chua_dang_nhap_app" || e.message === "privacy_locked")) throw e;
       return {
@@ -287,6 +286,10 @@
         confirm_mode: e && e.confirm_mode,
       };
     }
+  }
+
+  function callApiSafe(ctx, path, method, body) {
+    return callApiWith(() => ctx.api(path, method, body));
   }
 
   function closeModalCleanup(dlg, onKey) {
@@ -688,13 +691,26 @@
       return res;
     }
 
+    async function dispatchConfirmed(ctxObj, path, method, payload, secret) {
+      if (typeof payload === "function") {
+        const built = payload(secret);
+        if (typeof FormData !== "undefined" && built instanceof FormData && typeof ctxObj.apiForm === "function") {
+          return callApiWith(() => ctxObj.apiForm(path, built));
+        }
+        const body = (built && typeof built === "object") ? Object.assign({}, built) : {};
+        if (!hasOwn(body, "confirm")) body.confirm = secret;
+        return callApiSafe(ctxObj, path, method, body);
+      }
+      return callApiSafe(ctxObj, path, method, Object.assign({}, payload, { confirm: secret }));
+    }
+
     async function runWithRequiredConfirm(ctxObj, path, method, payload, title) {
       let mode = confirmModeState || "password";
       let secret = await promptConfirm(ctxObj, mode, title);
       if (secret == null) return null;
       if (mode === "need_ai_pin") confirmModeState = "pin";
 
-      let res = await callApiSafe(ctxObj, path, method, Object.assign({}, payload, { confirm: secret }));
+      let res = await dispatchConfirmed(ctxObj, path, method, payload, secret);
       const retryMode = extractConfirmMode(res);
       if (retryMode) {
         if (retryMode === "need_ai_pin") confirmModeState = "need_ai_pin";
@@ -702,7 +718,7 @@
         secret = await promptConfirm(ctxObj, retryMode === "need_ai_pin" ? "need_ai_pin" : (confirmModeState || retryMode), title);
         if (secret == null) return null;
         if (retryMode === "need_ai_pin") confirmModeState = "pin";
-        res = await callApiSafe(ctxObj, path, method, Object.assign({}, payload, { confirm: secret }));
+        res = await dispatchConfirmed(ctxObj, path, method, payload, secret);
       }
       return res;
     }
@@ -1013,12 +1029,103 @@
 
     updatePlatformCardsUi();
 
+    const activeSubTab = (ctx.S && ctx.S.aiSubTab === "autoreply") ? "autoreply" : "sources";
+    const sourcesPanel = h("div", { id: "ai-sources-panel", hidden: activeSubTab !== "sources" },
+      block1,
+      h("div", { class: "ai-src-list" }, sourceCards));
+    const autoReplyPanel = h("div", { id: "ai-autoreply-panel", hidden: activeSubTab !== "autoreply" });
+
+    let tabSourcesBtn = null;
+    let tabAutoReplyBtn = null;
+    let autoReplyLoaded = false;
+
+    async function activateSubTab(nextTab) {
+      const tab = nextTab === "autoreply" ? "autoreply" : "sources";
+      if (ctx.S) ctx.S.aiSubTab = tab;
+      if (tabSourcesBtn) {
+        tabSourcesBtn.setAttribute("aria-selected", tab === "sources" ? "true" : "false");
+        if (tabSourcesBtn.classList && tabSourcesBtn.classList.toggle) {
+          tabSourcesBtn.classList.toggle("is-active", tab === "sources");
+        } else {
+          tabSourcesBtn.className = "ai-subtab" + (tab === "sources" ? " is-active" : "");
+        }
+      }
+      if (tabAutoReplyBtn) {
+        tabAutoReplyBtn.setAttribute("aria-selected", tab === "autoreply" ? "true" : "false");
+        if (tabAutoReplyBtn.classList && tabAutoReplyBtn.classList.toggle) {
+          tabAutoReplyBtn.classList.toggle("is-active", tab === "autoreply");
+        } else {
+          tabAutoReplyBtn.className = "ai-subtab" + (tab === "autoreply" ? " is-active" : "");
+        }
+      }
+      sourcesPanel.hidden = tab !== "sources";
+      autoReplyPanel.hidden = tab !== "autoreply";
+
+      if (tab === "autoreply" && !autoReplyLoaded) {
+        autoReplyLoaded = true;
+        if (typeof window !== "undefined" && window.RaloAiAutoReply && typeof window.RaloAiAutoReply.renderAutoReplyPanel === "function") {
+          try {
+            await window.RaloAiAutoReply.renderAutoReplyPanel(ctx, {
+              targetEl: autoReplyPanel,
+              sources: sources,
+              confirmModeState: confirmModeState,
+              runWithRequiredConfirm: (path, method, body, title) => runWithRequiredConfirm(ctx, path, method, body, title),
+            });
+          } catch (err) {
+            autoReplyLoaded = false;
+            const retryBtn = h("button", {
+              id: "ai-ar-retry-btn",
+              type: "button",
+              class: "btn sm",
+              onclick: () => activateSubTab("autoreply"),
+            }, "Thử lại");
+            putNodes(ctx, autoReplyPanel,
+              h("div", { class: "notice bad ai-ar-load-err" },
+                h("p", {}, "Không tải được mục Tự trả lời: " + String((err && err.message) || err || "Lỗi không rõ")),
+                retryBtn));
+          }
+        } else {
+          autoReplyLoaded = false;
+          putNodes(ctx, autoReplyPanel, h("p", { class: "notice bad" }, "Không tải được mô-đun AI tự trả lời."));
+        }
+      }
+    }
+
+    tabSourcesBtn = h("button", {
+      id: "ai-tab-sources",
+      type: "button",
+      role: "tab",
+      class: "ai-subtab" + (activeSubTab === "sources" ? " is-active" : ""),
+      "data-ai-tab": "sources",
+      "aria-selected": activeSubTab === "sources" ? "true" : "false",
+      onclick: () => activateSubTab("sources"),
+    }, "Nguồn AI & API Keys");
+
+    tabAutoReplyBtn = h("button", {
+      id: "ai-tab-autoreply",
+      type: "button",
+      role: "tab",
+      class: "ai-subtab" + (activeSubTab === "autoreply" ? " is-active" : ""),
+      "data-ai-tab": "autoreply",
+      "aria-selected": activeSubTab === "autoreply" ? "true" : "false",
+      onclick: () => activateSubTab("autoreply"),
+    }, "Tự trả lời");
+
+    const subTabBar = h("div", { class: "ai-subtabs", role: "tablist", "aria-label": "Mục cài đặt AI" },
+      tabSourcesBtn,
+      tabAutoReplyBtn);
+
+    if (activeSubTab === "autoreply") {
+      await activateSubTab("autoreply");
+    }
+
     return h("div", { id: "set-ai", class: "ai-settings" },
       h("div", { class: "ai-settings-hdr" },
         h("h2", {}, "AI & API Keys"),
         h("p", { class: "inote" }, "Cấu hình khoá kết nối Gemini, OpenAI, Máy chủ riêng, Ollama và Home Assistant.")),
-      block1,
-      h("div", { class: "ai-src-list" }, sourceCards));
+      subTabBar,
+      autoReplyPanel,
+      sourcesPanel);
   }
 
   let _menuEl = null;

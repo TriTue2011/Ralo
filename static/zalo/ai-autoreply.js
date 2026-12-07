@@ -1,0 +1,1874 @@
+/* Ralo — Cấu hình AI tự trả lời (P2a), Kho dữ liệu theo phạm trù & Nhật ký.
+   Thuần JS ES2020 (tương thích Safari 15 macOS), chỉ dựng DOM qua h()/textContent, không script inline. */
+(() => {
+  "use strict";
+
+  const hasOwn = (obj, k) => Boolean(obj && Object.prototype.hasOwnProperty.call(obj, k));
+  const MAX_KB_FILE_BYTES = 262144;
+  const MAX_COOLDOWN_S = 86400;
+
+  const STOPWORDS = {
+    a: true,
+    anh: true,
+    ban: true,
+    chao: true,
+    chi: true,
+    cho: true,
+    co: true,
+    cua: true,
+    em: true,
+    gi: true,
+    khong: true,
+    la: true,
+    minh: true,
+    nao: true,
+    nhe: true,
+    oi: true,
+    the: true,
+    thi: true,
+    toi: true,
+    va: true,
+    vay: true,
+    xin: true,
+  };
+
+  function putNodes(ctx, el, ...kids) {
+    if (!el) return;
+    if (ctx && typeof ctx.put === "function") {
+      ctx.put(el, ...kids);
+      return;
+    }
+    const flat = [];
+    for (let i = 0; i < kids.length; i++) {
+      const item = kids[i];
+      if (Array.isArray(item)) {
+        for (let j = 0; j < item.length; j++) {
+          if (item[j] != null && item[j] !== false) flat.push(item[j]);
+        }
+      } else if (item != null && item !== false) {
+        flat.push(item);
+      }
+    }
+    if (typeof el.replaceChildren === "function") {
+      el.replaceChildren.apply(el, flat);
+    } else {
+      while (el.firstChild) el.removeChild(el.firstChild);
+      for (let i = 0; i < flat.length; i++) el.appendChild(flat[i]);
+    }
+  }
+
+  function makeSection(ctx, id, title, ...kids) {
+    if (ctx && typeof ctx.section === "function") {
+      return ctx.section.apply(null, [id, title].concat(kids));
+    }
+    return ctx.h("div", { class: "card", id: id }, ctx.h("h3", {}, title), kids);
+  }
+
+  function foldText(s) {
+    return String(s || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/đ/g, "d")
+      .replace(/Đ/g, "D")
+      .toLowerCase()
+      .trim();
+  }
+
+  function tokenizeFolded(folded) {
+    if (!folded) return [];
+    const parts = folded.split(/[^a-z0-9]+/);
+    const out = [];
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i]) out.push(parts[i]);
+    }
+    return out;
+  }
+
+  function uniqueTokens(tokens) {
+    const seen = Object.create(null);
+    const out = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (!seen[t]) {
+        seen[t] = true;
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  function extractQueryTokens(query) {
+    const folded = foldText(query);
+    const all = uniqueTokens(tokenizeFolded(folded));
+    if (all.length === 0) return [];
+    const content = [];
+    for (let i = 0; i < all.length; i++) {
+      const tok = all[i];
+      if (tok.length >= 2 && !hasOwn(STOPWORDS, tok)) {
+        content.push(tok);
+      }
+    }
+    if (content.length > 0) return content;
+    const len2 = [];
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].length >= 2) len2.push(all[i]);
+    }
+    return len2.length > 0 ? len2 : all;
+  }
+
+  function normalizeScopeList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = Object.create(null);
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+      const id = String(raw[i] || "").trim();
+      if (id && !seen[id]) {
+        seen[id] = true;
+        out.push(id);
+      }
+    }
+    return out;
+  }
+
+  function normalizeRule(raw) {
+    const r = (raw && typeof raw === "object") ? raw : {};
+    const cheDo = (r.che_do === "goi_y" || r.che_do === "nhap_truoc") ? "goi_y" : "tu_gui";
+    const isBat = r.bat !== undefined ? Boolean(r.bat) : Boolean(r.enabled);
+    return {
+      bat: isBat,
+      ai_source_id: String(r.ai_source_id || "").trim(),
+      che_do: cheDo,
+      data_scope: normalizeScopeList(r.data_scope),
+    };
+  }
+
+  function normalizeSpecificRule(raw) {
+    const base = normalizeRule(raw);
+    const r = (raw && typeof raw === "object") ? raw : {};
+    return {
+      id: String(r.id || "").trim(),
+      ten: String(r.ten || r.name || r.label || "").trim(),
+      bat: base.bat,
+      ai_source_id: base.ai_source_id,
+      che_do: base.che_do,
+      data_scope: base.data_scope,
+    };
+  }
+
+  function normalizeConfig(raw) {
+    const src = (raw && typeof raw === "object" && raw.config && typeof raw.config === "object")
+      ? raw.config
+      : ((raw && typeof raw === "object") ? raw : {});
+
+    const rawCdSrc = src.cooldown_s !== undefined ? src.cooldown_s : src.cooldown_giay;
+    const rawCooldown = Number(rawCdSrc);
+    const cooldown_s = (
+      rawCdSrc !== undefined &&
+      rawCdSrc !== null &&
+      rawCdSrc !== "" &&
+      Number.isFinite(rawCooldown) &&
+      rawCooldown >= 0
+    ) ? Math.min(MAX_COOLDOWN_S, rawCooldown) : 30;
+
+    const rawMinConf = Number(src.min_confidence);
+    const min_confidence = (
+      src.min_confidence !== undefined &&
+      src.min_confidence !== null &&
+      src.min_confidence !== "" &&
+      Number.isFinite(rawMinConf) &&
+      rawMinConf >= 0 &&
+      rawMinConf <= 1
+    ) ? rawMinConf : 0.25;
+
+    const rawMaxDelay = Number(src.max_tre_giay);
+    const max_tre_giay = (
+      src.max_tre_giay !== undefined &&
+      src.max_tre_giay !== null &&
+      Number.isFinite(rawMaxDelay) &&
+      rawMaxDelay >= 0
+    ) ? rawMaxDelay : 0;
+
+    const specificUsersRaw = Array.isArray(src.nguoi_cu_the) ? src.nguoi_cu_the : [];
+    const nguoi_cu_the = [];
+    for (let i = 0; i < specificUsersRaw.length; i++) {
+      nguoi_cu_the.push(normalizeSpecificRule(specificUsersRaw[i]));
+    }
+
+    const specificGroupsRaw = Array.isArray(src.nhom) ? src.nhom : [];
+    const nhom = [];
+    for (let i = 0; i < specificGroupsRaw.length; i++) {
+      nhom.push(normalizeSpecificRule(specificGroupsRaw[i]));
+    }
+
+    return {
+      bat_tong: Boolean(src.bat_tong),
+      cooldown_s: cooldown_s,
+      min_confidence: min_confidence,
+      max_tre_giay: max_tre_giay,
+      nguoi_la: normalizeRule(src.nguoi_la),
+      danh_ba: normalizeRule(src.danh_ba),
+      nguoi_cu_the: nguoi_cu_the,
+      nhom: nhom,
+    };
+  }
+
+  function filterScopesForGroup(categories, groupKind) {
+    const list = Array.isArray(categories) ? categories : [];
+    if (groupKind === "nguoi_la") {
+      const out = [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] && list[i].cong_khai === true) out.push(list[i]);
+      }
+      return out;
+    }
+    return list.slice();
+  }
+
+  function matchGroupRule(config, incoming) {
+    const cfg = normalizeConfig(config);
+    if (!cfg.bat_tong) {
+      return {
+        match: false,
+        matched: false,
+        groupKind: "",
+        group_kind: "",
+        publicOnly: false,
+        rule: null,
+        reason: "bat_tong_tat",
+      };
+    }
+    if (!incoming || typeof incoming !== "object") {
+      return {
+        match: false,
+        matched: false,
+        groupKind: "",
+        group_kind: "",
+        publicOnly: false,
+        rule: null,
+        reason: "khong_co_tin_nhan",
+      };
+    }
+
+    if (incoming.is_self || incoming.isSelf || incoming.from_me || incoming.fromMe || incoming.self) {
+      return { match: false, matched: false, groupKind: "", group_kind: "", publicOnly: false, rule: null, reason: "self_message" };
+    }
+    const senderKind = String(incoming.sender_kind || incoming.senderKind || "").toLowerCase();
+    const threadKind = String(incoming.thread_kind || incoming.threadKind || "").toLowerCase();
+    const threadId = String(incoming.thread_id || incoming.threadId || incoming.group_id || incoming.groupId || incoming.peer_id || "").trim();
+    const senderId = String(incoming.sender_id || incoming.senderId || incoming.uid || incoming.user_id || "").trim();
+
+    if (incoming.is_bot || incoming.isBot || senderKind === "bot" || threadKind === "bot") {
+      return { match: false, matched: false, groupKind: "", group_kind: "", publicOnly: false, rule: null, reason: "bot" };
+    }
+    if (incoming.is_oa || incoming.isOa || senderKind === "oa" || threadKind === "oa") {
+      return { match: false, matched: false, groupKind: "", group_kind: "", publicOnly: false, rule: null, reason: "oa" };
+    }
+    if (incoming.is_cloud || incoming.isCloud || senderKind === "cloud" || threadKind === "cloud" || threadId === "cloud") {
+      return { match: false, matched: false, groupKind: "", group_kind: "", publicOnly: false, rule: null, reason: "cloud" };
+    }
+    if (incoming.queued || incoming.is_queued || incoming.isQueued || incoming.is_history || incoming.from_queue || incoming.tu_hang_cho) {
+      return { match: false, matched: false, groupKind: "", group_kind: "", publicOnly: false, rule: null, reason: "queued" };
+    }
+    if (cfg.max_tre_giay > 0 && typeof incoming.tre_giay === "number" && incoming.tre_giay > cfg.max_tre_giay) {
+      return { match: false, matched: false, groupKind: "", group_kind: "", publicOnly: false, rule: null, reason: "too_old" };
+    }
+
+    const msgType = String(incoming.kind || incoming.msg_type || incoming.type || "").toLowerCase();
+    if (msgType && msgType !== "text" && msgType !== "chat" && msgType !== "webchat") {
+      return { match: false, matched: false, groupKind: "", group_kind: "", publicOnly: false, rule: null, reason: "non_text" };
+    }
+    const text = typeof incoming.text === "string"
+      ? incoming.text
+      : (typeof incoming.content === "string" ? incoming.content : "");
+    if (!text.trim()) {
+      return { match: false, matched: false, groupKind: "", group_kind: "", publicOnly: false, rule: null, reason: "non_text" };
+    }
+
+    const threadType = String(incoming.thread_type || incoming.threadType || "").toLowerCase();
+    const isGroup = Boolean(
+      incoming.is_group ||
+      incoming.isGroup ||
+      threadType === "group" ||
+      incoming.group_id ||
+      incoming.groupId
+    );
+
+    // 1. Người cụ thể (ưu tiên cao nhất)
+    for (let i = 0; i < cfg.nguoi_cu_the.length; i++) {
+      const item = cfg.nguoi_cu_the[i];
+      if (!item.id) continue;
+      if ((senderId && item.id === senderId) || (!isGroup && threadId && item.id === threadId)) {
+        if (!item.bat) {
+          return {
+            match: false,
+            matched: false,
+            groupKind: "nguoi_cu_the",
+            group_kind: "nguoi_cu_the",
+            publicOnly: false,
+            rule: item,
+            reason: "rule_disabled",
+          };
+        }
+        return {
+          match: true,
+          matched: true,
+          groupKind: "nguoi_cu_the",
+          group_kind: "nguoi_cu_the",
+          publicOnly: false,
+          rule: item,
+          reason: "matched",
+        };
+      }
+    }
+
+    // 2. Nhóm cụ thể
+    if (isGroup) {
+      const grpId = String(incoming.group_id || incoming.groupId || threadId).trim();
+      for (let i = 0; i < cfg.nhom.length; i++) {
+        const grp = cfg.nhom[i];
+        if (!grp.id) continue;
+        if (grpId && grp.id === grpId) {
+          if (!grp.bat) {
+            return {
+              match: false,
+              matched: false,
+              groupKind: "nhom",
+              group_kind: "nhom",
+              publicOnly: false,
+              rule: grp,
+              reason: "rule_disabled",
+            };
+          }
+          return {
+            match: true,
+            matched: true,
+            groupKind: "nhom",
+            group_kind: "nhom",
+            publicOnly: false,
+            rule: grp,
+            reason: "matched",
+          };
+        }
+      }
+      return {
+        match: false,
+        matched: false,
+        groupKind: "nhom",
+        group_kind: "nhom",
+        publicOnly: false,
+        rule: null,
+        reason: "no_group_rule",
+      };
+    }
+
+    // 3. Danh bạ
+    const contactStatus = String(incoming.contact_status || incoming.contactStatus || "").toLowerCase();
+    const isStrangerExplicit = incoming.is_stranger === true || incoming.isStranger === true || contactStatus === "stranger";
+    const isFriend = !isStrangerExplicit && Boolean(
+      incoming.is_friend ||
+      incoming.isFriend ||
+      incoming.in_contacts ||
+      incoming.inContacts ||
+      incoming.is_contact ||
+      incoming.isContact ||
+      contactStatus === "friend" ||
+      incoming.group_kind === "danh_ba" ||
+      incoming.is_stranger === false ||
+      incoming.isStranger === false
+    );
+    if (isFriend) {
+      if (!cfg.danh_ba.bat) {
+        return {
+          match: false,
+          matched: false,
+          groupKind: "danh_ba",
+          group_kind: "danh_ba",
+          publicOnly: false,
+          rule: cfg.danh_ba,
+          reason: "rule_disabled",
+        };
+      }
+      return {
+        match: true,
+        matched: true,
+        groupKind: "danh_ba",
+        group_kind: "danh_ba",
+        publicOnly: false,
+        rule: cfg.danh_ba,
+        reason: "matched",
+      };
+    }
+
+    // 4. Người lạ (bắt buộc publicOnly: true)
+    if (!cfg.nguoi_la.bat) {
+      return {
+        match: false,
+        matched: false,
+        groupKind: "nguoi_la",
+        group_kind: "nguoi_la",
+        publicOnly: true,
+        rule: cfg.nguoi_la,
+        reason: "rule_disabled",
+      };
+    }
+    return {
+      match: true,
+      matched: true,
+      groupKind: "nguoi_la",
+      group_kind: "nguoi_la",
+      publicOnly: true,
+      rule: cfg.nguoi_la,
+      reason: "matched",
+    };
+  }
+
+  function extractDocChunks(doc) {
+    if (!doc) return [];
+    if (typeof doc === "string") {
+      return doc.trim() ? [{ filename: "", text: doc.trim() }] : [];
+    }
+    const fname = String(doc.filename || doc.name || "");
+    if (Array.isArray(doc.chunks) && doc.chunks.length > 0) {
+      const out = [];
+      for (let i = 0; i < doc.chunks.length; i++) {
+        const ch = doc.chunks[i];
+        const t = typeof ch === "string" ? ch : String((ch && (ch.text || ch.content)) || "");
+        if (t.trim()) out.push({ filename: fname, text: t.trim() });
+      }
+      return out;
+    }
+    const rawText = String(doc.content || doc.text || "");
+    if (!rawText.trim()) return [];
+    const blocks = rawText.split(/\n\s*\n+/);
+    const out = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i].trim();
+      if (!blk) continue;
+      if (blk.length <= 450) {
+        out.push({ filename: fname, text: blk });
+      } else {
+        const lines = blk.split(/\n+/);
+        let buf = "";
+        for (let j = 0; j < lines.length; j++) {
+          const line = lines[j].trim();
+          if (!line) continue;
+          if (buf && (buf.length + line.length + 1) > 450) {
+            out.push({ filename: fname, text: buf });
+            buf = line;
+          } else {
+            buf = buf ? (buf + "\n" + line) : line;
+          }
+        }
+        if (buf) out.push({ filename: fname, text: buf });
+      }
+    }
+    return out;
+  }
+
+  function scoreTextMatch(queryTokens, queryFolded, targetText) {
+    const folded = foldText(targetText);
+    if (!folded || queryTokens.length === 0) return { score: 0, hits: 0 };
+    const tokens = tokenizeFolded(folded);
+    const tokenSet = Object.create(null);
+    for (let i = 0; i < tokens.length; i++) tokenSet[tokens[i]] = true;
+    const condensed = folded.replace(/[^a-z0-9]/g, "");
+
+    let hits = 0;
+    for (let i = 0; i < queryTokens.length; i++) {
+      const q = queryTokens[i];
+      if (hasOwn(tokenSet, q) || (q.length >= 4 && condensed.indexOf(q) !== -1)) {
+        hits++;
+      }
+    }
+    if (hits === 0) return { score: 0, hits: 0 };
+    let score = hits / queryTokens.length;
+    if (queryFolded.length >= 6 && folded.indexOf(queryFolded) !== -1) {
+      score = Math.min(1, score + 0.2);
+    }
+    return { score: Math.min(1, score), hits: hits };
+  }
+
+  function groupDocsByCat(docsOrMap) {
+    if (!docsOrMap) return {};
+    if (Array.isArray(docsOrMap)) {
+      const grouped = Object.create(null);
+      for (let i = 0; i < docsOrMap.length; i++) {
+        const doc = docsOrMap[i];
+        if (!doc || !doc.category_id) continue;
+        if (!grouped[doc.category_id]) grouped[doc.category_id] = [];
+        grouped[doc.category_id].push(doc);
+      }
+      return grouped;
+    }
+    return typeof docsOrMap === "object" ? docsOrMap : {};
+  }
+
+  function retrieveLocal(categories, docsByCat, query, allowedScope, publicOnly, minConfidence) {
+    const minConf = (typeof minConfidence === "number" && Number.isFinite(minConfidence)) ? minConfidence : 0.25;
+    const cats = Array.isArray(categories) ? categories : [];
+    const docsMap = groupDocsByCat(docsByCat);
+    const qTokens = extractQueryTokens(query);
+    const qFolded = foldText(query);
+
+    if (qTokens.length === 0) {
+      return {
+        grounded: false,
+        confidence: 0,
+        routed_category_id: "",
+        routed_category_label: "",
+        snippets: [],
+        reason: "empty_query",
+      };
+    }
+
+    let allowMap = null;
+    if (Array.isArray(allowedScope)) {
+      if (allowedScope.length === 0) {
+        return {
+          grounded: false,
+          confidence: 0,
+          routed_category_id: "",
+          routed_category_label: "",
+          snippets: [],
+          reason: "empty_scope",
+        };
+      }
+      allowMap = Object.create(null);
+      for (let i = 0; i < allowedScope.length; i++) {
+        const sid = String(allowedScope[i] || "").trim();
+        if (sid) allowMap[sid] = true;
+      }
+    }
+
+    const eligibleCats = [];
+    for (let i = 0; i < cats.length; i++) {
+      const cat = cats[i];
+      if (!cat || !cat.id) continue;
+      if (publicOnly && cat.cong_khai !== true) continue;
+      if (allowMap && !hasOwn(allowMap, cat.id)) continue;
+      eligibleCats.push(cat);
+    }
+
+    if (eligibleCats.length === 0) {
+      return {
+        grounded: false,
+        confidence: 0,
+        routed_category_id: "",
+        routed_category_label: "",
+        snippets: [],
+        reason: "no_eligible_categories",
+      };
+    }
+
+    let best = null;
+    for (let i = 0; i < eligibleCats.length; i++) {
+      const cat = eligibleCats[i];
+      const docs = Array.isArray(docsMap[cat.id]) ? docsMap[cat.id] : [];
+      const catMeta = String(cat.label || cat.name || "") + " " + String(cat.description || "");
+      const metaMatch = scoreTextMatch(qTokens, qFolded, catMeta);
+
+      const matchedChunks = [];
+      let topChunkScore = 0;
+      const catTokenHits = Object.create(null);
+
+      for (let d = 0; d < docs.length; d++) {
+        const chunks = extractDocChunks(docs[d]);
+        for (let c = 0; c < chunks.length; c++) {
+          const ch = chunks[c];
+          const res = scoreTextMatch(qTokens, qFolded, ch.text);
+          if (res.hits > 0) {
+            const chFolded = foldText(ch.text);
+            const chToks = tokenizeFolded(chFolded);
+            const chSet = Object.create(null);
+            for (let k = 0; k < chToks.length; k++) chSet[chToks[k]] = true;
+            const chCond = chFolded.replace(/[^a-z0-9]/g, "");
+            for (let k = 0; k < qTokens.length; k++) {
+              const qt = qTokens[k];
+              if (hasOwn(chSet, qt) || (qt.length >= 4 && chCond.indexOf(qt) !== -1)) {
+                catTokenHits[qt] = true;
+              }
+            }
+            if (res.score > topChunkScore) topChunkScore = res.score;
+            matchedChunks.push({
+              category_id: cat.id,
+              category_label: cat.label || cat.name || cat.id,
+              filename: ch.filename,
+              text: ch.text,
+              score: Number(res.score.toFixed(3)),
+            });
+          }
+        }
+      }
+
+      if (matchedChunks.length === 0) continue;
+
+      matchedChunks.sort((a, b) => b.score - a.score);
+      const uniqueHitCount = Object.keys(catTokenHits).length;
+      const aggregateScore = uniqueHitCount / qTokens.length;
+      let catConf = Math.max(topChunkScore, aggregateScore);
+      if (metaMatch.hits > 0) {
+        catConf = Math.min(1, catConf + 0.08 * metaMatch.score);
+      }
+      catConf = Number(Math.min(1, catConf).toFixed(3));
+
+      if (!best || catConf > best.confidence) {
+        best = {
+          category: cat,
+          confidence: catConf,
+          snippets: matchedChunks.slice(0, 3),
+        };
+      }
+    }
+
+    if (!best) {
+      return {
+        grounded: false,
+        confidence: 0,
+        routed_category_id: "",
+        routed_category_label: "",
+        snippets: [],
+        reason: "insufficient_evidence",
+      };
+    }
+
+    const grounded = best.confidence >= minConf && best.snippets.length > 0;
+    return {
+      grounded: grounded,
+      confidence: best.confidence,
+      routed_category_id: best.category.id,
+      routed_category_label: best.category.label || best.category.name || best.category.id,
+      snippets: best.snippets,
+      reason: grounded ? "grounded" : "insufficient_evidence",
+    };
+  }
+
+  function getCooldownTs(map, key) {
+    if (!map) return null;
+    if (typeof map.get === "function") {
+      const v = map.get(key);
+      return typeof v === "number" ? v : null;
+    }
+    return typeof map[key] === "number" ? map[key] : null;
+  }
+
+  function setCooldownTs(map, key, ts) {
+    if (!map) return;
+    if (typeof map.set === "function") map.set(key, ts);
+    else map[key] = ts;
+  }
+
+  async function simulateIncoming(arg1, arg2, arg3, arg4, arg5) {
+    let config;
+    let categories;
+    let docsByCat;
+    let incoming;
+    let d;
+    let isOptsForm = false;
+
+    if (arguments.length === 1 && arg1 && typeof arg1 === "object" && (hasOwn(arg1, "message") || hasOwn(arg1, "incoming") || hasOwn(arg1, "config"))) {
+      isOptsForm = true;
+      config = arg1.config;
+      categories = arg1.categories;
+      docsByCat = arg1.docsByCat || arg1.docs;
+      incoming = arg1.message || arg1.incoming;
+      d = {
+        cooldownMap: arg1.cooldownMap || arg1.state,
+        now: arg1.now,
+        nowMs: arg1.nowMs,
+        callAi: arg1.callAi,
+        sendMessage: arg1.sendMessage,
+      };
+    } else {
+      config = arg1;
+      categories = arg2;
+      docsByCat = arg3;
+      incoming = arg4;
+      d = (arg5 && typeof arg5 === "object") ? arg5 : {};
+    }
+
+    const cfg = normalizeConfig(config);
+    const match = matchGroupRule(cfg, incoming);
+    if (!match.matched || !match.rule) {
+      return {
+        sent: false,
+        skipped: true,
+        outcome: "bo_qua",
+        status: "bo_qua",
+        rule_kind: match.groupKind || "",
+        reason: match.reason,
+        match: match,
+        retrieval: null,
+        reply: "",
+        draft: "",
+      };
+    }
+
+    const threadType = String((incoming && (incoming.thread_type || incoming.threadType)) || ((incoming && (incoming.is_group || incoming.isGroup)) ? "group" : "user"));
+    const threadId = String((incoming && (incoming.thread_id || incoming.threadId || incoming.group_id || incoming.groupId || incoming.sender_id || incoming.senderId)) || "");
+    const cooldownKey = threadType + ":" + threadId;
+    const rawNow = typeof d.now === "function"
+      ? Number(d.now())
+      : (typeof d.now === "number" ? d.now : (typeof d.nowMs === "number" ? d.nowMs : Date.now()));
+    const nowSec = (isOptsForm && typeof d.now === "number" && d.now < 1e11) ? rawNow : (rawNow / 1000);
+    const lastSec = getCooldownTs(d.cooldownMap, cooldownKey);
+    if (lastSec !== null && cfg.cooldown_s > 0 && (nowSec - lastSec) < cfg.cooldown_s) {
+      return {
+        sent: false,
+        skipped: false,
+        outcome: "cooldown",
+        status: "cooldown",
+        rule_kind: match.groupKind,
+        reason: "cooldown_active",
+        match: match,
+        retrieval: null,
+        reply: "",
+        draft: "",
+      };
+    }
+
+    const queryText = typeof incoming.text === "string" ? incoming.text : String(incoming.content || "");
+    const retrieval = retrieveLocal(
+      categories,
+      docsByCat,
+      queryText,
+      match.rule.data_scope,
+      match.publicOnly,
+      cfg.min_confidence
+    );
+
+    if (!retrieval.grounded) {
+      return {
+        sent: false,
+        skipped: false,
+        outcome: "nhap_khong_du_du_lieu",
+        status: "nhap_khong_du_du_lieu",
+        rule_kind: match.groupKind,
+        reason: retrieval.reason || "khong_du_du_lieu",
+        match: match,
+        retrieval: retrieval,
+        confidence: retrieval.confidence,
+        routed_category_id: retrieval.routed_category_id,
+        routed_category_label: retrieval.routed_category_label,
+        reply: "",
+        draft: "",
+      };
+    }
+
+    if (typeof d.callAi !== "function") {
+      return {
+        sent: false,
+        skipped: false,
+        outcome: "loi_ai",
+        status: "loi_ai",
+        rule_kind: match.groupKind,
+        reason: "thieu_call_ai",
+        match: match,
+        retrieval: retrieval,
+        confidence: retrieval.confidence,
+        routed_category_id: retrieval.routed_category_id,
+        routed_category_label: retrieval.routed_category_label,
+        reply: "",
+        draft: "",
+      };
+    }
+
+    const snippetTexts = retrieval.snippets.map((sn) => String((sn && sn.text) || "")).join("\n");
+    const promptText = "Dữ liệu:\n" + snippetTexts + "\n\nCâu hỏi:\n" + queryText;
+    let aiResp;
+    try {
+      aiResp = await d.callAi({
+        ai_source_id: match.rule.ai_source_id,
+        source_id: match.rule.ai_source_id,
+        query: queryText,
+        prompt: promptText,
+        incoming: incoming,
+        rule: match.rule,
+        retrieval: retrieval,
+        snippets: retrieval.snippets,
+        routed_category_id: retrieval.routed_category_id,
+        routed_category_label: retrieval.routed_category_label,
+        toString: function () { return this.prompt; },
+      });
+    } catch (e) {
+      return {
+        sent: false,
+        skipped: false,
+        outcome: "loi_ai",
+        status: "loi_ai",
+        rule_kind: match.groupKind,
+        reason: String((e && (e.error || e.message)) || e || "loi_ai"),
+        match: match,
+        retrieval: retrieval,
+        confidence: retrieval.confidence,
+        routed_category_id: retrieval.routed_category_id,
+        routed_category_label: retrieval.routed_category_label,
+        reply: "",
+        draft: "",
+      };
+    }
+
+    const replyText = String(
+      typeof aiResp === "string"
+        ? aiResp
+        : (aiResp && (aiResp.reply || aiResp.text || aiResp.content)) || ""
+    ).trim();
+
+    if (!replyText || replyText.indexOf("KHONG_DU_DU_LIEU") !== -1 || foldText(replyText) === "khong_du_du_lieu") {
+      return {
+        sent: false,
+        skipped: false,
+        outcome: "nhap_khong_du_du_lieu",
+        status: "nhap_khong_du_du_lieu",
+        rule_kind: match.groupKind,
+        reason: "ai_khong_du_du_lieu",
+        match: match,
+        retrieval: retrieval,
+        confidence: retrieval.confidence,
+        routed_category_id: retrieval.routed_category_id,
+        routed_category_label: retrieval.routed_category_label,
+        reply: "",
+        draft: "",
+      };
+    }
+
+    if (match.rule.che_do === "tu_gui") {
+      if (typeof d.sendMessage === "function") {
+        try {
+          if (isOptsForm) {
+            await d.sendMessage({ thread_type: threadType, thread_id: threadId, text: replyText, message: replyText });
+          } else {
+            await d.sendMessage(threadType, threadId, replyText);
+          }
+        } catch (e) {
+          return {
+            sent: false,
+            skipped: false,
+            outcome: "loi_gui",
+            status: "loi_gui",
+            rule_kind: match.groupKind,
+            reason: String((e && (e.error || e.message)) || e || "loi_gui"),
+            match: match,
+            retrieval: retrieval,
+            confidence: retrieval.confidence,
+            routed_category_id: retrieval.routed_category_id,
+            routed_category_label: retrieval.routed_category_label,
+            reply: replyText,
+            draft: replyText,
+          };
+        }
+      }
+      setCooldownTs(d.cooldownMap, cooldownKey, nowSec);
+      return {
+        sent: true,
+        skipped: false,
+        outcome: "da_gui",
+        status: "da_gui",
+        rule_kind: match.groupKind,
+        reason: "sent",
+        match: match,
+        retrieval: retrieval,
+        confidence: retrieval.confidence,
+        routed_category_id: retrieval.routed_category_id,
+        routed_category_label: retrieval.routed_category_label,
+        reply: replyText,
+        draft: "",
+      };
+    }
+
+    return {
+      sent: false,
+      skipped: false,
+      outcome: "nhap_goi_y",
+      status: "nhap_goi_y",
+      rule_kind: match.groupKind,
+      reason: "che_do_goi_y",
+      match: match,
+      retrieval: retrieval,
+      confidence: retrieval.confidence,
+      routed_category_id: retrieval.routed_category_id,
+      routed_category_label: retrieval.routed_category_label,
+      reply: replyText,
+      draft: replyText,
+    };
+  }
+
+  const LOG_OUTCOME_MAP = {
+    da_gui: { label: "Đã gửi", cls: "ok" },
+    da_goi_y: { label: "Nháp (gợi ý)", cls: "warn" },
+    nhap_goi_y: { label: "Nháp (gợi ý)", cls: "warn" },
+    bo_qua_khong_du_du_lieu: { label: "Nháp (thiếu dữ liệu)", cls: "warn" },
+    nhap_khong_du_du_lieu: { label: "Nháp (thiếu dữ liệu)", cls: "warn" },
+    bo_qua_cooldown: { label: "Bỏ qua (chờ cooldown)", cls: "muted" },
+    cooldown: { label: "Bỏ qua (chờ cooldown)", cls: "muted" },
+    bo_qua_vong_lap: { label: "Bỏ qua (tránh vòng lặp)", cls: "muted" },
+    bo_qua_qua_tai: { label: "Bỏ qua (quá tải)", cls: "warn" },
+    bo_qua: { label: "Bỏ qua", cls: "muted" },
+    loi_ai: { label: "Lỗi AI", cls: "bad" },
+    loi_gui: { label: "Lỗi gửi", cls: "bad" },
+  };
+
+  function formatLogOutcome(outcome) {
+    const key = String(outcome || "").trim();
+    if (key && hasOwn(LOG_OUTCOME_MAP, key)) {
+      const hit = LOG_OUTCOME_MAP[key];
+      return { label: hit.label, cls: hit.cls };
+    }
+    return { label: key || "Không rõ", cls: "muted" };
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return Math.round(n) + " B";
+    return (n / 1024).toFixed(1) + " KB";
+  }
+
+  function formatLogTime(ts) {
+    if (ts == null || ts === "") return "—";
+    let d;
+    if (typeof ts === "number") {
+      d = new Date(ts > 1e12 ? ts : ts * 1000);
+    } else {
+      d = new Date(String(ts));
+    }
+    if (!d || Number.isNaN(d.getTime())) return String(ts);
+    const pad = (n) => (n < 10 ? "0" + n : String(n));
+    return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) +
+      " " + pad(d.getDate()) + "/" + pad(d.getMonth() + 1);
+  }
+
+  function readFileAsText(file) {
+    if (file && typeof file.text === "function") {
+      return file.text();
+    }
+    if (typeof FileReader !== "undefined") {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Không đọc được tệp"));
+        reader.readAsText(file);
+      });
+    }
+    return Promise.reject(new Error("Trình duyệt không hỗ trợ đọc tệp"));
+  }
+
+  async function renderAutoReplyPanel(ctx, opts) {
+    const h = ctx.h;
+    const o = (opts && typeof opts === "object") ? opts : {};
+    const targetEl = o.targetEl;
+    const sources = Array.isArray(o.sources) ? o.sources : [];
+    const runConfirm = typeof o.runWithRequiredConfirm === "function"
+      ? o.runWithRequiredConfirm
+      : ((path, method, body) => {
+          if (typeof body === "function") {
+            const built = body("");
+            if (typeof FormData !== "undefined" && built instanceof FormData && typeof ctx.apiForm === "function") {
+              return ctx.apiForm(path, built);
+            }
+            return ctx.api(path, method, built);
+          }
+          return ctx.api(path, method, body);
+        });
+
+    if (!targetEl) return null;
+    putNodes(ctx, targetEl, h("p", { class: "inote" }, "Đang tải cấu hình tự trả lời…"));
+
+    const state = {
+      config: normalizeConfig({}),
+      categories: [],
+      docsByCat: Object.create(null),
+      logs: [],
+      logsError: "",
+    };
+    let uploadBusy = false;
+
+    async function loadDocsForCategory(catId, fallbackCat) {
+      try {
+        const res = await ctx.api("/api/ai/kb/categories/" + encodeURIComponent(catId) + "/docs");
+        state.docsByCat[catId] = (res && Array.isArray(res.docs))
+          ? res.docs
+          : ((fallbackCat && Array.isArray(fallbackCat.docs)) ? fallbackCat.docs : []);
+      } catch (_e) {
+        state.docsByCat[catId] = (fallbackCat && Array.isArray(fallbackCat.docs)) ? fallbackCat.docs : [];
+      }
+    }
+
+    async function reloadCategoriesAndDocs() {
+      const catRes = await ctx.api("/api/ai/kb/categories");
+      if (!catRes || catRes.error) {
+        throw new Error(String((catRes && catRes.error) || "Không tải lại được danh mục kho dữ liệu"));
+      }
+      state.categories = Array.isArray(catRes.categories) ? catRes.categories : [];
+      const nextDocs = Object.create(null);
+      await Promise.all(state.categories.map(async (cat) => {
+        if (!cat || !cat.id) return;
+        try {
+          const res = await ctx.api("/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs");
+          nextDocs[cat.id] = (res && Array.isArray(res.docs))
+            ? res.docs
+            : (Array.isArray(cat.docs) ? cat.docs : []);
+        } catch (_e) {
+          nextDocs[cat.id] = Array.isArray(cat.docs) ? cat.docs : [];
+        }
+      }));
+      state.docsByCat = nextDocs;
+    }
+
+    async function reloadLogs() {
+      const logRes = await ctx.api("/api/ai/autoreply/logs?limit=50");
+      if (!logRes || logRes.error) {
+        throw new Error(String((logRes && logRes.error) || "Không tải được nhật ký"));
+      }
+      state.logsError = "";
+      state.logs = Array.isArray(logRes.logs) ? logRes.logs : [];
+    }
+
+    try {
+      const logPromise = Promise.resolve()
+        .then(() => ctx.api("/api/ai/autoreply/logs?limit=50"))
+        .catch((err) => ({
+          error: String((err && err.message) || err || "Không tải được nhật ký"),
+        }));
+      const results = await Promise.all([
+        ctx.api("/api/ai/autoreply"),
+        ctx.api("/api/ai/kb/categories"),
+        logPromise,
+      ]);
+      const arRes = results[0];
+      const catRes = results[1];
+      const logRes = results[2];
+
+      if (!arRes || arRes.error) {
+        throw new Error(String((arRes && arRes.error) || "Không tải được cấu hình tự trả lời"));
+      }
+      if (!catRes || catRes.error) {
+        throw new Error(String((catRes && catRes.error) || "Không tải được danh mục kho dữ liệu"));
+      }
+      state.config = normalizeConfig(arRes);
+      state.categories = Array.isArray(catRes.categories) ? catRes.categories : [];
+      if (!logRes || logRes.error) {
+        state.logsError = String((logRes && logRes.error) || "Không tải được nhật ký tự trả lời");
+        state.logs = [];
+      } else {
+        state.logsError = "";
+        state.logs = Array.isArray(logRes.logs) ? logRes.logs : [];
+      }
+
+      await Promise.all(state.categories.map((cat) => (cat && cat.id ? loadDocsForCategory(cat.id, cat) : Promise.resolve())));
+    } catch (e) {
+      const msg = String((e && e.message) || e || "Lỗi không rõ");
+      const retryBtn = h("button", {
+        id: "ai-ar-retry-btn",
+        type: "button",
+        class: "btn sm",
+        onclick: () => {
+          renderAutoReplyPanel(ctx, opts).catch(() => {});
+        },
+      }, "Thử lại");
+      putNodes(ctx, targetEl,
+        h("div", { class: "notice bad ai-ar-load-err" },
+          h("p", {}, "Không tải được cấu hình tự trả lời: " + msg),
+          retryBtn));
+      throw e;
+    }
+
+    // ---- Section 1: Công tắc tổng & an toàn ----
+    const masterToggle = h("input", { id: "ai-ar-master-toggle", type: "checkbox" });
+    masterToggle.checked = Boolean(state.config.bat_tong);
+
+    const cooldownInput = h("input", {
+      id: "ai-ar-cooldown",
+      type: "number",
+      min: "0",
+      max: String(MAX_COOLDOWN_S),
+      value: String(state.config.cooldown_s),
+    });
+    cooldownInput.value = String(state.config.cooldown_s);
+
+    const minConfInput = h("input", {
+      id: "ai-ar-min-conf",
+      type: "number",
+      step: "0.05",
+      min: "0.15",
+      max: "0.95",
+      value: String(state.config.min_confidence),
+    });
+    minConfInput.value = String(state.config.min_confidence);
+
+    const saveCfgBtn = h("button", { id: "ai-ar-save-btn", type: "button", class: "btn primary" }, "Lưu cấu hình tự trả lời");
+
+    const section1 = makeSection(ctx, "ai-ar-overview", "Công tắc tổng & an toàn",
+      h("div", { class: "ai-ar-safety-banner notice" },
+        "Chế độ mặc định: Tự gửi khi cổng nối đất ĐẠT. Nếu không đủ dữ liệu, hệ thống KHÔNG gửi và rơi về nháp."),
+      h("label", { class: "ai-ar-toggle-row", for: "ai-ar-master-toggle" },
+        masterToggle,
+        h("span", {}, "Bật AI tự trả lời")),
+      h("div", { class: "ai-ar-settings-row" },
+        h("div", { class: "field" },
+          h("label", { for: "ai-ar-cooldown" }, "Thời gian chờ giữa 2 lần trả lời (giây)"),
+          cooldownInput),
+        h("div", { class: "field" },
+          h("label", { for: "ai-ar-min-conf" }, "Ngưỡng tin cậy nối đất (0.15 – 0.95)"),
+          minConfInput)),
+      h("div", { class: "ai-src-actions" }, saveCfgBtn));
+
+    // ---- Section 2: Ma trận cấu hình theo nhóm ----
+    const matrixWrap = h("div", { id: "ai-ar-matrix", class: "ai-ar-matrix" });
+    const rowRefs = {
+      nguoi_la: null,
+      danh_ba: null,
+      nguoi_cu_the: [],
+      nhom: [],
+    };
+
+    function buildSourceSelect(selectedSourceId) {
+      const optEls = [h("option", { value: "" }, "-- Dùng AI mặc định --")];
+      const seen = Object.create(null);
+      for (let i = 0; i < sources.length; i++) {
+        const s = sources[i];
+        if (!s || !s.id || seen[s.id]) continue;
+        seen[s.id] = true;
+        optEls.push(h("option", { value: s.id, selected: s.id === selectedSourceId }, s.name || s.id));
+      }
+      if (selectedSourceId && !seen[selectedSourceId]) {
+        optEls.push(h("option", { value: selectedSourceId, selected: true }, selectedSourceId));
+      }
+      const sel = h("select", { "data-ar-field": "ai_source_id", "aria-label": "Nguồn AI" }, optEls);
+      sel.value = selectedSourceId || "";
+      return sel;
+    }
+
+    function buildModeSelect(cheDo) {
+      const val = cheDo === "goi_y" ? "goi_y" : "tu_gui";
+      const sel = h("select", { "data-ar-field": "che_do", "aria-label": "Chế độ trả lời" },
+        h("option", { value: "tu_gui", selected: val === "tu_gui" }, "Tự gửi (khi đạt nối đất)"),
+        h("option", { value: "goi_y", selected: val === "goi_y" }, "Chỉ gợi ý (nháp)"));
+      sel.value = val;
+      return sel;
+    }
+
+    function buildScopeCheckboxes(groupKind, selectedIds) {
+      const eligible = filterScopesForGroup(state.categories, groupKind);
+      if (eligible.length === 0) {
+        const msg = groupKind === "nguoi_la"
+          ? "Chưa có phạm trù công khai — tạo ở Kho dữ liệu bên dưới."
+          : "Chưa có phạm trù nào — tạo ở Kho dữ liệu bên dưới.";
+        return { el: h("p", { class: "inote ai-ar-scope-empty" }, msg), checkboxes: [] };
+      }
+      const selectedMap = Object.create(null);
+      for (let i = 0; i < selectedIds.length; i++) selectedMap[selectedIds[i]] = true;
+
+      const checkboxes = [];
+      const chips = eligible.map((cat) => {
+        const cb = h("input", {
+          type: "checkbox",
+          value: cat.id,
+          "data-scope-cat": cat.id,
+        });
+        cb.checked = Boolean(hasOwn(selectedMap, cat.id));
+        checkboxes.push(cb);
+        return h("label", { class: "ai-ar-scope-chip" },
+          cb,
+          h("span", {}, cat.label || cat.name || cat.id),
+          cat.cong_khai ? h("span", { class: "pill ok" }, "Công khai") : h("span", { class: "pill" }, "Nội bộ"));
+      });
+      return { el: h("div", { class: "ai-ar-scope-list" }, chips), checkboxes: checkboxes };
+    }
+
+    function readRowRef(ref, isSpecific) {
+      const dataScope = [];
+      for (let i = 0; i < ref.scopeCheckboxes.length; i++) {
+        const cb = ref.scopeCheckboxes[i];
+        if (cb.checked) dataScope.push(String(cb.value || cb.getAttribute("data-scope-cat") || ""));
+      }
+      const base = {
+        bat: Boolean(ref.batCb.checked),
+        ai_source_id: String(ref.sourceSel.value || "").trim(),
+        che_do: ref.modeSel.value === "goi_y" ? "goi_y" : "tu_gui",
+        data_scope: normalizeScopeList(dataScope),
+      };
+      if (!isSpecific) return base;
+      return Object.assign({
+        id: String(ref.idIn.value || "").trim(),
+        ten: String(ref.tenIn.value || "").trim(),
+      }, base);
+    }
+
+    function syncMatrixDraftToState() {
+      if (rowRefs.nguoi_la) state.config.nguoi_la = readRowRef(rowRefs.nguoi_la, false);
+      if (rowRefs.danh_ba) state.config.danh_ba = readRowRef(rowRefs.danh_ba, false);
+      if (rowRefs.nguoi_cu_the.length || state.config.nguoi_cu_the.length) {
+        state.config.nguoi_cu_the = rowRefs.nguoi_cu_the.map((r) => readRowRef(r, true));
+      }
+      if (rowRefs.nhom.length || state.config.nhom.length) {
+        state.config.nhom = rowRefs.nhom.map((r) => readRowRef(r, true));
+      }
+    }
+
+    function createFixedGroupRow(groupKind, title, rule) {
+      const batCb = h("input", { type: "checkbox", "data-ar-field": "bat" });
+      batCb.checked = Boolean(rule.bat);
+      const sourceSel = buildSourceSelect(rule.ai_source_id);
+      const modeSel = buildModeSelect(rule.che_do);
+      const scopeUi = buildScopeCheckboxes(groupKind, rule.data_scope);
+
+      rowRefs[groupKind] = {
+        batCb: batCb,
+        sourceSel: sourceSel,
+        modeSel: modeSel,
+        scopeCheckboxes: scopeUi.checkboxes,
+      };
+
+      return h("div", {
+        id: "ai-ar-row-" + groupKind,
+        class: "ai-ar-group-card",
+        "data-group-kind": groupKind,
+        "data-audience": groupKind,
+      },
+        h("div", { class: "ai-ar-group-head" },
+          h("label", { class: "ai-ar-toggle-row" }, batCb, h("strong", {}, title)),
+          groupKind === "nguoi_la"
+            ? h("span", { class: "pill warn" }, "Chỉ phạm trù công khai")
+            : h("span", { class: "pill" }, "Tất cả phạm trù")),
+        h("div", { class: "ai-ar-group-controls" },
+          h("div", { class: "field" }, h("label", {}, "Nguồn AI"), sourceSel),
+          h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel)),
+        h("div", { class: "ai-ar-scope-wrap" },
+          h("span", { class: "ai-ar-sub-label" }, "Phạm vi dữ liệu được phép dùng:"),
+          scopeUi.el));
+    }
+
+    function createSpecificRow(groupKind, item, idx) {
+      const isUser = groupKind === "nguoi_cu_the";
+      const idIn = h("input", {
+        type: "text",
+        "data-ar-field": "id",
+        value: item.id || "",
+        placeholder: isUser ? "ID người dùng Zalo" : "ID nhóm Zalo",
+      });
+      idIn.value = item.id || "";
+      const tenIn = h("input", {
+        type: "text",
+        "data-ar-field": "ten",
+        value: item.ten || "",
+        placeholder: isUser ? "Tên gợi nhớ" : "Tên nhóm gợi nhớ",
+      });
+      tenIn.value = item.ten || "";
+      const batCb = h("input", { type: "checkbox", "data-ar-field": "bat" });
+      batCb.checked = Boolean(item.bat);
+      const sourceSel = buildSourceSelect(item.ai_source_id);
+      const modeSel = buildModeSelect(item.che_do);
+      const scopeUi = buildScopeCheckboxes(groupKind, item.data_scope);
+
+      const removeBtn = h("button", {
+        type: "button",
+        class: "btn sm danger",
+        onclick: () => {
+          syncMatrixDraftToState();
+          state.config[groupKind].splice(idx, 1);
+          renderMatrix();
+        },
+      }, "Xoá");
+
+      const ref = {
+        idIn: idIn,
+        tenIn: tenIn,
+        batCb: batCb,
+        sourceSel: sourceSel,
+        modeSel: modeSel,
+        scopeCheckboxes: scopeUi.checkboxes,
+      };
+      rowRefs[groupKind].push(ref);
+
+      return h("div", { class: "ai-ar-group-card ai-ar-specific-row", "data-group-kind": groupKind },
+        h("div", { class: "ai-ar-group-head" },
+          h("label", { class: "ai-ar-toggle-row" }, batCb, h("span", {}, isUser ? "Bật cho người này" : "Bật cho nhóm này")),
+          removeBtn),
+        h("div", { class: "ai-ar-group-controls" },
+          h("div", { class: "field" }, h("label", {}, isUser ? "ID người dùng" : "ID nhóm"), idIn),
+          h("div", { class: "field" }, h("label", {}, "Tên gợi nhớ"), tenIn),
+          h("div", { class: "field" }, h("label", {}, "Nguồn AI"), sourceSel),
+          h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel)),
+        h("div", { class: "ai-ar-scope-wrap" },
+          h("span", { class: "ai-ar-sub-label" }, "Phạm vi dữ liệu:"),
+          scopeUi.el));
+    }
+
+    function renderMatrix() {
+      rowRefs.nguoi_la = null;
+      rowRefs.danh_ba = null;
+      rowRefs.nguoi_cu_the = [];
+      rowRefs.nhom = [];
+
+      const strangerCard = createFixedGroupRow("nguoi_la", "Người lạ", state.config.nguoi_la);
+      const friendCard = createFixedGroupRow("danh_ba", "Danh bạ", state.config.danh_ba);
+
+      const addUserBtn = h("button", {
+        id: "ai-ar-add-user",
+        type: "button",
+        class: "btn sm",
+        onclick: () => {
+          syncMatrixDraftToState();
+          state.config.nguoi_cu_the.push(normalizeSpecificRule({ bat: true, che_do: "tu_gui" }));
+          renderMatrix();
+        },
+      }, "+ Thêm người cụ thể");
+
+      const userRows = state.config.nguoi_cu_the.length > 0
+        ? state.config.nguoi_cu_the.map((u, idx) => createSpecificRow("nguoi_cu_the", u, idx))
+        : [h("p", { class: "inote" }, "Chưa có cấu hình riêng cho người cụ thể.")];
+
+      const specificUsersSec = h("div", { id: "ai-ar-specific-users", class: "ai-ar-specific-sec" },
+        h("div", { class: "ai-ar-specific-head" },
+          h("strong", {}, "Người cụ thể"),
+          addUserBtn),
+        userRows);
+
+      const addGroupBtn = h("button", {
+        id: "ai-ar-add-group",
+        type: "button",
+        class: "btn sm",
+        onclick: () => {
+          syncMatrixDraftToState();
+          state.config.nhom.push(normalizeSpecificRule({ bat: true, che_do: "tu_gui" }));
+          renderMatrix();
+        },
+      }, "+ Thêm nhóm cụ thể");
+
+      const groupRows = state.config.nhom.length > 0
+        ? state.config.nhom.map((g, idx) => createSpecificRow("nhom", g, idx))
+        : [h("p", { class: "inote" }, "Chưa có cấu hình riêng cho nhóm cụ thể.")];
+
+      const specificGroupsSec = h("div", { id: "ai-ar-specific-groups", class: "ai-ar-specific-sec" },
+        h("div", { class: "ai-ar-specific-head" },
+          h("strong", {}, "Nhóm cụ thể"),
+          addGroupBtn),
+        groupRows);
+
+      putNodes(ctx, matrixWrap,
+        h("div", { class: "ai-ar-priority-note" },
+          h("span", { class: "pill wip" }, "Ưu tiên: Người cụ thể > Nhóm cụ thể > Danh bạ > Người lạ")),
+        strangerCard,
+        friendCard,
+        specificUsersSec,
+        specificGroupsSec);
+    }
+
+    renderMatrix();
+
+    saveCfgBtn.addEventListener("click", async () => {
+      syncMatrixDraftToState();
+      const rawCdStr = String(cooldownInput.value == null ? "" : cooldownInput.value).trim();
+      const rawCd = rawCdStr === "" ? NaN : Number(rawCdStr);
+      const cooldownVal = Number.isFinite(rawCd) ? Math.max(0, Math.min(MAX_COOLDOWN_S, Math.round(rawCd))) : 30;
+      const rawMc = Number(minConfInput.value);
+      const minConfVal = Number.isFinite(rawMc) ? Math.max(0.15, Math.min(0.95, rawMc)) : 0.25;
+
+      // Đảm bảo người lạ chỉ giữ phạm trù công khai
+      const publicSet = Object.create(null);
+      for (let i = 0; i < state.categories.length; i++) {
+        if (state.categories[i] && state.categories[i].cong_khai === true) {
+          publicSet[state.categories[i].id] = true;
+        }
+      }
+      const strangerScopes = [];
+      for (let i = 0; i < state.config.nguoi_la.data_scope.length; i++) {
+        const sid = state.config.nguoi_la.data_scope[i];
+        if (hasOwn(publicSet, sid)) strangerScopes.push(sid);
+      }
+
+      const payload = {
+        bat_tong: Boolean(masterToggle.checked),
+        cooldown_s: cooldownVal,
+        min_confidence: minConfVal,
+        nguoi_la: Object.assign({}, state.config.nguoi_la, { data_scope: strangerScopes }),
+        danh_ba: state.config.danh_ba,
+        nguoi_cu_the: state.config.nguoi_cu_the.filter((r) => Boolean(r.id)),
+        nhom: state.config.nhom.filter((r) => Boolean(r.id)),
+      };
+
+      saveCfgBtn.disabled = true;
+      try {
+        const res = await runConfirm("/api/ai/autoreply", "PUT", payload, "Xác nhận lưu cấu hình tự trả lời");
+        if (!res) return;
+        if (res.error) {
+          if (ctx.toast) ctx.toast("Lưu cấu hình thất bại: " + res.error, 4500);
+          return;
+        }
+        state.config = normalizeConfig(res);
+        masterToggle.checked = state.config.bat_tong;
+        cooldownInput.value = String(state.config.cooldown_s);
+        minConfInput.value = String(state.config.min_confidence);
+        renderMatrix();
+        if (ctx.toast) ctx.toast("Đã lưu cấu hình tự trả lời");
+      } catch (err) {
+        if (ctx.toast) ctx.toast("Lưu cấu hình thất bại: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+      } finally {
+        saveCfgBtn.disabled = false;
+      }
+    });
+
+    const section2 = makeSection(ctx, "ai-ar-matrix-card", "Ma trận cấu hình theo nhóm", matrixWrap);
+
+    // ---- Section 3: Kho dữ liệu theo phạm trù ----
+    const catLabelIn = h("input", {
+      id: "ai-kb-cat-label",
+      type: "text",
+      placeholder: "Tên phạm trù (vd: Bảng giá, Chính sách bảo hành…)",
+    });
+    const catDescIn = h("input", {
+      id: "ai-kb-cat-desc",
+      type: "text",
+      placeholder: "Mô tả ngắn giúp AI định tuyến câu hỏi",
+    });
+    const catPublicCb = h("input", { id: "ai-kb-cat-public", type: "checkbox" });
+    const catSubmitBtn = h("button", { id: "ai-kb-cat-submit", type: "submit", class: "btn primary sm" }, "Thêm phạm trù");
+
+    const kbForm = h("form", {
+      id: "ai-kb-create-form",
+      class: "ai-kb-form",
+      onsubmit: async (e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        const label = String(catLabelIn.value || "").trim();
+        const description = String(catDescIn.value || "").trim();
+        const cong_khai = Boolean(catPublicCb.checked);
+        if (!label) {
+          if (ctx.toast) ctx.toast("Vui lòng nhập tên phạm trù.", 4000);
+          return;
+        }
+        catSubmitBtn.disabled = true;
+        try {
+          const res = await runConfirm("/api/ai/kb/categories", "POST", { label, cong_khai, description }, "Xác nhận thêm phạm trù dữ liệu");
+          if (!res) return;
+          if (res.error) {
+            if (ctx.toast) ctx.toast("Không tạo được phạm trù: " + res.error, 4500);
+            return;
+          }
+          catLabelIn.value = "";
+          catDescIn.value = "";
+          catPublicCb.checked = false;
+          syncMatrixDraftToState();
+          await reloadCategoriesAndDocs();
+          renderKbList();
+          renderMatrix();
+          if (ctx.toast) ctx.toast("Đã thêm phạm trù " + label);
+        } catch (err) {
+          if (ctx.toast) ctx.toast("Không tạo được phạm trù: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+        } finally {
+          catSubmitBtn.disabled = false;
+        }
+      },
+    },
+    h("div", { class: "ai-ar-group-controls" },
+      h("div", { class: "field" }, h("label", { for: "ai-kb-cat-label" }, "Tên phạm trù"), catLabelIn),
+      h("div", { class: "field" }, h("label", { for: "ai-kb-cat-desc" }, "Mô tả"), catDescIn)),
+    h("div", { class: "ai-kb-form-foot" },
+      h("label", { class: "ai-ar-toggle-row", for: "ai-kb-cat-public" }, catPublicCb, h("span", {}, "Công khai — cho phép người lạ dùng")),
+      catSubmitBtn));
+
+    const kbListWrap = h("div", { id: "ai-kb-cat-list", class: "ai-kb-list" });
+
+    function renderKbList() {
+      if (!state.categories.length) {
+        putNodes(ctx, kbListWrap, h("p", { class: "inote" }, "Chưa có phạm trù dữ liệu nào."));
+        return;
+      }
+
+      const cards = state.categories.map((cat) => {
+        const docs = Array.isArray(state.docsByCat[cat.id]) ? state.docsByCat[cat.id] : [];
+        const docCount = cat.doc_count != null ? cat.doc_count : docs.length;
+        const totalBytes = cat.total_bytes != null
+          ? cat.total_bytes
+          : docs.reduce((acc, d) => acc + Number((d.size_bytes != null ? d.size_bytes : d.size) || 0), 0);
+
+        const catTitle = cat.label || cat.name || cat.id;
+
+        const togglePubBtn = h("button", {
+          type: "button",
+          class: "btn sm ai-kb-toggle-pub",
+          onclick: async () => {
+            togglePubBtn.disabled = true;
+            try {
+              const nextPub = !cat.cong_khai;
+              const res = await runConfirm(
+                "/api/ai/kb/categories/" + encodeURIComponent(cat.id),
+                "PUT",
+                { label: catTitle, description: cat.description || "", cong_khai: nextPub },
+                nextPub ? "Xác nhận chuyển phạm trù sang Công khai" : "Xác nhận chuyển phạm trù sang Nội bộ"
+              );
+              if (!res) return;
+              if (res.error) {
+                if (ctx.toast) ctx.toast("Cập nhật lỗi: " + res.error, 4500);
+                return;
+              }
+              syncMatrixDraftToState();
+              await reloadCategoriesAndDocs();
+              renderKbList();
+              renderMatrix();
+              if (ctx.toast) ctx.toast("Đã cập nhật quyền phạm trù " + catTitle);
+            } catch (err) {
+              if (ctx.toast) ctx.toast("Cập nhật lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+            } finally {
+              togglePubBtn.disabled = false;
+            }
+          },
+        }, cat.cong_khai ? "Chuyển Nội bộ" : "Chuyển Công khai");
+
+        const delCatBtn = h("button", {
+          type: "button",
+          class: "btn sm danger ai-kb-del-cat",
+          onclick: async () => {
+            delCatBtn.disabled = true;
+            try {
+              if (typeof ctx.uiConfirm === "function") {
+                const ok = await ctx.uiConfirm("Xoá phạm trù \"" + catTitle + "\" và toàn bộ tài liệu bên trong?");
+                if (!ok) return;
+              }
+              const res = await runConfirm(
+                "/api/ai/kb/categories/" + encodeURIComponent(cat.id),
+                "DELETE",
+                {},
+                "Xác nhận xoá phạm trù " + catTitle
+              );
+              if (!res) return;
+              if (res.error) {
+                if (ctx.toast) ctx.toast("Xoá phạm trù lỗi: " + res.error, 4500);
+                return;
+              }
+              syncMatrixDraftToState();
+              await reloadCategoriesAndDocs();
+              renderKbList();
+              renderMatrix();
+              if (ctx.toast) ctx.toast("Đã xoá phạm trù " + catTitle);
+            } catch (err) {
+              if (ctx.toast) ctx.toast("Xoá phạm trù lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+            } finally {
+              delCatBtn.disabled = false;
+            }
+          },
+        }, "Xoá phạm trù");
+
+        const docRows = docs.length > 0
+          ? docs.map((doc) => {
+              const docName = doc.filename || doc.name || doc.id;
+              const docSize = doc.size_bytes != null ? doc.size_bytes : doc.size;
+              const delDocBtn = h("button", {
+                type: "button",
+                class: "btn sm danger ai-kb-del-doc",
+                onclick: async () => {
+                  delDocBtn.disabled = true;
+                  try {
+                    if (typeof ctx.uiConfirm === "function") {
+                      const ok = await ctx.uiConfirm("Xoá tài liệu \"" + docName + "\"?");
+                      if (!ok) return;
+                    }
+                    const res = await runConfirm(
+                      "/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs/" + encodeURIComponent(doc.id),
+                      "DELETE",
+                      {},
+                      "Xác nhận xoá tài liệu " + docName
+                    );
+                    if (!res) return;
+                    if (res.error) {
+                      if (ctx.toast) ctx.toast("Xoá tài liệu lỗi: " + res.error, 4500);
+                      return;
+                    }
+                    await reloadCategoriesAndDocs();
+                    renderKbList();
+                    if (ctx.toast) ctx.toast("Đã xoá tài liệu " + docName);
+                  } catch (err) {
+                    if (ctx.toast) ctx.toast("Xoá tài liệu lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+                  } finally {
+                    delDocBtn.disabled = false;
+                  }
+                },
+              }, "Xoá");
+
+              return h("div", { class: "ai-kb-doc-row" },
+                h("div", { class: "ai-kb-doc-info" },
+                  h("span", { class: "ai-kb-doc-name" }, docName),
+                  h("span", { class: "inote" }, formatBytes(docSize) + (doc.chunk_count != null ? (" · " + doc.chunk_count + " đoạn") : ""))),
+                delDocBtn);
+            })
+          : [h("p", { class: "inote" }, "Chưa có tài liệu nào trong phạm trù này.")];
+
+        const uploadIn = h("input", {
+          type: "file",
+          accept: ".txt,.md,text/plain,text/markdown",
+          "data-kb-upload": cat.id,
+        });
+        uploadIn.addEventListener("change", async () => {
+          const file = uploadIn.files && uploadIn.files[0];
+          if (!file) return;
+          if (uploadBusy) {
+            uploadIn.value = "";
+            if (ctx.toast) ctx.toast("Đang tải tài liệu khác, vui lòng chờ.", 3500);
+            return;
+          }
+          const fname = String(file.name || "");
+          if (!/\.(txt|md)$/i.test(fname)) {
+            if (ctx.toast) ctx.toast("Chỉ hỗ trợ tải lên tệp .txt hoặc .md.", 4500);
+            uploadIn.value = "";
+            return;
+          }
+          if (Number(file.size || 0) > MAX_KB_FILE_BYTES) {
+            if (ctx.toast) ctx.toast("Tệp vượt quá giới hạn 256 KB (262.144 bytes).", 4500);
+            uploadIn.value = "";
+            return;
+          }
+          uploadBusy = true;
+          uploadIn.disabled = true;
+          try {
+            const useMultipart = typeof ctx.apiForm === "function" && typeof FormData !== "undefined";
+            let payloadArg;
+            if (useMultipart) {
+              payloadArg = (secret) => {
+                const fd = new FormData();
+                fd.append("confirm", secret);
+                fd.append("file", file, fname);
+                return fd;
+              };
+            } else {
+              const content = await readFileAsText(file);
+              payloadArg = { filename: fname, content: content };
+            }
+            const res = await runConfirm(
+              "/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs",
+              "POST",
+              payloadArg,
+              "Xác nhận tải tài liệu vào " + catTitle
+            );
+            if (!res) return;
+            if (res.error) {
+              if (ctx.toast) ctx.toast("Tải tài liệu lỗi: " + res.error, 4500);
+              return;
+            }
+            await reloadCategoriesAndDocs();
+            renderKbList();
+            if (ctx.toast) ctx.toast("Đã tải lên " + fname);
+          } catch (err) {
+            if (ctx.toast) ctx.toast("Tải tài liệu lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+          } finally {
+            uploadBusy = false;
+            uploadIn.value = "";
+            uploadIn.disabled = false;
+          }
+        });
+
+        return h("div", { class: "ai-kb-cat-card", "data-cat-id": cat.id },
+          h("div", { class: "ai-kb-cat-head" },
+            h("div", { class: "ai-kb-cat-meta" },
+              h("strong", {}, catTitle),
+              cat.cong_khai
+                ? h("span", { class: "pill ok" }, "Công khai")
+                : h("span", { class: "pill warn" }, "Nội bộ"),
+              h("span", { class: "inote" }, docCount + " tài liệu · " + formatBytes(totalBytes))),
+            h("div", { class: "ai-kb-cat-actions" }, togglePubBtn, delCatBtn)),
+          cat.description ? h("p", { class: "inote ai-kb-cat-desc" }, cat.description) : null,
+          h("div", { class: "ai-kb-doc-list" }, docRows),
+          h("div", { class: "ai-kb-upload-row" },
+            h("label", { class: "ai-ar-sub-label" }, "Tải tệp .txt / .md (tối đa 256 KB):"),
+            uploadIn));
+      });
+
+      putNodes(ctx, kbListWrap, cards);
+    }
+
+    renderKbList();
+    const section3 = makeSection(ctx, "ai-ar-kb", "Kho dữ liệu theo phạm trù", kbForm, kbListWrap);
+
+    // ---- Section 4: Kiểm thử nhanh nối đất ----
+    const testTextIn = h("input", {
+      id: "ai-ar-test-text",
+      type: "text",
+      placeholder: "Nhập thử câu hỏi của khách hàng…",
+    });
+    const testGroupSel = h("select", { id: "ai-ar-test-group", "aria-label": "Nhóm kiểm thử" },
+      h("option", { value: "stranger", selected: true }, "Người lạ"),
+      h("option", { value: "friend" }, "Danh bạ"),
+      h("option", { value: "group" }, "Nhóm"));
+    testGroupSel.value = "stranger";
+    const testIdIn = h("input", {
+      id: "ai-ar-test-id",
+      type: "text",
+      placeholder: "ID người gửi / nhóm (tuỳ chọn)",
+    });
+    const testRunBtn = h("button", { id: "ai-ar-test-btn", type: "button", class: "btn primary sm" }, "Kiểm tra nối đất");
+    const testOutEl = h("div", { id: "ai-ar-test-out", class: "ai-ar-test-out", hidden: true });
+
+    testRunBtn.addEventListener("click", async () => {
+      const text = String(testTextIn.value || "").trim();
+      if (!text) {
+        if (ctx.toast) ctx.toast("Vui lòng nhập nội dung câu hỏi để kiểm thử.", 3500);
+        return;
+      }
+      const groupKind = String(testGroupSel.value || "stranger");
+      const targetId = String(testIdIn.value || "").trim();
+
+      testRunBtn.disabled = true;
+      testOutEl.hidden = false;
+      putNodes(ctx, testOutEl, h("p", { class: "inote" }, "Đang kiểm tra nối đất…"));
+
+      let res = null;
+      let errMsg = "";
+      try {
+        const payload = {
+          text: text,
+          group: groupKind,
+          group_kind: groupKind,
+          target_id: targetId,
+          call_ai: false,
+        };
+        res = await runConfirm("/api/ai/autoreply/test", "POST", payload, "Xác nhận kiểm tra nối đất tự trả lời");
+      } catch (e) {
+        errMsg = String((e && (e.error || e.message)) || e || "Lỗi kiểm thử");
+      } finally {
+        testRunBtn.disabled = false;
+      }
+
+      if (errMsg) {
+        putNodes(ctx, testOutEl, h("p", { class: "notice bad" }, "Kiểm thử lỗi: " + errMsg));
+        return;
+      }
+      if (!res) {
+        testOutEl.hidden = true;
+        putNodes(ctx, testOutEl);
+        return;
+      }
+      if (res.error) {
+        putNodes(ctx, testOutEl, h("p", { class: "notice bad" }, "Kiểm thử lỗi: " + String(res.error)));
+        return;
+      }
+
+      const isMatched = Boolean(res.match || res.matched);
+      const isGrounded = Boolean(res.grounded);
+      const confVal = Number(res.confidence != null ? res.confidence : (res.retrieval && res.retrieval.confidence) || 0);
+      const confText = Number.isFinite(confVal) ? (Math.round(confVal * 100) + "% (" + confVal.toFixed(2) + ")") : "0%";
+      const catLabel = res.routed_category_label || (res.retrieval && res.retrieval.routed_category_label) || res.routed_category_id || "Không có";
+      const snippets = Array.isArray(res.snippets)
+        ? res.snippets
+        : (res.retrieval && Array.isArray(res.retrieval.snippets) ? res.retrieval.snippets : []);
+
+      const snippetNodes = snippets.length > 0
+        ? snippets.map((sn) => h("div", { class: "ai-ar-snippet" },
+            sn && sn.filename ? h("div", { class: "inote" }, sn.filename + (sn.score != null ? (" · điểm " + sn.score) : "")) : null,
+            h("div", {}, typeof sn === "string" ? sn : String((sn && (sn.text || sn.content)) || ""))))
+        : [h("p", { class: "inote" }, "Không tìm thấy đoạn trích khớp.")];
+
+      putNodes(ctx, testOutEl,
+        h("div", { class: "ai-ar-test-summary" },
+          h("span", { class: "pill " + (isMatched ? "ok" : "muted") }, isMatched ? "Khớp quy tắc" : "Không khớp quy tắc"),
+          h("span", { class: "pill " + (isGrounded ? "ok" : "bad") }, isGrounded ? "ĐẠT nối đất" : "CHƯA ĐẠT nối đất"),
+          h("span", { class: "pill" }, "Độ tin cậy: " + confText),
+          h("span", { class: "pill" }, "Phạm trù: " + catLabel)),
+        res.reason ? h("p", { class: "inote" }, "Lý do: " + res.reason) : null,
+        res.reply_preview ? h("div", { class: "ai-ar-reply-preview" }, h("strong", {}, "Xem trước trả lời: "), res.reply_preview) : null,
+        h("div", { class: "ai-ar-snippets" }, snippetNodes));
+    });
+
+    const section4 = makeSection(ctx, "ai-ar-dryrun", "Kiểm thử nhanh nối đất",
+      h("div", { class: "ai-ar-dryrun-form" },
+        h("div", { class: "field" }, h("label", { for: "ai-ar-test-text" }, "Tin nhắn giả lập"), testTextIn),
+        h("div", { class: "ai-ar-group-controls" },
+          h("div", { class: "field" }, h("label", { for: "ai-ar-test-group" }, "Nhóm đối tượng"), testGroupSel),
+          h("div", { class: "field" }, h("label", { for: "ai-ar-test-id" }, "ID (nếu kiểm tra cụ thể)"), testIdIn)),
+        h("div", { class: "ai-src-actions" }, testRunBtn)),
+      testOutEl);
+
+    // ---- Section 5: Nhật ký tự gửi ----
+    const logsRefreshBtn = h("button", { id: "ai-ar-logs-refresh", type: "button", class: "btn sm" }, "Làm mới");
+    const logsClearBtn = h("button", { id: "ai-ar-logs-clear", type: "button", class: "btn sm danger" }, "Xoá nhật ký");
+    const logsListEl = h("div", { id: "ai-ar-logs-list", class: "ai-log-list" });
+
+    function renderLogs() {
+      if (state.logsError) {
+        putNodes(ctx, logsListEl, h("p", { class: "notice warn" }, "Không tải được nhật ký: " + state.logsError));
+        return;
+      }
+      if (!state.logs.length) {
+        putNodes(ctx, logsListEl, h("p", { class: "inote" }, "Chưa có nhật ký tự trả lời."));
+        return;
+      }
+      const rows = state.logs.map((entry) => {
+        const outInfo = formatLogOutcome(entry.outcome || entry.status);
+        const targetText = entry.target_label || entry.thread_name || entry.sender_name || entry.thread_id || entry.sender_id || "—";
+        const aiText = entry.ai_source_name || entry.ai_source_id || entry.source_id || "mặc định";
+        const catText = entry.routed_category_label || entry.category_label || entry.routed_category_id || entry.category_id || "—";
+        const grounded = Boolean(entry.grounded);
+        const msgText = entry.incoming_preview || entry.message || entry.text || "";
+        const replyText = entry.reply_text || entry.reply || entry.draft || "";
+
+        return h("div", { class: "ai-log-item" },
+          h("div", { class: "ai-log-top" },
+            h("strong", {}, targetText),
+            h("div", { class: "ai-log-badges" },
+              h("span", { class: "pill " + (grounded ? "ok" : "bad") }, grounded ? "Nối đất ĐẠT" : "Nối đất CHƯA ĐẠT"),
+              h("span", { class: "pill " + outInfo.cls }, outInfo.label))),
+          h("div", { class: "ai-log-meta" },
+            h("span", {}, formatLogTime(entry.at || entry.timestamp || entry.created_at)),
+            h("span", {}, "AI: " + aiText),
+            h("span", {}, "Phạm trù: " + catText)),
+          msgText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Tin đến: "), msgText) : null,
+          replyText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Trả lời/Nháp: "), replyText) : null);
+      });
+      putNodes(ctx, logsListEl, rows);
+    }
+
+    logsRefreshBtn.addEventListener("click", async () => {
+      logsRefreshBtn.disabled = true;
+      try {
+        await reloadLogs();
+        renderLogs();
+      } catch (e) {
+        if (ctx.toast) ctx.toast("Không tải được nhật ký: " + String((e && e.message) || e), 4000);
+      } finally {
+        logsRefreshBtn.disabled = false;
+      }
+    });
+
+    logsClearBtn.addEventListener("click", async () => {
+      logsClearBtn.disabled = true;
+      try {
+        if (typeof ctx.uiConfirm === "function") {
+          const ok = await ctx.uiConfirm("Xoá toàn bộ nhật ký AI tự trả lời?");
+          if (!ok) return;
+        }
+        const res = await runConfirm("/api/ai/autoreply/logs", "DELETE", {}, "Xác nhận xoá nhật ký tự trả lời");
+        if (!res) return;
+        if (res.error) {
+          if (ctx.toast) ctx.toast("Xoá nhật ký lỗi: " + res.error, 4500);
+          return;
+        }
+        state.logs = [];
+        state.logsError = "";
+        renderLogs();
+        if (ctx.toast) ctx.toast("Đã xoá nhật ký tự trả lời");
+      } catch (err) {
+        if (ctx.toast) ctx.toast("Xoá nhật ký lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+      } finally {
+        logsClearBtn.disabled = false;
+      }
+    });
+
+    renderLogs();
+    const section5 = makeSection(ctx, "ai-ar-logs", "Nhật ký tự gửi",
+      h("div", { class: "ai-log-head-actions" }, logsRefreshBtn, logsClearBtn),
+      logsListEl);
+
+    putNodes(ctx, targetEl, section1, section2, section3, section4, section5);
+    return targetEl;
+  }
+
+  if (typeof window !== "undefined") {
+    window.RaloAiAutoReply = {
+      renderAutoReplyPanel: renderAutoReplyPanel,
+      normalizeConfig: normalizeConfig,
+      filterScopesForGroup: filterScopesForGroup,
+      foldText: foldText,
+      matchGroupRule: matchGroupRule,
+      retrieveLocal: retrieveLocal,
+      simulateIncoming: simulateIncoming,
+      formatLogOutcome: formatLogOutcome,
+    };
+  }
+})();

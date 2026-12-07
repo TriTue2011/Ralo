@@ -60,7 +60,7 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
         || path.starts_with("/api/stickers/") || path == "/api/reaction/list"
         || path == "/api/diagnostics" || path == "/api/engine/status"
         || path == "/api/feed" || path == "/api/feed/image"
-        || path == "/api/ai/suggest" || path.starts_with("/api/automation/")
+        || path == "/api/ai/suggest" || path.starts_with("/api/ai/autoreply") || path.starts_with("/api/ai/kb") || path.starts_with("/api/automation/")
         || path == "/api/notifications" || path.starts_with("/api/notifications/")
         || path == "/api/backup" || path.starts_with("/api/backup/");
     let token_audio = path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/") || path == "/api/call/video/view";
@@ -70,6 +70,7 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
     let raw_audio = path.starts_with("/api/call/audio/in/") || path.starts_with("/api/call/video/in/");
     let is_multipart_route = path.ends_with("/sendfile") || path.ends_with("/sendvoice")
         || path == "/api/call/say" || path == "/api/settings/wallpapers/upload"
+        || (path.starts_with("/api/ai/kb/categories/") && path.ends_with("/docs"))
         || matches!(
             path,
             "/api/svc/change_account_avatar"
@@ -80,7 +81,7 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
         );
     let multipart = is_multipart_route && request.headers().get("content-type").and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.as_bytes().get(..10).is_some_and(|p| p.eq_ignore_ascii_case(b"multipart/")));
-    if request.method() == "POST" && !raw_audio && !multipart {
+    if matches!(request.method().as_str(), "POST" | "PUT" | "DELETE") && !raw_audio && !multipart {
         let (parts, body) = request.into_parts();
         let raw = super::read_body(body, MAX_JSON).await.map_err(|e| e.response("json_qua_lon"))?;
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
