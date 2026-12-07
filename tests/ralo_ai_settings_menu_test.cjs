@@ -1071,7 +1071,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
 });
 
 describe("RaloAiSettings.openFeaturesMenu & closeFeaturesMenu", () => {
-  it("chỉ hiển thị mục thật của Ralo, huy hiệu chưa đọc thật, không số bịa/mục giả", () => {
+  it("chỉ giữ AI Assistant, Tự động hoá, Giới thiệu; bỏ mục trùng rail và Cài đặt", () => {
     const env = createMockEnv();
     const calls = { setTab: [], openSettings: [], toast: [], closePop: 0 };
     const anchor = env.h("button", { id: "btn-features", type: "button" }, "Chức năng");
@@ -1099,8 +1099,11 @@ describe("RaloAiSettings.openFeaturesMenu & closeFeaturesMenu", () => {
     for (const fake of ["Dashboard", "CRM", "Bookmark", "Plugins", "Công việc", "Lịch", "Ghi chú", "Thông báo"]) {
       assert.equal(txt.includes(fake), false, "Fake item must not appear: " + fake);
     }
-    assert.equal(txt.includes("Cloud của tôi"), false);
-    assert.equal(menu.querySelector(".func-menu-badge").textContent, "7");
+    // Menu CHỨC NĂNG chỉ giữ AI Assistant + Tự động hoá + Giới thiệu; mục trùng rail/Cài đặt đã bỏ (07/12).
+    for (const dup of ["Tin nhắn", "Danh bạ", "Cuộc gọi", "Cloud của tôi", "Giao diện", "Phím tắt", "Bảo mật"]) {
+      assert.equal(txt.includes(dup), false, "Mục trùng rail/Cài đặt phải bỏ: " + dup);
+    }
+    assert.equal(menu.querySelector(".func-menu-badge"), null);     // không còn mục nav mang huy hiệu chưa đọc
     assert.equal(menu.querySelector(".func-menu-soon").textContent, "Sắp có");
 
     // Bấm Tự động hoá -> toast, KHÔNG gọi setTab
@@ -1112,14 +1115,8 @@ describe("RaloAiSettings.openFeaturesMenu & closeFeaturesMenu", () => {
     assert.deepEqual(calls.setTab, []);
     assert.equal(env.document.getElementById("features-menu"), null);
 
-    // Mở lại với hasCloudTab=true và unread=0 -> có Cloud của tôi, không có badge số
-    ctx.hasCloudTab = () => true;
-    ctx.unreadTotal = () => 0;
+    // Mở lại, bấm AI Assistant -> openSettings("ai") (vào thẳng mục AI)
     const menu2 = env.RaloAiSettings.openFeaturesMenu(ctx, anchor);
-    assert.ok(menu2.textContent.includes("Cloud của tôi"));
-    assert.equal(menu2.querySelector(".func-menu-badge"), null);
-
-    // Bấm AI Assistant -> openSettings("ai")
     const aiBtn = menu2.querySelectorAll(".func-menu-item").find((b) => b.textContent.includes("AI Assistant"));
     aiBtn.click();
     assert.deepEqual(calls.openSettings, ["ai"]);

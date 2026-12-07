@@ -1106,8 +1106,6 @@
 
     const h = ctx.h;
     const S = (ctx && ctx.S) || {};
-    const unread = (ctx && typeof ctx.unreadTotal === "function") ? Number(ctx.unreadTotal() || 0) : 0;
-    const showCloud = Boolean(ctx && typeof ctx.hasCloudTab === "function" && ctx.hasCloudTab());
 
     function makeItem(opts) {
       const cls = "func-menu-item" + (opts.active ? " is-active" : "");
@@ -1126,48 +1124,7 @@
       return btn;
     }
 
-    const unreadBadge = unread > 0
-      ? h("span", { class: "func-menu-badge" }, unread > 99 ? "99+" : String(unread))
-      : null;
-
     const menuItems = [
-      makeItem({
-        label: "Tin nhắn",
-        icon: "chat",
-        active: S.tab === "chats",
-        badge: unreadBadge,
-        run: () => {
-          closeFeaturesMenu();
-          if (ctx.setTab) ctx.setTab("chats");
-        },
-      }),
-      makeItem({
-        label: "Danh bạ",
-        icon: "contact",
-        active: S.tab === "contacts",
-        run: () => {
-          closeFeaturesMenu();
-          if (ctx.setTab) ctx.setTab("contacts");
-        },
-      }),
-      makeItem({
-        label: "Cuộc gọi",
-        icon: "phone",
-        active: S.tab === "calls",
-        run: () => {
-          closeFeaturesMenu();
-          if (ctx.setTab) ctx.setTab("calls");
-        },
-      }),
-      showCloud ? makeItem({
-        label: "Cloud của tôi",
-        icon: "cloud_folder",
-        active: S.tab === "cloud",
-        run: () => {
-          closeFeaturesMenu();
-          if (ctx.setTab) ctx.setTab("cloud");
-        },
-      }) : null,
       makeItem({
         label: "AI Assistant",
         icon: "sparkles",
@@ -1188,33 +1145,6 @@
         },
       }),
       h("hr"),
-      makeItem({
-        label: "Giao diện",
-        icon: "palette",
-        active: S.tab === "settings" && S.setSec === "ui",
-        run: () => {
-          closeFeaturesMenu();
-          if (ctx.openSettings) ctx.openSettings("ui");
-        },
-      }),
-      makeItem({
-        label: "Phím tắt",
-        icon: "keyboard",
-        active: S.tab === "settings" && S.setSec === "shortcuts",
-        run: () => {
-          closeFeaturesMenu();
-          if (ctx.openSettings) ctx.openSettings("shortcuts");
-        },
-      }),
-      makeItem({
-        label: "Bảo mật",
-        icon: "shield",
-        active: S.tab === "settings" && S.setSec === "security",
-        run: () => {
-          closeFeaturesMenu();
-          if (ctx.openSettings) ctx.openSettings("security");
-        },
-      }),
       makeItem({
         label: "Giới thiệu",
         icon: "info",

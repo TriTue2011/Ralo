@@ -129,7 +129,7 @@
     var l = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
     return l >= 0.45
       ? "0 1px 3px rgba(0, 0, 0, .75), 0 0 2px rgba(0, 0, 0, .55)"
-      : "0 1px 2px rgba(255, 255, 255, .85), 0 0 6px rgba(255, 255, 255, .55)";
+      : "0 1px 2px rgba(255, 255, 255, .9), 0 0 2px rgba(255, 255, 255, .65)";
   }
   function mixHex(hexA, pctA, hexB) {
     var a = parseHex(hexA);
