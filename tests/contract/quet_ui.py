@@ -29,8 +29,10 @@ for path in files:
 allowed = {"HA", "IP", "user", "www.w3.org", "github.com", "stc-chat.zdn.vn",
            "api.openai.com", "platform.openai.com",
            "generativelanguage.googleapis.com", "aistudio.google.com",
-           "homeassistant.local", "127.0.0.1", "c2a"}
+           "homeassistant.local", "127.0.0.1", "c2a",
+           "example.com", "mcp.example.com"}
 # 127.0.0.1: loopback (Ollama mặc định). c2a: tên service docker cổng gateway của chủ máy — placeholder tích hợp cố ý.
+# example.com/mcp.example.com: domain ví dụ RFC2606 làm placeholder ô nhập connector KB (P2a) — không phải host thật.
 for host in hosts:
     if host not in allowed:
         print("REVIEW: host ngoài danh sách công khai/placeholder")
