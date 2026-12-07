@@ -33,6 +33,16 @@ Ma trận theo nhóm, ưu tiên cụ thể→chung (người cụ thể > nhóm/
 - NHIỀU BỘ DỮ LIỆU theo phạm trù áp cho MỌI nhóm (chủ máy 07/12): người lạ, danh bạ, người cụ thể, nhóm
   đều gán được nhiều bộ dữ liệu có nhãn + router chọn đúng bộ. Khác nhau ở PHẠM VI được phép (người lạ hẹp nhất).
 
+## Nguồn kho dữ liệu = CONNECTOR cắm được (chủ máy 07/12: "qua Drive hay bất kỳ kho online, hoặc MCP")
+Mỗi phạm trù trỏ tới một NGUỒN, không chỉ upload cục bộ. Các loại nguồn:
+- **MCP server** (ưu tiên, phổ quát): nối tới kho qua MCP (filesystem, Google Drive, DB, HTTP…). Cấu hình: địa chỉ/command MCP + resource/tool = dữ liệu của phạm trù. "Bất kỳ kho online" đạt được qua hệ sinh thái MCP.
+- **Google Drive**: thư mục Drive theo phạm trù (OAuth) — có thể làm qua MCP Drive hoặc connector riêng.
+- **Kho online khác** (HTTP/WebDAV/S3…): URL + xác thực.
+- **Upload cục bộ**: nền cơ bản, không cần mạng (dùng để chạy/kiểm end-to-end trong hộp cát).
+Truy hồi qua giao diện chung `retrieve(category, query) -> đoạn liên quan`; mỗi loại nguồn là một adapter.
+
+**Vị trí kỹ thuật:** nguồn cần mạng/OAuth/MCP (Drive, online, MCP) nên đặt client ở nơi CÓ MẠNG. Nếu bộ não AI là c2a/HA ⇒ truy hồi MCP/Drive làm ở c2a (Ralo gửi category+query, c2a truy hồi + nối đất). Nếu dùng nhà cung cấp OpenAI-thuần ⇒ Ralo cần adapter truy hồi (MCP client Rust / HTTP). Hộp cát agy KHÔNG có mạng ⇒ live MCP/Drive = P2b (kiểm nơi có mạng); P2a dựng ABSTRACTION + adapter upload + định nghĩa giao diện MCP.
+
 ## Học từ TỰ ĐỘNG HOÁ của mefun (đọc code 07/12) — lấy mô hình, sửa lỗi
 Cơ chế mefun: Workflow = danh sách bước trigger/condition/action, mỗi bước config dạng Record<string,string>.
 Trigger: keyword/unread/new_contact/time/platform. Action: tag, task, mark_priority, ai_reply, notify.
