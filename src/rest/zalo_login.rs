@@ -66,6 +66,7 @@ pub(super) struct AccountRuntime {
     pub(super) trace: Arc<crate::calls::trace::CallTrace>,
     pub(super) feed_cache: Arc<super::feed::FeedCache>,
     pub(super) feed_history: Arc<super::feed::FeedHistory>,
+    pub(super) mobile: Arc<crate::mobile::MobileRuntime>,
 }
 
 impl AccountRuntime {
@@ -120,6 +121,14 @@ impl AccountRuntime {
                 _ => ("idle", "idle", String::new(), "unknown", String::new()),
             }
         };
+        let mobile = Arc::new(crate::mobile::MobileRuntime::new(
+            dir.to_path_buf(),
+            config.data_dir.join("proxy.json"),
+            events.clone(),
+            expected_uid
+                .map(str::to_owned)
+                .or_else(|| session.as_ref().map(Session::uid_text)),
+        ));
         Self {
             state: Mutex::new(State {
                 session,
@@ -153,6 +162,7 @@ impl AccountRuntime {
             trace: Arc::new(crate::calls::trace::CallTrace::new(dir)),
             feed_cache: Arc::new(super::feed::FeedCache::new()),
             feed_history: Arc::new(super::feed::FeedHistory::new(dir)),
+            mobile,
         }
     }
 
@@ -384,7 +394,8 @@ impl AccountRuntime {
     }
 
     pub(super) fn install(&self, session: Session, protocol: (i64, i64)) -> Result<(), &'static str> {
-        if !crate::accounts::valid_uid(&session.uid_text()) {
+        let uid_text = session.uid_text();
+        if !crate::accounts::valid_uid(&uid_text) {
             return Err("uid_khong_hop_le");
         }
         let client_name = {
@@ -410,6 +421,7 @@ impl AccountRuntime {
             state.keepalive_state = "unknown";
             state.client.name()
         };
+        self.mobile.set_account_uid_hint(Some(uid_text));
         self.feed_cache.clear();
         self.health.record("login", client_name);
         Ok(())

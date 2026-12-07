@@ -129,3 +129,19 @@ volumes:
 - **Bật `cookie_secure: true`** nếu đưa giao diện hoặc API qua reverse proxy HTTPS (ví dụ Nginx, Caddy, Cloudflare Tunnel). Không mở trực tiếp cổng `8080` ra Internet mà không có lớp HTTPS và kiểm soát truy cập.
 - **Quyền dữ liệu `/data` (UID `10001`):** Khi chạy cùng Home Assistant Supervisor, `entrypoint` tự chuyển `ZALO_PC_DATA_DIR` sang `/data/state` để tiến trình chỉ tạo quyền `0700` trên thư mục trạng thái con, giữ nguyên quyền đọc `/data/options.json`.
 - **Không chia sẻ token hay tệp phiên:** Thư mục dữ liệu lưu khóa phiên và cơ sở dữ liệu tin nhắn; hãy sao lưu an toàn và không đưa vào hệ thống quản lý mã nguồn.
+
+## Tường nhà (Nhật ký) — Tài khoản điện thoại
+
+- **Không cần tuỳ chọn cấu hình mới của add-on:** Tính năng **Tường nhà** hoạt động sẵn trên giao diện web (khi `ui: true`) và bộ API `/api/mobile/*`, `/api/timeline/*` mà không cần thêm biến hay tuỳ chọn nào trong `config.yaml`.
+- **Đăng nhập qua tab «Tường nhà»:** Mở giao diện web Ralo → chọn tab **Tường nhà** trên thanh bên (riêng biệt với tab **Thay đổi hồ sơ**) → xác nhận đã hiểu cảnh báo rủi ro → đăng nhập bằng số điện thoại, mật khẩu và OTP/xác minh bảo mật nếu Zalo yêu cầu.
+- **Quyền riêng tư mặc định an toàn:** Trình soạn bài mới trên **Tường nhà** mặc định chọn **Chỉ mình tôi (`only_me`)** để tránh đăng nhầm công khai (có thể chuyển sang **Bạn bè (`friends`)** khi cần).
+- **Cảnh báo rủi ro (bắt buộc đọc):** *Đăng nhập kiểu điện thoại có thể đăng xuất Zalo trên điện thoại đang dùng tài khoản này; có rủi ro bị Zalo khoá.* Hãy luôn thử trước trên tài khoản thử hoặc tài khoản phụ.
+- **Hỗ trợ ảnh JXL (`/api/timeline/image`):** Proxy ảnh thử bản dự phòng `.jpg`/`.webp` trước cho `.jxl`; giải mã JXL thô không có bản dự phòng yêu cầu **macOS 14+** hoặc `FFMPEG_BIN` có `libjxl` (macOS 12–13 thiếu `libjxl` trả HTTP `501` `jxl_can_macos_14_tro_len` thay vì lỗi âm thầm).
+
+## Timeline (Journal) — Mobile Account
+
+- **No new add-on options required:** The **Timeline** (`Tường nhà`) feature works out of the box in the embedded WebUI (when `ui: true`) and via `/api/mobile/*` and `/api/timeline/*` endpoints without adding any new `config.yaml` options.
+- **Login via the «Tường nhà» WebUI tab:** Open the Ralo WebUI → select the **Tường nhà** rail tab (separate from **Thay đổi hồ sơ**) → acknowledge the risk checkbox → sign in with phone number, password, and OTP/secure verification when requested by Zalo.
+- **Safe default post privacy:** The timeline composer strictly defaults to **Only me (`only_me`)** to prevent accidental public posts (you can switch to **Friends (`friends`)** explicitly).
+- **Risk warning:** Mobile-style login may log out the Zalo session on the phone currently using that account and carries a risk of account lock/restriction by Zalo. Always test with a secondary or test account first.
+- **JXL image support (`/api/timeline/image`):** The image proxy tries `.jpg`/`.webp` fallbacks first for `.jxl`; raw JXL without a fallback requires **macOS 14+** or `FFMPEG_BIN` with `libjxl` (macOS 12–13 without `libjxl` returns HTTP `501` `jxl_can_macos_14_tro_len` instead of failing silently).

@@ -14,7 +14,14 @@ pub(super) struct AccountRegistry {
 impl AccountRegistry {
     fn named(&self, uid: &str) -> Option<&Arc<AccountRuntime>> {
         if !valid_uid(uid) { return None; }
-        if uid == self.root_uid() { Some(&self.root) } else { self.additional.get(uid) }
+        let root_uid = self.root_uid();
+        if uid == root_uid
+            || (root_uid.is_empty() && self.root.mobile.routing_uid().as_deref() == Some(uid))
+        {
+            Some(&self.root)
+        } else {
+            self.additional.get(uid)
+        }
     }
 
     pub(super) fn root_uid(&self)->String {
@@ -62,7 +69,8 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
         || path == "/api/feed" || path == "/api/feed/image"
         || path == "/api/ai/suggest" || path.starts_with("/api/automation/")
         || path == "/api/notifications" || path.starts_with("/api/notifications/")
-        || path == "/api/backup" || path.starts_with("/api/backup/");
+        || path == "/api/backup" || path.starts_with("/api/backup/")
+        || path.starts_with("/api/mobile/") || path == "/api/timeline" || path.starts_with("/api/timeline/");
     let token_audio = path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/") || path == "/api/call/video/view";
     if !scoped || token_audio { return Ok((app, request)); }
     if !authenticated(&app, request.headers()) { return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app")); }
@@ -70,6 +78,7 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
     let raw_audio = path.starts_with("/api/call/audio/in/") || path.starts_with("/api/call/video/in/");
     let is_multipart_route = path.ends_with("/sendfile") || path.ends_with("/sendvoice")
         || path == "/api/call/say" || path == "/api/settings/wallpapers/upload"
+        || path == "/api/timeline/post_photo"
         || matches!(
             path,
             "/api/svc/change_account_avatar"

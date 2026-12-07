@@ -21,6 +21,8 @@ Add-on chạy gateway **zalo-rs** (viết bằng Rust) để cung cấp API HTTP
 - **Mô hình loader công khai + token kho riêng:** Kéo ảnh loader không cần đăng nhập registry trên Home Assistant; tải từ kho riêng bằng `github_token` và ghim được phiên bản qua `app_version` (để trống = bản đóng gói theo add-on, `latest` = bản phát hành mới nhất).
 - Xác thực cookie `HttpOnly`, hỗ trợ mật khẩu băm PBKDF2-SHA256, tự sinh mật khẩu lần đầu (lưu tại `/data/state/THONG-TIN-DANG-NHAP.txt`) và mã PIN riêng tư.
 - Quản lý phiên Ralo (đăng nhập QR, đa tài khoản trong cùng tiến trình).
+- **Tường nhà (Nhật ký điện thoại):** Tab **Tường nhà** riêng trong WebUI hỗ trợ đăng nhập kiểu điện thoại (`/api/mobile/*`), xem/đăng bài (mặc định **Chỉ mình tôi**), thả tim, bình luận, xoá bài và nhận thông báo trực tiếp qua SSE (`mobile_notification`).
+  - *Cảnh báo:* Đăng nhập kiểu điện thoại có thể đăng xuất Zalo trên điện thoại đang dùng tài khoản này; có rủi ro bị Zalo khoá — hãy thử trên tài khoản phụ/tài khoản thử trước.
 - Nhận tin nhắn thời gian thực qua WebSocket và long-poll, lưu SQLite cục bộ, phát SSE và đẩy webhook về Home Assistant.
 - Hỗ trợ gửi tin nhắn, tệp, tin thoại (chuyển mã AAC bằng FFmpeg) và gọi thoại/video 1-1 (Opus, SRTP).
 - Hỗ trợ cả hai chế độ **có giao diện web** (`ui: true`) và **không giao diện web** (`ui: false`, tương đương `ZALO_PC_UI=0`) trong một add-on duy nhất.

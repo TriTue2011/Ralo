@@ -1,0 +1,655 @@
+//! Persistent mobile device identity & session store (`mobile_session.json`, POSIX 0600 atomic writes).
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+
+use crate::mobile::{
+    constants::*,
+    crypto::{generate_zcid, platform_string},
+    login::MobileError,
+    redact::{mask_id, mask_phone, mask_secret},
+};
+
+fn random_uuid_v4_upper() -> Result<String, MobileError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| MobileError::Crypto("getrandom failed for UUID".into()))?;
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    Ok(format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ))
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MobileDeviceIdentity {
+    pub idfa: String,
+    pub vendor_id: String,
+    pub zcid: String,
+    #[serde(default)]
+    pub zcid_timestamp_ms: i64,
+    #[serde(default = "default_hardware_model")]
+    pub hardware_model: String,
+    #[serde(default = "default_platform_model")]
+    pub platform_model: String,
+    #[serde(default = "default_device_name")]
+    pub device_name: String,
+    #[serde(default = "default_width")]
+    pub width: i32,
+    #[serde(default = "default_height")]
+    pub height: i32,
+    #[serde(default = "default_scale")]
+    pub scale: String,
+    #[serde(default)]
+    pub zdk_sdk_id: Option<String>,
+    #[serde(default)]
+    pub device_identifier: Option<String>,
+    #[serde(default)]
+    pub device_identifier_expires_at_ms: Option<i64>,
+}
+
+impl fmt::Debug for MobileDeviceIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MobileDeviceIdentity")
+            .field("idfa", &mask_secret(&self.idfa))
+            .field("vendor_id", &mask_secret(&self.vendor_id))
+            .field("zcid", &mask_secret(&self.zcid))
+            .field("hardware_model", &self.hardware_model)
+            .field("platform_model", &self.platform_model)
+            .field("has_zdk_sdk_id", &self.zdk_sdk_id.is_some())
+            .field("has_device_identifier", &self.device_identifier.is_some())
+            .finish()
+    }
+}
+
+fn default_hardware_model() -> String {
+    "iPhone17,1".to_owned()
+}
+
+fn default_platform_model() -> String {
+    platform_string(DEFAULT_SHORT_MODEL, DEFAULT_IOS_VERSION, false)
+}
+
+fn default_device_name() -> String {
+    "iPhone 16 Pro".to_owned()
+}
+
+fn default_width() -> i32 {
+    402
+}
+
+fn default_height() -> i32 {
+    874
+}
+
+fn default_scale() -> String {
+    "3.00".to_owned()
+}
+
+impl MobileDeviceIdentity {
+    pub fn generate_new() -> Result<Self, MobileError> {
+        let idfa = random_uuid_v4_upper()?;
+        let vendor_id = random_uuid_v4_upper()?;
+        let now_ms = (crate::auth::now() * 1000.0) as i64;
+        let platform_model = default_platform_model();
+        let zcid = generate_zcid(&idfa, &platform_model, now_ms)?;
+        Ok(Self {
+            idfa,
+            vendor_id,
+            zcid,
+            zcid_timestamp_ms: now_ms,
+            hardware_model: default_hardware_model(),
+            platform_model,
+            device_name: default_device_name(),
+            width: default_width(),
+            height: default_height(),
+            scale: default_scale(),
+            zdk_sdk_id: None,
+            device_identifier: None,
+            device_identifier_expires_at_ms: None,
+        })
+    }
+
+    pub fn os_version(&self) -> String {
+        self.platform_model
+            .split("_@")
+            .nth(1)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_IOS_VERSION)
+            .to_owned()
+    }
+
+    pub fn short_model(&self) -> String {
+        self.platform_model
+            .split("_@")
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_SHORT_MODEL)
+            .to_owned()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SocketServerEntry {
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub host_port: u16,
+    #[serde(default)]
+    pub key: i32,
+    #[serde(default)]
+    pub pub_key: String,
+    #[serde(default)]
+    pub tag_name: String,
+    #[serde(default)]
+    pub aes_key: String,
+}
+
+impl fmt::Debug for SocketServerEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SocketServerEntry")
+            .field("host_name", &self.host_name)
+            .field("host_port", &self.host_port)
+            .field("key", &self.key)
+            .field("pub_key", &mask_secret(&self.pub_key))
+            .field("tag_name", &self.tag_name)
+            .finish()
+    }
+}
+
+impl SocketServerEntry {
+    pub fn effective_port(&self) -> u16 {
+        if self.host_port > 0 { self.host_port } else { 443 }
+    }
+
+    pub fn decoded_pub_key(&self) -> Option<[u8; 32]> {
+        let trimmed = self.pub_key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        STANDARD.decode(trimmed).ok()?.try_into().ok()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SessionBoxToken {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub expires_at_ms: i64,
+}
+
+impl fmt::Debug for SessionBoxToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionBoxToken")
+            .field("name", &self.name)
+            .field("value", &mask_secret(&self.value))
+            .field("domain", &self.domain)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MobileSession {
+    pub uid: i64,
+    pub session_key: String,
+    #[serde(default)]
+    pub crypt_key: Vec<u8>,
+    #[serde(default)]
+    pub zcid: String,
+    #[serde(default)]
+    pub zcid_is_native: bool,
+    #[serde(default = "default_api_key")]
+    pub api_key: String,
+    #[serde(default = "default_api_secret")]
+    pub api_secret: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    #[serde(default = "default_femc_host")]
+    pub femc_host: String,
+    #[serde(default = "default_mfetch_host")]
+    pub mfetch_host: String,
+    #[serde(default = "default_group_api_host")]
+    pub group_api_host: String,
+    #[serde(default = "default_tapi_host")]
+    pub tapi_host: String,
+    #[serde(default = "default_friend_host")]
+    pub friend_host: String,
+    #[serde(default = "default_failover_host")]
+    pub failover_url: String,
+    #[serde(default = "default_failover_e2ee")]
+    pub failover_url_e2ee: String,
+    #[serde(default = "default_send_to_me")]
+    pub send_to_me_id: i64,
+    #[serde(default)]
+    pub group_ids: Vec<i64>,
+    #[serde(default)]
+    pub session_box_tokens: BTreeMap<String, SessionBoxToken>,
+    #[serde(default)]
+    pub service_hosts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub socket_servers: Vec<SocketServerEntry>,
+    #[serde(default)]
+    pub key_set_id: Option<String>,
+    #[serde(default)]
+    pub key_set_value: Option<String>,
+    #[serde(default)]
+    pub aes_public_id: Option<i64>,
+    #[serde(default)]
+    pub aes_private_id: Option<i64>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub login_phone: Option<String>,
+    #[serde(default)]
+    pub expired_code: Option<i32>,
+    #[serde(default)]
+    pub expired_reason: Option<String>,
+}
+
+fn default_api_key() -> String {
+    DEFAULT_API_KEY.to_owned()
+}
+fn default_api_secret() -> String {
+    DEFAULT_API_SECRET.to_owned()
+}
+fn default_femc_host() -> String {
+    DEFAULT_FEMC_HOST.to_owned()
+}
+fn default_mfetch_host() -> String {
+    DEFAULT_MFETCH_HOST.to_owned()
+}
+fn default_group_api_host() -> String {
+    DEFAULT_GROUP_API_HOST.to_owned()
+}
+fn default_tapi_host() -> String {
+    DEFAULT_TAPI_HOST.to_owned()
+}
+fn default_friend_host() -> String {
+    DEFAULT_FRIEND_HOST.to_owned()
+}
+fn default_failover_host() -> String {
+    DEFAULT_FAILOVER_HOST.to_owned()
+}
+fn default_failover_e2ee() -> String {
+    DEFAULT_FAILOVER_URL_E2EE.to_owned()
+}
+fn default_send_to_me() -> i64 {
+    DEFAULT_SEND_TO_ME_ID
+}
+
+impl fmt::Debug for MobileSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MobileSession")
+            .field("uid", &mask_id(self.uid))
+            .field("session_key", &mask_secret(&self.session_key))
+            .field("crypt_key_len", &self.crypt_key.len())
+            .field("zcid_is_native", &self.zcid_is_native)
+            .field("key_set_id", &self.key_set_id)
+            .field("has_key_set_value", &self.key_set_value.is_some())
+            .field("has_access_token", &self.access_token.is_some())
+            .field(
+                "login_phone",
+                &self.login_phone.as_deref().map(mask_phone),
+            )
+            .field("expired_code", &self.expired_code)
+            .finish()
+    }
+}
+
+pub fn normalize_friend_host(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("friend.talk.zing.vn") {
+        DEFAULT_FRIEND_HOST.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub fn sanitize_service_hosts(hosts: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut clean = BTreeMap::new();
+    for (k, v) in hosts {
+        let trimmed = v.trim();
+        if trimmed.is_empty() || is_forbidden_web_host(trimmed) {
+            continue;
+        }
+        let val = if k == "friend" {
+            normalize_friend_host(trimmed)
+        } else {
+            trimmed.to_owned()
+        };
+        clean.insert(k, val);
+    }
+    clean
+}
+
+impl MobileSession {
+    pub fn sanitize(&mut self) {
+        self.friend_host = normalize_friend_host(&self.friend_host);
+        if self.send_to_me_id <= 0 {
+            self.send_to_me_id = DEFAULT_SEND_TO_ME_ID;
+        }
+        let taken = std::mem::take(&mut self.service_hosts);
+        self.service_hosts = sanitize_service_hosts(taken);
+        self.socket_servers
+            .retain(|srv| !srv.host_name.trim().is_empty());
+        if let Some(ref mut ks_id) = self.key_set_id {
+            let trimmed = ks_id.trim().to_owned();
+            if trimmed.is_empty() || trimmed == "0" {
+                self.key_set_id = None;
+            } else {
+                *ks_id = trimmed;
+            }
+        }
+        if let Some(ref mut ks_val) = self.key_set_value {
+            let trimmed = ks_val.trim().to_owned();
+            if trimmed.is_empty() {
+                self.key_set_value = None;
+            } else {
+                *ks_val = trimmed;
+            }
+        }
+        if self.aes_public_id.is_some_and(|v| v < 1) {
+            self.aes_public_id = None;
+        }
+        if self.aes_private_id.is_some_and(|v| v < 1) {
+            self.aes_private_id = None;
+        }
+    }
+
+    pub fn resolved_service_host(&self, key: &str, default_url: &str) -> String {
+        if let Some(val) = self.service_hosts.get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !is_forbidden_web_host(trimmed) {
+                return if key == "friend" {
+                    normalize_friend_host(trimmed)
+                } else {
+                    trimmed.to_owned()
+                };
+            }
+        }
+        if key == "friend" {
+            normalize_friend_host(default_url)
+        } else {
+            default_url.to_owned()
+        }
+    }
+
+    pub fn decoded_key_set_value(&self) -> Option<[u8; 32]> {
+        let raw = self.key_set_value.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        STANDARD.decode(raw).ok()?.try_into().ok()
+    }
+
+    pub fn has_valid_key_set(&self) -> bool {
+        let Some(ks_id) = self.key_set_id.as_deref().map(str::trim) else {
+            return false;
+        };
+        !ks_id.is_empty()
+            && ks_id != "0"
+            && ks_id.len() <= 255
+            && self.decoded_key_set_value().is_some()
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.expired_code.is_some()
+    }
+
+    pub fn mark_expired(&mut self, code: i32, reason: &str) {
+        self.expired_code = Some(code);
+        self.expired_reason = Some(reason.to_owned());
+    }
+
+    pub fn can_refresh_key_set(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+            && self
+                .login_phone
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+    }
+
+    pub fn effective_socket_endpoints(&self) -> Vec<(String, u16, String)> {
+        let mut endpoints: Vec<(String, u16, String)> = self
+            .socket_servers
+            .iter()
+            .filter_map(|srv| {
+                let host = srv.host_name.trim();
+                if host.is_empty() || srv.decoded_pub_key().is_none() {
+                    return None;
+                }
+                Some((
+                    host.to_owned(),
+                    srv.effective_port(),
+                    srv.pub_key.trim().to_owned(),
+                ))
+            })
+            .collect();
+        if endpoints.is_empty() {
+            for &(host, port, pub_key) in DEFAULT_VERIFIED_ENDPOINTS {
+                endpoints.push((host.to_owned(), port, pub_key.to_owned()));
+            }
+        }
+        endpoints
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MobileStateFile {
+    #[serde(default)]
+    pub device: Option<MobileDeviceIdentity>,
+    #[serde(default)]
+    pub session: Option<MobileSession>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl MobileStateFile {
+    pub fn sanitize(&mut self) {
+        if let Some(ref mut session) = self.session {
+            session.sanitize();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MobileSessionStore {
+    path: PathBuf,
+}
+
+impl MobileSessionStore {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            path: dir.join("mobile_session.json"),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn load(&self) -> Result<MobileStateFile, MobileError> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(MobileStateFile::default());
+            }
+            Err(e) => return Err(MobileError::Storage(format!("read mobile session failed: {e}"))),
+        };
+        let mut state: MobileStateFile = serde_json::from_slice(&bytes)
+            .map_err(|e| MobileError::Storage(format!("parse mobile session failed: {e}")))?;
+        state.sanitize();
+        Ok(state)
+    }
+
+    pub fn save(&self, state: &MobileStateFile) -> Result<(), MobileError> {
+        let mut copy = state.clone();
+        copy.sanitize();
+        if let Some(parent) = self.path.parent() {
+            crate::storage::private_dir(parent)
+                .map_err(|e| MobileError::Storage(format!("private_dir failed: {e}")))?;
+        }
+        let bytes = serde_json::to_vec_pretty(&copy)
+            .map_err(|e| MobileError::Storage(format!("serialize mobile session failed: {e}")))?;
+        crate::storage::write_private_atomic(&self.path, &bytes)
+            .map_err(|e| MobileError::Storage(format!("write mobile session failed: {e}")))
+    }
+
+    pub async fn save_async(&self, state: &MobileStateFile) -> Result<(), MobileError> {
+        let mut copy = state.clone();
+        copy.sanitize();
+        if let Some(parent) = self.path.parent().map(Path::to_path_buf) {
+            tokio::task::spawn_blocking(move || crate::storage::private_dir(&parent))
+                .await
+                .map_err(|e| MobileError::Storage(format!("spawn_blocking failed: {e}")))?
+                .map_err(|e| MobileError::Storage(format!("private_dir failed: {e}")))?;
+        }
+        let bytes = serde_json::to_vec_pretty(&copy)
+            .map_err(|e| MobileError::Storage(format!("serialize mobile session failed: {e}")))?;
+        crate::storage::write_private_atomic_async(&self.path, &bytes)
+            .await
+            .map_err(|e| MobileError::Storage(format!("write mobile session failed: {e}")))
+    }
+
+    pub fn clear_session_keep_device(&self) -> Result<MobileStateFile, MobileError> {
+        let mut state = self.load()?;
+        state.session = None;
+        state.updated_at_ms = (crate::auth::now() * 1000.0) as i64;
+        self.save(&state)?;
+        Ok(state)
+    }
+
+    pub async fn clear_session_keep_device_async(&self) -> Result<MobileStateFile, MobileError> {
+        let path = self.path.clone();
+        let mut state = match tokio::fs::read(&path).await {
+            Ok(bytes) => {
+                let mut s: MobileStateFile = serde_json::from_slice(&bytes)
+                    .map_err(|e| MobileError::Storage(format!("parse mobile session failed: {e}")))?;
+                s.sanitize();
+                s
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MobileStateFile::default(),
+            Err(e) => return Err(MobileError::Storage(format!("read mobile session failed: {e}"))),
+        };
+        state.session = None;
+        state.updated_at_ms = (crate::auth::now() * 1000.0) as i64;
+        self.save_async(&state).await?;
+        Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::Fixture;
+
+    fn sample_session() -> MobileSession {
+        let mut service_hosts = BTreeMap::new();
+        service_hosts.insert("chat".into(), "https://s1-wpa.chat.zalo.me".into());
+        service_hosts.insert("group".into(), "https://wpa.chat.zalo.me".into());
+        service_hosts.insert("friend".into(), "https://friend.talk.zing.vn/".into());
+        service_hosts.insert("profile".into(), "https://profile.api.zaloapp.com".into());
+
+        MobileSession {
+            uid: 100_000_101,
+            session_key: "p-5E.100000101.a1.SECRET_SK".into(),
+            crypt_key: vec![0x11; 16],
+            zcid: "1_ABCDEF".into(),
+            zcid_is_native: true,
+            api_key: DEFAULT_API_KEY.into(),
+            api_secret: DEFAULT_API_SECRET.into(),
+            display_name: "Test User".into(),
+            avatar_url: "https://ava.zalo.me/x.jpg".into(),
+            femc_host: DEFAULT_FEMC_HOST.into(),
+            mfetch_host: DEFAULT_MFETCH_HOST.into(),
+            group_api_host: DEFAULT_GROUP_API_HOST.into(),
+            tapi_host: DEFAULT_TAPI_HOST.into(),
+            friend_host: DEFAULT_FRIEND_HOST.into(),
+            failover_url: DEFAULT_FAILOVER_HOST.into(),
+            failover_url_e2ee: DEFAULT_FAILOVER_URL_E2EE.into(),
+            send_to_me_id: 0,
+            group_ids: vec![1, 2],
+            session_box_tokens: BTreeMap::new(),
+            service_hosts,
+            socket_servers: vec![],
+            key_set_id: Some("m8Qp2Vx9Lz4Rn7Tw".into()),
+            key_set_value: Some(STANDARD.encode([0x55_u8; 32])),
+            aes_public_id: Some(10),
+            aes_private_id: Some(20),
+            access_token: Some("tok_secret".into()),
+            login_phone: Some("+84912345678".into()),
+            expired_code: None,
+            expired_reason: None,
+        }
+    }
+
+    #[test]
+    fn save_load_roundtrip_0600_and_filters_forbidden_hosts() {
+        let root = Fixture::new();
+        let store = MobileSessionStore::new(&root.0);
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        assert!(dev.zcid.starts_with("1_"));
+
+        let state = MobileStateFile {
+            device: Some(dev.clone()),
+            session: Some(sample_session()),
+            updated_at_ms: 1_700_000_000_000,
+        };
+        store.save(&state).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.device.as_ref(), Some(&dev));
+        let sess = loaded.session.as_ref().unwrap();
+        assert_eq!(sess.send_to_me_id, DEFAULT_SEND_TO_ME_ID);
+        assert!(!sess.service_hosts.contains_key("chat"));
+        assert!(!sess.service_hosts.contains_key("group"));
+        assert_eq!(
+            sess.service_hosts.get("friend").map(String::as_str),
+            Some(DEFAULT_FRIEND_HOST)
+        );
+        assert_eq!(
+            sess.service_hosts.get("profile").map(String::as_str),
+            Some("https://profile.api.zaloapp.com")
+        );
+
+        let cleared = store.clear_session_keep_device().unwrap();
+        assert!(cleared.session.is_none());
+        assert_eq!(cleared.device.as_ref(), Some(&dev));
+
+        let dbg = format!("{:?}", sess);
+        assert!(!dbg.contains("SECRET_SK"));
+        assert!(!dbg.contains("100000101"));
+        assert!(!dbg.contains("tok_secret"));
+        assert!(!dbg.contains("912345678"));
+    }
+}
