@@ -2111,6 +2111,7 @@ mod tests {
             None,
             media_slot,
             events,
+            Arc::new(crate::ai::AiStore::new(&config.data_dir, config.port, config.ingress)),
         ));
         let metadata = crate::accounts::Accounts::open(&config.data_dir, None);
         let accounts = Arc::new(Mutex::new(AccountRegistry {
