@@ -234,8 +234,23 @@ class TestAiP2aContract(unittest.TestCase):
             "tin_den",
             "nguoi_la_chi_duoc_pham_tru_cong_khai",
             "write_private_atomic",
+            "KbSourceKind",
+            "KbSourceAdapter",
+            "UploadAdapter",
+            "StubConnectorAdapter",
+            "register_adapter",
+            "nguon_can_p2b",
+            "nguon_khong_ho_tro_tai_len",
+            "validate_ai_url",
+            "doi_url_can_nhap_lai_khoa",
+            "secrets.json",
+            "mask_key",
         ):
-            self.assertIn(token, combined, f"Thiếu mốc an toàn P2a: {token}")
+            self.assertIn(token, combined, f"Thiếu mốc an toàn/connector P2a: {token}")
+
+        ui_src = (ROOT / "static" / "zalo" / "ai-autoreply.js").read_text(encoding="utf-8")
+        for token in ("registerSourceAdapter", "listSourceTypes", "nguon_can_p2b", "ai-kb-cat-source-type"):
+            self.assertIn(token, ui_src, f"static/zalo/ai-autoreply.js thiếu {token}")
 
     def test_no_changes_in_src_calls(self):
         if not (ROOT / ".git").exists():

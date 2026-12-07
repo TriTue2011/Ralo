@@ -24,7 +24,11 @@ use crate::{
             AutoReplyConfig, AutoReplyService, GroupRule, IncomingMessage, MatchDecision,
             ReplyMode, SpecificRule, build_grounded_autoreply_prompts, match_rule,
         },
-        kb::{CHUNK_MAX_CHARS, KbStore, MAX_DOC_BYTES, split_chunks},
+        kb::{
+            AdapterRetrieveOutcome, CHUNK_MAX_CHARS, Category, CategorySourceInput,
+            KbSourceAdapter, KbSourceConfig, KbSourceKind, KbStore, MAX_DOC_BYTES,
+            RetrieveContext, RetrievedChunk, split_chunks,
+        },
     },
     storage::write_private_atomic,
     test_support::{FakeZalo, Fixture},
@@ -1017,4 +1021,509 @@ async fn rest_auth_pin_confirm_stranger_pruning_dryrun_and_multi_account_isolati
         (c_ha_off, b_ha_off),
         (400, json!({"error": "ha_chua_bat_tu_dong_hoa"}))
     );
+}
+
+#[tokio::test]
+async fn kb_pluggable_connectors_ssrf_secrets_stub_and_custom_adapter() {
+    let root = Fixture::new();
+    let kb = KbStore::new(&root.0);
+
+    // 1) Create mcp (http + stdio), drive, online categories via create_category_with_source
+    let cat_mcp_http = kb
+        .create_category_with_source(
+            "MCP HTTP Docs",
+            true,
+            "Tai lieu qua MCP HTTP",
+            None,
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Mcp),
+                source_config: Some(KbSourceConfig {
+                    mcp_transport: "http".to_owned(),
+                    mcp_endpoint: "https://mcp.example.com/sse/".to_owned(),
+                    mcp_target: "docs_search".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: Some("tok-mcp-secret-1111".to_owned()),
+                clear_auth: false,
+            },
+            8080_u16,
+        )
+        .unwrap();
+    assert_eq!(cat_mcp_http.source_type, KbSourceKind::Mcp);
+    assert_eq!(cat_mcp_http.source_config.mcp_transport, "http");
+    assert_eq!(
+        cat_mcp_http.source_config.mcp_endpoint,
+        "https://mcp.example.com/sse"
+    );
+
+    let cat_mcp_stdio = kb
+        .create_category_with_source(
+            "MCP Stdio Docs",
+            false,
+            "Tai lieu qua MCP stdio",
+            None,
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Mcp),
+                source_config: Some(KbSourceConfig {
+                    mcp_transport: "stdio".to_owned(),
+                    mcp_endpoint: "npx".to_owned(),
+                    mcp_args: vec![
+                        "-y".to_owned(),
+                        "@modelcontextprotocol/server-memory".to_owned(),
+                    ],
+                    mcp_target: "memory_search".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: None,
+                clear_auth: false,
+            },
+            8080_u16,
+        )
+        .unwrap();
+    assert_eq!(cat_mcp_stdio.source_config.mcp_transport, "stdio");
+    assert_eq!(cat_mcp_stdio.source_config.mcp_args.len(), 2_usize);
+
+    let cat_drive = kb
+        .create_category_with_source(
+            "Google Drive Sales",
+            true,
+            "Tai lieu tren Drive",
+            None,
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Drive),
+                source_config: Some(KbSourceConfig {
+                    drive_folder_id: "1AbC_def-GHI_99".to_owned(),
+                    drive_account_hint: "sales@example.com".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: Some("tok-drive-secret-2222".to_owned()),
+                clear_auth: false,
+            },
+            8080_u16,
+        )
+        .unwrap();
+    assert_eq!(cat_drive.source_type, KbSourceKind::Drive);
+    assert_eq!(cat_drive.source_config.drive_folder_id, "1AbC_def-GHI_99");
+
+    let cat_online = kb
+        .create_category_with_source(
+            "Online FAQ",
+            true,
+            "FAQ truc tuyen",
+            None,
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Online),
+                source_config: Some(KbSourceConfig {
+                    online_url: "https://kb.example.com/faq/".to_owned(),
+                    online_auth_type: "bearer".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: Some("tok-online-secret-3333".to_owned()),
+                clear_auth: false,
+            },
+            8080_u16,
+        )
+        .unwrap();
+    assert_eq!(cat_online.source_type, KbSourceKind::Online);
+    assert_eq!(
+        cat_online.source_config.online_url,
+        "https://kb.example.com/faq"
+    );
+
+    // 2) Secret isolation: categories.json never has raw secrets; secrets.json has 0600; auth_summary masks
+    let cats_json = fs::read_to_string(root.0.join("ai_kb/categories.json")).unwrap();
+    assert!(!cats_json.contains("tok-mcp-secret-1111"));
+    assert!(!cats_json.contains("tok-drive-secret-2222"));
+    assert!(!cats_json.contains("tok-online-secret-3333"));
+
+    let secrets_path = root.0.join("ai_kb/secrets.json");
+    let secrets_json = fs::read_to_string(&secrets_path).unwrap();
+    assert!(secrets_json.contains("tok-mcp-secret-1111"));
+    assert!(secrets_json.contains("tok-drive-secret-2222"));
+    assert!(secrets_json.contains("tok-online-secret-3333"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&secrets_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(
+        kb.auth_summary(&cat_mcp_http.id),
+        (true, "…1111".to_owned())
+    );
+    assert_eq!(kb.auth_summary(&cat_mcp_stdio.id), (false, String::new()));
+    assert_eq!(kb.auth_summary(&cat_drive.id), (true, "…2222".to_owned()));
+    assert_eq!(kb.auth_summary(&cat_online.id), (true, "…3333".to_owned()));
+
+    // 3) SSRF rejections, stdio command injection, invalid Drive folder id
+    for (bad_url, expected_err) in [
+        ("http://169.254.169.254/latest", "ai_dich_bi_chan"),
+        ("http://metadata.google.internal/", "ai_dich_bi_chan"),
+        ("http://127.0.0.1:8080/api", "ai_dich_bi_chan"),
+        ("file:///etc/passwd", "ai_url_khong_hop_le"),
+    ] {
+        let err = kb
+            .create_category_with_source(
+                "Bad Online",
+                false,
+                "",
+                None,
+                CategorySourceInput {
+                    source_type: Some(KbSourceKind::Online),
+                    source_config: Some(KbSourceConfig {
+                        online_url: bad_url.to_owned(),
+                        ..KbSourceConfig::default()
+                    }),
+                    auth_token: None,
+                    clear_auth: false,
+                },
+                8080_u16,
+            )
+            .unwrap_err();
+        assert_eq!(err, expected_err, "bad_url={bad_url}");
+    }
+
+    assert_eq!(
+        kb.create_category_with_source(
+            "Bad Stdio",
+            false,
+            "",
+            None,
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Mcp),
+                source_config: Some(KbSourceConfig {
+                    mcp_transport: "stdio".to_owned(),
+                    mcp_endpoint: "cmd; rm -rf /".to_owned(),
+                    mcp_target: "search".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: None,
+                clear_auth: false,
+            },
+            8080_u16,
+        )
+        .unwrap_err(),
+        "cau_hinh_nguon_khong_hop_le"
+    );
+
+    assert_eq!(
+        kb.create_category_with_source(
+            "Bad Drive",
+            false,
+            "",
+            None,
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Drive),
+                source_config: Some(KbSourceConfig {
+                    drive_folder_id: "../bad".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: None,
+                clear_auth: false,
+            },
+            8080_u16,
+        )
+        .unwrap_err(),
+        "cau_hinh_nguon_khong_hop_le"
+    );
+
+    // 4) Secret re-entry guard on URL/endpoint change without auth_token or clear_auth
+    assert_eq!(
+        kb.update_category_with_source(
+            &cat_online.id,
+            None,
+            None,
+            None,
+            Some(CategorySourceInput {
+                source_type: Some(KbSourceKind::Online),
+                source_config: Some(KbSourceConfig {
+                    online_url: "https://other.example.com/faq".to_owned(),
+                    online_auth_type: "bearer".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: None,
+                clear_auth: false,
+            }),
+            8080_u16,
+        )
+        .unwrap_err(),
+        "doi_url_can_nhap_lai_khoa"
+    );
+    assert_eq!(
+        kb.update_category_with_source(
+            &cat_mcp_http.id,
+            None,
+            None,
+            None,
+            Some(CategorySourceInput {
+                source_type: Some(KbSourceKind::Mcp),
+                source_config: Some(KbSourceConfig {
+                    mcp_transport: "http".to_owned(),
+                    mcp_endpoint: "https://mcp2.example.com/sse".to_owned(),
+                    mcp_target: "docs_search".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: None,
+                clear_auth: false,
+            }),
+            8080_u16,
+        )
+        .unwrap_err(),
+        "doi_url_can_nhap_lai_khoa"
+    );
+
+    // 5) add_doc rejected on non-upload sources
+    for cid in [&cat_mcp_http.id, &cat_drive.id, &cat_online.id] {
+        assert_eq!(
+            kb.add_doc(cid, "note.txt", b"noi dung thu nghiem")
+                .unwrap_err(),
+            "nguon_khong_ho_tro_tai_len"
+        );
+    }
+
+    // 6) Stub connectors return grounded == false with reason == "nguon_can_p2b"
+    for cid in [&cat_mcp_http.id, &cat_drive.id, &cat_online.id] {
+        let res = kb.retrieve("bao gia dich vu", &[cid.clone()], false, 0.25_f64);
+        assert!(!res.grounded);
+        assert_eq!(res.reason, "nguon_can_p2b");
+    }
+
+    // 7) AutoReplyService::process_incoming with mcp-only scope blocks auto-send and never calls AI
+    let ai_calls = Arc::new(AtomicUsize::new(0_usize));
+    let calls_c = ai_calls.clone();
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let calls_c = calls_c.clone();
+            async move {
+                calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                Json(json!({
+                    "model": "m1",
+                    "choices": [{ "message": { "content": "Khong duoc phep goi" } }]
+                }))
+            }
+        }),
+    ))
+    .await;
+
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-secret-mcp-9999",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            nguoi_la: GroupRule::default(),
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_mcp_http.id.clone()],
+            },
+            nguoi_cu_the: Vec::new(),
+            nhom: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let out = svc
+        .process_incoming(
+            &ai,
+            &base_incoming("Cho toi hoi tai lieu MCP"),
+            |_, _, _| async { Ok(()) },
+        )
+        .await;
+    assert_eq!(out.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(out.reason, "nguon_can_p2b");
+    assert!(!out.sent);
+    assert_eq!(ai_calls.load(Ordering::Relaxed), 0_usize);
+
+    // 8) Extensibility: register custom adapter for Mcp and retrieve grounded chunk
+    struct MockMcpAdapter;
+    impl KbSourceAdapter for MockMcpAdapter {
+        fn kind(&self) -> KbSourceKind {
+            KbSourceKind::Mcp
+        }
+
+        fn retrieve(
+            &self,
+            category: &Category,
+            _query: &str,
+            ctx: &RetrieveContext<'_>,
+        ) -> AdapterRetrieveOutcome {
+            assert!(ctx.has_secret);
+            AdapterRetrieveOutcome::Chunks(vec![RetrievedChunk {
+                category_id: category.id.clone(),
+                category_label: category.label.clone(),
+                doc_id: "mcp-1".to_owned(),
+                filename: "mcp:docs_search".to_owned(),
+                chunk_index: 0_usize,
+                text: "Du lieu dong bo tu MCP adapter.".to_owned(),
+                score: 0.92_f64,
+                matched_keywords: vec!["mcp".to_owned()],
+            }])
+        }
+    }
+
+    kb.register_adapter(Arc::new(MockMcpAdapter));
+    assert_eq!(kb.adapter_status(KbSourceKind::Mcp), (true, ""));
+    let custom_res = kb.retrieve(
+        "hoi ve mcp",
+        &[cat_mcp_http.id.clone()],
+        false,
+        0.25_f64,
+    );
+    assert!(custom_res.grounded);
+    assert_eq!(custom_res.reason, "ok");
+    assert_eq!(custom_res.chunks.len(), 1_usize);
+    assert_eq!(custom_res.chunks[0].doc_id, "mcp-1");
+}
+
+#[tokio::test]
+async fn rest_kb_connectors_ssrf_secret_masking_and_upload_guard() {
+    let root = Fixture::new();
+    let fake_zalo = FakeZalo::spawn(Router::new()).await;
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_APP_PIN", "fake-pin")])
+            .unwrap(),
+        ZaloEndpoints::loopback(fake_zalo.addr),
+    );
+    let cookie = login_ok(&app).await;
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/privacy/unlock",
+            &cookie,
+            r#"{"pin":"fake-pin"}"#
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1) Create online category with bearer token
+    let (c_create, _, b_create) = send(
+        &app,
+        "POST",
+        "/api/ai/kb/categories",
+        &cookie,
+        json!({
+            "label": "Online FAQ",
+            "cong_khai": true,
+            "source_type": "online",
+            "source_config": {
+                "online_url": "https://kb.example.com/faq",
+                "online_auth_type": "bearer"
+            },
+            "auth_token": "tok-kb-secret-7890",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_create, 200);
+    assert_eq!(b_create["category"]["source_type"], "online");
+    assert_eq!(b_create["category"]["has_auth"], true);
+    assert_eq!(b_create["category"]["auth_hint"], "…7890");
+    assert_eq!(b_create["category"]["adapter_ready"], false);
+    assert!(!b_create.to_string().contains("tok-kb-secret-7890"));
+    let online_id = b_create["category"]["id"].as_str().unwrap().to_owned();
+
+    // 2) List categories never leaks raw secret and includes connector fields
+    let (c_list, _, b_list) = send(&app, "GET", "/api/ai/kb/categories", &cookie, "").await;
+    assert_eq!(c_list, 200);
+    assert!(!b_list.to_string().contains("tok-kb-secret-7890"));
+    assert_eq!(b_list["categories"][0]["source_type"], "online");
+    assert_eq!(b_list["categories"][0]["has_auth"], true);
+
+    // 3) SSRF URL rejected with 400 ai_dich_bi_chan
+    let (c_ssrf, _, b_ssrf) = send(
+        &app,
+        "POST",
+        "/api/ai/kb/categories",
+        &cookie,
+        json!({
+            "label": "SSRF",
+            "cong_khai": false,
+            "source_type": "online",
+            "source_config": {
+                "online_url": "http://169.254.169.254/latest"
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((c_ssrf, b_ssrf), (400, json!({"error": "ai_dich_bi_chan"})));
+
+    // 4) Upload doc to online category rejected with 400 nguon_khong_ho_tro_tai_len
+    let (c_up, _, b_up) = send(
+        &app,
+        "POST",
+        &format!("/api/ai/kb/categories/{online_id}/docs"),
+        &cookie,
+        json!({
+            "filename": "faq.txt",
+            "content": "Noi dung thu nghiem",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_up, b_up),
+        (400, json!({"error": "nguon_khong_ho_tro_tai_len"}))
+    );
+
+    // 5) Changing online_url without auth_token or clear_auth -> 400 doi_url_can_nhap_lai_khoa
+    let (c_url, _, b_url) = send(
+        &app,
+        "PUT",
+        &format!("/api/ai/kb/categories/{online_id}"),
+        &cookie,
+        json!({
+            "source_type": "online",
+            "source_config": {
+                "online_url": "https://kb2.example.com/faq",
+                "online_auth_type": "bearer"
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_url, b_url),
+        (400, json!({"error": "doi_url_can_nhap_lai_khoa"}))
+    );
+
+    // 6) Delete category cleans secret from ai_kb/secrets.json
+    let (c_del, _, _) = send(
+        &app,
+        "DELETE",
+        &format!("/api/ai/kb/categories/{online_id}"),
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_del, 200);
+    let secrets_after = fs::read_to_string(root.0.join("ai_kb/secrets.json")).unwrap();
+    assert!(!secrets_after.contains(&online_id));
+    assert!(!secrets_after.contains("tok-kb-secret-7890"));
 }

@@ -1146,4 +1146,225 @@ describe("RaloAiAutoReply.simulateIncoming — Groundedness, Quyền riêng tư 
     assert.equal(rSendErr.outcome, "loi_gui");
     assert.equal(rSendErr.sent, false);
   });
+
+  it("nguồn cắm được (mcp/drive/online): chặn tự gửi với nguon_can_p2b và registerSourceAdapter mở rộng không sửa lõi", async () => {
+    const env = createMockEnv();
+    assert.ok(typeof env.RaloAiAutoReply.registerSourceAdapter === "function");
+    assert.ok(typeof env.RaloAiAutoReply.listSourceTypes === "function");
+    const types = env.RaloAiAutoReply.listSourceTypes().map((t) => t.type);
+    assert.equal(types.join(","), "upload,mcp,drive,online");
+
+    const mcpCats = [
+      { id: "cat_mcp", label: "Kho MCP", cong_khai: true, source_type: "mcp", source_config: { mcp_transport: "http", mcp_endpoint: "https://mcp.example.com/sse", mcp_target: "kb://faq" } },
+      { id: "cat_drive", label: "Google Drive", cong_khai: true, source_type: "drive", source_config: { drive_folder_id: "folder_123" } },
+      { id: "cat_online", label: "Kho Online", cong_khai: true, source_type: "online", source_config: { online_url: "https://kb.example.com/faq", online_auth_type: "bearer" } },
+    ];
+    const mcpCfg = baseConfig({
+      nguoi_la: { bat: true, ai_source_id: "gemini", che_do: "tu_gui", data_scope: ["cat_mcp", "cat_drive", "cat_online"] },
+    });
+
+    const sent = [];
+    let aiCalls = 0;
+    const rStub = await env.RaloAiAutoReply.simulateIncoming(
+      mcpCfg,
+      mcpCats,
+      {},
+      { thread_type: "user", thread_id: "u_ext_1", sender_id: "u_ext_1", text: "Giá sản phẩm?", is_self: false, is_friend: false },
+      {
+        callAi: async () => { aiCalls += 1; return "Không được gọi"; },
+        sendMessage: async (tt, tid, text) => { sent.push({ tt, tid, text }); },
+        cooldownMap: new Map(),
+        nowMs: 5000,
+      }
+    );
+    assert.equal(aiCalls, 0);
+    assert.equal(sent.length, 0);
+    assert.equal(rStub.sent, false);
+    assert.equal(rStub.outcome, "nhap_khong_du_du_lieu");
+    assert.equal(rStub.reason, "nguon_can_p2b");
+
+    // Cắm adapter MCP tuỳ biến qua registerSourceAdapter mà không sửa lõi retrieveLocal
+    env.RaloAiAutoReply.registerSourceAdapter("mcp", {
+      ready: true,
+      retrieve: ({ category, query }) => ({
+        ready: true,
+        confidence: 0.91,
+        chunks: [{
+          category_id: category.id,
+          category_label: category.label,
+          filename: "mcp://kb/faq",
+          text: "Gói Pro từ MCP giá 299.000đ/tháng cho câu hỏi: " + query,
+          score: 0.91,
+        }],
+      }),
+    });
+
+    const rPlugged = await env.RaloAiAutoReply.simulateIncoming(
+      mcpCfg,
+      mcpCats,
+      {},
+      { thread_type: "user", thread_id: "u_ext_2", sender_id: "u_ext_2", text: "Giá gói Pro bao nhiêu?", is_self: false, is_friend: false },
+      {
+        callAi: async () => { aiCalls += 1; return "Gói Pro từ MCP giá 299.000đ/tháng ạ."; },
+        sendMessage: async (tt, tid, text) => { sent.push({ tt, tid, text }); },
+        cooldownMap: new Map(),
+        nowMs: 6000,
+      }
+    );
+    assert.equal(aiCalls, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(rPlugged.sent, true);
+    assert.equal(rPlugged.outcome, "da_gui");
+  });
+});
+
+describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm được (mcp/drive/online)", () => {
+  it("chọn nguồn online/mcp/drive trong #ai-kb-create-form, che token, ẩn upload cục bộ và cho sửa nguồn qua PUT", async () => {
+    const calls = [];
+    const toasts = [];
+    const categories = [];
+    const docsByCat = {};
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources") {
+        return {
+          default_source_id: "gemini",
+          sources: [{ id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, state: "ok" }],
+        };
+      }
+      if (url === "/api/ai/autoreply" && method === "GET") {
+        return { bat_tong: false, cooldown_s: 30, min_confidence: 0.25, nguoi_la: {}, danh_ba: {}, nguoi_cu_the: [], nhom: [] };
+      }
+      if (url === "/api/ai/kb/categories" && method === "GET") return { categories };
+      if (url === "/api/ai/kb/categories" && method === "POST") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        const hasAuth = Boolean(body.auth_token);
+        const created = {
+          id: "cat_" + (categories.length + 1),
+          label: body.label,
+          cong_khai: Boolean(body.cong_khai),
+          description: body.description || "",
+          source_type: body.source_type || "upload",
+          source_config: body.source_config || {},
+          has_auth: hasAuth,
+          auth_hint: hasAuth ? "…" + String(body.auth_token).slice(-4) : "",
+          adapter_ready: (body.source_type || "upload") === "upload",
+          adapter_note: (body.source_type || "upload") === "upload" ? "" : "nguon_nay_can_p2b",
+          doc_count: 0,
+          total_bytes: 0,
+        };
+        categories.push(created);
+        docsByCat[created.id] = [];
+        return { ok: true, category: created };
+      }
+      if (url.startsWith("/api/ai/kb/categories/") && url.endsWith("/docs") && method === "GET") {
+        return { docs: [] };
+      }
+      if (url.startsWith("/api/ai/kb/categories/") && method === "PUT") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        const cid = decodeURIComponent(url.split("/")[5]);
+        const cat = categories.find((c) => c.id === cid);
+        if (cat) {
+          if (body.source_type !== undefined) cat.source_type = body.source_type;
+          if (body.source_config !== undefined) cat.source_config = body.source_config;
+          if (body.auth_token) {
+            cat.has_auth = true;
+            cat.auth_hint = "…" + String(body.auth_token).slice(-4);
+          } else if (body.clear_auth) {
+            cat.has_auth = false;
+            cat.auth_hint = "";
+          }
+        }
+        return { ok: true, category: cat };
+      }
+      if (url.startsWith("/api/ai/autoreply/logs")) return { logs: [] };
+      return { ok: true };
+    };
+
+    const env = createMockEnv();
+    const submitConfirmModal = async (secret = "pass-123") => {
+      const dlg = env.document.querySelector(".fwd-dlg");
+      if (!dlg) return false;
+      const confirmInput = env.document.getElementById("ai-confirm-input") || dlg.querySelector("input");
+      if (confirmInput) confirmInput.value = secret;
+      const okBtn = dlg.querySelector(".btn.primary");
+      if (okBtn) okBtn.click();
+      await tick();
+      return true;
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: (m) => toasts.push(m),
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+    env.document.getElementById("ai-tab-autoreply").click();
+    await tick();
+
+    // 1. Tạo phạm trù nguồn online kèm auth_token
+    const srcTypeSel = env.document.getElementById("ai-kb-cat-source-type");
+    assert.ok(srcTypeSel, "Phải có #ai-kb-cat-source-type");
+    srcTypeSel.value = "online";
+    srcTypeSel.dispatchEvent({ type: "change" });
+    await tick();
+
+    const onlineUrlIn = env.document.getElementById("ai-kb-online-url");
+    const onlineAuthTypeSel = env.document.getElementById("ai-kb-online-auth-type");
+    assert.ok(onlineUrlIn && onlineAuthTypeSel);
+    onlineUrlIn.value = "https://kb.example.com/faq.md";
+    onlineAuthTypeSel.value = "bearer";
+    onlineAuthTypeSel.dispatchEvent({ type: "change" });
+    await tick();
+
+    const authIn = env.document.getElementById("ai-kb-source-auth");
+    assert.ok(authIn, "Phải hiện #ai-kb-source-auth khi chọn bearer");
+    authIn.value = "secret-bearer-token-9876";
+
+    env.document.getElementById("ai-kb-cat-label").value = "FAQ Online";
+    env.document.getElementById("ai-kb-cat-public").checked = true;
+    env.document.getElementById("ai-kb-create-form").dispatchEvent({ type: "submit" });
+    await tick();
+    await submitConfirmModal("mat-khau-xac-nhan");
+
+    const postCall = calls.find((c) => c.url === "/api/ai/kb/categories" && c.method === "POST");
+    assert.ok(postCall);
+    assert.equal(postCall.body.source_type, "online");
+    assert.equal(postCall.body.source_config.online_url, "https://kb.example.com/faq.md");
+    assert.equal(postCall.body.source_config.online_auth_type, "bearer");
+    assert.equal(postCall.body.auth_token, "secret-bearer-token-9876");
+
+    const onlineCard = root.querySelector('[data-cat-id="cat_1"]');
+    assert.ok(onlineCard, "Card phạm trù online phải hiển thị");
+    assert.ok(onlineCard.textContent.includes("Kho online · P2b"));
+    assert.ok(onlineCard.textContent.includes("…9876"), "Phải hiển thị auth_hint đã che");
+    assert.equal(onlineCard.textContent.includes("secret-bearer-token-9876"), false, "Không được lộ token thô ra DOM");
+    assert.equal(onlineCard.querySelector('[data-kb-upload="cat_1"]'), null, "Nguồn P2b không được hiển thị ô upload tệp cục bộ");
+
+    // 2. Mở form sửa nguồn trên card và lưu PUT
+    const editBtn = onlineCard.querySelector(".ai-kb-edit-source-btn");
+    assert.ok(editBtn);
+    editBtn.click();
+    await tick();
+    const editForm = onlineCard.querySelector(".ai-kb-source-edit");
+    assert.ok(editForm);
+    const editInputs = editForm.querySelectorAll("input");
+    assert.ok(editInputs.length >= 1);
+    editInputs[0].value = "https://kb2.example.com/faq.md";
+    const saveSourceBtn = editForm.querySelector(".ai-kb-save-source-btn");
+    assert.ok(saveSourceBtn);
+    saveSourceBtn.click();
+    await tick();
+    await submitConfirmModal("mat-khau-xac-nhan");
+
+    const putCatCall = calls.find((c) => c.url === "/api/ai/kb/categories/cat_1" && c.method === "PUT");
+    assert.ok(putCatCall);
+    assert.equal(putCatCall.body.source_config.online_url, "https://kb2.example.com/faq.md");
+  });
 });

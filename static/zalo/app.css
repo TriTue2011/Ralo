@@ -3226,6 +3226,72 @@ kbd.sc-kbd { display: inline-block; padding: 0.125rem 0.4375rem; border: 1px sol
   font-size: 0.8125rem;
   max-width: 100%;
 }
+.ai-kb-source-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.5rem 0.75rem;
+  margin: 0.5rem 0 0.625rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+.ai-kb-source-fields .inote {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.ai-kb-source-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  margin-top: 0.625rem;
+  padding: 0.5rem 0.625rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.ai-kb-source-summary .inote {
+  margin: 0.125rem 0 0;
+}
+.ai-kb-source-kv {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.375rem;
+  font-size: 0.8125rem;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.ai-kb-source-kv-k {
+  color: var(--muted);
+  font-weight: 500;
+}
+.ai-kb-source-kv-v {
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.ai-kb-source-edit {
+  margin-top: 0.625rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.ai-kb-source-edit[hidden] {
+  display: none;
+}
+.ai-kb-source-edit .ai-kb-source-fields {
+  margin: 0 0 0.5rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.ai-kb-source-edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
 
 .ai-ar-dryrun-form {
   display: flex;

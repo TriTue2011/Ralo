@@ -503,6 +503,187 @@
     return typeof docsOrMap === "object" ? docsOrMap : {};
   }
 
+  const KB_SOURCE_DEFS = {
+    upload: {
+      type: "upload",
+      label: "Upload cục bộ",
+      badge: "Upload cục bộ",
+      optionLabel: "Upload cục bộ (.txt / .md)",
+      pillClass: "pill",
+      p2b: false,
+    },
+    mcp: {
+      type: "mcp",
+      label: "MCP server · P2b",
+      badge: "MCP · P2b",
+      optionLabel: "MCP server (P2b)",
+      pillClass: "pill muted",
+      p2b: true,
+    },
+    drive: {
+      type: "drive",
+      label: "Google Drive · P2b",
+      badge: "Google Drive · P2b",
+      optionLabel: "Google Drive (P2b)",
+      pillClass: "pill muted",
+      p2b: true,
+    },
+    online: {
+      type: "online",
+      label: "Kho online · P2b",
+      badge: "Kho online · P2b",
+      optionLabel: "Kho online HTTP/WebDAV (P2b)",
+      pillClass: "pill muted",
+      p2b: true,
+    },
+  };
+
+  function normalizeSourceType(raw) {
+    const t = String(raw || "").trim().toLowerCase();
+    return t || "upload";
+  }
+
+  function retrieveFromUploadCategory(cat, docsMap, qTokens, qFolded) {
+    const docs = Array.isArray(docsMap[cat.id]) ? docsMap[cat.id] : [];
+    const catMeta = String(cat.label || cat.name || "") + " " + String(cat.description || "");
+    const metaMatch = scoreTextMatch(qTokens, qFolded, catMeta);
+
+    const matchedChunks = [];
+    let topChunkScore = 0;
+    const catTokenHits = Object.create(null);
+
+    for (let d = 0; d < docs.length; d++) {
+      const chunks = extractDocChunks(docs[d]);
+      for (let c = 0; c < chunks.length; c++) {
+        const ch = chunks[c];
+        const res = scoreTextMatch(qTokens, qFolded, ch.text);
+        if (res.hits > 0) {
+          const chFolded = foldText(ch.text);
+          const chToks = tokenizeFolded(chFolded);
+          const chSet = Object.create(null);
+          for (let k = 0; k < chToks.length; k++) chSet[chToks[k]] = true;
+          const chCond = chFolded.replace(/[^a-z0-9]/g, "");
+          for (let k = 0; k < qTokens.length; k++) {
+            const qt = qTokens[k];
+            if (hasOwn(chSet, qt) || (qt.length >= 4 && chCond.indexOf(qt) !== -1)) {
+              catTokenHits[qt] = true;
+            }
+          }
+          if (res.score > topChunkScore) topChunkScore = res.score;
+          matchedChunks.push({
+            category_id: cat.id,
+            category_label: cat.label || cat.name || cat.id,
+            filename: ch.filename,
+            text: ch.text,
+            score: Number(res.score.toFixed(3)),
+          });
+        }
+      }
+    }
+
+    if (matchedChunks.length === 0) {
+      return {
+        ready: true,
+        chunks: [],
+        confidence: 0,
+        topChunkScore: 0,
+      };
+    }
+
+    matchedChunks.sort((a, b) => b.score - a.score);
+    const uniqueHitCount = Object.keys(catTokenHits).length;
+    const aggregateScore = uniqueHitCount / qTokens.length;
+    let catConf = Math.max(topChunkScore, aggregateScore);
+    if (metaMatch.hits > 0) {
+      catConf = Math.min(1, catConf + 0.08 * metaMatch.score);
+    }
+    catConf = Number(Math.min(1, catConf).toFixed(3));
+
+    return {
+      ready: true,
+      chunks: matchedChunks,
+      confidence: catConf,
+      topChunkScore: topChunkScore,
+    };
+  }
+
+  function makeP2bPlaceholderAdapter(sourceType) {
+    return {
+      type: sourceType,
+      ready: false,
+      note: "Nguồn này cần P2b để truy hồi trực tiếp",
+      retrieve: function () {
+        return {
+          ready: false,
+          unavailable: true,
+          reason: "nguon_can_p2b",
+          message: "Nguồn này cần P2b",
+        };
+      },
+    };
+  }
+
+  const KB_SOURCE_ADAPTERS = Object.create(null);
+  KB_SOURCE_ADAPTERS.upload = {
+    type: "upload",
+    ready: true,
+    retrieve: function (ctxArg) {
+      const a = ctxArg || {};
+      return retrieveFromUploadCategory(a.category, a.docsMap, a.queryTokens, a.queryFolded);
+    },
+  };
+  KB_SOURCE_ADAPTERS.mcp = makeP2bPlaceholderAdapter("mcp");
+  KB_SOURCE_ADAPTERS.drive = makeP2bPlaceholderAdapter("drive");
+  KB_SOURCE_ADAPTERS.online = makeP2bPlaceholderAdapter("online");
+
+  function registerSourceAdapter(sourceType, adapter) {
+    if (typeof sourceType !== "string" || !sourceType.trim()) {
+      throw new Error("sourceType phải là chuỗi không rỗng");
+    }
+    if (!adapter || typeof adapter.retrieve !== "function") {
+      throw new Error("adapter phải có hàm retrieve()");
+    }
+    const key = sourceType.trim().toLowerCase();
+    KB_SOURCE_ADAPTERS[key] = adapter;
+    return KB_SOURCE_ADAPTERS[key];
+  }
+
+  function listSourceTypes() {
+    const keys = [];
+    const seen = Object.create(null);
+    const defKeys = Object.keys(KB_SOURCE_DEFS);
+    for (let i = 0; i < defKeys.length; i++) {
+      const k = defKeys[i];
+      if (!seen[k]) {
+        seen[k] = true;
+        keys.push(k);
+      }
+    }
+    const adapterKeys = Object.keys(KB_SOURCE_ADAPTERS);
+    for (let i = 0; i < adapterKeys.length; i++) {
+      const k = adapterKeys[i];
+      if (!seen[k]) {
+        seen[k] = true;
+        keys.push(k);
+      }
+    }
+    const out = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const def = hasOwn(KB_SOURCE_DEFS, k) ? KB_SOURCE_DEFS[k] : null;
+      const adapter = hasOwn(KB_SOURCE_ADAPTERS, k) ? KB_SOURCE_ADAPTERS[k] : null;
+      out.push({
+        type: k,
+        label: (def && def.label) || (adapter && adapter.label) || k,
+        badge: (def && def.badge) || (def && def.label) || k,
+        optionLabel: (def && def.optionLabel) || (def && def.label) || k,
+        ready: Boolean(adapter && adapter.ready !== false),
+        note: (adapter && adapter.note) || "",
+      });
+    }
+    return out;
+  }
+
   function retrieveLocal(categories, docsByCat, query, allowedScope, publicOnly, minConfidence) {
     const minConf = (typeof minConfidence === "number" && Number.isFinite(minConfidence)) ? minConfidence : 0.25;
     const cats = Array.isArray(categories) ? categories : [];
@@ -561,66 +742,116 @@
     }
 
     let best = null;
+    let firstUnavailable = null;
+    let anyReadyAttempted = false;
+
     for (let i = 0; i < eligibleCats.length; i++) {
       const cat = eligibleCats[i];
-      const docs = Array.isArray(docsMap[cat.id]) ? docsMap[cat.id] : [];
-      const catMeta = String(cat.label || cat.name || "") + " " + String(cat.description || "");
-      const metaMatch = scoreTextMatch(qTokens, qFolded, catMeta);
-
-      const matchedChunks = [];
-      let topChunkScore = 0;
-      const catTokenHits = Object.create(null);
-
-      for (let d = 0; d < docs.length; d++) {
-        const chunks = extractDocChunks(docs[d]);
-        for (let c = 0; c < chunks.length; c++) {
-          const ch = chunks[c];
-          const res = scoreTextMatch(qTokens, qFolded, ch.text);
-          if (res.hits > 0) {
-            const chFolded = foldText(ch.text);
-            const chToks = tokenizeFolded(chFolded);
-            const chSet = Object.create(null);
-            for (let k = 0; k < chToks.length; k++) chSet[chToks[k]] = true;
-            const chCond = chFolded.replace(/[^a-z0-9]/g, "");
-            for (let k = 0; k < qTokens.length; k++) {
-              const qt = qTokens[k];
-              if (hasOwn(chSet, qt) || (qt.length >= 4 && chCond.indexOf(qt) !== -1)) {
-                catTokenHits[qt] = true;
-              }
-            }
-            if (res.score > topChunkScore) topChunkScore = res.score;
-            matchedChunks.push({
-              category_id: cat.id,
-              category_label: cat.label || cat.name || cat.id,
-              filename: ch.filename,
-              text: ch.text,
-              score: Number(res.score.toFixed(3)),
-            });
-          }
+      const sourceType = normalizeSourceType(cat.source_type);
+      const adapter = hasOwn(KB_SOURCE_ADAPTERS, sourceType) ? KB_SOURCE_ADAPTERS[sourceType] : null;
+      if (!adapter || typeof adapter.retrieve !== "function") {
+        if (!firstUnavailable) {
+          firstUnavailable = {
+            category: cat,
+            reason: "nguon_can_p2b",
+            message: "Nguồn này cần P2b",
+          };
         }
+        continue;
       }
 
-      if (matchedChunks.length === 0) continue;
+      const res = adapter.retrieve({
+        category: cat,
+        docsMap: docsMap,
+        docs: Array.isArray(docsMap[cat.id]) ? docsMap[cat.id] : [],
+        query: String(query || ""),
+        queryTokens: qTokens,
+        queryFolded: qFolded,
+        minConfidence: minConf,
+      });
 
-      matchedChunks.sort((a, b) => b.score - a.score);
-      const uniqueHitCount = Object.keys(catTokenHits).length;
-      const aggregateScore = uniqueHitCount / qTokens.length;
-      let catConf = Math.max(topChunkScore, aggregateScore);
-      if (metaMatch.hits > 0) {
-        catConf = Math.min(1, catConf + 0.08 * metaMatch.score);
+      if (!res || res.unavailable || res.ready === false || (adapter.ready === false && res.ready !== true)) {
+        if (!firstUnavailable) {
+          firstUnavailable = {
+            category: cat,
+            reason: (res && res.reason) || "nguon_can_p2b",
+            message: (res && res.message) || adapter.note || "Nguồn này cần P2b",
+          };
+        }
+        continue;
       }
-      catConf = Number(Math.min(1, catConf).toFixed(3));
+
+      anyReadyAttempted = true;
+      const rawChunks = Array.isArray(res.chunks)
+        ? res.chunks
+        : (Array.isArray(res.snippets) ? res.snippets : []);
+      if (rawChunks.length === 0) continue;
+
+      const catLabel = cat.label || cat.name || cat.id;
+      const normChunks = [];
+      for (let c = 0; c < rawChunks.length; c++) {
+        const ch = rawChunks[c];
+        if (!ch) continue;
+        if (typeof ch === "string") {
+          const strText = ch.trim();
+          if (!strText) continue;
+          const fbScore = Number(res.confidence != null ? res.confidence : (res.score != null ? res.score : 0));
+          normChunks.push({
+            category_id: cat.id,
+            category_label: catLabel,
+            filename: "",
+            text: strText,
+            score: Number.isFinite(fbScore) ? Number(Math.max(0, Math.min(1, fbScore)).toFixed(3)) : 0,
+          });
+          continue;
+        }
+        const chText = String(ch.text || ch.content || "");
+        if (!chText.trim()) continue;
+        const rawScore = ch.score != null
+          ? Number(ch.score)
+          : Number(res.confidence != null ? res.confidence : (res.score != null ? res.score : 0));
+        normChunks.push({
+          category_id: ch.category_id || cat.id,
+          category_label: ch.category_label || catLabel,
+          filename: String(ch.filename || ch.name || ""),
+          text: chText,
+          score: Number.isFinite(rawScore) ? Number(Math.max(0, Math.min(1, rawScore)).toFixed(3)) : 0,
+        });
+      }
+
+      if (normChunks.length === 0) continue;
+      normChunks.sort((a, b) => b.score - a.score);
+
+      let catConf;
+      if (typeof res.confidence === "number" && Number.isFinite(res.confidence)) {
+        catConf = res.confidence;
+      } else if (typeof res.score === "number" && Number.isFinite(res.score)) {
+        catConf = res.score;
+      } else {
+        catConf = normChunks[0].score;
+      }
+      catConf = Number(Math.max(0, Math.min(1, catConf)).toFixed(3));
 
       if (!best || catConf > best.confidence) {
         best = {
           category: cat,
           confidence: catConf,
-          snippets: matchedChunks.slice(0, 3),
+          snippets: normChunks.slice(0, 3),
         };
       }
     }
 
     if (!best) {
+      if (!anyReadyAttempted && firstUnavailable) {
+        return {
+          grounded: false,
+          confidence: 0,
+          routed_category_id: firstUnavailable.category.id,
+          routed_category_label: firstUnavailable.category.label || firstUnavailable.category.name || firstUnavailable.category.id,
+          snippets: [],
+          reason: firstUnavailable.reason || "nguon_can_p2b",
+        };
+      }
       return {
         grounded: false,
         confidence: 0,
@@ -916,6 +1147,306 @@
     return { label: key || "Không rõ", cls: "muted" };
   }
 
+  function formatReasonLabel(reason) {
+    const r = String(reason || "").trim();
+    if (!r) return "";
+    if (r === "nguon_can_p2b") {
+      return "Nguồn dữ liệu này cần P2b (chưa truy hồi trực tiếp trong P2a) · nguon_can_p2b";
+    }
+    return r;
+  }
+
+  function validateConnectorConfig(sourceType, cfg) {
+    const st = normalizeSourceType(sourceType);
+    const c = (cfg && typeof cfg === "object") ? cfg : {};
+    if (st === "mcp") {
+      if (!String(c.mcp_endpoint || "").trim()) {
+        return "Vui lòng nhập endpoint / lệnh cho nguồn MCP.";
+      }
+      if (!String(c.mcp_target || "").trim()) {
+        return "Vui lòng nhập resource URI hoặc tool name cho nguồn MCP.";
+      }
+    } else if (st === "drive") {
+      if (!String(c.drive_folder_id || "").trim()) {
+        return "Vui lòng nhập Google Drive Folder ID.";
+      }
+    } else if (st === "online") {
+      if (!String(c.online_url || "").trim()) {
+        return "Vui lòng nhập URL nguồn online.";
+      }
+      if (c.online_auth_type === "header" && !String(c.online_auth_header || "").trim()) {
+        return "Vui lòng nhập tên HTTP header xác thực.";
+      }
+    }
+    return "";
+  }
+
+  function buildConnectorFields(ctx, opts) {
+    const h = ctx.h;
+    const o = (opts && typeof opts === "object") ? opts : {};
+    const mode = o.mode === "edit" ? "edit" : "create";
+    const sourceType = normalizeSourceType(o.sourceType);
+    const hasAuth = Boolean(o.hasAuth);
+    const authHint = String(o.authHint || "").trim();
+    const isCreate = mode === "create";
+
+    const rawCfg = (o.sourceConfig && typeof o.sourceConfig === "object") ? o.sourceConfig : {};
+    const draft = {
+      mcp_transport: rawCfg.mcp_transport === "stdio" ? "stdio" : "http",
+      mcp_endpoint: String(rawCfg.mcp_endpoint || ""),
+      mcp_target: String(rawCfg.mcp_target || ""),
+      drive_folder_id: String(rawCfg.drive_folder_id || ""),
+      drive_account_hint: String(rawCfg.drive_account_hint || ""),
+      online_url: String(rawCfg.online_url || ""),
+      online_auth_type: (rawCfg.online_auth_type === "bearer" || rawCfg.online_auth_type === "header" || rawCfg.online_auth_type === "basic")
+        ? rawCfg.online_auth_type
+        : "none",
+      online_auth_header: String(rawCfg.online_auth_header || ""),
+    };
+    let draftAuthToken = "";
+    let draftClearAuth = false;
+
+    const rootEl = o.containerEl || h("div", {
+      id: isCreate ? "ai-kb-source-fields" : undefined,
+      class: "ai-kb-source-fields",
+    });
+
+    const refs = Object.create(null);
+
+    function syncDraftFromRefs() {
+      if (refs.mcp_transport) draft.mcp_transport = refs.mcp_transport.value === "stdio" ? "stdio" : "http";
+      if (refs.mcp_endpoint) draft.mcp_endpoint = String(refs.mcp_endpoint.value || "");
+      if (refs.mcp_target) draft.mcp_target = String(refs.mcp_target.value || "");
+      if (refs.drive_folder_id) draft.drive_folder_id = String(refs.drive_folder_id.value || "");
+      if (refs.drive_account_hint) draft.drive_account_hint = String(refs.drive_account_hint.value || "");
+      if (refs.online_url) draft.online_url = String(refs.online_url.value || "");
+      if (refs.online_auth_type) draft.online_auth_type = String(refs.online_auth_type.value || "none");
+      if (refs.online_auth_header) draft.online_auth_header = String(refs.online_auth_header.value || "");
+      if (refs.auth_token) draftAuthToken = String(refs.auth_token.value || "");
+      if (refs.clear_auth) draftClearAuth = Boolean(refs.clear_auth.checked);
+    }
+
+    function clearRefs() {
+      const ks = Object.keys(refs);
+      for (let i = 0; i < ks.length; i++) delete refs[ks[i]];
+    }
+
+    function makeField(labelText, inputEl, inputId) {
+      return h("div", { class: "field" },
+        h("label", inputId ? { for: inputId } : {}, labelText),
+        inputEl);
+    }
+
+    function render() {
+      clearRefs();
+      const nodes = [];
+
+      if (sourceType === "upload") {
+        nodes.push(h("p", { class: "inote" }, "Tải tệp .txt / .md lên sau khi tạo phạm trù."));
+        putNodes(ctx, rootEl, nodes);
+        return;
+      }
+
+      if (sourceType === "mcp") {
+        const transportId = isCreate ? "ai-kb-mcp-transport" : undefined;
+        const transportSel = h("select", {
+          id: transportId,
+          "data-kb-field": "mcp_transport",
+          "aria-label": "Giao thức MCP",
+          onchange: () => {
+            syncDraftFromRefs();
+            if (draft.mcp_transport !== "http") draftAuthToken = "";
+            render();
+          },
+        },
+        h("option", { value: "http", selected: draft.mcp_transport === "http" }, "http (HTTP/SSE)"),
+        h("option", { value: "stdio", selected: draft.mcp_transport === "stdio" }, "stdio (Lệnh cục bộ)"));
+        transportSel.value = draft.mcp_transport;
+        refs.mcp_transport = transportSel;
+
+        const endpointId = isCreate ? "ai-kb-mcp-endpoint" : undefined;
+        const endpointIn = h("input", {
+          id: endpointId,
+          type: "text",
+          "data-kb-field": "mcp_endpoint",
+          value: draft.mcp_endpoint,
+          placeholder: draft.mcp_transport === "stdio"
+            ? "Lệnh thực thi (vd: npx hoặc mcp-server)"
+            : "URL HTTP(S) (vd: https://mcp.example.com/mcp)",
+        });
+        endpointIn.value = draft.mcp_endpoint;
+        refs.mcp_endpoint = endpointIn;
+
+        const targetId = isCreate ? "ai-kb-mcp-target" : undefined;
+        const targetIn = h("input", {
+          id: targetId,
+          type: "text",
+          "data-kb-field": "mcp_target",
+          value: draft.mcp_target,
+          placeholder: "Resource URI hoặc tool name (vd: kb://pricing)",
+        });
+        targetIn.value = draft.mcp_target;
+        refs.mcp_target = targetIn;
+
+        nodes.push(
+          makeField("Transport MCP", transportSel, transportId),
+          makeField("Endpoint / Lệnh MCP *", endpointIn, endpointId),
+          makeField("Resource URI / Tool name *", targetIn, targetId)
+        );
+
+        if (draft.mcp_transport === "http") {
+          const authId = isCreate ? "ai-kb-source-auth" : undefined;
+          const authIn = h("input", {
+            id: authId,
+            type: "password",
+            "data-kb-field": "auth_token",
+            value: draftAuthToken,
+            placeholder: hasAuth
+              ? ("Đã lưu (" + (authHint || "…") + ") — nhập để thay thế")
+              : "Bearer token tuỳ chọn",
+          });
+          authIn.value = draftAuthToken;
+          refs.auth_token = authIn;
+          nodes.push(makeField("Bearer token (tuỳ chọn)", authIn, authId));
+        }
+      } else if (sourceType === "drive") {
+        const folderId = isCreate ? "ai-kb-drive-folder" : undefined;
+        const folderIn = h("input", {
+          id: folderId,
+          type: "text",
+          "data-kb-field": "drive_folder_id",
+          value: draft.drive_folder_id,
+          placeholder: "Google Drive Folder ID (vd: 1AbCdEf...)",
+        });
+        folderIn.value = draft.drive_folder_id;
+        refs.drive_folder_id = folderIn;
+
+        const accId = isCreate ? "ai-kb-drive-account" : undefined;
+        const accIn = h("input", {
+          id: accId,
+          type: "text",
+          "data-kb-field": "drive_account_hint",
+          value: draft.drive_account_hint,
+          placeholder: "Email / nhãn tài khoản Drive tuỳ chọn",
+        });
+        accIn.value = draft.drive_account_hint;
+        refs.drive_account_hint = accIn;
+
+        nodes.push(
+          makeField("Google Drive Folder ID *", folderIn, folderId),
+          makeField("Email / nhãn tài khoản (tuỳ chọn)", accIn, accId)
+        );
+      } else if (sourceType === "online") {
+        const urlId = isCreate ? "ai-kb-online-url" : undefined;
+        const urlIn = h("input", {
+          id: urlId,
+          type: "text",
+          "data-kb-field": "online_url",
+          value: draft.online_url,
+          placeholder: "https://example.com/kb/",
+        });
+        urlIn.value = draft.online_url;
+        refs.online_url = urlIn;
+
+        const authTypeId = isCreate ? "ai-kb-online-auth-type" : undefined;
+        const authTypeSel = h("select", {
+          id: authTypeId,
+          "data-kb-field": "online_auth_type",
+          "aria-label": "Kiểu xác thực kho online",
+          onchange: () => {
+            syncDraftFromRefs();
+            if (draft.online_auth_type === "none") draftAuthToken = "";
+            render();
+          },
+        },
+        h("option", { value: "none", selected: draft.online_auth_type === "none" }, "none (Không xác thực)"),
+        h("option", { value: "bearer", selected: draft.online_auth_type === "bearer" }, "bearer (Bearer token)"),
+        h("option", { value: "header", selected: draft.online_auth_type === "header" }, "header (Header tuỳ chỉnh)"),
+        h("option", { value: "basic", selected: draft.online_auth_type === "basic" }, "basic (Basic auth)"));
+        authTypeSel.value = draft.online_auth_type;
+        refs.online_auth_type = authTypeSel;
+
+        nodes.push(
+          makeField("URL nguồn online *", urlIn, urlId),
+          makeField("Kiểu xác thực", authTypeSel, authTypeId)
+        );
+
+        if (draft.online_auth_type === "header") {
+          const headerId = isCreate ? "ai-kb-online-auth-header" : undefined;
+          const headerIn = h("input", {
+            id: headerId,
+            type: "text",
+            "data-kb-field": "online_auth_header",
+            value: draft.online_auth_header,
+            placeholder: "Tên HTTP header (vd: X-API-Key)",
+          });
+          headerIn.value = draft.online_auth_header;
+          refs.online_auth_header = headerIn;
+          nodes.push(makeField("Tên HTTP header *", headerIn, headerId));
+        }
+
+        if (draft.online_auth_type !== "none") {
+          const authId = isCreate ? "ai-kb-source-auth" : undefined;
+          const authIn = h("input", {
+            id: authId,
+            type: "password",
+            "data-kb-field": "auth_token",
+            value: draftAuthToken,
+            placeholder: hasAuth
+              ? ("Đã lưu (" + (authHint || "…") + ") — nhập để thay thế")
+              : "Token / secret xác thực",
+          });
+          authIn.value = draftAuthToken;
+          refs.auth_token = authIn;
+          nodes.push(makeField("Token / Secret", authIn, authId));
+        }
+      }
+
+      if (!isCreate && hasAuth && (sourceType === "mcp" || sourceType === "online")) {
+        const clearCb = h("input", {
+          type: "checkbox",
+          "data-kb-field": "clear_auth",
+          checked: draftClearAuth,
+        });
+        clearCb.checked = draftClearAuth;
+        refs.clear_auth = clearCb;
+        nodes.push(h("label", { class: "ai-ar-toggle-row" }, clearCb, h("span", {}, "Xoá khoá/token đã lưu")));
+      }
+
+      putNodes(ctx, rootEl, nodes);
+    }
+
+    render();
+
+    return {
+      el: rootEl,
+      getValues: function () {
+        syncDraftFromRefs();
+        const cfg = {};
+        if (sourceType === "mcp") {
+          cfg.mcp_transport = draft.mcp_transport === "stdio" ? "stdio" : "http";
+          cfg.mcp_endpoint = draft.mcp_endpoint.trim();
+          cfg.mcp_target = draft.mcp_target.trim();
+        } else if (sourceType === "drive") {
+          cfg.drive_folder_id = draft.drive_folder_id.trim();
+          cfg.drive_account_hint = draft.drive_account_hint.trim();
+        } else if (sourceType === "online") {
+          cfg.online_url = draft.online_url.trim();
+          cfg.online_auth_type = draft.online_auth_type || "none";
+          if (cfg.online_auth_type === "header") {
+            cfg.online_auth_header = draft.online_auth_header.trim();
+          }
+        }
+        return {
+          source_type: sourceType,
+          source_config: cfg,
+          auth_token: draftAuthToken.trim(),
+          clear_auth: draftClearAuth,
+        };
+      },
+    };
+  }
+
   function formatBytes(bytes) {
     const n = Number(bytes || 0);
     if (!Number.isFinite(n) || n <= 0) return "0 B";
@@ -983,6 +1514,10 @@
     let uploadBusy = false;
 
     async function loadDocsForCategory(catId, fallbackCat) {
+      if (fallbackCat && normalizeSourceType(fallbackCat.source_type) !== "upload") {
+        state.docsByCat[catId] = [];
+        return;
+      }
       try {
         const res = await ctx.api("/api/ai/kb/categories/" + encodeURIComponent(catId) + "/docs");
         state.docsByCat[catId] = (res && Array.isArray(res.docs))
@@ -1002,6 +1537,10 @@
       const nextDocs = Object.create(null);
       await Promise.all(state.categories.map(async (cat) => {
         if (!cat || !cat.id) return;
+        if (normalizeSourceType(cat.source_type) !== "upload") {
+          nextDocs[cat.id] = [];
+          return;
+        }
         try {
           const res = await ctx.api("/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs");
           nextDocs[cat.id] = (res && Array.isArray(res.docs))
@@ -1421,6 +1960,31 @@
       type: "text",
       placeholder: "Mô tả ngắn giúp AI định tuyến câu hỏi",
     });
+    const catSourceTypeSel = h("select", {
+      id: "ai-kb-cat-source-type",
+      "aria-label": "Loại nguồn dữ liệu",
+    },
+    h("option", { value: "upload", selected: true }, "Upload cục bộ (.txt / .md)"),
+    h("option", { value: "mcp" }, "MCP server (P2b)"),
+    h("option", { value: "drive" }, "Google Drive (P2b)"),
+    h("option", { value: "online" }, "Kho online HTTP/WebDAV (P2b)"));
+    catSourceTypeSel.value = "upload";
+
+    const sourceFieldsWrap = h("div", { id: "ai-kb-source-fields", class: "ai-kb-source-fields" });
+    let createConnectorCtrl = buildConnectorFields(ctx, {
+      mode: "create",
+      sourceType: "upload",
+      containerEl: sourceFieldsWrap,
+    });
+    catSourceTypeSel.addEventListener("change", () => {
+      const nextType = normalizeSourceType(catSourceTypeSel.value);
+      createConnectorCtrl = buildConnectorFields(ctx, {
+        mode: "create",
+        sourceType: nextType,
+        containerEl: sourceFieldsWrap,
+      });
+    });
+
     const catPublicCb = h("input", { id: "ai-kb-cat-public", type: "checkbox" });
     const catSubmitBtn = h("button", { id: "ai-kb-cat-submit", type: "submit", class: "btn primary sm" }, "Thêm phạm trù");
 
@@ -1432,13 +1996,33 @@
         const label = String(catLabelIn.value || "").trim();
         const description = String(catDescIn.value || "").trim();
         const cong_khai = Boolean(catPublicCb.checked);
+        const sourceType = normalizeSourceType(catSourceTypeSel.value);
         if (!label) {
           if (ctx.toast) ctx.toast("Vui lòng nhập tên phạm trù.", 4000);
           return;
         }
+        const conn = createConnectorCtrl
+          ? createConnectorCtrl.getValues()
+          : { source_type: sourceType, source_config: {}, auth_token: "" };
+        const connErr = validateConnectorConfig(sourceType, conn.source_config);
+        if (connErr) {
+          if (ctx.toast) ctx.toast(connErr, 4000);
+          return;
+        }
+        const payload = {
+          label: label,
+          cong_khai: cong_khai,
+          description: description,
+          source_type: sourceType,
+          source_config: conn.source_config,
+        };
+        if (conn.auth_token) {
+          payload.auth_token = conn.auth_token;
+        }
+
         catSubmitBtn.disabled = true;
         try {
-          const res = await runConfirm("/api/ai/kb/categories", "POST", { label, cong_khai, description }, "Xác nhận thêm phạm trù dữ liệu");
+          const res = await runConfirm("/api/ai/kb/categories", "POST", payload, "Xác nhận thêm phạm trù dữ liệu");
           if (!res) return;
           if (res.error) {
             if (ctx.toast) ctx.toast("Không tạo được phạm trù: " + res.error, 4500);
@@ -1447,6 +2031,12 @@
           catLabelIn.value = "";
           catDescIn.value = "";
           catPublicCb.checked = false;
+          catSourceTypeSel.value = "upload";
+          createConnectorCtrl = buildConnectorFields(ctx, {
+            mode: "create",
+            sourceType: "upload",
+            containerEl: sourceFieldsWrap,
+          });
           syncMatrixDraftToState();
           await reloadCategoriesAndDocs();
           renderKbList();
@@ -1461,12 +2051,44 @@
     },
     h("div", { class: "ai-ar-group-controls" },
       h("div", { class: "field" }, h("label", { for: "ai-kb-cat-label" }, "Tên phạm trù"), catLabelIn),
-      h("div", { class: "field" }, h("label", { for: "ai-kb-cat-desc" }, "Mô tả"), catDescIn)),
+      h("div", { class: "field" }, h("label", { for: "ai-kb-cat-desc" }, "Mô tả"), catDescIn),
+      h("div", { class: "field" }, h("label", { for: "ai-kb-cat-source-type" }, "Loại nguồn dữ liệu"), catSourceTypeSel)),
+    sourceFieldsWrap,
     h("div", { class: "ai-kb-form-foot" },
       h("label", { class: "ai-ar-toggle-row", for: "ai-kb-cat-public" }, catPublicCb, h("span", {}, "Công khai — cho phép người lạ dùng")),
       catSubmitBtn));
 
     const kbListWrap = h("div", { id: "ai-kb-cat-list", class: "ai-kb-list" });
+
+    function buildSourceSummaryNode(cat, sourceType) {
+      const cfg = (cat && cat.source_config && typeof cat.source_config === "object") ? cat.source_config : {};
+      const kvRows = [];
+      const addKv = (k, v) => {
+        kvRows.push(h("div", { class: "ai-kb-source-kv" },
+          h("span", { class: "ai-kb-source-kv-k" }, k + ":"),
+          h("span", { class: "ai-kb-source-kv-v" }, v || "—")));
+      };
+      if (sourceType === "mcp") {
+        addKv("Transport", cfg.mcp_transport || "http");
+        addKv("Endpoint", cfg.mcp_endpoint || "—");
+        addKv("Target", cfg.mcp_target || "—");
+      } else if (sourceType === "drive") {
+        addKv("Folder ID", cfg.drive_folder_id || "—");
+        if (cfg.drive_account_hint) addKv("Tài khoản", cfg.drive_account_hint);
+      } else if (sourceType === "online") {
+        addKv("URL", cfg.online_url || "—");
+        addKv("Xác thực", cfg.online_auth_type || "none");
+        if (cfg.online_auth_type === "header" && cfg.online_auth_header) {
+          addKv("Header", cfg.online_auth_header);
+        }
+      }
+      if (cat && cat.has_auth) {
+        addKv("Xác thực đã lưu", "Đã lưu khoá (" + (cat.auth_hint || "…") + ")");
+      }
+      return h("div", { class: "ai-kb-source-summary" },
+        kvRows,
+        h("p", { class: "inote" }, "Nguồn này cần P2b để truy hồi trực tiếp (P2a chỉ lưu cấu hình & chặn tự gửi)."));
+    }
 
     function renderKbList() {
       if (!state.categories.length) {
@@ -1475,7 +2097,10 @@
       }
 
       const cards = state.categories.map((cat) => {
-        const docs = Array.isArray(state.docsByCat[cat.id]) ? state.docsByCat[cat.id] : [];
+        const sourceType = normalizeSourceType(cat.source_type);
+        const srcDef = hasOwn(KB_SOURCE_DEFS, sourceType) ? KB_SOURCE_DEFS[sourceType] : null;
+        const isUpload = sourceType === "upload";
+        const docs = isUpload && Array.isArray(state.docsByCat[cat.id]) ? state.docsByCat[cat.id] : [];
         const docCount = cat.doc_count != null ? cat.doc_count : docs.length;
         const totalBytes = cat.total_bytes != null
           ? cat.total_bytes
@@ -1548,112 +2173,217 @@
           },
         }, "Xoá phạm trù");
 
-        const docRows = docs.length > 0
-          ? docs.map((doc) => {
-              const docName = doc.filename || doc.name || doc.id;
-              const docSize = doc.size_bytes != null ? doc.size_bytes : doc.size;
-              const delDocBtn = h("button", {
-                type: "button",
-                class: "btn sm danger ai-kb-del-doc",
-                onclick: async () => {
-                  delDocBtn.disabled = true;
-                  try {
-                    if (typeof ctx.uiConfirm === "function") {
-                      const ok = await ctx.uiConfirm("Xoá tài liệu \"" + docName + "\"?");
-                      if (!ok) return;
-                    }
-                    const res = await runConfirm(
-                      "/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs/" + encodeURIComponent(doc.id),
-                      "DELETE",
-                      {},
-                      "Xác nhận xoá tài liệu " + docName
-                    );
-                    if (!res) return;
-                    if (res.error) {
-                      if (ctx.toast) ctx.toast("Xoá tài liệu lỗi: " + res.error, 4500);
-                      return;
-                    }
-                    await reloadCategoriesAndDocs();
-                    renderKbList();
-                    if (ctx.toast) ctx.toast("Đã xoá tài liệu " + docName);
-                  } catch (err) {
-                    if (ctx.toast) ctx.toast("Xoá tài liệu lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
-                  } finally {
-                    delDocBtn.disabled = false;
-                  }
-                },
-              }, "Xoá");
+        const sourceBadgeEl = h("span", {
+          class: (srcDef && srcDef.pillClass) || "pill muted",
+        }, (srcDef && srcDef.badge) || sourceType);
 
-              return h("div", { class: "ai-kb-doc-row" },
-                h("div", { class: "ai-kb-doc-info" },
-                  h("span", { class: "ai-kb-doc-name" }, docName),
-                  h("span", { class: "inote" }, formatBytes(docSize) + (doc.chunk_count != null ? (" · " + doc.chunk_count + " đoạn") : ""))),
-                delDocBtn);
-            })
-          : [h("p", { class: "inote" }, "Chưa có tài liệu nào trong phạm trù này.")];
+        const actionBtns = [togglePubBtn];
+        let bodyNodes = [];
 
-        const uploadIn = h("input", {
-          type: "file",
-          accept: ".txt,.md,text/plain,text/markdown",
-          "data-kb-upload": cat.id,
-        });
-        uploadIn.addEventListener("change", async () => {
-          const file = uploadIn.files && uploadIn.files[0];
-          if (!file) return;
-          if (uploadBusy) {
-            uploadIn.value = "";
-            if (ctx.toast) ctx.toast("Đang tải tài liệu khác, vui lòng chờ.", 3500);
-            return;
-          }
-          const fname = String(file.name || "");
-          if (!/\.(txt|md)$/i.test(fname)) {
-            if (ctx.toast) ctx.toast("Chỉ hỗ trợ tải lên tệp .txt hoặc .md.", 4500);
-            uploadIn.value = "";
-            return;
-          }
-          if (Number(file.size || 0) > MAX_KB_FILE_BYTES) {
-            if (ctx.toast) ctx.toast("Tệp vượt quá giới hạn 256 KB (262.144 bytes).", 4500);
-            uploadIn.value = "";
-            return;
-          }
-          uploadBusy = true;
-          uploadIn.disabled = true;
-          try {
-            const useMultipart = typeof ctx.apiForm === "function" && typeof FormData !== "undefined";
-            let payloadArg;
-            if (useMultipart) {
-              payloadArg = (secret) => {
-                const fd = new FormData();
-                fd.append("confirm", secret);
-                fd.append("file", file, fname);
-                return fd;
-              };
-            } else {
-              const content = await readFileAsText(file);
-              payloadArg = { filename: fname, content: content };
-            }
-            const res = await runConfirm(
-              "/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs",
-              "POST",
-              payloadArg,
-              "Xác nhận tải tài liệu vào " + catTitle
-            );
-            if (!res) return;
-            if (res.error) {
-              if (ctx.toast) ctx.toast("Tải tài liệu lỗi: " + res.error, 4500);
+        if (isUpload) {
+          const docRows = docs.length > 0
+            ? docs.map((doc) => {
+                const docName = doc.filename || doc.name || doc.id;
+                const docSize = doc.size_bytes != null ? doc.size_bytes : doc.size;
+                const delDocBtn = h("button", {
+                  type: "button",
+                  class: "btn sm danger ai-kb-del-doc",
+                  onclick: async () => {
+                    delDocBtn.disabled = true;
+                    try {
+                      if (typeof ctx.uiConfirm === "function") {
+                        const ok = await ctx.uiConfirm("Xoá tài liệu \"" + docName + "\"?");
+                        if (!ok) return;
+                      }
+                      const res = await runConfirm(
+                        "/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs/" + encodeURIComponent(doc.id),
+                        "DELETE",
+                        {},
+                        "Xác nhận xoá tài liệu " + docName
+                      );
+                      if (!res) return;
+                      if (res.error) {
+                        if (ctx.toast) ctx.toast("Xoá tài liệu lỗi: " + res.error, 4500);
+                        return;
+                      }
+                      await reloadCategoriesAndDocs();
+                      renderKbList();
+                      if (ctx.toast) ctx.toast("Đã xoá tài liệu " + docName);
+                    } catch (err) {
+                      if (ctx.toast) ctx.toast("Xoá tài liệu lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+                    } finally {
+                      delDocBtn.disabled = false;
+                    }
+                  },
+                }, "Xoá");
+
+                return h("div", { class: "ai-kb-doc-row" },
+                  h("div", { class: "ai-kb-doc-info" },
+                    h("span", { class: "ai-kb-doc-name" }, docName),
+                    h("span", { class: "inote" }, formatBytes(docSize) + (doc.chunk_count != null ? (" · " + doc.chunk_count + " đoạn") : ""))),
+                  delDocBtn);
+              })
+            : [h("p", { class: "inote" }, "Chưa có tài liệu nào trong phạm trù này.")];
+
+          const uploadIn = h("input", {
+            type: "file",
+            accept: ".txt,.md,text/plain,text/markdown",
+            "data-kb-upload": cat.id,
+          });
+          uploadIn.addEventListener("change", async () => {
+            const file = uploadIn.files && uploadIn.files[0];
+            if (!file) return;
+            if (uploadBusy) {
+              uploadIn.value = "";
+              if (ctx.toast) ctx.toast("Đang tải tài liệu khác, vui lòng chờ.", 3500);
               return;
             }
-            await reloadCategoriesAndDocs();
-            renderKbList();
-            if (ctx.toast) ctx.toast("Đã tải lên " + fname);
-          } catch (err) {
-            if (ctx.toast) ctx.toast("Tải tài liệu lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
-          } finally {
-            uploadBusy = false;
-            uploadIn.value = "";
-            uploadIn.disabled = false;
-          }
-        });
+            const fname = String(file.name || "");
+            if (!/\.(txt|md)$/i.test(fname)) {
+              if (ctx.toast) ctx.toast("Chỉ hỗ trợ tải lên tệp .txt hoặc .md.", 4500);
+              uploadIn.value = "";
+              return;
+            }
+            if (Number(file.size || 0) > MAX_KB_FILE_BYTES) {
+              if (ctx.toast) ctx.toast("Tệp vượt quá giới hạn 256 KB (262.144 bytes).", 4500);
+              uploadIn.value = "";
+              return;
+            }
+            uploadBusy = true;
+            uploadIn.disabled = true;
+            try {
+              const useMultipart = typeof ctx.apiForm === "function" && typeof FormData !== "undefined";
+              let payloadArg;
+              if (useMultipart) {
+                payloadArg = (secret) => {
+                  const fd = new FormData();
+                  fd.append("confirm", secret);
+                  fd.append("file", file, fname);
+                  return fd;
+                };
+              } else {
+                const content = await readFileAsText(file);
+                payloadArg = { filename: fname, content: content };
+              }
+              const res = await runConfirm(
+                "/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs",
+                "POST",
+                payloadArg,
+                "Xác nhận tải tài liệu vào " + catTitle
+              );
+              if (!res) return;
+              if (res.error) {
+                if (ctx.toast) ctx.toast("Tải tài liệu lỗi: " + res.error, 4500);
+                return;
+              }
+              await reloadCategoriesAndDocs();
+              renderKbList();
+              if (ctx.toast) ctx.toast("Đã tải lên " + fname);
+            } catch (err) {
+              if (ctx.toast) ctx.toast("Tải tài liệu lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+            } finally {
+              uploadBusy = false;
+              uploadIn.value = "";
+              uploadIn.disabled = false;
+            }
+          });
+
+          bodyNodes = [
+            h("div", { class: "ai-kb-doc-list" }, docRows),
+            h("div", { class: "ai-kb-upload-row" },
+              h("label", { class: "ai-ar-sub-label" }, "Tải tệp .txt / .md (tối đa 256 KB):"),
+              uploadIn),
+          ];
+        } else {
+          const editFieldsHost = h("div", { class: "ai-kb-source-fields" });
+          let editCtrl = null;
+
+          const saveSourceBtn = h("button", {
+            type: "button",
+            class: "btn primary sm ai-kb-save-source-btn",
+            onclick: async () => {
+              const edited = editCtrl
+                ? editCtrl.getValues()
+                : { source_type: sourceType, source_config: {}, auth_token: "", clear_auth: false };
+              const connErr = validateConnectorConfig(sourceType, edited.source_config);
+              if (connErr) {
+                if (ctx.toast) ctx.toast(connErr, 4000);
+                return;
+              }
+              const payload = {
+                label: catTitle,
+                description: cat.description || "",
+                cong_khai: Boolean(cat.cong_khai),
+                source_type: sourceType,
+                source_config: edited.source_config,
+              };
+              if (edited.auth_token) payload.auth_token = edited.auth_token;
+              if (edited.clear_auth) payload.clear_auth = true;
+
+              saveSourceBtn.disabled = true;
+              try {
+                const res = await runConfirm(
+                  "/api/ai/kb/categories/" + encodeURIComponent(cat.id),
+                  "PUT",
+                  payload,
+                  "Xác nhận cập nhật cấu hình nguồn " + catTitle
+                );
+                if (!res) return;
+                if (res.error) {
+                  if (ctx.toast) ctx.toast("Cập nhật nguồn lỗi: " + res.error, 4500);
+                  return;
+                }
+                syncMatrixDraftToState();
+                await reloadCategoriesAndDocs();
+                renderKbList();
+                renderMatrix();
+                if (ctx.toast) ctx.toast("Đã cập nhật cấu hình nguồn " + catTitle);
+              } catch (err) {
+                if (ctx.toast) ctx.toast("Cập nhật nguồn lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+              } finally {
+                saveSourceBtn.disabled = false;
+              }
+            },
+          }, "Lưu cấu hình nguồn");
+
+          const editFormWrap = h("div", { class: "ai-kb-source-edit", hidden: true },
+            editFieldsHost,
+            h("div", { class: "ai-kb-source-edit-actions" },
+              saveSourceBtn,
+              h("button", {
+                type: "button",
+                class: "btn sm",
+                onclick: () => { editFormWrap.hidden = true; },
+              }, "Huỷ")));
+          editFormWrap.hidden = true;
+
+          const editSourceBtn = h("button", {
+            type: "button",
+            class: "btn sm ai-kb-edit-source-btn",
+            onclick: () => {
+              const nextOpen = Boolean(editFormWrap.hidden);
+              editFormWrap.hidden = !nextOpen;
+              if (nextOpen) {
+                editCtrl = buildConnectorFields(ctx, {
+                  mode: "edit",
+                  sourceType: sourceType,
+                  sourceConfig: cat.source_config || {},
+                  hasAuth: Boolean(cat.has_auth),
+                  authHint: cat.auth_hint || "",
+                  containerEl: editFieldsHost,
+                });
+              }
+            },
+          }, "Cấu hình nguồn");
+          actionBtns.push(editSourceBtn);
+
+          bodyNodes = [
+            buildSourceSummaryNode(cat, sourceType),
+            editFormWrap,
+          ];
+        }
+
+        actionBtns.push(delCatBtn);
 
         return h("div", { class: "ai-kb-cat-card", "data-cat-id": cat.id },
           h("div", { class: "ai-kb-cat-head" },
@@ -1662,13 +2392,13 @@
               cat.cong_khai
                 ? h("span", { class: "pill ok" }, "Công khai")
                 : h("span", { class: "pill warn" }, "Nội bộ"),
-              h("span", { class: "inote" }, docCount + " tài liệu · " + formatBytes(totalBytes))),
-            h("div", { class: "ai-kb-cat-actions" }, togglePubBtn, delCatBtn)),
+              sourceBadgeEl,
+              isUpload
+                ? h("span", { class: "inote" }, docCount + " tài liệu · " + formatBytes(totalBytes))
+                : h("span", { class: "inote" }, "Kết nối ngoài (P2b)")),
+            h("div", { class: "ai-kb-cat-actions" }, actionBtns)),
           cat.description ? h("p", { class: "inote ai-kb-cat-desc" }, cat.description) : null,
-          h("div", { class: "ai-kb-doc-list" }, docRows),
-          h("div", { class: "ai-kb-upload-row" },
-            h("label", { class: "ai-ar-sub-label" }, "Tải tệp .txt / .md (tối đa 256 KB):"),
-            uploadIn));
+          bodyNodes);
       });
 
       putNodes(ctx, kbListWrap, cards);
@@ -1755,13 +2485,14 @@
             h("div", {}, typeof sn === "string" ? sn : String((sn && (sn.text || sn.content)) || ""))))
         : [h("p", { class: "inote" }, "Không tìm thấy đoạn trích khớp.")];
 
+      const reasonCode = res.reason || (res.retrieval && res.retrieval.reason) || "";
       putNodes(ctx, testOutEl,
         h("div", { class: "ai-ar-test-summary" },
           h("span", { class: "pill " + (isMatched ? "ok" : "muted") }, isMatched ? "Khớp quy tắc" : "Không khớp quy tắc"),
           h("span", { class: "pill " + (isGrounded ? "ok" : "bad") }, isGrounded ? "ĐẠT nối đất" : "CHƯA ĐẠT nối đất"),
           h("span", { class: "pill" }, "Độ tin cậy: " + confText),
           h("span", { class: "pill" }, "Phạm trù: " + catLabel)),
-        res.reason ? h("p", { class: "inote" }, "Lý do: " + res.reason) : null,
+        reasonCode ? h("p", { class: "inote" }, "Lý do: " + formatReasonLabel(reasonCode)) : null,
         res.reply_preview ? h("div", { class: "ai-ar-reply-preview" }, h("strong", {}, "Xem trước trả lời: "), res.reply_preview) : null,
         h("div", { class: "ai-ar-snippets" }, snippetNodes));
     });
@@ -1797,6 +2528,7 @@
         const grounded = Boolean(entry.grounded);
         const msgText = entry.incoming_preview || entry.message || entry.text || "";
         const replyText = entry.reply_text || entry.reply || entry.draft || "";
+        const reasonText = entry.reason ? formatReasonLabel(entry.reason) : "";
 
         return h("div", { class: "ai-log-item" },
           h("div", { class: "ai-log-top" },
@@ -1808,6 +2540,7 @@
             h("span", {}, formatLogTime(entry.at || entry.timestamp || entry.created_at)),
             h("span", {}, "AI: " + aiText),
             h("span", {}, "Phạm trù: " + catText)),
+          reasonText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Lý do: "), reasonText) : null,
           msgText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Tin đến: "), msgText) : null,
           replyText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Trả lời/Nháp: "), replyText) : null);
       });
@@ -1869,6 +2602,8 @@
       retrieveLocal: retrieveLocal,
       simulateIncoming: simulateIncoming,
       formatLogOutcome: formatLogOutcome,
+      registerSourceAdapter: registerSourceAdapter,
+      listSourceTypes: listSourceTypes,
     };
   }
 })();

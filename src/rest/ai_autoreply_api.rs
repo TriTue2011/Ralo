@@ -7,7 +7,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use crate::ai::autoreply::{AutoReplyConfig, IncomingMessage};
+use crate::ai::{
+    autoreply::{AutoReplyConfig, IncomingMessage},
+    kb::{Category, CategorySourceInput, KbSourceConfig, KbSourceKind, KbStore},
+};
 use super::{App, authenticated, error};
 
 pub(super) async fn get_config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -273,28 +276,91 @@ pub(super) async fn test_autoreply(
     .into_response()
 }
 
+fn category_json(kb: &KbStore, c: &Category) -> Value {
+    let (doc_count, total_bytes) = kb.category_stats(&c.id);
+    let (has_auth, auth_hint) = kb.auth_summary(&c.id);
+    let (adapter_ready, adapter_note) = kb.adapter_status(c.source_type);
+    json!({
+        "id": c.id,
+        "label": c.label,
+        "cong_khai": c.cong_khai,
+        "description": c.description,
+        "source_type": c.source_type.as_str(),
+        "source_config": c.source_config,
+        "has_auth": has_auth,
+        "auth_hint": auth_hint,
+        "adapter_ready": adapter_ready,
+        "adapter_note": adapter_note,
+        "created_at": c.created_at,
+        "updated_at": c.updated_at,
+        "doc_count": doc_count,
+        "total_bytes": total_bytes,
+    })
+}
+
+fn parse_source_input(body: &Value) -> Result<Option<CategorySourceInput>, &'static str> {
+    let has_source_type = body.get("source_type").is_some_and(|v| !v.is_null());
+    let has_source_config = body.get("source_config").is_some_and(|v| !v.is_null());
+    let has_auth_token = body.get("auth_token").is_some_and(|v| !v.is_null());
+    let has_clear_auth = body.get("clear_auth").is_some_and(|v| !v.is_null());
+    if !has_source_type && !has_source_config && !has_auth_token && !has_clear_auth {
+        return Ok(None);
+    }
+
+    let source_type = if let Some(st_val) = body.get("source_type").filter(|v| !v.is_null()) {
+        let Some(raw) = st_val.as_str() else {
+            return Err("loai_nguon_khong_hop_le");
+        };
+        let Some(kind) = KbSourceKind::parse(raw) else {
+            return Err("loai_nguon_khong_hop_le");
+        };
+        Some(kind)
+    } else {
+        None
+    };
+
+    let auth_token = body
+        .get("auth_token")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            body.get("source_config")
+                .and_then(|v| v.get("auth_token"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+
+    let clear_auth = body
+        .get("clear_auth")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let source_config = if let Some(cfg_val) = body.get("source_config").filter(|v| !v.is_null()) {
+        let Some(mut obj) = cfg_val.as_object().cloned() else {
+            return Err("cau_hinh_nguon_khong_hop_le");
+        };
+        obj.remove("auth_token");
+        let parsed: KbSourceConfig = serde_json::from_value(Value::Object(obj))
+            .map_err(|_| "cau_hinh_nguon_khong_hop_le")?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    Ok(Some(CategorySourceInput {
+        source_type,
+        source_config,
+        auth_token,
+        clear_auth,
+    }))
+}
+
 pub(super) async fn list_categories(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !authenticated(&app, &headers) {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
     let kb = app.zalo.autoreply.kb();
     let cats = kb.list_categories();
-    let items: Vec<Value> = cats
-        .into_iter()
-        .map(|c| {
-            let (doc_count, total_bytes) = kb.category_stats(&c.id);
-            json!({
-                "id": c.id,
-                "label": c.label,
-                "cong_khai": c.cong_khai,
-                "description": c.description,
-                "created_at": c.created_at,
-                "updated_at": c.updated_at,
-                "doc_count": doc_count,
-                "total_bytes": total_bytes,
-            })
-        })
-        .collect();
+    let items: Vec<Value> = cats.iter().map(|c| category_json(&kb, c)).collect();
     ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "categories": items }))).into_response()
 }
 
@@ -329,15 +395,28 @@ pub(super) async fn create_category(
         .unwrap_or("")
         .to_owned();
     let requested_id = body.get("id").and_then(Value::as_str).map(str::to_owned);
+    let source = match parse_source_input(&body) {
+        Ok(s) => s.unwrap_or_default(),
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
 
+    let ralo_port = app.ai.ralo_port();
     let svc = app.zalo.autoreply.clone();
     match tokio::task::spawn_blocking(move || {
-        svc.kb()
-            .create_category(&label, cong_khai, &description, requested_id.as_deref())
+        let kb = svc.kb();
+        let cat = kb.create_category_with_source(
+            &label,
+            cong_khai,
+            &description,
+            requested_id.as_deref(),
+            source,
+            ralo_port,
+        )?;
+        Ok::<_, &'static str>(category_json(&kb, &cat))
     })
     .await
     {
-        Ok(Ok(cat)) => Json(json!({ "ok": true, "category": cat })).into_response(),
+        Ok(Ok(cat_val)) => Json(json!({ "ok": true, "category": cat_val })).into_response(),
         Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
     }
@@ -366,24 +445,32 @@ pub(super) async fn update_category(
         .get("description")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let source = match parse_source_input(&body) {
+        Ok(s) => s,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
 
+    let ralo_port = app.ai.ralo_port();
     let svc = app.zalo.autoreply.clone();
     let id_clone = id.clone();
     match tokio::task::spawn_blocking(move || {
-        let updated = svc.kb().update_category(
+        let kb = svc.kb();
+        let updated = kb.update_category_with_source(
             &id_clone,
             label.as_deref(),
             cong_khai,
             description.as_deref(),
+            source,
+            ralo_port,
         )?;
         if !updated.cong_khai {
             svc.prune_private_from_stranger(&id_clone);
         }
-        Ok::<_, &'static str>(updated)
+        Ok::<_, &'static str>(category_json(&kb, &updated))
     })
     .await
     {
-        Ok(Ok(cat)) => Json(json!({ "ok": true, "category": cat })).into_response(),
+        Ok(Ok(cat_val)) => Json(json!({ "ok": true, "category": cat_val })).into_response(),
         Ok(Err(code @ "khong_tim_thay")) => error(StatusCode::NOT_FOUND, code),
         Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
