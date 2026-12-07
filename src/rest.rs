@@ -768,4 +768,5 @@ mod p0_b1_tests;
 mod wallpaper_tests;
 #[cfg(test)]
 mod ai_tests;
+#[cfg(test)]
 mod mefun1_tests;
