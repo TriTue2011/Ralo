@@ -1244,11 +1244,11 @@
       makeItem({
         label: "Tự động hoá",
         icon: "workflow",
-        active: false,
-        badge: h("span", { class: "func-menu-soon" }, "Sắp có"),
+        active: S.tab === "settings" && S.setSec === "ai" && S.aiSubTab === "autoreply",
         run: () => {
           closeFeaturesMenu();
-          if (ctx.toast) ctx.toast("Tự động hoá sẽ có ở giai đoạn P2.");
+          if (ctx.S) ctx.S.aiSubTab = "autoreply";
+          if (ctx.openSettings) ctx.openSettings("ai");
         },
       }),
       h("hr"),

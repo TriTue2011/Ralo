@@ -1104,18 +1104,20 @@ describe("RaloAiSettings.openFeaturesMenu & closeFeaturesMenu", () => {
       assert.equal(txt.includes(dup), false, "Mục trùng rail/Cài đặt phải bỏ: " + dup);
     }
     assert.equal(menu.querySelector(".func-menu-badge"), null);     // không còn mục nav mang huy hiệu chưa đọc
-    assert.equal(menu.querySelector(".func-menu-soon").textContent, "Sắp có");
+    assert.equal(menu.querySelector(".func-menu-soon"), null);      // Tự động hoá đã có (P2a) — bỏ huy hiệu "Sắp có"
 
-    // Bấm Tự động hoá -> toast, KHÔNG gọi setTab
+    // Bấm Tự động hoá -> mở thẳng mục AI, tab con "Tự trả lời" (aiSubTab=autoreply), KHÔNG toast
     const items = menu.querySelectorAll(".func-menu-item");
     const autoBtn = items.find((b) => b.textContent.includes("Tự động hoá"));
     assert.ok(autoBtn);
     autoBtn.click();
-    assert.deepEqual(calls.toast, ["Tự động hoá sẽ có ở giai đoạn P2."]);
-    assert.deepEqual(calls.setTab, []);
+    assert.equal(ctx.S.aiSubTab, "autoreply");
+    assert.deepEqual(calls.openSettings, ["ai"]);
+    assert.deepEqual(calls.toast, []);
     assert.equal(env.document.getElementById("features-menu"), null);
 
     // Mở lại, bấm AI Assistant -> openSettings("ai") (vào thẳng mục AI)
+    calls.openSettings.length = 0;
     const menu2 = env.RaloAiSettings.openFeaturesMenu(ctx, anchor);
     const aiBtn = menu2.querySelectorAll(".func-menu-item").find((b) => b.textContent.includes("AI Assistant"));
     aiBtn.click();
