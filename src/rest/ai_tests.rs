@@ -777,7 +777,7 @@ async fn auth_pin_423_confirm_403_personal_ai_pin_account_mismatch_and_draft_bas
     let (c_put_acc, _, b_put_acc) = send(
         &app,
         "PUT",
-        "/api/ai/sources/s1",
+        "/api/ai/sources/s1?account=one",
         &cookie,
         json!({
             "account": "two",
@@ -790,10 +790,28 @@ async fn auth_pin_423_confirm_403_personal_ai_pin_account_mismatch_and_draft_bas
     .await;
     assert_eq!((c_put_acc, b_put_acc), (400, json!({"error": "account_khong_khop"})));
 
+    let (c_put_missing, _, b_put_missing) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/s1?account=missing",
+        &cookie,
+        json!({
+            "type": "openai",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_put_missing, b_put_missing),
+        (404, json!({"error": "khong_ro_tai_khoan"}))
+    );
+
     let (c_del_acc, _, b_del_acc) = send(
         &app,
         "DELETE",
-        "/api/ai/sources/s1",
+        "/api/ai/sources/s1?account=one",
         &cookie,
         json!({"account": "two", "confirm": "mat-khau-gia-de-thu"}).to_string(),
     )
@@ -1170,6 +1188,48 @@ async fn suggest_isolates_accounts_and_defends_against_prompt_injection() {
         .await
         .0,
         404
+    );
+
+    // Nguồn AI của "one" KHÔNG rò sang "two": khi "two" chưa cấu hình AI -> 400 chua_cau_hinh_ai.
+    let (c_unconf, _, b_unconf) = send(
+        &app,
+        "POST",
+        "/api/ai/suggest?account=two",
+        &cookie,
+        json!({
+            "thread_id": "peer-1",
+            "thread_type": "user",
+            "action": "reply",
+            "instruction": "Lịch sự"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_unconf, b_unconf),
+        (400, json!({"error": "chua_cau_hinh_ai"}))
+    );
+
+    // Cấu hình AI riêng cho "two" để kiểm tra cô lập tin nhắn & chống tiêm lệnh.
+    assert_eq!(
+        send(
+            &app,
+            "PUT",
+            "/api/ai/sources/s1?account=two",
+            &cookie,
+            json!({
+                "type": "openai",
+                "name": "Fake OpenAI",
+                "base_url": format!("http://{}/v1", fake_ai.addr),
+                "api_key": "sk-test-1234",
+                "model": "glm-5.3",
+                "confirm": "mat-khau-gia-de-thu"
+            })
+            .to_string()
+        )
+        .await
+        .0,
+        200
     );
 
     // ?account=two chỉ đọc store của B, không bao giờ rò rỉ tin của A.
@@ -1718,7 +1778,7 @@ async fn custom_ai_sources_crud_auto_id_default_preset_protection_and_secret_saf
     let (code, _, body) = send(
         &app,
         "POST",
-        "/api/ai/sources",
+        "/api/ai/sources?account=one",
         &cookie,
         json!({
             "account": "two",
@@ -2032,4 +2092,514 @@ async fn custom_ai_sources_crud_auto_id_default_preset_protection_and_secret_saf
     let secrets_raw = fs::read_to_string(root.0.join("ai_secrets.json")).unwrap();
     assert!(!secrets_raw.contains("cf_llama_1"));
     assert!(!secrets_raw.contains("sk-cf-llama-4321"));
+}
+
+#[tokio::test]
+async fn per_account_ai_sources_and_mcp_are_isolated_and_secrets_never_leak() {
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        br#"{"uid":"one","zpw_sek":"fake-cookie-one","client":"pc"}"#,
+    )
+    .unwrap();
+    let accounts = crate::accounts::Accounts::open(&root.0, None);
+    let dir_two = accounts.prepare_additional("two").unwrap();
+    write_private_atomic(
+        &dir_two.join("session.json"),
+        br#"{"uid":"two","zpw_sek":"fake-cookie-two","client":"web"}"#,
+    )
+    .unwrap();
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let secret_ai_one = "sk-acct-one-secret-1111";
+    let secret_ai_two = "sk-acct-two-secret-2222";
+    let secret_mcp_one = "tok-mcp-one-1111";
+    let secret_mcp_two = "tok-mcp-two-2222";
+
+    let assert_no_secrets = |payload: &str| {
+        assert!(!payload.contains(secret_ai_one));
+        assert!(!payload.contains(secret_ai_two));
+        assert!(!payload.contains(secret_mcp_one));
+        assert!(!payload.contains(secret_mcp_two));
+    };
+
+    // 1) Cấu hình nguồn AI riêng cho từng tài khoản.
+    let (c_put_one, _, b_put_one) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/s_one?account=one",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "One AI",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "api_key": secret_ai_one,
+            "model": "model-one",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_put_one, 200);
+    assert_no_secrets(&b_put_one.to_string());
+
+    let (c_put_two, _, b_put_two) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/s_two?account=two",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "Two AI",
+            "base_url": "http://127.0.0.1:11435/v1",
+            "api_key": secret_ai_two,
+            "model": "model-two",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_put_two, 200);
+    assert_no_secrets(&b_put_two.to_string());
+
+    // 2) GET /api/ai/sources?account=... tách biệt hoàn toàn, có Cache-Control: no-store, che khoá.
+    let (c_get_one, h_get_one, b_get_one) =
+        send(&app, "GET", "/api/ai/sources?account=one", &cookie, "").await;
+    assert_eq!(c_get_one, 200);
+    assert_eq!(
+        h_get_one.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_no_secrets(&b_get_one.to_string());
+    assert_eq!(b_get_one["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(b_get_one["sources"][0]["id"], "s_one");
+    assert_eq!(b_get_one["sources"][0]["has_key"], true);
+    assert_eq!(b_get_one["sources"][0]["key_hint"], "…1111");
+
+    let (c_get_two, h_get_two, b_get_two) =
+        send(&app, "GET", "/api/ai/sources?account=two", &cookie, "").await;
+    assert_eq!(c_get_two, 200);
+    assert_eq!(
+        h_get_two.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_no_secrets(&b_get_two.to_string());
+    assert_eq!(b_get_two["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(b_get_two["sources"][0]["id"], "s_two");
+    assert_eq!(b_get_two["sources"][0]["has_key"], true);
+    assert_eq!(b_get_two["sources"][0]["key_hint"], "…2222");
+
+    // 3) Kiểm tra đường dẫn tệp và quyền 0o600 trên đĩa cho cả hai tài khoản.
+    for (dir, own_id, own_sec, other_id, other_sec) in [
+        (&root.0, "s_one", secret_ai_one, "s_two", secret_ai_two),
+        (&dir_two, "s_two", secret_ai_two, "s_one", secret_ai_one),
+    ] {
+        let ai_path = dir.join("ai.json");
+        let sec_path = dir.join("ai_secrets.json");
+        let ai_raw = fs::read_to_string(&ai_path).unwrap();
+        let sec_raw = fs::read_to_string(&sec_path).unwrap();
+        assert!(ai_raw.contains(own_id));
+        assert!(!ai_raw.contains(other_id));
+        assert!(!ai_raw.contains(own_sec));
+        assert!(!ai_raw.contains(other_sec));
+        assert!(sec_raw.contains(own_sec));
+        assert!(!sec_raw.contains(other_sec));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&ai_path, &sec_path] {
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+    }
+
+    // 4) Thêm, sửa, xoá nguồn trên "one" không ảnh hưởng "two".
+    let (c_add_extra, _, b_add_extra) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/s_one_extra?account=one",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "One Extra",
+            "base_url": "http://127.0.0.1:11436/v1",
+            "api_key": "sk-one-extra-9999",
+            "model": "model-extra",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_add_extra, 200);
+    assert_no_secrets(&b_add_extra.to_string());
+
+    let (c_upd_one, _, _) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/s_one?account=one",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "One AI Updated",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "model": "model-one-v2",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_upd_one, 200);
+
+    let (c_del_extra, _, _) = send(
+        &app,
+        "DELETE",
+        "/api/ai/sources/s_one_extra?account=one",
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_del_extra, 200);
+
+    let (c_two_after, _, b_two_after) =
+        send(&app, "GET", "/api/ai/sources?account=two", &cookie, "").await;
+    assert_eq!(c_two_after, 200);
+    assert_eq!(b_two_after["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(b_two_after["sources"][0]["id"], "s_two");
+    assert_eq!(b_two_after["sources"][0]["name"], "Two AI");
+    assert_eq!(b_two_after["sources"][0]["model"], "model-two");
+    assert_eq!(b_two_after["sources"][0]["key_hint"], "…2222");
+
+    // 5) MCP + autoreply cô lập theo tài khoản; "two" không thể trỏ tới ai_source_id của "one".
+    let (c_cross_ref, _, b_cross_ref) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply?account=two",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "danh_ba": {
+                "bat": true,
+                "ai_source_id": "s_one",
+                "che_do": "tu_gui"
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_cross_ref, b_cross_ref),
+        (400, json!({"error": "nguon_ai_khong_ton_tai"}))
+    );
+
+    let (c_ar_one, _, b_ar_one) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply?account=one",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "mcp_servers": [{
+                "id": "m_one",
+                "name": "MCP One",
+                "url": "http://127.0.0.1:19991/mcp",
+                "allow_private": true,
+                "timeout_s": 15,
+                "auth_token": secret_mcp_one
+            }],
+            "danh_ba": {
+                "bat": true,
+                "ai_source_id": "s_one",
+                "che_do": "tu_gui",
+                "dung_cong_cu": true,
+                "mcp_server_ids": ["m_one"]
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_ar_one, 200);
+    assert_no_secrets(&b_ar_one.to_string());
+    assert_eq!(b_ar_one["config"]["mcp_servers"][0]["has_auth"], true);
+    assert_eq!(b_ar_one["config"]["mcp_servers"][0]["auth_hint"], "…1111");
+
+    let (c_ar_two, _, b_ar_two) = send(
+        &app,
+        "PUT",
+        "/api/ai/autoreply?account=two",
+        &cookie,
+        json!({
+            "bat_tong": true,
+            "mcp_servers": [{
+                "id": "m_two",
+                "name": "MCP Two",
+                "url": "http://127.0.0.1:19992/mcp",
+                "allow_private": true,
+                "timeout_s": 15,
+                "auth_token": secret_mcp_two
+            }],
+            "danh_ba": {
+                "bat": true,
+                "ai_source_id": "s_two",
+                "che_do": "tu_gui",
+                "dung_cong_cu": true,
+                "mcp_server_ids": ["m_two"]
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_ar_two, 200);
+    assert_no_secrets(&b_ar_two.to_string());
+    assert_eq!(b_ar_two["config"]["mcp_servers"][0]["has_auth"], true);
+    assert_eq!(b_ar_two["config"]["mcp_servers"][0]["auth_hint"], "…2222");
+
+    let (c_get_ar_two, h_get_ar_two, b_get_ar_two) =
+        send(&app, "GET", "/api/ai/autoreply?account=two", &cookie, "").await;
+    assert_eq!(c_get_ar_two, 200);
+    assert_eq!(
+        h_get_ar_two
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_no_secrets(&b_get_ar_two.to_string());
+    assert_eq!(b_get_ar_two["config"]["mcp_servers"].as_array().unwrap().len(), 1);
+    assert_eq!(b_get_ar_two["config"]["mcp_servers"][0]["id"], "m_two");
+    assert_eq!(b_get_ar_two["config"]["danh_ba"]["ai_source_id"], "s_two");
+
+    let two_ar_disk = fs::read_to_string(dir_two.join("ai_autoreply.json")).unwrap();
+    assert!(two_ar_disk.contains("m_two"));
+    assert!(two_ar_disk.contains("s_two"));
+    assert!(!two_ar_disk.contains("m_one"));
+    assert!(!two_ar_disk.contains("s_one"));
+    assert_no_secrets(&two_ar_disk);
+
+    let two_mcp_sec_path = dir_two.join("ai_mcp_secrets.json");
+    let two_mcp_sec_disk = fs::read_to_string(&two_mcp_sec_path).unwrap();
+    assert!(two_mcp_sec_disk.contains(secret_mcp_two));
+    assert!(!two_mcp_sec_disk.contains(secret_mcp_one));
+    assert!(!two_mcp_sec_disk.contains("m_one"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&two_mcp_sec_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(root.0.join("ai_mcp_secrets.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // 6) Diagnostics & autoreply logs không bao giờ rò rỉ bí mật thô.
+    for path in [
+        "/api/diagnostics?account=one",
+        "/api/diagnostics?account=two",
+        "/api/ai/autoreply/logs?account=one",
+        "/api/ai/autoreply/logs?account=two",
+    ] {
+        let (code, _, body) = send(&app, "GET", path, &cookie, "").await;
+        assert_eq!(code, 200, "{path}");
+        assert_no_secrets(&body.to_string());
+    }
+
+    // 7) AiStore::mark_account_initialized ngăn tài khoản mới kế thừa root.0/ai.json khi khởi động lại.
+    let dir_three = accounts.prepare_additional("three").unwrap();
+    write_private_atomic(
+        &dir_three.join("session.json"),
+        br#"{"uid":"three","zpw_sek":"fake-cookie-three","client":"web"}"#,
+    )
+    .unwrap();
+    crate::ai::AiStore::mark_account_initialized(&dir_three);
+    assert!(dir_three.join(".ai_migrated").is_file());
+
+    drop(app);
+    let app_reboot = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let (c_three, _, b_three) =
+        send(&app_reboot, "GET", "/api/ai/sources?account=three", &cookie, "").await;
+    assert_eq!(c_three, 200);
+    assert_eq!(b_three["sources"], json!([]));
+    assert!(!dir_three.join("ai.json").exists());
+}
+
+#[tokio::test]
+async fn legacy_global_ai_migrates_once_per_account_with_secrets_and_stays_isolated() {
+    let root = Fixture::new();
+    let legacy_secret = "sk-legacy-global-7777";
+    {
+        let legacy_store = crate::ai::AiStore::new(&root.0, 8080, false);
+        legacy_store
+            .upsert_source(
+                "legacy_1",
+                &json!({
+                    "type": "openai",
+                    "name": "Legacy OpenAI",
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "api_key": legacy_secret,
+                    "model": "gpt-legacy"
+                }),
+            )
+            .unwrap();
+        legacy_store.set_ai_pin("2468").unwrap();
+    }
+    write_private_atomic(
+        &root.0.join("session.json"),
+        br#"{"uid":"one","zpw_sek":"fake-cookie-one","client":"pc"}"#,
+    )
+    .unwrap();
+    let accounts = crate::accounts::Accounts::open(&root.0, None);
+    let dir_two = accounts.prepare_additional("two").unwrap();
+    write_private_atomic(
+        &dir_two.join("session.json"),
+        br#"{"uid":"two","zpw_sek":"fake-cookie-two","client":"web"}"#,
+    )
+    .unwrap();
+    assert!(!dir_two.join("ai.json").exists());
+    assert!(!dir_two.join("ai_secrets.json").exists());
+    assert!(!dir_two.join("ai_pin.json").exists());
+    assert!(!dir_two.join(".ai_migrated").exists());
+
+    // Khởi động lần 1: di trú một lần sang "two" kèm secrets, PIN và dấu .ai_migrated.
+    let app1 = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app1).await;
+
+    for rel in ["ai.json", "ai_secrets.json", "ai_pin.json", ".ai_migrated"] {
+        let p = dir_two.join(rel);
+        assert!(p.is_file(), "thiếu tệp di trú {}", p.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    let (c_two_1, _, b_two_1) =
+        send(&app1, "GET", "/api/ai/sources?account=two", &cookie, "").await;
+    assert_eq!(c_two_1, 200);
+    assert!(!b_two_1.to_string().contains(legacy_secret));
+    assert_eq!(b_two_1["has_ai_pin"], true);
+    assert_eq!(b_two_1["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(b_two_1["sources"][0]["id"], "legacy_1");
+    assert_eq!(b_two_1["sources"][0]["has_key"], true);
+    assert_eq!(b_two_1["sources"][0]["key_hint"], "…7777");
+
+    let (c_one_1, _, b_one_1) =
+        send(&app1, "GET", "/api/ai/sources?account=one", &cookie, "").await;
+    assert_eq!(c_one_1, 200);
+    assert_eq!(b_one_1["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(b_one_1["sources"][0]["id"], "legacy_1");
+    assert_eq!(b_one_1["sources"][0]["key_hint"], "…7777");
+
+    // Thay đổi trên "one" và xoá nguồn đã di trú trên "two".
+    let (c_one_add, _, _) = send(
+        &app1,
+        "PUT",
+        "/api/ai/sources/extra_one?account=one",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "Extra One",
+            "base_url": "http://127.0.0.1:11435/v1",
+            "api_key": "sk-extra-one-3333",
+            "model": "gpt-extra",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_one_add, 200);
+
+    let (c_two_del, _, b_two_del) = send(
+        &app1,
+        "DELETE",
+        "/api/ai/sources/legacy_1?account=two",
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!((c_two_del, b_two_del), (200, json!({"ok": true})));
+
+    // Khởi động lần 2: "two" KHÔNG sao chép lại từ root.0 và vẫn tách biệt với "one".
+    drop(app1);
+    let app2 = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let (c_two_2, _, b_two_2) =
+        send(&app2, "GET", "/api/ai/sources?account=two", &cookie, "").await;
+    assert_eq!(c_two_2, 200);
+    assert_eq!(b_two_2["sources"], json!([]));
+
+    let (c_one_2, _, b_one_2) =
+        send(&app2, "GET", "/api/ai/sources?account=one", &cookie, "").await;
+    assert_eq!(c_one_2, 200);
+    assert_eq!(b_one_2["sources"].as_array().unwrap().len(), 2);
+
+    // Fixture mới 2 tài khoản không có ai.json: thêm nguồn ở "one" rồi khởi động lại -> "two" vẫn trống.
+    let fresh = Fixture::new();
+    write_private_atomic(
+        &fresh.0.join("session.json"),
+        br#"{"uid":"one","zpw_sek":"fake-cookie-one","client":"pc"}"#,
+    )
+    .unwrap();
+    let fresh_accounts = crate::accounts::Accounts::open(&fresh.0, None);
+    let fresh_two = fresh_accounts.prepare_additional("two").unwrap();
+    write_private_atomic(
+        &fresh_two.join("session.json"),
+        br#"{"uid":"two","zpw_sek":"fake-cookie-two","client":"web"}"#,
+    )
+    .unwrap();
+
+    let fresh_app1 = router(fresh.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let fresh_cookie = login_ok(&fresh_app1).await;
+    assert_eq!(
+        send(&fresh_app1, "GET", "/api/ai/sources?account=two", &fresh_cookie, "")
+            .await
+            .2["sources"],
+        json!([])
+    );
+    assert_eq!(
+        send(
+            &fresh_app1,
+            "PUT",
+            "/api/ai/sources/only_one?account=one",
+            &fresh_cookie,
+            json!({
+                "type": "openai",
+                "name": "Only One",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "api_key": "sk-only-one-5555",
+                "model": "gpt-one",
+                "confirm": "mat-khau-gia-de-thu"
+            })
+            .to_string(),
+        )
+        .await
+        .0,
+        200
+    );
+
+    drop(fresh_app1);
+    let fresh_app2 = router(fresh.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let (c_fresh_one, _, b_fresh_one) =
+        send(&fresh_app2, "GET", "/api/ai/sources?account=one", &fresh_cookie, "").await;
+    assert_eq!(c_fresh_one, 200);
+    assert_eq!(b_fresh_one["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(b_fresh_one["sources"][0]["id"], "only_one");
+
+    let (c_fresh_two, _, b_fresh_two) =
+        send(&fresh_app2, "GET", "/api/ai/sources?account=two", &fresh_cookie, "").await;
+    assert_eq!(c_fresh_two, 200);
+    assert_eq!(b_fresh_two["sources"], json!([]));
 }

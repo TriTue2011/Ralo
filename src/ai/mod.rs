@@ -39,6 +39,8 @@ pub const MAX_CONTEXT_MESSAGES: usize = 20;
 pub const MAX_CONTEXT_CHARS: usize = 6000;
 pub const PROBE_LIMIT_PER_MIN: usize = 10;
 pub const SUGGEST_CONCURRENCY: usize = 4;
+const AI_MIGRATED_MARKER: &str = ".ai_migrated";
+const MAX_MIGRATE_FILE_BYTES: u64 = 1024_u64 * 1024_u64;
 
 fn default_timeout_s() -> u64 {
     DEFAULT_TIMEOUT_S
@@ -414,6 +416,22 @@ impl AiStore {
             probe_limiter: Mutex::new(HashMap::new()),
             suggest_slots: Arc::new(Semaphore::new(SUGGEST_CONCURRENCY)),
         }
+    }
+
+    pub fn mark_account_initialized(dir: &Path) {
+        write_migrated_marker(dir);
+    }
+
+    pub fn open_for_account(
+        dir: &Path,
+        legacy_global_dir: Option<&Path>,
+        ralo_port: u16,
+        is_addon: bool,
+    ) -> Self {
+        if let Some(global_dir) = legacy_global_dir {
+            migrate_legacy_global_ai(dir, global_dir);
+        }
+        Self::new(dir, ralo_port, is_addon)
     }
 
     pub fn ralo_port(&self) -> u16 {
@@ -1032,4 +1050,75 @@ fn load_ai_pin(path: &Path) -> Option<Password> {
     let raw = fs::read(path).ok()?;
     let file = serde_json::from_slice::<AiPinFile>(&raw).ok()?;
     Password::parse(&file.pin_hash).ok()
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn path_absent(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
+}
+
+fn copy_private_file_if_missing(src: &Path, dst: &Path) -> Result<bool, std::io::Error> {
+    if !is_regular_file(src) || !path_absent(dst) {
+        return Ok(false);
+    }
+    if fs::symlink_metadata(src)?.len() > MAX_MIGRATE_FILE_BYTES {
+        return Err(std::io::Error::other("tep_di_tru_qua_lon"));
+    }
+    let bytes = fs::read(src)?;
+    write_private_atomic(dst, &bytes)?;
+    Ok(true)
+}
+
+fn write_migrated_marker(dir: &Path) {
+    let marker = dir.join(AI_MIGRATED_MARKER);
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) && path_absent(&marker) {
+        let _ = write_private_atomic(&marker, b"1\n");
+    }
+}
+
+fn migrate_legacy_global_ai(dir: &Path, global_dir: &Path) {
+    if same_dir(dir, global_dir) {
+        return;
+    }
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    if !path_absent(&dir.join(AI_MIGRATED_MARKER)) {
+        return;
+    }
+    let mut ok = true;
+    let dst_ai = dir.join("ai.json");
+    let src_ai = global_dir.join("ai.json");
+    if path_absent(&dst_ai) && is_regular_file(&src_ai) {
+        let src_secrets = global_dir.join("ai_secrets.json");
+        if is_regular_file(&src_secrets)
+            && copy_private_file_if_missing(&src_secrets, &dir.join("ai_secrets.json")).is_err()
+        {
+            ok = false;
+        }
+        if ok && copy_private_file_if_missing(&src_ai, &dst_ai).is_err() {
+            ok = false;
+        }
+    }
+    let dst_pin = dir.join("ai_pin.json");
+    let src_pin = global_dir.join("ai_pin.json");
+    if path_absent(&dst_pin)
+        && is_regular_file(&src_pin)
+        && copy_private_file_if_missing(&src_pin, &dst_pin).is_err()
+    {
+        ok = false;
+    }
+    if ok {
+        write_migrated_marker(dir);
+    }
 }

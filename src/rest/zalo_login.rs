@@ -81,7 +81,6 @@ impl AccountRuntime {
         media: Option<Arc<dyn crate::calls::MediaTransport>>,
         media_slot: Arc<tokio::sync::Semaphore>,
         events: Arc<crate::events::EventHub>,
-        ai: Arc<crate::ai::AiStore>,
     ) -> Self {
         let store = SessionStore::new(dir);
         let session = if let Some(uid) = expected_uid {
@@ -168,7 +167,7 @@ impl AccountRuntime {
             feed_cache: Arc::new(super::feed::FeedCache::new()),
             feed_history: Arc::new(super::feed::FeedHistory::new(dir)),
             autoreply: Arc::new(crate::ai::autoreply::AutoReplyService::new(dir)),
-            ai,
+            ai: Arc::new(crate::ai::AiStore::open_for_account(dir, Some(&config.data_dir), config.port, config.ingress)),
             mobile,
         }
     }
@@ -365,6 +364,7 @@ impl AccountRuntime {
     }
 
     pub(super) fn sibling(&self, config: &Config, dir: &std::path::Path, uid: &str) -> Self {
+        crate::ai::AiStore::mark_account_initialized(dir);
         Self::load(
             config,
             dir,
@@ -373,7 +373,6 @@ impl AccountRuntime {
             self.media.clone(),
             self.media_slot.clone(),
             self.events.clone(),
-            self.ai.clone(),
         )
     }
 

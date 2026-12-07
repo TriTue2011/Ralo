@@ -2111,7 +2111,6 @@ mod tests {
             None,
             media_slot,
             events,
-            Arc::new(crate::ai::AiStore::new(&config.data_dir, config.port, config.ingress)),
         ));
         let metadata = crate::accounts::Accounts::open(&config.data_dir, None);
         let accounts = Arc::new(Mutex::new(AccountRegistry {
@@ -2123,7 +2122,6 @@ mod tests {
         let qr = Arc::new(AccountQr::new(endpoints));
         let privacy = Arc::new(Mutex::new(privacy::Gate::default()));
         let proxy = Arc::new(crate::proxy::ProxyStore::new(&config.data_dir));
-        let ai = Arc::new(crate::ai::AiStore::new(&config.data_dir, config.port, config.ingress));
         let app = Arc::new(App {
             config,
             auth,
@@ -2133,7 +2131,6 @@ mod tests {
             qr,
             privacy,
             proxy,
-            ai,
             ingress_prefix: None,
         });
 

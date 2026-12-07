@@ -1292,6 +1292,135 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(env.document.getElementById("ai-src-custom_1"), null);
     assert.equal(root.querySelectorAll(".ai-plat-card").length, 7);
   });
+
+  it("cô lập nguồn AI theo tài khoản khi dùng withAcct với hai tài khoản acc_a và acc_b", async () => {
+    const env = createMockEnv();
+    const calls = [];
+    const S = { uid: "acc_a" };
+    const withAcct = (url) => (S.uid && typeof url === "string" && url.startsWith("/") && !url.startsWith("//") && !/[?&]account=/.test(url)) ? url + (url.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(S.uid) : url;
+
+    const stores = {
+      acc_a: {
+        default_source_id: "src_a",
+        seq: 0,
+        sources: [
+          { id: "src_a", type: "openai_compat", name: "Nguồn Riêng Acc A", base_url: "http://127.0.0.1:8081/v1", model: "model-a", has_key: true, key_hint: "…aaaa", state: "ok", is_lan: true },
+        ],
+      },
+      acc_b: {
+        default_source_id: "src_b",
+        seq: 0,
+        sources: [
+          { id: "src_b", type: "openai_compat", name: "Nguồn Riêng Acc B", base_url: "http://127.0.0.1:8082/v1", model: "model-b", has_key: true, key_hint: "…bbbb", state: "ok", is_lan: true },
+        ],
+      },
+    };
+
+    const api = async (url, method = "GET", body) => {
+      const path = (body && typeof body === "object" && "account" in body) ? url : withAcct(url);
+      calls.push({ url: path, method, body });
+      const qIdx = path.indexOf("?");
+      const basePath = qIdx >= 0 ? path.slice(0, qIdx) : path;
+      const qs = qIdx >= 0 ? path.slice(qIdx + 1) : "";
+      const accMatch = /(?:^|&)account=([^&]+)/.exec(qs);
+      const accountId = (body && typeof body === "object" && body.account) || (accMatch ? decodeURIComponent(accMatch[1]) : "");
+      const store = stores[accountId];
+      assert.ok(store, "Unknown account store: " + accountId);
+
+      if (basePath === "/api/ai/sources" && method === "GET") {
+        return {
+          default_source_id: store.default_source_id,
+          addon_supervisor: false,
+          sources: store.sources.map((s) => Object.assign({}, s)),
+        };
+      }
+      if (basePath === "/api/ai/sources" && method === "POST") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        store.seq += 1;
+        const created = {
+          id: "custom_" + accountId + "_" + store.seq,
+          type: body.type || "openai_compat",
+          name: body.name,
+          base_url: body.base_url,
+          model: body.model || "",
+          has_key: Boolean(body.api_key),
+          key_hint: body.api_key ? ("…" + String(body.api_key).slice(-4)) : "",
+          state: "ok",
+          is_lan: false,
+        };
+        store.sources.push(created);
+        return Object.assign({}, created);
+      }
+      return { ok: true };
+    };
+
+    const submitConfirm = async (secret = "pass-acct") => {
+      const dlg = env.document.querySelector(".fwd-dlg");
+      assert.ok(dlg, "Confirm dialog .fwd-dlg must be open");
+      const inp = env.document.getElementById("ai-confirm-input");
+      assert.ok(inp);
+      inp.value = secret;
+      dlg.querySelector(".btn.primary").click();
+      await new Promise((r) => setTimeout(r, 0));
+    };
+
+    const ctx = {
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S,
+    };
+
+    // 1. Render với S.uid = "acc_a"
+    const rootA = await env.RaloAiSettings.renderAiSettings(ctx);
+    env.put(env.document.body, rootA);
+
+    assert.ok(calls.some((c) => c.url === "/api/ai/sources?account=acc_a" && c.method === "GET"));
+    assert.equal(rootA.id, "set-ai");
+    assert.equal(rootA.getAttribute("data-account"), "acc_a");
+    assert.equal(env.document.getElementById("set-ai").getAttribute("data-account"), "acc_a");
+    assert.ok(env.document.getElementById("ai-src-src_a"));
+    assert.ok(rootA.textContent.includes("Nguồn Riêng Acc A"));
+    assert.equal(env.document.getElementById("ai-src-src_b"), null);
+    assert.equal(rootA.textContent.includes("Nguồn Riêng Acc B"), false);
+
+    // 2. Thêm nguồn AI tuỳ biến mới trên acc_a -> chỉ cập nhật acc_a, không đụng acc_b
+    env.document.getElementById("ai-add-source-btn").click();
+    env.document.getElementById("ai-new-name").value = "Nguồn Mới Acc A";
+    env.document.getElementById("ai-new-url").value = "http://127.0.0.1:9090/v1";
+    env.document.getElementById("ai-new-key").value = "sk-acc-a-9999";
+    env.document.getElementById("ai-new-model").value = "model-a-2";
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-acc-a");
+
+    assert.ok(calls.some((c) => c.url === "/api/ai/sources?account=acc_a" && c.method === "POST"));
+    assert.equal(stores.acc_a.sources.length, 2);
+    assert.equal(stores.acc_b.sources.length, 1);
+    assert.equal(stores.acc_b.sources[0].id, "src_b");
+    assert.ok(env.document.getElementById("ai-src-custom_acc_a_1"));
+    assert.ok(rootA.textContent.includes("Nguồn Mới Acc A"));
+
+    // 3. Đổi S.uid = "acc_b" và render lại -> chỉ hiện nguồn của acc_b
+    S.uid = "acc_b";
+    const rootB = await env.RaloAiSettings.renderAiSettings(ctx);
+    env.put(env.document.body, rootB);
+
+    assert.ok(calls.some((c) => c.url === "/api/ai/sources?account=acc_b" && c.method === "GET"));
+    assert.equal(rootB.id, "set-ai");
+    assert.equal(rootB.getAttribute("data-account"), "acc_b");
+    assert.equal(env.document.getElementById("set-ai").getAttribute("data-account"), "acc_b");
+    assert.ok(env.document.getElementById("ai-src-src_b"));
+    assert.ok(rootB.textContent.includes("Nguồn Riêng Acc B"));
+    assert.equal(env.document.getElementById("ai-src-src_a"), null);
+    assert.equal(env.document.getElementById("ai-src-custom_acc_a_1"), null);
+    assert.equal(rootB.textContent.includes("Nguồn Riêng Acc A"), false);
+    assert.equal(rootB.textContent.includes("Nguồn Mới Acc A"), false);
+  });
 });
 
 describe("RaloAiSettings.openFeaturesMenu & closeFeaturesMenu", () => {

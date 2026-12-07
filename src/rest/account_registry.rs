@@ -67,7 +67,10 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
         || path.starts_with("/api/stickers/") || path == "/api/reaction/list"
         || path == "/api/diagnostics" || path == "/api/engine/status"
         || path == "/api/feed" || path == "/api/feed/image"
-        || path == "/api/ai/suggest" || path.starts_with("/api/ai/autoreply") || path.starts_with("/api/ai/kb") || path.starts_with("/api/automation/")
+        || path == "/api/ai/suggest" || path.starts_with("/api/ai/autoreply") || path.starts_with("/api/ai/kb")
+        || path == "/api/ai/sources" || path.starts_with("/api/ai/sources/")
+        || matches!(path, "/api/ai/default" | "/api/ai/pin" | "/api/ai/models" | "/api/ai/test")
+        || path.starts_with("/api/automation/")
         || path == "/api/notifications" || path.starts_with("/api/notifications/")
         || path == "/api/backup" || path.starts_with("/api/backup/")
         || path.starts_with("/api/mobile/") || path == "/api/timeline" || path.starts_with("/api/timeline/");
@@ -110,6 +113,6 @@ pub(super) async fn context(app: Arc<App>, mut request: Request) -> Result<(Arc<
     };
     let scoped_app = Arc::new(App { config: app.config.clone(), auth: app.auth.clone(), devices: zalo.devices.clone(),
         zalo, accounts: app.accounts.clone(), qr: app.qr.clone(),
-        privacy: app.privacy.clone(), proxy: app.proxy.clone(), ai: app.ai.clone(), ingress_prefix: app.ingress_prefix.clone() });
+        privacy: app.privacy.clone(), proxy: app.proxy.clone(), ingress_prefix: app.ingress_prefix.clone() });
     Ok((scoped_app, request))
 }

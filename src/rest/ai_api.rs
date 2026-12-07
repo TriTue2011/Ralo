@@ -3,7 +3,7 @@ use std::{net::{IpAddr, SocketAddr}, sync::Arc};
 use axum::{
     Json,
     extract::{ConnectInfo, Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ pub(super) async fn verify_confirm(
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let no_app_password = app.config.personal_mode || app.ingress_prefix.is_some();
-        if no_app_password && app.config.pin.is_none() && !app.ai.has_ai_pin() {
+        if no_app_password && app.config.pin.is_none() && !app.zalo.ai.has_ai_pin() {
             return Err(error(StatusCode::FORBIDDEN, "can_dat_pin"));
         }
         let mut auth = app.auth.lock().unwrap();
@@ -62,7 +62,7 @@ pub(super) async fn verify_confirm(
             .pin
             .as_ref()
             .is_some_and(|pin| pin.verify(candidate));
-        let ai_pin_ok = app.ai.verify_ai_pin(candidate);
+        let ai_pin_ok = app.zalo.ai.verify_ai_pin(candidate);
         if password_ok || config_pin_ok || ai_pin_ok {
             auth.reset(peer);
             Ok(())
@@ -79,12 +79,12 @@ pub(super) async fn list_sources(State(app): State<Arc<App>>, headers: HeaderMap
     if !authenticated(&app, &headers) {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
-    let mut view = app.ai.public_view();
+    let mut view = app.zalo.ai.public_view();
     let needs_ai_pin = (app.config.personal_mode || app.ingress_prefix.is_some())
         && app.config.pin.is_none()
-        && !app.ai.has_ai_pin();
+        && !app.zalo.ai.has_ai_pin();
     view["needs_ai_pin"] = json!(needs_ai_pin);
-    Json(view).into_response()
+    ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response()
 }
 
 pub(super) async fn get_source(
@@ -95,8 +95,8 @@ pub(super) async fn get_source(
     if !authenticated(&app, &headers) {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
-    match app.ai.public_source_view(&id) {
-        Ok(v) => Json(v).into_response(),
+    match app.zalo.ai.public_source_view(&id) {
+        Ok(v) => ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
         Err(code @ "khong_tim_thay") => error(StatusCode::NOT_FOUND, code),
         Err(code) => error(StatusCode::BAD_REQUEST, code),
     }
@@ -114,13 +114,10 @@ pub(super) async fn create_source(
         Ok(v) => v,
         Err(e) => return e,
     };
-    if body.get("account").is_some() {
-        return error(StatusCode::BAD_REQUEST, "account_khong_khop");
-    }
     if let Err(e) = verify_confirm(&app, peer.ip(), body.get("confirm")).await {
         return e;
     }
-    let ai = app.ai.clone();
+    let ai = app.zalo.ai.clone();
     match tokio::task::spawn_blocking(move || ai.create_source(&body)).await {
         Ok(Ok(view)) => (StatusCode::CREATED, Json(view)).into_response(),
         Ok(Err(code @ "ai_id_da_ton_tai")) => error(StatusCode::CONFLICT, code),
@@ -142,16 +139,13 @@ pub(super) async fn put_source(
         Ok(v) => v,
         Err(e) => return e,
     };
-    if body.get("account").is_some() {
-        return error(StatusCode::BAD_REQUEST, "account_khong_khop");
-    }
     if !valid_source_id(&id) {
         return error(StatusCode::BAD_REQUEST, "ai_id_khong_hop_le");
     }
     if let Err(e) = verify_confirm(&app, peer.ip(), body.get("confirm")).await {
         return e;
     }
-    let ai = app.ai.clone();
+    let ai = app.zalo.ai.clone();
     let id_clone = id.clone();
     match tokio::task::spawn_blocking(move || ai.upsert_source(&id_clone, &body)).await {
         Ok(Ok(view)) => Json(view).into_response(),
@@ -173,16 +167,13 @@ pub(super) async fn delete_source(
         Ok(v) => v,
         Err(e) => return e,
     };
-    if body.get("account").is_some() {
-        return error(StatusCode::BAD_REQUEST, "account_khong_khop");
-    }
     if !valid_source_id(&id) {
         return error(StatusCode::BAD_REQUEST, "ai_id_khong_hop_le");
     }
     if let Err(e) = verify_confirm(&app, peer.ip(), body.get("confirm")).await {
         return e;
     }
-    let ai = app.ai.clone();
+    let ai = app.zalo.ai.clone();
     let id_clone = id.clone();
     match tokio::task::spawn_blocking(move || ai.delete_source(&id_clone)).await {
         Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
@@ -217,7 +208,7 @@ pub(super) async fn set_default(
         return error(StatusCode::BAD_REQUEST, "ai_id_khong_hop_le");
     };
     let id_owned = id.to_owned();
-    let ai = app.ai.clone();
+    let ai = app.zalo.ai.clone();
     match tokio::task::spawn_blocking(move || ai.set_default(&id_owned)).await {
         Ok(Ok(())) => Json(json!({"ok": true, "default": id})).into_response(),
         Ok(Err(code @ "khong_tim_thay")) => error(StatusCode::NOT_FOUND, code),
@@ -239,7 +230,7 @@ pub(super) async fn set_pin(
         Err(e) => return e,
     };
     let no_app_password = app.config.personal_mode || app.ingress_prefix.is_some();
-    let needs_confirm = !no_app_password || app.config.pin.is_some() || app.ai.has_ai_pin();
+    let needs_confirm = !no_app_password || app.config.pin.is_some() || app.zalo.ai.has_ai_pin();
     if needs_confirm
         && let Err(e) = verify_confirm(&app, peer.ip(), body.get("confirm")).await
     {
@@ -248,7 +239,7 @@ pub(super) async fn set_pin(
     let Some(pin) = body.get("pin").and_then(Value::as_str).map(str::to_owned) else {
         return error(StatusCode::BAD_REQUEST, "pin_khong_hop_le");
     };
-    let ai = app.ai.clone();
+    let ai = app.zalo.ai.clone();
     match tokio::task::spawn_blocking(move || ai.set_ai_pin(&pin)).await {
         Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
         Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
@@ -280,7 +271,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
     let is_draft = source_id.is_none() || has_draft_fields;
 
     let saved = if let Some(sid) = source_id {
-        match app.ai.get_source_snapshot(sid) {
+        match app.zalo.ai.get_source_snapshot(sid) {
             Some(snap) => Some(snap),
             None if !has_draft_fields => return Err(error(StatusCode::NOT_FOUND, "khong_tim_thay")),
             None => None,
@@ -362,7 +353,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
 
     if kind == SourceKind::Ha
         && !ha::is_supervisor_url(&base_url)
-        && app.ai.is_addon()
+        && app.zalo.ai.is_addon()
     {
         return Err(error(StatusCode::BAD_REQUEST, "ai_dich_bi_chan"));
     }
@@ -479,7 +470,7 @@ async fn persist_saved_resolved_base_url(
     else {
         return false;
     };
-    let ai = app.ai.clone();
+    let ai = app.zalo.ai.clone();
     let sid = sid.clone();
     let expected_base_url = target.base_url.clone();
     let resolved = resolved_base_url.to_owned();
@@ -502,7 +493,7 @@ pub(super) async fn list_models(
         Ok(v) => v,
         Err(e) => return e,
     };
-    if !app.ai.check_probe_limit(peer.ip()) {
+    if !app.zalo.ai.check_probe_limit(peer.ip()) {
         return error(StatusCode::TOO_MANY_REQUESTS, "qua_gioi_han");
     }
     let (target, is_draft) = match resolve_probe_target(&app, &body) {
@@ -520,7 +511,7 @@ pub(super) async fn list_models(
     match openai::list_models(
         &target.base_url,
         target.api_key.as_deref(),
-        app.ai.ralo_port(),
+        app.zalo.ai.ralo_port(),
         target.timeout_s,
     )
     .await
@@ -569,7 +560,7 @@ pub(super) async fn test_source(
         Ok(v) => v,
         Err(e) => return e,
     };
-    if !app.ai.check_probe_limit(peer.ip()) {
+    if !app.zalo.ai.check_probe_limit(peer.ip()) {
         return error(StatusCode::TOO_MANY_REQUESTS, "qua_gioi_han");
     }
     let (target, is_draft) = match resolve_probe_target(&app, &body) {
@@ -582,7 +573,7 @@ pub(super) async fn test_source(
         return e;
     }
 
-    let ralo_port = app.ai.ralo_port();
+    let ralo_port = app.zalo.ai.ralo_port();
     match target.kind {
         SourceKind::Openai => {
             let models_res = match openai::list_models(
@@ -688,7 +679,7 @@ pub(super) async fn test_source(
                     if err.action_done
                         && let Some(ref sid) = target.saved_source_id
                     {
-                        let ai = app.ai.clone();
+                        let ai = app.zalo.ai.clone();
                         let sid = sid.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             ai.disable_source_for_action_done(&sid);
@@ -751,7 +742,7 @@ pub(super) async fn suggest(State(app): State<Arc<App>>, request: Request) -> Re
 
     let _permit = match tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        app.ai.suggest_slots.clone().acquire_owned(),
+        app.zalo.ai.suggest_slots.clone().acquire_owned(),
     )
     .await
     {
@@ -759,7 +750,7 @@ pub(super) async fn suggest(State(app): State<Arc<App>>, request: Request) -> Re
         _ => return error(StatusCode::TOO_MANY_REQUESTS, "qua_gioi_han"),
     };
 
-    let (src, secret) = match app.ai.resolve_default_source(source_id) {
+    let (src, secret) = match app.zalo.ai.resolve_default_source(source_id) {
         Ok(pair) => pair,
         Err(code @ "khong_tim_thay") => return error(StatusCode::NOT_FOUND, code),
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
@@ -836,7 +827,7 @@ pub(super) async fn suggest(State(app): State<Arc<App>>, request: Request) -> Re
     }
 
     let (system, user) = build_suggest_prompts(&items, instruction, action, target_lang, target_text);
-    let ralo_port = app.ai.ralo_port();
+    let ralo_port = app.zalo.ai.ralo_port();
     let res = match src.kind {
         SourceKind::Openai => {
             openai::chat(
@@ -876,7 +867,7 @@ pub(super) async fn suggest(State(app): State<Arc<App>>, request: Request) -> Re
         .into_response(),
         Err(err) => {
             if err.action_done {
-                let ai = app.ai.clone();
+                let ai = app.zalo.ai.clone();
                 let sid = src.id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     ai.disable_source_for_action_done(&sid);

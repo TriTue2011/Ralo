@@ -1628,10 +1628,10 @@
       await activateSubTab("autoreply");
     }
 
-    return h("div", { id: "set-ai", class: "ai-settings" },
+    return h("div", { id: "set-ai", class: "ai-settings", "data-account": (ctx && ctx.S && ctx.S.uid) ? String(ctx.S.uid) : "" },
       h("div", { class: "ai-settings-hdr" },
         h("h2", {}, "AI & API Keys"),
-        h("p", { class: "inote" }, "Cấu hình khoá kết nối Gemini, OpenAI, Máy chủ riêng, Ollama, Home Assistant và thêm các nguồn OpenAI tương thích tuỳ biến.")),
+        h("p", { class: "inote" }, "Mỗi tài khoản lưu riêng nguồn AI, khoá kết nối (Gemini, OpenAI, Máy chủ riêng, Ollama, Home Assistant, nguồn tuỳ biến) và cấu hình tự trả lời.")),
       subTabBar,
       autoReplyPanel,
       sourcesPanel);

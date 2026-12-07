@@ -58,7 +58,7 @@ const POST_ZALO_STUBS: &[&str] = &[
 
 struct App { config: Arc<Config>, auth: Arc<Mutex<Auth>>, zalo: Arc<AccountRuntime>,devices:Arc<crate::calls::devices::Devices>,
     accounts:Arc<Mutex<AccountRegistry>>,qr:Arc<account_qr::AccountQr>, privacy:Arc<Mutex<privacy::Gate>>,proxy:Arc<crate::proxy::ProxyStore>,
-    ai:Arc<crate::ai::AiStore>, ingress_prefix: Option<String> }
+    ingress_prefix: Option<String> }
 
 #[derive(Clone)]
 pub(super) struct IngressPrefix(pub(super) Option<String>);
@@ -69,7 +69,7 @@ impl App {
         Arc::new(Self {
             config: self.config.clone(), auth: self.auth.clone(), zalo: self.zalo.clone(), devices: self.devices.clone(),
             accounts: self.accounts.clone(), qr: self.qr.clone(), privacy: self.privacy.clone(), proxy: self.proxy.clone(),
-            ai: self.ai.clone(), ingress_prefix: prefix,
+            ingress_prefix: prefix,
         })
     }
 }
@@ -89,14 +89,13 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let auth = Arc::new(Mutex::new(Auth::load(&config)));
     let media_slot=Arc::new(tokio::sync::Semaphore::new(1));
     let events = Arc::new(crate::events::EventHub::default());
-    let ai=Arc::new(crate::ai::AiStore::new(&config.data_dir, config.port, config.ingress));
-    let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone(),ai.clone()));
+    let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
     let metadata=crate::accounts::Accounts::open(&config.data_dir,crate::zalo::session::SessionStore::new(&config.data_dir).load().as_ref());
     if !metadata.root_uid().is_empty() && zalo.uid().is_none() {
         zalo.mobile.set_account_uid_hint(Some(metadata.root_uid().to_owned()));
     }
     let additional=metadata.additional().into_iter().map(|(uid,dir)| {
-        let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone(),ai.clone()));
+        let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
         runtime.hooks.inherit_if_empty(&zalo.hooks.config());
         (uid,runtime)
     }).collect();
@@ -110,7 +109,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let qr=Arc::new(account_qr::AccountQr::new(endpoints));
     let proxy=Arc::new(crate::proxy::ProxyStore::new(&config.data_dir));
     let privacy=Arc::new(Mutex::new(privacy::Gate::default()));
-    let app = Arc::new(App { config:Arc::new(config), auth, zalo,devices,accounts,qr,privacy,proxy, ai, ingress_prefix: None });
+    let app = Arc::new(App { config:Arc::new(config), auth, zalo,devices,accounts,qr,privacy,proxy, ingress_prefix: None });
     let mut routes = webui::routes()
         .route("/api/app/status", get(app_status))
         .route("/api/app/login", post(login))

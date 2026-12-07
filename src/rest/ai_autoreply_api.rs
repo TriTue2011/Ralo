@@ -52,7 +52,7 @@ pub(super) async fn put_config(
     };
 
     let svc = app.zalo.autoreply.clone();
-    let ai = app.ai.clone();
+    let ai = app.zalo.ai.clone();
     match tokio::task::spawn_blocking(move || svc.save_config(&ai, next)).await {
         Ok(Ok(saved)) => Json(json!({ "ok": true, "config": saved })).into_response(),
         Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
@@ -120,7 +120,7 @@ pub(super) async fn test_autoreply(
         .get("call_ai")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if call_ai && !app.ai.check_probe_limit(peer.ip()) {
+    if call_ai && !app.zalo.ai.check_probe_limit(peer.ip()) {
         return error(StatusCode::TOO_MANY_REQUESTS, "qua_gioi_han");
     }
 
@@ -223,7 +223,7 @@ pub(super) async fn test_autoreply(
     let res = app
         .zalo
         .autoreply
-        .dry_run(&app.ai, &incoming, call_ai)
+        .dry_run(&app.zalo.ai, &incoming, call_ai)
         .await;
     if res.error == Some("ai_dich_bi_chan") {
         return error(StatusCode::BAD_REQUEST, "ai_dich_bi_chan");
@@ -294,7 +294,7 @@ pub(super) async fn test_mcp_server(
     if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
         return e;
     }
-    if !app.ai.check_probe_limit(peer.ip()) {
+    if !app.zalo.ai.check_probe_limit(peer.ip()) {
         return error(StatusCode::TOO_MANY_REQUESTS, "qua_gioi_han");
     }
 
@@ -328,7 +328,7 @@ pub(super) async fn test_mcp_server(
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
 
-    let ralo_port = app.ai.ralo_port();
+    let ralo_port = app.zalo.ai.ralo_port();
     if let Err(code) = crate::net_guard::validate_mcp_url(url.trim(), ralo_port, allow_private) {
         return error(StatusCode::BAD_REQUEST, code);
     }
@@ -496,7 +496,7 @@ pub(super) async fn create_category(
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
 
-    let ralo_port = app.ai.ralo_port();
+    let ralo_port = app.zalo.ai.ralo_port();
     let svc = app.zalo.autoreply.clone();
     match tokio::task::spawn_blocking(move || {
         let kb = svc.kb();
@@ -546,7 +546,7 @@ pub(super) async fn update_category(
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
 
-    let ralo_port = app.ai.ralo_port();
+    let ralo_port = app.zalo.ai.ralo_port();
     let svc = app.zalo.autoreply.clone();
     let id_clone = id.clone();
     match tokio::task::spawn_blocking(move || {

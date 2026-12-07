@@ -167,7 +167,6 @@ async fn fresh_install_qr_attach_updates_mobile_sse_routing_uid() {
         None,
         std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         events.clone(),
-        std::sync::Arc::new(crate::ai::AiStore::new(&root.0, config.port, config.ingress)),
     );
 
     let sub = events.subscribe(Some("111111".into())).unwrap();
