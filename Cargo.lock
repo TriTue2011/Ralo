@@ -4188,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-rs"
-version = "0.2.42"
+version = "0.2.43"
 dependencies = [
  "aes",
  "aes-gcm",
