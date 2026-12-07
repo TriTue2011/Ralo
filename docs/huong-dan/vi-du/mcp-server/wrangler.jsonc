@@ -1,0 +1,10 @@
+{
+  // Cấu hình Cloudflare Workers. Deploy: `npx wrangler deploy`
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ralo-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "observability": { "enabled": true }
+  // Tuỳ chọn khoá bảo vệ: chạy `npx wrangler secret put MCP_TOKEN` rồi Ralo gửi header
+  //   Authorization: Bearer <token>. Không đặt = MCP công khai (ai có URL đều gọi được).
+}

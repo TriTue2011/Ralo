@@ -1,0 +1,16 @@
+{
+  "name": "ralo-mcp-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MCP server cho Ralo (thời tiết/âm lịch/ngày giờ/đọc web/tin tức) chạy trên Cloudflare Workers, miễn phí.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "wrangler": "^3.90.0",
+    "@cloudflare/workers-types": "^4.20241127.0"
+  }
+}
