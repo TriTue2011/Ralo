@@ -1,0 +1,15 @@
+{
+  "name": "cloudflare-ai-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI proxy over Cloudflare Workers AI (chat + tools + image), OpenAI-compatible.",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "wrangler": "^4.40.0",
+    "@cloudflare/workers-types": "^4.20241127.0"
+  }
+}
