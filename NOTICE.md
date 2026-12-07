@@ -15,6 +15,34 @@ Phần giao thức đăng nhập QR Zalo Web (`id.zalo.me`) trong `src/zalo/qr_l
 bản quyền (c) 2024 - 2025 RFS-ADRENO, truong9c2208, JustKemForFun, giấy phép **MIT**.
 Mã được viết lại độc lập bằng Rust và không sao chép nguyên văn tệp JS vào kho.
 
+Phần giao thức đăng nhập kiểu điện thoại iOS và **Tường nhà (Nhật ký)** trong `src/mobile/` được tham khảo thiết kế giao thức từ dự án **ZolaKit** (ZolaKit-Swift, `hailinhmacduc/zolakit`), bản quyền `Copyright (c) 2026 hailinhmacduc`, giấy phép **MIT**. Mã trong kho này được viết lại độc lập bằng Rust và không sao chép nguyên văn mã nguồn Swift của ZolaKit.
+
+Toàn văn giấy phép MIT của ZolaKit:
+
+```text
+MIT License
+
+Copyright (c) 2026 hailinhmacduc
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## FFmpeg (LGPL-2.1, đóng gói trong bản phát hành macOS)
 Bản phát hành macOS (`Ralo.app`) đi kèm nhị phân universal (`arm64` + `x86_64`) của **FFmpeg 7.1.1** tại `Ralo.app/Contents/MacOS/ffmpeg`, kèm `ffprobe` (cùng bản dựng, cùng giấy phép) tại `Ralo.app/Contents/MacOS/ffprobe` để đo kích thước/thời lượng video gửi đi.
 

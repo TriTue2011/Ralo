@@ -35,6 +35,10 @@ mod ai_autoreply_api;
 mod export_api;
 mod backup_api;
 mod notifications_api;
+mod mobile_api;
+mod timeline_api;
+#[cfg(test)]
+mod mobile_timeline_tests;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -88,6 +92,9 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let ai=Arc::new(crate::ai::AiStore::new(&config.data_dir, config.port, config.ingress));
     let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone(),ai.clone()));
     let metadata=crate::accounts::Accounts::open(&config.data_dir,crate::zalo::session::SessionStore::new(&config.data_dir).load().as_ref());
+    if !metadata.root_uid().is_empty() && zalo.uid().is_none() {
+        zalo.mobile.set_account_uid_hint(Some(metadata.root_uid().to_owned()));
+    }
     let additional=metadata.additional().into_iter().map(|(uid,dir)| {
         let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone(),ai.clone()));
         runtime.hooks.inherit_if_empty(&zalo.hooks.config());
@@ -97,6 +104,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let runtimes: Vec<_> = accounts.lock().unwrap().runtimes().cloned().collect();
     for runtime in runtimes {
         runtime.start_receiving(Arc::downgrade(&accounts));
+        runtime.mobile.start_background();
     }
     let devices=zalo.devices.clone();
     let qr=Arc::new(account_qr::AccountQr::new(endpoints));
@@ -175,6 +183,23 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/file/redownload", post(file_inbox::redownload))
         .route("/api/feed", get(feed::get_feed))
         .route("/api/feed/image", get(feed::image))
+        .route("/api/mobile/status", get(mobile_api::status))
+        .route("/api/mobile/login", post(mobile_api::login))
+        .route("/api/mobile/otp/request", post(mobile_api::otp_request))
+        .route("/api/mobile/otp/verify", post(mobile_api::otp_verify))
+        .route("/api/mobile/logout", post(mobile_api::logout))
+        .route("/api/mobile/trace", get(mobile_api::trace))
+        .route("/api/timeline/feed", get(timeline_api::feed))
+        .route("/api/timeline/post", post(timeline_api::create_post))
+        .route("/api/timeline/post_photo", post(timeline_api::create_photo_post))
+        .route("/api/timeline/post/{fid}", get(timeline_api::post_detail).delete(timeline_api::delete_post))
+        .route("/api/timeline/post/{fid}/comments", get(timeline_api::comments))
+        .route("/api/timeline/post/{fid}/reactions", get(timeline_api::reactions))
+        .route("/api/timeline/post/{fid}/react", post(timeline_api::react))
+        .route("/api/timeline/post/{fid}/comment", post(timeline_api::post_comment))
+        .route("/api/timeline/post/{fid}/delete", post(timeline_api::delete_post))
+        .route("/api/timeline/notifications", get(timeline_api::notifications))
+        .route("/api/timeline/image", get(timeline_api::image))
         .route("/api/group/{id}/polls", get(group_polls::polls))
         .route("/api/group/{id}/poll_non_voters",
             get(group_polls::non_voters).post(group_polls::non_voters))
