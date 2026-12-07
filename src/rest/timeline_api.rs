@@ -856,8 +856,8 @@ async fn transcode_jxl_via_ffmpeg_bin(
             "-frames:v",
             "1",
             "-f",
-            "image2",
-            "-vcodec",
+            "image2pipe",
+            "-c:v",
             "mjpeg",
             "pipe:1",
         ])
@@ -994,8 +994,23 @@ impl JxlDecoderEnv {
             && self.sips_bin.as_deref().is_some_and(std::path::Path::is_file)
     }
 
-    fn has_capable_decoder(&self) -> bool {
+    /// Host reports at least one JXL decoder binary (macOS 14+ `sips` or
+    /// `ffmpeg` listing `libjxl` in `-decoders`). Listing a decoder does not
+    /// guarantee runtime transcoding of every JXL bitstream succeeds.
+    fn has_listed_decoder(&self) -> bool {
         self.sips_jxl_supported() || self.ffmpeg_has_libjxl
+    }
+
+    /// Runtime probe proving the listed decoder actually transcodes a reference
+    /// JXL sample into valid JPEG bytes.
+    #[cfg(test)]
+    async fn can_decode_jxl_sample(&self, sample_jxl: &[u8]) -> bool {
+        if !self.has_listed_decoder() {
+            return false;
+        }
+        transcode_jxl_to_jpeg_with_env(self, sample_jxl)
+            .await
+            .is_ok_and(|jpg| sniff_image_mime(&jpg) == Some("image/jpeg"))
     }
 }
 
@@ -1012,7 +1027,7 @@ async fn transcode_jxl_to_jpeg_with_env(
     if jxl_bytes.is_empty() {
         return Err(JxlTranscodeError::DecodeFailed);
     }
-    if !env.has_capable_decoder() {
+    if !env.has_listed_decoder() {
         return Err(JxlTranscodeError::DecoderUnavailable {
             macos_major: env.macos_major,
         });
@@ -1536,7 +1551,7 @@ mod tests {
         let url_only = reqwest::Url::parse(&format!("http://{addr}/only_jxl.jxl")).unwrap();
         let url_valid = reqwest::Url::parse(&format!("http://{addr}/only_valid_jxl.jxl")).unwrap();
 
-        if env.has_capable_decoder() {
+        if env.has_listed_decoder() {
             // 4. Raw JXL with no valid fallback and un-transcodable bytes must fail with 415, never return image/jxl
             let err = fetch_browser_compatible_image(&client, url_only)
                 .await
@@ -1545,12 +1560,24 @@ mod tests {
             assert_eq!(err.error, "khong_ho_tro_anh_jxl");
             assert_eq!(err.code, Some("jxl_decode_failed"));
 
-            // 5. Valid JXL with no fallback decodes to JPEG when capable decoder is available
-            let (mime_valid, jpg) = fetch_browser_compatible_image(&client, url_valid)
-                .await
-                .unwrap();
-            assert_eq!(mime_valid, "image/jpeg");
-            assert_eq!(sniff_image_mime(&jpg), Some("image/jpeg"));
+            // 5. Only assert JPEG transcode success when the host decoder is proven to
+            //    decode the reference sample at runtime; if the decoder is merely listed
+            //    (e.g. ffmpeg advertises libjxl but cannot decode this fixture), 415
+            //    `jxl_decode_failed` is the expected safe outcome (never raw image/jxl).
+            if env.can_decode_jxl_sample(&valid_jxl_bytes).await {
+                let (mime_valid, jpg) = fetch_browser_compatible_image(&client, url_valid)
+                    .await
+                    .unwrap();
+                assert_eq!(mime_valid, "image/jpeg");
+                assert_eq!(sniff_image_mime(&jpg), Some("image/jpeg"));
+            } else {
+                let err = fetch_browser_compatible_image(&client, url_valid)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+                assert_eq!(err.error, "khong_ho_tro_anh_jxl");
+                assert_eq!(err.code, Some("jxl_decode_failed"));
+            }
         } else {
             let expected_code = if env.macos_major.is_some_and(|v| v < 14) {
                 Some("jxl_requires_macos_14")
@@ -1771,6 +1798,9 @@ mod tests {
             ),
         );
 
+        let ffmpeg_fail = dir.join("ffmpeg_fail.sh");
+        write_exec(&ffmpeg_fail, "#!/bin/sh\ncat >/dev/null\nexit 1\n");
+
         // Case 1: macOS 12 never invokes sips even if sips_bin is present
         let env12 = JxlDecoderEnv {
             macos_major: Some(12),
@@ -1778,6 +1808,8 @@ mod tests {
             ffmpeg_bin: std::ffi::OsString::from("ffmpeg"),
             ffmpeg_has_libjxl: false,
         };
+        assert!(!env12.has_listed_decoder());
+        assert!(!env12.can_decode_jxl_sample(&valid_jxl).await);
         let res12 = transcode_jxl_to_jpeg_with_env(&env12, &valid_jxl).await;
         assert_eq!(
             res12,
@@ -1794,6 +1826,8 @@ mod tests {
             ffmpeg_bin: ffmpeg_ok.into_os_string(),
             ffmpeg_has_libjxl: true,
         };
+        assert!(env13_ffmpeg.has_listed_decoder());
+        assert!(env13_ffmpeg.can_decode_jxl_sample(&valid_jxl).await);
         let res13 = transcode_jxl_to_jpeg_with_env(&env13_ffmpeg, &valid_jxl).await;
         assert_eq!(res13.as_deref(), Ok(expected_jpg.as_slice()));
         assert!(!marker.exists(), "sips must not be invoked on macOS 13");
@@ -1821,19 +1855,34 @@ mod tests {
         assert_eq!(res_fail, Err(JxlTranscodeError::DecodeFailed));
 
         let corrupt_clone = corrupt_jxl.clone();
-        let app = Router::new().route(
-            "/corrupt.jxl",
-            get(move || {
-                let body = corrupt_clone.clone();
-                async move {
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "image/jxl")],
-                        Bytes::from(body),
-                    )
-                }
-            }),
-        );
+        let valid_clone = valid_jxl.clone();
+        let app = Router::new()
+            .route(
+                "/corrupt.jxl",
+                get(move || {
+                    let body = corrupt_clone.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/jxl")],
+                            Bytes::from(body),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/valid.jxl",
+                get(move || {
+                    let body = valid_clone.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/jxl")],
+                            Bytes::from(body),
+                        )
+                    }
+                }),
+            );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_task = tokio::spawn(async move {
@@ -1863,6 +1912,39 @@ mod tests {
         let json_fail: Value = serde_json::from_slice(&body_fail).unwrap();
         assert_eq!(json_fail["error"], "khong_ho_tro_anh_jxl");
         assert_eq!(json_fail["code"], "jxl_decode_failed");
+
+        // Case 5: Listed decoder whose runtime decode fails returns 415 jxl_decode_failed,
+        // while a proven decoder transcodes /valid.jxl to image/jpeg
+        let env_ffmpeg_fail = JxlDecoderEnv {
+            macos_major: None,
+            sips_bin: None,
+            ffmpeg_bin: ffmpeg_fail.into_os_string(),
+            ffmpeg_has_libjxl: true,
+        };
+        assert!(env_ffmpeg_fail.has_listed_decoder());
+        assert!(!env_ffmpeg_fail.can_decode_jxl_sample(&valid_jxl).await);
+
+        let valid_url = reqwest::Url::parse(&format!("http://{addr}/valid.jxl")).unwrap();
+        let (ok_mime, ok_bytes) = fetch_browser_compatible_image_with_env(
+            &client,
+            valid_url.clone(),
+            Some(&env13_ffmpeg),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_mime, "image/jpeg");
+        assert_eq!(ok_bytes, expected_jpg);
+
+        let err_listed_only = fetch_browser_compatible_image_with_env(
+            &client,
+            valid_url,
+            Some(&env_ffmpeg_fail),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_listed_only.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(err_listed_only.error, "khong_ho_tro_anh_jxl");
+        assert_eq!(err_listed_only.code, Some("jxl_decode_failed"));
 
         srv_task.abort();
     }
