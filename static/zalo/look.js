@@ -152,7 +152,7 @@
     amoled: { surface: "#000000", text: "#e8e8e8", bubbleIn: "#101010", soft: 20, rail: 22, ha: 18, hb: 30, bub: 26, mout: 36, fgMode: "white", fgPct: 66, pillBg: "mix16", pillInk: "mix82" },
     rose: { surface: "#ffffff", text: "#3a1f27", bubbleIn: "#ffffff", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
     ocean: { surface: "#ffffff", text: "#12313a", bubbleIn: "#ffffff", soft: 14, rail: 82, ha: 80, hb: 94, bub: 16, mout: 58, fgMode: "accent", fgPct: 100, pillBg: "#ffffff", pillInk: "mix88" },
-    workspace: { surface: "#0f121d", text: "#f1f5f9", bubbleIn: "#161a29", soft: 22, rail: 28, railBase: "#0f121d", ha: 44, hb: 60, bub: 28, mout: 36, fgMode: "white", fgPct: 62, pillBg: "mix16", pillInk: "mix82" }
+    workspace: { surface: "#1e293b", text: "#f1f5f9", bubbleIn: "#1e293b", soft: 22, rail: 28, railBase: "#0f172a", ha: 44, hb: 60, bub: 28, mout: 36, fgMode: "white", fgPct: 62, pillBg: "mix16", pillInk: "mix82" }
   };
   function effectiveTheme(theme) {
     if (theme === "auto") {
