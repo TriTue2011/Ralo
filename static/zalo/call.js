@@ -50,7 +50,49 @@
     if (!account || typeof url !== "string" || !url.startsWith("/") || url.startsWith("//") || /[?&]account=/.test(url)) return url;
     return url + (url.includes("?") ? "&" : "?") + "account=" + encodeURIComponent(account);
   };
-  const S = { account, call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, ffmpegMissing: false, busy: "", gain: { mic: 100, speaker: 100 } }, vup: { id: "", data: null, busy: false, notedKey: "" }, vid: null, closing: false, closeT: null };
+  const S = { account, call: null, friends: [], groups: [], contactsLoaded: false, cm: { mic: false, speaker: false, video: false, ffmpegMissing: false, busy: "", gain: { mic: 100, speaker: 100 } }, vup: { id: "", data: null, busy: false, notedKey: "" }, vid: null, closing: false, closeT: null, docked: false };
+  const CALLWIN_CMD_KEY = "zalo-callwin-cmd", CALLWIN_CLOSED_KEY = "zalo-callwin-closed", CALLWIN_BC_NAME = "ralo-callwin";
+  let callWinBc = null;
+  if (typeof BroadcastChannel === "function") {
+    try { callWinBc = new BroadcastChannel(CALLWIN_BC_NAME); } catch (e) { callWinBc = null; }
+  }
+  function callWinOrigin() {
+    return typeof location !== "undefined" && location && typeof location.origin === "string" && location.origin && location.origin !== "null"
+      ? location.origin
+      : "";
+  }
+  function acctMatches(msgAcct) {
+    const target = String(msgAcct || "").trim();
+    return !target || !account || target === account;
+  }
+  let notifiedClosed = false;
+  function notifyClosed() {
+    if (notifiedClosed) return;
+    notifiedClosed = true;
+    const payload = { type: "ralo_callwin_closed", account, ts: Date.now() };
+    const origin = callWinOrigin();
+    try {
+      if (origin && typeof window !== "undefined" && window.opener && !window.opener.closed && typeof window.opener.postMessage === "function") {
+        window.opener.postMessage(payload, origin);
+      }
+    } catch (e) { /* ignore */ }
+    try { localStorage.setItem(CALLWIN_CLOSED_KEY, JSON.stringify(payload)); } catch (e) { /* riêng tư */ }
+    try { if (callWinBc) callWinBc.postMessage(payload); } catch (e) { /* ignore */ }
+  }
+  function handleDockClose(msg) {
+    if (!msg || typeof msg !== "object") return false;
+    if (msg.cmd !== "close" && msg.type !== "ralo_callwin_close") return false;
+    if (!acctMatches(msg.account)) return false;
+    if (msg.call_id && S.call && String(msg.call_id) !== String(S.call.call_id)) return false;
+    S.docked = true;
+    clearTimeout(S.cm.pollT); S.cm.pollT = 0;
+    clearTimeout(S.cm.waitT); S.cm.waitT = 0;
+    clearTimeout(S.closeT); S.closeT = null;
+    stopVideo();
+    if ($("cw-st")) $("cw-st").textContent = "Đã đưa cuộc gọi về cửa sổ chính";
+    try { window.close(); } catch (e) { /* ignore */ }
+    return true;
+  }
   const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
   const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
   function isVideoFfmpegMissing(a) {
@@ -419,6 +461,7 @@
     if (incoming && a.answer_wait > 0 && !S.cm.waitT) S.cm.waitT = setTimeout(() => { S.cm.waitT = 0; loadCalls(); }, Math.max(300, Math.min(1500, a.answer_wait * 1000 + 100)));
   }
   function render() {
+    if (S.docked) return;
     const a = S.call, cw = $("cw");
     if (!a) {
       clearTimeout(S.cm.pollT); S.cm.pollT = 0; clearTimeout(S.cm.waitT); S.cm.waitT = 0;
@@ -448,6 +491,7 @@
     renderPanel();
   }
   async function loadCalls() {
+    if (S.docked) return;
     try {
       const d = await api("/api/calls", "GET");
       if (d.error) return;
@@ -460,6 +504,26 @@
   setInterval(() => { tickVideoUpgrade(); const a = S.call; if (a) { const since = (a.answered_at || a.started_at); $("cw-tm").textContent = (a.status === "answered" || a.answered_at) ? fmtDur(Date.now() / 1000 - since) : ""; } }, 1000);
   setInterval(noOverlap(loadCalls), 1500);
   setInterval(noOverlap(() => { const a = S.call; if (a && (a.status === "answered" || a.answered_at)) return refreshMedia(); }), 3000);
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("message", (e) => {
+      if (!e || !e.data || typeof e.data !== "object") return;
+      const origin = callWinOrigin();
+      if (origin && e.origin && e.origin !== origin) return;
+      handleDockClose(e.data);
+    });
+    window.addEventListener("storage", (e) => {
+      if (!e || e.key !== CALLWIN_CMD_KEY || !e.newValue) return;
+      try { handleDockClose(JSON.parse(e.newValue)); } catch (err) { /* ignore */ }
+    });
+    window.addEventListener("pagehide", notifyClosed);
+    window.addEventListener("beforeunload", notifyClosed);
+    window.addEventListener("unload", notifyClosed);
+  }
+  if (callWinBc && typeof callWinBc.addEventListener === "function") {
+    callWinBc.addEventListener("message", (e) => {
+      if (e && e.data) handleDockClose(e.data);
+    });
+  }
   loadContacts(); loadCalls();
-  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, withAcct, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, requestVideoUpgrade, respondVideoUpgrade, renderVideoUpgrade, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
+  if (typeof window.__CALL_TEST_HOOK__ === "function") window.__CALL_TEST_HOOK__({ S, withAcct, render, loadCalls, loadContacts, peerName, toggleMedia, changeGain, endCall, answerCall, rejectCall, startVideo, applyCm, isVideoFfmpegMissing, requestVideoUpgrade, respondVideoUpgrade, renderVideoUpgrade, handleDockClose, MEDIA_ERR, FFMPEG_MISSING_MSG });   // chỉ để kiểm thử giao diện (jsdom)
 })();
