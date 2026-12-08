@@ -3186,6 +3186,108 @@ kbd.sc-kbd { display: inline-block; padding: 0.125rem 0.4375rem; border: 1px sol
   justify-content: space-between;
   gap: 0.5rem;
 }
+.ai-ar-specific-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4375rem;
+  min-width: 0;
+}
+.ai-ar-specific-name {
+  font-weight: 600;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.ai-ar-specific-id {
+  font-size: 0.75rem;
+}
+.ai-ar-specific-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+.ai-ar-picker {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  padding: 0.625rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.ai-ar-picker[hidden] {
+  display: none;
+}
+.ai-ar-picker-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.ai-ar-picker-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+.ai-ar-picker-search {
+  width: 100%;
+  min-width: 0;
+}
+.ai-ar-picker-body {
+  max-height: 14rem;
+  overflow-y: auto;
+}
+.ai-ar-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.ai-ar-picker-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  text-align: left;
+  padding: 0.4375rem 0.5625rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+}
+.ai-ar-picker-item:hover:not(:disabled) {
+  background: var(--hover);
+}
+.ai-ar-picker-item:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.ai-ar-picker-item-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4375rem;
+  min-width: 0;
+}
+.ai-ar-picker-name {
+  font-weight: 500;
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.ai-ar-picker-id {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.ai-ar-picker-err {
+  margin: 0;
+}
+.ai-ar-picker-status,
+.ai-ar-picker-empty {
+  margin: 0.25rem 0;
+}
 
 .ai-kb-form {
   padding-bottom: 0.75rem;

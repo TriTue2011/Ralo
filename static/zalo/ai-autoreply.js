@@ -170,9 +170,11 @@
   function normalizeSpecificRule(raw) {
     const base = normalizeRule(raw);
     const r = (raw && typeof raw === "object") ? raw : {};
+    const label = String(r.label || r.ten || r.name || "").trim();
     return {
       id: String(r.id || "").trim(),
-      ten: String(r.ten || r.name || r.label || "").trim(),
+      label: label,
+      ten: label,
       bat: base.bat,
       ai_source_id: base.ai_source_id,
       che_do: base.che_do,
@@ -180,6 +182,153 @@
       dung_cong_cu: base.dung_cong_cu,
       mcp_server_ids: base.mcp_server_ids,
     };
+  }
+
+  function serializeSpecificRuleForPut(raw) {
+    const norm = normalizeSpecificRule(raw);
+    return {
+      id: norm.id,
+      label: norm.label,
+      bat: norm.bat,
+      ai_source_id: norm.ai_source_id,
+      che_do: norm.che_do,
+      data_scope: norm.data_scope,
+      dung_cong_cu: norm.dung_cong_cu,
+      mcp_server_ids: norm.mcp_server_ids,
+    };
+  }
+
+  function buildScopedPath(ctx, path) {
+    if (typeof path !== "string" || path.indexOf("/") !== 0) return path;
+    const uid = (ctx && ctx.S && ctx.S.uid) ? String(ctx.S.uid).trim() : "";
+    if (!uid || /[?&]account=/.test(path)) return path;
+    return path + (path.indexOf("?") === -1 ? "?" : "&") + "account=" + encodeURIComponent(uid);
+  }
+
+  function comparePickerEntries(a, b) {
+    const ka = foldText((a && (a.name || a.id)) || "");
+    const kb = foldText((b && (b.name || b.id)) || "");
+    if (ka < kb) return -1;
+    if (ka > kb) return 1;
+    const ia = String((a && a.id) || "");
+    const ib = String((b && b.id) || "");
+    if (ia < ib) return -1;
+    if (ia > ib) return 1;
+    return 0;
+  }
+
+  function extractContactsFromResponse(raw, ownUid) {
+    const obj = (raw && typeof raw === "object") ? raw : {};
+    const send2meId = String(obj.send2me_id || obj.send2meId || "").trim();
+    const own = String(ownUid || "").trim();
+
+    let rawFriends = [];
+    if (obj.friends && Array.isArray(obj.friends.rows)) rawFriends = obj.friends.rows;
+    else if (Array.isArray(obj.friends)) rawFriends = obj.friends;
+    else if (Array.isArray(obj.contacts)) rawFriends = obj.contacts;
+    else if (Array.isArray(obj.rows)) rawFriends = obj.rows;
+    const seenFriends = Object.create(null);
+    const friends = [];
+    for (let i = 0; i < rawFriends.length; i++) {
+      const r = rawFriends[i];
+      if (!r || typeof r !== "object") continue;
+      const id = (r.id === undefined || r.id === null) ? "" : String(r.id).trim();
+      if (!id || hasOwn(seenFriends, id)) continue;
+      if (id === own || (send2meId && id === send2meId)) continue;
+      const accountKind = String(r.account_kind || "").trim().toLowerCase();
+      if (
+        Boolean(r.is_cloud || r.isCloud || r.is_oa || r.isOa || r.is_bot || r.isBot) ||
+        accountKind === "cloud" ||
+        accountKind === "oa" ||
+        accountKind === "bot"
+      ) {
+        continue;
+      }
+      seenFriends[id] = true;
+      const name = String(r.name || r.display_name || r.displayName || r.zalo_name || r.label || "").trim() || id;
+      friends.push({
+        id: id,
+        name: name,
+        avatar: String(r.avatar || ""),
+      });
+    }
+
+    let rawGroups = [];
+    if (obj.groups && Array.isArray(obj.groups.rows)) rawGroups = obj.groups.rows;
+    else if (Array.isArray(obj.groups)) rawGroups = obj.groups;
+    const seenGroups = Object.create(null);
+    const groups = [];
+    for (let i = 0; i < rawGroups.length; i++) {
+      const g = rawGroups[i];
+      if (!g || typeof g !== "object") continue;
+      const id = (g.id === undefined || g.id === null) ? "" : String(g.id).trim();
+      if (!id || hasOwn(seenGroups, id)) continue;
+      seenGroups[id] = true;
+      const name = String(g.name || g.display_name || g.displayName || g.label || "").trim() || id;
+      groups.push({
+        id: id,
+        name: name,
+        avatar: String(g.avatar || ""),
+        member_count: Number(g.member_count || 0) || 0,
+      });
+    }
+
+    friends.sort(comparePickerEntries);
+    groups.sort(comparePickerEntries);
+    return { friends: friends, groups: groups };
+  }
+
+  function extractGroupThreadsFromConversations(raw) {
+    const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.threads) ? raw.threads : []);
+    const seen = Object.create(null);
+    const groups = [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (!t || typeof t !== "object") continue;
+      if (t.thread_type !== "group" && t.type !== "group") continue;
+      const rawId = (t.thread_id !== undefined && t.thread_id !== null && String(t.thread_id).trim() !== "")
+        ? t.thread_id
+        : t.id;
+      const id = (rawId === undefined || rawId === null) ? "" : String(rawId).trim();
+      if (!id || hasOwn(seen, id)) continue;
+      seen[id] = true;
+      const name = String(t.name || t.label || "").trim() || id;
+      groups.push({
+        id: id,
+        name: name,
+        avatar: String(t.avatar || ""),
+        member_count: Number(t.member_count || 0) || 0,
+      });
+    }
+    groups.sort(comparePickerEntries);
+    return groups;
+  }
+
+  function filterPickerEntries(entries, query) {
+    const list = Array.isArray(entries) ? entries : [];
+    const qFold = foldText(query);
+    if (!qFold) return list.slice();
+    const rawTokens = qFold.split(/\s+/);
+    const tokens = [];
+    for (let i = 0; i < rawTokens.length; i++) {
+      if (rawTokens[i]) tokens.push(rawTokens[i]);
+    }
+    if (tokens.length === 0) return list.slice();
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (!entry || typeof entry !== "object") continue;
+      const hay = foldText(entry.name) + " " + foldText(entry.id);
+      let ok = true;
+      for (let j = 0; j < tokens.length; j++) {
+        if (hay.indexOf(tokens[j]) === -1) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) out.push(entry);
+    }
+    return out;
   }
 
   function normalizeConfig(raw) {
@@ -1761,6 +1910,30 @@
       nguoi_cu_the: [],
       nhom: [],
     };
+    const contactsState = {
+      accountUid: (ctx && ctx.S && ctx.S.uid) ? String(ctx.S.uid).trim() : "",
+      loaded: false,
+      loading: false,
+      error: "",
+      friends: [],
+      groups: [],
+      conversationsChecked: false,
+      seq: 0,
+    };
+    const pickerState = {
+      nguoi_cu_the: { open: false, query: "", replaceIdx: -1 },
+      nhom: { open: false, query: "", replaceIdx: -1 },
+    };
+    const pickerRefs = { nguoi_cu_the: null, nhom: null };
+
+    function closeAllPickers() {
+      pickerState.nguoi_cu_the.open = false;
+      pickerState.nguoi_cu_the.query = "";
+      pickerState.nguoi_cu_the.replaceIdx = -1;
+      pickerState.nhom.open = false;
+      pickerState.nhom.query = "";
+      pickerState.nhom.replaceIdx = -1;
+    }
 
     function buildSourceSelect(selectedSourceId) {
       const optEls = [h("option", { value: "" }, "-- Dùng AI mặc định --")];
@@ -1876,9 +2049,11 @@
         mcp_server_ids: normalizeScopeList(mcpServerIds),
       };
       if (!isSpecific) return base;
+      const label = String(ref.label || "").trim();
       return Object.assign({
-        id: String(ref.idIn.value || "").trim(),
-        ten: String(ref.tenIn.value || "").trim(),
+        id: String(ref.id || "").trim(),
+        label: label,
+        ten: label,
       }, base);
     }
 
@@ -1945,22 +2120,293 @@
         mcpWrap);
     }
 
+    function renderOpenPickerBodies() {
+      if (pickerState.nguoi_cu_the.open) renderPickerBody("nguoi_cu_the");
+      if (pickerState.nhom.open) renderPickerBody("nhom");
+    }
+
+    async function fetchGroupConversationsFallback(reqSeq) {
+      contactsState.conversationsChecked = true;
+      try {
+        const convRes = await ctx.api(buildScopedPath(ctx, "/api/conversations"), "GET");
+        if (reqSeq !== contactsState.seq) return;
+        if (convRes && !convRes.error) {
+          contactsState.groups = extractGroupThreadsFromConversations(convRes);
+        }
+      } catch (_convErr) {
+        // Bỏ qua lỗi fallback conversations để vẫn hiển thị trạng thái rỗng
+      }
+    }
+
+    async function loadContactsForPicker(groupKind, force) {
+      const curUid = (ctx && ctx.S && ctx.S.uid) ? String(ctx.S.uid).trim() : "";
+      if (curUid !== contactsState.accountUid) {
+        contactsState.accountUid = curUid;
+        contactsState.loaded = false;
+        contactsState.loading = false;
+        contactsState.error = "";
+        contactsState.friends = [];
+        contactsState.groups = [];
+        contactsState.conversationsChecked = false;
+      }
+      if (contactsState.loading && !force) {
+        renderOpenPickerBodies();
+        return;
+      }
+      if (contactsState.loaded && !force && !contactsState.error) {
+        if (groupKind === "nhom" && contactsState.groups.length === 0 && !contactsState.conversationsChecked) {
+          contactsState.loading = true;
+          contactsState.error = "";
+          const convSeq = ++contactsState.seq;
+          renderOpenPickerBodies();
+          try {
+            await fetchGroupConversationsFallback(convSeq);
+          } finally {
+            if (convSeq === contactsState.seq) {
+              contactsState.loading = false;
+              renderOpenPickerBodies();
+            }
+          }
+          return;
+        }
+        renderOpenPickerBodies();
+        return;
+      }
+
+      contactsState.loading = true;
+      contactsState.error = "";
+      const reqSeq = ++contactsState.seq;
+      renderOpenPickerBodies();
+
+      try {
+        const res = await ctx.api(buildScopedPath(ctx, force ? "/api/contacts?force=1" : "/api/contacts"), "GET");
+        if (reqSeq !== contactsState.seq) return;
+        if (!res || res.error) {
+          const baseErr = String((res && res.error) || "Không tải được danh bạ");
+          const retryNote = (res && res.retry_after_seconds)
+            ? " (thử lại sau " + res.retry_after_seconds + "s)"
+            : "";
+          contactsState.error = baseErr + retryNote;
+          return;
+        }
+        const extracted = extractContactsFromResponse(res, curUid);
+        contactsState.friends = extracted.friends;
+        contactsState.groups = extracted.groups;
+        contactsState.loaded = true;
+        contactsState.error = "";
+        if (force) contactsState.conversationsChecked = false;
+
+        const needGroupFallback = (groupKind === "nhom" || pickerState.nhom.open) &&
+          contactsState.groups.length === 0 &&
+          !contactsState.conversationsChecked;
+        if (needGroupFallback) {
+          await fetchGroupConversationsFallback(reqSeq);
+        }
+      } catch (err) {
+        if (reqSeq !== contactsState.seq) return;
+        contactsState.error = String((err && err.message) || err || "Không tải được danh bạ");
+      } finally {
+        if (reqSeq === contactsState.seq) {
+          contactsState.loading = false;
+          renderOpenPickerBodies();
+        }
+      }
+    }
+
+    function renderPickerBody(groupKind) {
+      const ref = pickerRefs[groupKind];
+      if (!ref || !ref.bodyEl) return;
+      const isUser = groupKind === "nguoi_cu_the";
+      const pState = pickerState[groupKind];
+
+      if (contactsState.loading) {
+        putNodes(ctx, ref.bodyEl, h("p", { class: "inote ai-ar-picker-status" }, "Đang tải danh bạ…"));
+        return;
+      }
+
+      if (contactsState.error) {
+        const retryBtn = h("button", {
+          type: "button",
+          class: "btn sm",
+          onclick: () => {
+            loadContactsForPicker(groupKind, true);
+          },
+        }, "Thử lại");
+        putNodes(ctx, ref.bodyEl,
+          h("div", { class: "notice bad ai-ar-picker-err" },
+            h("p", {}, "Không tải được danh bạ: " + contactsState.error),
+            retryBtn));
+        return;
+      }
+
+      const sourceList = isUser ? contactsState.friends : contactsState.groups;
+      if (sourceList.length === 0) {
+        putNodes(ctx, ref.bodyEl,
+          h("p", { class: "inote ai-ar-picker-empty" },
+            isUser ? "Danh bạ hiện chưa có liên hệ khả dụng." : "Chưa có nhóm khả dụng trong danh bạ."));
+        return;
+      }
+
+      const filtered = filterPickerEntries(sourceList, pState.query);
+      if (filtered.length === 0) {
+        putNodes(ctx, ref.bodyEl,
+          h("p", { class: "inote ai-ar-picker-empty" }, "Không tìm thấy kết quả phù hợp."));
+        return;
+      }
+
+      const existingIdxById = Object.create(null);
+      const currentRules = Array.isArray(state.config[groupKind]) ? state.config[groupKind] : [];
+      for (let i = 0; i < currentRules.length; i++) {
+        const cid = String((currentRules[i] && currentRules[i].id) || "").trim();
+        if (cid && !hasOwn(existingIdxById, cid)) {
+          existingIdxById[cid] = i;
+        }
+      }
+
+      const items = filtered.map((entry) => {
+        const hasExisting = hasOwn(existingIdxById, entry.id);
+        const existingIdx = hasExisting ? existingIdxById[entry.id] : -1;
+        const isCurrent = hasExisting && pState.replaceIdx === existingIdx;
+        const isAdded = hasExisting && !isCurrent;
+        let itemCls = "ai-ar-picker-item";
+        if (isCurrent) itemCls += " is-current";
+        else if (isAdded) itemCls += " is-added";
+
+        const metaKids = [h("span", { class: "ai-ar-picker-id" }, entry.id)];
+        if (!isUser && entry.member_count > 0) {
+          metaKids.push(h("span", { class: "ai-ar-picker-members" }, String(entry.member_count) + " thành viên"));
+        }
+
+        let statusPill = null;
+        if (isCurrent) {
+          statusPill = h("span", { class: "pill ok ai-ar-picker-pill" }, "Đang chọn");
+        } else if (isAdded) {
+          statusPill = h("span", { class: "pill muted ai-ar-picker-pill" }, "Đã thêm");
+        }
+
+        const itemBtn = h("button", {
+          type: "button",
+          role: "option",
+          class: itemCls,
+          disabled: hasExisting,
+          "data-pick-id": entry.id,
+          "data-pick-label": entry.name,
+          onclick: () => {
+            if (hasExisting) return;
+            syncMatrixDraftToState();
+            const nextLabel = entry.name || entry.id;
+            if (pState.replaceIdx >= 0 && state.config[groupKind][pState.replaceIdx]) {
+              const prevRule = state.config[groupKind][pState.replaceIdx];
+              state.config[groupKind][pState.replaceIdx] = Object.assign({}, prevRule, {
+                id: entry.id,
+                label: nextLabel,
+                ten: nextLabel,
+              });
+            } else {
+              let alreadyAdded = false;
+              for (let k = 0; k < state.config[groupKind].length; k++) {
+                const curId = String((state.config[groupKind][k] && state.config[groupKind][k].id) || "").trim();
+                if (curId === entry.id) {
+                  alreadyAdded = true;
+                  break;
+                }
+              }
+              if (!alreadyAdded) {
+                state.config[groupKind].push(normalizeSpecificRule({
+                  id: entry.id,
+                  label: nextLabel,
+                  bat: true,
+                  che_do: "tu_gui",
+                }));
+              }
+            }
+            pState.open = false;
+            pState.query = "";
+            pState.replaceIdx = -1;
+            renderMatrix();
+          },
+        },
+          h("span", { class: "ai-ar-picker-item-main" },
+            h("strong", { class: "ai-ar-picker-name" }, entry.name),
+            h("span", { class: "ai-ar-picker-meta" }, metaKids)),
+          statusPill);
+        if (hasExisting) itemBtn.disabled = true;
+        return itemBtn;
+      });
+
+      putNodes(ctx, ref.bodyEl, h("div", { class: "ai-ar-picker-list", role: "listbox" }, items));
+    }
+
+    function buildPickerPanel(groupKind) {
+      const isUser = groupKind === "nguoi_cu_the";
+      const pState = pickerState[groupKind];
+      const prefix = isUser ? "ai-ar-user-picker" : "ai-ar-group-picker";
+      const titleText = pState.replaceIdx >= 0
+        ? (isUser ? "Đổi người từ danh bạ" : "Đổi nhóm từ danh bạ")
+        : (isUser ? "Chọn người từ danh bạ" : "Chọn nhóm từ danh bạ");
+
+      const refreshBtn = h("button", {
+        id: prefix + "-refresh",
+        type: "button",
+        class: "btn sm",
+        onclick: () => {
+          loadContactsForPicker(groupKind, true);
+        },
+      }, "Làm mới");
+
+      const closeBtn = h("button", {
+        id: prefix + "-close",
+        type: "button",
+        class: "btn sm",
+        onclick: () => {
+          pState.open = false;
+          pState.replaceIdx = -1;
+          renderMatrix();
+        },
+      }, "Đóng");
+
+      const searchIn = h("input", {
+        id: prefix + "-search",
+        type: "search",
+        class: "ai-ar-picker-search",
+        autocomplete: "off",
+        value: pState.query,
+        placeholder: isUser ? "Tìm theo tên trong danh bạ…" : "Tìm theo tên nhóm…",
+        "aria-label": isUser ? "Tìm theo tên trong danh bạ" : "Tìm theo tên nhóm",
+      });
+      searchIn.value = pState.query;
+      searchIn.addEventListener("input", () => {
+        pState.query = String(searchIn.value || "");
+        renderPickerBody(groupKind);
+      });
+
+      const bodyEl = h("div", { id: prefix + "-body", class: "ai-ar-picker-body" });
+      const rootEl = h("div", {
+        id: prefix,
+        class: "ai-ar-picker",
+        hidden: !pState.open,
+      },
+        h("div", { class: "ai-ar-picker-head" },
+          h("strong", {}, titleText),
+          h("div", { class: "ai-ar-picker-head-actions" }, refreshBtn, closeBtn)),
+        h("div", { class: "ai-ar-picker-search-wrap" }, searchIn),
+        bodyEl);
+      rootEl.hidden = !pState.open;
+
+      pickerRefs[groupKind] = {
+        rootEl: rootEl,
+        searchIn: searchIn,
+        bodyEl: bodyEl,
+      };
+      renderPickerBody(groupKind);
+      return rootEl;
+    }
+
     function createSpecificRow(groupKind, item, idx) {
       const isUser = groupKind === "nguoi_cu_the";
-      const idIn = h("input", {
-        type: "text",
-        "data-ar-field": "id",
-        value: item.id || "",
-        placeholder: isUser ? "ID người dùng Zalo" : "ID nhóm Zalo",
-      });
-      idIn.value = item.id || "";
-      const tenIn = h("input", {
-        type: "text",
-        "data-ar-field": "ten",
-        value: item.ten || "",
-        placeholder: isUser ? "Tên gợi nhớ" : "Tên nhóm gợi nhớ",
-      });
-      tenIn.value = item.ten || "";
+      const ruleId = String(item.id || "").trim();
+      const ruleLabel = String(item.label || item.ten || ruleId || "").trim();
+
       const batCb = h("input", { type: "checkbox", "data-ar-field": "bat" });
       batCb.checked = Boolean(item.bat);
       const sourceSel = buildSourceSelect(item.ai_source_id);
@@ -1984,19 +2430,43 @@
       syncModeVisibility();
       sourceModeSel.addEventListener("change", syncModeVisibility);
 
+      const changeBtn = h("button", {
+        type: "button",
+        class: "btn sm ai-ar-change-target",
+        onclick: () => {
+          syncMatrixDraftToState();
+          const pState = pickerState[groupKind];
+          pState.open = true;
+          pState.replaceIdx = idx;
+          pState.query = "";
+          renderMatrix();
+          if (pickerRefs[groupKind] && pickerRefs[groupKind].searchIn) {
+            pickerRefs[groupKind].searchIn.focus();
+          }
+          loadContactsForPicker(groupKind, false);
+        },
+      }, "Đổi");
+
       const removeBtn = h("button", {
         type: "button",
         class: "btn sm danger",
         onclick: () => {
           syncMatrixDraftToState();
           state.config[groupKind].splice(idx, 1);
+          const pState = pickerState[groupKind];
+          if (pState.replaceIdx === idx) {
+            pState.open = false;
+            pState.replaceIdx = -1;
+          } else if (pState.replaceIdx > idx) {
+            pState.replaceIdx -= 1;
+          }
           renderMatrix();
         },
       }, "Xoá");
 
       const ref = {
-        idIn: idIn,
-        tenIn: tenIn,
+        id: ruleId,
+        label: ruleLabel,
         batCb: batCb,
         sourceSel: sourceSel,
         modeSel: modeSel,
@@ -2006,13 +2476,22 @@
       };
       rowRefs[groupKind].push(ref);
 
-      return h("div", { class: "ai-ar-group-card ai-ar-specific-row", "data-group-kind": groupKind },
+      const identityEl = h("div", { class: "ai-ar-specific-identity" },
+        h("strong", { class: "ai-ar-specific-name", "data-ar-field": "label" },
+          ruleLabel || (isUser ? "Chưa chọn người" : "Chưa chọn nhóm")),
+        ruleId ? h("span", { class: "pill muted ai-ar-specific-id", "data-ar-field": "id" }, ruleId) : null);
+
+      return h("div", {
+        class: "ai-ar-group-card ai-ar-specific-row",
+        "data-group-kind": groupKind,
+        "data-rule-id": ruleId,
+        "data-rule-label": ruleLabel,
+      },
         h("div", { class: "ai-ar-group-head" },
           h("label", { class: "ai-ar-toggle-row" }, batCb, h("span", {}, isUser ? "Bật cho người này" : "Bật cho nhóm này")),
-          removeBtn),
+          h("div", { class: "ai-ar-specific-actions" }, changeBtn, removeBtn)),
+        identityEl,
         h("div", { class: "ai-ar-group-controls" },
-          h("div", { class: "field" }, h("label", {}, isUser ? "ID người dùng" : "ID nhóm"), idIn),
-          h("div", { class: "field" }, h("label", {}, "Tên gợi nhớ"), tenIn),
           h("div", { class: "field" }, h("label", {}, "Nguồn AI"), sourceSel),
           h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel),
           h("div", { class: "field" }, h("label", {}, "Chế độ nguồn"), sourceModeSel)),
@@ -2020,11 +2499,31 @@
         mcpWrap);
     }
 
+    function handleToggleAddPicker(groupKind) {
+      syncMatrixDraftToState();
+      const pState = pickerState[groupKind];
+      if (pState.open && pState.replaceIdx === -1) {
+        pState.open = false;
+        renderMatrix();
+        return;
+      }
+      pState.open = true;
+      pState.replaceIdx = -1;
+      pState.query = "";
+      renderMatrix();
+      if (pickerRefs[groupKind] && pickerRefs[groupKind].searchIn) {
+        pickerRefs[groupKind].searchIn.focus();
+      }
+      loadContactsForPicker(groupKind, false);
+    }
+
     function renderMatrix() {
       rowRefs.nguoi_la = null;
       rowRefs.danh_ba = null;
       rowRefs.nguoi_cu_the = [];
       rowRefs.nhom = [];
+      pickerRefs.nguoi_cu_the = null;
+      pickerRefs.nhom = null;
 
       const strangerCard = createFixedGroupRow("nguoi_la", "Người lạ", state.config.nguoi_la);
       const friendCard = createFixedGroupRow("danh_ba", "Danh bạ", state.config.danh_ba);
@@ -2034,12 +2533,11 @@
         type: "button",
         class: "btn sm",
         onclick: () => {
-          syncMatrixDraftToState();
-          state.config.nguoi_cu_the.push(normalizeSpecificRule({ bat: true, che_do: "tu_gui" }));
-          renderMatrix();
+          handleToggleAddPicker("nguoi_cu_the");
         },
-      }, "+ Thêm người cụ thể");
+      }, "+ Chọn người từ danh bạ");
 
+      const userPickerEl = buildPickerPanel("nguoi_cu_the");
       const userRows = state.config.nguoi_cu_the.length > 0
         ? state.config.nguoi_cu_the.map((u, idx) => createSpecificRow("nguoi_cu_the", u, idx))
         : [h("p", { class: "inote" }, "Chưa có cấu hình riêng cho người cụ thể.")];
@@ -2048,6 +2546,7 @@
         h("div", { class: "ai-ar-specific-head" },
           h("strong", {}, "Người cụ thể"),
           addUserBtn),
+        userPickerEl,
         userRows);
 
       const addGroupBtn = h("button", {
@@ -2055,12 +2554,11 @@
         type: "button",
         class: "btn sm",
         onclick: () => {
-          syncMatrixDraftToState();
-          state.config.nhom.push(normalizeSpecificRule({ bat: true, che_do: "tu_gui" }));
-          renderMatrix();
+          handleToggleAddPicker("nhom");
         },
-      }, "+ Thêm nhóm cụ thể");
+      }, "+ Chọn nhóm từ danh bạ");
 
+      const groupPickerEl = buildPickerPanel("nhom");
       const groupRows = state.config.nhom.length > 0
         ? state.config.nhom.map((g, idx) => createSpecificRow("nhom", g, idx))
         : [h("p", { class: "inote" }, "Chưa có cấu hình riêng cho nhóm cụ thể.")];
@@ -2069,6 +2567,7 @@
         h("div", { class: "ai-ar-specific-head" },
           h("strong", {}, "Nhóm cụ thể"),
           addGroupBtn),
+        groupPickerEl,
         groupRows);
 
       putNodes(ctx, matrixWrap,
@@ -2086,6 +2585,20 @@
         ? rule.mcp_server_ids.filter((id) => id !== deletedId)
         : [];
       return Object.assign({}, rule, { mcp_server_ids: nextIds });
+    }
+
+    function buildSpecificListForPut(list, deletedMcpId) {
+      const arr = Array.isArray(list) ? list : [];
+      const seen = Object.create(null);
+      const out = [];
+      for (let i = 0; i < arr.length; i++) {
+        const r = arr[i];
+        const id = String((r && r.id) || "").trim();
+        if (!id || hasOwn(seen, id)) continue;
+        seen[id] = true;
+        out.push(serializeSpecificRuleForPut(pruneRuleMcpId(r, deletedMcpId)));
+      }
+      return out;
     }
 
     function buildConfigPayload(extraOpts) {
@@ -2113,8 +2626,8 @@
       const deletedMcpId = String(eo.pruneMcpId || "").trim();
       const nguoiLaRule = pruneRuleMcpId(Object.assign({}, state.config.nguoi_la, { data_scope: strangerScopes }), deletedMcpId);
       const danhBaRule = pruneRuleMcpId(state.config.danh_ba, deletedMcpId);
-      const nguoiCuTheRules = state.config.nguoi_cu_the.filter((r) => Boolean(r.id)).map((r) => pruneRuleMcpId(r, deletedMcpId));
-      const nhomRules = state.config.nhom.filter((r) => Boolean(r.id)).map((r) => pruneRuleMcpId(r, deletedMcpId));
+      const nguoiCuTheRules = buildSpecificListForPut(state.config.nguoi_cu_the, deletedMcpId);
+      const nhomRules = buildSpecificListForPut(state.config.nhom, deletedMcpId);
       const mcpServers = Array.isArray(eo.mcpServers)
         ? eo.mcpServers
         : serializeMcpServersForPut(state.config.mcp_servers);
@@ -2320,6 +2833,7 @@
               cooldownInput.value = String(state.config.cooldown_s);
               minConfInput.value = String(state.config.min_confidence);
               if (editingMcpId === srv.id) resetMcpForm();
+              closeAllPickers();
               renderMcpList();
               renderMatrix();
               if (ctx.toast) ctx.toast("Đã xoá máy chủ MCP " + (srv.name || srv.id));
@@ -2426,6 +2940,7 @@
         cooldownInput.value = String(state.config.cooldown_s);
         minConfInput.value = String(state.config.min_confidence);
         resetMcpForm();
+        closeAllPickers();
         renderMcpList();
         renderMatrix();
         if (ctx.toast) ctx.toast(wasEditing ? ("Đã cập nhật máy chủ MCP " + name) : ("Đã thêm máy chủ MCP " + name));
@@ -2482,6 +2997,7 @@
         masterToggle.checked = state.config.bat_tong;
         cooldownInput.value = String(state.config.cooldown_s);
         minConfInput.value = String(state.config.min_confidence);
+        closeAllPickers();
         renderMcpList();
         renderMatrix();
         if (ctx.toast) ctx.toast("Đã lưu cấu hình tự trả lời");
@@ -3170,8 +3686,12 @@
     window.RaloAiAutoReply = {
       renderAutoReplyPanel: renderAutoReplyPanel,
       normalizeConfig: normalizeConfig,
+      normalizeSpecificRule: normalizeSpecificRule,
       normalizeMcpServer: normalizeMcpServer,
       filterScopesForGroup: filterScopesForGroup,
+      extractContactsFromResponse: extractContactsFromResponse,
+      extractGroupThreadsFromConversations: extractGroupThreadsFromConversations,
+      filterPickerEntries: filterPickerEntries,
       foldText: foldText,
       matchGroupRule: matchGroupRule,
       retrieveLocal: retrieveLocal,
