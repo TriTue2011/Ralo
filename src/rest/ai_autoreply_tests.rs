@@ -1723,38 +1723,44 @@ async fn mcp_client_list_call_and_ssrf_guard() {
 
 #[tokio::test]
 async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop() {
+    let mcp_tool_calls = Arc::new(AtomicUsize::new(0_usize));
+    let mcp_calls_c = mcp_tool_calls.clone();
     let fake_mcp = FakeZalo::spawn(Router::new().route(
         "/mcp",
-        post(|Json(body): Json<Value>| async move {
-            let method = body.get("method").and_then(Value::as_str).unwrap_or("");
-            match method {
-                "tools/list" => Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "tools": [{
-                            "name": "weather",
-                            "description": "Tra cuu thoi tiet",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": { "city": { "type": "string" } }
-                            }
-                        }]
-                    }
-                })),
-                "tools/call" => {
-                    let city = body["params"]["arguments"]["city"]
-                        .as_str()
-                        .unwrap_or("Ha Noi");
-                    Json(json!({
+        post(move |Json(body): Json<Value>| {
+            let mcp_calls_c = mcp_calls_c.clone();
+            async move {
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "tools/list" => Json(json!({
                         "jsonrpc": "2.0",
                         "id": 1,
                         "result": {
-                            "content": [{ "type": "text", "text": format!("{city}: 30 do C, troi nang.") }]
+                            "tools": [{
+                                "name": "weather",
+                                "description": "Tra cuu thoi tiet",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "city": { "type": "string" } }
+                                }
+                            }]
                         }
-                    }))
+                    })),
+                    "tools/call" => {
+                        mcp_calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                        let city = body["params"]["arguments"]["city"]
+                            .as_str()
+                            .unwrap_or("Ha Noi");
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("{city}: 30 do C, troi nang.") }]
+                            }
+                        }))
+                    }
+                    _ => Json(json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "unknown" } })),
                 }
-                _ => Json(json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "unknown" } })),
             }
         }),
     ))
@@ -1762,9 +1768,11 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
 
     let ai_calls = Arc::new(AtomicUsize::new(0_usize));
     let infinite_loop = Arc::new(AtomicBool::new(false));
+    let rogue_tool_calls = Arc::new(AtomicBool::new(false));
     let empty_reply = Arc::new(AtomicBool::new(false));
     let calls_c = ai_calls.clone();
     let inf_c = infinite_loop.clone();
+    let rogue_c = rogue_tool_calls.clone();
     let empty_c = empty_reply.clone();
 
     let fake_ai = FakeZalo::spawn(Router::new().route(
@@ -1772,10 +1780,12 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
         post(move |Json(body): Json<Value>| {
             let calls_c = calls_c.clone();
             let inf_c = inf_c.clone();
+            let rogue_c = rogue_c.clone();
             let empty_c = empty_c.clone();
             async move {
                 calls_c.fetch_add(1_usize, Ordering::Relaxed);
                 let force_loop = inf_c.load(Ordering::Relaxed);
+                let force_rogue = rogue_c.load(Ordering::Relaxed);
                 let force_empty = empty_c.load(Ordering::Relaxed);
                 let msgs = body
                     .get("messages")
@@ -1788,6 +1798,18 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
                             .and_then(Value::as_str)
                             .is_some_and(|c| c.contains("30 do C"))
                 });
+                let has_tools = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|t| !t.is_empty());
+                if !has_tool_result {
+                    assert!(has_tools, "round 0 must include tools");
+                } else {
+                    assert!(
+                        body.get("tools").is_none() && body.get("tool_choice").is_none(),
+                        "round > 0 must omit tools and tool_choice"
+                    );
+                }
                 if force_empty && has_tool_result {
                     Json(json!({
                         "model": "m1",
@@ -1797,12 +1819,7 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
                             }
                         }]
                     }))
-                } else if force_loop || !has_tool_result {
-                    assert!(
-                        body.get("tools")
-                            .and_then(Value::as_array)
-                            .is_some_and(|t| !t.is_empty())
-                    );
+                } else if force_rogue || !has_tool_result || (force_loop && has_tools) {
                     Json(json!({
                         "model": "m1",
                         "choices": [{
@@ -1948,22 +1965,56 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
     assert_eq!(out_str.outcome, "da_goi_y");
     assert!(!out_str.sent);
 
-    // 5) Infinite tool loop stops cleanly at MAX_TOOL_ROUNDS (4)
+    // 5) Looping model (repeats tool_calls whenever `tools` is sent, e.g. llama-3.3-70b)
+    // synthesizes a final reply once round > 0 omits `tools`
     infinite_loop.store(true, Ordering::Relaxed);
     let calls_before_inf = ai_calls.load(Ordering::Relaxed);
+    let mcp_before_inf = mcp_tool_calls.load(Ordering::Relaxed);
     let mut fresh_q = base_incoming("Lặp vô hạn");
     fresh_q.thread_id = "u-inf".to_owned();
     fresh_q.sender_id = "u-inf".to_owned();
     let out_inf = svc
         .process_incoming(&ai, &fresh_q, |_, _, _| async { Ok(()) })
         .await;
-    assert_eq!(out_inf.outcome, "bo_qua_het_vong");
-    assert_eq!(out_inf.reason, "het_vong_cong_cu");
-    assert!(!out_inf.sent);
+    assert_eq!(out_inf.outcome, "da_gui");
+    assert!(out_inf.sent);
     assert_eq!(
-        ai_calls.load(Ordering::Relaxed) - calls_before_inf,
-        mcp::MAX_TOOL_ROUNDS
+        out_inf.reply_text.as_deref(),
+        Some("Hôm nay Hà Nội 30°C, trời nắng ạ.")
     );
+    assert_eq!(ai_calls.load(Ordering::Relaxed) - calls_before_inf, 2_usize);
+    assert_eq!(
+        mcp_tool_calls.load(Ordering::Relaxed) - mcp_before_inf,
+        1_usize
+    );
+    let log_inf = out_inf.log_entry.as_ref().unwrap();
+    assert!(log_inf.dung_cong_cu);
+    assert_eq!(log_inf.tools_used, vec!["weather".to_owned()]);
+
+    // 5b) Rogue model emitting tool_calls even when `tools` is omitted -> stops cleanly
+    // without re-executing unsolicited MCP tools
+    infinite_loop.store(false, Ordering::Relaxed);
+    rogue_tool_calls.store(true, Ordering::Relaxed);
+    let calls_before_rogue = ai_calls.load(Ordering::Relaxed);
+    let mcp_before_rogue = mcp_tool_calls.load(Ordering::Relaxed);
+    let mut rogue_q = base_incoming("Lặp bất chấp bỏ tools");
+    rogue_q.thread_id = "u-rogue".to_owned();
+    rogue_q.sender_id = "u-rogue".to_owned();
+    let out_rogue = svc
+        .process_incoming(&ai, &rogue_q, |_, _, _| async { Ok(()) })
+        .await;
+    assert_eq!(out_rogue.outcome, "bo_qua_het_vong");
+    assert_eq!(out_rogue.reason, "het_vong_cong_cu");
+    assert!(!out_rogue.sent);
+    assert_eq!(
+        ai_calls.load(Ordering::Relaxed) - calls_before_rogue,
+        2_usize
+    );
+    assert_eq!(
+        mcp_tool_calls.load(Ordering::Relaxed) - mcp_before_rogue,
+        1_usize
+    );
+    rogue_tool_calls.store(false, Ordering::Relaxed);
 
     // 6) Empty final reply from AI -> loi_ai / phan_hoi_rong, NEVER sends
     infinite_loop.store(false, Ordering::Relaxed);

@@ -959,12 +959,19 @@ impl AutoReplyService {
 
         for round in 0_usize..mcp::MAX_TOOL_ROUNDS {
             let rounds_done = (round + 1_usize) as u8;
+            // Chỉ kèm tools ở vòng 0; vòng > 0 (đã có kết quả tool) bỏ tools để buộc
+            // model tổng hợp câu trả lời, tránh model (vd. llama-3.3-70b) gọi lặp tool vô hạn.
+            let round_tools: &[Value] = if round == 0_usize {
+                openai_tools.as_slice()
+            } else {
+                &[]
+            };
             let turn = match mcp::chat_with_tools(
                 &src.base_url,
                 secret.as_deref(),
                 &src.model,
                 &messages,
-                &openai_tools,
+                round_tools,
                 src.max_tokens,
                 ralo_port,
                 src.timeout_s,
@@ -1008,7 +1015,7 @@ impl AutoReplyService {
                 });
             }
 
-            if round + 1_usize >= mcp::MAX_TOOL_ROUNDS {
+            if round_tools.is_empty() || round + 1_usize >= mcp::MAX_TOOL_ROUNDS {
                 return Err(ToolLoopFailure {
                     src_name,
                     outcome: "bo_qua_het_vong",
