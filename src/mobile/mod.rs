@@ -282,6 +282,43 @@ impl MobileRuntime {
         Ok(outcome)
     }
 
+    /// Hoàn tất đăng nhập sau khi Zalo bắt xác minh thiết bị (mã 2048) và người dùng đã duyệt
+    /// trên điện thoại. Poll phiên verify tới khi duyệt rồi làm bước mật khẩu. Cần phiên chờ
+    /// (pending_challenge có secure_session) từ lần `login_password` trả về SecureVerification.
+    pub async fn complete_secure_verification(
+        &self,
+        phone: &str,
+        password: &str,
+    ) -> Result<LoginOutcome, MobileError> {
+        let client = MobileLoginClient::new(Some(&self.inner.proxy_path))?;
+        self.complete_secure_verification_with_client(&client, phone, password)
+            .await
+    }
+
+    pub(crate) async fn complete_secure_verification_with_client(
+        &self,
+        client: &MobileLoginClient,
+        phone: &str,
+        password: &str,
+    ) -> Result<LoginOutcome, MobileError> {
+        let (start_gen, challenge, mut device) = {
+            let mut core = self.inner.core.lock().unwrap();
+            let ch = core.pending_challenge.clone().ok_or_else(|| {
+                MobileError::InvalidArgument(
+                    "Không có phiên xác minh thiết bị đang chờ; hãy đăng nhập lại".into(),
+                )
+            })?;
+            let dev = Self::ensure_or_init_device_from_core(&mut core)?;
+            (core.session_gen, ch, dev)
+        };
+        let outcome = client
+            .complete_secure_login(&mut device, phone, password, &challenge)
+            .await?;
+        self.persist_login_step(start_gen, device, &outcome, None, false)
+            .await?;
+        Ok(outcome)
+    }
+
     pub async fn request_otp(&self, method: &str) -> Result<OtpChallengeInfo, MobileError> {
         let client = MobileLoginClient::new(Some(&self.inner.proxy_path))?;
         self.request_otp_with_client(&client, method).await

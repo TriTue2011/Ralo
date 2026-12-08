@@ -140,6 +140,9 @@ pub struct PendingLoginChallenge {
     pub timeout_seconds: Option<i32>,
     pub title: Option<String>,
     pub created_at_ms: i64,
+    /// Phiên xác minh thiết bị (tham số `session` trong secure_url khi Zalo trả mã 2048).
+    /// Dùng để poll `accounts.zalo.me/verify/v3/api/...` tới khi người dùng duyệt thiết bị.
+    pub secure_session: Option<String>,
 }
 
 impl PendingLoginChallenge {
@@ -204,6 +207,7 @@ pub struct MobileLoginClient {
     api_key: String,
     api_secret: String,
     password_key_prefix: String,
+    verify_host: String,
     http: reqwest::Client,
 }
 
@@ -224,8 +228,15 @@ impl MobileLoginClient {
             api_key: DEFAULT_API_KEY.to_owned(),
             api_secret: DEFAULT_API_SECRET.to_owned(),
             password_key_prefix: PASSWORD_KEY_PREFIX.to_owned(),
+            verify_host: VERIFY_HOST.to_owned(),
             http,
         })
+    }
+
+    /// Đổi host xác minh web (mặc định `accounts.zalo.me`) — dùng cho test với máy chủ giả.
+    pub(crate) fn with_verify_host(mut self, host: impl Into<String>) -> Self {
+        self.verify_host = host.into().trim_end_matches('/').to_owned();
+        self
     }
 
     pub async fn ensure_device_identifier(
@@ -551,12 +562,37 @@ impl MobileLoginClient {
         }
         let pre = self.precheck(identity, &phone, captcha_token).await?;
         if let Some(url) = pre.secure_url {
+            // Zalo bắt xác minh thiết bị (mã 2048). Lưu `session` trong secure_url vào challenge
+            // để poll `accounts.zalo.me/verify/v3/api/...` tới khi người dùng duyệt thiết bị.
+            let secure_session = extract_url_query(&url, "session");
+            let now_ms = (crate::auth::now() * 1000.0) as i64;
+            let challenge = PendingLoginChallenge {
+                phone: phone.clone(),
+                fields: Vec::new(),
+                session_token: None,
+                verification_token: None,
+                pwd_token: None,
+                activation_token: None,
+                activation_type: None,
+                method: None,
+                is_forgot_password: false,
+                error_code: Some(2048),
+                error_message: None,
+                otp_length: 0,
+                sms_gateway: None,
+                sms_content_hint: None,
+                sms_format: None,
+                timeout_seconds: None,
+                title: None,
+                created_at_ms: now_ms,
+                secure_session,
+            };
             return Ok((
                 LoginOutcome::SecureVerification {
                     secure_url: url,
                     error_code: 2048,
                 },
-                None,
+                Some(challenge),
             ));
         }
         let Some(session_token) = pre.session_token.filter(|s| !s.trim().is_empty()) else {
@@ -1429,6 +1465,168 @@ impl MobileLoginClient {
         Ok(obj)
     }
 
+    /// POST form-urlencoded tới host xác minh web (`accounts.zalo.me/verify/v3/api/...`).
+    /// Khác post_register_form: KHÔNG mã hoá zcid, body là form thường theo JS main-3.0.1.js.
+    /// Trả về JSON đã parse (envelope thô — người gọi tự lấy status/token/verifyToken).
+    async fn post_verify_api(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Value, MobileError> {
+        let mut map = BTreeMap::new();
+        for (k, v) in params {
+            map.insert((*k).to_owned(), (*v).to_owned());
+        }
+        let body = form_encode_map(&map);
+        let url = format!("{}{path}", self.verify_host);
+        let resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+            .header("User-Agent", UA_UX_HTTP)
+            .header("Accept", "application/json")
+            .header("Accept-Encoding", "identity")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    MobileError::Timeout(format!("verify request timeout on {path}: {e}"))
+                } else {
+                    MobileError::Transport(format!("verify request failed on {path}: {e}"))
+                }
+            })?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| MobileError::Transport(format!("read verify response on {path}: {e}")))?;
+        // Log thô (rút gọn) ra stderr để test sống/Frida chốt format — KHÔNG lộ session đầy đủ.
+        eprintln!(
+            "[mobile_verify] {path} http={status} body={}",
+            text.chars().take(400).collect::<String>()
+        );
+        serde_json::from_str::<Value>(&text).map_err(|e| {
+            MobileError::Server {
+                code: 0,
+                message: format!(
+                    "verify {path} trả JSON lỗi (http {status}): {e}; body={}",
+                    text.chars().take(200).collect::<String>()
+                ),
+            }
+        })
+    }
+
+    /// Poll luồng xác minh thiết bị qua QR tới khi người dùng duyệt. Trả về `verifyToken`.
+    /// Trình tự (từ JS): check-session → qr/generate(lấy token) → lặp qr/get-verify-result{t,session}.
+    async fn poll_verify_result(&self, session: &str) -> Result<String, MobileError> {
+        let vfield = |v: &Value, k: &str| -> Option<Value> {
+            v.get(k)
+                .cloned()
+                .or_else(|| v.get("data").and_then(|d| d.get(k)).cloned())
+        };
+        // 1) check-session (không chặn nếu thiếu — chỉ để Zalo nhận diện phiên)
+        let _ = self
+            .post_verify_api("/verify/v3/api/check-session", &[("session", session)])
+            .await;
+        // 2) qr/generate → token
+        let gen_resp = self
+            .post_verify_api("/verify/v3/api/qr/generate", &[("session", session)])
+            .await?;
+        let token = vfield(&gen_resp, "token")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MobileError::Server {
+                code: 0,
+                message: "verify qr/generate không trả token".into(),
+            })?;
+        // 3) poll get-verify-result tới SCANNED (tối đa ~2 phút)
+        for _ in 0..40 {
+            let res = self
+                .post_verify_api(
+                    "/verify/v3/api/qr/get-verify-result",
+                    &[("t", &token), ("session", session)],
+                )
+                .await?;
+            let status = json_i64(vfield(&res, "status").as_ref());
+            match status {
+                VERIFY_STATUS_SCANNED => {
+                    return vfield(&res, "verifyToken")
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| MobileError::Server {
+                            code: 0,
+                            message: "đã duyệt nhưng thiếu verifyToken".into(),
+                        });
+                }
+                VERIFY_STATUS_REJECTED => {
+                    return Err(MobileError::Server {
+                        code: 0,
+                        message: "Yêu cầu xác minh bị từ chối trên thiết bị tin cậy".into(),
+                    });
+                }
+                VERIFY_STATUS_WAITING => {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                _ => {
+                    // trạng thái lạ → coi như đang chờ, tiếp tục poll
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        }
+        Err(MobileError::Timeout(
+            "Hết thời gian chờ duyệt thiết bị (2 phút). Hãy duyệt trên điện thoại rồi thử lại.".into(),
+        ))
+    }
+
+    /// Hoàn tất đăng nhập SAU khi thiết bị được duyệt (mã 2048). Poll lấy verifyToken rồi làm bước
+    /// mật khẩu. GIẢ THUYẾT (route A, cần test sống): (H1) precheck lại giờ cấp session_token; nếu
+    /// vẫn 2048 thì (H2) dùng verifyToken LÀM session_token cho activePasswordWithQuestion.
+    pub async fn complete_secure_login(
+        &self,
+        identity: &mut MobileDeviceIdentity,
+        raw_phone: &str,
+        password: &str,
+        challenge: &PendingLoginChallenge,
+    ) -> Result<LoginOutcome, MobileError> {
+        let phone = normalize_vn_phone(raw_phone)?;
+        let session = challenge
+            .secure_session
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                MobileError::InvalidArgument(
+                    "Thiếu phiên xác minh (secure_session). Hãy đăng nhập lại.".into(),
+                )
+            })?;
+        let verify_token = self.poll_verify_result(session).await?;
+
+        // H1: precheck lại — thiết bị có thể đã được tin, cấp session_token.
+        let pre = self.precheck(identity, &phone, None).await?;
+        let (session_token, dev_id) = match pre.session_token.filter(|s| !s.trim().is_empty()) {
+            Some(tok) => (tok, pre.device_identifier.clone().unwrap_or_default()),
+            None => {
+                // H2: dùng verifyToken làm session_token.
+                eprintln!("[mobile_verify] precheck sau duyệt chưa cấp token → dùng verifyToken làm session_token");
+                (verify_token.clone(), pre.device_identifier.clone().unwrap_or_default())
+            }
+        };
+
+        let inner =
+            self.make_password_inner(identity, &phone, password, &session_token, &dev_id, true)?;
+        let (_, obj, text) = self
+            .post_register_form("/api/register/activePasswordWithQuestion", &inner, &identity.zcid)
+            .await?;
+        let (outcome, _) =
+            self.parse_login_response(identity, &phone, obj.as_ref(), &text, Some(&session_token));
+        match outcome {
+            LoginOutcome::Authenticated { session } => {
+                self.hydrate_do_login(identity, session, &phone).await
+            }
+            other => Ok(other),
+        }
+    }
+
     async fn post_register_form(
         &self,
         path: &str,
@@ -1870,6 +2068,7 @@ impl MobileLoginClient {
                 timeout_seconds,
                 title,
                 created_at_ms: now_ms,
+                secure_session: None,
             };
             return (
                 LoginOutcome::OtpRequired {
@@ -1917,6 +2116,30 @@ pub fn build_http_client(proxy_path: Option<&Path>) -> Result<reqwest::Client, M
 
 fn form_encode(s: &str) -> String {
     utf8_percent_encode(s, FORM_SAFE).to_string()
+}
+
+/// Host web phục vụ luồng xác minh thiết bị verify/v3 (POST form thường, không mã hoá zcid).
+const VERIFY_HOST: &str = "https://accounts.zalo.me";
+/// Trạng thái poll qr/get-verify-result (từ JS main-3.0.1.js): 0=đang chờ, 1=đã quét+duyệt, 2=từ chối.
+const VERIFY_STATUS_WAITING: i64 = 0;
+const VERIFY_STATUS_SCANNED: i64 = 1;
+const VERIFY_STATUS_REJECTED: i64 = 2;
+
+/// Lấy giá trị một tham số truy vấn trong URL (vd `session` trong secure_url). None nếu không có.
+fn extract_url_query(url: &str, key: &str) -> Option<String> {
+    let q = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return percent_encoding::percent_decode_str(v)
+                    .decode_utf8()
+                    .ok()
+                    .map(|s| s.into_owned())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+    }
+    None
 }
 
 fn form_encode_map(params: &BTreeMap<String, String>) -> String {
@@ -2254,6 +2477,82 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (format!("http://{addr}"), state, task)
+    }
+
+    #[tokio::test]
+    async fn poll_verify_result_waits_then_returns_token_on_scanned() {
+        // Máy chủ giả cho luồng verify/v3: generate→token, get-verify-result WAITING rồi SCANNED.
+        let calls = Arc::new(Mutex::new(0u32));
+
+        async fn check_h() -> Json<Value> {
+            Json(json!({ "error_code": 0 }))
+        }
+        async fn gen_h() -> Json<Value> {
+            Json(json!({ "token": "QRTOKEN" }))
+        }
+        async fn result_h(State(c): State<Arc<Mutex<u32>>>) -> Json<Value> {
+            let n = {
+                let mut g = c.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            if n >= 2 {
+                Json(json!({ "status": 1, "verifyToken": "VTOKEN_OK" }))
+            } else {
+                Json(json!({ "status": 0 }))
+            }
+        }
+
+        let app = Router::new()
+            .route("/verify/v3/api/check-session", post(check_h))
+            .route("/verify/v3/api/qr/generate", post(gen_h))
+            .route("/verify/v3/api/qr/get-verify-result", post(result_h))
+            .with_state(calls.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = MobileLoginClient::with_hosts("http://unused", "http://unused", None)
+            .unwrap()
+            .with_verify_host(format!("http://{addr}"));
+        let token = client.poll_verify_result("SESS_ABC").await.unwrap();
+        assert_eq!(token, "VTOKEN_OK");
+        assert!(*calls.lock().unwrap() >= 2, "phải poll ít nhất 2 lần (WAITING rồi SCANNED)");
+    }
+
+    #[tokio::test]
+    async fn poll_verify_result_errors_on_rejected() {
+        async fn gen_h() -> Json<Value> {
+            Json(json!({ "token": "QRTOKEN" }))
+        }
+        async fn result_rejected() -> Json<Value> {
+            Json(json!({ "status": 2 }))
+        }
+        let app = Router::new()
+            .route("/verify/v3/api/check-session", post(|| async { Json(json!({})) }))
+            .route("/verify/v3/api/qr/generate", post(gen_h))
+            .route("/verify/v3/api/qr/get-verify-result", post(result_rejected));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = MobileLoginClient::with_hosts("http://unused", "http://unused", None)
+            .unwrap()
+            .with_verify_host(format!("http://{addr}"));
+        let err = client.poll_verify_result("S").await.unwrap_err();
+        assert!(matches!(err, MobileError::Server { .. }), "từ chối phải trả MobileError::Server");
+    }
+
+    #[test]
+    fn extract_url_query_parses_session() {
+        assert_eq!(
+            extract_url_query("https://accounts.zalo.me/verify/v3/seq?session=ABC123&x=1", "session").as_deref(),
+            Some("ABC123")
+        );
+        assert_eq!(extract_url_query("https://x/verify?a=1", "session"), None);
     }
 
     #[test]

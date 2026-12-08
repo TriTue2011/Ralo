@@ -184,6 +184,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/feed/image", get(feed::image))
         .route("/api/mobile/status", get(mobile_api::status))
         .route("/api/mobile/login", post(mobile_api::login))
+        .route("/api/mobile/secure/complete", post(mobile_api::secure_complete))
         .route("/api/mobile/otp/request", post(mobile_api::otp_request))
         .route("/api/mobile/otp/verify", post(mobile_api::otp_verify))
         .route("/api/mobile/logout", post(mobile_api::logout))

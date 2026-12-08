@@ -541,6 +541,52 @@ async function verifyOtp() {
   draw();
 }
 
+async function completeSecure() {
+  if (state.loginBusy) return;
+  var phone = String(state.phone || "").trim();
+  var password = String(state.password || "");
+  if (!phone || !password) {
+    state.loginErr = "Thiếu số điện thoại hoặc mật khẩu. Hãy bấm «Quay lại» và đăng nhập lại.";
+    draw();
+    return;
+  }
+  var reqUid = currentUid();
+  var gen = stateGen;
+  state.loginBusy = true;
+  state.loginErr = "";
+  draw();
+  try {
+    var res = await ctx.api("/api/mobile/secure/complete", "POST", { phone: phone, password: password });
+    if (gen !== stateGen || currentUid() !== reqUid) return;
+    state.loginBusy = false;
+    if (!res) {
+      state.loginErr = "Không nhận được phản hồi hoàn tất xác minh.";
+      draw();
+      return;
+    }
+    if (res.status === "authenticated") {
+      state.password = "";
+      state.otpCode = "";
+      state.secureUrl = "";
+      showToast("Đã xác minh thiết bị và đăng nhập Tường nhà");
+      await fetchStatus(true);
+      return;
+    }
+    if (res.status === "secure_verification" || res.error_code === 2048 || res.secure_url) {
+      state.secureUrl = String(res.secure_url || state.secureUrl || "");
+      state.loginErr = "Thiết bị chưa được duyệt xong. Hãy duyệt trên điện thoại rồi bấm lại.";
+      draw();
+      return;
+    }
+    state.loginErr = String(res.error_message || res.error || "Hoàn tất xác minh chưa thành công. Thử lại sau khi đã duyệt.");
+  } catch (e) {
+    if (gen !== stateGen || currentUid() !== reqUid) return;
+    state.loginBusy = false;
+    state.loginErr = (e && e.message) ? String(e.message) : "Lỗi hoàn tất xác minh.";
+  }
+  draw();
+}
+
 async function doMobileLogout() {
   var reqUid = currentUid();
   var gen = stateGen;
@@ -1092,7 +1138,9 @@ function renderLoginView() {
               rel: "noopener noreferrer",
             }, "Mở liên kết xác minh"))
         : h("p", { class: "notice bad", role: "alert" }, "Liên kết xác minh bảo mật không hợp lệ (không phải HTTPS), đã chặn liên kết."),
+      h("p", { class: "inote", style: "margin-top:.6rem" }, "Sau khi đã duyệt thiết bị trên điện thoại (quét QR bằng Zalo), bấm nút dưới để hoàn tất đăng nhập:"),
       h("div", { class: "tl-login-acts" },
+        h("button", { type: "button", class: "btn primary sm", disabled: state.loginBusy ? "disabled" : null, onclick: function () { completeSecure(); } }, state.loginBusy ? "Đang hoàn tất…" : "Hoàn tất (đã duyệt trên điện thoại)"),
         h("button", { type: "button", class: "btn sm", onclick: function () { fetchStatus(true); } }, "Kiểm tra lại"),
         h("button", { type: "button", class: "btn sm", onclick: function () { state.loginStep = "password"; state.secureUrl = ""; draw(); } }, "Quay lại"))));
     return wrap;

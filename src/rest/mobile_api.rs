@@ -91,6 +91,39 @@ pub(super) async fn login(State(app): State<Arc<App>>, request: Request) -> Resp
     }
 }
 
+/// Hoàn tất đăng nhập sau khi Zalo bắt xác minh thiết bị (mã 2048) và người dùng đã duyệt trên
+/// điện thoại. Poll phiên verify tới khi duyệt rồi làm bước mật khẩu.
+pub(super) async fn secure_complete(State(app): State<Arc<App>>, request: Request) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::send::body(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let phone = body
+        .get("phone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    if phone.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "thieu_so_dien_thoai");
+    }
+    if password.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "thieu_mat_khau");
+    }
+    match app
+        .zalo
+        .mobile
+        .complete_secure_verification(phone, password)
+        .await
+    {
+        Ok(outcome) => outcome_response(outcome),
+        Err(err) => mobile_error_response(err),
+    }
+}
+
 pub(super) async fn otp_request(State(app): State<Arc<App>>, request: Request) -> Response {
     if !authenticated(&app, request.headers()) {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
