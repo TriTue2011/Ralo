@@ -959,12 +959,16 @@ impl AutoReplyService {
 
         for round in 0_usize..mcp::MAX_TOOL_ROUNDS {
             let rounds_done = (round + 1_usize) as u8;
+            // Vòng đầu kèm tools để model chọn gọi; sau khi đã có kết quả tool (vòng > 0) thì
+            // KHÔNG kèm tools nữa, buộc model tổng hợp câu trả lời. Nếu vẫn kèm tools, một số
+            // model Workers AI (llama) gọi lại tool vô hạn thay vì trả lời (đo 08/12).
+            let round_tools: &[Value] = if round == 0 { &openai_tools } else { &[] };
             let turn = match mcp::chat_with_tools(
                 &src.base_url,
                 secret.as_deref(),
                 &src.model,
                 &messages,
-                &openai_tools,
+                round_tools,
                 src.max_tokens,
                 ralo_port,
                 src.timeout_s,
