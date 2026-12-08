@@ -1769,7 +1769,7 @@
         const s = sources[i];
         if (!s || !s.id || seen[s.id]) continue;
         seen[s.id] = true;
-        const label = String(s.name || s.label || s.id);
+        const label = String((s.name && String(s.name).trim()) || (s.label && String(s.label).trim()) || s.id);
         optEls.push(h("option", { value: s.id, selected: s.id === selectedSourceId }, label));
       }
       if (selectedSourceId && !seen[selectedSourceId]) {
@@ -3071,7 +3071,7 @@
     const sourceNameById = Object.create(null);
     for (let i = 0; i < sources.length; i++) {
       const s = sources[i];
-      if (s && s.id) sourceNameById[s.id] = String(s.name || s.label || s.id);
+      if (s && s.id) sourceNameById[s.id] = String((s.name && String(s.name).trim()) || (s.label && String(s.label).trim()) || s.id);
     }
     const logsRefreshBtn = h("button", { id: "ai-ar-logs-refresh", type: "button", class: "btn sm" }, "Làm mới");
     const logsClearBtn = h("button", { id: "ai-ar-logs-clear", type: "button", class: "btn sm danger" }, "Xoá nhật ký");

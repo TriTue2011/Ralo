@@ -2603,3 +2603,161 @@ async fn legacy_global_ai_migrates_once_per_account_with_secrets_and_stays_isola
     assert_eq!(c_fresh_two, 200);
     assert_eq!(b_fresh_two["sources"], json!([]));
 }
+
+#[tokio::test]
+async fn put_get_delete_arbitrary_custom_source_preserves_name_and_masks_secret() {
+    let root = Fixture::new();
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    // 1) PUT /api/ai/sources/my_proxy_vi không có "type" -> mặc định openai, giữ name và che secret.
+    let (code, _, put_resp) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/my_proxy_vi",
+        &cookie,
+        json!({
+            "name": "Proxy Công Việc",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "api_key": "sk-put-secret-9876",
+            "model": "qwen2.5:7b",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(put_resp["id"], "my_proxy_vi");
+    assert_eq!(put_resp["type"], "openai");
+    assert_eq!(put_resp["name"], "Proxy Công Việc");
+    assert_eq!(put_resp["is_preset"], false);
+    assert_eq!(put_resp["has_key"], true);
+    assert_eq!(put_resp["key_hint"], "…9876");
+    assert!(!put_resp.to_string().contains("sk-put-secret-9876"));
+
+    let ai_raw = fs::read_to_string(root.0.join("ai.json")).unwrap();
+    assert!(!ai_raw.contains("sk-put-secret-9876"));
+
+    // 2) GET danh sách và GET nguồn đơn trả về đúng name và không rò rỉ secret.
+    let (code, _, listed) = send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(!listed.to_string().contains("sk-put-secret-9876"));
+    let listed_item = listed["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "my_proxy_vi")
+        .unwrap();
+    assert_eq!(listed_item["name"], "Proxy Công Việc");
+
+    let (code, _, single) =
+        send(&app, "GET", "/api/ai/sources/my_proxy_vi", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(single["name"], "Proxy Công Việc");
+    assert!(!single.to_string().contains("sk-put-secret-9876"));
+
+    // 3) PUT cập nhật clear_key: true và không truyền "name" -> giữ nguyên name đã lưu và xoá secret.
+    let (code, _, cleared) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/my_proxy_vi",
+        &cookie,
+        json!({
+            "clear_key": true,
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(cleared["name"], "Proxy Công Việc");
+    assert_eq!(cleared["has_key"], false);
+    assert_eq!(cleared["key_hint"], "");
+
+    let secrets_raw = fs::read_to_string(root.0.join("ai_secrets.json")).unwrap();
+    assert!(!secrets_raw.contains("sk-put-secret-9876"));
+
+    // 4) PUT với "name": "" và "label": "Nguồn Từ Label" -> dùng label thay vì rỗng.
+    let (code, _, labeled) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/my_proxy_label",
+        &cookie,
+        json!({
+            "name": "",
+            "label": "Nguồn Từ Label",
+            "base_url": "https://api.example.invalid/v1",
+            "model": "gpt-4o-mini",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(labeled["name"], "Nguồn Từ Label");
+
+    // 5) PUT với "type" không hợp lệ -> 400 ai_loai_khong_hop_le.
+    let (code, _, bad_type) = send(
+        &app,
+        "PUT",
+        "/api/ai/sources/my_proxy_vi",
+        &cookie,
+        json!({
+            "type": "khong_hop_le",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (code, bad_type),
+        (400, json!({"error": "ai_loai_khong_hop_le"}))
+    );
+
+    // 6) POST trùng id "my_proxy_vi" -> 409 ai_id_da_ton_tai.
+    let (code, _, dup_err) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "id": "my_proxy_vi",
+            "name": "Dup",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!((code, dup_err), (409, json!({"error": "ai_id_da_ton_tai"})));
+
+    // 7) DELETE nguồn tuỳ chỉnh -> 200 {"ok": true}, GET lại -> 404 khong_tim_thay.
+    let (code, _, del_resp) = send(
+        &app,
+        "DELETE",
+        "/api/ai/sources/my_proxy_vi",
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!((code, del_resp), (200, json!({"ok": true})));
+
+    let (code, _, missing_get) =
+        send(&app, "GET", "/api/ai/sources/my_proxy_vi", &cookie, "").await;
+    assert_eq!((code, missing_get), (404, json!({"error": "khong_tim_thay"})));
+
+    // 8) Xoá preset cốt lõi "custom" -> 400 khong_duoc_xoa_preset.
+    let (code, _, del_preset) = send(
+        &app,
+        "DELETE",
+        "/api/ai/sources/custom",
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        (code, del_preset),
+        (400, json!({"error": "khong_duoc_xoa_preset"}))
+    );
+}

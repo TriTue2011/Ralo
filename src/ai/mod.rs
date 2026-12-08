@@ -594,41 +594,35 @@ impl AiStore {
             }
             Some(_) => return Err("ai_id_khong_hop_le"),
         };
-        let kind = match body.get("type") {
-            None | Some(Value::Null) => SourceKind::Openai,
-            Some(Value::String(s)) if s.trim().is_empty() => SourceKind::Openai,
-            Some(Value::String(s)) => SourceKind::parse(s).ok_or("ai_loai_khong_hop_le")?,
-            Some(_) => return Err("ai_loai_khong_hop_le"),
-        };
-        self.save_source_inner(None, requested_id.as_deref(), kind, true, body)
+        let requested_kind = parse_optional_kind(body)?;
+        self.save_source_inner(None, requested_id.as_deref(), requested_kind, true, body)
     }
 
     pub fn upsert_source(&self, id: &str, body: &Value) -> Result<Value, &'static str> {
         if !valid_source_id(id) {
             return Err("ai_id_khong_hop_le");
         }
-        let Some(kind) = body
-            .get("type")
-            .and_then(Value::as_str)
-            .and_then(SourceKind::parse)
-        else {
-            return Err("ai_loai_khong_hop_le");
-        };
-        self.save_source_inner(Some(id), None, kind, false, body)
+        let requested_kind = parse_optional_kind(body)?;
+        self.save_source_inner(Some(id), None, requested_kind, false, body)
     }
 
     fn save_source_inner(
         &self,
         target_id: Option<&str>,
         requested_id: Option<&str>,
-        kind: SourceKind,
+        requested_kind: Option<SourceKind>,
         create_only: bool,
         body: &Value,
     ) -> Result<Value, &'static str> {
         let raw_name = body
             .get("name")
-            .or_else(|| body.get("label"))
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                body.get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or("");
         let clean_name_full: String = raw_name.chars().filter(|c| !c.is_control()).collect();
         let clean_name: String = clean_name_full.trim().chars().take(80).collect();
@@ -670,6 +664,9 @@ impl AiStore {
         };
         let prev = existing_idx.map(|i| guard.config.sources[i].clone());
         let existing_prev = prev.as_ref();
+        let kind = requested_kind
+            .or_else(|| existing_prev.map(|p| p.kind))
+            .unwrap_or(SourceKind::Openai);
 
         let base_url = match kind {
             SourceKind::Openai => {
@@ -814,10 +811,15 @@ impl AiStore {
             }
         };
 
-        let name = if clean_name.is_empty() {
-            final_id.clone()
-        } else {
+        let name = if !clean_name.is_empty() {
             clean_name
+        } else if let Some(prev_name) = existing_prev
+            .map(|p| p.name.trim())
+            .filter(|s| !s.is_empty())
+        {
+            prev_name.to_owned()
+        } else {
+            final_id.clone()
         };
 
         let source = SourceConfig {
@@ -968,6 +970,17 @@ impl AiStore {
             let _ = write_private_atomic(&self.dir.join("ai.json"), &bytes);
         }
         eprintln!("[ai] NGHIEM TRONG: nguon HA '{id}' tra action_done; da tu tat nguon.");
+    }
+}
+
+fn parse_optional_kind(body: &Value) -> Result<Option<SourceKind>, &'static str> {
+    match body.get("type") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => SourceKind::parse(s)
+            .map(Some)
+            .ok_or("ai_loai_khong_hop_le"),
+        Some(_) => Err("ai_loai_khong_hop_le"),
     }
 }
 

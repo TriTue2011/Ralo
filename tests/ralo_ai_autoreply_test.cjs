@@ -1491,4 +1491,119 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
     assert.equal(putAr.body.nguoi_la.ai_source_id, "custom_ar_1");
     assert.equal(putAr.body.danh_ba.ai_source_id, "c2a_glm");
   });
+
+  it("sau khi thêm nguồn AI đặt tên mới, chuyển sang Tự trả lời -> + Thêm người cụ thể liệt kê đúng tên nguồn và lưu nguoi_cu_the[0].ai_source_id", async () => {
+    const calls = [];
+    let configState = {
+      bat_tong: true,
+      cooldown_s: 30,
+      min_confidence: 0.25,
+      nguoi_la: { bat: false, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      danh_ba: { bat: false, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      nguoi_cu_the: [],
+      nhom: [],
+    };
+    const serverSources = [
+      { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, state: "ok" },
+    ];
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources" && method === "GET") {
+        return {
+          default_source_id: "gemini",
+          sources: serverSources.map((s) => Object.assign({}, s)),
+        };
+      }
+      if (url === "/api/ai/sources" && method === "POST") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        const created = {
+          id: body.id || "nguon_vip_1",
+          type: body.type || "openai_compat",
+          name: body.name,
+          base_url: body.base_url,
+          model: body.model || "",
+          has_key: Boolean(body.api_key),
+          key_hint: body.api_key ? ("…" + String(body.api_key).slice(-4)) : "",
+          state: "ok",
+        };
+        serverSources.push(created);
+        return created;
+      }
+      if (url === "/api/ai/autoreply" && method === "GET") return configState;
+      if (url === "/api/ai/autoreply" && method === "PUT") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        configState = Object.assign({}, configState, body);
+        delete configState.confirm;
+        return configState;
+      }
+      if (url === "/api/ai/kb/categories" && method === "GET") return { categories: [] };
+      if (url.startsWith("/api/ai/autoreply/logs") && method === "GET") return { logs: [] };
+      return { ok: true };
+    };
+
+    const env = createMockEnv();
+    const submitConfirmModal = async (secret = "pass-user-row") => {
+      const dlg = env.document.querySelector(".fwd-dlg");
+      if (!dlg) return false;
+      const confirmInput = env.document.getElementById("ai-confirm-input") || dlg.querySelector("input");
+      if (confirmInput) confirmInput.value = secret;
+      const okBtn = dlg.querySelector(".btn.primary");
+      if (okBtn) okBtn.click();
+      await tick();
+      return true;
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+
+    // 1. Lưu nguồn mới đặt tên qua "+ Thêm nguồn AI"
+    env.document.getElementById("ai-add-source-btn").click();
+    env.document.getElementById("ai-new-name").value = "Trợ lý CSKH VIP";
+    env.document.getElementById("ai-new-url").value = "http://127.0.0.1:8085/v1";
+    env.document.getElementById("ai-new-model").value = "glm-5.3";
+    env.document.getElementById("ai-new-save-btn").click();
+    await tick();
+    await submitConfirmModal("pass-save-src-vip");
+
+    // 2. Chuyển sang #ai-tab-autoreply và bấm #ai-ar-add-user ("+ Thêm người cụ thể")
+    env.document.getElementById("ai-tab-autoreply").click();
+    await tick();
+
+    const addUserBtn = env.document.getElementById("ai-ar-add-user");
+    assert.ok(addUserBtn);
+    addUserBtn.click();
+    await tick();
+
+    const userRow = root.querySelectorAll(".ai-ar-specific-row").find((r) => r.getAttribute("data-group-kind") === "nguoi_cu_the");
+    assert.ok(userRow, "Phải tạo hàng .ai-ar-specific-row[data-group-kind=\"nguoi_cu_the\"]");
+
+    const sourceSel = userRow.querySelector('[data-ar-field="ai_source_id"]');
+    assert.ok(sourceSel);
+    const optLabels = sourceSel.querySelectorAll("option").map((o) => ({ value: o.value, text: o.textContent }));
+    assert.ok(optLabels.some((o) => o.value === "nguon_vip_1" && o.text === "Trợ lý CSKH VIP"));
+
+    userRow.querySelector('[data-ar-field="id"]').value = "u_vip_99";
+    userRow.querySelector('[data-ar-field="ten"]').value = "Khách VIP 99";
+    sourceSel.value = "nguon_vip_1";
+
+    env.document.getElementById("ai-ar-save-btn").click();
+    await tick();
+    await submitConfirmModal("pass-save-ar-user");
+
+    const putAr = calls.find((c) => c.url === "/api/ai/autoreply" && c.method === "PUT");
+    assert.ok(putAr);
+    assert.equal(putAr.body.nguoi_cu_the.length, 1);
+    assert.equal(putAr.body.nguoi_cu_the[0].id, "u_vip_99");
+    assert.equal(putAr.body.nguoi_cu_the[0].ai_source_id, "nguon_vip_1");
+  });
 });

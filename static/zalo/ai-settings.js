@@ -117,6 +117,73 @@
     },
   ];
 
+  const ADD_PRESET_TEMPLATES = [
+    {
+      id: "openai_compat",
+      type: "openai_compat",
+      label: "OpenAI tương thích (Proxy / Máy chủ riêng / Bất kỳ)",
+      baseUrl: "",
+      urlPlaceholder: "http://c2a:8080/v1",
+      modelPlaceholder: "vd: glm-5.3",
+      keyPlaceholder: "Khoá API (tuỳ chọn nếu máy chủ không yêu cầu)",
+    },
+    {
+      id: "gemini",
+      type: "openai_compat",
+      label: "Google Gemini",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      urlPlaceholder: "https://generativelanguage.googleapis.com/v1beta/openai",
+      modelPlaceholder: "gemini-2.5-flash",
+      keyPlaceholder: "AIza...",
+    },
+    {
+      id: "openai",
+      type: "openai_compat",
+      label: "OpenAI GPT",
+      baseUrl: "https://api.openai.com/v1",
+      urlPlaceholder: "https://api.openai.com/v1",
+      modelPlaceholder: "gpt-4o-mini",
+      keyPlaceholder: "sk-...",
+    },
+    {
+      id: "ollama",
+      type: "openai_compat",
+      label: "Ollama Local / LAN",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      urlPlaceholder: "http://127.0.0.1:11434/v1",
+      modelPlaceholder: "qwen2.5:7b",
+      keyPlaceholder: "Tuỳ chọn (để trống nếu Ollama không đặt khoá)",
+    },
+    {
+      id: "home_assistant",
+      type: "home_assistant",
+      label: "Home Assistant AI",
+      baseUrl: "",
+      urlPlaceholder: "http://homeassistant.local:8123",
+      agentPlaceholder: "vd: conversation.openai_conversation",
+      keyPlaceholder: "Long-Lived Access Token",
+    },
+  ];
+
+  const AI_ERROR_MESSAGES = {
+    ai_id_da_ton_tai: "Mã nguồn (ID) đã tồn tại (ai_id_da_ton_tai)",
+    ai_id_khong_hop_le: "Mã nguồn (ID) không hợp lệ — chỉ dùng chữ cái, số, gạch dưới (_) hoặc gạch ngang (-) (ai_id_khong_hop_le)",
+    ai_url_khong_hop_le: "Base URL không hợp lệ (ai_url_khong_hop_le)",
+    ai_dich_bi_chan: "Địa chỉ đích bị chặn theo chính sách bảo mật (ai_dich_bi_chan)",
+    ai_qua_nhieu_nguon: "Đã đạt giới hạn số lượng nguồn AI cho phép (ai_qua_nhieu_nguon)",
+    ai_khoa_qua_dai: "Khoá API quá dài (ai_khoa_qua_dai)",
+    doi_url_can_nhap_lai_khoa: "Khi đổi Base URL, cần nhập lại khoá API (doi_url_can_nhap_lai_khoa)",
+    ha_agent_khong_an_toan: "Không dùng agent conversation.home_assistant vì lý do an toàn (ha_agent_khong_an_toan)",
+    khong_duoc_xoa_preset: "Không được xoá nguồn AI mặc định (preset) (khong_duoc_xoa_preset)",
+  };
+
+  function formatAiError(rawErr) {
+    const code = String(rawErr || "").trim();
+    if (!code) return "Lỗi không rõ";
+    if (hasOwn(AI_ERROR_MESSAGES, code)) return AI_ERROR_MESSAGES[code];
+    return code;
+  }
+
   const CONFIRM_ERROR_CODES = {
     can_xac_nhan_lai: true,
     can_dat_pin: true,
@@ -216,6 +283,21 @@
 
   function makeCustomSourceDef(src) {
     const label = (src && (src.name || src.label || src.id)) ? String(src.name || src.label || src.id) : "Nguồn tuỳ biến";
+    if (isHaSource(src)) {
+      return {
+        id: src && src.id ? String(src.id) : "",
+        type: "home_assistant",
+        name: label,
+        cardTitle: label,
+        shortDesc: "Home Assistant AI (tuỳ biến)",
+        urlPlaceholder: "http://homeassistant.local:8123",
+        keyPlaceholder: "Long-Lived Access Token",
+        agentPlaceholder: "vd: conversation.openai_conversation",
+        defaultBaseUrl: "",
+        defaultIsLan: true,
+        isCustom: true,
+      };
+    }
     return {
       id: src && src.id ? String(src.id) : "",
       type: "openai_compat",
@@ -801,7 +883,7 @@
       );
       if (!res) return false;
       if (res.error) {
-        if (ctx.toast) ctx.toast("Không đổi được mặc định: " + res.error, 4500);
+        if (ctx.toast) ctx.toast("Không đổi được mặc định: " + formatAiError(res.error), 4500);
         return false;
       }
       defaultId = targetId;
@@ -910,7 +992,7 @@
         ? "ai-dot paused"
         : (isSourceConfigured(src, addonSupervisor) ? "ai-dot ok" : "ai-dot");
       const scopeText = src.is_lan ? "Trong LAN" : "Ngoài Internet";
-      const displayName = src.is_preset === false ? src.name : def.name;
+      const displayName = (src.name && String(src.name).trim()) ? String(src.name).trim() : def.name;
       const btn = h("button", {
         type: "button",
         class: "ai-plat-card",
@@ -988,6 +1070,16 @@
           agentIn,
           h("p", { class: "inote" }, "Không dùng conversation.home_assistant (Agent mặc định có thể chạy lệnh thiết bị).")));
       } else {
+        if (def.id === "custom") {
+          const nameIn = h("input", {
+            id: "ai-src-name-" + def.id,
+            type: "text",
+            value: src.name || def.name,
+            placeholder: "vd: Proxy GLM, Claude Proxy…",
+          });
+          ctrl.nameInput = nameIn;
+          bodyKids.push(h("div", { class: "field" }, h("label", { for: "ai-src-name-" + def.id }, "Tên nguồn"), nameIn));
+        }
         if (def.id === "custom" || def.id === "ollama") {
           const urlIn = h("input", {
             id: "ai-src-url-" + def.id,
@@ -1038,7 +1130,8 @@
 
       const saveBtn = h("button", { type: "button", class: "btn primary sm ai-save-btn" }, "Lưu");
       saveBtn.addEventListener("click", async () => {
-        const body = { type: def.type, name: src.name };
+        const nextName = (ctrl.nameInput && ctrl.nameInput.value.trim()) || src.name || def.name;
+        const body = { type: def.type, name: nextName };
         if (def.id === "home_assistant") {
           const agentVal = ctrl.agentInput ? ctrl.agentInput.value.trim() : "";
           if (!agentVal) {
@@ -1069,15 +1162,21 @@
         }
 
         saveBtn.disabled = true;
-        const res = await runWithRequiredConfirm(ctx, "/api/ai/sources/" + encodeURIComponent(def.id), "PUT", body, "Xác nhận lưu " + def.name);
-        saveBtn.disabled = false;
+        let res;
+        try {
+          res = await runWithRequiredConfirm(ctx, "/api/ai/sources/" + encodeURIComponent(def.id), "PUT", body, "Xác nhận lưu " + def.name);
+        } finally {
+          saveBtn.disabled = false;
+        }
         if (!res) return;
         if (res.error) {
-          if (ctx.toast) ctx.toast("Lưu lỗi: " + res.error, 5000);
+          if (ctx.toast) ctx.toast("Lưu lỗi: " + formatAiError(res.error), 5000);
           return;
         }
+        const resolvedName = (res.name && String(res.name).trim()) ? String(res.name).trim() : nextName;
         Object.assign(src, res, {
           type: normalizeSourceType(res.type, def.type),
+          name: resolvedName,
           _fromServer: true,
         });
         if (ctrl.keyInput) {
@@ -1086,7 +1185,7 @@
         }
         autoReplyLoaded = false;
         rebuildSourcesUi();
-        if (ctx.toast) ctx.toast("Đã lưu cấu hình " + def.name);
+        if (ctx.toast) ctx.toast("Đã lưu cấu hình " + resolvedName);
         if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
       });
 
@@ -1095,17 +1194,21 @@
         const clearBtn = h("button", { type: "button", class: "btn sm danger ai-clear-key-btn" }, "Xoá khoá");
         clearBtn.addEventListener("click", async () => {
           clearBtn.disabled = true;
-          const res = await runWithRequiredConfirm(
-            ctx,
-            "/api/ai/sources/" + encodeURIComponent(def.id),
-            "PUT",
-            { type: def.type, name: src.name, clear_key: true },
-            "Xác nhận xoá khoá " + def.name
-          );
-          clearBtn.disabled = false;
+          let res;
+          try {
+            res = await runWithRequiredConfirm(
+              ctx,
+              "/api/ai/sources/" + encodeURIComponent(def.id),
+              "PUT",
+              { type: def.type, name: src.name, clear_key: true },
+              "Xác nhận xoá khoá " + def.name
+            );
+          } finally {
+            clearBtn.disabled = false;
+          }
           if (!res) return;
           if (res.error) {
-            if (ctx.toast) ctx.toast("Xoá khoá lỗi: " + res.error, 5000);
+            if (ctx.toast) ctx.toast("Xoá khoá lỗi: " + formatAiError(res.error), 5000);
             return;
           }
           src.has_key = false;
@@ -1122,7 +1225,8 @@
         actionKids.push(clearBtn);
       }
 
-      const card = makeSection(ctx, "ai-src-" + def.id, def.cardTitle,
+      const cardTitle = (src.name && src.name.trim() && src.name !== def.name) ? src.name : def.cardTitle;
+      const card = makeSection(ctx, "ai-src-" + def.id, cardTitle,
         bodyKids,
         h("div", { class: "field-row ai-src-actions" }, actionKids));
       card.setAttribute("data-source-id", def.id);
@@ -1133,6 +1237,8 @@
       const def = getDef(src.id);
       const ctrl = {};
       cardCtrls[src.id] = ctrl;
+      const isHa = isHaSource(src);
+      const usesSup = isHa && (Boolean(src.uses_supervisor) || addonSupervisor);
 
       const scopeText = src.is_lan ? "Trong LAN" : "Ngoài Internet";
       const defaultBadgeEl = h("span", { class: "pill ok ai-default-pill", hidden: src.id !== defaultId }, "Mặc định");
@@ -1144,11 +1250,12 @@
         defaultBadgeEl);
 
       const keyStatusText = src.has_key ? ("Đã lưu (" + (src.key_hint || "…") + ")") : "Chưa đặt khoá";
-      const urlMetaEl = h("div", {}, "Base URL: " + (src.base_url || "—"));
+      const urlMetaEl = h("div", {}, usesSup ? "Base URL: Dùng Supervisor Add-on" : ("Base URL: " + (src.base_url || "—")));
       ctrl.urlMetaEl = urlMetaEl;
       const metaEl = h("div", { class: "ai-custom-meta" },
+        h("div", {}, "Mã nguồn: " + src.id),
         urlMetaEl,
-        h("div", {}, "Model: " + (src.model || "—")),
+        isHa ? h("div", {}, "Agent ID: " + (src.agent_id || "—")) : h("div", {}, "Model: " + (src.model || "—")),
         h("div", {}, "Khoá API: " + keyStatusText));
 
       const cardTestResultEl = h("div", { class: "ai-test-result ai-src-test-result", hidden: true });
@@ -1160,6 +1267,9 @@
         value: src.name || "",
         placeholder: "Tên nguồn AI",
       });
+      ctrl.nameInput = nameIn;
+
+      const hideUrlKey = isHa && addonSupervisor;
       const urlIn = h("input", {
         id: "ai-src-url-" + src.id,
         type: "url",
@@ -1168,77 +1278,163 @@
       });
       const keyField = createPasswordField(ctx, {
         id: "ai-src-key-" + src.id,
-        label: "API Key",
+        label: isHa ? "Long-Lived Access Token" : "API Key",
         placeholder: keyPlaceholderFor(src, def),
       });
-      const modelIn = h("input", {
-        id: "ai-src-model-" + src.id,
-        type: "text",
-        value: src.model || "",
-        placeholder: def.modelPlaceholder,
-      });
-      modelIn.addEventListener("input", () => {
-        if (selectedId === src.id) {
-          if (ctrl.topModelInput) ctrl.topModelInput.value = modelIn.value;
-          if (ctrl.topModelSelect) ctrl.topModelSelect.value = modelIn.value;
-        }
-      });
+      if (!hideUrlKey) {
+        ctrl.urlInput = urlIn;
+        ctrl.keyInput = keyField.input;
+      }
 
-      ctrl.nameInput = nameIn;
-      ctrl.urlInput = urlIn;
-      ctrl.keyInput = keyField.input;
-      ctrl.modelInput = modelIn;
+      let modelIn = null;
+      let agentIn = null;
+      if (isHa) {
+        agentIn = h("input", {
+          id: "ai-src-agent-" + src.id,
+          type: "text",
+          value: src.agent_id || src.model || "",
+          placeholder: def.agentPlaceholder || "vd: conversation.openai_conversation",
+        });
+        agentIn.addEventListener("input", () => {
+          if (selectedId === src.id && ctrl.topAgentInput) {
+            ctrl.topAgentInput.value = agentIn.value;
+          }
+        });
+        ctrl.agentInput = agentIn;
+      } else {
+        modelIn = h("input", {
+          id: "ai-src-model-" + src.id,
+          type: "text",
+          value: src.model || "",
+          placeholder: def.modelPlaceholder,
+        });
+        modelIn.addEventListener("input", () => {
+          if (selectedId === src.id) {
+            if (ctrl.topModelInput) ctrl.topModelInput.value = modelIn.value;
+            if (ctrl.topModelSelect) ctrl.topModelSelect.value = modelIn.value;
+          }
+        });
+        ctrl.modelInput = modelIn;
+      }
 
       const editSaveBtn = h("button", { type: "button", class: "btn primary sm ai-save-btn" }, "Lưu");
       const editCancelBtn = h("button", { type: "button", class: "btn sm ai-edit-cancel-btn" }, "Huỷ");
       const editActionKids = [editSaveBtn, editCancelBtn];
 
-      const editBox = h("div", { class: "ai-custom-edit-box", hidden: true },
+      const editBoxKids = [
         h("div", { class: "field" }, h("label", { for: "ai-src-name-" + src.id }, "Tên nguồn"), nameIn),
-        h("div", { class: "field" }, h("label", { for: "ai-src-url-" + src.id }, "Base URL"), urlIn),
-        h("div", { class: "field" }, h("label", { for: "ai-src-key-" + src.id }, "API Key"), keyField.row),
-        h("div", { class: "field" }, h("label", { for: "ai-src-model-" + src.id }, "Model mặc định"), modelIn),
-        h("div", { class: "field-row ai-src-actions" }, editActionKids));
+      ];
+      if (hideUrlKey) {
+        editBoxKids.push(h("div", { class: "notice" }, "Add-on dùng token Supervisor, không cần nhập khoá"));
+      } else {
+        editBoxKids.push(
+          h("div", { class: "field" }, h("label", { for: "ai-src-url-" + src.id }, isHa ? "URL Home Assistant" : "Base URL"), urlIn),
+          h("div", { class: "field" }, h("label", { for: "ai-src-key-" + src.id }, isHa ? "Long-Lived Access Token" : "API Key"), keyField.row)
+        );
+      }
+      if (isHa) {
+        editBoxKids.push(
+          h("div", { class: "field" },
+            h("label", { for: "ai-src-agent-" + src.id }, "Agent ID"),
+            agentIn,
+            h("p", { class: "inote" }, "Không dùng conversation.home_assistant (Agent mặc định có thể chạy lệnh thiết bị)."))
+        );
+      } else {
+        editBoxKids.push(
+          h("div", { class: "field" }, h("label", { for: "ai-src-model-" + src.id }, "Model mặc định"), modelIn)
+        );
+      }
+      editBoxKids.push(h("div", { class: "field-row ai-src-actions" }, editActionKids));
+
+      const editBox = h("div", { class: "ai-custom-edit-box", hidden: true }, editBoxKids);
 
       editSaveBtn.addEventListener("click", async () => {
         const nameVal = nameIn.value.trim();
-        const urlVal = urlIn.value.trim();
         if (!nameVal) {
           if (ctx.toast) ctx.toast("Vui lòng nhập tên nguồn AI.", 4000);
           return;
         }
-        if (!urlVal) {
-          if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
-          return;
+        let body;
+        if (isHa) {
+          const agentVal = agentIn ? agentIn.value.trim() : "";
+          if (!agentVal) {
+            if (ctx.toast) ctx.toast("Vui lòng nhập agent_id cho Home Assistant.", 4000);
+            return;
+          }
+          if (agentVal === "conversation.home_assistant") {
+            if (ctx.toast) ctx.toast("Không dùng conversation.home_assistant vì lý do an toàn.", 5000);
+            return;
+          }
+          body = {
+            type: "home_assistant",
+            name: nameVal,
+            agent_id: agentVal,
+          };
+          if (!addonSupervisor) {
+            const urlVal = urlIn.value.trim();
+            if (urlVal) body.base_url = urlVal;
+            const keyVal = keyField.input.value.trim();
+            if (keyVal) body.api_key = keyVal;
+          }
+        } else {
+          const urlVal = urlIn.value.trim();
+          if (!urlVal) {
+            if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
+            return;
+          }
+          body = {
+            type: src.type || "openai_compat",
+            name: nameVal,
+            base_url: urlVal,
+            model: modelIn.value.trim(),
+          };
+          const keyVal = keyField.input.value.trim();
+          if (keyVal) body.api_key = keyVal;
         }
-        const body = {
-          type: src.type || "openai_compat",
-          name: nameVal,
-          base_url: urlVal,
-          model: modelIn.value.trim(),
-        };
-        const keyVal = keyField.input.value.trim();
-        if (keyVal) body.api_key = keyVal;
 
         editSaveBtn.disabled = true;
-        const res = await runWithRequiredConfirm(ctx, "/api/ai/sources/" + encodeURIComponent(src.id), "PUT", body, "Xác nhận lưu " + nameVal);
-        editSaveBtn.disabled = false;
+        let res;
+        try {
+          res = await runWithRequiredConfirm(ctx, "/api/ai/sources/" + encodeURIComponent(src.id), "PUT", body, "Xác nhận lưu " + nameVal);
+        } finally {
+          editSaveBtn.disabled = false;
+        }
         if (!res) return;
         if (res.error) {
-          if (ctx.toast) ctx.toast("Lưu lỗi: " + res.error, 5000);
+          if (ctx.toast) ctx.toast("Lưu lỗi: " + formatAiError(res.error), 5000);
           return;
         }
         const updated = (res && res.source && typeof res.source === "object" && res.source.id) ? res.source : res;
-        const nextUrl = typeof updated.base_url === "string" ? updated.base_url : urlVal;
+        let nextUrl = src.base_url;
+        if (typeof updated.base_url === "string") {
+          nextUrl = updated.base_url;
+        } else if (hasOwn(body, "base_url")) {
+          nextUrl = body.base_url;
+        }
+        let nextModel = "";
+        if (!isHa) {
+          nextModel = typeof updated.model === "string" ? updated.model : (body.model || "");
+        }
+        let nextAgent = "";
+        if (isHa) {
+          nextAgent = typeof updated.agent_id === "string" ? updated.agent_id : body.agent_id;
+        }
+        const nextIsLan = typeof updated.is_lan === "boolean"
+          ? updated.is_lan
+          : (isHa || isLocalOrLanUrl(nextUrl));
+        const nextName = (updated.name && String(updated.name).trim())
+          || (updated.label && String(updated.label).trim())
+          || nameVal;
         Object.assign(src, updated, {
           id: src.id,
           is_preset: false,
           _fromServer: true,
-          type: normalizeSourceType(updated.type, "openai_compat"),
-          name: String(updated.name || updated.label || nameVal),
+          type: normalizeSourceType(updated.type, isHa ? "home_assistant" : "openai_compat"),
+          name: String(nextName),
           base_url: nextUrl,
-          model: typeof updated.model === "string" ? updated.model : body.model,
-          is_lan: typeof updated.is_lan === "boolean" ? updated.is_lan : isLocalOrLanUrl(nextUrl),
+          model: nextModel,
+          agent_id: nextAgent,
+          is_lan: nextIsLan,
         });
         keyField.input.value = "";
         editBox.hidden = true;
@@ -1252,25 +1448,30 @@
         nameIn.value = src.name || "";
         urlIn.value = src.base_url || "";
         keyField.input.value = "";
-        modelIn.value = src.model || "";
+        if (modelIn) modelIn.value = src.model || "";
+        if (agentIn) agentIn.value = src.agent_id || src.model || "";
         editBox.hidden = true;
       });
 
-      if (src.has_key) {
+      if (src.has_key && !hideUrlKey) {
         const clearBtn = h("button", { type: "button", class: "btn sm danger ai-clear-key-btn" }, "Xoá khoá");
         clearBtn.addEventListener("click", async () => {
           clearBtn.disabled = true;
-          const res = await runWithRequiredConfirm(
-            ctx,
-            "/api/ai/sources/" + encodeURIComponent(src.id),
-            "PUT",
-            { type: src.type || "openai_compat", name: src.name, clear_key: true },
-            "Xác nhận xoá khoá " + src.name
-          );
-          clearBtn.disabled = false;
+          let res;
+          try {
+            res = await runWithRequiredConfirm(
+              ctx,
+              "/api/ai/sources/" + encodeURIComponent(src.id),
+              "PUT",
+              { type: src.type || "openai_compat", name: src.name, clear_key: true },
+              "Xác nhận xoá khoá " + src.name
+            );
+          } finally {
+            clearBtn.disabled = false;
+          }
           if (!res) return;
           if (res.error) {
-            if (ctx.toast) ctx.toast("Xoá khoá lỗi: " + res.error, 5000);
+            if (ctx.toast) ctx.toast("Xoá khoá lỗi: " + formatAiError(res.error), 5000);
             return;
           }
           src.has_key = false;
@@ -1342,7 +1543,7 @@
             );
             if (!res) return;
             if (res.error) {
-              if (ctx.toast) ctx.toast("Xoá nguồn lỗi: " + res.error, 5000);
+              if (ctx.toast) ctx.toast("Xoá nguồn lỗi: " + formatAiError(res.error), 5000);
               return;
             }
             const idx = sources.findIndex((item) => item && item.id === src.id);
@@ -1386,27 +1587,48 @@
       for (let i = 0; i < ctrlKeys.length; i++) delete cardCtrls[ctrlKeys[i]];
 
       const platEls = [];
-      const cardEls = [];
+      const customCardEls = [];
+      const presetCardEls = [];
       for (let i = 0; i < sources.length; i++) {
         const src = sources[i];
         if (!src || !src.id) continue;
         platEls.push(buildPlatCard(src));
         if (src.is_preset === false && !defById[src.id]) {
-          cardEls.push(buildCustomSourceCard(src));
+          customCardEls.push(buildCustomSourceCard(src));
         } else {
           const def = defById[src.id];
-          if (def) cardEls.push(buildPresetSourceCard(def, src));
+          if (def) presetCardEls.push(buildPresetSourceCard(def, src));
         }
       }
       putNodes(ctx, platGrid, platEls);
-      putNodes(ctx, sourceCardsWrap, cardEls);
+      putNodes(ctx, sourceCardsWrap, customCardEls.concat(presetCardEls));
       updatePlatformCardsUi();
     }
+
+    function findAddTemplate(tplId) {
+      for (let i = 0; i < ADD_PRESET_TEMPLATES.length; i++) {
+        if (ADD_PRESET_TEMPLATES[i].id === tplId) return ADD_PRESET_TEMPLATES[i];
+      }
+      return ADD_PRESET_TEMPLATES[0];
+    }
+
+    const newPresetOpts = [];
+    for (let i = 0; i < ADD_PRESET_TEMPLATES.length; i++) {
+      const tpl = ADD_PRESET_TEMPLATES[i];
+      newPresetOpts.push(h("option", { value: tpl.id, selected: tpl.id === "openai_compat" }, tpl.label));
+    }
+    const newPresetSel = h("select", { id: "ai-new-preset", "aria-label": "Loại / Mẫu nguồn" }, newPresetOpts);
+    newPresetSel.value = "openai_compat";
 
     const newNameIn = h("input", {
       id: "ai-new-name",
       type: "text",
       placeholder: "vd: GLM-5.3 Proxy, Cloudflare Llama…",
+    });
+    const newIdIn = h("input", {
+      id: "ai-new-id",
+      type: "text",
+      placeholder: "Để trống để tự tạo từ tên",
     });
     const newUrlIn = h("input", {
       id: "ai-new-url",
@@ -1434,17 +1656,63 @@
       type: "text",
       placeholder: "vd: glm-5.3",
     });
+    const newAgentIn = h("input", {
+      id: "ai-new-agent",
+      type: "text",
+      placeholder: "vd: conversation.openai_conversation",
+    });
+
+    const newSupNotice = h("div", { class: "notice", hidden: true }, "Add-on dùng token Supervisor, không cần nhập khoá");
+    const newUrlFieldWrap = h("div", { class: "field" },
+      h("label", { for: "ai-new-url" }, "Base URL"),
+      h("div", { class: "field-row" }, newUrlIn, newScopePill));
+    const newKeyFieldWrap = h("div", { class: "field" }, h("label", { for: "ai-new-key" }, "API Key"), newKeyField.row);
+    const newModelFieldWrap = h("div", { class: "field" }, h("label", { for: "ai-new-model" }, "Model mặc định"), newModelIn);
+    const newAgentFieldWrap = h("div", { class: "field", hidden: true },
+      h("label", { for: "ai-new-agent" }, "Agent ID"),
+      newAgentIn,
+      h("p", { class: "inote" }, "Không dùng conversation.home_assistant (Agent mặc định có thể chạy lệnh thiết bị)."));
+
+    let lastAutoUrl = "";
+    function syncAddFormTemplate() {
+      const tpl = findAddTemplate(newPresetSel.value || "openai_compat");
+      const isHaTpl = tpl.type === "home_assistant";
+      const hideUrlKey = isHaTpl && addonSupervisor;
+
+      newUrlFieldWrap.hidden = hideUrlKey;
+      newKeyFieldWrap.hidden = hideUrlKey;
+      newSupNotice.hidden = !hideUrlKey;
+      newModelFieldWrap.hidden = isHaTpl;
+      newAgentFieldWrap.hidden = !isHaTpl;
+
+      newUrlIn.placeholder = tpl.urlPlaceholder || "http://c2a:8080/v1";
+      newKeyField.input.placeholder = tpl.keyPlaceholder || "Khoá API";
+      if (tpl.modelPlaceholder) newModelIn.placeholder = tpl.modelPlaceholder;
+      if (tpl.agentPlaceholder) newAgentIn.placeholder = tpl.agentPlaceholder;
+
+      const curUrl = newUrlIn.value.trim();
+      if (!curUrl || curUrl === lastAutoUrl) {
+        newUrlIn.value = tpl.baseUrl || "";
+        lastAutoUrl = tpl.baseUrl || "";
+      }
+      syncNewScopePill();
+    }
+    newPresetSel.addEventListener("change", syncAddFormTemplate);
+    syncAddFormTemplate();
+
     const newSaveBtn = h("button", { id: "ai-new-save-btn", type: "button", class: "btn primary sm" }, "Lưu nguồn mới");
     const newCancelBtn = h("button", { id: "ai-new-cancel-btn", type: "button", class: "btn sm" }, "Huỷ");
 
     const addForm = h("div", { id: "ai-add-source-form", class: "card ai-add-form", hidden: true },
-      h("h3", {}, "Thêm nguồn AI OpenAI tương thích"),
+      h("h3", {}, "Thêm nguồn AI mới"),
+      h("div", { class: "field" }, h("label", { for: "ai-new-preset" }, "Loại / Mẫu nguồn"), newPresetSel),
       h("div", { class: "field" }, h("label", { for: "ai-new-name" }, "Tên nguồn"), newNameIn),
-      h("div", { class: "field" },
-        h("label", { for: "ai-new-url" }, "Base URL"),
-        h("div", { class: "field-row" }, newUrlIn, newScopePill)),
-      h("div", { class: "field" }, h("label", { for: "ai-new-key" }, "API Key"), newKeyField.row),
-      h("div", { class: "field" }, h("label", { for: "ai-new-model" }, "Model mặc định"), newModelIn),
+      h("div", { class: "field" }, h("label", { for: "ai-new-id" }, "Mã nguồn (ID, tuỳ chọn)"), newIdIn),
+      newSupNotice,
+      newUrlFieldWrap,
+      newKeyFieldWrap,
+      newModelFieldWrap,
+      newAgentFieldWrap,
       h("div", { class: "field-row ai-src-actions" }, newSaveBtn, newCancelBtn));
 
     const addSourceBtn = h("button", {
@@ -1463,31 +1731,73 @@
 
     newSaveBtn.addEventListener("click", async () => {
       const nameVal = newNameIn.value.trim();
-      const urlVal = newUrlIn.value.trim();
       if (!nameVal) {
         if (ctx.toast) ctx.toast("Vui lòng nhập tên nguồn AI.", 4000);
         return;
       }
-      if (!urlVal) {
-        if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
-        return;
+      const idVal = newIdIn.value.trim();
+      if (idVal) {
+        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(idVal)) {
+          if (ctx.toast) ctx.toast("Mã nguồn (ID) chỉ được dùng chữ cái, số, gạch dưới (_) hoặc gạch ngang (-), tối đa 64 ký tự.", 4500);
+          return;
+        }
+        if (isPresetId(idVal) || hasOwn(byId, idVal)) {
+          if (ctx.toast) ctx.toast("Mã nguồn (ID) đã tồn tại: " + idVal, 4500);
+          return;
+        }
       }
+
+      const tpl = findAddTemplate(newPresetSel.value || "openai_compat");
+      const isHaTpl = tpl.type === "home_assistant";
+      const urlVal = newUrlIn.value.trim();
       const modelVal = newModelIn.value.trim();
+      const agentVal = newAgentIn.value.trim();
       const keyVal = newKeyField.input.value.trim();
+
       const body = {
-        type: "openai_compat",
+        type: isHaTpl ? "home_assistant" : "openai_compat",
         name: nameVal,
-        base_url: urlVal,
-        model: modelVal,
       };
-      if (keyVal) body.api_key = keyVal;
+      if (idVal) body.id = idVal;
+
+      if (isHaTpl) {
+        if (!agentVal) {
+          if (ctx.toast) ctx.toast("Vui lòng nhập agent_id cho Home Assistant.", 4000);
+          return;
+        }
+        if (agentVal === "conversation.home_assistant") {
+          if (ctx.toast) ctx.toast("Không dùng conversation.home_assistant vì lý do an toàn.", 5000);
+          return;
+        }
+        body.agent_id = agentVal;
+        if (!addonSupervisor) {
+          if (!urlVal) {
+            if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
+            return;
+          }
+          body.base_url = urlVal;
+          if (keyVal) body.api_key = keyVal;
+        }
+      } else {
+        if (!urlVal) {
+          if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
+          return;
+        }
+        body.base_url = urlVal;
+        body.model = modelVal;
+        if (keyVal) body.api_key = keyVal;
+      }
 
       newSaveBtn.disabled = true;
-      const res = await runWithRequiredConfirm(ctx, "/api/ai/sources", "POST", body, "Xác nhận thêm nguồn AI mới");
-      newSaveBtn.disabled = false;
+      let res;
+      try {
+        res = await runWithRequiredConfirm(ctx, "/api/ai/sources", "POST", body, "Xác nhận thêm nguồn AI mới");
+      } finally {
+        newSaveBtn.disabled = false;
+      }
       if (!res) return;
       if (res.error) {
-        if (ctx.toast) ctx.toast("Thêm nguồn lỗi: " + res.error, 5000);
+        if (ctx.toast) ctx.toast("Thêm nguồn lỗi: " + formatAiError(res.error), 5000);
         return;
       }
       const item = (res && res.source && typeof res.source === "object" && res.source.id) ? res.source : res;
@@ -1496,33 +1806,51 @@
         if (ctx.toast) ctx.toast("Phản hồi máy chủ thiếu ID nguồn AI.", 4500);
         return;
       }
-      const resolvedUrl = typeof item.base_url === "string" ? item.base_url : urlVal;
+      if (isPresetId(newId) || hasOwn(byId, newId)) {
+        if (ctx.toast) ctx.toast("Mã nguồn (ID) đã tồn tại: " + newId, 4500);
+        return;
+      }
+      const resolvedUrl = typeof item.base_url === "string" ? item.base_url : (body.base_url || "");
+      const resolvedName = (item.name && String(item.name).trim())
+        || (item.label && String(item.label).trim())
+        || nameVal;
+      let resolvedModel = isHaTpl ? "" : modelVal;
+      if (typeof item.model === "string") resolvedModel = item.model;
+      let resolvedAgent = isHaTpl ? agentVal : "";
+      if (typeof item.agent_id === "string") resolvedAgent = item.agent_id;
+      const resolvedIsLan = typeof item.is_lan === "boolean"
+        ? item.is_lan
+        : (isHaTpl || isLocalOrLanUrl(resolvedUrl));
       const newSrc = Object.assign({}, item, {
         id: newId,
         is_preset: false,
         _fromServer: true,
-        type: normalizeSourceType(item.type, "openai_compat"),
-        name: String(item.name || item.label || nameVal),
+        type: normalizeSourceType(item.type, body.type),
+        name: String(resolvedName),
         base_url: resolvedUrl,
-        model: typeof item.model === "string" ? item.model : modelVal,
-        agent_id: typeof item.agent_id === "string" ? item.agent_id : "",
+        model: resolvedModel,
+        agent_id: resolvedAgent,
         has_key: item.has_key !== undefined ? Boolean(item.has_key) : Boolean(keyVal),
         key_hint: item.key_hint ? String(item.key_hint) : "",
         state: item.state ? String(item.state) : "ok",
-        is_lan: typeof item.is_lan === "boolean" ? item.is_lan : isLocalOrLanUrl(resolvedUrl),
+        is_lan: resolvedIsLan,
+        uses_supervisor: Boolean(item.uses_supervisor),
       });
-      const existingIdx = sources.findIndex((s) => s && s.id === newSrc.id);
-      if (existingIdx >= 0) sources[existingIdx] = newSrc;
-      else sources.push(newSrc);
+      sources.push(newSrc);
       byId[newSrc.id] = newSrc;
       selectedId = newSrc.id;
       if (res.is_default || item.is_default || !defaultId) {
         defaultId = newSrc.id;
       }
       newNameIn.value = "";
+      newIdIn.value = "";
       newUrlIn.value = "";
+      lastAutoUrl = "";
       newKeyField.input.value = "";
       newModelIn.value = "";
+      newAgentIn.value = "";
+      newPresetSel.value = "openai_compat";
+      syncAddFormTemplate();
       syncNewScopePill();
       addForm.hidden = true;
       autoReplyLoaded = false;

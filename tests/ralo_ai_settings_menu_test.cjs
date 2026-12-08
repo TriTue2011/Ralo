@@ -1293,6 +1293,228 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(root.querySelectorAll(".ai-plat-card").length, 7);
   });
 
+  it("thêm nguồn đặt tên + mẫu nhà cung cấp + chặn trùng ID + tải lại giữ nguyên tên + đổi tên preset custom + xoá", async () => {
+    const env = createMockEnv();
+    const calls = [];
+    const toasts = [];
+    let defaultSourceId = "gemini";
+    let customSeq = 0;
+
+    const serverSources = [
+      { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…ab12", state: "ok", is_lan: false },
+      { id: "custom", type: "openai_compat", name: "Máy chủ riêng / Proxy", base_url: "http://c2a:8080/v1", model: "glm-5.3", has_key: true, key_hint: "…9999", state: "ok", is_lan: true },
+    ];
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources" && method === "GET") {
+        return {
+          default_source_id: defaultSourceId,
+          addon_supervisor: false,
+          sources: serverSources.map((s) => Object.assign({}, s)),
+        };
+      }
+      if (url === "/api/ai/sources" && method === "POST") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        if (body.id && serverSources.some((s) => s.id === body.id)) {
+          return { error: "ai_id_da_ton_tai", status: 409 };
+        }
+        customSeq += 1;
+        const createdId = body.id || ("nguon_moi_" + customSeq);
+        const created = {
+          id: createdId,
+          type: body.type || "openai_compat",
+          name: body.name,
+          base_url: body.base_url || "",
+          model: body.model || "",
+          agent_id: body.agent_id || "",
+          has_key: Boolean(body.api_key),
+          key_hint: body.api_key ? ("…" + String(body.api_key).slice(-4)) : "",
+          state: "ok",
+          is_lan: body.type === "home_assistant" ? true : false,
+        };
+        serverSources.push(created);
+        return Object.assign({}, created);
+      }
+      if (url.startsWith("/api/ai/sources/") && method === "PUT") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        const sid = decodeURIComponent(url.slice("/api/ai/sources/".length));
+        const found = serverSources.find((s) => s.id === sid);
+        assert.ok(found, "PUT target source must exist: " + sid);
+        if (body.name) found.name = body.name;
+        if (body.base_url !== undefined) found.base_url = body.base_url;
+        if (body.model !== undefined) found.model = body.model;
+        if (body.agent_id !== undefined) found.agent_id = body.agent_id;
+        return Object.assign({}, found);
+      }
+      if (url.startsWith("/api/ai/sources/") && method === "DELETE") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        const sid = decodeURIComponent(url.slice("/api/ai/sources/".length));
+        const idx = serverSources.findIndex((s) => s.id === sid);
+        assert.ok(idx >= 0, "DELETE target source must exist: " + sid);
+        serverSources.splice(idx, 1);
+        return { ok: true };
+      }
+      return { ok: true };
+    };
+
+    const submitConfirm = async (secret = "pass-tpl") => {
+      const dlg = env.document.querySelector(".fwd-dlg");
+      assert.ok(dlg, "Confirm dialog .fwd-dlg must be open");
+      const inp = env.document.getElementById("ai-confirm-input");
+      assert.ok(inp);
+      inp.value = secret;
+      dlg.querySelector(".btn.primary").click();
+      await new Promise((r) => setTimeout(r, 0));
+    };
+
+    const ctx = {
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: (m) => toasts.push(m),
+      uiConfirm: async () => true,
+      S: {},
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings(ctx);
+    env.put(env.document.body, root);
+
+    // 1. Thêm nguồn đặt tên qua "+ Thêm nguồn AI" -> đứng đầu .ai-src-list, che key_hint, không lộ secret
+    const addBtn = env.document.getElementById("ai-add-source-btn");
+    const addForm = env.document.getElementById("ai-add-source-form");
+    addBtn.click();
+    assert.equal(addForm.hidden, false);
+
+    const presetSel = env.document.getElementById("ai-new-preset");
+    const idIn = env.document.getElementById("ai-new-id");
+    const nameIn = env.document.getElementById("ai-new-name");
+    const urlIn = env.document.getElementById("ai-new-url");
+    const keyIn = env.document.getElementById("ai-new-key");
+    const modelIn = env.document.getElementById("ai-new-model");
+    const agentIn = env.document.getElementById("ai-new-agent");
+    assert.ok(presetSel && idIn && nameIn && urlIn && keyIn && modelIn && agentIn);
+    assert.equal(presetSel.value, "openai_compat");
+
+    nameIn.value = "Claude Proxy Công Ty";
+    urlIn.value = "http://c2a:8080/v1";
+    keyIn.value = "sk-raw-secret-token-7744";
+    modelIn.value = "claude-3-7";
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-add-named");
+
+    const srcList = root.querySelector(".ai-src-list");
+    assert.equal(srcList.children[0].id, "ai-src-nguon_moi_1", "Nguồn tuỳ biến mới thêm phải đứng đầu .ai-src-list");
+    assert.ok(srcList.children[0].textContent.includes("Claude Proxy Công Ty"));
+    assert.ok(srcList.children[0].textContent.includes("…7744"));
+    assert.equal(srcList.children[0].textContent.includes("sk-raw-secret-token-7744"), false);
+    assert.equal(keyIn.value, "");
+    assert.equal(env.document.getElementById("ai-src-key-nguon_moi_1").value, "");
+
+    // 2. Chọn mẫu gemini -> tự điền URL (và không ghi đè URL do người dùng tự gõ), chọn home_assistant -> hiện #ai-new-agent và lưu
+    addBtn.click();
+    presetSel.value = "gemini";
+    presetSel.dispatchEvent({ type: "change" });
+    assert.equal(urlIn.value, "https://generativelanguage.googleapis.com/v1beta/openai");
+    nameIn.value = "Gemini Dự Phòng";
+    keyIn.value = "AIzaTestSecret3322";
+    modelIn.value = "gemini-2.5-flash";
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-add-gemini");
+
+    const gemCustomCard = env.document.getElementById("ai-src-nguon_moi_2");
+    assert.ok(gemCustomCard);
+    assert.ok(gemCustomCard.textContent.includes("Gemini Dự Phòng"));
+    assert.ok(gemCustomCard.textContent.includes("…3322"));
+    assert.equal(gemCustomCard.textContent.includes("AIzaTestSecret3322"), false);
+
+    // Kiểm tra không ghi đè URL người dùng tự nhập khi đổi mẫu, và mẫu home_assistant chuyển sang #ai-new-agent
+    addBtn.click();
+    urlIn.value = "https://example.com/custom-v1";
+    presetSel.value = "openai";
+    presetSel.dispatchEvent({ type: "change" });
+    assert.equal(urlIn.value, "https://example.com/custom-v1");
+
+    urlIn.value = "";
+    presetSel.value = "home_assistant";
+    presetSel.dispatchEvent({ type: "change" });
+    assert.equal(agentIn.parentNode.hidden, false);
+    assert.equal(modelIn.parentNode.hidden, true);
+    nameIn.value = "HA Phòng Khách";
+    urlIn.value = "http://homeassistant.local:8123";
+    keyIn.value = "ha-token-secret-5566";
+    agentIn.value = "conversation.openai_conversation";
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-add-ha");
+
+    const haCustomCard = env.document.getElementById("ai-src-nguon_moi_3");
+    assert.ok(haCustomCard);
+    assert.ok(haCustomCard.textContent.includes("HA Phòng Khách"));
+    assert.ok(haCustomCard.textContent.includes("Agent ID: conversation.openai_conversation"));
+    assert.ok(haCustomCard.textContent.includes("…5566"));
+    assert.equal(haCustomCard.textContent.includes("ha-token-secret-5566"), false);
+
+    // 3. Chặn trùng ID phía client (ID tuỳ biến đang có & preset "gemini") -> toast, KHÔNG gọi POST
+    addBtn.click();
+    const postCountBefore = calls.filter((c) => c.url === "/api/ai/sources" && c.method === "POST").length;
+    nameIn.value = "Trùng ID Custom";
+    idIn.value = "nguon_moi_1";
+    urlIn.value = "http://127.0.0.1:8080/v1";
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(calls.filter((c) => c.url === "/api/ai/sources" && c.method === "POST").length, postCountBefore);
+    assert.ok(toasts.some((t) => String(t).includes("Mã nguồn (ID) đã tồn tại: nguon_moi_1")));
+
+    idIn.value = "gemini";
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(calls.filter((c) => c.url === "/api/ai/sources" && c.method === "POST").length, postCountBefore);
+    assert.ok(toasts.some((t) => String(t).includes("Mã nguồn (ID) đã tồn tại: gemini")));
+
+    // 4. Chặn trùng ID phía server (409 ai_id_da_ton_tai) -> form vẫn mở, hiện toast tiếng Việt kèm mã lỗi, nguồn cũ còn nguyên
+    idIn.value = "nguon_trung_srv";
+    serverSources.push({ id: "nguon_trung_srv", type: "openai_compat", name: "Nguồn Gốc Server", base_url: "http://127.0.0.1:9001/v1", model: "m1", has_key: false, state: "ok", is_lan: true });
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-dup-srv");
+    assert.equal(addForm.hidden, false, "Form phải giữ mở khi server trả lỗi ai_id_da_ton_tai");
+    assert.ok(toasts.some((t) => String(t).includes("(ai_id_da_ton_tai)")));
+    assert.equal(serverSources.find((s) => s.id === "nguon_trung_srv").name, "Nguồn Gốc Server");
+    env.document.getElementById("ai-new-cancel-btn").click();
+
+    // 5. Đổi tên preset "custom" -> lưu & hiển thị tên mới trên cả card và platform card
+    const customPresetCard = env.document.getElementById("ai-src-custom");
+    const customPresetNameIn = env.document.getElementById("ai-src-name-custom");
+    assert.ok(customPresetNameIn);
+    customPresetNameIn.value = "Proxy GLM Riêng";
+    customPresetCard.querySelector(".ai-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-rename-preset");
+
+    assert.ok(env.document.getElementById("ai-src-custom").textContent.includes("Proxy GLM Riêng"));
+    assert.ok(root.querySelector('[data-source-id="custom"]').textContent.includes("Proxy GLM Riêng"));
+
+    // 6. Reload toàn bộ (renderAiSettings chạy lại từ mock server) -> giữ nguyên tên nguồn đã lưu
+    const reloadedRoot = await env.RaloAiSettings.renderAiSettings(ctx);
+    env.put(env.document.body, reloadedRoot);
+    assert.ok(env.document.getElementById("ai-src-nguon_moi_1").textContent.includes("Claude Proxy Công Ty"));
+    assert.ok(env.document.getElementById("ai-src-nguon_moi_2").textContent.includes("Gemini Dự Phòng"));
+    assert.ok(env.document.getElementById("ai-src-nguon_moi_3").textContent.includes("HA Phòng Khách"));
+    assert.ok(env.document.getElementById("ai-src-custom").textContent.includes("Proxy GLM Riêng"));
+
+    // 7. Xoá nguồn tuỳ biến -> biến mất khỏi DOM và backend
+    env.document.getElementById("ai-src-nguon_moi_2").querySelector(".ai-delete-src-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-del-named");
+    assert.equal(env.document.getElementById("ai-src-nguon_moi_2"), null);
+    assert.equal(serverSources.some((s) => s.id === "nguon_moi_2"), false);
+  });
+
   it("cô lập nguồn AI theo tài khoản khi dùng withAcct với hai tài khoản acc_a và acc_b", async () => {
     const env = createMockEnv();
     const calls = [];
