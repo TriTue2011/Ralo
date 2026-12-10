@@ -641,6 +641,8 @@ function setTab(tab) {
   if (tab === "timeline" && typeof window !== "undefined" && window.RaloTimeline) {
     if (typeof window.RaloTimeline.init === "function") window.RaloTimeline.init({ api, apiForm, withAcct, h, uiConfirm, toast, S, onMobileStatus });
     if (typeof window.RaloTimeline.render === "function") window.RaloTimeline.render();
+  } else if (tab !== "timeline" && typeof window !== "undefined" && window.RaloTimeline && typeof window.RaloTimeline.onLeave === "function") {
+    window.RaloTimeline.onLeave();
   }
   if (tab === "watch") renderWatch();
   if (tab === "cloud") renderCloud();
