@@ -1614,4 +1614,191 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
     assert.equal(putAr.body.nguoi_cu_the[0].id, "u_vip_99");
     assert.equal(putAr.body.nguoi_cu_the[0].ai_source_id, "nguon_vip_1");
   });
+
+  it("liệt kê đúng TÊN của nhiều nguồn cùng loại (2 nguồn Gemini tên khác nhau) trong cả nhóm cố định lẫn người cụ thể và lưu từng nguồn riêng", async () => {
+    const calls = [];
+    let configState = {
+      bat_tong: true,
+      cooldown_s: 30,
+      min_confidence: 0.25,
+      nguoi_la: { bat: false, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      danh_ba: { bat: true, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      nguoi_cu_the: [
+        { id: "u_khach_1", label: "Khách Hàng 1", bat: true, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      ],
+      nhom: [],
+    };
+    const serverSources = [
+      { id: "gemini_personal", type: "gemini", name: "Gemini Cá Nhân", model: "gemini-2.5-flash", has_key: true, state: "ok" },
+      { id: "gemini_work", type: "gemini", name: "Gemini Công Việc", model: "gemini-2.5-pro", has_key: true, state: "ok" },
+    ];
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources" && method === "GET") {
+        return { default_source_id: "gemini_personal", sources: serverSources.map((s) => Object.assign({}, s)) };
+      }
+      if (url === "/api/ai/autoreply" && method === "GET") return configState;
+      if (url === "/api/ai/autoreply" && method === "PUT") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        configState = Object.assign({}, configState, body);
+        delete configState.confirm;
+        return configState;
+      }
+      if (url === "/api/ai/kb/categories" && method === "GET") return { categories: [] };
+      if (url.startsWith("/api/ai/autoreply/logs") && method === "GET") return { logs: [] };
+      return { ok: true };
+    };
+
+    const env = createMockEnv();
+    const submitConfirmModal = async (secret = "pass-two-gemini") => {
+      const dlg = env.document.querySelector(".fwd-dlg");
+      if (!dlg) return false;
+      const confirmInput = env.document.getElementById("ai-confirm-input") || dlg.querySelector("input");
+      if (confirmInput) confirmInput.value = secret;
+      const okBtn = dlg.querySelector(".btn.primary");
+      if (okBtn) okBtn.click();
+      await tick();
+      return true;
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+    env.document.getElementById("ai-tab-autoreply").click();
+    await tick();
+
+    const strangerSel = root.querySelector('[data-group-kind="nguoi_la"] [data-ar-field="ai_source_id"]');
+    const friendSel = root.querySelector('[data-group-kind="danh_ba"] [data-ar-field="ai_source_id"]');
+    const userCard = root.querySelectorAll(".ai-ar-specific-row").find((r) => r.getAttribute("data-group-kind") === "nguoi_cu_the");
+    const userSel = userCard ? userCard.querySelector('[data-ar-field="ai_source_id"]') : null;
+    assert.ok(strangerSel && friendSel && userSel);
+
+    for (const sel of [strangerSel, friendSel, userSel]) {
+      const opts = sel.querySelectorAll("option").map((o) => ({ value: o.value, text: o.textContent }));
+      assert.ok(opts.some((o) => o.value === "gemini_personal" && o.text === "Gemini Cá Nhân"), "Phải liệt kê Gemini Cá Nhân");
+      assert.ok(opts.some((o) => o.value === "gemini_work" && o.text === "Gemini Công Việc"), "Phải liệt kê Gemini Công Việc");
+    }
+
+    const summary = env.document.getElementById("ai-ar-matrix").querySelector(".ai-ar-missing-summary");
+    assert.ok(!summary || summary.hidden === true, "Không có nguồn thiếu thì cảnh báo tổng phải ẩn");
+
+    friendSel.value = "gemini_personal";
+    friendSel.dispatchEvent({ type: "change" });
+    userSel.value = "gemini_work";
+    userSel.dispatchEvent({ type: "change" });
+
+    env.document.getElementById("ai-ar-save-btn").click();
+    await tick();
+    await submitConfirmModal("pass-save-2-gemini");
+
+    const putAr = calls.find((c) => c.url === "/api/ai/autoreply" && c.method === "PUT");
+    assert.ok(putAr);
+    assert.equal(putAr.body.danh_ba.ai_source_id, "gemini_personal");
+    assert.equal(putAr.body.nguoi_cu_the[0].ai_source_id, "gemini_work");
+  });
+
+  it("khi luật trỏ tới ai_source_id đã bị xoá: giữ nguyên sel.value, hiện cảnh báo trên hàng & cảnh báo tổng, ẩn khi đổi sang nguồn hợp lệ hoặc xoá hàng", async () => {
+    let configState = {
+      bat_tong: true,
+      cooldown_s: 30,
+      min_confidence: 0.25,
+      nguoi_la: { bat: false, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      danh_ba: { bat: true, ai_source_id: "gemini_deleted_old", che_do: "tu_gui", data_scope: [] },
+      nguoi_cu_the: [
+        { id: "u_vip_1", label: "Khách A", bat: true, ai_source_id: "custom_deleted_2", che_do: "tu_gui", data_scope: [] },
+      ],
+      nhom: [],
+    };
+    const serverSources = [
+      { id: "gemini_1", type: "gemini", name: "Gemini Chính", model: "gemini-2.5-flash", has_key: true, state: "ok" },
+    ];
+
+    const api = async (url, method = "GET") => {
+      if (url === "/api/ai/sources" && method === "GET") {
+        return { default_source_id: "gemini_1", sources: serverSources.map((s) => Object.assign({}, s)) };
+      }
+      if (url === "/api/ai/autoreply" && method === "GET") return configState;
+      if (url === "/api/ai/kb/categories" && method === "GET") return { categories: [] };
+      if (url.startsWith("/api/ai/autoreply/logs") && method === "GET") return { logs: [] };
+      return { ok: true };
+    };
+
+    const env = createMockEnv();
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+    env.document.getElementById("ai-tab-autoreply").click();
+    await tick();
+
+    const matrix = env.document.getElementById("ai-ar-matrix");
+    const summary = matrix.querySelector(".ai-ar-missing-summary");
+    assert.ok(summary, "Phải có thanh cảnh báo tổng .ai-ar-missing-summary");
+    assert.equal(summary.getAttribute("role"), "alert");
+    assert.equal(summary.hidden, false, "Thanh cảnh báo tổng phải hiển thị khi có luật trỏ tới nguồn đã bị xoá");
+    assert.ok(summary.textContent.includes("gemini_deleted_old"));
+    assert.ok(summary.textContent.includes("custom_deleted_2"));
+
+    const strangerCard = root.querySelector('[data-group-kind="nguoi_la"]');
+    const friendCard = root.querySelector('[data-group-kind="danh_ba"]');
+    const userCard = root.querySelectorAll(".ai-ar-specific-row").find((r) => r.getAttribute("data-group-kind") === "nguoi_cu_the");
+    assert.ok(strangerCard && friendCard && userCard);
+
+    const strangerWarn = strangerCard.querySelector(".ai-ar-missing-src-warn");
+    assert.ok(!strangerWarn || strangerWarn.hidden === true, "nguoi_la dùng mặc định nên không hiện cảnh báo");
+
+    const friendSel = friendCard.querySelector('[data-ar-field="ai_source_id"]');
+    const friendWarn = friendCard.querySelector(".ai-ar-missing-src-warn");
+    assert.equal(friendSel.value, "gemini_deleted_old", "KHÔNG được lặng lẽ đổi sel.value sang '' hoặc nguồn khác");
+    const friendMissingOpt = friendSel.querySelectorAll("option").find((o) => o.value === "gemini_deleted_old");
+    assert.ok(friendMissingOpt && friendMissingOpt.selected === true);
+    assert.ok(friendMissingOpt.textContent.includes("đã bị xoá"));
+    assert.ok(friendWarn && friendWarn.hidden === false, "Hàng danh_ba phải hiện cảnh báo nguồn đã bị xoá");
+    assert.equal(friendWarn.getAttribute("role"), "alert");
+
+    const userSel = userCard.querySelector('[data-ar-field="ai_source_id"]');
+    const userWarn = userCard.querySelector(".ai-ar-missing-src-warn");
+    assert.equal(userSel.value, "custom_deleted_2", "KHÔNG được lặng lẽ đổi sel.value của người cụ thể");
+    assert.ok(userWarn && userWarn.hidden === false, "Hàng người cụ thể phải hiện cảnh báo nguồn đã bị xoá");
+
+    // Đổi danh_ba sang nguồn hợp lệ -> cảnh báo hàng ẩn đi, tổng vẫn hiện vì nguoi_cu_the vẫn thiếu
+    friendSel.value = "gemini_1";
+    friendSel.dispatchEvent({ type: "change" });
+    assert.equal(friendWarn.hidden, true, "Cảnh báo hàng danh_ba phải ẩn khi đổi sang nguồn hợp lệ");
+    assert.equal(summary.hidden, false, "Cảnh báo tổng vẫn phải hiện vì người cụ thể vẫn dùng nguồn đã xoá");
+
+    // Chọn lại option bị xoá trên danh_ba -> cảnh báo hàng hiện lại
+    friendSel.value = "gemini_deleted_old";
+    friendSel.dispatchEvent({ type: "change" });
+    assert.equal(friendWarn.hidden, false, "Cảnh báo hàng phải hiện lại nếu chọn lại option đã bị xoá");
+
+    // Đổi danh_ba về mặc định ("") -> cảnh báo hàng danh_ba ẩn đi
+    friendSel.value = "";
+    friendSel.dispatchEvent({ type: "change" });
+    assert.equal(friendWarn.hidden, true, "Cảnh báo hàng danh_ba phải ẩn khi chọn AI mặc định");
+    assert.equal(summary.hidden, false);
+
+    // Xoá hàng người cụ thể đang dùng nguồn đã bị xoá -> cảnh báo tổng ẩn đi động
+    const removeUserBtn = userCard.querySelector(".ai-ar-specific-actions .danger");
+    assert.ok(removeUserBtn);
+    removeUserBtn.click();
+    await tick();
+    assert.equal(summary.hidden, true, "Cảnh báo tổng phải ẩn sau khi xoá hàng cuối cùng trỏ tới nguồn đã bị xoá");
+  });
 });

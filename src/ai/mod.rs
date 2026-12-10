@@ -54,6 +54,10 @@ fn default_state() -> String {
     "ready".to_owned()
 }
 
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
@@ -63,11 +67,40 @@ pub enum SourceKind {
 
 impl SourceKind {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "openai" | "openai_compat" => Some(Self::Openai),
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai_compat" | "gemini" | "ollama" | "custom" => Some(Self::Openai),
             "ha" | "home_assistant" => Some(Self::Ha),
             _ => None,
         }
+    }
+}
+
+pub fn normalize_provider(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini" => Some("gemini"),
+        "openai" => Some("openai"),
+        "ollama" => Some("ollama"),
+        "openai_compat" | "custom" => Some("openai_compat"),
+        "ha" | "home_assistant" => Some("home_assistant"),
+        _ => None,
+    }
+}
+
+pub fn provider_from_raw_type(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini" | "ollama" | "custom" | "home_assistant" | "ha" => {
+            normalize_provider(raw)
+        }
+        _ => None,
+    }
+}
+
+pub fn default_base_url_for_provider(provider: &str) -> Option<&'static str> {
+    match provider {
+        "gemini" => Some(DEFAULT_GEMINI_BASE_URL),
+        "openai" => Some(DEFAULT_OPENAI_BASE_URL),
+        "ollama" => Some(DEFAULT_OLLAMA_BASE_URL),
+        _ => None,
     }
 }
 
@@ -76,6 +109,8 @@ pub struct SourceConfig {
     pub id: String,
     #[serde(rename = "type")]
     pub kind: SourceKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
     pub name: String,
     pub base_url: String,
     #[serde(default)]
@@ -595,7 +630,15 @@ impl AiStore {
             Some(_) => return Err("ai_id_khong_hop_le"),
         };
         let requested_kind = parse_optional_kind(body)?;
-        self.save_source_inner(None, requested_id.as_deref(), requested_kind, true, body)
+        let requested_provider = parse_optional_provider(body)?;
+        self.save_source_inner(
+            None,
+            requested_id.as_deref(),
+            requested_kind,
+            requested_provider,
+            true,
+            body,
+        )
     }
 
     pub fn upsert_source(&self, id: &str, body: &Value) -> Result<Value, &'static str> {
@@ -603,7 +646,15 @@ impl AiStore {
             return Err("ai_id_khong_hop_le");
         }
         let requested_kind = parse_optional_kind(body)?;
-        self.save_source_inner(Some(id), None, requested_kind, false, body)
+        let requested_provider = parse_optional_provider(body)?;
+        self.save_source_inner(
+            Some(id),
+            None,
+            requested_kind,
+            requested_provider,
+            false,
+            body,
+        )
     }
 
     fn save_source_inner(
@@ -611,6 +662,7 @@ impl AiStore {
         target_id: Option<&str>,
         requested_id: Option<&str>,
         requested_kind: Option<SourceKind>,
+        requested_provider: Option<&'static str>,
         create_only: bool,
         body: &Value,
     ) -> Result<Value, &'static str> {
@@ -665,8 +717,29 @@ impl AiStore {
         let prev = existing_idx.map(|i| guard.config.sources[i].clone());
         let existing_prev = prev.as_ref();
         let kind = requested_kind
+            .or_else(|| requested_provider.and_then(SourceKind::parse))
             .or_else(|| existing_prev.map(|p| p.kind))
             .unwrap_or(SourceKind::Openai);
+        if let Some(p) = requested_provider
+            && SourceKind::parse(p) != Some(kind)
+        {
+            return Err("ai_loai_khong_hop_le");
+        }
+        let type_provider = body
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(provider_from_raw_type);
+        let provider: String = if let Some(p) = requested_provider {
+            p.to_owned()
+        } else if let Some(tp) = type_provider {
+            tp.to_owned()
+        } else {
+            existing_prev
+                .map(|p| p.provider.as_str())
+                .filter(|p| p.is_empty() || SourceKind::parse(p) == Some(kind))
+                .unwrap_or("")
+                .to_owned()
+        };
 
         let base_url = match kind {
             SourceKind::Openai => {
@@ -674,8 +747,14 @@ impl AiStore {
                     if clear_key
                         && let Some(ref p) = existing_prev
                         && p.kind == SourceKind::Openai
+                        && (p.provider.is_empty()
+                            || provider.is_empty()
+                            || p.provider == provider)
                     {
                         p.base_url.clone()
+                    } else if let Some(default_url) = default_base_url_for_provider(&provider) {
+                        net_guard::validate_ai_url(default_url, self.ralo_port)?;
+                        default_url.to_owned()
                     } else {
                         return Err("ai_url_khong_hop_le");
                     }
@@ -825,6 +904,7 @@ impl AiStore {
         let source = SourceConfig {
             id: final_id.clone(),
             kind,
+            provider,
             name,
             base_url,
             model,
@@ -984,6 +1064,17 @@ fn parse_optional_kind(body: &Value) -> Result<Option<SourceKind>, &'static str>
     }
 }
 
+fn parse_optional_provider(body: &Value) -> Result<Option<&'static str>, &'static str> {
+    match body.get("provider") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => normalize_provider(s)
+            .map(Some)
+            .ok_or("ai_loai_khong_hop_le"),
+        Some(_) => Err("ai_loai_khong_hop_le"),
+    }
+}
+
 fn public_source_json(
     src: &SourceConfig,
     default_id: &str,
@@ -1016,7 +1107,7 @@ fn public_source_json(
             })
             .unwrap_or(false)
     };
-    json!({
+    let mut obj = json!({
         "id": src.id,
         "type": src.kind,
         "name": src.name,
@@ -1033,7 +1124,11 @@ fn public_source_json(
         "is_preset": is_preset_source_id(&src.id),
         "is_lan": is_lan,
         "uses_supervisor": uses_supervisor,
-    })
+    });
+    if !src.provider.is_empty() {
+        obj["provider"] = json!(src.provider);
+    }
+    obj
 }
 
 fn persist_ai_state(dir: &Path, config: &AiFile, secrets: &SecretsFile) -> Result<(), &'static str> {

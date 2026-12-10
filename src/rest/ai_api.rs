@@ -9,7 +9,8 @@ use axum::{
 use serde_json::{Value, json};
 use crate::ai::{
     AiCallError, MAX_CONTEXT_MESSAGES, SourceKind, UntrustedMessage, build_ha_prompt,
-    build_suggest_prompts, ha, openai, valid_source_id,
+    build_suggest_prompts, default_base_url_for_provider, ha, normalize_provider, openai,
+    provider_from_raw_type, valid_source_id,
 };
 use super::{App, MAX_JSON, auth, authenticated, error, read_body};
 
@@ -267,6 +268,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
     let has_draft_fields = body.get("base_url").is_some()
         || body.get("api_key").is_some()
         || body.get("type").is_some()
+        || body.get("provider").is_some()
         || body.get("agent_id").is_some();
     let is_draft = source_id.is_none() || has_draft_fields;
 
@@ -310,13 +312,46 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
         ));
     }
 
-    let kind = match body.get("type").and_then(Value::as_str) {
+    let explicit_provider = match body.get("provider") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(
+            normalize_provider(s)
+                .ok_or_else(|| error(StatusCode::BAD_REQUEST, "ai_loai_khong_hop_le"))?,
+        ),
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "ai_loai_khong_hop_le")),
+    };
+
+    let raw_type_opt = match body.get("type") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "ai_loai_khong_hop_le")),
+    };
+
+    let kind = match raw_type_opt {
         Some(raw) => SourceKind::parse(raw)
             .ok_or_else(|| error(StatusCode::BAD_REQUEST, "ai_loai_khong_hop_le"))?,
-        None => saved
-            .as_ref()
-            .map(|(s, _, _)| s.kind)
+        None => explicit_provider
+            .and_then(SourceKind::parse)
+            .or_else(|| saved.as_ref().map(|(s, _, _)| s.kind))
             .ok_or_else(|| error(StatusCode::BAD_REQUEST, "ai_loai_khong_hop_le"))?,
+    };
+    if let Some(p) = explicit_provider
+        && SourceKind::parse(p) != Some(kind)
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "ai_loai_khong_hop_le"));
+    }
+    let provider: &str = if let Some(p) = explicit_provider {
+        p
+    } else if let Some(tp) = raw_type_opt.and_then(provider_from_raw_type) {
+        tp
+    } else {
+        saved
+            .as_ref()
+            .map(|(s, _, _)| s.provider.as_str())
+            .filter(|p| p.is_empty() || SourceKind::parse(p) == Some(kind))
+            .unwrap_or("")
     };
 
     let raw_draft_url = body.get("base_url").and_then(Value::as_str);
@@ -331,6 +366,11 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
                     .as_ref()
                     .is_some_and(|(s, _, _)| s.base_url == ha::SUPERVISOR_BASE);
                 (ha::SUPERVISOR_BASE.to_owned(), matches_saved)
+            } else if kind == SourceKind::Openai
+                && trimmed.is_empty()
+                && let Some(default_url) = default_base_url_for_provider(provider)
+            {
+                (default_url.to_owned(), false)
             } else {
                 // Mượn khoá cũ chỉ khi `base_url` trong nháp trùng từng byte với bản đã lưu.
                 let matches_saved = saved
@@ -340,10 +380,23 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
             }
         }
         None => match saved.as_ref() {
-            Some((s, _, _)) => (s.base_url.clone(), s.kind == kind),
+            Some((s, _, _)) => {
+                if kind == SourceKind::Openai
+                    && s.kind != kind
+                    && let Some(default_url) = default_base_url_for_provider(provider)
+                {
+                    (default_url.to_owned(), false)
+                } else {
+                    (s.base_url.clone(), s.kind == kind)
+                }
+            }
             None => {
                 if kind == SourceKind::Ha && ha::supervisor_token().is_some() {
                     (ha::SUPERVISOR_BASE.to_owned(), false)
+                } else if kind == SourceKind::Openai
+                    && let Some(default_url) = default_base_url_for_provider(provider)
+                {
+                    (default_url.to_owned(), false)
                 } else {
                     return Err(error(StatusCode::BAD_REQUEST, "ai_url_khong_hop_le"));
                 }

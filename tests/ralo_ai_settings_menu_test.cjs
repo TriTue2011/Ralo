@@ -7,12 +7,13 @@ const { describe, it } = require("node:test");
 const vm = require("node:vm");
 
 const AI_SETTINGS_JS_PATH = path.join(__dirname, "..", "static", "zalo", "ai-settings.js");
+const AI_AUTOREPLY_JS_PATH = path.join(__dirname, "..", "static", "zalo", "ai-autoreply.js");
 
-function createMockEnv() {
+function createMockEnv(opts = {}) {
   const elements = new Map();
   const docListeners = new Map();
 
-  const matchesSelector = (node, sel) => {
+  const matchesSingle = (node, sel) => {
     if (!node || typeof node !== "object" || node.nodeType !== 1) return false;
     const s = String(sel || "").trim();
     if (!s) return false;
@@ -22,12 +23,29 @@ function createMockEnv() {
       const wantCls = s.slice(1).split(".").filter(Boolean);
       return wantCls.every((c) => nodeCls.includes(c));
     }
-    const attrM = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(s);
+    const attrM = /^([a-zA-Z0-9_-]*)\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(s);
     if (attrM) {
-      const val = node.getAttribute(attrM[1]);
-      return attrM[2] !== undefined ? val === attrM[2] : val !== null;
+      if (attrM[1] && String(node.tagName || "").toLowerCase() !== attrM[1].toLowerCase()) return false;
+      const val = node.getAttribute(attrM[2]);
+      return attrM[3] !== undefined ? val === attrM[3] : val !== null;
     }
     return String(node.tagName || "").toLowerCase() === s.toLowerCase();
+  };
+
+  const matchesSelector = (node, sel) => {
+    const parts = String(sel || "").split(",").map((x) => x.trim()).filter(Boolean);
+    return parts.some((part) => {
+      const chain = part.split(/\s+/).filter(Boolean);
+      if (chain.length <= 1) return matchesSingle(node, part);
+      if (!matchesSingle(node, chain[chain.length - 1])) return false;
+      let cur = node.parentNode;
+      for (let i = chain.length - 2; i >= 0; i--) {
+        while (cur && !matchesSingle(cur, chain[i])) cur = cur.parentNode;
+        if (!cur) return false;
+        cur = cur.parentNode;
+      }
+      return true;
+    });
   };
 
   const findAll = (root, sel, out = []) => {
@@ -285,6 +303,10 @@ function createMockEnv() {
 
   const code = fs.readFileSync(AI_SETTINGS_JS_PATH, "utf8");
   vm.runInContext(code, ctx, { filename: AI_SETTINGS_JS_PATH });
+  if (opts.loadAutoReply) {
+    const arCode = fs.readFileSync(AI_AUTOREPLY_JS_PATH, "utf8");
+    vm.runInContext(arCode, ctx, { filename: AI_AUTOREPLY_JS_PATH });
+  }
 
   const h = (tag, props, ...kids) => {
     const el = document.createElement(tag);
@@ -316,6 +338,7 @@ function createMockEnv() {
 
   return {
     RaloAiSettings: windowObj.RaloAiSettings,
+    RaloAiAutoReply: windowObj.RaloAiAutoReply || null,
     document,
     window: windowObj,
     h,
@@ -349,7 +372,7 @@ describe("static/zalo/ai-settings.js — Safari 15 & Security", () => {
 });
 
 describe("RaloAiSettings.renderAiSettings", () => {
-  it("dựng đủ 5 thẻ nền tảng, trạng thái, LAN/Internet, tải model và kiểm tra kết nối", async () => {
+  it("dựng danh sách nguồn AI thu gọn, trạng thái, LAN/Internet, tải model và kiểm tra kết nối", async () => {
     const env = createMockEnv();
     const calls = [];
     const toasts = [];
@@ -362,7 +385,9 @@ describe("RaloAiSettings.renderAiSettings", () => {
           sources: [
             { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…ab12", state: "ok", is_lan: false },
             { id: "openai", type: "openai_compat", name: "OpenAI GPT", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini", has_key: true, key_hint: "…cd34", state: "paused", is_lan: false },
+            { id: "custom", type: "openai_compat", name: "Máy chủ riêng / Proxy", base_url: "", model: "", has_key: false },
             { id: "ollama", type: "openai_compat", name: "Ollama Local", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b", has_key: false, state: "ok", is_lan: true },
+            { id: "home_assistant", type: "home_assistant", name: "Home Assistant AI", base_url: "", model: "", has_key: false },
           ],
         };
       }
@@ -394,24 +419,33 @@ describe("RaloAiSettings.renderAiSettings", () => {
     });
     env.document.body.append(root);
 
-    const platCards = root.querySelectorAll(".ai-plat-card");
-    assert.equal(platCards.length, 5);
+    // Preset chưa cấu hình (custom, home_assistant) KHÔNG hiện thành dòng
+    const rowCards = root.querySelectorAll(".ai-src-row-card");
+    assert.equal(rowCards.length, 3);
     assert.deepEqual(
-      platCards.map((c) => c.getAttribute("data-source-id")),
-      ["gemini", "openai", "custom", "ollama", "home_assistant"]
+      rowCards.map((c) => c.getAttribute("data-source-id")),
+      ["gemini", "openai", "ollama"]
     );
+    assert.equal(env.document.getElementById("ai-src-custom"), null);
+    assert.equal(env.document.getElementById("ai-src-home_assistant"), null);
 
-    const geminiCard = platCards[0];
-    const openaiCard = platCards[1];
-    const ollamaCard = platCards[3];
+    const geminiCard = rowCards[0];
+    const openaiCard = rowCards[1];
+    const ollamaCard = rowCards[2];
     assert.ok(geminiCard.querySelector(".ai-dot.ok"));
     assert.ok(openaiCard.querySelector(".ai-dot.paused"));
     assert.ok(geminiCard.textContent.includes("Ngoài Internet"));
     assert.ok(ollamaCard.textContent.includes("Trong LAN"));
+    assert.equal(geminiCard.querySelector(".ai-src-detail").hidden, true);
+    assert.equal(openaiCard.querySelector(".ai-src-detail").hidden, true);
 
-    const selectEl = env.document.getElementById("ai-model-select");
-    const inputEl = env.document.getElementById("ai-model-input");
-    const loadBtn = env.document.getElementById("ai-load-models-btn");
+    // Bấm dòng Gemini -> mở chi tiết để tải model
+    geminiCard.querySelector(".ai-src-row").click();
+    assert.equal(geminiCard.querySelector(".ai-src-detail").hidden, false);
+
+    const selectEl = env.document.getElementById("ai-src-model-select-gemini");
+    const inputEl = env.document.getElementById("ai-src-model-gemini");
+    const loadBtn = geminiCard.querySelector(".ai-load-models-btn");
     assert.ok(selectEl && inputEl && loadBtn);
     assert.equal(inputEl.value, "gemini-2.5-flash");
 
@@ -430,8 +464,11 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.ok(testResult.textContent.includes("142 ms"));
     assert.ok(testResult.textContent.includes("2 model"));
 
-    // Bấm thẻ OpenAI (đã cấu hình) -> POST /api/ai/default 403 -> xác nhận mật khẩu -> retry kèm confirm
-    openaiCard.click();
+    // Bấm dòng OpenAI -> dòng Gemini đóng lại, OpenAI mở ra -> Đặt mặc định kèm confirm
+    openaiCard.querySelector(".ai-src-row").click();
+    assert.equal(geminiCard.querySelector(".ai-src-detail").hidden, true);
+    assert.equal(openaiCard.querySelector(".ai-src-detail").hidden, false);
+    openaiCard.querySelector(".ai-set-default-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const defDlg = env.document.querySelector(".fwd-dlg");
     assert.ok(defDlg);
@@ -442,17 +479,21 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.ok(defCall);
     assert.equal(defCall.body.source_id, "openai");
 
-    // Kiểm tra kết nối lỗi trên OpenAI -> hiện bước lỗi, mã lỗi, latency_ms
+    // Kiểm tra kết nối lỗi trên OpenAI -> hiện bước lỗi, mã lỗi, latency_ms & chấm lỗi
     env.document.getElementById("ai-test-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     assert.ok(testResult.textContent.includes("auth"));
     assert.ok(testResult.textContent.includes("invalid_api_key"));
     assert.ok(testResult.textContent.includes("88 ms"));
+    assert.ok(openaiCard.querySelector(".ai-dot.err"));
 
-    // Chuyển sang Home Assistant -> hiện ô agent_id
-    platCards[4].click();
-    await new Promise((r) => setTimeout(r, 0));
-    assert.ok(env.document.getElementById("ai-ha-agent-input"));
+    // Mở "+ Thêm nguồn AI" -> Bước 1 chọn Home Assistant -> hiện ô #ai-new-agent
+    env.document.getElementById("ai-add-source-btn").click();
+    const haTplBtn = root.querySelector('[data-template-id="home_assistant"]');
+    assert.ok(haTplBtn);
+    haTplBtn.click();
+    assert.ok(env.document.getElementById("ai-new-agent"));
+    assert.equal(env.document.getElementById("ai-new-agent").parentNode.hidden, false);
   });
 
   it("che API key, nút mắt đổi type password↔text, không rò rỉ secret, gửi PUT kèm confirm và clear_key", async () => {
@@ -468,6 +509,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
           default_source_id: "gemini",
           sources: [
             { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…abcd", state: "ok", is_lan: false },
+            { id: "custom", type: "openai_compat", name: "Máy chủ riêng / Proxy", base_url: "http://c2a:8080/v1", model: "", has_key: false, state: "", is_lan: true },
           ],
         };
       }
@@ -493,12 +535,14 @@ describe("RaloAiSettings.renderAiSettings", () => {
     });
     env.document.body.append(root);
 
+    const gemCard = env.document.getElementById("ai-src-gemini");
+    gemCard.querySelector(".ai-src-row").click();
+
     const gemKeyIn = env.document.getElementById("ai-src-key-gemini");
     assert.equal(gemKeyIn.type, "password");
     assert.equal(gemKeyIn.value, "");
     assert.ok(gemKeyIn.placeholder.includes("…abcd"));
 
-    const gemCard = env.document.getElementById("ai-src-gemini");
     const eyeBtn = gemCard.querySelector(".ai-eye-btn");
     assert.equal(eyeBtn.getAttribute("aria-label"), "Hiện hoặc ẩn khoá");
     eyeBtn.click();
@@ -510,17 +554,18 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(extLink.target, "_blank");
     assert.equal(extLink.rel, "noopener noreferrer");
 
-    // Card không có key thì không hiện nút Xoá khoá
+    // Nguồn chưa có key thì không hiện nút Xoá khoá; nguồn có key thì hiện nút Xoá khoá
     const customCard = env.document.getElementById("ai-src-custom");
     assert.equal(customCard.querySelector(".ai-clear-key-btn"), null);
-    // Card có key thì hiện nút Xoá khoá
-    const gemClearBtn = gemCard.querySelector(".ai-clear-key-btn");
-    assert.ok(gemClearBtn);
+    assert.ok(gemCard.querySelector(".ai-clear-key-btn"));
 
-    // Nhập custom và bấm Lưu -> mở modal confirm .fwd-dlg
+    // Mở custom, nhập thông tin và bấm Lưu -> mở modal confirm .fwd-dlg
+    customCard.querySelector(".ai-src-row").click();
     env.document.getElementById("ai-src-url-custom").value = "http://c2a:8080/v1";
     env.document.getElementById("ai-src-model-custom").value = "glm-5.3";
     env.document.getElementById("ai-src-key-custom").value = "sk-custom-secret-xyz9";
+    customCard.querySelector(".ai-eye-btn").click();
+    assert.equal(env.document.getElementById("ai-src-key-custom").type, "text");
     customCard.querySelector(".ai-save-btn").click();
     await new Promise((r) => setTimeout(r, 0));
 
@@ -538,12 +583,15 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(putCustom.body.model, "glm-5.3");
     assert.equal(putCustom.body.api_key, "sk-custom-secret-xyz9");
     assert.equal(putCustom.body.confirm, "my-app-pass");
-    // Input key phải được xoá trắng sau khi lưu
+    // Input key phải được xoá trắng và đặt lại type password sau khi lưu
     assert.equal(env.document.getElementById("ai-src-key-custom").value, "");
+    assert.equal(env.document.getElementById("ai-src-key-custom").type, "password");
     assert.equal(renderCount, 1);
 
-    // Xoá khoá Gemini
-    gemClearBtn.click();
+    // Mở lại Gemini và xoá khoá
+    const gemCardAfter = env.document.getElementById("ai-src-gemini");
+    gemCardAfter.querySelector(".ai-src-row").click();
+    gemCardAfter.querySelector(".ai-clear-key-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const dlg2 = env.document.querySelector(".fwd-dlg");
     assert.ok(dlg2);
@@ -565,7 +613,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
 
     const api = async (url, method = "GET", body) => {
       calls.push({ url, method, body });
-      if (url === "/api/ai/sources") {
+      if (url === "/api/ai/sources" && method === "GET") {
         return {
           addon_supervisor: true,
           confirm_mode: "need_ai_pin",
@@ -575,11 +623,11 @@ describe("RaloAiSettings.renderAiSettings", () => {
       if (url === "/api/ai/pin" && method === "POST") {
         return { ok: true };
       }
-      if (url === "/api/ai/sources/home_assistant" && method === "PUT") {
+      if (url === "/api/ai/sources" && method === "POST") {
         savedHa = {
           id: "home_assistant",
           type: "ha",
-          name: "Home Assistant AI",
+          name: body.name || "Home Assistant AI",
           base_url: "http://supervisor/core",
           model: "",
           agent_id: body.agent_id,
@@ -590,6 +638,10 @@ describe("RaloAiSettings.renderAiSettings", () => {
           is_lan: true,
           uses_supervisor: true,
         };
+        return savedHa;
+      }
+      if (url === "/api/ai/sources/home_assistant" && method === "PUT") {
+        savedHa = Object.assign({}, savedHa, { agent_id: body.agent_id });
         return savedHa;
       }
       return { ok: true };
@@ -607,19 +659,26 @@ describe("RaloAiSettings.renderAiSettings", () => {
     });
     env.document.body.append(root);
 
-    const haCard = env.document.getElementById("ai-src-home_assistant");
-    assert.ok(haCard.textContent.includes("Add-on dùng token Supervisor, không cần nhập khoá"));
-    assert.equal(env.document.getElementById("ai-src-url-home_assistant"), null);
-    assert.equal(env.document.getElementById("ai-src-key-home_assistant"), null);
+    assert.equal(root.querySelectorAll(".ai-src-row-card").length, 0);
+    assert.ok(root.querySelector(".ai-src-empty"));
 
-    const haAgentIn = env.document.getElementById("ai-src-agent-home_assistant");
-    haAgentIn.value = "conversation.home_assistant";
-    haCard.querySelector(".ai-save-btn").click();
+    // Thêm nguồn Home Assistant qua luồng 2 bước
+    env.document.getElementById("ai-add-source-btn").click();
+    root.querySelector('[data-template-id="home_assistant"]').click();
+
+    const addForm = env.document.getElementById("ai-add-source-form");
+    assert.ok(addForm.textContent.includes("Add-on dùng token Supervisor, không cần nhập khoá"));
+    assert.equal(env.document.getElementById("ai-new-url-adv").hidden, true);
+    assert.equal(root.querySelector(".ai-new-url-direct").hidden, true);
+
+    const newAgentIn = env.document.getElementById("ai-new-agent");
+    newAgentIn.value = "conversation.home_assistant";
+    env.document.getElementById("ai-new-save-btn").click();
     assert.ok(toasts.some((t) => t.includes("conversation.home_assistant")));
-    assert.equal(calls.some((c) => c.method === "PUT"), false);
+    assert.equal(calls.some((c) => c.method === "POST" && c.url === "/api/ai/sources"), false);
 
-    haAgentIn.value = "conversation.claude_ha";
-    haCard.querySelector(".ai-save-btn").click();
+    newAgentIn.value = "conversation.claude_ha";
+    env.document.getElementById("ai-new-save-btn").click();
     await new Promise((r) => setTimeout(r, 0));
 
     const dlg = env.document.querySelector(".fwd-dlg");
@@ -633,7 +692,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
     dlg.querySelector(".btn.primary").click();
     assert.equal(calls.some((c) => c.url === "/api/ai/pin"), false);
     assert.ok(dlg.querySelector(".report-err").textContent.length > 0);
-    // PIN khớp -> gọi POST /api/ai/pin rồi PUT
+    // PIN khớp -> gọi POST /api/ai/pin rồi POST /api/ai/sources
     pin1.value = "123456";
     pin2.value = "123456";
     dlg.querySelector(".btn.primary").click();
@@ -643,10 +702,11 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.ok(pinCall);
     assert.equal(pinCall.body.pin, "123456");
 
-    const haPut = calls.find((c) => c.url === "/api/ai/sources/home_assistant" && c.method === "PUT");
-    assert.ok(haPut);
-    assert.equal(haPut.body.agent_id, "conversation.claude_ha");
-    assert.equal(haPut.body.confirm, "123456");
+    const haPost = calls.find((c) => c.url === "/api/ai/sources" && c.method === "POST");
+    assert.ok(haPost);
+    assert.equal(haPost.body.type, "home_assistant");
+    assert.equal(haPost.body.agent_id, "conversation.claude_ha");
+    assert.equal(haPost.body.confirm, "123456");
 
     // Tải lại trang với dữ liệu API Rust thật (type: "ha")
     const env2 = createMockEnv();
@@ -684,23 +744,27 @@ describe("RaloAiSettings.renderAiSettings", () => {
     });
     env2.document.body.append(root2);
 
-    const topHaAgentIn = env2.document.getElementById("ai-ha-agent-input");
-    assert.ok(topHaAgentIn, "Reloaded HA default source must render #ai-ha-agent-input");
-    assert.equal(topHaAgentIn.value, "conversation.claude_ha");
-    assert.equal(env2.document.getElementById("ai-model-select"), null);
-    assert.equal(env2.document.getElementById("ai-model-input"), null);
+    const haCard2 = env2.document.getElementById("ai-src-home_assistant");
+    assert.ok(haCard2);
+    haCard2.querySelector(".ai-src-row").click();
+    assert.ok(haCard2.textContent.includes("Add-on dùng token Supervisor, không cần nhập khoá"));
+    assert.equal(env2.document.getElementById("ai-src-url-home_assistant"), null);
+    assert.equal(env2.document.getElementById("ai-src-key-home_assistant"), null);
 
-    topHaAgentIn.value = "conversation.gemini_ha";
-    topHaAgentIn.dispatchEvent({ type: "input" });
-    assert.equal(env2.document.getElementById("ai-src-agent-home_assistant").value, "conversation.gemini_ha");
+    const haAgentIn2 = env2.document.getElementById("ai-src-agent-home_assistant");
+    assert.ok(haAgentIn2, "Reloaded HA source must render #ai-src-agent-home_assistant");
+    assert.equal(haAgentIn2.value, "conversation.claude_ha");
+    assert.equal(env2.document.getElementById("ai-src-model-select-home_assistant"), null);
+    assert.equal(env2.document.getElementById("ai-src-model-home_assistant"), null);
 
+    haAgentIn2.value = "conversation.gemini_ha";
     env2.document.getElementById("ai-test-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const haTest = calls2.find((c) => c.url === "/api/ai/test" && c.method === "POST");
     assert.ok(haTest);
     assert.equal(haTest.body.agent_id, "conversation.gemini_ha");
 
-    env2.document.getElementById("ai-src-home_assistant").querySelector(".ai-save-btn").click();
+    haCard2.querySelector(".ai-save-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const dlgReload = env2.document.querySelector(".fwd-dlg");
     assert.ok(dlgReload);
@@ -718,7 +782,16 @@ describe("RaloAiSettings.renderAiSettings", () => {
     const env = createMockEnv();
     const calls = [];
     const upstreamUrls = [];
-    let savedCustom = null;
+    let savedCustom = {
+      id: "custom",
+      type: "openai_compat",
+      name: "Máy chủ riêng / Proxy",
+      base_url: "http://c2a:8080",
+      model: "",
+      has_key: false,
+      state: "",
+      is_lan: true,
+    };
     let resolveSlowTest = null;
     let slowTestMode = false;
 
@@ -730,6 +803,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
           addon_supervisor: false,
           sources: [
             { id: "gemini", type: "openai_compat", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…ab12", state: "ok", is_lan: false },
+            Object.assign({}, savedCustom),
           ],
         };
       }
@@ -786,13 +860,11 @@ describe("RaloAiSettings.renderAiSettings", () => {
     });
     env.document.body.append(root);
 
-    const platCards = root.querySelectorAll(".ai-plat-card");
-    const customPlatCard = platCards.find((c) => c.getAttribute("data-source-id") === "custom");
-    assert.ok(customPlatCard);
-    customPlatCard.click();
-    await new Promise((r) => setTimeout(r, 0));
+    let customCard = env.document.getElementById("ai-src-custom");
+    assert.ok(customCard);
+    customCard.querySelector(".ai-src-row").click();
 
-    const urlIn = env.document.getElementById("ai-src-url-custom");
+    let urlIn = env.document.getElementById("ai-src-url-custom");
     const keyIn = env.document.getElementById("ai-src-key-custom");
     const modelIn = env.document.getElementById("ai-src-model-custom");
     urlIn.value = "http://c2a:8080";
@@ -801,18 +873,17 @@ describe("RaloAiSettings.renderAiSettings", () => {
     modelIn.dispatchEvent({ type: "input" });
 
     // 1. Tải model trả resolved_base_url -> cập nhật ô URL
-    env.document.getElementById("ai-load-models-btn").click();
+    customCard.querySelector(".ai-load-models-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(urlIn.value, "http://c2a:8080/v1");
 
-    // 2. Đặt lại URL thiếu /v1, bấm Kiểm tra kết nối AI -> cập nhật ô URL
+    // 2. Đặt lại URL thiếu /v1, bấm Kiểm tra kết nối trên dòng -> cập nhật ô URL
     urlIn.value = "http://c2a:8080";
-    env.document.getElementById("ai-test-btn").click();
+    customCard.querySelector(".ai-src-test-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(urlIn.value, "http://c2a:8080/v1");
 
     // 3. Lưu -> PUT gửi base_url đã chuẩn hoá có /v1
-    const customCard = env.document.getElementById("ai-src-custom");
     customCard.querySelector(".ai-save-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const dlg = env.document.querySelector(".fwd-dlg");
@@ -832,9 +903,12 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.deepEqual(upstreamUrls, ["http://c2a:8080/v1/chat/completions"]);
 
     // 5. Probe chậm về trễ không ghi đè URL mới mà người dùng đã sửa
+    customCard = env.document.getElementById("ai-src-custom");
+    customCard.querySelector(".ai-src-row").click();
+    urlIn = env.document.getElementById("ai-src-url-custom");
     slowTestMode = true;
     urlIn.value = "http://c2a:8080";
-    env.document.getElementById("ai-test-btn").click();
+    customCard.querySelector(".ai-src-test-btn").click();
     assert.equal(typeof resolveSlowTest, "function");
     urlIn.value = "http://new-proxy:9090/v1";
     resolveSlowTest({
@@ -978,6 +1052,9 @@ describe("RaloAiSettings.renderAiSettings", () => {
     });
     env1.document.body.append(root1);
 
+    const customCard1 = env1.document.getElementById("ai-src-custom");
+    customCard1.querySelector(".ai-src-row").click();
+
     // a) Render xong -> #ai-src-key-custom rỗng, placeholder chứa …1234
     const keyIn1 = env1.document.getElementById("ai-src-key-custom");
     const urlIn1 = env1.document.getElementById("ai-src-url-custom");
@@ -985,8 +1062,8 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.ok(keyIn1.placeholder.includes("…1234"));
     assert.equal(urlIn1.value, "http://c2a:8080");
 
-    // b) Bấm #ai-load-models-btn -> POST /api/ai/models gửi { source_id: "custom" }, không mở confirm, URL thành http://c2a:8080/v1
-    env1.document.getElementById("ai-load-models-btn").click();
+    // b) Bấm .ai-load-models-btn -> POST /api/ai/models gửi { source_id: "custom" }, không mở confirm, URL thành http://c2a:8080/v1
+    customCard1.querySelector(".ai-load-models-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const loadCall1 = be1.calls.find((c) => c.url === "/api/ai/models" && c.method === "POST");
     assert.ok(loadCall1);
@@ -1005,8 +1082,8 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(testResEl1.hidden, false);
     assert.ok(testResEl1.textContent.includes("Kết nối thành công"));
 
-    // d) Chọn "glm-5.3" trong #ai-model-select (dispatch "change"), bấm #ai-test-btn -> gửi { source_id: "custom", model: "glm-5.3" }, không mở confirm, thành công
-    const modelSel1 = env1.document.getElementById("ai-model-select");
+    // d) Chọn "glm-5.3" trong #ai-src-model-select-custom (dispatch "change"), bấm #ai-test-btn -> gửi { source_id: "custom", model: "glm-5.3" }
+    const modelSel1 = env1.document.getElementById("ai-src-model-select-custom");
     modelSel1.value = "glm-5.3";
     modelSel1.dispatchEvent({ type: "change" });
     env1.document.getElementById("ai-test-btn").click();
@@ -1018,7 +1095,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.ok(testResEl1.textContent.includes("Kết nối thành công"));
 
     // e) Bấm .ai-save-btn của #ai-src-custom mà không nhập lại khoá, điền mật khẩu xác nhận trong .fwd-dlg -> PUT thành công
-    env1.document.getElementById("ai-src-custom").querySelector(".ai-save-btn").click();
+    customCard1.querySelector(".ai-save-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const dlg1 = env1.document.querySelector(".fwd-dlg");
     assert.ok(dlg1);
@@ -1049,10 +1126,12 @@ describe("RaloAiSettings.renderAiSettings", () => {
     });
     env2.document.body.append(root2);
 
+    const customCard2 = env2.document.getElementById("ai-src-custom");
+    customCard2.querySelector(".ai-src-row").click();
     const urlIn2 = env2.document.getElementById("ai-src-url-custom");
     assert.equal(urlIn2.value, "http://c2a:8080");
 
-    env2.document.getElementById("ai-load-models-btn").click();
+    customCard2.querySelector(".ai-load-models-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const loadCall2 = be2.calls.find((c) => c.url === "/api/ai/models" && c.method === "POST");
     assert.ok(loadCall2);
@@ -1097,6 +1176,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
         const created = {
           id: "custom_" + customSeq,
           type: body.type || "openai_compat",
+          provider: body.provider || "openai_compat",
           name: body.name,
           base_url: body.base_url,
           model: body.model || "",
@@ -1171,33 +1251,38 @@ describe("RaloAiSettings.renderAiSettings", () => {
     });
     env.document.body.append(root);
 
-    // 1. Render 5 presets + 2 custom sources
-    let platCards = root.querySelectorAll(".ai-plat-card");
-    assert.equal(platCards.length, 7);
+    // 1. Render 1 preset đã cấu hình + 2 nguồn tuỳ biến dưới dạng 3 dòng thu gọn
+    let rowCards = root.querySelectorAll(".ai-src-row-card");
+    assert.equal(rowCards.length, 3);
     assert.deepEqual(
-      platCards.map((c) => c.getAttribute("data-source-id")),
-      ["gemini", "openai", "custom", "ollama", "home_assistant", "c2a_glm", "ext_llama"]
+      rowCards.map((c) => c.getAttribute("data-source-id")),
+      ["gemini", "c2a_glm", "ext_llama"]
     );
-    assert.ok(platCards[5].textContent.includes("Trong LAN"));
-    assert.ok(platCards[6].textContent.includes("Ngoài Internet"));
+    assert.ok(rowCards[1].textContent.includes("Trong LAN"));
+    assert.ok(rowCards[2].textContent.includes("Ngoài Internet"));
 
     const srcList = root.querySelector(".ai-src-list");
     const customCards = srcList.querySelectorAll('[data-custom-source="true"]');
     assert.equal(customCards.length, 2);
     const glmCard = env.document.getElementById("ai-src-c2a_glm");
     assert.ok(glmCard);
-    assert.ok(glmCard.querySelector(".ai-edit-btn"));
     assert.ok(glmCard.querySelector(".ai-src-test-btn"));
     assert.ok(glmCard.querySelector(".ai-set-default-btn"));
     assert.ok(glmCard.querySelector(".ai-delete-src-btn"));
 
-    // 2. Mở form "+ Thêm nguồn AI", nhập thông tin -> live scope badge -> POST /api/ai/sources
+    // 2. Mở form "+ Thêm nguồn AI" -> Bước 1 chọn loại -> Bước 2 nhập thông tin -> live scope badge -> POST /api/ai/sources
     const addBtn = env.document.getElementById("ai-add-source-btn");
     const addForm = env.document.getElementById("ai-add-source-form");
     assert.ok(addBtn && addForm);
     assert.equal(addForm.hidden, true);
     addBtn.click();
     assert.equal(addForm.hidden, false);
+    assert.equal(env.document.getElementById("ai-add-step-1").hidden, false);
+    assert.equal(env.document.getElementById("ai-add-step-2").hidden, true);
+
+    root.querySelector('[data-template-id="openai_compat"]').click();
+    assert.equal(env.document.getElementById("ai-add-step-1").hidden, true);
+    assert.equal(env.document.getElementById("ai-add-step-2").hidden, false);
 
     const newName = env.document.getElementById("ai-new-name");
     const newUrl = env.document.getElementById("ai-new-url");
@@ -1234,16 +1319,16 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(newKey.value, "", "Input key thêm mới phải được xoá trắng sau khi lưu");
     assert.equal(addForm.hidden, true);
 
-    platCards = root.querySelectorAll(".ai-plat-card");
-    assert.equal(platCards.length, 8);
-    assert.ok(platCards.some((c) => c.getAttribute("data-source-id") === "custom_1" && c.textContent.includes("Gateway Mới")));
+    rowCards = root.querySelectorAll(".ai-src-row-card");
+    assert.equal(rowCards.length, 4);
+    assert.ok(rowCards.some((c) => c.getAttribute("data-source-id") === "custom_1" && c.textContent.includes("Gateway Mới")));
     const createdCard = env.document.getElementById("ai-src-custom_1");
     assert.ok(createdCard);
 
-    // 3. Sửa nguồn custom_1
-    const editBox = createdCard.querySelector(".ai-custom-edit-box");
+    // 3. Mở rộng và sửa nguồn custom_1
+    const editBox = createdCard.querySelector(".ai-src-detail");
     assert.equal(editBox.hidden, true);
-    createdCard.querySelector(".ai-edit-btn").click();
+    createdCard.querySelector(".ai-src-row").click();
     assert.equal(editBox.hidden, false);
 
     env.document.getElementById("ai-src-name-custom_1").value = "Gateway Đã Sửa";
@@ -1259,10 +1344,11 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(putEdit.body.base_url, "http://127.0.0.1:8088/v1");
     assert.equal(putEdit.body.model, "glm-5.3-pro");
 
-    const updatedCreatedCard = env.document.getElementById("ai-src-custom_1");
+    let updatedCreatedCard = env.document.getElementById("ai-src-custom_1");
     assert.ok(updatedCreatedCard.textContent.includes("Gateway Đã Sửa"));
 
-    // 4. Kiểm tra kết nối trực tiếp trên card nguồn custom_1
+    // 4. Mở rộng dòng custom_1 -> kiểm tra kết nối trực tiếp
+    updatedCreatedCard.querySelector(".ai-src-row").click();
     updatedCreatedCard.querySelector(".ai-src-test-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     const cardTestOut = updatedCreatedCard.querySelector(".ai-src-test-result");
@@ -1281,7 +1367,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(updatedCreatedCard.querySelector(".ai-default-pill").hidden, false);
     assert.ok(root.querySelector('[data-source-id="custom_1"]').classList.contains("is-default"));
 
-    // 6. Xoá nguồn custom_1 -> DELETE /api/ai/sources/custom_1 kèm confirm, biến mất khỏi DOM
+    // 6. Xoá nguồn custom_1 -> DELETE /api/ai/sources/custom_1 kèm confirm, biến mất khỏi DOM và đồng bộ mặc định
     updatedCreatedCard.querySelector(".ai-delete-src-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     await submitConfirm("pass-del-1");
@@ -1290,7 +1376,8 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.ok(delCall);
     assert.equal(delCall.body.confirm, "pass-del-1");
     assert.equal(env.document.getElementById("ai-src-custom_1"), null);
-    assert.equal(root.querySelectorAll(".ai-plat-card").length, 7);
+    assert.equal(root.querySelectorAll(".ai-src-row-card").length, 3);
+    assert.equal(env.document.getElementById("ai-default-select").value, "gemini");
   });
 
   it("thêm nguồn đặt tên + mẫu nhà cung cấp + chặn trùng ID + tải lại giữ nguyên tên + đổi tên preset custom + xoá", async () => {
@@ -1324,6 +1411,7 @@ describe("RaloAiSettings.renderAiSettings", () => {
         const created = {
           id: createdId,
           type: body.type || "openai_compat",
+          provider: body.provider || "",
           name: body.name,
           base_url: body.base_url || "",
           model: body.model || "",
@@ -1382,11 +1470,12 @@ describe("RaloAiSettings.renderAiSettings", () => {
     const root = await env.RaloAiSettings.renderAiSettings(ctx);
     env.put(env.document.body, root);
 
-    // 1. Thêm nguồn đặt tên qua "+ Thêm nguồn AI" -> đứng đầu .ai-src-list, che key_hint, không lộ secret
+    // 1. Thêm nguồn đặt tên qua "+ Thêm nguồn AI" (Bước 1 -> Bước 2), che key_hint, không lộ secret
     const addBtn = env.document.getElementById("ai-add-source-btn");
     const addForm = env.document.getElementById("ai-add-source-form");
     addBtn.click();
     assert.equal(addForm.hidden, false);
+    root.querySelector('[data-template-id="openai_compat"]').click();
 
     const presetSel = env.document.getElementById("ai-new-preset");
     const idIn = env.document.getElementById("ai-new-id");
@@ -1406,18 +1495,18 @@ describe("RaloAiSettings.renderAiSettings", () => {
     await new Promise((r) => setTimeout(r, 0));
     await submitConfirm("pass-add-named");
 
-    const srcList = root.querySelector(".ai-src-list");
-    assert.equal(srcList.children[0].id, "ai-src-nguon_moi_1", "Nguồn tuỳ biến mới thêm phải đứng đầu .ai-src-list");
-    assert.ok(srcList.children[0].textContent.includes("Claude Proxy Công Ty"));
-    assert.ok(srcList.children[0].textContent.includes("…7744"));
-    assert.equal(srcList.children[0].textContent.includes("sk-raw-secret-token-7744"), false);
+    const row1 = env.document.getElementById("ai-src-nguon_moi_1");
+    assert.ok(row1, "Nguồn tuỳ biến mới thêm phải xuất hiện trong .ai-src-list");
+    assert.ok(row1.textContent.includes("Claude Proxy Công Ty"));
+    row1.querySelector(".ai-src-row").click();
+    assert.ok(env.document.getElementById("ai-src-key-nguon_moi_1").placeholder.includes("…7744"));
+    assert.equal(row1.textContent.includes("sk-raw-secret-token-7744"), false);
     assert.equal(keyIn.value, "");
     assert.equal(env.document.getElementById("ai-src-key-nguon_moi_1").value, "");
 
     // 2. Chọn mẫu gemini -> tự điền URL (và không ghi đè URL do người dùng tự gõ), chọn home_assistant -> hiện #ai-new-agent và lưu
     addBtn.click();
-    presetSel.value = "gemini";
-    presetSel.dispatchEvent({ type: "change" });
+    root.querySelector('[data-template-id="gemini"]').click();
     assert.equal(urlIn.value, "https://generativelanguage.googleapis.com/v1beta/openai");
     nameIn.value = "Gemini Dự Phòng";
     keyIn.value = "AIzaTestSecret3322";
@@ -1429,11 +1518,12 @@ describe("RaloAiSettings.renderAiSettings", () => {
     const gemCustomCard = env.document.getElementById("ai-src-nguon_moi_2");
     assert.ok(gemCustomCard);
     assert.ok(gemCustomCard.textContent.includes("Gemini Dự Phòng"));
-    assert.ok(gemCustomCard.textContent.includes("…3322"));
+    assert.ok(env.document.getElementById("ai-src-key-nguon_moi_2").placeholder.includes("…3322"));
     assert.equal(gemCustomCard.textContent.includes("AIzaTestSecret3322"), false);
 
     // Kiểm tra không ghi đè URL người dùng tự nhập khi đổi mẫu, và mẫu home_assistant chuyển sang #ai-new-agent
     addBtn.click();
+    root.querySelector('[data-template-id="openai_compat"]').click();
     urlIn.value = "https://example.com/custom-v1";
     presetSel.value = "openai";
     presetSel.dispatchEvent({ type: "change" });
@@ -1455,12 +1545,13 @@ describe("RaloAiSettings.renderAiSettings", () => {
     const haCustomCard = env.document.getElementById("ai-src-nguon_moi_3");
     assert.ok(haCustomCard);
     assert.ok(haCustomCard.textContent.includes("HA Phòng Khách"));
-    assert.ok(haCustomCard.textContent.includes("Agent ID: conversation.openai_conversation"));
-    assert.ok(haCustomCard.textContent.includes("…5566"));
+    assert.ok(haCustomCard.textContent.includes("conversation.openai_conversation"));
+    assert.ok(env.document.getElementById("ai-src-key-nguon_moi_3").placeholder.includes("…5566"));
     assert.equal(haCustomCard.textContent.includes("ha-token-secret-5566"), false);
 
     // 3. Chặn trùng ID phía client (ID tuỳ biến đang có & preset "gemini") -> toast, KHÔNG gọi POST
     addBtn.click();
+    root.querySelector('[data-template-id="openai_compat"]').click();
     const postCountBefore = calls.filter((c) => c.url === "/api/ai/sources" && c.method === "POST").length;
     nameIn.value = "Trùng ID Custom";
     idIn.value = "nguon_moi_1";
@@ -1487,8 +1578,9 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(serverSources.find((s) => s.id === "nguon_trung_srv").name, "Nguồn Gốc Server");
     env.document.getElementById("ai-new-cancel-btn").click();
 
-    // 5. Đổi tên preset "custom" -> lưu & hiển thị tên mới trên cả card và platform card
+    // 5. Mở rộng và đổi tên preset "custom" -> lưu & hiển thị tên mới
     const customPresetCard = env.document.getElementById("ai-src-custom");
+    customPresetCard.querySelector(".ai-src-row").click();
     const customPresetNameIn = env.document.getElementById("ai-src-name-custom");
     assert.ok(customPresetNameIn);
     customPresetNameIn.value = "Proxy GLM Riêng";
@@ -1497,7 +1589,6 @@ describe("RaloAiSettings.renderAiSettings", () => {
     await submitConfirm("pass-rename-preset");
 
     assert.ok(env.document.getElementById("ai-src-custom").textContent.includes("Proxy GLM Riêng"));
-    assert.ok(root.querySelector('[data-source-id="custom"]').textContent.includes("Proxy GLM Riêng"));
 
     // 6. Reload toàn bộ (renderAiSettings chạy lại từ mock server) -> giữ nguyên tên nguồn đã lưu
     const reloadedRoot = await env.RaloAiSettings.renderAiSettings(ctx);
@@ -1507,8 +1598,10 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.ok(env.document.getElementById("ai-src-nguon_moi_3").textContent.includes("HA Phòng Khách"));
     assert.ok(env.document.getElementById("ai-src-custom").textContent.includes("Proxy GLM Riêng"));
 
-    // 7. Xoá nguồn tuỳ biến -> biến mất khỏi DOM và backend
-    env.document.getElementById("ai-src-nguon_moi_2").querySelector(".ai-delete-src-btn").click();
+    // 7. Mở rộng và xoá nguồn tuỳ biến -> biến mất khỏi DOM và backend
+    const delTarget = env.document.getElementById("ai-src-nguon_moi_2");
+    delTarget.querySelector(".ai-src-row").click();
+    delTarget.querySelector(".ai-delete-src-btn").click();
     await new Promise((r) => setTimeout(r, 0));
     await submitConfirm("pass-del-named");
     assert.equal(env.document.getElementById("ai-src-nguon_moi_2"), null);
@@ -1610,8 +1703,9 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(env.document.getElementById("ai-src-src_b"), null);
     assert.equal(rootA.textContent.includes("Nguồn Riêng Acc B"), false);
 
-    // 2. Thêm nguồn AI tuỳ biến mới trên acc_a -> chỉ cập nhật acc_a, không đụng acc_b
+    // 2. Thêm nguồn AI tuỳ biến mới trên acc_a qua luồng 2 bước -> chỉ cập nhật acc_a, không đụng acc_b
     env.document.getElementById("ai-add-source-btn").click();
+    rootA.querySelector('[data-template-id="openai_compat"]').click();
     env.document.getElementById("ai-new-name").value = "Nguồn Mới Acc A";
     env.document.getElementById("ai-new-url").value = "http://127.0.0.1:9090/v1";
     env.document.getElementById("ai-new-key").value = "sk-acc-a-9999";
@@ -1642,6 +1736,238 @@ describe("RaloAiSettings.renderAiSettings", () => {
     assert.equal(env.document.getElementById("ai-src-custom_acc_a_1"), null);
     assert.equal(rootB.textContent.includes("Nguồn Riêng Acc A"), false);
     assert.equal(rootB.textContent.includes("Nguồn Mới Acc A"), false);
+  });
+
+  it("danh sách gọn, thêm nhiều nguồn Gemini theo luồng 2 bước, accordion, đồng bộ Tự trả lời và bảo mật khoá (a-e)", async () => {
+    const env = createMockEnv({ loadAutoReply: true });
+    assert.ok(env.RaloAiAutoReply, "RaloAiAutoReply must be loaded");
+    const calls = [];
+    let defaultSourceId = "gemini";
+    let seq = 0;
+
+    const serverSources = [
+      { id: "gemini", type: "openai_compat", provider: "gemini", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…0001", state: "ok", is_lan: false },
+      { id: "openai_no_key", type: "openai_compat", provider: "openai", name: "OpenAI Thiếu Khoá", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini", has_key: false, state: "", is_lan: false },
+      { id: "openai", type: "openai_compat", name: "OpenAI GPT", base_url: "", model: "", has_key: false },
+      { id: "custom", type: "openai_compat", name: "Máy chủ riêng / Proxy", base_url: "", model: "", has_key: false },
+      { id: "home_assistant", type: "home_assistant", name: "Home Assistant AI", base_url: "", model: "", has_key: false },
+    ];
+    const autoReplyConfig = {
+      bat_tong: true,
+      cooldown_s: 30,
+      min_confidence: 0.25,
+      nguoi_la: { bat: false, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      danh_ba: { bat: true, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      nguoi_cu_the: [
+        { id: "u_1", label: "Anh An", bat: true, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
+      ],
+      nhom: [],
+    };
+
+    const api = async (url, method = "GET", body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/ai/sources" && method === "GET") {
+        return {
+          default_source_id: defaultSourceId,
+          addon_supervisor: false,
+          sources: serverSources.map((s) => Object.assign({}, s)),
+        };
+      }
+      if (url === "/api/ai/sources" && method === "POST") {
+        if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        seq += 1;
+        const created = {
+          id: "gemini_custom_" + seq,
+          type: "openai",
+          provider: body.provider || "gemini",
+          name: body.name,
+          base_url: body.base_url,
+          model: body.model || "",
+          has_key: Boolean(body.api_key),
+          key_hint: body.api_key ? ("…" + String(body.api_key).slice(-4)) : "",
+          state: "ok",
+          is_lan: false,
+        };
+        serverSources.push(created);
+        return Object.assign({}, created);
+      }
+      if (url === "/api/ai/autoreply" && method === "GET") return autoReplyConfig;
+      if (url === "/api/ai/kb/categories" && method === "GET") return { categories: [] };
+      if (url.startsWith("/api/ai/autoreply/logs") && method === "GET") return { logs: [] };
+      return { ok: true };
+    };
+
+    const submitConfirm = async (secret = "pass-ae") => {
+      const dlg = env.document.querySelector(".fwd-dlg");
+      assert.ok(dlg);
+      env.document.getElementById("ai-confirm-input").value = secret;
+      dlg.querySelector(".btn.primary").click();
+      await new Promise((r) => setTimeout(r, 0));
+    };
+
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+
+    // (b) Danh sách mặc định gọn: preset chưa cấu hình không hiện, không có form/ô nhập hiện khi chưa bấm
+    const initialRows = root.querySelectorAll(".ai-src-row-card");
+    assert.equal(initialRows.length, 2);
+    assert.deepEqual(initialRows.map((r) => r.getAttribute("data-source-id")), ["gemini", "openai_no_key"]);
+    assert.equal(env.document.getElementById("ai-add-source-form").hidden, true);
+    for (const r of initialRows) {
+      assert.equal(r.querySelector(".ai-src-detail").hidden, true);
+      assert.equal(r.querySelector(".ai-src-row").getAttribute("aria-expanded"), "false");
+    }
+    const sourcesPanel = env.document.getElementById("ai-sources-panel");
+    const allInputs = sourcesPanel.querySelectorAll("input");
+    assert.ok(allInputs.length > 0);
+    for (const inp of allInputs) {
+      let cur = inp;
+      let insideHidden = false;
+      while (cur && cur !== sourcesPanel) {
+        if (cur.hidden) {
+          insideHidden = true;
+          break;
+        }
+        cur = cur.parentNode;
+      }
+      assert.equal(insideHidden, true, "Không được có <input> nào hiển thị khi chưa bấm mở: " + inp.id);
+    }
+    assert.ok(initialRows[0].querySelector(".ai-dot.ok"));
+    assert.ok(initialRows[1].querySelector(".ai-dot.paused"));
+    assert.equal(initialRows[0].querySelector(".ai-default-pill").hidden, false);
+    assert.equal(initialRows[1].querySelector(".ai-default-pill").hidden, true);
+
+    // (c) Accordion: bấm dòng 1 -> chỉ dòng 1 mở; bấm dòng 2 -> dòng 1 đóng, dòng 2 mở; bấm lại dòng 2 -> đóng
+    initialRows[0].querySelector(".ai-src-row").click();
+    assert.equal(initialRows[0].querySelector(".ai-src-row").getAttribute("aria-expanded"), "true");
+    assert.equal(initialRows[0].querySelector(".ai-src-detail").hidden, false);
+    assert.equal(initialRows[1].querySelector(".ai-src-detail").hidden, true);
+
+    initialRows[1].querySelector(".ai-src-row").click();
+    assert.equal(initialRows[0].querySelector(".ai-src-row").getAttribute("aria-expanded"), "false");
+    assert.equal(initialRows[0].querySelector(".ai-src-detail").hidden, true);
+    assert.equal(initialRows[1].querySelector(".ai-src-row").getAttribute("aria-expanded"), "true");
+    assert.equal(initialRows[1].querySelector(".ai-src-detail").hidden, false);
+
+    initialRows[1].querySelector(".ai-src-row").click();
+    assert.equal(initialRows[1].querySelector(".ai-src-detail").hidden, true);
+
+    // (a) Thêm 2 nguồn Gemini mới tên khác nhau qua luồng 2 bước; kiểm tra gợi ý tên trùng & reset khi huỷ
+    const addBtn = env.document.getElementById("ai-add-source-btn");
+    addBtn.click();
+    root.querySelector('[data-template-id="gemini"]').click();
+    assert.equal(env.document.getElementById("ai-new-name").value, "Google Gemini 2");
+    assert.equal(env.document.getElementById("ai-new-url-adv").hidden, false);
+    assert.equal(Boolean(env.document.getElementById("ai-new-url-adv").open), false);
+
+    // (e) Huỷ form thêm sau khi gõ khoá + bật mắt -> khoá phải bị xoá trắng & đổi lại type password
+    env.document.getElementById("ai-new-key").value = "AIzaCanceledDraft9999";
+    env.document.getElementById("ai-add-source-form").querySelector(".ai-eye-btn").click();
+    assert.equal(env.document.getElementById("ai-new-key").type, "text");
+    env.document.getElementById("ai-new-cancel-btn").click();
+    assert.equal(env.document.getElementById("ai-add-source-form").hidden, true);
+    assert.equal(env.document.getElementById("ai-new-key").value, "");
+    assert.equal(env.document.getElementById("ai-new-key").type, "password");
+
+    // Thêm nguồn Gemini 1
+    addBtn.click();
+    root.querySelector('[data-template-id="gemini"]').click();
+    env.document.getElementById("ai-new-name").value = "Gemini Cá Nhân";
+    env.document.getElementById("ai-new-key").value = "AIzaSecretPersonal1111";
+    env.document.getElementById("ai-new-model").value = "gemini-2.5-flash";
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-gem-1");
+
+    // Thêm nguồn Gemini 2
+    addBtn.click();
+    root.querySelector('[data-template-id="gemini"]').click();
+    env.document.getElementById("ai-new-name").value = "Gemini Công Việc";
+    env.document.getElementById("ai-new-key").value = "AIzaSecretWork2222";
+    env.document.getElementById("ai-new-model").value = "gemini-2.5-pro";
+    env.document.getElementById("ai-new-save-btn").click();
+    await new Promise((r) => setTimeout(r, 0));
+    await submitConfirm("pass-gem-2");
+
+    const rowsAfterAdd = root.querySelectorAll(".ai-src-row-card");
+    const gemIds = rowsAfterAdd.map((r) => r.getAttribute("data-source-id"));
+    assert.equal(gemIds.includes("gemini"), true, "Preset gemini gốc không được bị ghi đè");
+    assert.equal(gemIds.includes("gemini_custom_1"), true);
+    assert.equal(gemIds.includes("gemini_custom_2"), true);
+    assert.equal(new Set(gemIds).size, gemIds.length);
+    assert.ok(env.document.getElementById("ai-src-gemini").textContent.includes("Google Gemini"));
+    assert.ok(env.document.getElementById("ai-src-gemini_custom_1").textContent.includes("Gemini Cá Nhân"));
+    assert.ok(env.document.getElementById("ai-src-gemini_custom_2").textContent.includes("Gemini Công Việc"));
+
+    // (d) Ô mặc định và ô Nguồn AI trong Tự trả lời liệt kê mọi nguồn bằng TÊN
+    const defOpts = env.document.getElementById("ai-default-select").querySelectorAll("option").map((o) => ({ value: o.value, text: o.textContent }));
+    assert.ok(defOpts.some((o) => o.value === "gemini" && o.text === "Google Gemini"));
+    assert.ok(defOpts.some((o) => o.value === "gemini_custom_1" && o.text === "Gemini Cá Nhân"));
+    assert.ok(defOpts.some((o) => o.value === "gemini_custom_2" && o.text === "Gemini Công Việc"));
+
+    env.document.getElementById("ai-tab-autoreply").click();
+    await new Promise((r) => setTimeout(r, 0));
+    const arSelects = env.document.getElementById("ai-autoreply-panel").querySelectorAll('select[data-ar-field="ai_source_id"]');
+    assert.equal(arSelects.length, 3);
+    for (const sel of arSelects) {
+      const opts = sel.querySelectorAll("option").map((o) => ({ value: o.value, text: o.textContent }));
+      assert.ok(opts.some((o) => o.value === "gemini" && o.text === "Google Gemini"));
+      assert.ok(opts.some((o) => o.value === "gemini_custom_1" && o.text === "Gemini Cá Nhân"));
+      assert.ok(opts.some((o) => o.value === "gemini_custom_2" && o.text === "Gemini Công Việc"));
+    }
+
+    // (e) Khoá không xuất hiện trong toàn bộ DOM (chỉ key_hint trong placeholder)
+    const walkCheckNoSecret = (node) => {
+      if (!node || typeof node !== "object") return;
+      for (const secret of ["AIzaSecretPersonal1111", "AIzaSecretWork2222", "AIzaCanceledDraft9999"]) {
+        assert.equal(String(node.textContent || "").includes(secret), false, "Secret leaked in textContent");
+        assert.equal(String(node.value || "").includes(secret), false, "Secret leaked in value");
+        assert.equal(String(node.placeholder || "").includes(secret), false, "Secret leaked in placeholder");
+      }
+      for (const ch of node.children || []) walkCheckNoSecret(ch);
+    };
+    walkCheckNoSecret(root);
+    assert.ok(env.document.getElementById("ai-src-key-gemini_custom_1").placeholder.includes("…1111"));
+    assert.ok(env.document.getElementById("ai-src-key-gemini_custom_2").placeholder.includes("…2222"));
+
+    // Cảnh báo nguồn mặc định bị xoá khi tải trang với default_source_id không tồn tại
+    const envMissing = createMockEnv();
+    const rootMissing = await envMissing.RaloAiSettings.renderAiSettings({
+      h: envMissing.h,
+      svg: envMissing.svg,
+      put: envMissing.put,
+      section: envMissing.section,
+      api: async (url) => {
+        if (url === "/api/ai/sources") {
+          return {
+            default_source_id: "gemini_deleted_x",
+            sources: [
+              { id: "gemini", type: "openai_compat", provider: "gemini", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", has_key: true, key_hint: "…0001", state: "ok" },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    envMissing.document.body.append(rootMissing);
+    const defSelMissing = envMissing.document.getElementById("ai-default-select");
+    const defWarn = envMissing.document.getElementById("ai-default-missing-warn");
+    assert.equal(defSelMissing.value, "gemini_deleted_x");
+    assert.equal(defWarn.hidden, false);
+    assert.equal(defWarn.getAttribute("role"), "alert");
+    assert.ok(defWarn.textContent.includes("gemini_deleted_x"));
   });
 });
 

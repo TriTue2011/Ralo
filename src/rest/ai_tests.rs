@@ -17,8 +17,9 @@ use tower::ServiceExt;
 
 use crate::{
     ai::{
-        build_ha_prompt, build_suggest_prompts, ha, mask_key, sanitize_untrusted_text,
-        UntrustedMessage,
+        AiStore, DEFAULT_GEMINI_BASE_URL, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL,
+        SourceKind, UntrustedMessage, build_ha_prompt, build_suggest_prompts, ha, mask_key,
+        normalize_provider, sanitize_untrusted_text,
     },
     net_guard::{filter_resolved_addrs, is_lan_or_loopback_host, validate_ai_url},
     storage::write_private_atomic,
@@ -2760,4 +2761,473 @@ async fn put_get_delete_arbitrary_custom_source_preserves_name_and_masks_secret(
         (code, del_preset),
         (400, json!({"error": "khong_duoc_xoa_preset"}))
     );
+}
+
+#[tokio::test]
+async fn post_multiple_gemini_sources_get_preserves_names_and_delete_is_isolated() {
+    let root = Fixture::new();
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    // 1) POST nguồn Gemini thứ 1 không truyền base_url -> dùng default Google OpenAI-compat URL.
+    let secret_1 = "sk-gemini-personal-1111";
+    let (code_1, _, g1) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "gemini",
+            "name": "Gemini Cá Nhân",
+            "api_key": secret_1,
+            "model": "gemini-2.5-flash",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code_1, 201);
+    let id_1 = g1["id"].as_str().unwrap().to_owned();
+    assert!(!id_1.is_empty());
+    assert_eq!(g1["type"], "openai");
+    assert_eq!(g1["provider"], "gemini");
+    assert_eq!(g1["name"], "Gemini Cá Nhân");
+    assert_eq!(g1["base_url"], DEFAULT_GEMINI_BASE_URL);
+    assert_eq!(g1["model"], "gemini-2.5-flash");
+    assert_eq!(g1["is_preset"], false);
+    assert_eq!(g1["has_key"], true);
+    assert_eq!(g1["key_hint"], "…1111");
+    assert!(!g1.to_string().contains(secret_1));
+
+    // 2) POST nguồn Gemini thứ 2 có base_url + model riêng -> tạo id khác, không ghi đè.
+    let secret_2 = "sk-gemini-work-2222";
+    let (code_2, _, g2) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "Gemini",
+            "name": "Gemini Công Việc",
+            "base_url": "https://api.example.invalid/v1",
+            "api_key": secret_2,
+            "model": "gemini-2.5-pro",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code_2, 201);
+    let id_2 = g2["id"].as_str().unwrap().to_owned();
+    assert_ne!(id_1, id_2);
+    assert_eq!(g2["type"], "openai");
+    assert_eq!(g2["provider"], "gemini");
+    assert_eq!(g2["name"], "Gemini Công Việc");
+    assert_eq!(g2["base_url"], "https://api.example.invalid/v1");
+    assert_eq!(g2["model"], "gemini-2.5-pro");
+    assert_eq!(g2["is_preset"], false);
+    assert_eq!(g2["has_key"], true);
+    assert_eq!(g2["key_hint"], "…2222");
+    assert!(!g2.to_string().contains(secret_2));
+
+    // 3) GET /api/ai/sources trả cả 2 đúng tên, đúng provider và không lộ secret.
+    let (code_list, _, listed) = send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(code_list, 200);
+    let listed_raw = listed.to_string();
+    assert!(!listed_raw.contains(secret_1));
+    assert!(!listed_raw.contains(secret_2));
+    let sources = listed["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    let item_1 = sources.iter().find(|s| s["id"] == id_1).unwrap();
+    let item_2 = sources.iter().find(|s| s["id"] == id_2).unwrap();
+    assert_eq!(item_1["name"], "Gemini Cá Nhân");
+    assert_eq!(item_1["type"], "openai");
+    assert_eq!(item_1["provider"], "gemini");
+    assert_eq!(item_1["base_url"], DEFAULT_GEMINI_BASE_URL);
+    assert_eq!(item_2["name"], "Gemini Công Việc");
+    assert_eq!(item_2["type"], "openai");
+    assert_eq!(item_2["provider"], "gemini");
+    assert_eq!(item_2["base_url"], "https://api.example.invalid/v1");
+
+    // 4) AiStore::get_source_with_secret và resolve_default_source tra đúng từng nguồn & khoá.
+    let store = AiStore::new(&root.0, 8080, false);
+    let (s1, k1) = store.get_source_with_secret(&id_1).unwrap();
+    assert_eq!(s1.id, id_1);
+    assert_eq!(s1.kind, SourceKind::Openai);
+    assert_eq!(s1.provider, "gemini");
+    assert_eq!(s1.name, "Gemini Cá Nhân");
+    assert_eq!(s1.base_url, DEFAULT_GEMINI_BASE_URL);
+    assert_eq!(k1.as_deref(), Some(secret_1));
+
+    let (s2, k2) = store.get_source_with_secret(&id_2).unwrap();
+    assert_eq!(s2.id, id_2);
+    assert_eq!(s2.kind, SourceKind::Openai);
+    assert_eq!(s2.provider, "gemini");
+    assert_eq!(s2.name, "Gemini Công Việc");
+    assert_eq!(s2.base_url, "https://api.example.invalid/v1");
+    assert_eq!(s2.model, "gemini-2.5-pro");
+    assert_eq!(k2.as_deref(), Some(secret_2));
+
+    let (r2, rk2) = store.resolve_default_source(Some(&id_2)).unwrap();
+    assert_eq!(r2.id, id_2);
+    assert_eq!(rk2.as_deref(), Some(secret_2));
+
+    // 5) DELETE nguồn 1 không ảnh hưởng nguồn 2.
+    let (code_del, _, del_body) = send(
+        &app,
+        "DELETE",
+        &format!("/api/ai/sources/{id_1}"),
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!((code_del, del_body), (200, json!({"ok": true})));
+
+    let (code_get_1, _, _) =
+        send(&app, "GET", &format!("/api/ai/sources/{id_1}"), &cookie, "").await;
+    assert_eq!(code_get_1, 404);
+
+    let (code_list_after, _, listed_after) =
+        send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(code_list_after, 200);
+    let sources_after = listed_after["sources"].as_array().unwrap();
+    assert_eq!(sources_after.len(), 1);
+    assert_eq!(sources_after[0]["id"], id_2);
+    assert_eq!(sources_after[0]["name"], "Gemini Công Việc");
+    assert_eq!(sources_after[0]["provider"], "gemini");
+    assert_eq!(sources_after[0]["key_hint"], "…2222");
+
+    let store_after = AiStore::new(&root.0, 8080, false);
+    assert!(store_after.get_source_with_secret(&id_1).is_none());
+    let (s2_after, k2_after) = store_after.get_source_with_secret(&id_2).unwrap();
+    assert_eq!(s2_after.name, "Gemini Công Việc");
+    assert_eq!(k2_after.as_deref(), Some(secret_2));
+}
+
+#[tokio::test]
+async fn multiple_ollama_ha_sources_provider_normalization_draft_probe_and_legacy_ai_json() {
+    // 1) Kiểm tra parse không phân biệt hoa thường & chuẩn hoá provider.
+    for raw in ["openai", "OpenAI", "openai_compat", "gemini", "GEMINI", "ollama", "custom", "Custom"] {
+        assert_eq!(SourceKind::parse(raw), Some(SourceKind::Openai), "raw={raw}");
+    }
+    for raw in ["ha", "HA", "home_assistant", "Home_Assistant"] {
+        assert_eq!(SourceKind::parse(raw), Some(SourceKind::Ha), "raw={raw}");
+    }
+    assert_eq!(SourceKind::parse("khong_hop_le"), None);
+    assert_eq!(SourceKind::parse(""), None);
+
+    assert_eq!(normalize_provider("Gemini"), Some("gemini"));
+    assert_eq!(normalize_provider("OPENAI"), Some("openai"));
+    assert_eq!(normalize_provider("ollama"), Some("ollama"));
+    assert_eq!(normalize_provider("custom"), Some("openai_compat"));
+    assert_eq!(normalize_provider("openai_compat"), Some("openai_compat"));
+    assert_eq!(normalize_provider("ha"), Some("home_assistant"));
+    assert_eq!(normalize_provider("Home_Assistant"), Some("home_assistant"));
+    assert_eq!(normalize_provider("khong_hop_le"), None);
+
+    // 2) Đọc lại tệp ai.json định dạng cũ không có trường "provider".
+    let root = Fixture::new();
+    let legacy_ai_json = r#"{
+  "default": "legacy_openai",
+  "sources": [
+    {
+      "id": "legacy_openai",
+      "type": "openai",
+      "name": "Legacy OpenAI",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "gpt-4o-mini"
+    }
+  ]
+}"#;
+    write_private_atomic(&root.0.join("ai.json"), legacy_ai_json.as_bytes()).unwrap();
+    write_private_atomic(
+        &root.0.join("ai_secrets.json"),
+        br#"{"keys":{"legacy_openai":"sk-legacy-1234"}}"#,
+    )
+    .unwrap();
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (code_legacy, _, listed_legacy) = send(&app, "GET", "/api/ai/sources", &cookie, "").await;
+    assert_eq!(code_legacy, 200);
+    assert_eq!(listed_legacy["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_legacy["sources"][0]["id"], "legacy_openai");
+    assert_eq!(listed_legacy["sources"][0]["type"], "openai");
+    assert!(listed_legacy["sources"][0].get("provider").is_none());
+    assert_eq!(listed_legacy["sources"][0]["key_hint"], "…1234");
+
+    // 3) Tạo nhiều nguồn Ollama cùng loại (cái đầu không truyền base_url -> default localhost:11434/v1).
+    let (c_ol1, _, b_ol1) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "ollama",
+            "name": "Ollama Máy Chủ",
+            "model": "qwen2.5:7b",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_ol1, 201);
+    assert_eq!(b_ol1["type"], "openai");
+    assert_eq!(b_ol1["provider"], "ollama");
+    assert_eq!(b_ol1["base_url"], DEFAULT_OLLAMA_BASE_URL);
+
+    let (c_ol2, _, b_ol2) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "OLLAMA",
+            "name": "Ollama Máy Chủ",
+            "base_url": "http://192.168.1.50:11434/v1",
+            "model": "llama3.2",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_ol2, 201);
+    assert_ne!(b_ol1["id"], b_ol2["id"]);
+    assert_eq!(b_ol2["type"], "openai");
+    assert_eq!(b_ol2["provider"], "ollama");
+    assert_eq!(b_ol2["base_url"], "http://192.168.1.50:11434/v1");
+
+    // 4) Tạo nhiều nguồn Home Assistant cùng loại ("home_assistant" và "ha").
+    let (c_ha1, _, b_ha1) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "home_assistant",
+            "name": "HA Nhà",
+            "base_url": "http://192.168.1.60:8123",
+            "agent_id": "conversation.ralo_home",
+            "api_key": "ha-tok-1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_ha1, 201);
+    assert_eq!(b_ha1["type"], "ha");
+    assert_eq!(b_ha1["provider"], "home_assistant");
+
+    let (c_ha2, _, b_ha2) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "ha",
+            "name": "HA Văn Phòng",
+            "base_url": "http://192.168.1.61:8123",
+            "agent_id": "conversation.ralo_office",
+            "api_key": "ha-tok-2",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_ha2, 201);
+    assert_ne!(b_ha1["id"], b_ha2["id"]);
+    assert_eq!(b_ha2["type"], "ha");
+    assert_eq!(b_ha2["provider"], "home_assistant");
+
+    // 5) Provider không hợp lệ hoặc xung đột với type -> 400 ai_loai_khong_hop_le.
+    let (c_bad_prov, _, b_bad_prov) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "openai",
+            "provider": "khong_hop_le",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_bad_prov, b_bad_prov),
+        (400, json!({"error": "ai_loai_khong_hop_le"}))
+    );
+
+    // 6) Draft probe fallback URL và không mượn khoá cũ khi URL nháp khác bản đã lưu.
+    let (c_custom_no_url, _, b_custom_no_url) = send(
+        &app,
+        "POST",
+        "/api/ai/models",
+        &cookie,
+        json!({
+            "type": "custom",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_custom_no_url, b_custom_no_url),
+        (400, json!({"error": "ai_url_khong_hop_le"}))
+    );
+
+    let (c_ollama_default, _, b_ollama_default) = send(
+        &app,
+        "POST",
+        "/api/ai/models",
+        &cookie,
+        json!({
+            "type": "ollama",
+            "timeout_s": 1,
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_ne!(
+        (c_ollama_default, b_ollama_default.get("error").cloned()),
+        (400, Some(json!("ai_url_khong_hop_le")))
+    );
+
+    let auth_probe_b = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let apb = auth_probe_b.clone();
+    let srv_probe_b = FakeZalo::spawn(Router::new().route(
+        "/v1/models",
+        get(move |headers: HeaderMap| {
+            let apb = apb.clone();
+            async move {
+                apb.lock().unwrap().push(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                );
+                Json(json!({"data": [{"id": "gemini-2.5-flash"}]}))
+            }
+        }),
+    ))
+    .await;
+
+    let (c_saved_gem, _, b_saved_gem) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "gemini",
+            "name": "Gemini Saved",
+            "api_key": "sk-gem-saved-secret",
+            "model": "gemini-2.5-flash",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_saved_gem, 201);
+    let saved_gem_id = b_saved_gem["id"].as_str().unwrap();
+
+    let (c_probe_diff, _, _) = send(
+        &app,
+        "POST",
+        "/api/ai/models",
+        &cookie,
+        json!({
+            "source_id": saved_gem_id,
+            "provider": "gemini",
+            "base_url": format!("http://{}/v1", srv_probe_b.addr),
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_probe_diff, 200);
+    assert_eq!(auth_probe_b.lock().unwrap().as_slice(), &[None]);
+
+    // 7) Tạo nhiều nguồn OpenAI ("type": "openai_compat", "provider": "openai") không truyền base_url -> default OpenAI URL, ID phân biệt;
+    //    còn legacy {"type": "openai", "name": "No URL"} không provider/không base_url vẫn trả 400 ai_url_khong_hop_le.
+    let (c_oa1, _, b_oa1) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "openai_compat",
+            "provider": "openai",
+            "name": "OpenAI Cá Nhân",
+            "model": "gpt-4o-mini",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_oa1, 201);
+    assert_eq!(b_oa1["type"], "openai");
+    assert_eq!(b_oa1["provider"], "openai");
+    assert_eq!(b_oa1["base_url"], DEFAULT_OPENAI_BASE_URL);
+
+    let (c_oa2, _, b_oa2) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "openai_compat",
+            "provider": "openai",
+            "name": "OpenAI Công Việc",
+            "model": "gpt-4o",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_oa2, 201);
+    assert_ne!(b_oa1["id"], b_oa2["id"]);
+    assert_eq!(b_oa2["type"], "openai");
+    assert_eq!(b_oa2["provider"], "openai");
+    assert_eq!(b_oa2["base_url"], DEFAULT_OPENAI_BASE_URL);
+
+    let (c_legacy_no_url, _, b_legacy_no_url) = send(
+        &app,
+        "POST",
+        "/api/ai/sources",
+        &cookie,
+        json!({
+            "type": "openai",
+            "name": "No URL",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_legacy_no_url, b_legacy_no_url),
+        (400, json!({"error": "ai_url_khong_hop_le"}))
+    );
+
+    // 8) Xoá khoá (clear_key: true) gửi kèm "type": "openai_compat" (không gửi provider) vẫn giữ nguyên provider "gemini" và base_url đã lưu.
+    let (c_clear_gem, _, b_clear_gem) = send(
+        &app,
+        "PUT",
+        &format!("/api/ai/sources/{saved_gem_id}"),
+        &cookie,
+        json!({
+            "type": "openai_compat",
+            "name": "Gemini Saved",
+            "clear_key": true,
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_clear_gem, 200);
+    assert_eq!(b_clear_gem["provider"], "gemini");
+    assert_eq!(b_clear_gem["base_url"], DEFAULT_GEMINI_BASE_URL);
+    assert_eq!(b_clear_gem["has_key"], false);
 }

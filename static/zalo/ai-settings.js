@@ -122,6 +122,8 @@
       id: "openai_compat",
       type: "openai_compat",
       label: "OpenAI tương thích (Proxy / Máy chủ riêng / Bất kỳ)",
+      defaultName: "OpenAI tương thích",
+      shortDesc: "Proxy, c2a, Claude proxy, máy chủ riêng",
       baseUrl: "",
       urlPlaceholder: "http://c2a:8080/v1",
       modelPlaceholder: "vd: glm-5.3",
@@ -131,6 +133,8 @@
       id: "gemini",
       type: "openai_compat",
       label: "Google Gemini",
+      defaultName: "Google Gemini",
+      shortDesc: "Nhanh & Miễn phí (Google AI Studio)",
       baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
       urlPlaceholder: "https://generativelanguage.googleapis.com/v1beta/openai",
       modelPlaceholder: "gemini-2.5-flash",
@@ -140,6 +144,8 @@
       id: "openai",
       type: "openai_compat",
       label: "OpenAI GPT",
+      defaultName: "OpenAI GPT",
+      shortDesc: "GPT-4o / Mini / o3",
       baseUrl: "https://api.openai.com/v1",
       urlPlaceholder: "https://api.openai.com/v1",
       modelPlaceholder: "gpt-4o-mini",
@@ -149,6 +155,8 @@
       id: "ollama",
       type: "openai_compat",
       label: "Ollama Local / LAN",
+      defaultName: "Ollama Local",
+      shortDesc: "Chạy cục bộ / trong LAN",
       baseUrl: "http://127.0.0.1:11434/v1",
       urlPlaceholder: "http://127.0.0.1:11434/v1",
       modelPlaceholder: "qwen2.5:7b",
@@ -158,6 +166,8 @@
       id: "home_assistant",
       type: "home_assistant",
       label: "Home Assistant AI",
+      defaultName: "Home Assistant AI",
+      shortDesc: "Conversation Agent trong nhà",
       baseUrl: "",
       urlPlaceholder: "http://homeassistant.local:8123",
       agentPlaceholder: "vd: conversation.openai_conversation",
@@ -313,64 +323,101 @@
     };
   }
 
+  function resolveSourceKind(src) {
+    if (!src) return "openai_compat";
+    const prov = String(src.provider || "").trim().toLowerCase();
+    if (prov === "gemini") return "gemini";
+    if (prov === "openai") return "openai";
+    if (prov === "ollama") return "ollama";
+    if (prov === "home_assistant" || prov === "ha") return "home_assistant";
+
+    const t = normalizeSourceType(src.type, "");
+    const sid = String(src.id || "").trim().toLowerCase();
+    if (t === "home_assistant" || sid === "home_assistant") return "home_assistant";
+    if (sid === "gemini") return "gemini";
+    if (sid === "openai") return "openai";
+    if (sid === "ollama") return "ollama";
+
+    const url = String(src.base_url || "").trim().toLowerCase();
+    if (url.indexOf("generativelanguage.googleapis.com") >= 0) return "gemini";
+    if (url.indexOf("api.openai.com") >= 0) return "openai";
+    if (url.indexOf(":11434") >= 0 || url.indexOf("ollama") >= 0) return "ollama";
+
+    return "openai_compat";
+  }
+
+  function getSourceTypeLabel(src) {
+    const kind = resolveSourceKind(src);
+    if (kind === "gemini") return "Google Gemini";
+    if (kind === "openai") return "OpenAI GPT";
+    if (kind === "ollama") return "Ollama Local";
+    if (kind === "home_assistant") return "Home Assistant AI";
+    return "OpenAI tương thích";
+  }
+
   function normalizeSourcesResponse(data) {
     const rawList = Array.isArray(data)
       ? data
       : (data && Array.isArray(data.sources) ? data.sources : (data && Array.isArray(data.items) ? data.items : []));
-    const byId = Object.create(null);
-    for (let i = 0; i < rawList.length; i++) {
-      const item = rawList[i];
-      if (item && item.id) byId[item.id] = item;
-    }
     const addonSupervisor = Boolean(data && !Array.isArray(data) && data.addon_supervisor === true);
     let defaultId = "";
     if (data && !Array.isArray(data)) {
       defaultId = String(data.default_source_id || data.default_id || data.default_source || data.default || "");
     }
+    const defById = Object.create(null);
+    for (let i = 0; i < PLATFORM_DEFS.length; i++) defById[PLATFORM_DEFS[i].id] = PLATFORM_DEFS[i];
+
     const merged = [];
-    for (let i = 0; i < PLATFORM_DEFS.length; i++) {
-      const def = PLATFORM_DEFS[i];
-      const srv = byId[def.id] || null;
-      const baseUrl = srv && typeof srv.base_url === "string" ? srv.base_url : def.defaultBaseUrl;
-      const isLan = srv && typeof srv.is_lan === "boolean"
-        ? srv.is_lan
-        : (def.id === "custom" ? (baseUrl ? isLocalOrLanUrl(baseUrl) : def.defaultIsLan) : def.defaultIsLan);
-      const src = Object.assign({}, srv || {}, {
-        id: def.id,
-        is_preset: true,
-        type: normalizeSourceType(srv && srv.type, def.type),
-        name: (srv && srv.name) || def.name,
-        base_url: baseUrl,
-        model: (srv && typeof srv.model === "string") ? srv.model : "",
-        agent_id: (srv && typeof srv.agent_id === "string") ? srv.agent_id : "",
-        has_key: Boolean(srv && srv.has_key),
-        key_hint: (srv && srv.key_hint) ? String(srv.key_hint) : "",
-        state: (srv && srv.state) ? String(srv.state) : "",
-        is_lan: isLan,
-        _fromServer: Boolean(srv),
-      });
-      if (!defaultId && srv && (srv.is_default || srv.default)) defaultId = def.id;
-      merged.push(src);
-    }
-    const seenCustom = Object.create(null);
+    const seen = Object.create(null);
     for (let i = 0; i < rawList.length; i++) {
       const item = rawList[i];
-      if (!item || !item.id || isPresetId(item.id) || seenCustom[item.id]) continue;
-      seenCustom[item.id] = true;
-      const baseUrl = typeof item.base_url === "string" ? item.base_url : "";
+      if (!item || !item.id) continue;
+      const id = String(item.id);
+      if (seen[id]) continue;
+      seen[id] = true;
+
+      const isPreset = isPresetId(id) || item.is_preset === true;
+      const hasKey = Boolean(item.has_key);
+      const rawBaseUrl = typeof item.base_url === "string" ? item.base_url : "";
+      const usesSupervisor = Boolean(item.uses_supervisor);
+
+      if (isPreset && !hasKey && !String(rawBaseUrl || "").trim() && !usesSupervisor) {
+        continue;
+      }
+
+      const def = defById[id] || null;
+      const type = normalizeSourceType(item.type, def ? def.type : "openai_compat");
+      const baseUrl = rawBaseUrl || (def ? def.defaultBaseUrl : "");
+      const isHa = type === "home_assistant" || id === "home_assistant";
+      let isLan = false;
+      if (typeof item.is_lan === "boolean") {
+        isLan = item.is_lan;
+      } else if (isHa) {
+        isLan = true;
+      } else if (baseUrl) {
+        isLan = isLocalOrLanUrl(baseUrl);
+      } else if (def) {
+        isLan = Boolean(def.defaultIsLan);
+      }
+      const name = (item.name && String(item.name).trim())
+        || (item.label && String(item.label).trim())
+        || (def ? def.name : id);
+
       const src = Object.assign({}, item, {
-        id: String(item.id),
-        is_preset: false,
+        id: id,
+        is_preset: isPreset,
         _fromServer: true,
-        type: normalizeSourceType(item.type, "openai_compat"),
-        name: String(item.name || item.label || item.id),
+        type: type,
+        provider: item.provider ? String(item.provider) : (def ? def.id : ""),
+        name: String(name),
         base_url: baseUrl,
         model: typeof item.model === "string" ? item.model : "",
         agent_id: typeof item.agent_id === "string" ? item.agent_id : "",
-        has_key: Boolean(item.has_key),
+        has_key: hasKey,
         key_hint: item.key_hint ? String(item.key_hint) : "",
         state: item.state ? String(item.state) : "",
-        is_lan: typeof item.is_lan === "boolean" ? item.is_lan : isLocalOrLanUrl(baseUrl),
+        is_lan: isLan,
+        uses_supervisor: usesSupervisor,
       });
       if (!defaultId && (item.is_default || item.default)) defaultId = src.id;
       merged.push(src);
@@ -589,8 +636,15 @@
       putNodes(ctx, eyeBtn, makeIcon(ctx, nextText ? "eye_off" : "eye"));
     });
 
+    const reset = () => {
+      inp.value = "";
+      inp.type = "password";
+      eyeBtn.setAttribute("aria-pressed", "false");
+      putNodes(ctx, eyeBtn, makeIcon(ctx, "eye"));
+    };
+
     const row = h("div", { class: "field-row ai-key-row" }, inp, eyeBtn);
-    return { input: inp, eyeBtn: eyeBtn, row: row };
+    return { input: inp, eyeBtn: eyeBtn, row: row, reset: reset };
   }
 
   function keyPlaceholderFor(src, def) {
@@ -612,26 +666,16 @@
     const addonSupervisor = parsed.addonSupervisor;
     let defaultId = parsed.defaultId;
     let confirmModeState = parsed.confirmMode || "password";
+    let expandedId = "";
 
     const byId = Object.create(null);
     const defById = Object.create(null);
     for (let i = 0; i < PLATFORM_DEFS.length; i++) defById[PLATFORM_DEFS[i].id] = PLATFORM_DEFS[i];
     for (let i = 0; i < sources.length; i++) byId[sources[i].id] = sources[i];
 
-    let selectedId = defaultId && byId[defaultId] ? defaultId : "";
-    if (!selectedId) {
-      for (let i = 0; i < sources.length; i++) {
-        if (isSourceConfigured(sources[i], addonSupervisor)) {
-          selectedId = sources[i].id;
-          break;
-        }
-      }
-    }
-    if (!selectedId) selectedId = "gemini";
-
     const cardCtrls = Object.create(null);
     const loadedModelsById = Object.create(null);
-    let platCards = Object.create(null);
+    const lastTestErrorById = Object.create(null);
 
     function getDef(id) {
       if (defById[id]) return defById[id];
@@ -639,10 +683,42 @@
       return null;
     }
 
+    function sourceNeedsKey(src) {
+      if (!src) return false;
+      if (isHaSource(src)) return !(addonSupervisor || src.uses_supervisor);
+      const kind = resolveSourceKind(src);
+      if (kind === "ollama") return false;
+      if (kind === "gemini" || kind === "openai") return true;
+      if (src.state === "ok" || src.state === "active" || src.state === "ready") return false;
+      return !src.is_lan;
+    }
+
+    function getDotStatus(src) {
+      const st = String((src && src.state) || "").trim().toLowerCase();
+      if (st === "disabled" || st === "error" || st === "loi" || (src && lastTestErrorById[src.id] === true)) {
+        return { cls: "ai-dot err", label: "Lỗi" };
+      }
+      if (st === "paused") {
+        return { cls: "ai-dot paused", label: "Đang tạm dừng" };
+      }
+      if (src && !src.has_key && sourceNeedsKey(src)) {
+        return { cls: "ai-dot paused", label: "Chưa có khoá" };
+      }
+      return { cls: "ai-dot ok", label: "Sẵn sàng" };
+    }
+
+    const defaultSelect = h("select", {
+      id: "ai-default-select",
+      "aria-label": "Nguồn AI mặc định",
+    });
+    const defaultMissingWarn = h("div", {
+      id: "ai-default-missing-warn",
+      class: "notice bad ai-default-missing-warn",
+      role: "alert",
+      hidden: true,
+    });
     const testBtn = h("button", { id: "ai-test-btn", type: "button", class: "btn primary" }, makeIcon(ctx, "bolt"), " Kiểm tra kết nối AI");
     const testResultEl = h("div", { id: "ai-test-result", class: "ai-test-result", hidden: true });
-
-    const modelRowWrap = h("div", { class: "ai-model-wrap" });
 
     function populateModelSelect(selectEl, models, currentVal) {
       const opts = [h("option", { value: "" }, "-- Chọn model hoặc gõ tay --")];
@@ -674,121 +750,83 @@
       }
       if (persistToSrc && src.base_url === startUrl) {
         src.base_url = clean;
-        if (ctrl.urlMetaEl) ctrl.urlMetaEl.textContent = "Base URL: " + (clean || "—");
       }
     }
 
-    function syncSelectedModelRow() {
-      const src = byId[selectedId];
-      const def = getDef(selectedId);
-      const ctrl = cardCtrls[selectedId];
-      if (!src || !def || !ctrl) return;
-
-      if (isHaSource(src)) {
-        const agentIn = h("input", {
-          id: "ai-ha-agent-input",
-          type: "text",
-          value: ctrl.agentInput ? ctrl.agentInput.value : (src.agent_id || src.model || ""),
-          placeholder: defById.home_assistant.agentPlaceholder,
-          "aria-label": "Home Assistant agent_id",
-        });
-        agentIn.addEventListener("input", () => {
-          if (ctrl.agentInput) ctrl.agentInput.value = agentIn.value;
-        });
-        ctrl.topAgentInput = agentIn;
-        putNodes(ctx, modelRowWrap,
-          h("div", { class: "field ai-model-field" },
-            h("label", { for: "ai-ha-agent-input" }, "Agent sử dụng (agent_id)"),
-            agentIn,
-            h("p", { class: "inote" }, "Không dùng conversation.home_assistant (tránh agent mặc định tự bật/tắt thiết bị).")));
-        return;
+    function syncDefaultSelectUi() {
+      const opts = [];
+      if (sources.length === 0) {
+        opts.push(h("option", { value: "", selected: !defaultId }, "-- Chưa có nguồn AI nào --"));
+      } else if (!defaultId) {
+        opts.push(h("option", { value: "", selected: true }, "-- Chọn nguồn AI mặc định --"));
       }
-
-      const curModel = ctrl.modelInput ? ctrl.modelInput.value : (src.model || "");
-      const modelSelect = h("select", { id: "ai-model-select", "aria-label": "Danh sách model AI" });
-      populateModelSelect(modelSelect, loadedModelsById[selectedId] || [], curModel);
-
-      const modelInput = h("input", {
-        id: "ai-model-input",
-        type: "text",
-        value: curModel,
-        placeholder: def.modelPlaceholder || "Nhập tên model…",
-        "aria-label": "Tên model AI sử dụng",
-      });
-
-      const loadBtn = h("button", { id: "ai-load-models-btn", type: "button", class: "btn sm" }, "Tải model");
-
-      modelSelect.addEventListener("change", () => {
-        if (modelSelect.value) {
-          modelInput.value = modelSelect.value;
-          if (ctrl.modelInput) ctrl.modelInput.value = modelSelect.value;
-        }
-      });
-      modelInput.addEventListener("input", () => {
-        if (ctrl.modelInput) ctrl.modelInput.value = modelInput.value;
-        modelSelect.value = modelInput.value;
-      });
-      loadBtn.addEventListener("click", async () => {
-        const targetId = selectedId;
-        const targetCtrl = cardCtrls[targetId];
-        const targetSrc = byId[targetId];
-        const startUrl = targetCtrl && targetCtrl.urlInput ? targetCtrl.urlInput.value.trim() : ((targetSrc && targetSrc.base_url) || "");
-        const payload = buildDraftOrSavedPayload(targetId);
-        const isSavedProbe = !hasOwn(payload, "base_url");
-
-        loadBtn.disabled = true;
-        const res = await runWithOptionalConfirm(ctx, "/api/ai/models", "POST", payload, "Xác nhận tải danh sách model", (m) => { confirmModeState = m; }, () => confirmModeState);
-        loadBtn.disabled = false;
-        if (!res) return;
-        if (res.error) {
-          if (ctx.toast) ctx.toast("Không tải được model: " + res.error, 4500);
-          return;
-        }
-        if (!isSavedProbe || res.resolved_base_url_persisted !== false) {
-          applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, isSavedProbe);
-        }
-        const models = Array.isArray(res.models) ? res.models : [];
-        loadedModelsById[targetId] = models;
-        if (selectedId === targetId && targetCtrl && targetCtrl.topModelSelect) {
-          populateModelSelect(targetCtrl.topModelSelect, models, targetCtrl.topModelInput ? targetCtrl.topModelInput.value.trim() : "");
-        }
-        if (ctx.toast) ctx.toast("Đã tải " + models.length + " model");
-      });
-
-      ctrl.topModelSelect = modelSelect;
-      ctrl.topModelInput = modelInput;
-
-      putNodes(ctx, modelRowWrap,
-        h("div", { class: "field ai-model-field" },
-          h("label", { for: "ai-model-select" }, "Mô hình (Model) sử dụng"),
-          h("div", { class: "field-row ai-model-row" }, modelSelect, loadBtn),
-          modelInput));
+      for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
+        opts.push(h("option", { value: src.id, selected: src.id === defaultId }, src.name || src.id));
+      }
+      const isMissingDefault = Boolean(defaultId && !byId[defaultId]);
+      if (isMissingDefault) {
+        opts.push(h("option", { value: defaultId, selected: true }, defaultId + " (đã bị xoá / không tồn tại)"));
+        defaultMissingWarn.hidden = false;
+        defaultMissingWarn.textContent = "Nguồn AI mặc định \"" + defaultId + "\" đã bị xoá hoặc không tồn tại. Vui lòng chọn nguồn khác làm mặc định.";
+      } else {
+        defaultMissingWarn.hidden = true;
+        defaultMissingWarn.textContent = "";
+      }
+      putNodes(ctx, defaultSelect, opts);
+      defaultSelect.value = defaultId || "";
     }
 
-    function updatePlatformCardsUi() {
+    function syncExpandedRowsUi() {
+      for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
+        if (!src || !src.id) continue;
+        const ctrl = cardCtrls[src.id];
+        if (!ctrl) continue;
+        const isOpen = src.id === expandedId;
+        if (ctrl.detailEl) ctrl.detailEl.hidden = !isOpen;
+        if (ctrl.rowBtn) ctrl.rowBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+        if (ctrl.cardEl) {
+          if (ctrl.cardEl.classList && ctrl.cardEl.classList.toggle) {
+            ctrl.cardEl.classList.toggle("is-expanded", isOpen);
+          } else {
+            ctrl.cardEl.className = "ai-src-row-card" + (isOpen ? " is-expanded" : "") + (src.id === defaultId ? " is-default" : "");
+          }
+        }
+      }
+    }
+
+    function updateRowStatusDot(targetId) {
+      const src = byId[targetId];
+      const ctrl = cardCtrls[targetId];
+      if (!src || !ctrl || !ctrl.dotEl) return;
+      const dotInfo = getDotStatus(src);
+      ctrl.dotEl.className = dotInfo.cls;
+      ctrl.dotEl.setAttribute("title", dotInfo.label);
+      ctrl.dotEl.setAttribute("aria-label", dotInfo.label);
+    }
+
+    function updateDefaultAndRowStatesUi() {
+      syncDefaultSelectUi();
       for (let i = 0; i < sources.length; i++) {
         const id = sources[i].id;
         const src = byId[id];
-        const card = platCards[id];
-        if (card && src) {
-          const isSel = id === selectedId;
-          const isDef = id === defaultId;
-          card.setAttribute("aria-pressed", isSel ? "true" : "false");
-          if (card.classList && card.classList.toggle) {
-            card.classList.toggle("is-selected", isSel);
-            card.classList.toggle("is-default", isDef);
-          } else {
-            card.className = "ai-plat-card" + (isSel ? " is-selected" : "") + (isDef ? " is-default" : "");
-          }
-        }
         const ctrl = cardCtrls[id];
-        if (ctrl && src && src.is_preset === false) {
-          const isDef = id === defaultId;
+        const isDef = id === defaultId;
+        if (ctrl && src) {
           if (ctrl.defaultBadgeEl) ctrl.defaultBadgeEl.hidden = !isDef;
           if (ctrl.setDefaultBtn) ctrl.setDefaultBtn.disabled = isDef;
+          if (ctrl.cardEl) {
+            if (ctrl.cardEl.classList && ctrl.cardEl.classList.toggle) {
+              ctrl.cardEl.classList.toggle("is-default", isDef);
+            } else {
+              ctrl.cardEl.className = "ai-src-row-card" + (id === expandedId ? " is-expanded" : "") + (isDef ? " is-default" : "");
+            }
+          }
+          updateRowStatusDot(id);
         }
       }
-      syncSelectedModelRow();
+      syncExpandedRowsUi();
     }
 
     function buildDraftOrSavedPayload(id) {
@@ -887,7 +925,7 @@
         return false;
       }
       defaultId = targetId;
-      updatePlatformCardsUi();
+      updateDefaultAndRowStatesUi();
       const label = displayName || (byId[targetId] && byId[targetId].name) || targetId;
       if (ctx.toast) ctx.toast("Đã chọn nền tảng mặc định: " + label);
       return true;
@@ -943,6 +981,8 @@
       }
 
       if (res.ok) {
+        lastTestErrorById[targetId] = false;
+        updateRowStatusDot(targetId);
         if (!isSavedProbe || res.resolved_base_url_persisted !== false) {
           applyResolvedBaseUrl(targetId, startUrl, res.resolved_base_url, isSavedProbe);
         }
@@ -955,11 +995,13 @@
         if (extraResultEl && isLatestCard) renderResultInto(extraResultEl, "ai-test-result ai-src-test-result", "notice ok", "Kết nối thành công", detail);
         if (Array.isArray(res.models) && res.models.length) {
           loadedModelsById[targetId] = res.models;
-          if (selectedId === targetId && targetCtrl && targetCtrl.topModelSelect) {
-            populateModelSelect(targetCtrl.topModelSelect, res.models, targetCtrl.topModelInput ? targetCtrl.topModelInput.value.trim() : "");
+          if (targetCtrl && targetCtrl.modelSelect) {
+            populateModelSelect(targetCtrl.modelSelect, res.models, targetCtrl.modelInput ? targetCtrl.modelInput.value.trim() : "");
           }
         }
       } else {
+        lastTestErrorById[targetId] = true;
+        updateRowStatusDot(targetId);
         const errBits = [];
         if (res.step) errBits.push("Bước: " + res.step);
         if (res.error_code) errBits.push("Mã lỗi: " + res.error_code);
@@ -972,294 +1014,100 @@
       }
     }
 
-    testBtn.addEventListener("click", () => runProbeTest(selectedId, null));
+    defaultSelect.addEventListener("change", async () => {
+      const nextId = String(defaultSelect.value || "").trim();
+      if (!nextId || nextId === defaultId || !byId[nextId]) {
+        defaultSelect.value = defaultId || "";
+        return;
+      }
+      defaultSelect.disabled = true;
+      let ok = false;
+      try {
+        ok = await setDefaultSource(nextId, byId[nextId].name);
+      } finally {
+        defaultSelect.disabled = false;
+      }
+      if (!ok) {
+        defaultSelect.value = defaultId || "";
+      }
+    });
 
-    const platGrid = h("div", { class: "ai-plat-grid" });
+    testBtn.addEventListener("click", () => {
+      let targetId = "";
+      if (defaultId && byId[defaultId]) targetId = defaultId;
+      else if (expandedId && byId[expandedId]) targetId = expandedId;
+      else if (sources.length > 0) targetId = sources[0].id;
+      if (!targetId) {
+        if (ctx.toast) ctx.toast("Chưa có nguồn AI nào để kiểm tra.", 3500);
+        return;
+      }
+      runProbeTest(targetId, null);
+    });
+
     const sourceCardsWrap = h("div", { class: "ai-src-list" });
     let autoReplyLoaded = false;
 
-    const block1 = makeSection(ctx, "ai-default-card", "Nền tảng AI mặc định",
+    const block1 = makeSection(ctx, "ai-default-card", "Nguồn AI mặc định",
       h("div", { class: "ai-default-head" },
         h("p", { class: "inote" }, "Đồng bộ với Trợ lý AI trong chat để tóm tắt, dịch thuật và gợi ý trả lời."),
         testBtn),
-      platGrid,
-      modelRowWrap,
+      h("div", { class: "field ai-default-row" },
+        h("label", { for: "ai-default-select" }, "Nguồn mặc định"),
+        defaultSelect),
+      defaultMissingWarn,
       testResultEl);
 
-    function buildPlatCard(src) {
-      const def = getDef(src.id);
-      const dotCls = src.state === "paused"
-        ? "ai-dot paused"
-        : (isSourceConfigured(src, addonSupervisor) ? "ai-dot ok" : "ai-dot");
-      const scopeText = src.is_lan ? "Trong LAN" : "Ngoài Internet";
-      const displayName = (src.name && String(src.name).trim()) ? String(src.name).trim() : def.name;
-      const btn = h("button", {
-        type: "button",
-        class: "ai-plat-card",
-        "data-source-id": src.id,
-        "aria-pressed": src.id === selectedId ? "true" : "false",
-        onclick: async () => {
-          selectedId = src.id;
-          updatePlatformCardsUi();
-          if (!isSourceConfigured(src, addonSupervisor)) {
-            if (ctx.toast) ctx.toast("Nguồn " + displayName + " chưa cấu hình — điền thông tin bên dưới rồi bấm Lưu.");
-            const ctrl = cardCtrls[src.id];
-            const focusTarget = ctrl && (ctrl.keyInput || ctrl.urlInput || ctrl.agentInput);
-            if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
-            return;
-          }
-          await setDefaultSource(src.id, displayName);
-        },
-      },
-      h("div", { class: "ai-plat-top" },
-        h("span", { class: "ai-plat-name" }, displayName),
-        h("span", { class: dotCls, "aria-label": src.state === "paused" ? "Đang tạm dừng" : (isSourceConfigured(src, addonSupervisor) ? "Đã cấu hình" : "Chưa cấu hình") })),
-      h("div", { class: "ai-plat-desc" }, def.shortDesc),
-      h("span", { class: "pill ai-scope-pill" + (src.is_lan ? " ok" : "") }, scopeText));
-      platCards[src.id] = btn;
-      return btn;
-    }
-
-    function buildPresetSourceCard(def, src) {
-      const ctrl = {};
-      cardCtrls[def.id] = ctrl;
-      const bodyKids = [];
-
-      if (def.linkUrl) {
-        bodyKids.push(h("div", { class: "ai-src-link-row" },
-          h("a", { href: def.linkUrl, target: "_blank", rel: "noopener noreferrer", class: "ai-ext-link" }, def.linkLabel + " ↗")));
-      }
-      if (def.note) {
-        bodyKids.push(h("p", { class: "inote" }, def.note));
-      }
-
-      if (def.id === "home_assistant") {
-        if (addonSupervisor) {
-          bodyKids.push(h("div", { class: "notice" }, "Add-on dùng token Supervisor, không cần nhập khoá"));
-        } else {
-          const haUrlIn = h("input", {
-            id: "ai-src-url-" + def.id,
-            type: "url",
-            value: src.base_url || "",
-            placeholder: def.urlPlaceholder,
-          });
-          ctrl.urlInput = haUrlIn;
-          bodyKids.push(h("div", { class: "field" }, h("label", { for: "ai-src-url-" + def.id }, "URL Home Assistant"), haUrlIn));
-
-          const haKey = createPasswordField(ctx, {
-            id: "ai-src-key-" + def.id,
-            label: "Long-Lived Access Token",
-            placeholder: keyPlaceholderFor(src, def),
-          });
-          ctrl.keyInput = haKey.input;
-          bodyKids.push(h("div", { class: "field" }, h("label", { for: "ai-src-key-" + def.id }, "Long-Lived Access Token"), haKey.row));
-        }
-
-        const agentIn = h("input", {
-          id: "ai-src-agent-" + def.id,
-          type: "text",
-          value: src.agent_id || src.model || "",
-          placeholder: def.agentPlaceholder,
-        });
-        agentIn.addEventListener("input", () => {
-          if (ctrl.topAgentInput) ctrl.topAgentInput.value = agentIn.value;
-        });
-        ctrl.agentInput = agentIn;
-        bodyKids.push(h("div", { class: "field" },
-          h("label", { for: "ai-src-agent-" + def.id }, "Agent ID"),
-          agentIn,
-          h("p", { class: "inote" }, "Không dùng conversation.home_assistant (Agent mặc định có thể chạy lệnh thiết bị).")));
-      } else {
-        if (def.id === "custom") {
-          const nameIn = h("input", {
-            id: "ai-src-name-" + def.id,
-            type: "text",
-            value: src.name || def.name,
-            placeholder: "vd: Proxy GLM, Claude Proxy…",
-          });
-          ctrl.nameInput = nameIn;
-          bodyKids.push(h("div", { class: "field" }, h("label", { for: "ai-src-name-" + def.id }, "Tên nguồn"), nameIn));
-        }
-        if (def.id === "custom" || def.id === "ollama") {
-          const urlIn = h("input", {
-            id: "ai-src-url-" + def.id,
-            type: "url",
-            value: src.base_url || "",
-            placeholder: def.urlPlaceholder,
-          });
-          ctrl.urlInput = urlIn;
-          bodyKids.push(h("div", { class: "field" },
-            h("label", { for: "ai-src-url-" + def.id }, def.id === "ollama" ? "Endpoint" : "Base URL"),
-            urlIn));
-        } else {
-          const urlIn = h("input", {
-            id: "ai-src-url-" + def.id,
-            type: "url",
-            value: src.base_url || def.defaultBaseUrl,
-            placeholder: def.defaultBaseUrl,
-          });
-          ctrl.urlInput = urlIn;
-          bodyKids.push(h("details", { class: "ai-adv" },
-            h("summary", {}, "Nâng cao: Base URL"),
-            h("div", { class: "field" }, h("label", { for: "ai-src-url-" + def.id }, "Base URL"), urlIn)));
-        }
-
-        const keyField = createPasswordField(ctx, {
-          id: "ai-src-key-" + def.id,
-          label: "API Key",
-          placeholder: keyPlaceholderFor(src, def),
-        });
-        ctrl.keyInput = keyField.input;
-        bodyKids.push(h("div", { class: "field" }, h("label", { for: "ai-src-key-" + def.id }, "API Key"), keyField.row));
-
-        const modelIn = h("input", {
-          id: "ai-src-model-" + def.id,
-          type: "text",
-          value: src.model || "",
-          placeholder: def.modelPlaceholder,
-        });
-        modelIn.addEventListener("input", () => {
-          if (selectedId === def.id) {
-            if (ctrl.topModelInput) ctrl.topModelInput.value = modelIn.value;
-            if (ctrl.topModelSelect) ctrl.topModelSelect.value = modelIn.value;
-          }
-        });
-        ctrl.modelInput = modelIn;
-        bodyKids.push(h("div", { class: "field" }, h("label", { for: "ai-src-model-" + def.id }, "Model mặc định"), modelIn));
-      }
-
-      const saveBtn = h("button", { type: "button", class: "btn primary sm ai-save-btn" }, "Lưu");
-      saveBtn.addEventListener("click", async () => {
-        const nextName = (ctrl.nameInput && ctrl.nameInput.value.trim()) || src.name || def.name;
-        const body = { type: def.type, name: nextName };
-        if (def.id === "home_assistant") {
-          const agentVal = ctrl.agentInput ? ctrl.agentInput.value.trim() : "";
-          if (!agentVal) {
-            if (ctx.toast) ctx.toast("Vui lòng nhập agent_id cho Home Assistant.", 4000);
-            return;
-          }
-          if (agentVal === "conversation.home_assistant") {
-            if (ctx.toast) ctx.toast("Không dùng conversation.home_assistant vì lý do an toàn.", 5000);
-            return;
-          }
-          body.agent_id = agentVal;
-          if (!addonSupervisor) {
-            body.base_url = ctrl.urlInput ? ctrl.urlInput.value.trim() : "";
-            const keyVal = ctrl.keyInput ? ctrl.keyInput.value.trim() : "";
-            if (keyVal) body.api_key = keyVal;
-          }
-        } else {
-          let urlVal = ctrl.urlInput ? ctrl.urlInput.value.trim() : def.defaultBaseUrl;
-          if (def.id === "ollama" && !urlVal) urlVal = def.defaultBaseUrl;
-          if (!urlVal) {
-            if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
-            return;
-          }
-          body.base_url = urlVal;
-          body.model = ctrl.modelInput ? ctrl.modelInput.value.trim() : "";
-          const keyVal = ctrl.keyInput ? ctrl.keyInput.value.trim() : "";
-          if (keyVal) body.api_key = keyVal;
-        }
-
-        saveBtn.disabled = true;
-        let res;
-        try {
-          res = await runWithRequiredConfirm(ctx, "/api/ai/sources/" + encodeURIComponent(def.id), "PUT", body, "Xác nhận lưu " + def.name);
-        } finally {
-          saveBtn.disabled = false;
-        }
-        if (!res) return;
-        if (res.error) {
-          if (ctx.toast) ctx.toast("Lưu lỗi: " + formatAiError(res.error), 5000);
-          return;
-        }
-        const resolvedName = (res.name && String(res.name).trim()) ? String(res.name).trim() : nextName;
-        Object.assign(src, res, {
-          type: normalizeSourceType(res.type, def.type),
-          name: resolvedName,
-          _fromServer: true,
-        });
-        if (ctrl.keyInput) {
-          ctrl.keyInput.value = "";
-          ctrl.keyInput.placeholder = keyPlaceholderFor(src, def);
-        }
-        autoReplyLoaded = false;
-        rebuildSourcesUi();
-        if (ctx.toast) ctx.toast("Đã lưu cấu hình " + resolvedName);
-        if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
-      });
-
-      const actionKids = [saveBtn];
-      if (src.has_key && !(def.id === "home_assistant" && addonSupervisor)) {
-        const clearBtn = h("button", { type: "button", class: "btn sm danger ai-clear-key-btn" }, "Xoá khoá");
-        clearBtn.addEventListener("click", async () => {
-          clearBtn.disabled = true;
-          let res;
-          try {
-            res = await runWithRequiredConfirm(
-              ctx,
-              "/api/ai/sources/" + encodeURIComponent(def.id),
-              "PUT",
-              { type: def.type, name: src.name, clear_key: true },
-              "Xác nhận xoá khoá " + def.name
-            );
-          } finally {
-            clearBtn.disabled = false;
-          }
-          if (!res) return;
-          if (res.error) {
-            if (ctx.toast) ctx.toast("Xoá khoá lỗi: " + formatAiError(res.error), 5000);
-            return;
-          }
-          src.has_key = false;
-          src.key_hint = "";
-          if (ctrl.keyInput) {
-            ctrl.keyInput.value = "";
-            ctrl.keyInput.placeholder = keyPlaceholderFor(src, def);
-          }
-          autoReplyLoaded = false;
-          rebuildSourcesUi();
-          if (ctx.toast) ctx.toast("Đã xoá khoá " + def.name);
-          if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
-        });
-        actionKids.push(clearBtn);
-      }
-
-      const cardTitle = (src.name && src.name.trim() && src.name !== def.name) ? src.name : def.cardTitle;
-      const card = makeSection(ctx, "ai-src-" + def.id, cardTitle,
-        bodyKids,
-        h("div", { class: "field-row ai-src-actions" }, actionKids));
-      card.setAttribute("data-source-id", def.id);
-      return card;
-    }
-
-    function buildCustomSourceCard(src) {
-      const def = getDef(src.id);
+    function buildSourceRowCard(src) {
+      const def = getDef(src.id) || makeCustomSourceDef(src);
       const ctrl = {};
       cardCtrls[src.id] = ctrl;
+      const isPreset = src.is_preset === true;
       const isHa = isHaSource(src);
       const usesSup = isHa && (Boolean(src.uses_supervisor) || addonSupervisor);
+      const kind = resolveSourceKind(src);
+      const isExpanded = expandedId === src.id;
+
+      const dotInfo = getDotStatus(src);
+      const dotEl = h("span", {
+        class: dotInfo.cls,
+        title: dotInfo.label,
+        "aria-label": dotInfo.label,
+      });
+      ctrl.dotEl = dotEl;
 
       const scopeText = src.is_lan ? "Trong LAN" : "Ngoài Internet";
+      const modelSummaryText = isHa ? (src.agent_id || src.model || "—") : (src.model || "—");
       const defaultBadgeEl = h("span", { class: "pill ok ai-default-pill", hidden: src.id !== defaultId }, "Mặc định");
       ctrl.defaultBadgeEl = defaultBadgeEl;
 
-      const badgesEl = h("div", { class: "ai-custom-badges" },
-        h("span", { class: "pill" }, "Tuỳ biến"),
-        h("span", { class: "pill ai-scope-pill" + (src.is_lan ? " ok" : "") }, scopeText),
-        defaultBadgeEl);
+      const rowBtn = h("button", {
+        type: "button",
+        class: "ai-src-row",
+        "aria-expanded": isExpanded ? "true" : "false",
+        onclick: () => {
+          expandedId = expandedId === src.id ? "" : src.id;
+          syncExpandedRowsUi();
+        },
+      },
+      dotEl,
+      h("span", { class: "ai-src-row-name" }, src.name || src.id),
+      h("span", { class: "ai-src-row-type" }, getSourceTypeLabel(src)),
+      h("span", { class: "ai-src-row-model" }, modelSummaryText),
+      h("span", { class: "pill ai-scope-pill" + (src.is_lan ? " ok" : "") }, scopeText),
+      defaultBadgeEl);
+      ctrl.rowBtn = rowBtn;
 
-      const keyStatusText = src.has_key ? ("Đã lưu (" + (src.key_hint || "…") + ")") : "Chưa đặt khoá";
-      const urlMetaEl = h("div", {}, usesSup ? "Base URL: Dùng Supervisor Add-on" : ("Base URL: " + (src.base_url || "—")));
-      ctrl.urlMetaEl = urlMetaEl;
-      const metaEl = h("div", { class: "ai-custom-meta" },
-        h("div", {}, "Mã nguồn: " + src.id),
-        urlMetaEl,
-        isHa ? h("div", {}, "Agent ID: " + (src.agent_id || "—")) : h("div", {}, "Model: " + (src.model || "—")),
-        h("div", {}, "Khoá API: " + keyStatusText));
-
-      const cardTestResultEl = h("div", { class: "ai-test-result ai-src-test-result", hidden: true });
-      ctrl.testResultEl = cardTestResultEl;
+      const detailKids = [];
+      if (kind === "gemini") {
+        detailKids.push(h("div", { class: "ai-src-link-row" },
+          h("a", { href: "https://aistudio.google.com/apikey", target: "_blank", rel: "noopener noreferrer", class: "ai-ext-link" }, "Lấy key Gemini tại Google AI Studio ↗")));
+      } else if (kind === "openai") {
+        detailKids.push(h("div", { class: "ai-src-link-row" },
+          h("a", { href: "https://platform.openai.com/api-keys", target: "_blank", rel: "noopener noreferrer", class: "ai-ext-link" }, "Lấy key tại OpenAI Platform ↗")));
+      }
+      if (isHa) {
+        detailKids.push(h("p", { class: "inote" }, "Mặc định chỉ dùng cho gợi ý thủ công (P1)."));
+      }
 
       const nameIn = h("input", {
         id: "ai-src-name-" + src.id,
@@ -1268,25 +1116,48 @@
         placeholder: "Tên nguồn AI",
       });
       ctrl.nameInput = nameIn;
+      detailKids.push(h("div", { class: "field" }, h("label", { for: "ai-src-name-" + src.id }, "Tên nguồn"), nameIn));
 
-      const hideUrlKey = isHa && addonSupervisor;
-      const urlIn = h("input", {
-        id: "ai-src-url-" + src.id,
-        type: "url",
-        value: src.base_url || "",
-        placeholder: def.urlPlaceholder,
-      });
-      const keyField = createPasswordField(ctx, {
-        id: "ai-src-key-" + src.id,
-        label: isHa ? "Long-Lived Access Token" : "API Key",
-        placeholder: keyPlaceholderFor(src, def),
-      });
-      if (!hideUrlKey) {
+      const hideUrlKey = isHa && usesSup;
+      let urlIn = null;
+      let keyField = null;
+      if (hideUrlKey) {
+        detailKids.push(h("div", { class: "notice" }, "Add-on dùng token Supervisor, không cần nhập khoá"));
+      } else {
+        urlIn = h("input", {
+          id: "ai-src-url-" + src.id,
+          type: "url",
+          value: src.base_url || "",
+          placeholder: def.urlPlaceholder || def.defaultBaseUrl || "http://c2a:8080/v1",
+        });
         ctrl.urlInput = urlIn;
+
+        if (kind === "gemini" || kind === "openai") {
+          detailKids.push(h("details", { class: "ai-adv" },
+            h("summary", {}, "Nâng cao: Base URL"),
+            h("div", { class: "field" }, h("label", { for: "ai-src-url-" + src.id }, "Base URL"), urlIn)));
+        } else {
+          let urlLbl = "Base URL";
+          if (isHa) urlLbl = "URL Home Assistant";
+          else if (kind === "ollama") urlLbl = "Endpoint";
+          detailKids.push(h("div", { class: "field" },
+            h("label", { for: "ai-src-url-" + src.id }, urlLbl),
+            urlIn));
+        }
+
+        keyField = createPasswordField(ctx, {
+          id: "ai-src-key-" + src.id,
+          label: isHa ? "Long-Lived Access Token" : "API Key",
+          placeholder: keyPlaceholderFor(src, def),
+        });
         ctrl.keyInput = keyField.input;
+        detailKids.push(h("div", { class: "field" },
+          h("label", { for: "ai-src-key-" + src.id }, isHa ? "Long-Lived Access Token" : "API Key"),
+          keyField.row));
       }
 
       let modelIn = null;
+      let modelSelect = null;
       let agentIn = null;
       if (isHa) {
         agentIn = h("input", {
@@ -1295,66 +1166,90 @@
           value: src.agent_id || src.model || "",
           placeholder: def.agentPlaceholder || "vd: conversation.openai_conversation",
         });
-        agentIn.addEventListener("input", () => {
-          if (selectedId === src.id && ctrl.topAgentInput) {
-            ctrl.topAgentInput.value = agentIn.value;
-          }
-        });
         ctrl.agentInput = agentIn;
+        detailKids.push(h("div", { class: "field" },
+          h("label", { for: "ai-src-agent-" + src.id }, "Agent ID"),
+          agentIn,
+          h("p", { class: "inote" }, "Không dùng conversation.home_assistant (Agent mặc định có thể chạy lệnh thiết bị).")));
       } else {
+        const curModel = src.model || "";
+        modelSelect = h("select", {
+          id: "ai-src-model-select-" + src.id,
+          "aria-label": "Danh sách model AI",
+        });
+        populateModelSelect(modelSelect, loadedModelsById[src.id] || [], curModel);
+        ctrl.modelSelect = modelSelect;
+
         modelIn = h("input", {
           id: "ai-src-model-" + src.id,
           type: "text",
-          value: src.model || "",
-          placeholder: def.modelPlaceholder,
-        });
-        modelIn.addEventListener("input", () => {
-          if (selectedId === src.id) {
-            if (ctrl.topModelInput) ctrl.topModelInput.value = modelIn.value;
-            if (ctrl.topModelSelect) ctrl.topModelSelect.value = modelIn.value;
-          }
+          value: curModel,
+          placeholder: def.modelPlaceholder || "Nhập tên model…",
         });
         ctrl.modelInput = modelIn;
+
+        modelSelect.addEventListener("change", () => {
+          if (modelSelect.value) {
+            modelIn.value = modelSelect.value;
+          }
+        });
+        modelIn.addEventListener("input", () => {
+          modelSelect.value = modelIn.value;
+        });
+
+        const loadModelsBtn = h("button", { type: "button", class: "btn sm ai-load-models-btn" }, "Tải model");
+        loadModelsBtn.addEventListener("click", async () => {
+          const startUrl = ctrl.urlInput ? ctrl.urlInput.value.trim() : (src.base_url || "");
+          const payload = buildDraftOrSavedPayload(src.id);
+          const isSavedProbe = !hasOwn(payload, "base_url");
+
+          loadModelsBtn.disabled = true;
+          const res = await runWithOptionalConfirm(
+            ctx,
+            "/api/ai/models",
+            "POST",
+            payload,
+            "Xác nhận tải danh sách model",
+            (m) => { confirmModeState = m; },
+            () => confirmModeState
+          );
+          loadModelsBtn.disabled = false;
+          if (!res) return;
+          if (res.error) {
+            if (ctx.toast) ctx.toast("Không tải được model: " + res.error, 4500);
+            return;
+          }
+          if (!isSavedProbe || res.resolved_base_url_persisted !== false) {
+            applyResolvedBaseUrl(src.id, startUrl, res.resolved_base_url, isSavedProbe);
+          }
+          const models = Array.isArray(res.models) ? res.models : [];
+          loadedModelsById[src.id] = models;
+          populateModelSelect(modelSelect, models, modelIn.value.trim());
+          if (ctx.toast) ctx.toast("Đã tải " + models.length + " model");
+        });
+
+        detailKids.push(h("div", { class: "field ai-model-field" },
+          h("label", { for: "ai-src-model-" + src.id }, "Model mặc định"),
+          h("div", { class: "field-row ai-model-row" }, modelSelect, loadModelsBtn),
+          modelIn));
       }
 
-      const editSaveBtn = h("button", { type: "button", class: "btn primary sm ai-save-btn" }, "Lưu");
-      const editCancelBtn = h("button", { type: "button", class: "btn sm ai-edit-cancel-btn" }, "Huỷ");
-      const editActionKids = [editSaveBtn, editCancelBtn];
+      const cardTestResultEl = h("div", { class: "ai-test-result ai-src-test-result", hidden: true });
+      ctrl.testResultEl = cardTestResultEl;
 
-      const editBoxKids = [
-        h("div", { class: "field" }, h("label", { for: "ai-src-name-" + src.id }, "Tên nguồn"), nameIn),
-      ];
-      if (hideUrlKey) {
-        editBoxKids.push(h("div", { class: "notice" }, "Add-on dùng token Supervisor, không cần nhập khoá"));
-      } else {
-        editBoxKids.push(
-          h("div", { class: "field" }, h("label", { for: "ai-src-url-" + src.id }, isHa ? "URL Home Assistant" : "Base URL"), urlIn),
-          h("div", { class: "field" }, h("label", { for: "ai-src-key-" + src.id }, isHa ? "Long-Lived Access Token" : "API Key"), keyField.row)
-        );
-      }
-      if (isHa) {
-        editBoxKids.push(
-          h("div", { class: "field" },
-            h("label", { for: "ai-src-agent-" + src.id }, "Agent ID"),
-            agentIn,
-            h("p", { class: "inote" }, "Không dùng conversation.home_assistant (Agent mặc định có thể chạy lệnh thiết bị)."))
-        );
-      } else {
-        editBoxKids.push(
-          h("div", { class: "field" }, h("label", { for: "ai-src-model-" + src.id }, "Model mặc định"), modelIn)
-        );
-      }
-      editBoxKids.push(h("div", { class: "field-row ai-src-actions" }, editActionKids));
-
-      const editBox = h("div", { class: "ai-custom-edit-box", hidden: true }, editBoxKids);
-
-      editSaveBtn.addEventListener("click", async () => {
-        const nameVal = nameIn.value.trim();
-        if (!nameVal) {
+      const saveBtn = h("button", { type: "button", class: "btn primary sm ai-save-btn" }, "Lưu");
+      saveBtn.addEventListener("click", async () => {
+        const nextName = nameIn.value.trim() || (isPreset ? (src.name || def.name) : "");
+        if (!nextName) {
           if (ctx.toast) ctx.toast("Vui lòng nhập tên nguồn AI.", 4000);
           return;
         }
-        let body;
+        const body = {
+          type: isHa ? "home_assistant" : (src.type || "openai_compat"),
+          name: nextName,
+        };
+        if (src.provider) body.provider = src.provider;
+
         if (isHa) {
           const agentVal = agentIn ? agentIn.value.trim() : "";
           if (!agentVal) {
@@ -1365,39 +1260,32 @@
             if (ctx.toast) ctx.toast("Không dùng conversation.home_assistant vì lý do an toàn.", 5000);
             return;
           }
-          body = {
-            type: "home_assistant",
-            name: nameVal,
-            agent_id: agentVal,
-          };
-          if (!addonSupervisor) {
-            const urlVal = urlIn.value.trim();
+          body.agent_id = agentVal;
+          if (!usesSup) {
+            const urlVal = urlIn ? urlIn.value.trim() : "";
             if (urlVal) body.base_url = urlVal;
-            const keyVal = keyField.input.value.trim();
+            const keyVal = keyField && keyField.input ? keyField.input.value.trim() : "";
             if (keyVal) body.api_key = keyVal;
           }
         } else {
-          const urlVal = urlIn.value.trim();
+          let urlVal = urlIn ? urlIn.value.trim() : (def.defaultBaseUrl || "");
+          if (kind === "ollama" && !urlVal) urlVal = "http://127.0.0.1:11434/v1";
           if (!urlVal) {
             if (ctx.toast) ctx.toast("Vui lòng nhập Base URL.", 4000);
             return;
           }
-          body = {
-            type: src.type || "openai_compat",
-            name: nameVal,
-            base_url: urlVal,
-            model: modelIn.value.trim(),
-          };
-          const keyVal = keyField.input.value.trim();
+          body.base_url = urlVal;
+          body.model = modelIn ? modelIn.value.trim() : "";
+          const keyVal = keyField && keyField.input ? keyField.input.value.trim() : "";
           if (keyVal) body.api_key = keyVal;
         }
 
-        editSaveBtn.disabled = true;
+        saveBtn.disabled = true;
         let res;
         try {
-          res = await runWithRequiredConfirm(ctx, "/api/ai/sources/" + encodeURIComponent(src.id), "PUT", body, "Xác nhận lưu " + nameVal);
+          res = await runWithRequiredConfirm(ctx, "/api/ai/sources/" + encodeURIComponent(src.id), "PUT", body, "Xác nhận lưu " + nextName);
         } finally {
-          editSaveBtn.disabled = false;
+          saveBtn.disabled = false;
         }
         if (!res) return;
         if (res.error) {
@@ -1422,36 +1310,56 @@
         const nextIsLan = typeof updated.is_lan === "boolean"
           ? updated.is_lan
           : (isHa || isLocalOrLanUrl(nextUrl));
-        const nextName = (updated.name && String(updated.name).trim())
+        const resolvedName = (updated.name && String(updated.name).trim())
           || (updated.label && String(updated.label).trim())
-          || nameVal;
+          || nextName;
         Object.assign(src, updated, {
           id: src.id,
-          is_preset: false,
+          is_preset: isPreset,
           _fromServer: true,
           type: normalizeSourceType(updated.type, isHa ? "home_assistant" : "openai_compat"),
-          name: String(nextName),
+          provider: updated.provider ? String(updated.provider) : (src.provider || ""),
+          name: String(resolvedName),
           base_url: nextUrl,
           model: nextModel,
           agent_id: nextAgent,
           is_lan: nextIsLan,
         });
-        keyField.input.value = "";
-        editBox.hidden = true;
+        if (keyField && keyField.input) {
+          keyField.reset();
+          keyField.input.placeholder = keyPlaceholderFor(src, def);
+        }
+        lastTestErrorById[src.id] = false;
+        expandedId = "";
         autoReplyLoaded = false;
         rebuildSourcesUi();
         if (ctx.toast) ctx.toast("Đã lưu cấu hình " + src.name);
         if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
       });
 
-      editCancelBtn.addEventListener("click", () => {
-        nameIn.value = src.name || "";
-        urlIn.value = src.base_url || "";
-        keyField.input.value = "";
-        if (modelIn) modelIn.value = src.model || "";
-        if (agentIn) agentIn.value = src.agent_id || src.model || "";
-        editBox.hidden = true;
-      });
+      const cardTestBtn = h("button", {
+        type: "button",
+        class: "btn sm ai-src-test-btn",
+        onclick: () => runProbeTest(src.id, cardTestResultEl),
+      }, "Kiểm tra kết nối");
+      ctrl.testBtn = cardTestBtn;
+
+      const setDefBtn = h("button", {
+        type: "button",
+        class: "btn sm ai-set-default-btn",
+        disabled: src.id === defaultId,
+        onclick: async () => {
+          setDefBtn.disabled = true;
+          try {
+            await setDefaultSource(src.id, src.name);
+          } finally {
+            setDefBtn.disabled = src.id === defaultId;
+          }
+        },
+      }, "Đặt mặc định");
+      ctrl.setDefaultBtn = setDefBtn;
+
+      const actionKids = [saveBtn, cardTestBtn, setDefBtn];
 
       if (src.has_key && !hideUrlKey) {
         const clearBtn = h("button", { type: "button", class: "btn sm danger ai-clear-key-btn" }, "Xoá khoá");
@@ -1459,11 +1367,13 @@
           clearBtn.disabled = true;
           let res;
           try {
+            const clearBody = { type: src.type || "openai_compat", name: src.name, clear_key: true };
+            if (src.provider) clearBody.provider = src.provider;
             res = await runWithRequiredConfirm(
               ctx,
               "/api/ai/sources/" + encodeURIComponent(src.id),
               "PUT",
-              { type: src.type || "openai_compat", name: src.name, clear_key: true },
+              clearBody,
               "Xác nhận xoá khoá " + src.name
             );
           } finally {
@@ -1476,133 +1386,98 @@
           }
           src.has_key = false;
           src.key_hint = "";
-          keyField.input.value = "";
-          keyField.input.placeholder = keyPlaceholderFor(src, def);
+          if (keyField && keyField.input) {
+            keyField.reset();
+            keyField.input.placeholder = keyPlaceholderFor(src, def);
+          }
           autoReplyLoaded = false;
           rebuildSourcesUi();
           if (ctx.toast) ctx.toast("Đã xoá khoá " + src.name);
           if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
         });
-        editActionKids.push(clearBtn);
+        actionKids.push(clearBtn);
       }
 
-      const editBtn = h("button", {
-        type: "button",
-        class: "btn sm ai-edit-btn",
-        onclick: () => {
-          editBox.hidden = !editBox.hidden;
-        },
-      }, "Sửa");
+      if (src.is_preset === false) {
+        const delBtn = h("button", {
+          type: "button",
+          class: "btn sm danger ai-delete-src-btn",
+          onclick: async () => {
+            delBtn.disabled = true;
+            try {
+              if (typeof ctx.uiConfirm === "function") {
+                const ok = await ctx.uiConfirm("Xoá nguồn AI \"" + src.name + "\"?");
+                if (!ok) return;
+              }
+              const res = await runWithRequiredConfirm(
+                ctx,
+                "/api/ai/sources/" + encodeURIComponent(src.id),
+                "DELETE",
+                {},
+                "Xác nhận xoá nguồn AI " + src.name
+              );
+              if (!res) return;
+              if (res.error) {
+                if (ctx.toast) ctx.toast("Xoá nguồn lỗi: " + formatAiError(res.error), 5000);
+                return;
+              }
+              const idx = sources.findIndex((item) => item && item.id === src.id);
+              if (idx >= 0) sources.splice(idx, 1);
+              delete byId[src.id];
+              delete loadedModelsById[src.id];
+              delete lastTestErrorById[src.id];
+              delete cardCtrls[src.id];
+              if (expandedId === src.id) expandedId = "";
+              if (hasOwn(res, "default_source_id")) {
+                defaultId = String(res.default_source_id || "");
+              } else if (hasOwn(res, "default")) {
+                defaultId = String(res.default || "");
+              } else if (defaultId === src.id) {
+                defaultId = sources.length > 0 ? sources[0].id : "";
+              }
+              autoReplyLoaded = false;
+              rebuildSourcesUi();
+              if (ctx.toast) ctx.toast("Đã xoá nguồn AI " + src.name);
+              if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
+            } finally {
+              delBtn.disabled = false;
+            }
+          },
+        }, "Xoá");
+        actionKids.push(delBtn);
+      }
 
-      const cardTestBtn = h("button", {
-        type: "button",
-        class: "btn sm ai-src-test-btn",
-        onclick: async () => {
-          selectedId = src.id;
-          updatePlatformCardsUi();
-          await runProbeTest(src.id, cardTestResultEl);
-        },
-      }, "Kiểm tra kết nối");
-      ctrl.testBtn = cardTestBtn;
+      const detailEl = h("div", { class: "ai-src-detail", hidden: !isExpanded },
+        detailKids,
+        cardTestResultEl,
+        h("div", { class: "field-row ai-src-actions" }, actionKids));
+      ctrl.detailEl = detailEl;
 
-      const setDefBtn = h("button", {
-        type: "button",
-        class: "btn sm ai-set-default-btn",
-        disabled: src.id === defaultId,
-        onclick: async () => {
-          setDefBtn.disabled = true;
-          try {
-            const ok = await setDefaultSource(src.id, src.name);
-            if (ok) {
-              selectedId = src.id;
-              updatePlatformCardsUi();
-            }
-          } finally {
-            setDefBtn.disabled = src.id === defaultId;
-          }
-        },
-      }, "Đặt mặc định");
-      ctrl.setDefaultBtn = setDefBtn;
-
-      const delBtn = h("button", {
-        type: "button",
-        class: "btn sm danger ai-delete-src-btn",
-        onclick: async () => {
-          delBtn.disabled = true;
-          try {
-            if (typeof ctx.uiConfirm === "function") {
-              const ok = await ctx.uiConfirm("Xoá nguồn AI \"" + src.name + "\"?");
-              if (!ok) return;
-            }
-            const res = await runWithRequiredConfirm(
-              ctx,
-              "/api/ai/sources/" + encodeURIComponent(src.id),
-              "DELETE",
-              {},
-              "Xác nhận xoá nguồn AI " + src.name
-            );
-            if (!res) return;
-            if (res.error) {
-              if (ctx.toast) ctx.toast("Xoá nguồn lỗi: " + formatAiError(res.error), 5000);
-              return;
-            }
-            const idx = sources.findIndex((item) => item && item.id === src.id);
-            if (idx >= 0) sources.splice(idx, 1);
-            delete byId[src.id];
-            delete loadedModelsById[src.id];
-            delete cardCtrls[src.id];
-            if (res.default_source_id) {
-              defaultId = String(res.default_source_id);
-            } else if (defaultId === src.id) {
-              const fallbackDef = sources.find((item) => item && item._fromServer);
-              defaultId = fallbackDef ? fallbackDef.id : "";
-            }
-            if (selectedId === src.id) {
-              selectedId = (defaultId && byId[defaultId]) ? defaultId : (sources[0] ? sources[0].id : "gemini");
-            }
-            autoReplyLoaded = false;
-            rebuildSourcesUi();
-            if (ctx.toast) ctx.toast("Đã xoá nguồn AI " + src.name);
-            if (typeof ctx.renderSettings === "function") ctx.renderSettings("set-ai");
-          } finally {
-            delBtn.disabled = false;
-          }
-        },
-      }, "Xoá");
-
-      const card = makeSection(ctx, "ai-src-" + src.id, src.name,
-        badgesEl,
-        metaEl,
-        h("div", { class: "field-row ai-src-actions" }, editBtn, cardTestBtn, setDefBtn, delBtn),
-        editBox,
-        cardTestResultEl);
-      card.setAttribute("data-source-id", src.id);
-      card.setAttribute("data-custom-source", "true");
-      return card;
+      const cardEl = h("div", {
+        id: "ai-src-" + src.id,
+        class: "ai-src-row-card" + (isExpanded ? " is-expanded" : "") + (src.id === defaultId ? " is-default" : ""),
+        "data-source-id": src.id,
+        "data-custom-source": isPreset ? "false" : "true",
+      }, rowBtn, detailEl);
+      ctrl.cardEl = cardEl;
+      return cardEl;
     }
 
     function rebuildSourcesUi() {
-      platCards = Object.create(null);
       const ctrlKeys = Object.keys(cardCtrls);
       for (let i = 0; i < ctrlKeys.length; i++) delete cardCtrls[ctrlKeys[i]];
 
-      const platEls = [];
-      const customCardEls = [];
-      const presetCardEls = [];
+      const rowEls = [];
       for (let i = 0; i < sources.length; i++) {
         const src = sources[i];
         if (!src || !src.id) continue;
-        platEls.push(buildPlatCard(src));
-        if (src.is_preset === false && !defById[src.id]) {
-          customCardEls.push(buildCustomSourceCard(src));
-        } else {
-          const def = defById[src.id];
-          if (def) presetCardEls.push(buildPresetSourceCard(def, src));
-        }
+        rowEls.push(buildSourceRowCard(src));
       }
-      putNodes(ctx, platGrid, platEls);
-      putNodes(ctx, sourceCardsWrap, customCardEls.concat(presetCardEls));
-      updatePlatformCardsUi();
+      if (rowEls.length === 0) {
+        rowEls.push(h("div", { class: "notice ai-src-empty" }, "Chưa có nguồn AI nào được cấu hình. Bấm \"+ Thêm nguồn AI\" để thêm mới."));
+      }
+      putNodes(ctx, sourceCardsWrap, rowEls);
+      updateDefaultAndRowStatesUi();
     }
 
     function findAddTemplate(tplId) {
@@ -1610,6 +1485,21 @@
         if (ADD_PRESET_TEMPLATES[i].id === tplId) return ADD_PRESET_TEMPLATES[i];
       }
       return ADD_PRESET_TEMPLATES[0];
+    }
+
+    function suggestNameForTemplate(tpl) {
+      const base = (tpl && tpl.defaultName) ? tpl.defaultName : "Nguồn AI";
+      const used = Object.create(null);
+      for (let i = 0; i < sources.length; i++) {
+        const n = String((sources[i] && sources[i].name) || "").trim().toLowerCase();
+        if (n) used[n] = true;
+      }
+      if (!used[base.toLowerCase()]) return base;
+      let idx = 2;
+      while (used[(base + " " + idx).toLowerCase()]) {
+        idx += 1;
+      }
+      return base + " " + idx;
     }
 
     const newPresetOpts = [];
@@ -1623,7 +1513,7 @@
     const newNameIn = h("input", {
       id: "ai-new-name",
       type: "text",
-      placeholder: "vd: GLM-5.3 Proxy, Cloudflare Llama…",
+      placeholder: "vd: Google Gemini, GLM-5.3 Proxy…",
     });
     const newIdIn = h("input", {
       id: "ai-new-id",
@@ -1663,9 +1553,13 @@
     });
 
     const newSupNotice = h("div", { class: "notice", hidden: true }, "Add-on dùng token Supervisor, không cần nhập khoá");
-    const newUrlFieldWrap = h("div", { class: "field" },
+    const newUrlFieldContent = h("div", { class: "field" },
       h("label", { for: "ai-new-url" }, "Base URL"),
       h("div", { class: "field-row" }, newUrlIn, newScopePill));
+    const newUrlDirectWrap = h("div", { class: "ai-new-url-direct" });
+    const newUrlAdvSummary = h("summary", {}, "Nâng cao: Base URL");
+    const newUrlAdv = h("details", { id: "ai-new-url-adv", class: "ai-adv", hidden: true }, newUrlAdvSummary);
+
     const newKeyFieldWrap = h("div", { class: "field" }, h("label", { for: "ai-new-key" }, "API Key"), newKeyField.row);
     const newModelFieldWrap = h("div", { class: "field" }, h("label", { for: "ai-new-model" }, "Model mặc định"), newModelIn);
     const newAgentFieldWrap = h("div", { class: "field", hidden: true },
@@ -1674,12 +1568,28 @@
       h("p", { class: "inote" }, "Không dùng conversation.home_assistant (Agent mặc định có thể chạy lệnh thiết bị)."));
 
     let lastAutoUrl = "";
-    function syncAddFormTemplate() {
+    let lastAutoName = "";
+    function syncAddFormTemplate(suggestName) {
       const tpl = findAddTemplate(newPresetSel.value || "openai_compat");
       const isHaTpl = tpl.type === "home_assistant";
       const hideUrlKey = isHaTpl && addonSupervisor;
+      const useAdvUrl = !hideUrlKey && (tpl.id === "gemini" || tpl.id === "openai");
 
-      newUrlFieldWrap.hidden = hideUrlKey;
+      if (hideUrlKey) {
+        newUrlDirectWrap.hidden = true;
+        newUrlAdv.hidden = true;
+        if (!newUrlFieldContent.parentNode) newUrlDirectWrap.appendChild(newUrlFieldContent);
+      } else if (useAdvUrl) {
+        newUrlDirectWrap.hidden = true;
+        newUrlAdv.hidden = false;
+        newUrlAdv.open = false;
+        putNodes(ctx, newUrlAdv, newUrlAdvSummary, newUrlFieldContent);
+      } else {
+        newUrlAdv.hidden = true;
+        newUrlDirectWrap.hidden = false;
+        putNodes(ctx, newUrlDirectWrap, newUrlFieldContent);
+      }
+
       newKeyFieldWrap.hidden = hideUrlKey;
       newSupNotice.hidden = !hideUrlKey;
       newModelFieldWrap.hidden = isHaTpl;
@@ -1695,39 +1605,115 @@
         newUrlIn.value = tpl.baseUrl || "";
         lastAutoUrl = tpl.baseUrl || "";
       }
+      if (suggestName) {
+        const curName = newNameIn.value.trim();
+        if (!curName || newNameIn.value === lastAutoName) {
+          const nextAutoName = suggestNameForTemplate(tpl);
+          newNameIn.value = nextAutoName;
+          lastAutoName = nextAutoName;
+        }
+      }
       syncNewScopePill();
     }
-    newPresetSel.addEventListener("change", syncAddFormTemplate);
-    syncAddFormTemplate();
+    newPresetSel.addEventListener("change", () => syncAddFormTemplate(true));
+    syncAddFormTemplate(false);
+
+    const step1CancelBtn = h("button", { type: "button", class: "btn sm ai-add-step1-cancel-btn" }, "Huỷ");
+    const step1TypeBtns = [];
+    for (let i = 0; i < ADD_PRESET_TEMPLATES.length; i++) {
+      const tpl = ADD_PRESET_TEMPLATES[i];
+      const btn = h("button", {
+        type: "button",
+        class: "ai-add-type-btn",
+        "data-template-id": tpl.id,
+        onclick: () => {
+          newPresetSel.value = tpl.id;
+          syncAddFormTemplate(true);
+          step1El.hidden = true;
+          step2El.hidden = false;
+          if (typeof newNameIn.focus === "function") newNameIn.focus();
+        },
+      },
+      h("span", { class: "ai-add-type-title" }, tpl.label),
+      tpl.shortDesc ? h("span", { class: "ai-add-type-desc" }, tpl.shortDesc) : null);
+      step1TypeBtns.push(btn);
+    }
+
+    const step1El = h("div", { id: "ai-add-step-1", class: "ai-add-step" },
+      h("p", { class: "inote" }, "Bước 1: Chọn loại nguồn AI bạn muốn thêm"),
+      h("div", { class: "ai-add-type-grid" }, step1TypeBtns),
+      h("div", { class: "field-row ai-src-actions" }, step1CancelBtn));
+
+    const backBtn = h("button", {
+      id: "ai-add-back-btn",
+      type: "button",
+      class: "btn sm",
+      onclick: () => {
+        newKeyField.reset();
+        newModelIn.value = "";
+        newAgentIn.value = "";
+        step1El.hidden = false;
+        step2El.hidden = true;
+      },
+    }, "← Đổi loại");
 
     const newSaveBtn = h("button", { id: "ai-new-save-btn", type: "button", class: "btn primary sm" }, "Lưu nguồn mới");
     const newCancelBtn = h("button", { id: "ai-new-cancel-btn", type: "button", class: "btn sm" }, "Huỷ");
 
-    const addForm = h("div", { id: "ai-add-source-form", class: "card ai-add-form", hidden: true },
-      h("h3", {}, "Thêm nguồn AI mới"),
+    const step2El = h("div", { id: "ai-add-step-2", class: "ai-add-step", hidden: true },
+      h("div", { class: "field-row ai-add-step-head" }, backBtn),
       h("div", { class: "field" }, h("label", { for: "ai-new-preset" }, "Loại / Mẫu nguồn"), newPresetSel),
       h("div", { class: "field" }, h("label", { for: "ai-new-name" }, "Tên nguồn"), newNameIn),
-      h("div", { class: "field" }, h("label", { for: "ai-new-id" }, "Mã nguồn (ID, tuỳ chọn)"), newIdIn),
       newSupNotice,
-      newUrlFieldWrap,
+      newUrlDirectWrap,
+      newUrlAdv,
       newKeyFieldWrap,
       newModelFieldWrap,
       newAgentFieldWrap,
+      h("details", { id: "ai-new-id-adv", class: "ai-adv" },
+        h("summary", {}, "Nâng cao: Mã nguồn (ID) tuỳ chọn"),
+        h("div", { class: "field" }, h("label", { for: "ai-new-id" }, "Mã nguồn (ID, tuỳ chọn)"), newIdIn)),
       h("div", { class: "field-row ai-src-actions" }, newSaveBtn, newCancelBtn));
+
+    const addForm = h("div", { id: "ai-add-source-form", class: "card ai-add-form", hidden: true },
+      h("h3", {}, "Thêm nguồn AI mới"),
+      step1El,
+      step2El);
+
+    const closeAddForm = () => {
+      newNameIn.value = "";
+      lastAutoName = "";
+      newIdIn.value = "";
+      newUrlIn.value = "";
+      lastAutoUrl = "";
+      newKeyField.reset();
+      newModelIn.value = "";
+      newAgentIn.value = "";
+      newPresetSel.value = "openai_compat";
+      syncAddFormTemplate(false);
+      syncNewScopePill();
+      addForm.hidden = true;
+      step1El.hidden = false;
+      step2El.hidden = true;
+    };
 
     const addSourceBtn = h("button", {
       id: "ai-add-source-btn",
       type: "button",
       class: "btn primary sm",
       onclick: () => {
-        addForm.hidden = !addForm.hidden;
-        if (!addForm.hidden && typeof newNameIn.focus === "function") newNameIn.focus();
+        if (addForm.hidden) {
+          step1El.hidden = false;
+          step2El.hidden = true;
+          addForm.hidden = false;
+        } else {
+          closeAddForm();
+        }
       },
     }, "+ Thêm nguồn AI");
 
-    newCancelBtn.addEventListener("click", () => {
-      addForm.hidden = true;
-    });
+    step1CancelBtn.addEventListener("click", closeAddForm);
+    newCancelBtn.addEventListener("click", closeAddForm);
 
     newSaveBtn.addEventListener("click", async () => {
       const nameVal = newNameIn.value.trim();
@@ -1756,6 +1742,7 @@
 
       const body = {
         type: isHaTpl ? "home_assistant" : "openai_compat",
+        provider: tpl.id,
         name: nameVal,
       };
       if (idVal) body.id = idVal;
@@ -1806,7 +1793,7 @@
         if (ctx.toast) ctx.toast("Phản hồi máy chủ thiếu ID nguồn AI.", 4500);
         return;
       }
-      if (isPresetId(newId) || hasOwn(byId, newId)) {
+      if (hasOwn(byId, newId)) {
         if (ctx.toast) ctx.toast("Mã nguồn (ID) đã tồn tại: " + newId, 4500);
         return;
       }
@@ -1826,6 +1813,7 @@
         is_preset: false,
         _fromServer: true,
         type: normalizeSourceType(item.type, body.type),
+        provider: item.provider ? String(item.provider) : tpl.id,
         name: String(resolvedName),
         base_url: resolvedUrl,
         model: resolvedModel,
@@ -1838,21 +1826,13 @@
       });
       sources.push(newSrc);
       byId[newSrc.id] = newSrc;
-      selectedId = newSrc.id;
-      if (res.is_default || item.is_default || !defaultId) {
+      if (hasOwn(res, "default_source_id") && res.default_source_id) {
+        defaultId = String(res.default_source_id);
+      } else if (res.is_default || item.is_default) {
         defaultId = newSrc.id;
       }
-      newNameIn.value = "";
-      newIdIn.value = "";
-      newUrlIn.value = "";
-      lastAutoUrl = "";
-      newKeyField.input.value = "";
-      newModelIn.value = "";
-      newAgentIn.value = "";
-      newPresetSel.value = "openai_compat";
-      syncAddFormTemplate();
-      syncNewScopePill();
-      addForm.hidden = true;
+      closeAddForm();
+      expandedId = "";
       autoReplyLoaded = false;
       rebuildSourcesUi();
       if (ctx.toast) ctx.toast("Đã thêm nguồn AI " + newSrc.name);

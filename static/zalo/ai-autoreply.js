@@ -1904,6 +1904,12 @@
 
     // ---- Section 2: Ma trận cấu hình theo nhóm ----
     const matrixWrap = h("div", { id: "ai-ar-matrix", class: "ai-ar-matrix" });
+    const missingSummaryEl = h("div", {
+      class: "notice bad ai-ar-missing-summary",
+      role: "alert",
+      hidden: true,
+    });
+    missingSummaryEl.hidden = true;
     const rowRefs = {
       nguoi_la: null,
       danh_ba: null,
@@ -1935,21 +1941,107 @@
       pickerState.nhom.replaceIdx = -1;
     }
 
+    function isMissingSourceId(srcId) {
+      const id = String(srcId || "").trim();
+      if (!id) return false;
+      for (let i = 0; i < sources.length; i++) {
+        const s = sources[i];
+        if (s && String(s.id || "").trim() === id) return false;
+      }
+      return true;
+    }
+
+    function updateMissingSummary() {
+      const missingItems = [];
+      const fixedSpecs = [
+        { key: "nguoi_la", label: "Người lạ" },
+        { key: "danh_ba", label: "Danh bạ" },
+      ];
+      for (let i = 0; i < fixedSpecs.length; i++) {
+        const spec = fixedSpecs[i];
+        const ref = rowRefs[spec.key];
+        const srcId = ref && ref.sourceSel ? String(ref.sourceSel.value || "").trim() : "";
+        if (isMissingSourceId(srcId)) {
+          missingItems.push(spec.label + " (" + srcId + ")");
+        }
+      }
+      const listSpecs = [
+        { key: "nguoi_cu_the", label: "Người cụ thể" },
+        { key: "nhom", label: "Nhóm cụ thể" },
+      ];
+      for (let j = 0; j < listSpecs.length; j++) {
+        const lspec = listSpecs[j];
+        const arr = Array.isArray(rowRefs[lspec.key]) ? rowRefs[lspec.key] : [];
+        for (let k = 0; k < arr.length; k++) {
+          const ref = arr[k];
+          const srcId = ref && ref.sourceSel ? String(ref.sourceSel.value || "").trim() : "";
+          if (isMissingSourceId(srcId)) {
+            const targetName = String((ref.label || ref.id) || ("#" + (k + 1))).trim();
+            missingItems.push(lspec.label + " \"" + targetName + "\" (" + srcId + ")");
+          }
+        }
+      }
+
+      if (missingItems.length === 0) {
+        missingSummaryEl.hidden = true;
+        putNodes(ctx, missingSummaryEl);
+        return;
+      }
+      missingSummaryEl.hidden = false;
+      putNodes(ctx, missingSummaryEl,
+        h("strong", {}, "Cảnh báo nguồn AI không tồn tại: "),
+        "Có " + missingItems.length + " quy tắc đang trỏ tới nguồn AI đã bị xoá: " + missingItems.join(", ") + ". Vui lòng chọn nguồn hợp lệ rồi lưu cấu hình.");
+    }
+
+    function attachSourceWarning(sourceSel) {
+      const warnEl = h("div", {
+        class: "notice bad ai-ar-missing-src-warn",
+        role: "alert",
+        hidden: true,
+      });
+      warnEl.hidden = true;
+
+      function syncWarn() {
+        const curSrcId = String(sourceSel.value || "").trim();
+        if (isMissingSourceId(curSrcId)) {
+          warnEl.hidden = false;
+          putNodes(ctx, warnEl,
+            "Nguồn AI \"" + curSrcId + "\" đã bị xoá hoặc không còn tồn tại. Vui lòng chọn nguồn khác hoặc \"-- Dùng AI mặc định --\".");
+        } else {
+          warnEl.hidden = true;
+          putNodes(ctx, warnEl);
+        }
+      }
+
+      syncWarn();
+      sourceSel.addEventListener("change", () => {
+        syncWarn();
+        updateMissingSummary();
+      });
+      return warnEl;
+    }
+
     function buildSourceSelect(selectedSourceId) {
-      const optEls = [h("option", { value: "" }, "-- Dùng AI mặc định --")];
+      const targetId = String(selectedSourceId || "").trim();
+      const optEls = [h("option", { value: "", selected: targetId === "" }, "-- Dùng AI mặc định --")];
       const seen = Object.create(null);
       for (let i = 0; i < sources.length; i++) {
         const s = sources[i];
-        if (!s || !s.id || seen[s.id]) continue;
-        seen[s.id] = true;
-        const label = String((s.name && String(s.name).trim()) || (s.label && String(s.label).trim()) || s.id);
-        optEls.push(h("option", { value: s.id, selected: s.id === selectedSourceId }, label));
+        const sId = (s && s.id != null) ? String(s.id).trim() : "";
+        if (!sId || seen[sId]) continue;
+        seen[sId] = true;
+        const label = String((s.name && String(s.name).trim()) || (s.label && String(s.label).trim()) || sId);
+        optEls.push(h("option", { value: sId, selected: sId === targetId }, label));
       }
-      if (selectedSourceId && !seen[selectedSourceId]) {
-        optEls.push(h("option", { value: selectedSourceId, selected: true }, selectedSourceId + " (không tồn tại)"));
+      if (targetId && !seen[targetId]) {
+        optEls.push(h("option", {
+          value: targetId,
+          selected: true,
+          "data-missing-source": "1",
+        }, targetId + " (đã bị xoá / không tồn tại)"));
       }
       const sel = h("select", { "data-ar-field": "ai_source_id", "aria-label": "Nguồn AI" }, optEls);
-      sel.value = selectedSourceId || "";
+      sel.value = targetId;
       return sel;
     }
 
@@ -2072,6 +2164,7 @@
       const batCb = h("input", { type: "checkbox", "data-ar-field": "bat" });
       batCb.checked = Boolean(rule.bat);
       const sourceSel = buildSourceSelect(rule.ai_source_id);
+      const missingSrcWarn = attachSourceWarning(sourceSel);
       const modeSel = buildModeSelect(rule.che_do);
       const sourceModeSel = buildSourceModeSelect(rule.dung_cong_cu);
       const scopeUi = buildScopeCheckboxes(groupKind, rule.data_scope);
@@ -2116,6 +2209,7 @@
           h("div", { class: "field" }, h("label", {}, "Nguồn AI"), sourceSel),
           h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel),
           h("div", { class: "field" }, h("label", {}, "Chế độ nguồn"), sourceModeSel)),
+        missingSrcWarn,
         scopeWrap,
         mcpWrap);
     }
@@ -2410,6 +2504,7 @@
       const batCb = h("input", { type: "checkbox", "data-ar-field": "bat" });
       batCb.checked = Boolean(item.bat);
       const sourceSel = buildSourceSelect(item.ai_source_id);
+      const missingSrcWarn = attachSourceWarning(sourceSel);
       const modeSel = buildModeSelect(item.che_do);
       const sourceModeSel = buildSourceModeSelect(item.dung_cong_cu);
       const scopeUi = buildScopeCheckboxes(groupKind, item.data_scope);
@@ -2495,6 +2590,7 @@
           h("div", { class: "field" }, h("label", {}, "Nguồn AI"), sourceSel),
           h("div", { class: "field" }, h("label", {}, "Chế độ"), modeSel),
           h("div", { class: "field" }, h("label", {}, "Chế độ nguồn"), sourceModeSel)),
+        missingSrcWarn,
         scopeWrap,
         mcpWrap);
     }
@@ -2571,12 +2667,14 @@
         groupRows);
 
       putNodes(ctx, matrixWrap,
+        missingSummaryEl,
         h("div", { class: "ai-ar-priority-note" },
           h("span", { class: "pill wip" }, "Ưu tiên: Người cụ thể > Nhóm cụ thể > Danh bạ > Người lạ")),
         strangerCard,
         friendCard,
         specificUsersSec,
         specificGroupsSec);
+      updateMissingSummary();
     }
 
     function pruneRuleMcpId(rule, deletedId) {
