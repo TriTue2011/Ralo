@@ -1539,6 +1539,9 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
       }
       if (url === "/api/ai/kb/categories" && method === "GET") return { categories: [] };
       if (url.startsWith("/api/ai/autoreply/logs") && method === "GET") return { logs: [] };
+      if (url.startsWith("/api/contacts") && method === "GET") {
+        return { friends: { rows: [{ id: "u_vip_99", name: "Khách VIP 99" }] }, groups: { rows: [] } };
+      }
       return { ok: true };
     };
 
@@ -1584,6 +1587,12 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
     addUserBtn.click();
     await tick();
 
+    // Thêm người cụ thể nay chọn từ danh bạ (bộ chọn), không gõ tay ID/tên.
+    const pickItem = env.document.getElementById("ai-ar-user-picker-body").querySelectorAll(".ai-ar-picker-item").find((el) => el.getAttribute("data-pick-id") === "u_vip_99");
+    assert.ok(pickItem, "Bộ chọn danh bạ phải liệt kê Khách VIP 99");
+    pickItem.click();
+    await tick();
+
     const userRow = root.querySelectorAll(".ai-ar-specific-row").find((r) => r.getAttribute("data-group-kind") === "nguoi_cu_the");
     assert.ok(userRow, "Phải tạo hàng .ai-ar-specific-row[data-group-kind=\"nguoi_cu_the\"]");
 
@@ -1592,8 +1601,7 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
     const optLabels = sourceSel.querySelectorAll("option").map((o) => ({ value: o.value, text: o.textContent }));
     assert.ok(optLabels.some((o) => o.value === "nguon_vip_1" && o.text === "Trợ lý CSKH VIP"));
 
-    userRow.querySelector('[data-ar-field="id"]').value = "u_vip_99";
-    userRow.querySelector('[data-ar-field="ten"]').value = "Khách VIP 99";
+    assert.equal(userRow.getAttribute("data-rule-id"), "u_vip_99");
     sourceSel.value = "nguon_vip_1";
 
     env.document.getElementById("ai-ar-save-btn").click();
