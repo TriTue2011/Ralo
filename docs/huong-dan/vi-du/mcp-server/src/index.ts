@@ -1,5 +1,5 @@
 // MCP server cho Ralo — chạy trên Cloudflare Workers (free). Streamable HTTP + JSON-RPC 2.0.
-// Công cụ keyless: thời tiết (Open-Meteo), âm lịch VN, ngày giờ, đọc web, tin tức (Google News RSS).
+// Công cụ keyless: thời tiết (Open-Meteo), âm lịch VN, ngày giờ, đọc web, tin tức (Google News/Bing News/VnExpress RSS).
 // Không lưu trạng thái (stateless) — không cần Durable Object. Deploy: `wrangler deploy`.
 
 interface Env {
@@ -98,32 +98,55 @@ async function callTool(name: string, args: any): Promise<ToolResult> {
     if (name === "tin_tuc") {
       const q = String(args?.tu_khoa || "").trim();
       const n = Math.min(Math.max(Number(args?.so_luong) || 5, 1), 15);
-      // Google News hay chặn IP Cloudflare → ưu tiên VnExpress RSS (nguồn VN, ổn định). Google News làm dự phòng.
-      const sources = q
-        ? [`https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=vi&gl=VN&ceid=VN:vi`, `https://vnexpress.net/rss/tin-moi-nhat.rss`]
-        : [`https://vnexpress.net/rss/tin-moi-nhat.rss`, `https://news.google.com/rss?hl=vi&gl=VN&ceid=VN:vi`];
+      // Nguồn tin hay chập chờn từ IP Cloudflare (Google News thỉnh thoảng chặn) ⇒ thử lần lượt nhiều nguồn.
+      // `loc` = nguồn chỉ có tin mới nhất (không tìm theo từ khoá) nên phải lọc tiêu đề theo TỪNG TỪ của từ khoá.
+      const enc = encodeURIComponent(q);
+      const VNE = { url: "https://vnexpress.net/rss/tin-moi-nhat.rss", loc: true };
+      const sources: Array<{ url: string; loc: boolean }> = q
+        ? [
+            { url: `https://news.google.com/rss/search?q=${enc}&hl=vi&gl=VN&ceid=VN:vi`, loc: false },
+            { url: `https://www.bing.com/news/search?q=${enc}&format=rss&setlang=vi&mkt=vi-VN`, loc: false },
+            VNE,
+          ]
+        : [VNE, { url: "https://news.google.com/rss?hl=vi&gl=VN&ceid=VN:vi", loc: false }];
+      const tokens = foldVi(q).split(/\s+/).filter(Boolean);
       let items: string[] = [];
       for (const src of sources) {
         try {
-          const r = await fetch(src, { headers: { "User-Agent": "Mozilla/5.0 (compatible; RaloMCP/1.0)" } });
+          const r = await fetch(src.url, { headers: { "User-Agent": "Mozilla/5.0 (compatible; RaloMCP/1.0)" } });
           if (!r.ok) continue;
           const xml = await r.text();
           let its = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)]
-            .map((m) => ((m[1].match(/<title>([\s\S]*?)<\/title>/) || [])[1] || "").replace(/<!\[CDATA\[|\]\]>/g, "").trim())
+            .map((m) => decodeXml(((m[1].match(/<title>([\s\S]*?)<\/title>/) || [])[1] || "").replace(/<!\[CDATA\[|\]\]>/g, "")).trim())
             .filter(Boolean);
-          if (q && src.includes("vnexpress")) {
-            const ql = q.toLowerCase();
-            its = its.filter((t) => t.toLowerCase().includes(ql));
+          if (q && src.loc) {
+            its = its.filter((t) => { const f = foldVi(t); return tokens.every((k) => f.includes(k)); });
           }
           if (its.length) { items = its.slice(0, n).map((t) => "• " + t); break; }
         } catch { /* thử nguồn sau */ }
       }
-      return items.length ? text((q ? `Tin về "${q}":\n` : "Tin nổi bật:\n") + items.join("\n")) : err("Chưa lấy được tin lúc này.");
+      if (items.length) return text((q ? `Tin về "${q}":\n` : "Tin nổi bật:\n") + items.join("\n"));
+      // Thông báo lỗi chỉ đường cho AI: nó còn công cụ khác để thử thay vì bỏ cuộc.
+      return err(q
+        ? `Không lấy được tin về "${q}" (nguồn tin đang lỗi hoặc không có tin khớp). Hãy thử công cụ tim_web với từ khoá này, hoặc thoi_tiet nếu người dùng hỏi về thời tiết.`
+        : "Chưa lấy được tin lúc này.");
     }
     return err(`Công cụ không tồn tại: ${name}`);
   } catch (e: any) {
     return err("Lỗi gọi công cụ: " + (e?.message || String(e)).slice(0, 200));
   }
+}
+
+// Bỏ dấu + hạ chữ thường để so khớp từ khoá không phân biệt dấu ("Thời tiết" khớp "thoi tiet").
+function foldVi(t: string): string {
+  return t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").replace(/Đ/g, "d").toLowerCase().trim();
+}
+function decodeXml(t: string): string {
+  const cp = (n: number) => (n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "");
+  return t
+    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => cp(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_m, d) => cp(parseInt(d, 10)))
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 }
 
 async function fetchJson(url: string): Promise<any> {

@@ -233,6 +233,20 @@ pub enum LoginOutcome {
     },
 }
 
+/// Nhãn ngắn của kết quả đăng nhập để ghi log chẩn đoán. KHÔNG chứa token, khoá hay mã OTP.
+fn login_outcome_tag(o: &LoginOutcome) -> String {
+    match o {
+        LoginOutcome::Authenticated { .. } => "Authenticated".to_string(),
+        LoginOutcome::OtpRequired { error_code, .. } => format!("OtpRequired ec={error_code:?}"),
+        LoginOutcome::SecureVerification { error_code, .. } => {
+            format!("SecureVerification ec={error_code}")
+        }
+        LoginOutcome::Rejected { error_code, error_message } => {
+            format!("Rejected ec={error_code:?} msg={error_message}")
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PrecheckResult {
     pub http_status: u16,
@@ -1125,6 +1139,20 @@ impl MobileLoginClient {
         challenge: &mut PendingLoginChallenge,
         code: &str,
     ) -> Result<LoginOutcome, MobileError> {
+        let res = self.verify_otp_impl(identity, challenge, code).await;
+        match &res {
+            Ok(o) => eprintln!("[mobile_verify] verify_otp kết quả={}", login_outcome_tag(o)),
+            Err(e) => eprintln!("[mobile_verify] verify_otp lỗi={e:?}"),
+        }
+        res
+    }
+
+    async fn verify_otp_impl(
+        &self,
+        identity: &mut MobileDeviceIdentity,
+        challenge: &mut PendingLoginChallenge,
+        code: &str,
+    ) -> Result<LoginOutcome, MobileError> {
         let now_ms = (crate::auth::now() * 1000.0) as i64;
         if challenge.is_expired(now_ms) {
             return Err(MobileError::InvalidArgument(
@@ -1171,6 +1199,11 @@ impl MobileLoginClient {
                 .await?;
             let (act_outcome, _) =
                 self.parse_login_response(identity, &phone, act_obj.as_ref(), &act_text, None);
+            eprintln!(
+                "[mobile_verify] activeAccountByActivationCode ec={:?} kết quả={}",
+                act_obj.as_ref().and_then(|v| v.get("error_code")).map(|v| json_i64(Some(v))),
+                login_outcome_tag(&act_outcome)
+            );
             if let LoginOutcome::Authenticated { session } = act_outcome {
                 return self.hydrate_do_login(identity, session, &phone).await;
             }
@@ -1298,6 +1331,7 @@ impl MobileLoginClient {
             .as_ref()
             .and_then(|v| v.get("error_code"))
             .map(|v| json_i64(Some(v)) as i32);
+        eprintln!("[mobile_verify] verifyAccount ec={ec:?}");
         if ec == Some(2002) || ec == Some(2003) {
             return Ok(LoginOutcome::Rejected {
                 error_code: ec,

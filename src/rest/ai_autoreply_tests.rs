@@ -1802,12 +1802,17 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
                     .get("tools")
                     .and_then(Value::as_array)
                     .is_some_and(|t| !t.is_empty());
-                if !has_tool_result {
-                    assert!(has_tools, "round 0 must include tools");
+                // Mỗi vòng giả lập gọi đúng 1 công cụ ⇒ số tin `tool` = số vòng đã xong.
+                let rounds_done = msgs
+                    .iter()
+                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                    .count();
+                if rounds_done + 1_usize < crate::ai::mcp::MAX_TOOL_ROUNDS {
+                    assert!(has_tools, "mọi vòng trừ vòng cuối phải kèm tools");
                 } else {
                     assert!(
                         body.get("tools").is_none() && body.get("tool_choice").is_none(),
-                        "round > 0 must omit tools and tool_choice"
+                        "vòng cuối phải bỏ tools và tool_choice để buộc tổng hợp"
                     );
                 }
                 if force_empty && has_tool_result {
@@ -1966,7 +1971,7 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
     assert!(!out_str.sent);
 
     // 5) Looping model (repeats tool_calls whenever `tools` is sent, e.g. llama-3.3-70b)
-    // synthesizes a final reply once round > 0 omits `tools`
+    // vẫn có câu trả lời: vòng cuối bỏ `tools` nên model buộc phải tổng hợp
     infinite_loop.store(true, Ordering::Relaxed);
     let calls_before_inf = ai_calls.load(Ordering::Relaxed);
     let mcp_before_inf = mcp_tool_calls.load(Ordering::Relaxed);
@@ -1982,10 +1987,11 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
         out_inf.reply_text.as_deref(),
         Some("Hôm nay Hà Nội 30°C, trời nắng ạ.")
     );
-    assert_eq!(ai_calls.load(Ordering::Relaxed) - calls_before_inf, 2_usize);
+    // 3 vòng có tools (mỗi vòng 1 lần gọi công cụ) + 1 vòng cuối không tools
+    assert_eq!(ai_calls.load(Ordering::Relaxed) - calls_before_inf, 4_usize);
     assert_eq!(
         mcp_tool_calls.load(Ordering::Relaxed) - mcp_before_inf,
-        1_usize
+        3_usize
     );
     let log_inf = out_inf.log_entry.as_ref().unwrap();
     assert!(log_inf.dung_cong_cu);
@@ -2006,13 +2012,14 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
     assert_eq!(out_rogue.outcome, "bo_qua_het_vong");
     assert_eq!(out_rogue.reason, "het_vong_cong_cu");
     assert!(!out_rogue.sent);
+    // 3 vòng có tools chạy công cụ; vòng cuối (không tools) vẫn đòi gọi công cụ ⇒ dừng, không chạy thêm
     assert_eq!(
         ai_calls.load(Ordering::Relaxed) - calls_before_rogue,
-        2_usize
+        4_usize
     );
     assert_eq!(
         mcp_tool_calls.load(Ordering::Relaxed) - mcp_before_rogue,
-        1_usize
+        3_usize
     );
     rogue_tool_calls.store(false, Ordering::Relaxed);
 

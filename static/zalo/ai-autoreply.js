@@ -1887,6 +1887,34 @@
 
     const saveCfgBtn = h("button", { id: "ai-ar-save-btn", type: "button", class: "btn primary" }, "Lưu cấu hình tự trả lời");
 
+    // Cấu hình tự trả lời chỉ lên máy chủ khi bấm Lưu (có bước xác nhận mật khẩu/PIN bắt buộc),
+    // nên mọi thay đổi trong ma trận chỉ nằm trong trang cho tới lúc đó: hiện thanh "chưa lưu" dính cuối màn.
+    let cfgDirty = false;
+    const unsavedSaveBtn = h("button", { id: "ai-ar-unsaved-save-btn", type: "button", class: "btn primary sm" }, "Lưu cấu hình tự trả lời");
+    const unsavedBar = h("div", { id: "ai-ar-unsaved-bar", class: "ai-ar-unsaved-bar", role: "status", hidden: true },
+      h("span", { class: "ai-ar-unsaved-text" }, "Có thay đổi chưa lưu — chưa có hiệu lực cho tới khi bấm Lưu."),
+      unsavedSaveBtn);
+    function setCfgDirty(v) {
+      cfgDirty = !!v;
+      unsavedBar.hidden = !cfgDirty;
+    }
+    function markCfgDirty() {
+      setCfgDirty(true);
+    }
+    unsavedSaveBtn.addEventListener("click", () => saveCfgBtn.click());
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.__raArIsDirty = () => cfgDirty && targetEl.isConnected;
+      if (!window.__raArUnloadBound) {
+        window.__raArUnloadBound = true;
+        window.addEventListener("beforeunload", (ev) => {
+          if (typeof window.__raArIsDirty === "function" && window.__raArIsDirty()) {
+            ev.preventDefault();
+            ev.returnValue = "";
+          }
+        });
+      }
+    }
+
     const section1 = makeSection(ctx, "ai-ar-overview", "Công tắc tổng & an toàn",
       h("div", { class: "ai-ar-safety-banner notice" },
         "Chế độ mặc định: Tự gửi khi cổng nối đất ĐẠT. Nếu không đủ dữ liệu, hệ thống KHÔNG gửi và rơi về nháp."),
@@ -1904,6 +1932,18 @@
 
     // ---- Section 2: Ma trận cấu hình theo nhóm ----
     const matrixWrap = h("div", { id: "ai-ar-matrix", class: "ai-ar-matrix" });
+    // Mọi ô nhập/chọn trong ma trận (trừ ô tìm danh bạ) đều là thay đổi cần lưu.
+    ["change", "input"].forEach((evName) => {
+      matrixWrap.addEventListener(evName, (ev) => {
+        const t = ev && ev.target;
+        if (t && t.classList && t.classList.contains("ai-ar-picker-search")) return;
+        markCfgDirty();
+      });
+    });
+    [masterToggle, cooldownInput, minConfInput].forEach((el) => {
+      el.addEventListener("change", markCfgDirty);
+      el.addEventListener("input", markCfgDirty);
+    });
     const missingSummaryEl = h("div", {
       class: "notice bad ai-ar-missing-summary",
       role: "alert",
@@ -2417,6 +2457,7 @@
             pState.open = false;
             pState.query = "";
             pState.replaceIdx = -1;
+            markCfgDirty();
             renderMatrix();
           },
         },
@@ -2555,6 +2596,7 @@
           } else if (pState.replaceIdx > idx) {
             pState.replaceIdx -= 1;
           }
+          markCfgDirty();
           renderMatrix();
         },
       }, "Xoá");
@@ -3098,6 +3140,7 @@
         closeAllPickers();
         renderMcpList();
         renderMatrix();
+        setCfgDirty(false);
         if (ctx.toast) ctx.toast("Đã lưu cấu hình tự trả lời");
       } catch (err) {
         if (ctx.toast) ctx.toast("Lưu cấu hình thất bại: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
@@ -3776,7 +3819,7 @@
       h("div", { class: "ai-log-head-actions" }, logsRefreshBtn, logsClearBtn),
       logsListEl);
 
-    putNodes(ctx, targetEl, section1, sectionMcp, section2, section3, section4, section5);
+    putNodes(ctx, targetEl, section1, sectionMcp, section2, section3, section4, section5, unsavedBar);
     return targetEl;
   }
 

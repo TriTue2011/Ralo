@@ -1481,7 +1481,17 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
     assert.ok(logsList.textContent.includes("GLM-5.3 LAN"));
 
     // Chọn nguồn mới thêm cho nguoi_la và lưu
+    // Thanh "chưa lưu": ẩn khi vừa tải; ô tìm danh bạ không tính là thay đổi; sửa ma trận thì hiện; lưu xong thì ẩn
+    const unsavedBar = env.document.getElementById("ai-ar-unsaved-bar");
+    assert.ok(unsavedBar, "Phải có thanh báo thay đổi chưa lưu");
+    assert.equal(unsavedBar.hidden, true, "Vừa tải xong thì chưa có thay đổi nào");
+    const matrixEl = env.document.getElementById("ai-ar-matrix");
+    matrixEl.dispatchEvent({ type: "input", target: { classList: { contains: (c) => c === "ai-ar-picker-search" } } });
+    assert.equal(unsavedBar.hidden, true, "Gõ vào ô tìm danh bạ không phải là thay đổi cấu hình");
+
     strangerSelect.value = "custom_ar_1";
+    matrixEl.dispatchEvent({ type: "change", target: strangerSelect });
+    assert.equal(unsavedBar.hidden, false, "Đổi nguồn AI trong ma trận phải hiện thanh chưa lưu");
     env.document.getElementById("ai-ar-save-btn").click();
     await tick();
     await submitConfirmModal("pass-save-ar");
@@ -1490,6 +1500,7 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
     assert.ok(putAr);
     assert.equal(putAr.body.nguoi_la.ai_source_id, "custom_ar_1");
     assert.equal(putAr.body.danh_ba.ai_source_id, "c2a_glm");
+    assert.equal(unsavedBar.hidden, true, "Lưu thành công thì thanh chưa lưu phải ẩn");
   });
 
   it("sau khi thêm nguồn AI đặt tên mới, chuyển sang Tự trả lời -> + Thêm người cụ thể liệt kê đúng tên nguồn và lưu nguoi_cu_the[0].ai_source_id", async () => {
