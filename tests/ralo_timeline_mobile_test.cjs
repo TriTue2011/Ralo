@@ -275,6 +275,10 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
 
   let appHooks = null;
   const storage = {};
+  const docListeners = {};
+  let nextIntervalId = 1;
+  const activeIntervals = new Map();
+  const intervals = [];
   const ctx = {
     window: null,
     self: null,
@@ -297,10 +301,13 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
         if (sel === ".pane") return panes;
         if (sel === ".rail-btn[data-tab]") return railButtons;
         if (sel === "[data-i]") return [];
-        return [];
+        return bodyEl.querySelectorAll(sel);
       },
-      addEventListener() {},
-      removeEventListener() {},
+      addEventListener(t, fn) { (docListeners[t] = docListeners[t] || []).push(fn); },
+      removeEventListener(t, fn) { docListeners[t] = (docListeners[t] || []).filter((f) => f !== fn); },
+      dispatchEvent(e) {
+        for (const fn of [...(docListeners[e.type] || [])]) fn.call(ctx.document, e);
+      },
     },
     location: { pathname: "/", hash: "", href: "http://localhost/" },
     history: { replaceState() {} },
@@ -338,8 +345,18 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
     },
     setTimeout,
     clearTimeout,
-    setInterval: () => 1,
-    clearInterval() {},
+    setInterval: (fn, ms) => {
+      const id = nextIntervalId++;
+      const entry = { id, fn, ms, cleared: false };
+      activeIntervals.set(id, entry);
+      intervals.push(entry);
+      return id;
+    },
+    clearInterval(id) {
+      const entry = activeIntervals.get(id);
+      if (entry) entry.cleared = true;
+      activeIntervals.delete(id);
+    },
     addEventListener() {},
     removeEventListener() {},
     __ZALO_TEST_HOOK__(hooks) { appHooks = hooks; },
@@ -371,7 +388,7 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
       appHooks.S.desktop = "macos";
     }
   }
-  return { ctx, appHooks, byId, panes, railButtons, apiCalls, formCalls, toasts, confirms, sseSources, makeEl };
+  return { ctx, appHooks, byId, panes, railButtons, apiCalls, formCalls, toasts, confirms, sseSources, makeEl, activeIntervals, intervals, docListeners };
 }
 
 test("HTML & CSS: giữ nguyên #pane-feed, thêm tab Tường nhà (#pane-timeline), nạp timeline.js và không dùng CSS :has()", () => {
@@ -1192,4 +1209,324 @@ test("Finding 5: Bấm #qr-open-timeline khi chưa đăng nhập không mở bar
   assert.equal(vmEnv.sseSources[0].stopped, true, "đăng xuất mobile phải gọi sseRecovery.stop()");
   assert.equal(vmEnv.sseSources[0].closed, true, "đăng xuất mobile phải đóng EventSource");
   assert.equal(vmEnv.appHooks.S.mobileAccountUid, "");
+});
+
+function getQrTimers(vmEnv) {
+  return Array.from(vmEnv.activeIntervals.values()).filter((x) => {
+    const src = String(x.fn || "");
+    return src.includes("pollSecureQrOnce") || src.includes("qrRemainSecs");
+  });
+}
+
+async function enterSecureVerificationInVm(vmEnv) {
+  const { appHooks, byId } = vmEnv;
+  appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 20));
+  const riskBox = byId.get("tl-risk-ack");
+  riskBox.checked = true;
+  riskBox.dispatchEvent({ type: "change", target: riskBox });
+  byId.get("tl-phone").value = "0900002048";
+  byId.get("tl-phone").dispatchEvent({ type: "input", target: byId.get("tl-phone") });
+  byId.get("tl-password").value = "pw-test-2048";
+  byId.get("tl-password").dispatchEvent({ type: "input", target: byId.get("tl-password") });
+  byId.get("timeline-page").querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+}
+
+test("Verify QR 2048: safeQrImageUrl, load QR, poll scanned/expired/rejected, và dừng polling khi Quay lại / đổi tab / visibilitychange", async () => {
+  let qrStatusResp = { status: "waiting" };
+  let authed = false;
+  let qrCallCount = 0;
+
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url, method, body) => {
+      if (url.startsWith("/api/mobile/status")) {
+        return authed
+          ? { logged_in: true, connected: true, uid: 1001, display_name: "Tester" }
+          : { logged_in: false, connected: false };
+      }
+      if (url.startsWith("/api/mobile/login")) {
+        return { status: "secure_verification", secure_url: "https://verify.zalo.me/qr-2048" };
+      }
+      if (url.startsWith("/api/mobile/secure/qr/status")) {
+        return qrStatusResp;
+      }
+      if (url.startsWith("/api/mobile/secure/qr")) {
+        qrCallCount++;
+        assert.equal(method, "POST");
+        return {
+          qr_image: "data:image/png;base64,AAAA",
+          remain_secs: 45,
+          force_new_echo: Boolean(body && body.force_new),
+        };
+      }
+      if (url.startsWith("/api/mobile/secure/complete")) {
+        authed = true;
+        return { status: "authenticated", session: { uid: 1001 } };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      return undefined;
+    },
+  });
+
+  const tl = vmEnv.appHooks.RaloTimeline;
+  assert.equal(tl.safeQrImageUrl("https://verify.zalo.me/qr.png"), "https://verify.zalo.me/qr.png");
+  assert.equal(tl.safeQrImageUrl("data:image/png;base64,iVBORw0KGgo="), "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(tl.safeQrImageUrl("data:image/svg+xml;base64,PHN2Zz4="), "");
+  assert.equal(tl.safeQrImageUrl("data:image/png;base64,AAA BBB"), "");
+  assert.equal(tl.safeQrImageUrl("http://insecure.example/qr.png"), "");
+  assert.equal(tl.safeQrImageUrl("javascript:alert(1)"), "");
+
+  await enterSecureVerificationInVm(vmEnv);
+  const page = vmEnv.byId.get("timeline-page");
+
+  assert.equal(qrCallCount, 1);
+  const qrImg = vmEnv.byId.get("tl-secure-qr-img");
+  assert.ok(qrImg, "phải render #tl-secure-qr-img");
+  assert.equal(qrImg.getAttribute("src"), "data:image/png;base64,AAAA");
+  assert.ok(page.textContent.includes("Nhờ một người bạn quét mã QR này bằng Zalo"));
+  assert.ok(page.textContent.includes("mở Zalo → biểu tượng quét QR"));
+  assert.equal(page.querySelector(".tl-qr-conds").querySelectorAll("li").length, 3);
+  assert.ok(vmEnv.byId.get("tl-qr-countdown").textContent.includes("45"));
+  assert.equal(getQrTimers(vmEnv).length, 2, "phải bật interval poll (3s) và countdown (1s)");
+
+  // Tick countdown 1s -> giảm còn 44s
+  const cdEntry = getQrTimers(vmEnv).find((x) => x.ms === 1000);
+  cdEntry.fn();
+  assert.ok(vmEnv.byId.get("tl-qr-countdown").textContent.includes("44"));
+
+  // visibilitychange hidden=true dừng polling; hidden=false bật lại khi waiting
+  vmEnv.ctx.document.hidden = true;
+  vmEnv.ctx.document.dispatchEvent({ type: "visibilitychange" });
+  assert.equal(getQrTimers(vmEnv).length, 0, "ẩn tab phải dừng polling QR");
+
+  vmEnv.ctx.document.hidden = false;
+  vmEnv.ctx.document.dispatchEvent({ type: "visibilitychange" });
+  assert.equal(getQrTimers(vmEnv).length, 2, "hiện lại tab khi đang waiting phải nối lại polling QR");
+
+  // Polling status: expired -> dừng polling & hiện nút Lấy mã mới
+  qrStatusResp = { status: "expired", error_message: "Mã QR đã hết hạn." };
+  const pollEntryExpired = getQrTimers(vmEnv).find((x) => x.ms === 3000);
+  await pollEntryExpired.fn();
+  assert.equal(getQrTimers(vmEnv).length, 0, "khi expired phải dừng polling");
+  assert.ok(vmEnv.byId.get("tl-qr-refresh"), "khi expired phải hiện nút #tl-qr-refresh");
+  assert.equal(vmEnv.byId.get("tl-qr-refresh").textContent, "Lấy mã mới");
+
+  // Bấm Lấy mã mới -> gọi POST /api/mobile/secure/qr với force_new: true
+  vmEnv.byId.get("tl-qr-refresh").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(vmEnv.apiCalls.some((c) => c.url.startsWith("/api/mobile/secure/qr") && c.body && c.body.force_new === true));
+  assert.equal(getQrTimers(vmEnv).length, 2);
+
+  // Polling status: rejected -> dừng polling & hiện nút Lấy mã mới
+  qrStatusResp = { status: "rejected", ten_ban: "Bạn B", error_message: "Bạn B đã từ chối." };
+  const pollEntryRej = getQrTimers(vmEnv).find((x) => x.ms === 3000);
+  await pollEntryRej.fn();
+  assert.equal(getQrTimers(vmEnv).length, 0, "khi rejected phải dừng polling");
+  assert.ok(vmEnv.byId.get("tl-qr-refresh"));
+  assert.ok(vmEnv.byId.get("tl-qr-status").textContent.includes("từ chối"));
+
+  // Quay lại & đổi tab đều dừng polling
+  vmEnv.byId.get("tl-qr-refresh").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getQrTimers(vmEnv).length, 2);
+  const backBtn = page.querySelectorAll("button").find((b) => b.textContent === "Quay lại");
+  backBtn.click();
+  assert.equal(getQrTimers(vmEnv).length, 0, "bấm Quay lại phải dừng polling");
+
+  // Vào lại secure_verification, test setTab("chats") dừng polling và visibilitychange khi đang ở tab khác không bật lại polling
+  await enterSecureVerificationInVm(vmEnv);
+  assert.equal(getQrTimers(vmEnv).length, 2);
+  vmEnv.appHooks.setTab("chats");
+  assert.equal(getQrTimers(vmEnv).length, 0, "đổi sang tab khác phải dừng polling qua onLeave");
+  vmEnv.ctx.document.hidden = false;
+  vmEnv.ctx.document.dispatchEvent({ type: "visibilitychange" });
+  assert.equal(getQrTimers(vmEnv).length, 0, "visibilitychange khi không ở tab timeline không được bật lại polling");
+
+  // Vào lại timeline -> nối lại polling, rồi poll scanned -> chỉ gọi /api/mobile/secure/complete đúng 1 lần & hiện tên bạn
+  vmEnv.appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(getQrTimers(vmEnv).length, 2, "quay lại tab timeline khi đang waiting phải nối lại polling QR");
+  vmEnv.apiCalls.length = 0;
+  qrStatusResp = { status: "scanned", ten_ban: "Minh Anh" };
+  const pollEntryScan = getQrTimers(vmEnv).find((x) => x.ms === 3000);
+  await pollEntryScan.fn();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(getQrTimers(vmEnv).length, 0, "khi scanned phải dừng polling");
+  assert.equal(
+    vmEnv.apiCalls.filter((c) => c.url.startsWith("/api/mobile/secure/complete")).length,
+    1,
+    "scanned chỉ được gọi /api/mobile/secure/complete đúng 1 lần"
+  );
+  assert.equal(tl.getState().status.logged_in, true);
+  assert.equal(tl.getState().qrFriendName, "", "sau khi đăng nhập thành công phải reset qrFriendName");
+
+  // Kiểm tra render trạng thái scanned trực tiếp hiển thị "<tên bạn> đã xác nhận, đang đăng nhập…"
+  const scannedVm = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
+      if (url.startsWith("/api/mobile/login")) return { status: "secure_verification", secure_url: "https://verify.zalo.me/qr-2048" };
+      if (url.startsWith("/api/mobile/secure/qr/status")) return { status: "scanned", ten_ban: "Minh Anh" };
+      if (url.startsWith("/api/mobile/secure/qr")) return { qr_image: "data:image/png;base64,AAAA", remain_secs: 60 };
+      if (url.startsWith("/api/mobile/secure/complete")) return new Promise(() => {}); // giữ trạng thái đang đăng nhập
+      return undefined;
+    },
+  });
+  await enterSecureVerificationInVm(scannedVm);
+  const scanPoll = getQrTimers(scannedVm).find((x) => x.ms === 3000);
+  await scanPoll.fn();
+  assert.equal(scannedVm.appHooks.RaloTimeline.getState().qrFriendName, "Minh Anh");
+  assert.equal(scannedVm.byId.get("tl-qr-status").textContent, "Minh Anh đã xác nhận, đang đăng nhập…");
+});
+
+test("Verify QR 2048: Câu hỏi bảo mật chọn 3 bạn bè (-1003, -1002, verified, safeExternalHttpsUrl thumb)", async () => {
+  let answerMode = "wrong";
+  let authed = false;
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url, _method, body) => {
+      if (url.startsWith("/api/mobile/status")) {
+        return authed
+          ? { logged_in: true, connected: true, uid: 1001, display_name: "Tester" }
+          : { logged_in: false, connected: false };
+      }
+      if (url.startsWith("/api/mobile/login")) {
+        return { status: "secure_verification", secure_url: "https://verify.zalo.me/qr-seq" };
+      }
+      if (url.startsWith("/api/mobile/secure/qr")) {
+        return { qr_image: "data:image/png;base64,AAAA", remain_secs: 60 };
+      }
+      if (url.startsWith("/api/mobile/secure/question")) {
+        return {
+          status: "question",
+          choices: [
+            { value: "v1", title: "Bạn Một", thumb: "https://cdn.example.com/u1.jpg" },
+            { value: "v2", title: "Bạn Hai", thumb: "https://cdn.example.com/u2.jpg" },
+            { value: "v3", title: "Bạn Ba", thumb: "javascript:alert(1)" },
+            { value: "v4", title: "Bạn Bốn", thumb: "https://cdn.example.com/u4.jpg" },
+          ],
+        };
+      }
+      if (url.startsWith("/api/mobile/secure/answer")) {
+        assert.deepEqual(body.answers, ["v1", "v2", "v3"]);
+        if (answerMode === "wrong") {
+          return { status: "wrong_answer", error_code: -1003, error_message: "Bạn đã trả lời sai câu hỏi" };
+        }
+        if (answerMode === "exhausted") {
+          return { status: "exhausted", error_code: -1002, error_message: "Hãy sử dụng mã kích hoạt để tiếp tục đăng nhập" };
+        }
+        return { status: "verified" };
+      }
+      if (url.startsWith("/api/mobile/secure/complete")) {
+        authed = true;
+        return { status: "authenticated", session: { uid: 1001 } };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      return undefined;
+    },
+  });
+
+  await enterSecureVerificationInVm(vmEnv);
+  const page = vmEnv.byId.get("timeline-page");
+  vmEnv.byId.get("tl-seq-load").click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Kiểm tra thumb dùng safeExternalHttpsUrl trực tiếp, không qua /api/timeline/image, chặn javascript:
+  const seqImgs = page.querySelectorAll(".tl-seq-thumb");
+  const realImgs = seqImgs.filter((el) => el.tagName === "IMG");
+  assert.equal(realImgs.length, 3, "thumb javascript: không được render thành <img>");
+  for (const img of realImgs) {
+    const src = img.getAttribute("src") || "";
+    assert.ok(src.startsWith("https://cdn.example.com/"));
+    assert.equal(src.includes("/api/timeline/image"), false);
+    assert.equal(img.getAttribute("referrerpolicy"), "no-referrer");
+    assert.equal(img.getAttribute("alt"), "");
+  }
+
+  // 0, 1, 2 lựa chọn -> #tl-seq-submit.disabled === true; click thứ 4 bị bỏ qua; 3 lựa chọn -> enabled
+  assert.equal(vmEnv.byId.get("tl-seq-submit").disabled, true);
+  page.querySelectorAll(".tl-seq-choice")[0].click();
+  assert.equal(vmEnv.byId.get("tl-seq-submit").disabled, true);
+  page.querySelectorAll(".tl-seq-choice")[1].click();
+  assert.equal(vmEnv.byId.get("tl-seq-submit").disabled, true);
+  page.querySelectorAll(".tl-seq-choice")[2].click();
+  assert.equal(vmEnv.byId.get("tl-seq-submit").disabled, false);
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().seqSelected.length, 3);
+
+  // Click lựa chọn thứ 4 không đổi lựa chọn (vẫn là 3)
+  page.querySelectorAll(".tl-seq-choice")[3].click();
+  assert.deepEqual(Array.from(vmEnv.appHooks.RaloTimeline.getState().seqSelected), ["v1", "v2", "v3"]);
+
+  // -1003 wrong_answer
+  vmEnv.byId.get("tl-seq-submit").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(vmEnv.byId.get("tl-seq-err").textContent.includes("trả lời sai"));
+
+  // -1002 exhausted -> hiện gợi ý SMS / cuộc gọi
+  answerMode = "exhausted";
+  vmEnv.byId.get("tl-seq-submit").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(vmEnv.byId.get("tl-seq-err").textContent.includes("SMS"));
+
+  // verified -> gọi /api/mobile/secure/complete đúng 1 lần
+  answerMode = "verified";
+  vmEnv.apiCalls.length = 0;
+  vmEnv.byId.get("tl-seq-submit").click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    vmEnv.apiCalls.filter((c) => c.url.startsWith("/api/mobile/secure/complete")).length,
+    1,
+    "verified chỉ được gọi /api/mobile/secure/complete đúng 1 lần"
+  );
+  assert.equal(getQrTimers(vmEnv).length, 0, "đăng nhập xong phải dừng mọi polling");
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().status.logged_in, true);
+});
+
+test("Verify QR 2048: Mục 2 nhận OTP khi 2048 giữ màn hình khi lỗi và chuyển sang OTP khi sent: true", async () => {
+  let otpSent = false;
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
+      if (url.startsWith("/api/mobile/login")) {
+        return { status: "secure_verification", secure_url: "https://verify.zalo.me/qr-otp" };
+      }
+      if (url.startsWith("/api/mobile/secure/qr")) {
+        return { qr_image: "data:image/png;base64,AAAA", remain_secs: 60 };
+      }
+      if (url.startsWith("/api/mobile/otp/request")) {
+        if (!otpSent) {
+          return {
+            sent: false,
+            error_code: 2048,
+            error_message: "Zalo tu choi gui ma o phien nay",
+          };
+        }
+        return { sent: true, method: "sms", delivery_message: "Da gui ma OTP qua SMS" };
+      }
+      return undefined;
+    },
+  });
+
+  await enterSecureVerificationInVm(vmEnv);
+  const page = vmEnv.byId.get("timeline-page");
+  const smsBtn = page.querySelectorAll("button").find((b) => b.dataset.secureOtpMethod === "sms");
+  assert.ok(smsBtn);
+  smsBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().loginStep, "secure_verification");
+  assert.equal(vmEnv.byId.get("tl-secure-otp-err").textContent, "Zalo tu choi gui ma o phien nay");
+  assert.equal(vmEnv.byId.get("tl-seq-load").disabled, false, "Mục 1 vẫn bấm được sau khi mục 2 báo lỗi");
+  assert.ok(vmEnv.byId.get("tl-secure-qr-img"), "Mục 3 QR vẫn giữ nguyên sau khi mục 2 báo lỗi");
+  assert.equal(getQrTimers(vmEnv).length, 2, "polling QR vẫn chạy khi mục 2 từ chối");
+
+  // Khi sent: true -> dừng polling và chuyển sang màn hình nhập OTP
+  otpSent = true;
+  const smsBtn2 = page.querySelectorAll("button").find((b) => b.dataset.secureOtpMethod === "sms");
+  smsBtn2.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().loginStep, "otp");
+  assert.equal(getQrTimers(vmEnv).length, 0, "chuyển sang màn hình OTP phải dừng polling QR");
+  assert.ok(vmEnv.byId.get("tl-otp-code"));
 });

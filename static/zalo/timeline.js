@@ -84,6 +84,23 @@ function makeInitialState() {
     otpCode: "",
     otpInfo: null,
     secureUrl: "",
+    seqLoading: false,
+    seqLoaded: false,
+    seqChoices: [],
+    seqSelected: [],
+    seqStatus: "",
+    seqErr: "",
+    seqEnabledQr: true,
+    seqBusy: false,
+    secureOtpBusy: false,
+    secureOtpErr: "",
+    qrLoading: false,
+    qrImage: "",
+    qrRemainSecs: 0,
+    qrStatus: "",
+    qrFriendName: "",
+    qrErr: "",
+    qrCompletedOnce: false,
     posts: [],
     nextCursor: null,
     feedLoaded: false,
@@ -117,6 +134,11 @@ var state = makeInitialState();
 var stateGen = 0;
 var feedSeq = 0;
 var modalGen = 0;
+var qrPollTimer = null;
+var qrCountdownTimer = null;
+var qrPollInFlight = false;
+var qrPollGen = 0;
+var visibilityBound = false;
 
 function safeExternalHttpsUrl(raw) {
   var s = String(raw || "").trim();
@@ -126,6 +148,72 @@ function safeExternalHttpsUrl(raw) {
     return u.protocol === "https:" ? u.href : "";
   } catch (e) {
     return "";
+  }
+}
+
+function safeQrImageUrl(raw) {
+  var s = String(raw || "").trim();
+  if (!s) return "";
+  var https = safeExternalHttpsUrl(s);
+  if (https) return https;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s)) {
+    return s;
+  }
+  return "";
+}
+
+function stopSecurePolling() {
+  if (qrPollTimer !== null) {
+    clearInterval(qrPollTimer);
+    qrPollTimer = null;
+  }
+  if (qrCountdownTimer !== null) {
+    clearInterval(qrCountdownTimer);
+    qrCountdownTimer = null;
+  }
+  qrPollGen++;
+  qrPollInFlight = false;
+  if (state && state.qrLoading) {
+    state.qrLoading = false;
+  }
+}
+
+function resetSecureVerificationState() {
+  state.seqLoading = false;
+  state.seqLoaded = false;
+  state.seqChoices = [];
+  state.seqSelected = [];
+  state.seqStatus = "";
+  state.seqErr = "";
+  state.seqEnabledQr = true;
+  state.seqBusy = false;
+  state.secureOtpBusy = false;
+  state.secureOtpErr = "";
+  state.qrLoading = false;
+  state.qrImage = "";
+  state.qrRemainSecs = 0;
+  state.qrStatus = "";
+  state.qrFriendName = "";
+  state.qrErr = "";
+  state.qrCompletedOnce = false;
+}
+
+function onVisibilityChange() {
+  if (typeof document === "undefined") return;
+  if (document.hidden === true) {
+    stopSecurePolling();
+    return;
+  }
+  var onTimelineTab = !ctx.S || !ctx.S.tab || ctx.S.tab === "timeline";
+  if (document.hidden === false
+    && onTimelineTab
+    && (!state.status || !state.status.logged_in)
+    && state.loginStep === "secure_verification") {
+    if (state.qrStatus === "waiting" && safeQrImageUrl(state.qrImage) && state.qrRemainSecs > 0) {
+      startSecureQrPolling();
+    } else if (state.qrStatus === "" && !state.qrLoading && !state.qrImage && safeExternalHttpsUrl(state.secureUrl)) {
+      loadSecureQr(false);
+    }
   }
 }
 
@@ -305,6 +393,8 @@ async function fetchStatus(force) {
     state.status = res;
     if (typeof ctx.onMobileStatus === "function") ctx.onMobileStatus(res);
     if (res.logged_in) {
+      stopSecurePolling();
+      resetSecureVerificationState();
       state.loginStep = "password";
       state.loginErr = "";
       state.otpInfo = null;
@@ -450,15 +540,12 @@ async function submitLogin() {
       return;
     }
     if (res.status === "secure_verification") {
-      state.loginStep = "secure_verification";
-      state.secureUrl = String(res.secure_url || "");
-      state.loginErr = "";
-      draw();
+      enterSecureVerification(res.secure_url);
       return;
     }
     state.loginErr = String(res.error_message || res.error || "Đăng nhập thất bại.");
   } catch (e) {
-    if (gen !== stateGen || currentUid() !== reqUid) return;
+    if (gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") return;
     state.loginBusy = false;
     state.loginErr = (e && e.message) ? String(e.message) : "Lỗi mạng khi đăng nhập.";
   }
@@ -479,17 +566,16 @@ async function requestOtp(method) {
     if (!res || res.error) {
       state.loginErr = (res && res.error) ? String(res.error) : "Không gửi được yêu cầu OTP.";
     } else if (res.status === "secure_verification" || res.error_code === 2048 || res.secure_url) {
-      state.loginStep = "secure_verification";
-      state.secureUrl = String(res.secure_url || "");
       state.otpInfo = res;
-      state.loginErr = "";
+      enterSecureVerification(res.secure_url);
+      return;
     } else {
       state.otpInfo = res;
       if (res.error_message) state.loginErr = String(res.error_message);
       else showToast(res.delivery_message || "Đã gửi yêu cầu OTP");
     }
   } catch (e) {
-    if (gen !== stateGen || currentUid() !== reqUid) return;
+    if (gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") return;
     state.loginBusy = false;
     state.loginErr = (e && e.message) ? String(e.message) : "Lỗi gửi yêu cầu OTP.";
   }
@@ -527,18 +613,303 @@ async function verifyOtp() {
       return;
     }
     if (res.status === "secure_verification") {
-      state.loginStep = "secure_verification";
-      state.secureUrl = String(res.secure_url || "");
-      draw();
+      enterSecureVerification(res.secure_url);
       return;
     }
     state.loginErr = String(res.error_message || res.error || "Mã OTP không đúng hoặc đã hết hạn.");
   } catch (e) {
-    if (gen !== stateGen || currentUid() !== reqUid) return;
+    if (gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") return;
     state.loginBusy = false;
     state.loginErr = (e && e.message) ? String(e.message) : "Lỗi xác thực OTP.";
   }
   draw();
+}
+
+function enterSecureVerification(secureUrl) {
+  stopSecurePolling();
+  resetSecureVerificationState();
+  state.loginStep = "secure_verification";
+  state.secureUrl = String(secureUrl || "");
+  state.loginErr = "";
+  draw();
+  if (safeExternalHttpsUrl(state.secureUrl)) {
+    loadSecureQr(false);
+  }
+}
+
+async function completeSecureOnce() {
+  if (state.qrCompletedOnce || state.loginBusy) return;
+  state.qrCompletedOnce = true;
+  try {
+    await completeSecure();
+  } finally {
+    if (state.loginStep === "secure_verification" && (!state.status || !state.status.logged_in)) {
+      state.qrCompletedOnce = false;
+    }
+  }
+}
+
+async function loadSecureQuestion() {
+  if (state.seqLoading || state.seqBusy || typeof ctx.api !== "function") return;
+  var reqUid = currentUid();
+  var gen = stateGen;
+  state.seqLoading = true;
+  state.seqErr = "";
+  draw();
+  try {
+    var res = await ctx.api("/api/mobile/secure/question", "POST", {});
+    if (gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") return;
+    state.seqLoading = false;
+    if (!res) {
+      state.seqStatus = "error";
+      state.seqErr = "Không tải được danh sách bạn bè xác minh.";
+    } else if (res.status === "already_verified") {
+      stopSecurePolling();
+      state.seqStatus = "already_verified";
+      state.seqLoaded = true;
+      draw();
+      completeSecureOnce();
+      return;
+    } else if (res.status === "exhausted" || res.error_code === -1002) {
+      state.seqStatus = "exhausted";
+      state.seqLoaded = true;
+      state.seqChoices = [];
+      state.seqSelected = [];
+      if (typeof res.enabled_qr === "boolean") state.seqEnabledQr = res.enabled_qr;
+      state.seqErr = String(res.error_message || "Hãy sử dụng mã kích hoạt để tiếp tục đăng nhập") + " (Gợi ý: dùng mục 2 nhận mã qua SMS / cuộc gọi)";
+    } else if (res.status === "question" || (Array.isArray(res.choices) && !res.error)) {
+      state.seqStatus = "question";
+      state.seqLoaded = true;
+      state.seqChoices = Array.isArray(res.choices) ? res.choices : [];
+      state.seqSelected = [];
+      state.seqErr = "";
+      if (typeof res.enabled_qr === "boolean") state.seqEnabledQr = res.enabled_qr;
+    } else {
+      state.seqStatus = String(res.status || "error");
+      state.seqErr = String(res.error_message || res.error || "Không tải được câu hỏi bảo mật.");
+    }
+  } catch (e) {
+    if (gen !== stateGen || currentUid() !== reqUid) return;
+    state.seqLoading = false;
+    state.seqStatus = "error";
+    state.seqErr = (e && e.message) ? String(e.message) : "Lỗi tải câu hỏi bảo mật.";
+  }
+  draw();
+}
+
+function toggleSeqChoice(val) {
+  if (state.seqBusy || state.loginBusy) return;
+  var idx = state.seqSelected.indexOf(val);
+  if (idx >= 0) {
+    state.seqSelected.splice(idx, 1);
+  } else {
+    if (state.seqSelected.length >= 3) return;
+    state.seqSelected.push(val);
+  }
+  draw();
+}
+
+async function submitSecureAnswer() {
+  if (state.seqSelected.length !== 3 || state.seqBusy || state.loginBusy || typeof ctx.api !== "function") return;
+  var reqUid = currentUid();
+  var gen = stateGen;
+  state.seqBusy = true;
+  state.seqErr = "";
+  draw();
+  try {
+    var res = await ctx.api("/api/mobile/secure/answer", "POST", { answers: state.seqSelected.slice() });
+    if (gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") return;
+    state.seqBusy = false;
+    if (!res) {
+      state.seqErr = "Không nhận được phản hồi xác minh câu hỏi.";
+    } else if (res.status === "verified" || res.verified === true) {
+      stopSecurePolling();
+      state.seqStatus = "verified";
+      state.seqErr = "";
+      draw();
+      completeSecureOnce();
+      return;
+    } else if (res.status === "wrong_answer" || res.error_code === -1003) {
+      state.seqStatus = "wrong_answer";
+      state.seqErr = String(res.error_message || "Bạn đã trả lời sai câu hỏi bảo mật");
+    } else if (res.status === "exhausted" || res.error_code === -1002) {
+      state.seqStatus = "exhausted";
+      state.seqErr = String(res.error_message || "Hãy sử dụng mã kích hoạt để tiếp tục đăng nhập") + " (Gợi ý: dùng mục 2 nhận mã qua SMS / cuộc gọi)";
+    } else if (res.status === "session_invalid" || res.error_code === -2) {
+      state.seqStatus = "session_invalid";
+      state.seqErr = String(res.error_message || res.error || "Phiên xác minh đã hết hạn. Vui lòng đăng nhập lại.");
+    } else {
+      state.seqErr = String(res.error_message || res.error || "Xác minh câu hỏi bảo mật thất bại.");
+    }
+  } catch (e) {
+    if (gen !== stateGen || currentUid() !== reqUid) return;
+    state.seqBusy = false;
+    state.seqErr = (e && e.message) ? String(e.message) : "Lỗi gửi câu trả lời bảo mật.";
+  }
+  draw();
+}
+
+async function requestSecureOtp(method) {
+  if (state.secureOtpBusy || state.loginBusy || typeof ctx.api !== "function") return;
+  var reqUid = currentUid();
+  var gen = stateGen;
+  state.secureOtpBusy = true;
+  state.secureOtpErr = "";
+  draw();
+  try {
+    var res = await ctx.api("/api/mobile/otp/request", "POST", { method: method });
+    if (gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") return;
+    state.secureOtpBusy = false;
+    if (res && res.sent === true) {
+      stopSecurePolling();
+      state.otpInfo = res;
+      state.otpCode = "";
+      state.loginStep = "otp";
+      state.loginErr = "";
+      state.secureOtpErr = "";
+      draw();
+      return;
+    }
+    state.secureOtpErr = String((res && (res.error_message || res.error || res.delivery_message)) || "Zalo từ chối gửi mã xác minh cho phiên này.");
+  } catch (e) {
+    if (gen !== stateGen || currentUid() !== reqUid) return;
+    state.secureOtpBusy = false;
+    state.secureOtpErr = (e && e.message) ? String(e.message) : "Lỗi gửi yêu cầu mã xác minh.";
+  }
+  draw();
+}
+
+async function loadSecureQr(forceNew) {
+  if (typeof ctx.api !== "function") return;
+  stopSecurePolling();
+  var reqUid = currentUid();
+  var gen = stateGen;
+  var myPollGen = ++qrPollGen;
+  state.qrLoading = true;
+  state.qrErr = "";
+  state.qrFriendName = "";
+  state.qrCompletedOnce = false;
+  if (forceNew) {
+    state.qrImage = "";
+    state.qrRemainSecs = 0;
+    state.qrStatus = "";
+  }
+  draw();
+  try {
+    var res = await ctx.api("/api/mobile/secure/qr", "POST", { force_new: Boolean(forceNew) });
+    if (gen !== stateGen || currentUid() !== reqUid || myPollGen !== qrPollGen || state.loginStep !== "secure_verification") {
+      if (gen === stateGen && currentUid() === reqUid) {
+        state.qrLoading = false;
+        draw();
+      }
+      return;
+    }
+    state.qrLoading = false;
+    var validImg = safeQrImageUrl(res && res.qr_image);
+    if (!res || res.error || !validImg) {
+      state.qrImage = "";
+      state.qrStatus = "error";
+      state.qrErr = String((res && (res.error_message || res.error)) || "Không tải được mã QR xác minh.");
+      draw();
+      return;
+    }
+    state.qrImage = validImg;
+    state.qrRemainSecs = Math.max(0, Number(res.remain_secs) || 120);
+    state.qrStatus = "waiting";
+    state.qrErr = "";
+    draw();
+    startSecureQrPolling();
+  } catch (e) {
+    if (gen !== stateGen || currentUid() !== reqUid || myPollGen !== qrPollGen || state.loginStep !== "secure_verification") {
+      if (gen === stateGen && currentUid() === reqUid) {
+        state.qrLoading = false;
+        draw();
+      }
+      return;
+    }
+    state.qrLoading = false;
+    state.qrStatus = "error";
+    state.qrErr = (e && e.message) ? String(e.message) : "Lỗi tải mã QR xác minh.";
+    draw();
+  }
+}
+
+function startSecureQrPolling() {
+  if (qrPollTimer !== null) {
+    clearInterval(qrPollTimer);
+    qrPollTimer = null;
+  }
+  if (qrCountdownTimer !== null) {
+    clearInterval(qrCountdownTimer);
+    qrCountdownTimer = null;
+  }
+  var pollGen = ++qrPollGen;
+  var reqUid = currentUid();
+  var gen = stateGen;
+  qrPollTimer = setInterval(function () {
+    return pollSecureQrOnce(pollGen, reqUid, gen);
+  }, 3000);
+  qrCountdownTimer = setInterval(function () {
+    if (pollGen !== qrPollGen || gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") {
+      stopSecurePolling();
+      return;
+    }
+    if (state.qrRemainSecs > 0) {
+      state.qrRemainSecs = Math.max(0, state.qrRemainSecs - 1);
+    }
+    if (state.qrRemainSecs <= 0) {
+      state.qrStatus = "expired";
+      state.qrErr = "Mã QR đã hết hạn.";
+      stopSecurePolling();
+      draw();
+      return;
+    }
+    var cdEl = document.getElementById("tl-qr-countdown");
+    if (cdEl) cdEl.textContent = "Hết hạn sau " + state.qrRemainSecs + " giây";
+  }, 1000);
+}
+
+async function pollSecureQrOnce(pollGen, reqUid, gen) {
+  if (qrPollInFlight) return;
+  if (pollGen !== qrPollGen || stateGen !== gen || currentUid() !== reqUid) return;
+  if (state.loginStep !== "secure_verification" || state.qrStatus !== "waiting") return;
+  if (typeof document !== "undefined" && document.hidden === true) return;
+  if (typeof ctx.api !== "function") return;
+  qrPollInFlight = true;
+  try {
+    var res = await ctx.api("/api/mobile/secure/qr/status");
+    if (pollGen !== qrPollGen || stateGen !== gen || currentUid() !== reqUid || state.loginStep !== "secure_verification") {
+      return;
+    }
+    qrPollInFlight = false;
+    if (!res) return;
+    if (res.status === "scanned") {
+      stopSecurePolling();
+      state.qrStatus = "scanned";
+      state.qrFriendName = String(res.ten_ban || "");
+      state.qrErr = "";
+      draw();
+      completeSecureOnce();
+      return;
+    }
+    if (res.status === "rejected") {
+      stopSecurePolling();
+      state.qrStatus = "rejected";
+      state.qrFriendName = String(res.ten_ban || "");
+      state.qrErr = String(res.error_message || "Bạn bè đã từ chối yêu cầu xác minh.");
+      draw();
+      return;
+    }
+    if (res.status === "expired") {
+      stopSecurePolling();
+      state.qrStatus = "expired";
+      state.qrErr = String(res.error_message || "Mã QR đã hết hạn.");
+      draw();
+      return;
+    }
+  } catch (e) {
+    if (pollGen === qrPollGen) qrPollInFlight = false;
+  }
 }
 
 async function completeSecure() {
@@ -557,7 +928,7 @@ async function completeSecure() {
   draw();
   try {
     var res = await ctx.api("/api/mobile/secure/complete", "POST", { phone: phone, password: password });
-    if (gen !== stateGen || currentUid() !== reqUid) return;
+    if (gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") return;
     state.loginBusy = false;
     if (!res) {
       state.loginErr = "Không nhận được phản hồi hoàn tất xác minh.";
@@ -565,6 +936,7 @@ async function completeSecure() {
       return;
     }
     if (res.status === "authenticated") {
+      stopSecurePolling();
       state.password = "";
       state.otpCode = "";
       state.secureUrl = "";
@@ -580,7 +952,7 @@ async function completeSecure() {
     }
     state.loginErr = String(res.error_message || res.error || "Hoàn tất xác minh chưa thành công. Thử lại sau khi đã duyệt.");
   } catch (e) {
-    if (gen !== stateGen || currentUid() !== reqUid) return;
+    if (gen !== stateGen || currentUid() !== reqUid || state.loginStep !== "secure_verification") return;
     state.loginBusy = false;
     state.loginErr = (e && e.message) ? String(e.message) : "Lỗi hoàn tất xác minh.";
   }
@@ -599,6 +971,7 @@ async function doMobileLogout() {
       showToast("Không đăng xuất được: " + res.error, 5000);
       return;
     }
+    stopSecurePolling();
     stateGen++;
     feedSeq++;
     var keepRisk = false;
@@ -1110,6 +1483,9 @@ function drawNotificationStrip() {
 }
 
 function renderLoginView() {
+  if (state.loginStep !== "secure_verification") {
+    stopSecurePolling();
+  }
   var wrap = h("div", { class: "tl-wrap" });
   wrap.append(
     h("div", { class: "tl-warn", role: "alert" },
@@ -1125,24 +1501,170 @@ function renderLoginView() {
 
   if (state.loginStep === "secure_verification") {
     var safeSecUrl = safeExternalHttpsUrl(state.secureUrl);
+    var safeQrImg = safeQrImageUrl(state.qrImage);
+
+    var seqLoadBtn = h("button", {
+      id: "tl-seq-load",
+      type: "button",
+      class: "btn sm",
+      onclick: function () { loadSecureQuestion(); },
+    }, state.seqLoading ? "Đang tải…" : (state.seqLoaded ? "Tải lại danh sách" : "Tải danh sách bạn bè"));
+    seqLoadBtn.disabled = Boolean(state.seqLoading || state.seqBusy || state.loginBusy);
+
+    var seqChoicesNode = null;
+    if (state.seqChoices.length) {
+      var seqSubmitBtn = h("button", {
+        id: "tl-seq-submit",
+        type: "button",
+        class: "btn primary sm",
+        onclick: function () { submitSecureAnswer(); },
+      }, state.seqBusy ? "Đang xác minh…" : "Xác nhận 3 bạn bè");
+      seqSubmitBtn.disabled = Boolean(state.seqSelected.length !== 3 || state.seqBusy || state.loginBusy);
+
+      seqChoicesNode = h("div", { class: "tl-seq-wrap" },
+        h("div", { class: "tl-seq-grid" },
+          state.seqChoices.map(function (c) {
+            var cVal = c && (c.value != null ? c.value : (c.id != null ? c.id : (c.uid != null ? c.uid : "")));
+            var cTitle = String((c && (c.title || c.name || c.display_name)) || cVal || "Bạn bè");
+            var cThumb = safeExternalHttpsUrl(c && c.thumb);
+            var isSel = state.seqSelected.indexOf(cVal) >= 0;
+            var choiceBtn = h("button", {
+              type: "button",
+              class: "tl-seq-choice" + (isSel ? " is-selected" : ""),
+              "data-seq-value": String(cVal),
+              "aria-pressed": String(isSel),
+              onclick: (function (val) {
+                return function () { toggleSeqChoice(val); };
+              })(cVal),
+            },
+              cThumb
+                ? h("img", { class: "tl-seq-thumb", src: cThumb, referrerpolicy: "no-referrer", alt: "" })
+                : h("span", { class: "tl-seq-thumb" }, initialsOf(cTitle)),
+              h("span", { class: "tl-seq-name" }, cTitle));
+            choiceBtn.disabled = Boolean(state.seqBusy || state.loginBusy);
+            return choiceBtn;
+          })),
+        h("p", { class: "inote tl-seq-counter" }, "Đã chọn " + state.seqSelected.length + "/3"),
+        seqSubmitBtn);
+    }
+
+    var secOtpMethods = [
+      ["sms", "Nhận mã qua SMS"],
+      ["call", "Nhận mã qua cuộc gọi"],
+      ["recent_device", "Xác nhận điện thoại cũ"],
+    ];
+
+    var qrStatusNode = null;
+    if (state.qrStatus === "scanned") {
+      var friendMsg = state.qrFriendName
+        ? (state.qrFriendName + " đã xác nhận, đang đăng nhập…")
+        : "Bạn bè đã xác nhận, đang đăng nhập…";
+      qrStatusNode = h("p", { id: "tl-qr-status", class: "notice" }, friendMsg);
+    } else if (state.qrStatus === "rejected") {
+      qrStatusNode = h("p", { id: "tl-qr-status", class: "notice bad", role: "alert" }, state.qrErr || "Bạn bè đã từ chối yêu cầu xác minh.");
+    } else if (state.qrStatus === "expired") {
+      qrStatusNode = h("p", { id: "tl-qr-status", class: "notice bad", role: "alert" }, state.qrErr || "Mã QR đã hết hạn.");
+    } else if (state.qrStatus === "error" || state.qrErr) {
+      qrStatusNode = h("p", { id: "tl-qr-status", class: "notice bad", role: "alert" }, state.qrErr || "Không tải được mã QR xác minh.");
+    } else if (state.qrStatus === "waiting") {
+      qrStatusNode = h("p", { id: "tl-qr-status", class: "inote" }, "Đang chờ bạn bè quét mã QR…");
+    }
+
+    var showQrRefresh = !state.qrLoading && (state.qrStatus === "rejected" || state.qrStatus === "expired" || state.qrStatus === "error" || (Boolean(safeSecUrl) && !safeQrImg));
+    var qrRefreshBtn = null;
+    if (showQrRefresh) {
+      qrRefreshBtn = h("button", {
+        id: "tl-qr-refresh",
+        type: "button",
+        class: "btn sm",
+        onclick: function () { loadSecureQr(true); },
+      }, "Lấy mã mới");
+      qrRefreshBtn.disabled = Boolean(state.qrLoading || state.loginBusy);
+    }
+
+    var completeBtn = h("button", {
+      type: "button",
+      class: "btn primary sm",
+      onclick: function () { completeSecure(); },
+    }, state.loginBusy ? "Đang hoàn tất…" : "Hoàn tất (đã duyệt trên điện thoại)");
+    completeBtn.disabled = Boolean(state.loginBusy);
+
     wrap.append(h("div", { class: "card wide tl-login-card" },
       h("h3", {}, "Xác minh bảo mật Zalo"),
-      safeSecUrl
-        ? h("div", { class: "tl-secure-box" },
-            h("p", { class: "inote" }, "Zalo yêu cầu xác minh bổ sung qua liên kết HTTPS chính thức:"),
-            h("a", {
-              id: "tl-secure-link",
-              class: "btn primary",
-              href: safeSecUrl,
-              target: "_blank",
-              rel: "noopener noreferrer",
-            }, "Mở liên kết xác minh"))
-        : h("p", { class: "notice bad", role: "alert" }, "Liên kết xác minh bảo mật không hợp lệ (không phải HTTPS), đã chặn liên kết."),
-      h("p", { class: "inote", style: "margin-top:.6rem" }, "Sau khi đã duyệt thiết bị trên điện thoại (quét QR bằng Zalo), bấm nút dưới để hoàn tất đăng nhập:"),
+      h("div", { class: "tl-secure-section" },
+        h("h4", {}, "1. Chọn 3 người bạn trò chuyện gần đây nhất"),
+        h("div", { class: "tl-login-acts" }, seqLoadBtn),
+        seqChoicesNode,
+        state.seqErr ? h("p", { id: "tl-seq-err", class: "notice bad", role: "alert" }, state.seqErr) : null),
+      h("div", { class: "tl-secure-section" },
+        h("h4", {}, "2. Nhận mã qua SMS / cuộc gọi / điện thoại cũ"),
+        h("div", { class: "tl-otp-methods" },
+          secOtpMethods.map(function (m) {
+            var mb = h("button", {
+              type: "button",
+              class: "btn sm",
+              "data-secure-otp-method": m[0],
+              onclick: (function (method) {
+                return function () { requestSecureOtp(method); };
+              })(m[0]),
+            }, m[1]);
+            mb.disabled = Boolean(state.secureOtpBusy || state.loginBusy);
+            return mb;
+          })),
+        state.secureOtpErr ? h("p", { id: "tl-secure-otp-err", class: "notice bad", role: "alert" }, state.secureOtpErr) : null),
+      h("div", { class: "tl-secure-section" },
+        h("h4", {}, "3. Nhờ bạn bè quét mã QR"),
+        h("p", { class: "inote" }, "Nhờ một người bạn quét mã QR này bằng Zalo (mở Zalo → biểu tượng quét QR. Không quét bằng camera điện thoại, không tự quét bằng chính tài khoản đang đăng nhập)."),
+        h("ol", { class: "tl-qr-conds" },
+          h("li", {}, "Đã là bạn bè Zalo trên 15 ngày"),
+          h("li", {}, "Không bị khoá tài khoản do vi phạm trong 15 ngày"),
+          h("li", {}, "Không hỗ trợ người khác đăng nhập trong 15 ngày")),
+        h("div", { class: "tl-qr-box" },
+          state.qrLoading ? h("p", { class: "inote" }, "Đang tải mã QR xác minh…") : null,
+          (!state.qrLoading && safeQrImg)
+            ? h("img", {
+                id: "tl-secure-qr-img",
+                class: "tl-qr-img",
+                src: safeQrImg,
+                alt: "Mã QR xác minh Zalo",
+                referrerpolicy: "no-referrer",
+              })
+            : null,
+          (state.qrStatus === "waiting" && state.qrRemainSecs > 0)
+            ? h("p", { id: "tl-qr-countdown", class: "inote" }, "Hết hạn sau " + state.qrRemainSecs + " giây")
+            : null,
+          qrStatusNode,
+          qrRefreshBtn)),
+      state.loginErr ? h("p", { id: "tl-login-err", class: "notice bad", role: "alert" }, state.loginErr) : null,
       h("div", { class: "tl-login-acts" },
-        h("button", { type: "button", class: "btn primary sm", disabled: state.loginBusy ? "disabled" : null, onclick: function () { completeSecure(); } }, state.loginBusy ? "Đang hoàn tất…" : "Hoàn tất (đã duyệt trên điện thoại)"),
+        completeBtn,
         h("button", { type: "button", class: "btn sm", onclick: function () { fetchStatus(true); } }, "Kiểm tra lại"),
-        h("button", { type: "button", class: "btn sm", onclick: function () { state.loginStep = "password"; state.secureUrl = ""; draw(); } }, "Quay lại"))));
+        h("button", {
+          type: "button",
+          class: "btn sm",
+          onclick: function () {
+            stateGen++;
+            state.loginBusy = false;
+            stopSecurePolling();
+            resetSecureVerificationState();
+            state.loginStep = "password";
+            state.secureUrl = "";
+            state.loginErr = "";
+            draw();
+          },
+        }, "Quay lại")),
+      h("div", { class: "tl-secure-fallback" },
+        safeSecUrl
+          ? h("div", { class: "tl-secure-box" },
+              h("p", { class: "inote" }, "Hoặc mở liên kết xác minh chính thức (HTTPS):"),
+              h("a", {
+                id: "tl-secure-link",
+                class: "btn sm",
+                href: safeSecUrl,
+                target: "_blank",
+                rel: "noopener noreferrer",
+              }, "Mở liên kết xác minh"))
+          : h("p", { class: "notice bad", role: "alert" }, "Liên kết xác minh bảo mật không hợp lệ (không phải HTTPS), đã chặn liên kết."))));
     return wrap;
   }
 
@@ -1544,6 +2066,10 @@ function init(nextCtx) {
       }
     }
   }
+  if (!visibilityBound && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    visibilityBound = true;
+  }
 }
 
 function render(force) {
@@ -1552,6 +2078,20 @@ function render(force) {
   }
   updateSubHeader();
   draw();
+  if ((!state.status || !state.status.logged_in)
+    && state.loginStep === "secure_verification") {
+    if (state.qrStatus === "waiting"
+      && safeQrImageUrl(state.qrImage)
+      && state.qrRemainSecs > 0
+      && qrPollTimer === null) {
+      startSecureQrPolling();
+    } else if (state.qrStatus === ""
+      && !state.qrLoading
+      && !state.qrImage
+      && safeExternalHttpsUrl(state.secureUrl)) {
+      loadSecureQr(false);
+    }
+  }
   return Promise.resolve();
 }
 
@@ -1581,6 +2121,7 @@ function onSseNotification(payload) {
 }
 
 function reset() {
+  stopSecurePolling();
   stateGen++;
   feedSeq++;
   closePostModal();
@@ -1598,11 +2139,13 @@ window.RaloTimeline = {
   loadFeed: loadFeed,
   loadNotifications: loadNotifications,
   onSseNotification: onSseNotification,
+  onLeave: stopSecurePolling,
   reset: reset,
   openPostModal: openPostModal,
   closePostModal: closePostModal,
   timelineImgUrl: timelineImgUrl,
   safeExternalHttpsUrl: safeExternalHttpsUrl,
+  safeQrImageUrl: safeQrImageUrl,
   argbToCss: argbToCss,
   getState: function () { return state; },
 };
