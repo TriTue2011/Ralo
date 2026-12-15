@@ -269,14 +269,14 @@ describe("Zalo Web/PC QR login UI clarifications and client flows", () => {
     assert.ok(pcDescMatch, "expected .kd span inside #qr-pc");
 
     const webDesc = webDescMatch[1];
-    assert.match(webDesc, /song song với Zalo PC/);
+    assert.match(webDesc, /song song với bản PC/);
     assert.match(webDesc, /gọi thoại\/video/);
     assert.doesNotMatch(webDesc, /Không hỗ trợ/);
-    assert.match(webDesc, /Mở Zalo Web nơi khác sẽ đá phiên này/);
+    assert.match(webDesc, /Mở bản Web nơi khác sẽ đá phiên này/);
 
     const pcDesc = pcDescMatch[1];
     assert.match(pcDesc, /gọi thoại\/video/);
-    assert.match(pcDesc, /Mở Zalo PC cùng tài khoản ở máy khác sẽ đá phiên này/);
+    assert.match(pcDesc, /Mở bản PC cùng tài khoản ở máy khác sẽ đá phiên này/);
   });
 
   it("static/zalo/app.js sends client in /api/qr/new, renders client kind in setAccount, and clears qrClient on done", async () => {
@@ -348,7 +348,7 @@ describe("Zalo Web/PC QR login UI clarifications and client flows", () => {
     qrPosts.length = 0;
     const accsEl = await hook.setAccounts();
     const accsText = collectText(accsEl);
-    assert.match(accsText, /Kiểu Web:.*song song với Zalo PC/);
+    assert.match(accsText, /Kiểu Web:.*song song với bản PC/);
     assert.match(accsText, /Kiểu PC:.*gọi thoại\/video/);
     const addWebBtn = findById(accsEl, "acc-add-web");
     assert.ok(addWebBtn, "expected #acc-add-web button in setAccounts()");

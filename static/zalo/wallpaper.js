@@ -440,7 +440,7 @@
           return PACKRE.test(f || "");
         });
         if (zaloList.length > 0) {
-          var headerKids = [el("span", {}, "Hình nền có sẵn Zalo (" + zaloList.length + ")")];
+          var headerKids = [el("span", {}, "Hình nền có sẵn (" + zaloList.length + ")")];
           if (typeof opts.onRefreshZalo === "function") {
             headerKids.push(el("button", { type: "button", class: "wp-zalo-refresh", disabled: zaloLoading ? "" : null, onclick: refreshZalo }, zaloLoading ? "Đang tải…" : "Làm mới"));
           }
@@ -483,7 +483,7 @@
               el("span", {}, zaloError),
               typeof opts.onRefreshZalo === "function" ? el("button", { type: "button", class: "wp-zalo-refresh", disabled: zaloLoading ? "" : null, onclick: refreshZalo }, zaloLoading ? "Đang tải…" : "Thử lại") : null));
           } else if (zaloLoading) {
-            kids.push(el("p", { class: "wp-msg" }, "Đang tải bộ hình nền có sẵn Zalo…"));
+            kids.push(el("p", { class: "wp-msg" }, "Đang tải bộ hình nền có sẵn…"));
           }
           kids.push(el("div", { class: "wp-presets" },
             tile("cam", "Chọn ảnh của tôi", "", false, function () { fileInput.click(); }, el("b", { "aria-hidden": "true" }, "📷")),
@@ -515,7 +515,7 @@
       } else if (tab === "pack") {
         var names = (opts.pack || []).filter(function (f) { return PACKRE.test(f); });
         kids.push(el("p", { class: "wp-msg" }, "Hoạ tiết nhỏ lặp lại đóng gói sẵn trong app Ralo (không phải bộ ảnh đầy khung tải về từ máy chủ mà điện thoại hiện khi đổi chủ đề)."));
-        if (!names.length) kids.push(el("p", { class: "wp-msg" }, "Chưa có ảnh nào. Nhập ảnh nền có sẵn của APK Zalo vào thư mục tài khoản bằng: python3 scripts/nhap_hinh_nen_apk.py <Zalo.apk> <thư mục tài khoản> (ảnh là tàisản của VNG nên không đi kèm app)."));
+        if (!names.length) kids.push(el("p", { class: "wp-msg" }, "Chưa có ảnh nào. Nhập ảnh nền có sẵn từ gói APK vào thư mục tài khoản bằng: python3 scripts/nhap_hinh_nen_apk.py <tệp_apk> <thư mục tài khoản> (ảnh thuộc bản quyền bên thứ ba nên không đi kèm app)."));
         else kids.push(el("div", { class: "wp-presets" }, names.map(function (f) {
           return tile("pack", f.replace(/\.[^.]+$/, ""), "url(" + JSON.stringify(packUrlFn(f)) + ") 0 0 / 60px repeat, #f3f4f6", isOn("tile") && draft.file === f, function () { draft = { kind: "tile", file: f }; pickedNone = false; paint(); drawBody(); });
         })));
@@ -562,7 +562,7 @@
     function commit(entry) {
       if (busy) return;
       busy = true;
-      say(opts.both && !bothDisabled && both ? "Đang đồng bộ hình nền lên Zalo…" : "Đang lưu…");
+      say(opts.both && !bothDisabled && both ? "Đang đồng bộ hình nền lên máy chủ…" : "Đang lưu…");
       Promise.resolve(opts.save(entry, { both: (opts.both && !bothDisabled) ? both : false }))
         .then(function (r) {
           if (r && r.error) {

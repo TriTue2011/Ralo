@@ -72,6 +72,7 @@ const ICONS = {
   bot: '<path d="M12 3v2.5"/><circle cx="12" cy="2.5" r="1"/><rect x="5" y="6" width="14" height="11" rx="3.5"/><path d="M3.5 10.5v2.5M20.5 10.5v2.5"/><circle class="fill" cx="9.2" cy="11" r="1.2"/><circle class="fill" cx="14.8" cy="11" r="1.2"/><path d="M9 14.3h6"/>',
   verified: '<path d="M6.5 12.5 10.2 16.2 17.8 8.4" stroke-width="2.6"/>',
   arrow_down: '<path d="M7 7l5 5 5-5"/><path d="M7 13l5 5 5-5"/>',
+  qr: '<path d="M3 7V3h4m10 0h4v4m0 10v4h-4M7 21H3v-4"/><path d="M6 6h4v4H6zm8 0h4v4h-4zm-8 8h4v4H6zm8 0h2v2h2m0 2h-4"/>',
   pin: '<path d="M12 17v5M8 4h8l-1.5 6 2.5 3H7l2.5-3z"/>',
   expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
   compress: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
@@ -356,7 +357,7 @@ const isVerifiedRow = (r) => !!(r && (r.verified || isCloudRow(r) || isBotRow(r)
 const isSpecialRow = (r) => isCloudRow(r) || isOaRow(r) || isBotRow(r);
 function specialKindLabel(r) {
   if (isCloudRow(r)) return "Cloud của tôi";
-  if (isBotRow(r)) return "Zalo Bot · Đã xác thực";
+  if (isBotRow(r)) return "Bot · Đã xác thực";
   if (isOaRow(r)) return "Official Account · Đã xác thực";
   if (isVerifiedRow(r)) return "Đã xác thực";
   return "";
@@ -778,7 +779,7 @@ function displayName(obj, opts) {
       if (isRealName(cand, id)) return String(cand).trim();
     }
     if (conv && isRealName(conv.name, id)) return String(conv.name).trim();
-    return isCloud ? "My Documents" : isBot ? "Zalo Bot" : "Official Account";
+    return isCloud ? "My Documents" : isBot ? "Bot" : "Official Account";
   }
   if (type === "user" && id && S.uid && id === String(S.uid)) return (opts && opts.meName) ? (S.me.name || "Bạn") : "Bạn";
   if (row && isRealName(row.name, id)) return String(row.name).trim();
@@ -880,13 +881,18 @@ function initials(name, id) {
   return ((w[0][0] || "") + (w.length > 1 ? w[w.length - 1][0] : "")).toUpperCase();
 }
 function hue(id) { let x = 0; for (const c of String(id)) x = (x * 31 + c.charCodeAt(0)) % 360; return x; }
+function mosaicParts(row) {
+  const total = Number(row.list_member_count) || 0;
+  const count = total > 4 ? total : 0;
+  return { count, members: row.top_members.slice(0, count ? 3 : 4).map((m) => personOf(m, row)) };
+}
 function avatarSig(row, cls) {
   const r = row || {};
   const id = String(r.id || r.thread_id || "");
   const avSrc = safeUrl(r.avatar);
   if (!avSrc && r.type === "group" && (r.top_members || []).length) {
-    const members = r.top_members.slice(0, 4).map((m) => personOf(m, r));
-    return "mosaic|" + (cls || "") + "|" + id + "|" + members.map((m) => avatarSig(m, "")).join(";");
+    const { count, members } = mosaicParts(r);
+    return "mosaic|" + (cls || "") + "|" + id + "|" + count + "|" + members.map((m) => avatarSig(m, "")).join(";");
   }
   const cloud = isCloudRow(r) ? "1" : "0", bot = isBotRow(r) ? "1" : "0", ver = isVerifiedRow(r) ? "1" : "0";
   const oaNoName = isOaRow(r) && cloud === "0" && bot === "0" && !isRealName(r.name, id) ? "1" : "0";
@@ -903,9 +909,11 @@ function avatar(row, cls) {
   const a = h("span", { class: "av " + (cls || ""), style: "--h:" + hue(id) });
   if (a.dataset) a.dataset.avSig = avatarSig(r, cls);
   if (!avSrc && r.type === "group" && (r.top_members || []).length) {
-    const members = r.top_members.slice(0, 4).map((m) => personOf(m, r));
-    a.classList.add("mosaic"); a.dataset.count = String(members.length);
-    a.append(...members.map((m) => avatar(m))); return a;
+    const { count, members } = mosaicParts(r);
+    const cells = members.map((m) => avatar(m));
+    if (count) cells.push(h("span", { class: "av av-count", title: count + " thành viên" }, count));
+    a.classList.add("mosaic"); a.dataset.count = String(cells.length);
+    a.append(...cells); return a;
   }
   const cloud = isCloudRow(r), bot = isBotRow(r), ver = isVerifiedRow(r);
   const oaNoName = isOaRow(r) && !cloud && !bot && !isRealName(r.name, id);
@@ -999,9 +1007,11 @@ function applyScale() {
   if (root.style && typeof root.style.setProperty === "function") root.style.setProperty("font-size", pxStr);
   root.style.fontSize = pxStr;
   const eff = window.innerWidth / s;
+  const wasPhone = root.dataset.bp === "phone";
   root.dataset.bp = eff <= 900 ? "phone" : eff < 1280 ? "mid" : "wide";
   root.dataset.dev = matchMedia("(pointer: coarse)").matches ? "touch" : "pointer";
   syncInfo();
+  if (wasPhone !== (root.dataset.bp === "phone") && S.tab === "chats" && $("list")?.firstChild) renderList();
 }
 let scaleT; window.addEventListener("resize", () => { clearTimeout(scaleT); scaleT = setTimeout(applyScale, 120); });
 window.addEventListener("orientationchange", () => setTimeout(applyScale, 200));
@@ -1039,7 +1049,7 @@ function closePop() {
 }
 function popup(anchor, items, opts) {
   closePop();
-  const el = h("div", { class: "pop", role: "menu" }, items.map((it) => {
+  const el = h("div", { class: "pop", role: "menu", "data-pop": "1" }, items.map((it) => {
     if (it === "-") return h("hr");
     if (it && (it.avatarRow || it.sub || it.badge)) {
       const badgeNum = Number(it.badge || 0);
@@ -1098,6 +1108,7 @@ function syncRailButtons(tab) {
 }
 function setTab(tab) {
   S.tab = tab; closePop();
+  if (tab === "timeline" && $("dot-timeline")) $("dot-timeline").hidden = true;
   const app = $("app"); app.dataset.tab = tab;
   syncRailButtons(tab);
   S.q = ""; $("q").value = "";
@@ -1329,19 +1340,23 @@ function toList(opts) {
 }
 
 // ---- danh sách bên trái ----------------------------------------------------------------
+const CHAT_FILTERS = [["all", "Tất cả", "chat"], ["unread", "Chưa đọc", "bell"], ["user", "Cá nhân", "user"], ["group", "Nhóm", "users"], ["stranger", "Người lạ", "userplus"]];
+function activeChatFilter() {
+  return S.filter.chats === "unread" ? "unread" : S.kind;
+}
+function setChatFilter(id) {
+  if (id === "unread") { S.filter.chats = "unread"; S.kind = "all"; }
+  else { S.filter.chats = "all"; S.kind = id; }
+  renderChips(); renderList();
+}
 function renderChips() {
   const box = $("chips"); box.replaceChildren();
   if (S.tab === "chats") {
-    const cats = [["all", "Tất cả", "chat"], ["unread", "Chưa đọc", "bell"], ["user", "Cá nhân", "user"], ["group", "Nhóm", "users"], ["stranger", "Người lạ", "userplus"]];
     box.append(h("div", { class: "chips cat-chips", role: "group", "aria-label": "Phân loại" },
-      cats.map(([id, label, icon]) => {
-        const active = id === "unread" ? S.filter.chats === "unread" : (S.filter.chats === "all" && S.kind === id);
-        return h("button", { class: "chip", type: "button", "data-cat": id, "aria-pressed": String(active), onclick: () => {
-          if (id === "unread") { S.filter.chats = "unread"; S.kind = "all"; }
-          else { S.filter.chats = "all"; S.kind = id; }
-          renderChips(); renderList();
-        } }, svg(icon), label);
-      })));
+      CHAT_FILTERS.map(([id, label, icon]) => h("button", {
+        class: "chip", type: "button", "data-cat": id, "aria-pressed": String(activeChatFilter() === id),
+        onclick: () => setChatFilter(id),
+      }, svg(icon), label))));
   } else if (S.tab === "calls") {
     box.append(h("div", { class: "chips", style: "padding-bottom:.5rem" }, ...[["all", "Tất cả", "phone"], ["missed", "Nhỡ / lỗi", "hang"]].map(([id, label, icon]) =>
       h("button", { class: "chip", type: "button", "aria-pressed": String(S.filter.calls === id), onclick: () => { S.filter.calls = id; renderChips(); renderCallRows($("list")); renderCallsPage(); } }, svg(icon), label))));
@@ -1490,6 +1505,29 @@ function patchListFootStatus() {
   const sseText = S.sse ? "tức thì" : "đang nối…";
   if (sseEl.textContent !== sseText) sseEl.textContent = sseText;
 }
+function convListAvatarRow(row, conversation) {
+  if (root.dataset.bp !== "phone" || row.type !== "group") return row;
+  const mobile = inMobileMode();
+  const group = mobile ? rowOf("group", row.id) || conversation : row;
+  const src = safeUrl(group.avatar);
+  const filename = src.split(/[?#]/)[0].split("/").pop();
+  if (src && !/(?:default|noavatar|blank|placeholder)/i.test(filename)) return row;
+  const fallback = mobile ? conversation : {};
+  const sources = [group.top_members, fallback.top_members, group.members, fallback.members, group.member_ids, fallback.member_ids];
+  const selected = new Map();
+  for (const source of sources) {
+    for (const value of source || []) {
+      const id = String((value && typeof value === "object" ? value.id || value.userId || value.uid : value) || "");
+      if (id && id !== "0" && !selected.has(id)) selected.set(id, value);
+      if (selected.size === 4) break;
+    }
+    if (selected.size === 4) break;
+  }
+  const members = [...selected.values()].map((value) => personOf(value, group));
+  if (members.length < 2) return row;
+  queueProfiles(members);
+  return { ...row, avatar: "", top_members: members, list_member_count: group.member_count || fallback.member_count };
+}
 function convRowParts(c) {
   const row = convRow(c), unread = c.unread > 0, special = isSpecialRow(row), pinned = isPinnedConv(c);
   const muted = typeof isConvMuted === "function" && isConvMuted(c.thread_type, c.thread_id);
@@ -1506,7 +1544,7 @@ function convRowParts(c) {
   const nameSig = (pinned ? "1" : "0") + "|" + name;
   const metaSig = unmappedPc ? ("1|" + unmappedReason + "|" + recentSenders.join(",")) : "0";
   const subSig = (isStranger ? "1" : "0") + "|" + sub;
-  return { row, unread, muted, pinned, unmappedPc, recentSenders, unmappedReason, name, sub, timeStr, cur, isStranger, nameSig, metaSig, subSig };
+  return { row, avatarRow: convListAvatarRow(row, c), unread, muted, pinned, oa: isOaRow(row) && !isCloudRow(row), unmappedPc, recentSenders, unmappedReason, name, sub, timeStr, cur, isStranger, nameSig, metaSig, subSig };
 }
 function buildUnmappedMetaEl(p) {
   if (!p.unmappedPc) return null;
@@ -1669,17 +1707,21 @@ function buildConvLi(c, p) {
   li._row = p.row;
   li._onRowClick = null;
   const nameEl = h("span", { class: "row-name", "data-sig": p.nameSig }, p.pinned ? h("span", { class: "pinmark", title: "Đã ghim", "aria-label": "Đã ghim" }, "📌 ") : null, p.name);
+  const groupMark = p.row.type === "group" ? h("span", { class: "row-group", title: "Nhóm" }, svg("users")) : null;
   const timeEl = h("span", { class: "row-time" }, p.timeStr);
+  const statusEl = h("span", { class: "row-status" },
+    h("span", { class: "row-phone-pin", title: "Đã ghim" }, svg("pin")),
+    h("span", { class: "row-phone-mute", title: "Đã tắt thông báo" }, svg("bell_off")), timeEl);
   const metaEl = buildUnmappedMetaEl(p);
   const subEl = h("div", { class: "row-sub", "data-sig": p.subSig }, p.isStranger ? h("span", { class: "pill warn", style: "margin-right:.375rem" }, "Người lạ") : null, p.sub);
   const badgeText = c.unread > 99 ? "99+" : c.unread;
   const badgeEl = p.unread ? h("span", { class: "badge" + (p.muted ? " muted" : ""), "aria-label": c.unread + " tin chưa đọc" }, badgeText) : null;
   const btn = h("button", {
-    class: "row" + (p.unread ? " unread" : "") + (p.muted ? " muted" : ""),
+    class: "row" + (p.unread ? " unread" : "") + (p.muted ? " muted" : "") + (p.pinned ? " pinned" : "") + (p.oa ? " row-oa" : ""),
     type: "button",
     "aria-current": p.cur ? "true" : null,
     onclick: () => { if (li._onRowClick) return li._onRowClick(); openThread(li._row); },
-  }, avatar(p.row), h("div", { class: "row-main" }, h("div", { class: "row-top" }, nameEl, timeEl), metaEl, subEl), badgeEl);
+  }, avatar(p.avatarRow), h("div", { class: "row-main" }, h("div", { class: "row-top" }, groupMark, nameEl, statusEl), metaEl, subEl), badgeEl);
   wireConvRowContext(btn, li);
   li.append(btn);
   return li;
@@ -1694,11 +1736,13 @@ function patchConvLi(li, c, p) {
   if (btn.classList && btn.classList.toggle) {
     btn.classList.toggle("unread", p.unread);
     btn.classList.toggle("muted", !!p.muted);
+    btn.classList.toggle("pinned", p.pinned);
+    btn.classList.toggle("row-oa", p.oa);
   }
   if (p.cur) btn.setAttribute("aria-current", "true");
   else btn.removeAttribute("aria-current");
   const avEl = btn.querySelector ? btn.querySelector(":scope > .av") : null;
-  if (avEl) syncAvatarEl(avEl, p.row, "");
+  if (avEl) syncAvatarEl(avEl, p.avatarRow, "");
   const nameEl = btn.querySelector ? btn.querySelector(".row-name") : null;
   if (nameEl && (!nameEl.dataset || nameEl.dataset.sig !== p.nameSig)) {
     if (nameEl.dataset) nameEl.dataset.sig = p.nameSig;
@@ -2363,7 +2407,7 @@ async function openWallpaperPicker(scope) {
         S.wp = r.settings;
         applyWallpaper();
         const doneMsg = r.synced
-          ? (entry ? (chatType === "group" ? "Đã đổi hình nền cho cả nhóm." : "Đã đổi hình nền cho cả hai bên.") : "Đã đặt lại hình nền mặc định trên Zalo.")
+          ? (entry ? (chatType === "group" ? "Đã đổi hình nền cho cả nhóm." : "Đã đổi hình nền cho cả hai bên.") : "Đã đặt lại hình nền mặc định trên máy chủ.")
           : (entry ? "Đã đổi hình nền." : (targetChat ? "Đã dùng hình nền mặc định." : "Đã bỏ hình nền mặc định."));
         toast(doneMsg, 2400);
       }
@@ -2709,7 +2753,7 @@ function threadKindLabel(row) {
     return "Nhóm" + (count ? " · " + count + " thành viên" : "");
   }
   if (isCloudRow(row)) return "Cloud của tôi";
-  if (isBotRow(row)) return "Zalo Bot · Đã xác thực";
+  if (isBotRow(row)) return "Bot · Đã xác thực";
   if (isOaRow(row)) return "Official Account · Đã xác thực";
   const c = S.conv[rowKey(row)];
   if (row.stranger || (c && c.stranger)) return "Người lạ";
@@ -4221,7 +4265,7 @@ const AUDIO_EXT = /\.(mp3|aac|m4a|ogg|wav)$/i;
 const viewableMsg = (m) => Boolean(m && (m.kind === "photo" || m.kind === "voice" || isImageMsg(m) || isVideoMsg(m) || AUDIO_EXT.test(m.file_name || "")));
 const mediaSrc = (m) => { const rec = fileRecOf(m); return rec && rec.status === "downloaded" ? downloadUrl(m) : ((m && m.localUrl) || (m && safeUrl(m.file_url) && msgHasThread(m) && m._id && viewableMsg(m) ? viewUrl(m) : "")); };
 function photoSrc(m) { const rec = fileRecOf(m); return (m && m.localUrl) || (rec && rec.status === "downloaded" ? downloadUrl(m) : (m && safeUrl(m.file_url) && msgHasThread(m) && m._id ? viewUrl(m) : "")); }
-const MEDIA_SLOW_MSG = "Máy chủ Zalo chậm, thử lại";
+const MEDIA_SLOW_MSG = "Máy chủ chậm, thử lại";
 const MEDIA_PROCESSING_MSG = "Ảnh đang xử lý";
 const MEDIA_GONE_MSG = "Tệp không còn trên máy chủ (đã hết hạn)";
 // Lỗi tải ảnh/video: hỏi lại máy chủ MÃ LỖI THẬT rồi mới chọn lời báo (15/12: tệp hết hạn 404 bị báo «máy chủ chậm, thử lại»).
@@ -5708,7 +5752,7 @@ function bubbleBody(m) {
   }
   if (m.kind === "contact") {   // danh thiếp tự gửi (P1-5): thẻ tên + avatar, xem chi tiết trên điện thoại
     const c = (m.raw && m.raw.content) || {};
-    return h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("user")), h("div", {}, h("div", { class: "fname" }, c.title || m.text || "Danh thiếp"), h("div", { class: "fmeta" }, "Danh thiếp Zalo")));
+    return h("div", { class: "filecard" }, h("span", { class: "ficon" }, svg("user")), h("div", {}, h("div", { class: "fname" }, c.title || m.text || "Danh thiếp"), h("div", { class: "fmeta" }, "Danh thiếp")));
   }
   if (m.kind === "link_list") {
     const card = buildLinkListCard(m);
@@ -6016,7 +6060,7 @@ function openSenderProfile(uid, fallbackPerson) {
       avatar(person, "lg"),
       h("div", { style: "min-width:0;flex:1" },
         h("div", { style: "font-weight:600;overflow-wrap:break-word" }, name),
-        h("div", { class: "inote mono" }, "Mã Zalo: " + uidStr))),
+        h("div", { class: "inote mono" }, "Mã tài khoản: " + uidStr))),
     bodySlot,
     h("div", { class: "wp-actions", style: "margin-top:.875rem" },
       h("button", { type: "button", class: "btn", onclick: () => { closeDlg(); openMentionThread(uidStr, name); } }, "Nhắn tin"),
@@ -6033,7 +6077,7 @@ function openSenderProfile(uid, fallbackPerson) {
       const dob = p.sdob || (p.dob ? new Date(p.dob * 1000).toLocaleDateString("vi-VN") : "");
       const kv = [
         ["Tên hiển thị", p.displayName || p.zaloName || name],
-        ["Mã Zalo", p.userId || uidStr],
+        ["Mã tài khoản", p.userId || uidStr],
         ["Tên người dùng", p.username],
         ["Số điện thoại", p.phoneNumber && "+" + p.phoneNumber],
         ["Giới tính", p.gender === 1 ? "Nữ" : p.gender === 0 ? "Nam" : ""],
@@ -8845,7 +8889,7 @@ function openThreadZaloTtlModal(targetRow) {
       }
       curDays = days;
       setThreadZaloTtl(row, days * 86400000);
-      toast(days ? ("Đã bật tin nhắn tự xoá (Zalo): " + days + " ngày") : "Đã tắt tin nhắn tự xoá (Zalo)");
+      toast(days ? ("Đã bật tin nhắn tự xoá (máy chủ): " + days + " ngày") : "Đã tắt tin nhắn tự xoá (máy chủ)");
       closeDlg();
     } catch (e) {
       toast("Không đổi được tin nhắn tự xoá: " + errText((e && e.message) || e), 5000);
@@ -8862,8 +8906,8 @@ function openThreadZaloTtlModal(targetRow) {
     "aria-label": "Tin nhắn tự xóa",
     onclick: (e) => { if (e.target === dlg) closeDlg(); },
   }, h("div", { class: "fwd-box" },
-    h("div", { class: "fwd-t" }, "Tin nhắn tự xóa (Zalo)"),
-    h("p", { class: "inote", style: "margin:0 0 .75rem" }, "Tin nhắn gửi sau thời điểm bật sẽ tự động biến mất trên Zalo sau thời gian đã chọn."),
+    h("div", { class: "fwd-t" }, "Tin nhắn tự xóa (máy chủ)"),
+    h("p", { class: "inote", style: "margin:0 0 .75rem" }, "Tin nhắn gửi sau thời điểm bật sẽ tự động biến mất trên máy chủ sau thời gian đã chọn."),
     h("div", { class: "span-dlg-list" },
       opts.map(([days, label]) => h("button", {
         type: "button",
@@ -8916,7 +8960,7 @@ function openComposerMorePanel(anchor) {
     { label: "Kiểu chữ", icon: "keyboard", tone: "navy", run: () => { const b = $("btn-font"); if (b) b.click(); } },
     { label: "Vẽ hình", icon: "edit", tone: "pink", run: () => apkUnsupported("Vẽ hình (Doodle)") },
     { label: "Nhãn dán", icon: "sticker", tone: "green", run: () => { const b = $("btn-sticker"); if (b) b.click(); } },
-    { label: "Chuyển tiền", icon: "star", tone: "green", run: () => apkUnsupported("Chuyển tiền ZaloPay") },
+    { label: "Chuyển tiền", icon: "star", tone: "green", run: () => apkUnsupported("Chuyển tiền qua ví điện tử") },
     { label: "Tự xoá sau…" + (autoDeleteValue() ? " (" + autoDeleteValue() + ")" : ""), icon: "clock", tone: "red", run: () => openTtlPop() },
     { label: "Gửi 👍", icon: "thumb", tone: "blue", run: () => { const b = $("btn-like"); if (b) b.click(); } },
   ];
@@ -9135,7 +9179,7 @@ function openLinkDialog(url, label) {
       if (!safeHref) { toast("Liên kết không hợp lệ.", 3500); return; }
       if (typeof window !== "undefined" && typeof window.open === "function") window.open(safeHref, "_blank", "noopener,noreferrer");
     } },
-    { label: "Mở bằng Zalo", run: () => apkUnsupported("Mở bằng trình duyệt tích hợp Zalo") },
+    { label: "Mở trong ứng dụng", run: () => apkUnsupported("Mở bằng trình duyệt tích hợp") },
   ]);
 }
 function openEmailDialog(email) {
@@ -9183,7 +9227,7 @@ function openMsgDetailModal(m) {
     ["Mã tin nhắn", raw.msgId || m._id || "—"],
     ["Mã khách (cliMsgId)", raw.cliMsgId || "—"],
     ["Tệp đính kèm", m.file_name ? (m.file_name + (m.file_size ? " · " + fmtSize(m.file_size) : "")) : ""],
-    ["Tự xoá Zalo", expSec ? ((typeof isZaloTtlExpired === "function" && isZaloTtlExpired(m)) ? "Đã hết hạn lúc " + fmtDT(expSec) : "Hết hạn lúc " + fmtDT(expSec)) : ""],
+    ["Tự xoá (máy chủ)", expSec ? ((typeof isZaloTtlExpired === "function" && isZaloTtlExpired(m)) ? "Đã hết hạn lúc " + fmtDT(expSec) : "Hết hạn lúc " + fmtDT(expSec)) : ""],
     ["Tự xoá Ralo", isRaloAutoDeleted(m) ? ("Đã tự xoá" + (Number(m.ralo_deleted_at) > 0 ? " lúc " + fmtDT(m.ralo_deleted_at) : "") + (m.ralo_deleted_mode ? " (" + String(m.ralo_deleted_mode) + ")" : "")) : ""],
     ["Cảm xúc", rxSummary],
   ].filter(([, v]) => v !== "" && v != null);
@@ -9511,7 +9555,7 @@ function syncTtlChip() {
   }
   if (btn) {
     if (btn.classList && btn.classList.toggle) btn.classList.toggle("on", Boolean(val || raloSau));
-    btn.title = val ? ("Tự xoá sau " + val + " (Zalo)") : (raloSau ? ("Tự xoá sau " + raloSau + " (Ralo)") : "Tự xoá sau khi gửi (Zalo)");
+    btn.title = val ? ("Tự xoá sau " + val + " (máy chủ)") : (raloSau ? ("Tự xoá sau " + raloSau + " (Ralo)") : "Tự xoá sau khi gửi (máy chủ)");
   }
   if (pop && pop.querySelectorAll) {
     for (const b of pop.querySelectorAll("[data-ttl]")) {
@@ -9592,8 +9636,8 @@ function wireComposerTtl() {
     }
     if (!pop.querySelector("[data-zalo-conv-days]") && typeof pop.append === "function") {
       const zaloSec = h("div", { class: "ttl-group ttl-group-zalo" },
-        h("div", { class: "ttl-group-title" }, "Tự xoá của Zalo (hội thoại)"),
-        h("div", { class: "ttl-zalo-days", role: "group", "aria-label": "Tự xoá của Zalo theo hội thoại" },
+        h("div", { class: "ttl-group-title" }, "Tự xoá của máy chủ (hội thoại)"),
+        h("div", { class: "ttl-zalo-days", role: "group", "aria-label": "Tự xoá của máy chủ theo hội thoại" },
           [[0, "Tắt"], [1, "1 ngày"], [7, "7 ngày"], [30, "30 ngày"]].map(([d, lbl]) =>
             h("button", { type: "button", "data-zalo-conv-days": String(d) }, lbl))));
       pop.append(zaloSec);
@@ -9644,7 +9688,7 @@ function wireComposerTtl() {
           } else {
             setThreadZaloTtl(targetCur, days * 86400000);
           }
-          toast(days ? ("Đã bật tin nhắn tự xoá (Zalo): " + days + " ngày") : "Đã tắt tin nhắn tự xoá (Zalo)");
+          toast(days ? ("Đã bật tin nhắn tự xoá (máy chủ): " + days + " ngày") : "Đã tắt tin nhắn tự xoá (máy chủ)");
         } catch (e) {
           toast("Không đổi được tin nhắn tự xoá: " + errText((e && e.message) || e), 5000);
         } finally {
@@ -10435,8 +10479,8 @@ function confirmSwitchZaloTtlToDelete(preview) {
   const sizeText = (typeof fmtSize === "function" ? fmtSize(bytes) : "") || (bytes + " B");
   const filesPart = files > 0 ? (" và " + fileText + " tệp đính kèm cục bộ (" + sizeText + ")") : "";
   const summaryText = msgs > 0
-    ? ("Sẽ xoá ngay " + msgText + " tin nhắn đã hết hạn tự xoá của Zalo" + filesPart + " khỏi kho Ralo của tài khoản này.")
-    : "Hiện có 0 tin nhắn đã hết hạn tự xoá của Zalo trong kho Ralo. Từ lúc này, mọi tin tự xoá của Zalo khi hết hạn sẽ bị xoá hẳn khỏi kho.";
+    ? ("Sẽ xoá ngay " + msgText + " tin nhắn đã hết hạn tự xoá (máy chủ)" + filesPart + " khỏi kho Ralo của tài khoản này.")
+    : "Hiện có 0 tin nhắn đã hết hạn tự xoá (máy chủ) trong kho Ralo. Từ lúc này, mọi tin tự xoá của máy chủ khi hết hạn sẽ bị xoá hẳn khỏi kho.";
   return new Promise((resolve) => {
     let settled = false;
     let dlg = null;
@@ -10546,7 +10590,7 @@ async function applyZaloTtlExpiredPolicy(want, onStatus) {
         const fStr = typeof formatCountVi === "function" ? formatCountVi(pf) : String(pf);
         message = "Đã chuyển sang Xoá hẳn (đã xoá " + mStr + " tin" + (pf > 0 ? " và " + fStr + " tệp" : "") + " hết hạn).";
       } else {
-        message = "Đã chuyển sang Xoá hẳn tin hết hạn tự xoá của Zalo.";
+        message = "Đã chuyển sang Xoá hẳn tin hết hạn tự xoá (máy chủ).";
       }
     } else {
       message = "Đã chuyển sang Giữ lại (ẩn, xem lại được bằng «Hiện tin đã tự huỷ»).";
@@ -10615,7 +10659,7 @@ function openZaloTtlExpiredPolicyModal() {
     "zalo-ttl-modal-keep",
     "keep",
     "Giữ lại (ẩn, xem lại được)",
-    "Mặc định. Ẩn khỏi khung chat và danh sách như app Zalo, vẫn lưu trong kho Ralo để xem lại bằng «Hiện tin đã tự huỷ», tìm kiếm hoặc xuất.",
+    "Mặc định. Ẩn khỏi khung chat và danh sách như ứng dụng gốc, vẫn lưu trong kho Ralo để xem lại bằng «Hiện tin đã tự huỷ», tìm kiếm hoặc xuất.",
     !del,
     () => choose("keep")
   );
@@ -10623,7 +10667,7 @@ function openZaloTtlExpiredPolicyModal() {
     "zalo-ttl-modal-delete",
     "delete",
     "Xoá hẳn",
-    "Xoá vĩnh viễn tin Zalo đã hết hạn cùng tệp đính kèm cục bộ khỏi kho Ralo (định kỳ và khi mở hội thoại).",
+    "Xoá vĩnh viễn tin tự xoá của máy chủ đã hết hạn cùng tệp đính kèm cục bộ khỏi kho Ralo (định kỳ và khi mở hội thoại).",
     del,
     () => choose("delete")
   );
@@ -10645,13 +10689,13 @@ function openZaloTtlExpiredPolicyModal() {
     class: "fwd-dlg",
     role: "dialog",
     "aria-modal": "true",
-    "aria-label": "Tin hết hạn tự xoá của Zalo",
+    "aria-label": "Tin hết hạn tự xoá (máy chủ)",
     onclick: (e) => { if (e.target === dlg) closeDlg(); },
   },
     h("div", { class: "fwd-box span-dlg-box" },
-      h("div", { class: "fwd-t" }, "Tin hết hạn tự xoá của Zalo"),
+      h("div", { class: "fwd-t" }, "Tin hết hạn tự xoá (máy chủ)"),
       h("p", { class: "inote" }, "Cài đặt áp dụng cho toàn bộ tài khoản đang dùng, lưu trên máy chủ."),
-      h("div", { class: "ttl-policy-list", role: "radiogroup", "aria-label": "Xử lý tin hết hạn tự xoá của Zalo" }, keepBtn, delBtn),
+      h("div", { class: "ttl-policy-list", role: "radiogroup", "aria-label": "Xử lý tin hết hạn tự xoá (máy chủ)" }, keepBtn, delBtn),
       noteEl,
       h("div", { class: "wp-actions" },
         h("button", { id: "zalo-ttl-modal-close", type: "button", class: "btn", onclick: closeDlg }, "Đóng"))));
@@ -10720,7 +10764,7 @@ function resolveMsgExpiry(m) {
       source: "zalo_ttl",
       rank: 1,
       expiresAtSec: zaloExpSec,
-      tooltip: "Zalo tự huỷ",
+      tooltip: "Máy chủ tự huỷ",
       jobId: null,
     });
   }
@@ -10768,9 +10812,9 @@ function buildCountdownBadge(m) {
     const clockEl = typeof svg === "function" ? svg("clock") : null;
     return h("span", {
       class: "msg-ttl is-expired-zalo",
-      title: "Đã tự huỷ trên Zalo (vẫn lưu trong kho Ralo)",
+      title: "Đã tự huỷ trên máy chủ (vẫn lưu trong kho Ralo)",
       "data-exp-src": "zalo_expired",
-    }, clockEl, h("span", { class: "msg-ttl-t" }, "Đã tự huỷ trên Zalo"));
+    }, clockEl, h("span", { class: "msg-ttl-t" }, "Đã tự huỷ (máy chủ)"));
   }
   if (isRaloAutoDeleted(m)) {
     const clockEl = typeof svg === "function" ? svg("clock") : null;
@@ -10787,7 +10831,7 @@ function buildCountdownBadge(m) {
   const isRalo = exp.source === "ralo_job" || exp.source === "ralo_rule";
   const cls = "msg-ttl" + (isRalo ? " is-ralo" : " is-zalo") + (remain <= 0 ? " is-expiring" : "");
   const clockEl = typeof svg === "function" ? svg("clock") : null;
-  const kindEl = h("span", { class: "msg-ttl-k" }, isRalo ? "Ralo" : "Zalo");
+  const kindEl = h("span", { class: "msg-ttl-k" }, isRalo ? "Ralo" : "Máy chủ");
   const textEl = h("span", { class: "msg-ttl-t" }, txt);
   if (exp.source === "ralo_job") {
     return h("button", {
@@ -11439,12 +11483,12 @@ function openReportDialog() {
       const mock = h("input", { type: "checkbox", id: "report-mock", checked: st.mock ? true : null });
       mock.addEventListener("change", () => { st.mock = !!mock.checked; });
       put(bodyBox,
-        h("p", { class: "report-warn" }, "Báo cáo được gửi tới hệ thống kiểm duyệt của Zalo. Đây không phải thao tác nhẹ — chỉ báo cáo khi thật sự vi phạm."),
+        h("p", { class: "report-warn" }, "Báo cáo được gửi tới hệ thống kiểm duyệt của máy chủ. Đây không phải thao tác nhẹ — chỉ báo cáo khi thật sự vi phạm."),
         h("label", { class: "fld" }, h("span", {}, "Lý do"), sel),
         h("p", { class: "report-note" }, "Mã lý do (0–10) được gửi nguyên văn tới hệ thống kiểm duyệt. Chưa có bảng tên lý do chính thức trong kho — ghi rõ nội dung bổ sung để kiểm duyệt hiểu."),
         h("label", { class: "fld" }, h("span", {}, "Nội dung bổ sung"), ta),
         h("label", { class: "fld-check" }, mock, h("span", {}, " Chế độ thử (mock) — chỉ xem trước, không gửi thật")),
-        h("p", { class: "report-note" }, "Mặc định bật: bấm qua các bước sẽ KHÔNG gửi gì lên Zalo. Muốn gửi thật thì tắt chế độ thử rồi xác nhận ở bước 3."));
+        h("p", { class: "report-note" }, "Mặc định bật: bấm qua các bước sẽ KHÔNG gửi gì lên máy chủ. Muốn gửi thật thì tắt chế độ thử rồi xác nhận ở bước 3."));
       put(actions,
         h("button", { type: "button", class: "btn", onclick: close }, "Hủy"),
         h("button", { type: "button", class: "btn primary", onclick: () => {
@@ -11456,7 +11500,7 @@ function openReportDialog() {
     } else if (st.step === 2) {
       const p = payload();
       put(bodyBox,
-        h("p", { class: "report-note" }, "Xem lại trước khi xác nhận. " + (st.mock ? "Đang ở chế độ thử — sẽ KHÔNG gửi lên Zalo." : "Đang ở chế độ gửi thật.")),
+        h("p", { class: "report-note" }, "Xem lại trước khi xác nhận. " + (st.mock ? "Đang ở chế độ thử — sẽ KHÔNG gửi lên máy chủ." : "Đang ở chế độ gửi thật.")),
         h("dl", { class: "kv" },
           h("dt", {}, "Đối tượng"), h("dd", {}, targetName),
           h("dt", {}, "Loại"), h("dd", {}, type === "group" ? "Nhóm" : "Cá nhân"),
@@ -11472,13 +11516,13 @@ function openReportDialog() {
     } else {
       put(bodyBox,
         h("p", { class: "report-warn" }, st.mock
-          ? "Chế độ thử: bấm “Chạy thử” chỉ mô phỏng — không gọi mạng, không gửi gì lên Zalo."
-          : "Bạn sắp gửi báo cáo vi phạm tới hệ thống kiểm duyệt Zalo đối với “" + targetName + "”. Hành động này không thể hoàn tác."));
+          ? "Chế độ thử: bấm “Chạy thử” chỉ mô phỏng — không gọi mạng, không gửi gì lên máy chủ."
+          : "Bạn sắp gửi báo cáo vi phạm tới hệ thống kiểm duyệt của máy chủ đối với “" + targetName + "”. Hành động này không thể hoàn tác."));
       const goBtn = h("button", { type: "button", class: st.mock ? "btn primary" : "btn danger", onclick: async () => {
         if (st.sending) return;
         if (st.mock) {
           put(bodyBox,
-            h("p", {}, "Chạy thử xong (mock): đã xem trước đầy đủ, chưa gửi gì lên Zalo."),
+            h("p", {}, "Chạy thử xong (mock): đã xem trước đầy đủ, chưa gửi gì lên máy chủ."),
             h("pre", { class: "report-payload mono" }, JSON.stringify(payload(), null, 2)));
           put(actions, h("button", { type: "button", class: "btn primary", onclick: close }, "Đóng"));
           toast("Chạy thử báo cáo xong (mock) — chưa gửi gì.", 3000);
@@ -12649,7 +12693,7 @@ function infoSubtitle(row) {
   if (row.type === "group") return "Nhóm";
   let base = "";
   if (isCloudRow(row)) base = "Cloud của tôi";
-  else if (isBotRow(row)) base = "Zalo Bot · Đã xác thực";
+  else if (isBotRow(row)) base = "Bot · Đã xác thực";
   else if (isOaRow(row)) base = "Official Account · Đã xác thực";
   else {
     const c = S.conv[rowKey(row)] || {};
@@ -13340,7 +13384,7 @@ function zaloAutoDeleteRow(row, kind, x) {
   let curDays = 0;
   let userTouched = false;
   const opts = [[0, "Tắt"], [1, "1 ngày"], [7, "7 ngày"], [14, "14 ngày"], [30, "30 ngày"]];
-  const sel = h("select", { id: "info-zalo-ttl", "aria-label": "Tin nhắn tự xoá (Zalo)" },
+  const sel = h("select", { id: "info-zalo-ttl", "aria-label": "Tin nhắn tự xoá (máy chủ)" },
     opts.map(([v, t]) => h("option", { value: String(v) }, t)));
   sel.value = "0";
   if (sel.dataset) sel.dataset.curDays = "0";
@@ -13383,7 +13427,7 @@ function zaloAutoDeleteRow(row, kind, x) {
         if (typeof syncComposerPlaceholder === "function") syncComposerPlaceholder();
         if (typeof loadHistory === "function") loadHistory();
       }
-      toast(wantDays ? ("Đã bật tin nhắn tự xoá (Zalo): " + wantDays + " ngày") : "Đã tắt tin nhắn tự xoá (Zalo)");
+      toast(wantDays ? ("Đã bật tin nhắn tự xoá (máy chủ): " + wantDays + " ngày") : "Đã tắt tin nhắn tự xoá (máy chủ)");
     } catch (e) {
       applyZaloTtlSelectDays(sel, prevDays);
       toast("Không đổi được tin nhắn tự xoá: " + errText((e && e.message) || e), 5000);
@@ -13391,7 +13435,7 @@ function zaloAutoDeleteRow(row, kind, x) {
       sel.disabled = false;
     }
   });
-  const rowEl = h("label", { class: "irow" }, h("span", {}, "Tin nhắn tự xoá (Zalo)", errHint), sel);
+  const rowEl = h("label", { class: "irow" }, h("span", {}, "Tin nhắn tự xoá (máy chủ)", errHint), sel);
   if (!isSpecialRow(row) && typeof api === "function") {
     Promise.resolve(api("/api/svc/get_auto_delete_chat", "POST", {})).then((res) => {
       if (S.xi !== x || userTouched) return;
@@ -14115,7 +14159,7 @@ async function buildExtras(row, x) {
     apkRow({
       id: "info-zalo-ttl-policy",
       icon: "clock",
-      label: "Tin hết hạn tự xoá của Zalo",
+      label: "Tin hết hạn tự xoá (máy chủ)",
       value: isZaloTtlDeletePolicy() ? "Xoá hẳn" : "Giữ lại",
       onclick: () => openZaloTtlExpiredPolicyModal(),
     }),
@@ -14165,7 +14209,7 @@ async function showProfile(row, x) {
   try {
     const d = await svcRead("get_user_info", { user_id: row.id }), p = ((d && d.changed_profiles) || {})[row.id] || (d && d.unchanged_profiles && d.unchanged_profiles[row.id]) || {};
     const dob = p.sdob || (p.dob ? new Date(p.dob * 1000).toLocaleDateString("vi-VN") : "");
-    const kv = [["Tên hiển thị", p.displayName || p.zaloName], ["Mã Zalo", p.userId], ["Tên người dùng", p.username], ["Số điện thoại", p.phoneNumber && "+" + p.phoneNumber], ["Giới tính", p.gender === 1 ? "Nữ" : p.gender === 0 ? "Nam" : ""], ["Ngày sinh", dob], ["Giới thiệu", p.status], ["Là bạn bè", p.isFr ? "Có" : "Không"]].filter(([, v]) => v);
+    const kv = [["Tên hiển thị", p.displayName || p.zaloName], ["Mã tài khoản", p.userId], ["Tên người dùng", p.username], ["Số điện thoại", p.phoneNumber && "+" + p.phoneNumber], ["Giới tính", p.gender === 1 ? "Nữ" : p.gender === 0 ? "Nam" : ""], ["Ngày sinh", dob], ["Giới thiệu", p.status], ["Là bạn bè", p.isFr ? "Có" : "Không"]].filter(([, v]) => v);
     const sec = h("div", { class: "isec" },
       h("h4", {}, "Trang cá nhân",
         h("div", { style: "display:flex;gap:.375rem;align-items:center" },
@@ -14218,7 +14262,7 @@ async function openUserProfileModal(targetId, row) {
     const dob = p.sdob || (p.dob ? new Date(p.dob * 1000).toLocaleDateString("vi-VN") : "");
     const kv = [
       ["Tên hiển thị", resolvedName],
-      ["Mã Zalo", p.userId || p.id || uid],
+      ["Mã tài khoản", p.userId || p.id || uid],
       ["Tên người dùng", p.username],
       ["Số điện thoại", p.phoneNumber && (String(p.phoneNumber).startsWith("+") ? p.phoneNumber : "+" + p.phoneNumber)],
       ["Giới tính", p.gender === 1 ? "Nữ" : p.gender === 0 ? "Nam" : ""],
@@ -14454,8 +14498,8 @@ function openAddMembersModal(row, g) {
   const friends = (S.friends || []).filter((f) => f && !isSpecialRow(f) && !existingIds.has(String(f.id)));
   const selected = new Set();
   let q = "";
-  const searchIn = h("input", { type: "search", placeholder: "Tìm bạn bè theo tên hoặc mã Zalo…", "aria-label": "Tìm bạn bè" });
-  const manualIn = h("input", { type: "text", id: "addmem-manual", placeholder: "Hoặc nhập mã Zalo (cách nhau dấu phẩy)…", "aria-label": "Nhập mã Zalo" });
+  const searchIn = h("input", { type: "search", placeholder: "Tìm bạn bè theo tên hoặc mã tài khoản…", "aria-label": "Tìm bạn bè" });
+  const manualIn = h("input", { type: "text", id: "addmem-manual", placeholder: "Hoặc nhập mã tài khoản (cách nhau dấu phẩy)…", "aria-label": "Nhập mã tài khoản" });
   const listEl = h("div", { class: "fwd-list" });
   let dlg;
   const closeDlg = () => { document.removeEventListener("keydown", onKey, true); if (dlg) dlg.remove(); };
@@ -14759,14 +14803,14 @@ function infoGroupPending(row) {
 }
 
 // ---- cuộc gọi ------------------------------------------------------------------------------------------------
-const END_REASON = { ring_timeout: "Không ai nghe máy", user_end: "Đã kết thúc", server_rejected: "Máy chủ Zalo từ chối", superseded_by_new_call: "Bị thay bằng cuộc gọi mới", peer_ended: "Bên kia đã cúp", answered: "Đã nghe máy",
+const END_REASON = { ring_timeout: "Không ai nghe máy", user_end: "Đã kết thúc", server_rejected: "Máy chủ từ chối", superseded_by_new_call: "Bị thay bằng cuộc gọi mới", peer_ended: "Bên kia đã cúp", answered: "Đã nghe máy",
   answered_elsewhere: "Đã nghe ở thiết bị khác", rejected_elsewhere: "Đã từ chối ở thiết bị khác", busy: "Đang bận",
   missed: "Cuộc gọi nhỡ", peer_declined: "Bên kia từ chối", user_rejected: "Bạn đã từ chối", busy_rejected: "Đang có cuộc khác nên đã từ chối",
-  web_incoming_only: "Cuộc gọi đến — nhận trên điện thoại/Zalo PC" };
+  web_incoming_only: "Cuộc gọi đến — nhận trên điện thoại/bản PC" };
 // Loại lỗi cuộc gọi đi (server ghi error_kind, xem call_errors.py); chuỗi kỹ thuật gốc nằm ở c.detail.
 const endText = (d) => END_REASON[d] || d || "";
 // Loại lỗi cuộc gọi đi (server ghi error_kind, xem call_errors.py); chuỗi kỹ thuật gốc nằm ở c.detail.
-const ERROR_KIND = { already_answered: "Cuộc gọi đã được nghe ở nơi khác", server_rejected: "Zalo từ chối cuộc gọi", timeout: "Hết thời gian chờ Zalo", network: "Lỗi mạng tới Zalo", unknown: "Lỗi không rõ" };
+const ERROR_KIND = { already_answered: "Cuộc gọi đã được nghe ở nơi khác", server_rejected: "Máy chủ từ chối cuộc gọi", timeout: "Hết thời gian chờ máy chủ", network: "Lỗi mạng tới máy chủ", unknown: "Lỗi không rõ" };
 const callResult = (c) => (c.error_kind ? (ERROR_KIND[c.error_kind] || "Lỗi") : endText(c.detail) || c.status);
 function syncCallButtons() {
   const busy = !!S.calls.active, row = S.cur;
@@ -15113,7 +15157,7 @@ async function changeGain(target, step) {
   } catch (e) { toast("Lỗi mạng khi chỉnh âm lượng", 4000); }
 }
 // Lỗi thiếu thiết bị của cuộc gọi: nói bằng lời thường (thiết bị do quy tắc/automation chọn, không còn mặc định).
-const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
+const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Máy chủ không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
 const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
 // ---- mic và loa CỦA MÁY ĐANG MỞ WEBUI (điện thoại / máy tính) — khác «Mic nhà / Loa nhà» (thiết bị trong nhà do quy tắc chọn) ----
 // Mic: getUserMedia → PCM16 16 kHz → POST mỗi 100 ms vào /api/call/audio/in/<call_id>. Nghe: <audio> phát luồng WAV /api/call/audio/out/<token> (token nằm ở media.audio_token).
@@ -18189,7 +18233,7 @@ function renderCallCard() {
         answered && noMedia ? h("div", { class: "warn" }, "Đã nối hơn 8 giây nhưng chưa thấy gói tiếng/hình nào chạy qua; bên kia có thể báo “kết nối không ổn định”.") : null,
         a.request_sent === false ? h("div", { class: "warn" }, "Bước 2 chưa gửi được, bên kia có thể chưa đổ chuông.") : null,
         answered ? renderVideoUpgradeBox(a) : null,
-        answered ? (ready ? mediaToggles() : h("div", { class: "ops-wait", role: "status" }, "Đang nối với Zalo, mic, loa, camera…")) : null,
+        answered ? (ready ? mediaToggles() : h("div", { class: "ops-wait", role: "status" }, "Đang nối với máy chủ, mic, loa, camera…")) : null,
         (macBarReady || webBarReady) ? null : endActsEl);
     }
     S._callCardSig = sig;
@@ -19775,7 +19819,7 @@ function renderDiscover() {
       row("bell", "#f08c00", "Thông báo", "Nhắc đến, cuộc gọi nhỡ, lời mời", () => setTab("notifications"), unread > 0 ? (unread > 99 ? "99+" : String(unread)) : ""),
       row("feed", "#1f8bff", "Thay đổi hồ sơ", "Ảnh bìa, trạng thái, ảnh đại diện bạn bè", () => setTab("feed"))),
     h("div", { class: "disc-sec" },
-      row("grid", "#7048e8", "Dịch vụ", "Các thao tác Zalo nâng cao", () => setTab("services")),
+      row("grid", "#7048e8", "Dịch vụ", "Các thao tác dịch vụ nâng cao", () => setTab("services")),
       row("cloud_folder", "#0c8599", "Cloud của tôi", "Tin, ảnh, tệp đã lưu", () => setTab("cloud"))),
     h("div", { class: "disc-sec" },
       row("sparkles", "#d6336c", "AI Assistant", "Trợ lý và nguồn AI", () => openSettings("ai")),
@@ -20347,7 +20391,7 @@ function svcVerifyInfo(s, kcMap, kcMetaMap) {
     return { key: "co_tac_dung_chua_kiem", label: "có tác dụng – chưa kiểm", cls: "warn", rank: 3, hiddenByDefault: false, dimmed: false, runnable: true, reason: "", meta };
   }
   if (effective === "zalo_404_bo") {
-    return { key: "zalo_404_bo", label: "không dùng được (404)", cls: "bad", rank: 5, hiddenByDefault: true, dimmed: true, runnable: false, reason: (meta && meta.ly_do) || "Zalo trả HTTP 404 — API không còn tồn tại", meta };
+    return { key: "zalo_404_bo", label: "không dùng được (404)", cls: "bad", rank: 5, hiddenByDefault: true, dimmed: true, runnable: false, reason: (meta && meta.ly_do) || "Máy chủ trả HTTP 404 — API không còn tồn tại", meta };
   }
   if (effective && effective.startsWith("loi_")) {
     const code = effective.slice(4);
@@ -20639,23 +20683,23 @@ function svcFieldPlumbingHiddenInCompact(key, autoVal, ctx, action) {
 function svcConfirmMessage(s, ctx) {
   const action = s && s.action;
   const ctxName = ctx && (ctx.name || (ctx.id ? displayName(ctx) : ""));
-  if (action === "change_account_avatar") return "Thay đổi ảnh đại diện tài khoản Zalo của bạn? Mọi người sẽ thấy ảnh mới.";
+  if (action === "change_account_avatar") return "Thay đổi ảnh đại diện tài khoản của bạn? Mọi người sẽ thấy ảnh mới.";
   if (action === "change_group_avatar") return "Đổi ảnh đại diện nhóm" + (ctxName ? " “" + ctxName + "”" : "") + "? Mọi thành viên trong nhóm sẽ thấy ảnh mới.";
   if (action === "delete_avatar") return "Xóa vĩnh viễn ảnh đại diện đã chọn khỏi kho ảnh của bạn? Không hoàn tác được.";
   if (action === "reuse_avatar") return "Đặt lại ảnh đại diện tài khoản bằng ảnh cũ đã chọn?";
   if (action === "update_hidden_convers_pin") return "Đặt hoặc thay đổi mã PIN bảo vệ hội thoại ẩn? Bạn sẽ cần mã PIN mới để mở các hội thoại đã ẩn.";
   if (action === "reset_hidden_convers_pin") return "Gỡ mã PIN bảo vệ hội thoại ẩn? Lớp khóa bảo vệ nội dung hội thoại ẩn sẽ bị xóa.";
-  if (action === "register_trial_biz_account") return "Đăng ký dùng thử gói Zalo Business V2 cho tài khoản? Thao tác này thay đổi trạng thái gói dịch vụ của tài khoản.";
+  if (action === "register_trial_biz_account") return "Đăng ký dùng thử gói Business V2 cho tài khoản? Thao tác này thay đổi trạng thái gói dịch vụ của tài khoản.";
   if (action === "push_profile_verification_message") return "Gửi yêu cầu tin nhắn xác minh danh tính/hồ sơ thương mại (eKYC) từ Official Account tới tài khoản?";
   const title = svcDisplayTitle(s);
   const target = ctx && ctx.id ? (" trên " + (ctx.type === "group" ? "nhóm " : "") + (ctx.name || displayName(ctx))) : "";
   if (s.danger) return "Thao tác “" + title + "”" + target + " có tác dụng thay đổi dữ liệu và không hoàn tác được. Tiếp tục?";
-  return "Thực hiện “" + title + "”" + target + "? Thao tác này sẽ gửi yêu cầu có tác dụng lên Zalo.";
+  return "Thực hiện “" + title + "”" + target + "? Thao tác này sẽ gửi yêu cầu có tác dụng lên máy chủ.";
 }
 
 const SVC_RESULT_LABELS = {
   displayName: "Tên hiển thị",
-  zaloName: "Tên Zalo",
+  zaloName: "Tên tài khoản",
   userId: "ID người dùng",
   uid: "UID",
   phoneNumber: "Số điện thoại",
@@ -20889,7 +20933,7 @@ async function renderServices() {
     }
   }
 }
-const STATUS_HINT = { chat: "Dùng ngay trong khung chat (nhắn tin, đính kèm, ghi âm).", view: "Xem ở tab Danh bạ.", zalobot: "Chỉ có ở máy chủ zalobot (webhook, proxy, đa tài khoản): xem mục Cài đặt, hoặc tích hợp Home Assistant mô phỏng." };
+const STATUS_HINT = { chat: "Dùng ngay trong khung chat (nhắn tin, đính kèm, ghi âm).", view: "Xem ở tab Danh bạ.", zalobot: "Chỉ có ở máy chủ bot (webhook, proxy, đa tài khoản): xem mục Cài đặt, hoặc tích hợp Home Assistant mô phỏng." };
 function svcItem(s) {
   const open = S.svcOpen === s._key;
   const kc = s._kc || svcVerifyInfo(s, {});
@@ -20905,7 +20949,7 @@ function svcBody(s, opts) {
   const body = h("div", { class: "svc-body" });
   const kc = s._kc || svcVerifyInfo(s, {});
   if (kc.key === "zalo_404_bo") {
-    body.append(h("p", { class: "svc-reason" }, kc.reason || "API không còn tồn tại (Zalo 404)."));
+    body.append(h("p", { class: "svc-reason" }, kc.reason || "API không còn tồn tại (HTTP 404)."));
     return body;
   }
   if (kc.key === "manual") {
@@ -21233,7 +21277,7 @@ async function openComposerSvcForm(action) {
 const section = (id, title, ...kids) => h("div", { class: "card", id }, h("h3", {}, title), ...kids);
 // Cài đặt kiểu Ralo PC: menu bên trái chia nhóm, bấm mục nào hiện ĐÚNG trang mục đó. Điện thoại: «Cài đặt» là danh sách mục, bấm vào mở trang, nút quay lại về danh sách.
 const SET_GROUPS = [
-  ["Tài khoản và bảo mật", [["accounts", "Tài khoản Zalo (nhiều tài khoản)", "user"], ["account", "Tài khoản", "user"], ["security", "Bảo mật", "cog"], ["privacy", "Quyền riêng tư", "eye"]]],
+  ["Tài khoản và bảo mật", [["accounts", "Tài khoản (nhiều tài khoản)", "user"], ["account", "Tài khoản", "user"], ["security", "Bảo mật", "cog"], ["privacy", "Quyền riêng tư", "eye"]]],
   ["Liên hệ", [["contacts", "Chặn, biệt danh, gợi ý", "user"]]],
   ["Tin nhắn", [["history", "Đồng bộ tin nhắn", "refresh"], ["data", "Dữ liệu và tự xóa", "db"]]],
   ["Cuộc gọi", [["calls", "Cuộc gọi và thiết bị", "phone"]]],
@@ -21243,7 +21287,7 @@ const SET_GROUPS = [
 const SET_SECS = SET_GROUPS.flatMap(([, items]) => items.map(([id, label]) => [id, label]));
 const setGroupItemLabel = (id, label) => (isMacDesktop() && id === "calls" ? "Thiết bị gọi" : label);
 function openSettings(sec) { S.setSec = sec || S.setSec || "account"; S.setOpen = !!sec; setTab("settings"); }      // có chỉ định mục = mở thẳng trang mục đó; không = (điện thoại) hiện danh sách mục
-const PW_ERRORS = { sai_mat_khau_cu: "Mật khẩu hiện tại không đúng.", mat_khau_qua_ngan: "Mật khẩu mới phải từ 8 ký tự.", mat_khau_qua_dai: "Mật khẩu mới quá dài (tối đa 256 ký tự).", mat_khau_trung: "Mật khẩu mới phải khác mật khẩu cũ.", managed_by_env: "Mật khẩu đang đặt bằng biến môi trường ZALO_PC_APP_PASSWORD_HASH của container: đổi ở cấu hình container, không đổi được ở đây.", qua_nhieu_lan_sai: "Sai quá nhiều lần, thử lại sau 15 phút." };
+const PW_ERRORS = { sai_mat_khau_cu: "Mật khẩu hiện tại không đúng.", mat_khau_qua_ngan: "Mật khẩu mới phải từ 8 ký tự.", mat_khau_qua_dai: "Mật khẩu mới quá dài (tối đa 256 ký tự).", mat_khau_trung: "Mật khẩu mới phải khác mật khẩu cũ.", managed_by_env: "Mật khẩu đang đặt bằng biến môi trường mật khẩu của container: đổi ở cấu hình container, không đổi được ở đây.", qua_nhieu_lan_sai: "Sai quá nhiều lần, thử lại sau 15 phút." };
 const pillOf = (t, c) => h("span", { class: "pill " + (c || "") }, t);
 const runPill = (v) => {
   if (v === "running") return pillOf("đang chạy", "ok");
@@ -21269,7 +21313,7 @@ function phoneErrText(phoneSess) {
   if (reason) return reason;
   const raw = String(phoneSess.last_error || "").trim();
   if (!raw) return "";
-  if (raw === "session_rejected") return "Phiên Điện thoại bị Zalo từ chối. Hãy đăng nhập lại kiểu Điện thoại.";
+  if (raw === "session_rejected") return "Phiên Điện thoại bị máy chủ từ chối. Hãy đăng nhập lại kiểu Điện thoại.";
   if (raw === "remote_revoked") return "Phiên Điện thoại đã bị thu hồi hoặc đăng xuất. Hãy đăng nhập lại kiểu Điện thoại.";
   if (raw === "expired") return "Phiên Điện thoại đã hết hạn. Hãy đăng nhập lại kiểu Điện thoại.";
   if (raw === "chua_dang_nhap") return "Phiên Điện thoại đã đăng xuất. Hãy đăng nhập lại kiểu Điện thoại.";
@@ -21313,15 +21357,15 @@ function sessionEndText(st) {
   const phoneActive = Boolean(phone && phone.logged_in && !phone.expired_code);
   if (is3003) {
     if (phoneActive) {
-      return `${label} bị Zalo đăng xuất vì tài khoản vừa đăng nhập kiểu Điện thoại (cùng lúc chỉ giữ được một)`;
+      return `${label} bị máy chủ đăng xuất vì tài khoản vừa đăng nhập kiểu Điện thoại (cùng lúc chỉ giữ được một)`;
     }
-    return `${label} bị Zalo đăng xuất (3003 KICKOUT_BY_WORKER) — có thể tài khoản vừa đăng nhập kiểu Điện thoại hoặc ở nơi khác (cùng lúc chỉ giữ được một)`;
+    return `${label} bị máy chủ đăng xuất (3003 KICKOUT_BY_WORKER) — có thể tài khoản vừa đăng nhập kiểu Điện thoại hoặc ở nơi khác (cùng lúc chỉ giữ được một)`;
   }
   if (detail === "remote_revoked" || st.sync === "kicked_out" || st.ctrl === "kicked_out" || ws.kicked) {
     return `${label} đã bị đá hoặc đăng nhập ở nơi khác. App đã dừng tự nối lại; hãy quét mã QR để đăng nhập lại.`;
   }
   if (detail === "session_rejected" || st.sync === "auth_failed" || st.ctrl === "auth_failed") {
-    return `${label} đã hết hạn hoặc bị Zalo từ chối. Hãy quét mã QR để đăng nhập lại.`;
+    return `${label} đã hết hạn hoặc bị máy chủ từ chối. Hãy quét mã QR để đăng nhập lại.`;
   }
   if (detail === "local_logout") return `Bạn đã đăng xuất ${label.toLowerCase()} trước đó.`;
   if (detail) return `${label} đã kết thúc.`;
@@ -21329,17 +21373,13 @@ function sessionEndText(st) {
 }
 function renderSessionBadges(st) {
   const pcEl = $("session-badge-pc");
-  const phoneEl = $("session-badge-phone");
-  if (!pcEl && !phoneEl) return;
+  if (!pcEl) return;
   const s = st || S.status || {};
   const pcSess = (s.sessions && s.sessions.pc_web) || null;
-  const phoneSess = (s.sessions && s.sessions.phone) || null;
-  // Mỗi tài khoản đi MỘT đường (pc | web | mobile): chỉ hiện nhãn của đường đang dùng. Chưa chọn
-  // chế độ (session_mode null) thì hiện cả hai như cũ.
-  const mode = s.session_mode || null;
-  if (pcEl) pcEl.hidden = mode === "mobile";
-  if (phoneEl) phoneEl.hidden = mode === "pc" || mode === "web";
-  if (pcEl && !pcEl.hidden) {
+  pcEl.hidden = s.session_mode === "mobile";
+  const badges = $("session-badges");
+  if (badges) badges.hidden = pcEl.hidden;
+  if (!pcEl.hidden) {
     const client = String((pcSess && pcSess.client) || s.client || "").toLowerCase();
     const kind = client === "web" ? "Web" : client === "pc" ? "PC" : "PC/Web";
     const loggedIn = pcSess ? Boolean(pcSess.logged_in) : Boolean(s.login);
@@ -21388,34 +21428,6 @@ function renderSessionBadges(st) {
     pcEl.textContent = text;
     pcEl.className = cls;
     pcEl.title = tip;
-  }
-  if (phoneEl && !phoneEl.hidden) {
-    const loggedIn = Boolean(phoneSess && phoneSess.logged_in);
-    const connected = Boolean(phoneSess && phoneSess.connected);
-    const expired = Boolean(phoneSess && (phoneSess.expired_code || phoneSess.last_error === "expired" || phoneSess.last_error === "session_rejected"));
-    const pendingOtp = Boolean(phoneSess && phoneSess.pending_otp);
-    const phoneErr = phoneErrText(phoneSess);
-    let text, cls, tip;
-    if (expired) {
-      text = "Điện thoại: Hết hạn";
-      cls = "sbadge bad";
-      tip = phoneErr || "Phiên Điện thoại đã hết hạn";
-    } else if (pendingOtp) {
-      text = "Điện thoại: Đang xác minh";
-      cls = "sbadge off";
-      tip = "Đang chờ xác minh đăng nhập Điện thoại";
-    } else if (loggedIn) {
-      text = connected ? "Điện thoại: Đã kết nối" : "Điện thoại: Đã đăng nhập";
-      cls = "sbadge ok";
-      tip = phoneErr || (connected ? "Phiên Điện thoại đã kết nối" : "Phiên Điện thoại đã đăng nhập");
-    } else {
-      text = "Điện thoại: Chưa đăng nhập";
-      cls = "sbadge off";
-      tip = phoneErr || "Chưa đăng nhập phiên Điện thoại";
-    }
-    phoneEl.textContent = text;
-    phoneEl.className = cls;
-    phoneEl.title = tip;
   }
 }
 async function renderSettings(focusId) {
@@ -21601,7 +21613,7 @@ async function setContacts() {
   await Promise.all([
     part("set-myprofile", "Hồ sơ của mình", async () => {
       const d = await svcRead("get_my_profile"), pr = (d && d.profile) || d || {};
-      return [h("dl", { class: "kv" }, h("dt", {}, "Tên hiển thị"), h("dd", {}, nameOfUser(pr) || "—"), h("dt", {}, "Mã Zalo"), h("dd", { class: "mono" }, String(pr.userId || "—")),
+      return [h("dl", { class: "kv" }, h("dt", {}, "Tên hiển thị"), h("dd", {}, nameOfUser(pr) || "—"), h("dt", {}, "Mã tài khoản"), h("dd", { class: "mono" }, String(pr.userId || "—")),
         h("dt", {}, "Tên người dùng"), h("dd", {}, pr.username || "—")), profileForm(pr)];
     }),
     part("set-blocked", "Người đã chặn", async () => {
@@ -21634,7 +21646,7 @@ function profileForm(pr) {
   const save = h("button", { class: "btn primary", type: "button", onclick: async () => {
     const body = profileBody(name.value, dob.value, gender.value);
     if (!Object.keys(body).length) { note.textContent = "Chưa nhập gì để thay đổi."; return; }
-    if (!(await uiConfirm("Cập nhật hồ sơ Zalo của bạn? Người khác sẽ thấy thay đổi này."))) return;
+    if (!(await uiConfirm("Cập nhật hồ sơ tài khoản của bạn? Người khác sẽ thấy thay đổi này."))) return;
     save.disabled = true;
     try { await svcRead("update_profile", body); toast("Đã cập nhật hồ sơ"); save.disabled = false; renderSettings("set-myprofile"); }
     catch (e) { note.textContent = "Không cập nhật được: " + (e && e.message || e); save.disabled = false; }
@@ -21643,7 +21655,7 @@ function profileForm(pr) {
     h("div", { class: "field" }, h("label", { for: "pf-name" }, "Đổi tên hiển thị"), name),
     h("div", { class: "field" }, h("label", { for: "pf-dob" }, "Ngày sinh"), dob),
     h("div", { class: "field" }, h("label", { for: "pf-gender" }, "Giới tính"), gender),
-    h("p", { class: "inote" }, "Chỉ các ô bạn điền mới được gửi lên Zalo; ô trống giữ nguyên."), save, note);
+    h("p", { class: "inote" }, "Chỉ các ô bạn điền mới được gửi lên máy chủ; ô trống giữ nguyên."), save, note);
 }
 // ---- Nhiều tài khoản Ralo: danh sách, đặt tài khoản đang dùng, đổi tên gọi, đăng xuất từng tài khoản, THÊM tài khoản bằng QR -------------------------------------
 // «Đang dùng» = tài khoản mặc định của app (áp cho MỌI trình duyệt dùng app này). Home Assistant chọn tài khoản riêng theo từng mục cấu hình nên không bị ảnh hưởng.
@@ -21853,7 +21865,7 @@ function createAccountLoginController(box, opts) {
       if (typeof o.onCancel === "function") o.onCancel();
     } }, o.cancelLabel || "Huỷ");
     box.replaceChildren(
-      h("p", { class: "inote", id: "acc-qr-banner" }, "Đăng nhập" + (reloginAcc ? " lại «" + accName(reloginAcc) + "»" : " thêm tài khoản") + " kiểu " + kind + " — Mở app Zalo trên điện thoại → Quét mã QR."),
+      h("p", { class: "inote", id: "acc-qr-banner" }, "Đăng nhập" + (reloginAcc ? " lại «" + accName(reloginAcc) + "»" : " thêm tài khoản") + " kiểu " + kind + " — Mở app điện thoại → Quét mã QR."),
       slot, st,
       h("div", { class: "field-row", style: "gap:.4rem;flex-wrap:wrap" }, againBtn, cancelBtn));
     api("/api/qr/new", "POST", qrNewPayload(chosen, { add: true })).then((x) => {
@@ -21867,7 +21879,7 @@ function createAccountLoginController(box, opts) {
         if (q.client && q.client !== chosen && q.state !== "idle" && q.state !== "error") return;
         const doneKind = clientKindLabel(normQrClient(q.client) || chosen);
         const qrSrc = q.qr_image ? safeQrImageSrc(q.qr_image) : "";
-        if (qrSrc) slot.replaceChildren(h("img", { class: "qr-code-img", src: qrSrc, alt: "Mã QR thêm tài khoản Zalo", style: "max-width:14rem;width:100%" }));
+        if (qrSrc) slot.replaceChildren(h("img", { class: "qr-code-img", src: qrSrc, alt: "Mã QR thêm tài khoản", style: "max-width:14rem;width:100%" }));
         if (q.state === "scanned") st.textContent = "Đã quét. Bấm xác nhận trên điện thoại…";
         else if (q.state === "done") {
           stop();
@@ -21977,7 +21989,7 @@ function openAddAccountModal(opts) {
   };
   const titleText = reloginAcc
     ? ("Đăng nhập lại «" + accName(reloginAcc) + "»")
-    : "Thêm tài khoản Zalo";
+    : "Thêm tài khoản";
   const closeBtn = h("button", { class: "icon-btn", type: "button", "aria-label": "Đóng", onclick: close }, "×");
   const picker = reloginAcc ? null : h("div", { class: "qr-add-picker", style: "margin:.25rem 0" },
     h("button", { class: "btn sm primary", type: "button", "data-add-client": "web", onclick: () => ctrl.showAdd("web") }, "Kiểu Web"),
@@ -22045,7 +22057,7 @@ function accountModeControls(a, redraw, login) {
       } catch (e) { note.textContent = e.message || "Lỗi mạng"; }
     } }, "Đăng xuất riêng điện thoại") : null,
     ...["pc", "web", "mobile"].filter(target => target !== mode).map(target => h("button", { class: "btn sm", type: "button", onclick: async () => {
-      if (!(await uiConfirm(target === "mobile" ? "Chuyển sang Điện thoại sẽ dừng phiên PC và có thể đăng xuất Zalo trên điện thoại thật. Tiếp tục?" : "Dừng phiên hiện tại và chuyển sang " + clientKindLabel(target) + "?"))) return;
+      if (!(await uiConfirm(target === "mobile" ? "Chuyển sang Điện thoại sẽ dừng phiên PC và có thể đăng xuất ứng dụng trên điện thoại thật. Tiếp tục?" : "Dừng phiên hiện tại và chuyển sang " + clientKindLabel(target) + "?"))) return;
       try {
         const r = await api("/api/account/" + encodeURIComponent(a.uid) + "/mode", "POST", { mode: target, risk_ack: target === "mobile" });
         if (r && r.error) { note.textContent = window.RaloErrors.text(r.error); return; }
@@ -22098,7 +22110,7 @@ async function setAccounts() {
       const subParts = [];
       if (a.display_name && a.display_name !== name) subParts.push(a.display_name);
       if (a.phonenum && a.phonenum !== name && a.phonenum !== a.display_name) subParts.push(a.phonenum);
-      subParts.push("Mã Zalo: " + a.uid);
+      subParts.push("Mã tài khoản: " + a.uid);
       const unreadNum = Number(a.unread || 0);
       return h("div", { class: "acc-row", "data-uid": a.uid, style: "display:grid;gap:.35rem;padding:.6rem 0;border-top:1px solid var(--line)" },
         h("div", { style: "display:flex;gap:.5rem;align-items:center;flex-wrap:wrap" },
@@ -22157,9 +22169,9 @@ async function setAccounts() {
   const add = h("div", { class: "field-row", style: "gap:.4rem;margin-top:.5rem;flex-wrap:wrap" }, h("span", {}, "Thêm tài khoản:"),
     h("button", { class: "btn sm primary", type: "button", id: "acc-add-web", onclick: () => showAdd("web") }, "Kiểu Web"), h("button", { class: "btn sm", type: "button", id: "acc-add-pc", onclick: () => showAdd("pc") }, "Kiểu PC"));
   add.append(h("button", { class: "btn sm", type: "button", id: "acc-add-mobile", onclick: () => showMobile() }, "Kiểu Điện thoại"));
-  const addNote = h("p", { class: "inote" }, "Kiểu Web: nhắn tin, gửi tin thoại/tệp, dịch vụ và chạy song song với Zalo PC, gọi thoại/video. Kiểu PC: đủ gọi thoại/video, nhưng mở Zalo PC cùng tài khoản nơi khác sẽ đá phiên này.");
-  return section("set-accounts", "Tài khoản Zalo (nhiều tài khoản)",
-    h("p", { class: "inote" }, "App chạy được nhiều tài khoản Zalo cùng lúc. «Đang dùng» là tài khoản app hiển thị; Home Assistant chọn tài khoản riêng theo từng mục."), list, add, addNote, addBox, note);
+  const addNote = h("p", { class: "inote" }, "Kiểu Web: nhắn tin, gửi tin thoại/tệp, dịch vụ và chạy song song với bản PC, gọi thoại/video. Kiểu PC: đủ gọi thoại/video, nhưng mở bản PC cùng tài khoản nơi khác sẽ đá phiên này.");
+  return section("set-accounts", "Tài khoản (nhiều tài khoản)",
+    h("p", { class: "inote" }, "App chạy được nhiều tài khoản cùng lúc. «Đang dùng» là tài khoản app hiển thị; Home Assistant chọn tài khoản riêng theo từng mục."), list, add, addNote, addBox, note);
 }
 async function setAccount() {
   let st = S.status; try { const r = await api("/api/status"); if (r && !r.error) { st = r; S.status = r; } } catch (e) { /* giữ */ }
@@ -22231,7 +22243,7 @@ async function setAccount() {
       toast("Ảnh vượt quá giới hạn 10 MB.", 5000);
       return;
     }
-    if (!(await uiConfirm("Thay đổi ảnh đại diện tài khoản Zalo của bạn? Mọi người sẽ thấy ảnh mới."))) return;
+    if (!(await uiConfirm("Thay đổi ảnh đại diện tài khoản của bạn? Mọi người sẽ thấy ảnh mới."))) return;
     avatarUploadBtn.disabled = true;
     avatarNote.textContent = "Đang tải ảnh đại diện lên…";
     try {
@@ -22311,12 +22323,12 @@ async function setAccount() {
     }
   });
   const bizNote = h("p", { class: "inote", role: "status", style: "margin-top:.5rem" });
-  const bizTrialBtn = h("button", { class: "btn", type: "button", id: "acc-biz-trial" }, "Đăng ký dùng thử Zalo Business");
+  const bizTrialBtn = h("button", { class: "btn", type: "button", id: "acc-biz-trial" }, "Đăng ký dùng thử Business");
   bizTrialBtn.addEventListener("click", () => runConfirmedPost(
     bizTrialBtn, bizNote,
-    "Đăng ký dùng thử gói Zalo Business V2 cho tài khoản? Thao tác này thay đổi trạng thái gói dịch vụ của tài khoản.",
+    "Đăng ký dùng thử gói Business V2 cho tài khoản? Thao tác này thay đổi trạng thái gói dịch vụ của tài khoản.",
     "/api/svc/register_trial_biz_account", { confirm: true },
-    "Đã gửi yêu cầu đăng ký dùng thử Zalo Business.", "Không đăng ký được dùng thử Business"
+    "Đã gửi yêu cầu đăng ký dùng thử Business.", "Không đăng ký được dùng thử Business"
   ));
   const verifyProfileBtn = h("button", { class: "btn", type: "button", id: "acc-verify-profile" }, "Gửi tin nhắn xác minh tài khoản (eKYC)");
   verifyProfileBtn.addEventListener("click", () => runConfirmedPost(
@@ -22364,17 +22376,17 @@ async function setAccount() {
         h("dt", {}, "Phiên bản"), h("dd", { class: "mono" }, st.version || "")),
       needRetry ? h("button", { class: "btn sm", type: "button", style: "margin-top:.5rem", onclick: async () => { const r = await api("/api/sync/retry", "POST", {}); toast(r.ok ? "Đã thử nối lại kênh nhận." : "Chưa nối lại được: " + (r.sync_error || r.sync || r.error || ""), 4500); renderSettings("set-account"); } }, "Thử nối lại kênh") : null),
     section("set-account-avatar", "Ảnh đại diện tài khoản",
-      h("p", { class: "inote" }, "Chọn ảnh JPEG, PNG hoặc WebP (tối đa 10 MB) để cập nhật ảnh đại diện tài khoản Zalo."),
+      h("p", { class: "inote" }, "Chọn ảnh JPEG, PNG hoặc WebP (tối đa 10 MB) để cập nhật ảnh đại diện tài khoản."),
       h("div", { class: "field", style: "margin-top:.5rem" }, h("label", { for: "acc-avatar-file" }, "Tệp ảnh đại diện"), avatarFile),
       h("div", { class: "field-row", style: "gap:.5rem;flex-wrap:wrap" }, avatarUploadBtn, avatarListBtn),
       avatarNote,
       avatarListBox),
     section("set-account-biz", "Gói Business & Xác minh tài khoản",
-      h("p", { class: "inote" }, "Quản lý dùng thử gói Zalo Business V2 và yêu cầu xác minh hồ sơ thương mại (eKYC)."),
+      h("p", { class: "inote" }, "Quản lý dùng thử gói Business V2 và yêu cầu xác minh hồ sơ thương mại (eKYC)."),
       h("div", { class: "field-row", style: "gap:.5rem;margin-top:.5rem;flex-wrap:wrap" }, bizTrialBtn, verifyProfileBtn),
       bizNote),
     section("set-password", "Đổi mật khẩu đăng nhập app",
-      h("p", { class: "inote" }, "Đây là mật khẩu vào app này, không phải mật khẩu Zalo. Đổi xong, các thiết bị khác bị đăng xuất."),
+      h("p", { class: "inote" }, "Đây là mật khẩu vào app này, không phải mật khẩu tài khoản. Đổi xong, các thiết bị khác bị đăng xuất."),
       h("div", { class: "field" }, h("label", { for: "acc-old" }, "Mật khẩu hiện tại"), secretInput(fOld)),
       h("div", { class: "field" }, h("label", { for: "acc-new" }, "Mật khẩu mới (từ 8 ký tự)"), secretInput(fNew)),
       h("div", { class: "field" }, h("label", { for: "acc-new2" }, "Nhập lại mật khẩu mới"), secretInput(fNew2)),
@@ -22390,7 +22402,7 @@ const PRIVACY_CHOICES = [["view_birthday", "Hiển thị ngày sinh", [[0, "Ẩn
   ["receive_message", "Ai được nhắn tin cho bạn", [[1, "Mọi người"], [2, "Chỉ bạn bè"]]],
   ["accept_stranger_call", "Ai được gọi cho bạn", [[3, "Mọi người"], [2, "Chỉ bạn bè"], [4, "Bạn bè và người từng liên hệ"]]]];
 const PRIVACY_VIEWONLY = [["setting_show_stranger_msg_directly", "Hiện thẳng tin nhắn người lạ"], ["quick_message_status", "Tin nhắn nhanh"],
-  ["archived_chat_status", "Lưu trữ hội thoại"], ["setting_2FA_status", "Xác thực hai lớp (đổi trong app Zalo trên điện thoại)"]];
+  ["archived_chat_status", "Lưu trữ hội thoại"], ["setting_2FA_status", "Xác thực hai lớp (đổi trong app điện thoại)"]];
 async function setPrivacy() {
   const r = await api("/api/svc/get_settings", "POST", {}), d = r.error ? null : (r.data === undefined ? r : r.data);
   let privacySection;
@@ -22418,7 +22430,7 @@ async function setPrivacy() {
     const view = PRIVACY_VIEWONLY.filter(([k]) => k in d).map(([k, label]) => row(label, k, h("span", { class: "pill" }, num(d[k]) ? "Bật" : "Tắt")));
     const known = new Set([...PRIVACY_TOGGLES, ...PRIVACY_CHOICES, ...PRIVACY_VIEWONLY].map((x) => x[0])), extra = Object.keys(d).filter((k) => !known.has(k));
     privacySection = section("set-privacy", "Quyền riêng tư",
-      h("p", { class: "inote" }, "Giá trị đọc trực tiếp từ Zalo. Bật/tắt hoặc chọn là áp dụng ngay, không cần lưu."),
+      h("p", { class: "inote" }, "Giá trị đọc trực tiếp từ máy chủ. Bật/tắt hoặc chọn là áp dụng ngay, không cần lưu."),
       ...toggles, ...choices, view.length ? h("div", { class: "inote", style: "margin-top:.75rem" }, "Chỉ xem") : null, ...view,
       extra.length ? h("p", { class: "inote" }, "Cài đặt khác chưa có nhãn: " + extra.join(", ")) : null, note);
   }
@@ -22536,13 +22548,13 @@ async function setHistory() {
       const d = await svcRead("sync_profiles", {});
       if (!d) psNote.textContent = "Không đọc được kết quả.";
       else if (d.throttled) psNote.textContent = "Đã đồng bộ gần đây; thử lại sau " + Math.ceil(d.retry_after_seconds || 0) + " giây.";
-      else if (d.partial) psNote.textContent = "Đồng bộ một phần: " + d.synced + " hồ sơ (" + d.changed + " đổi, " + d.unchanged + " không đổi)" + (d.error === "rate_limited" ? "; Zalo đang giới hạn, thử lại sau." : ".");
+      else if (d.partial) psNote.textContent = "Đồng bộ một phần: " + d.synced + " hồ sơ (" + d.changed + " đổi, " + d.unchanged + " không đổi)" + (d.error === "rate_limited" ? "; máy chủ đang giới hạn, thử lại sau." : ".");
       else psNote.textContent = "Đã đồng bộ " + d.synced + " hồ sơ: " + d.changed + " đổi, " + d.unchanged + " không đổi" + (d.changes && d.changes.length ? " (" + d.changes.length + " thay đổi mới)." : ".");
     } catch (e) { psNote.textContent = "Không đồng bộ được: " + ((e && e.message) || e); }
     finally { psBusy = false; if (btn) btn.disabled = false; }
   };
   const psSection = section("set-profile-sync", "Đồng bộ hồ sơ bạn bè",
-    h("p", { class: "inote" }, "Hỏi Zalo hồ sơ bạn bè qua getprofiles/v2 rồi lưu lại các thay đổi (tên, ảnh, ảnh bìa, trạng thái, sinh nhật, kết bạn mới). Tối đa một lần mỗi 5 phút. Chỉ thay đổi hồ sơ, không đọc Nhật ký."),
+    h("p", { class: "inote" }, "Hỏi máy chủ hồ sơ bạn bè qua getprofiles/v2 rồi lưu lại các thay đổi (tên, ảnh, ảnh bìa, trạng thái, sinh nhật, kết bạn mới). Tối đa một lần mỗi 5 phút. Chỉ thay đổi hồ sơ, không đọc Nhật ký."),
     h("div", { class: "field-row", style: "margin:.5rem 0" },
       h("button", { class: "btn primary", type: "button", id: "ps-sync", onclick: syncProfiles }, "Đồng bộ hồ sơ ngay")),
     psNote);
@@ -22664,7 +22676,7 @@ async function setHistory() {
         }
       };
       put(box, section("set-history", "Đồng bộ lịch sử chat từ điện thoại",
-        h("p", { class: "inote" }, "Tin nhắn cũ nằm trên điện thoại. Bấm bắt đầu rồi mở app Zalo trên ĐIỆN THOẠI và xác nhận đồng bộ; app sẽ tải bản sao lưu, giải mã và lưu các tệp dữ liệu vào máy chủ này. Đồng bộ xong là tin cũ vào thẳng danh sách trò chuyện (chạy lại không nhân đôi tin)."),
+        h("p", { class: "inote" }, "Tin nhắn cũ nằm trên điện thoại. Bấm bắt đầu rồi mở app trên ĐIỆN THOẠI và xác nhận đồng bộ; app sẽ tải bản sao lưu, giải mã và lưu các tệp dữ liệu vào máy chủ này. Đồng bộ xong là tin cũ vào thẳng danh sách trò chuyện (chạy lại không nhân đôi tin)."),
         h("dl", { class: "kv" }, ...kvRows),
         showProgress ? h("div", { id: "hs-progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct), style: "height:.5rem;border-radius:999px;background:var(--line);overflow:hidden;margin:.5rem 0" },
           h("div", { style: "height:100%;background:var(--accent);width:" + pct + "%;transition:width .25s ease" })) : null,
@@ -22730,8 +22742,8 @@ async function setData() {
   // Chỉ báo rõ ràng chế độ lưu local/stream: badge/nhãn + giải thích sự khác biệt + nút chuyển mode nhanh
   const modeBadge = h("span", { id: "ret-mode-badge", class: "pill " + (mode === "stream" ? "warn" : "ok") }, mode === "stream" ? "Truyền trực tuyến" : "Lưu cục bộ");
   const descFor = (m) => m === "stream"
-    ? "Xem trực tuyến từ Zalo khi cần, không tự tải tệp về máy chủ; tệp tải tạm sẽ tự dọn sau " + Math.round((cfg.stream_ttl_s || 600) / 60) + " phút giúp tiết kiệm dung lượng ổ đĩa."
-    : "Tự động tải tệp/ảnh về máy chủ và lưu theo số ngày quy định, giúp xem lại nhanh không cần tải lại từ Zalo.";
+    ? "Xem trực tuyến từ máy chủ khi cần, không tự tải tệp về máy chủ này; tệp tải tạm sẽ tự dọn sau " + Math.round((cfg.stream_ttl_s || 600) / 60) + " phút giúp tiết kiệm dung lượng ổ đĩa."
+    : "Tự động tải tệp/ảnh về máy chủ này và lưu theo số ngày quy định, giúp xem lại nhanh không cần tải lại từ máy chủ gốc.";
   const modeDesc = h("p", { id: "ret-mode-desc", class: "inote", style: "margin:.375rem 0 0" }, descFor(mode));
   const modeBtn = h("button", { class: "btn sm", type: "button", id: "ret-mode-switch", "aria-label": "Chuyển chế độ lưu trữ" }, mode === "stream" ? "Chuyển sang Lưu cục bộ" : "Chuyển sang Truyền trực tuyến");
 
@@ -22820,7 +22832,7 @@ async function setData() {
       const pv = await api("/api/retention/preview", "POST", {}), r = (pv && pv.report) || {};
       if (pv && pv.error) { note.textContent = "Không xem trước được: " + _et(pv.error); clean.disabled = false; return; }
       if (!r.messages_deleted && !r.files_deleted) { note.textContent = "Không có gì để dọn theo cài đặt hiện tại."; clean.disabled = false; return; }
-      if (!(await uiConfirm("Sẽ xóa vĩnh viễn khỏi máy chủ này: " + (r.messages_deleted || 0) + " tin nhắn và " + (r.files_deleted || 0) + " tệp (giải phóng " + sz(r.freed_bytes || 0) + "). Tin trên Zalo không mất. Tiếp tục?"))) { clean.disabled = false; return; }
+      if (!(await uiConfirm("Sẽ xóa vĩnh viễn khỏi máy chủ này: " + (r.messages_deleted || 0) + " tin nhắn và " + (r.files_deleted || 0) + " tệp (giải phóng " + sz(r.freed_bytes || 0) + "). Tin trên máy chủ gốc không mất. Tiếp tục?"))) { clean.disabled = false; return; }
     } catch (e) { note.textContent = "Không xem trước được: " + (e && e.message || e); clean.disabled = false; return; }
     const x = await api("/api/retention/run", "POST", {}); clean.disabled = false;
     const rep = x.report || {}; note.textContent = x.error ? "Không dọn được: " + _et(x.error) : "Đã dọn: " + (rep.messages_deleted || 0) + " tin, " + (rep.files_deleted || 0) + " tệp, " + (rep.sync_dirs_deleted || 0) + " thư mục đồng bộ; giải phóng " + sz(rep.freed_bytes || 0) + ".";
@@ -22828,7 +22840,7 @@ async function setData() {
   return section("set-data", "Dữ liệu và tự xóa",
     modeBanner,
     typeof renderZaloTtlExpiredSection === "function" ? renderZaloTtlExpiredSection() : null,
-    h("p", { class: "inote" }, "Đổi là áp dụng ngay. App dọn mỗi 6 giờ; tin cũ bị xóa vĩnh viễn khỏi máy chủ này (tin trên Zalo vẫn còn, chạy lại Đồng bộ lịch sử để lấy lại nếu cần)."),
+    h("p", { class: "inote" }, "Đổi là áp dụng ngay. App dọn mỗi 6 giờ; tin cũ bị xóa vĩnh viễn khỏi máy chủ này (tin trên máy chủ gốc vẫn còn, chạy lại Đồng bộ lịch sử để lấy lại nếu cần)."),
     h("dl", { class: "kv" }, h("dt", {}, "Tin nhắn đang lưu"), h("dd", {}, (u.messages || 0) + " tin · " + (u.threads || 0) + " cuộc trò chuyện · " + sz(u.messages_bytes || 0)),
       h("dt", {}, "Ảnh/tệp đã tải"), h("dd", {}, sz(u.files_bytes || 0)), h("dt", {}, "Dữ liệu đồng bộ đã giải mã"), h("dd", {}, sz(u.sync_bytes || 0))),
     ...rows, h("div", { style: "margin-top:.75rem" }, clean), note,
@@ -22865,7 +22877,7 @@ function renderZaloTtlExpiredSection() {
     "zalo-ttl-policy-keep",
     "keep",
     "Giữ lại (ẩn, xem lại được)",
-    "Mặc định. Ẩn khỏi khung chat và danh sách như app Zalo, vẫn lưu trong kho Ralo để xem lại bằng «Hiện tin đã tự huỷ», tìm kiếm hoặc xuất.",
+    "Mặc định. Ẩn khỏi khung chat và danh sách như ứng dụng gốc, vẫn lưu trong kho Ralo để xem lại bằng «Hiện tin đã tự huỷ», tìm kiếm hoặc xuất.",
     !del,
     () => choose("keep")
   );
@@ -22873,16 +22885,16 @@ function renderZaloTtlExpiredSection() {
     "zalo-ttl-policy-delete",
     "delete",
     "Xoá hẳn",
-    "Xoá vĩnh viễn tin Zalo đã hết hạn cùng tệp đính kèm cục bộ khỏi kho Ralo (định kỳ và khi mở hội thoại).",
+    "Xoá vĩnh viễn tin tự xoá của máy chủ đã hết hạn cùng tệp đính kèm cục bộ khỏi kho Ralo (định kỳ và khi mở hội thoại).",
     del,
     () => choose("delete")
   );
   const wrap = h("div", { id: "zalo-ttl-policy-section", class: "ttl-policy-card" },
     h("div", { class: "ttl-policy-head" },
-      h("h4", {}, "Tin hết hạn tự xoá của Zalo"),
+      h("h4", {}, "Tin hết hạn tự xoá (máy chủ)"),
       badge),
-    h("p", { class: "inote" }, "Lưu riêng theo tài khoản trên máy chủ. Chỉ áp dụng cho tin hết hạn tự xoá của Zalo; không ảnh hưởng tự xoá riêng của Ralo, tin chưa hết hạn hay tin đã thu hồi."),
-    h("div", { class: "ttl-policy-list", role: "radiogroup", "aria-label": "Xử lý tin hết hạn tự xoá của Zalo" }, keepBtn, delBtn),
+    h("p", { class: "inote" }, "Lưu riêng theo tài khoản trên máy chủ. Chỉ áp dụng cho tin hết hạn tự xoá của máy chủ; không ảnh hưởng tự xoá riêng của Ralo, tin chưa hết hạn hay tin đã thu hồi."),
+    h("div", { class: "ttl-policy-list", role: "radiogroup", "aria-label": "Xử lý tin hết hạn tự xoá (máy chủ)" }, keepBtn, delBtn),
     noteEl);
   loadZaloTtlExpiredPolicy().catch(() => null);
   return wrap;
@@ -22992,7 +23004,7 @@ function renderBackupSection() {
         const code=input("text",""),state=input("text","");
         const files=h("select",{});
         const row=(label,el)=>h("label",{class:"field-row"},h("span",{},label),el);
-        put(driveBox,h("h4",{},"Google Drive"),h("p",{},"Kho chung theo tài khoản Zalo: tự kéo và gộp lịch sử giữa các máy Ralo. App Zalo chính thức trên điện thoại/PC KHÔNG đọc được kho này; WebUI Ralo trên điện thoại dùng được. Máy mới dùng cùng Google account, Client ID/secret và mật khẩu mã hoá. Bật Drive sẽ ngừng lịch lưu bản local."),row("Bật đồng bộ",enabled),row("Chu kỳ (phút)",interval),row("Giữ số chuỗi (đầy đủ + tăng dần)",keep),row("Bộ đệm media (MiB)",cache),row("Client ID",client),row("Client secret",secret),row("Redirect URI (đăng ký với Google)",redirect),row("Mật khẩu mã hoá mới (để trống giữ nguyên)",password),row("Xoá media local sau upload",evict),
+        put(driveBox,h("h4",{},"Google Drive"),h("p",{},"Kho chung theo tài khoản: tự kéo và gộp lịch sử giữa các máy Ralo. Ứng dụng gốc trên điện thoại/PC KHÔNG đọc được kho này; WebUI Ralo trên điện thoại dùng được. Máy mới dùng cùng Google account, Client ID/secret và mật khẩu mã hoá. Bật Drive sẽ ngừng lịch lưu bản local."),row("Bật đồng bộ",enabled),row("Chu kỳ (phút)",interval),row("Giữ số chuỗi (đầy đủ + tăng dần)",keep),row("Bộ đệm media (MiB)",cache),row("Client ID",client),row("Client secret",secret),row("Redirect URI (đăng ký với Google)",redirect),row("Mật khẩu mã hoá mới (để trống giữ nguyên)",password),row("Xoá media local sau upload",evict),
           act("Lưu Drive",save),act("Cấp quyền Google",async()=>{await save();const x=await driveApi("/authorize",{});const link=h("a",{href:x.url,target:"_blank",rel:"noopener noreferrer"},"Mở Google để cấp quyền");status.replaceChildren(link);}),
           h("p",{},"Sau cấp quyền, lấy code và state từ URL chuyển hướng rồi nhập bên dưới."),row("Code",code),row("State",state),act("Kết nối",async()=>{await driveApi("/exchange",{code:code.value,state:state.value});code.value="";state.value="";await driveLoad();}),
           act("Đồng bộ ngay",async()=>{status.textContent="Đang đẩy và kéo lịch sử…";const timer=setInterval(async()=>{try{const p=await driveApi("");status.textContent="Đã kéo "+p.pull_done+"/"+p.pull_total;}catch{}},2000);try{await driveApi("/sync",{});}finally{clearInterval(timer);}await driveLoad();}),act("Sao lưu đầy đủ",async()=>{await driveApi("/sync",{full:true});await driveLoad();}),
@@ -23089,7 +23101,7 @@ async function setCalls() {
       h("div", { class: "field" }, h("label", { for: "dev-mic-format" }, "Định dạng"), fmt),
       chk("dev-auto-mic", "Tự phát mic khi cuộc gọi được nghe máy", d.auto_mic)),
     section("set-audio", "Độ to phần mềm và chống vọng",
-      h("p", { class: "inote" }, "Cài đặt mặc định cho mọi cuộc gọi, đặt độc lập với cài đặt của loa R1. Quy tắc/automation và nút −/+ trong cuộc gọi ghi đè khi cần. Home Assistant đổi được cùng các giá trị này (dịch vụ zalo_call.set_app_settings, mục devices) nên hai bên luôn khớp."),
+      h("p", { class: "inote" }, "Cài đặt mặc định cho mọi cuộc gọi, đặt độc lập với cài đặt của loa R1. Quy tắc/automation và nút −/+ trong cuộc gọi ghi đè khi cần. Home Assistant đổi được cùng các giá trị này (dịch vụ cài đặt ứng dụng, mục devices) nên hai bên luôn khớp."),
       gainField("dev-mic-gain", "Độ to mic gửi sang bên kia", d.mic_gain || 0),
       gainField("dev-speaker-gain", "Độ to tiếng bên kia ra loa", d.speaker_gain || 0),
       h("div", { class: "grid4" }, num("dev-echo-min", "Vọng trễ từ (ms)", d.echo_delay_min_ms == null ? "" : d.echo_delay_min_ms, 0, 3000, 10), num("dev-echo-max", "đến (ms)", d.echo_delay_max_ms == null ? "" : d.echo_delay_max_ms, 0, 3000, 10),
@@ -23423,8 +23435,8 @@ async function setWebhook() {
 async function setProxy() {
   const px = await api("/api/proxy"), pUrl = h("input", { type: "text", id: "px-url", placeholder: "http://user:mật-khẩu@địa-chỉ:cổng", autocomplete: "off" }), pName = h("input", { type: "text", id: "px-name", placeholder: "Tên gợi nhớ (không bắt buộc)" });
   const pAct = async (body, okMsg) => { const r = await api("/api/proxy", "POST", body); if (r.error) return toast(r.error, 5000); if (okMsg) toast(okMsg); renderSettings("set-proxy"); };
-  return section("set-proxy", "Proxy ra Zalo",
-    h("p", { style: "color:var(--muted);margin:0 0 .75rem;font-size:.85rem" }, "Chỉ áp cho kết nối HTTPS tới Zalo (nhắn tin, danh bạ, báo hiệu gọi). Tiếng cuộc gọi (UDP) không đi qua proxy HTTP. Đổi proxy là đổi địa chỉ IP ra ngoài, Zalo có thể yêu cầu xác nhận lại."),
+  return section("set-proxy", "Proxy kết nối máy chủ",
+    h("p", { style: "color:var(--muted);margin:0 0 .75rem;font-size:.85rem" }, "Chỉ áp cho kết nối HTTPS tới máy chủ (nhắn tin, danh bạ, báo hiệu gọi). Tiếng cuộc gọi (UDP) không đi qua proxy HTTP. Đổi proxy là đổi địa chỉ IP ra ngoài, máy chủ có thể yêu cầu xác nhận lại."),
     !px.items || !px.items.length ? h("p", { style: "margin:0 0 .75rem" }, "Chưa có proxy nào. Đang đi thẳng ra Internet.") :
       h("div", {}, px.items.map((p) => h("div", { class: "prow" }, h("div", { class: "pmain" }, h("div", { style: "font-weight:500" }, p.name || p.display, p.id === px.active ? h("span", { class: "pill ok", style: "margin-left:.5rem" }, "đang dùng") : null), h("div", { class: "mono", style: "color:var(--muted)" }, p.display + (p.has_auth ? " · có tài khoản" : ""))),
         h("button", { class: "btn sm", type: "button", onclick: async () => { const r = await api("/api/proxy", "POST", { action: "test", id: p.id }); toast(r.ok ? "Proxy thông: HTTP " + r.status + " · " + r.ms + " ms" : "Proxy lỗi: " + (r.error || "không rõ"), 5000); } }, "Thử"),
@@ -23437,9 +23449,9 @@ async function setProxy() {
 async function setDiag() {
   const pre = h("pre", { class: "mono", style: "max-height:55vh;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:.75rem;padding:.75rem;border:1px solid var(--line, #ddd);border-radius:.5rem;margin:.75rem 0" }, "Đang thu thập…");
   let text = "";
-  const load = async () => { pre.textContent = "Đang thu thập… (kiểm tra mạng tới Zalo, tối đa vài giây)"; const r = await api("/api/diagnostics"); text = r.text || ""; pre.textContent = text || (r.error ? "Lỗi: " + errText(r.error) : "Trống"); };
+  const load = async () => { pre.textContent = "Đang thu thập… (kiểm tra mạng tới máy chủ, tối đa vài giây)"; const r = await api("/api/diagnostics"); text = r.text || ""; pre.textContent = text || (r.error ? "Lỗi: " + errText(r.error) : "Trống"); };
   const copy = async () => { try { await navigator.clipboard.writeText(text); toast("Đã sao chép"); } catch (e) { const range = document.createRange(); range.selectNodeContents(pre); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); toast("Đã chọn sẵn toàn bộ chữ: bấm Cmd+C để sao chép", 5000); } };
-  const save = () => { const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" })); const a = h("a", { href: url, download: "zalo-call-chan-doan.txt" }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); };
+  const save = () => { const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" })); const a = h("a", { href: url, download: "ralo-chan-doan.txt" }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); };
   load();
   return section("set-diag", "Chẩn đoán",
     h("p", { style: "color:var(--muted);margin:0 0 .5rem;font-size:.85rem" }, "Bấm «Sao chép» rồi dán cho người hỗ trợ. Mật khẩu, token, cookie đã được che; tên và nội dung tin nhắn không có trong báo cáo."),
@@ -23471,7 +23483,7 @@ function isTypingElement(el) {
 function isQuickSwitcherBlocked() {
   const qr = $("qr");
   if (qr && !qr.hidden) return true;
-  if ($("privacy-lock")) return true;
+  if ($("privacy-lock") || $("personal-qr")?._close) return true;
   return false;
 }
 function quickSwitcherItems(rawQuery) {
@@ -23670,6 +23682,12 @@ function toggleQuickSwitcher() {
   return openQuickSwitcher();
 }
 function handleGlobalEscape(e) {
+  const personalQr = $("personal-qr");
+  if (personalQr?._close) {
+    if (e && e.preventDefault) e.preventDefault();
+    personalQr._close();
+    return true;
+  }
   const editPinDlg = $("edit-pin-dlg");
   if (editPinDlg) { if (e && e.preventDefault) e.preventDefault(); if (editPinDlg._close) editPinDlg._close(); else editPinDlg.remove(); return true; }
   const convCtx = $("conv-ctx-dlg") || ((typeof document !== "undefined" && document.querySelector) ? document.querySelector(".conv-ctx-dlg") : null);
@@ -24177,7 +24195,7 @@ function connectSse() {
           const d = e && e.data ? JSON.parse(e.data) : null;
           if (d && d.web_only && d.call_id && S.ringId !== String(d.call_id)) {
             S.ringId = String(d.call_id);
-            toast("Cuộc gọi đến" + (d.peer ? " từ " + d.peer : "") + " — nhận trên điện thoại/Zalo PC", 8000);
+            toast("Cuộc gọi đến" + (d.peer ? " từ " + d.peer : "") + " — nhận trên điện thoại/bản PC", 8000);
           }
         } catch (x) { /* bỏ sự kiện hỏng */ }
         loadCalls();
@@ -24379,6 +24397,7 @@ function connectSse() {
           const expectedAcct = sseAccountUid();
           const evAcct = d && d.account != null ? String(d.account).trim() : "";
           if (evAcct && expectedAcct && evAcct !== expectedAcct) return;
+          if (S.tab !== "timeline" && $("dot-timeline")) $("dot-timeline").hidden = false;
           if (typeof window !== "undefined" && window.RaloTimeline && typeof window.RaloTimeline.onSseNotification === "function") {
             window.RaloTimeline.onSseNotification(d);
           }
@@ -24675,7 +24694,7 @@ function openQrMobileLogin() {
     const useBtn = h("button", { class: "btn primary", type: "button" }, "Dùng phiên Điện thoại đã đăng nhập");
     const pwBtn = h("button", { class: "btn", type: "button" }, "Đăng nhập bằng mật khẩu");
     useBtn.addEventListener("click", async () => {
-      if (!(await uiConfirm("Chuyển tài khoản sang chế độ Điện thoại và dùng phiên đã lưu (UID " + st.uid + "). Zalo trên điện thoại thật có thể bị đăng xuất. Tiếp tục?"))) return;
+      if (!(await uiConfirm("Chuyển tài khoản sang chế độ Điện thoại và dùng phiên đã lưu (UID " + st.uid + "). Ứng dụng trên điện thoại thật có thể bị đăng xuất. Tiếp tục?"))) return;
       useBtn.disabled = true;
       const r = await api("/api/account/" + encodeURIComponent(acctUid) + "/mode", "POST", { mode: "mobile", risk_ack: true }).catch((e) => ({ error: (e && e.message) || "loi_mang" }));
       if (!r || r.error) { useBtn.disabled = false; toast("Không chuyển được: " + errText((r && r.error) || "loi_mang")); return; }
@@ -24858,6 +24877,8 @@ async function boot() {
     if (typeof showPane === "function" && $("pane-empty") && $("pane-chat")) showPane("pane-empty");
     if (typeof syncInfo === "function" && $("app") && $("btn-info")) syncInfo();
     if (hadCur && typeof pushNavState === "function") pushNavState({ raloNav: true, view: "list" }, { replace: true });
+    if ($("dot-timeline")) $("dot-timeline").hidden = true;
+    $("personal-qr")?.remove?.();
     S.zaloTtlByThread = {}; S.raloKeepByThread = {}; S.zaloTtlExpiredPolicy = "keep"; _zaloTtlPolicyBusy = 0; _zaloTtlPolicyLoadSeq++; closeZaloTtlPolicyDialogs(); S.composerRaloTtl = null; S.threadZaloTtlMs = 0; S.hiddenPinHash = ""; S.pinSearchVerified = ""; S.hiddenThreads = new Set(); S.hiddenUnlocked = new Set(); hiddenAt = 0; hiddenInflight = null; hiddenInflightUid = ""; hiddenLoadedUid = null; hiddenLoadSeq++; convLoadSeq++; S.mobileAccountUid = ""; S.capabilities = null; S.capabilitiesUid = ""; S.capabilitiesMode = ""; if (uid || typeof st.login === "boolean") { S.conv = {}; S.convReady = false; if (S.removedThreads && typeof S.removedThreads.clear === "function") S.removedThreads.clear(); S.friends = []; S.groups = []; S.contactsErr = ""; S.contactsMeta = null; S.contactsLoading = false; S.contactsLoaded = false; contactsLoadSeq++; contactsInflight = null; } S.people.clear(); S.profileUntil.clear(); profilePending.clear(); S.me = { id: uid, name: "Tôi", avatar: "" }; S.feed = null; S.feedErr = ""; S.feedErrCode = ""; S.feedLoading = false; S.feedFilter = "all"; S.feedBlocked = new Set(); S.notif = { items: [], counts: null, unread: 0, filter: "all", loading: false, loaded: false, err: "", errCode: "" }; notifLoadSeq++; if (typeof window !== "undefined" && window.RaloTimeline && typeof window.RaloTimeline.reset === "function") window.RaloTimeline.reset(); S.quickMsgs = null; S.quickMsgsUid = ""; S.quickMsgsErr = ""; _qmPending = null; wpLoadSeq++; S.wp = { chats: {}, default: null }; S.send2meId = ""; S.unpinnedLocal = new Set(); S.pins = new Set(); pinsAt = 0; S.mutes = new Map(); mutesAt = 0; mutesInflight = null; S.phoneLookup = emptyPhoneLookup(); S.publicDomain = ""; if (window.Wallpaper && $("msgs") && $("msgs").parentNode) applyWallpaper(); if (uid || typeof st.login === "boolean") { if ($("list") && typeof $("list").replaceChildren === "function") $("list").replaceChildren(); if (typeof renderBadges === "function" && $("dot-chats")) renderBadges(); if (S.tab === "chats" && typeof renderList === "function" && $("list") && $("list-foot") && $("btn-reload") && $("q") && $("q").parentElement && $("q").parentElement.parentElement) renderList(); }; _raloKeepAcctGen++;
   }
   if (!S.me || S.me.id !== uid) S.me = { id: uid, name: "Tôi", avatar: "" };
@@ -25117,12 +25138,49 @@ $("q").addEventListener("input", (e) => {
   else if (S.tab === "contacts") { syncPhoneLookupForQuery(S.q); renderList(); renderContactsPage(); }
   else renderList();
 });
-$("btn-reload").addEventListener("click", async () => { toast("Đang tải lại…"); await Promise.all([loadContacts(true), loadConversations()]); });
+async function reloadChatList() {
+  toast("Đang tải lại…");
+  await Promise.all([loadContacts(true), loadConversations()]);
+}
+async function showPersonalQr() {
+  if ($("personal-qr")) return;
+  const account = S.uid;
+  const userId = String((inMobileMode() && S.status.sessions?.phone?.uid) || account || "");
+  if (!userId) return toast("Cần đăng nhập để xem mã QR.");
+  const title = "Mã QR của tôi";
+  const notice = h("p", { role: "status" }, "Đang tải mã QR…");
+  const close = () => { dlg.remove(); $("btn-list-qr")?.focus(); };
+  const closeBtn = h("button", { class: "btn", type: "button", onclick: close }, "Đóng");
+  const dlg = h("div", {
+    class: "fwd-dlg", id: "personal-qr", role: "dialog", "aria-modal": "true", "aria-label": title,
+    onclick: (e) => { if (e.target === dlg) close(); },
+    onkeydown: (e) => { if (e.key === "Tab") e.preventDefault(); },
+  }, h("div", { class: "fwd-box" }, h("h2", {}, title), notice, closeBtn));
+  dlg._close = close;
+  document.body.append(dlg);
+  closeBtn.focus();
+  try {
+    const data = await svcRead("get_q_r", { userId });
+    if (!dlg.isConnected || S.uid !== account) return;
+    const src = safeQrImageSrc(data && (data[userId] || data[account] || data.qrImgLink));
+    if (!src) throw new Error("Máy chủ chưa trả ảnh mã QR.");
+    notice.replaceChildren(h("img", {
+      src, alt: title, referrerpolicy: "no-referrer",
+      onerror: () => { notice.textContent = "Không tải được ảnh mã QR."; },
+    }));
+  } catch (e) {
+    notice.textContent = "Không tải được mã QR: " + errText(e.message);
+  }
+}
+$("btn-reload").addEventListener("click", reloadChatList);
+if ($("btn-list-qr")) $("btn-list-qr").addEventListener("click", showPersonalQr);
 if ($("btn-list-plus")) {
   $("btn-list-plus").dataset.pop = "1";
   $("btn-list-plus").addEventListener("click", () => {
+    const anchor = $("btn-list-plus");
+    const phoneChats = root.dataset.bp === "phone" && S.tab === "chats";
     const cloudRow = typeof findCloudRow === "function" ? findCloudRow() : null;
-    popup($("btn-list-plus"), [
+    popup(anchor, [
       { label: "Thêm bạn", icon: "userplus", run: () => { setTab("contacts"); S.cmenu = "friends"; renderContactsPage(); } },
       { label: "Tạo nhóm", icon: "users", run: async () => {
         const name = await uiPrompt("Tên nhóm mới:", "");
@@ -25136,8 +25194,14 @@ if ($("btn-list-plus")) {
         }
       } },
       { label: "Cloud của tôi", icon: "cloud_folder", run: () => { if (cloudRow) openThread(convRow(cloudRow)); else setTab("cloud"); } },
-      { label: "Quét mã QR", icon: "search", run: () => apkUnsupported("Quét mã QR bằng camera") },
-      { label: "Lịch Zalo", icon: "calendar", run: () => apkUnsupported("Lịch Zalo") },
+      ...(phoneChats ? [
+        { label: "Tải lại danh sách", icon: "refresh", run: reloadChatList },
+        { label: "Lọc hội thoại · " + CHAT_FILTERS.find(([id]) => id === activeChatFilter())[1], icon: "list", run: () =>
+          popup(anchor, CHAT_FILTERS.map(([id, label, icon]) => ({
+            label, icon: activeChatFilter() === id ? "check" : icon, run: () => setChatFilter(id),
+          }))) },
+      ] : [{ label: "Quét mã QR", icon: "search", run: () => apkUnsupported("Quét mã QR bằng camera") }]),
+      { label: "Lịch", icon: "calendar", run: () => apkUnsupported("Lịch") },
       "-",
       { label: "Trợ lý AI & Tự trả lời", icon: "sparkles", run: () => { S.aiSubTab = "autoreply"; openSettings("ai"); } },
       { label: "Tài khoản & Thiết bị", icon: "cog", run: () => openSettings("accounts") },

@@ -393,7 +393,7 @@ test("1. My Documents ghim đầu danh sách kể cả khi count === 0, có .av-
   // displayName fallback không trả về 'Bạn' hay 'Người lạ'
   hooks.S.friends = [];
   assert.equal(hooks.displayName({ id: "900000001", type: "user", stranger: true }), "My Documents");
-  assert.equal(hooks.displayName({ id: "b1", type: "user", is_bot: true, stranger: true }), "Zalo Bot");
+  assert.equal(hooks.displayName({ id: "b1", type: "user", is_bot: true, stranger: true }), "Bot");
   assert.equal(hooks.displayName({ id: "o1", type: "user", is_oa: true, stranger: true }), "Official Account");
 
   // CSS có đầy đủ các lớp đặc biệt và quy tắc tương phản/bố cục chuẩn
@@ -551,7 +551,7 @@ test("3. Mở My Documents hoặc Bot/OA ẩn nút gọi, đặt #chat-sub chu�
   hooks.openThread(botRow);
   assert.equal(byId.get("btn-call").hidden, true, "Zalo Bot ẩn #btn-call");
   assert.equal(byId.get("btn-video").hidden, true, "Zalo Bot ẩn #btn-video");
-  assert.ok(byId.get("chat-sub").textContent.includes("Zalo Bot · Đã xác thực"));
+  assert.ok(byId.get("chat-sub").textContent.includes("Bot · Đã xác thực"));
 
   // Mở OA và kiểm tra toggle chặn gọi block_o_a (chọn theo nhãn .irow)
   const oaRow = hooks.S.friends[2];
@@ -854,7 +854,7 @@ test("10. refreshPeople cập nhật #chat-sub & ẩn nút gọi khi metadata Bo
 
   assert.equal(byId.get("btn-call").hidden, true, "refreshPeople ẩn #btn-call cho Bot");
   assert.equal(byId.get("btn-video").hidden, true, "refreshPeople ẩn #btn-video cho Bot");
-  assert.ok(byId.get("chat-sub").textContent.includes("Zalo Bot · Đã xác thực"), "refreshPeople cập nhật #chat-sub");
+  assert.ok(byId.get("chat-sub").textContent.includes("Bot · Đã xác thực"), "refreshPeople cập nhật #chat-sub");
   assert.equal(hooks.S.cur.description, "Mô tả muộn", "refreshPeople gộp metadata từ cả S.friends và S.conv");
 
   const reqBeforeCall = requests.length;

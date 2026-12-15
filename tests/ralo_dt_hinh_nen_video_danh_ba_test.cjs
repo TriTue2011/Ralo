@@ -492,7 +492,7 @@ test("Bug 1.2: bộ hình nền có sẵn Zalo (1565/0) hiển thị lưới, l�
 
   const dlg = bodyEl.querySelector("#wp-dlg");
   assert.ok(dlg);
-  assert.ok(dlg.textContent.includes("Hình nền có sẵn Zalo (1)"));
+  assert.ok(dlg.textContent.includes("Hình nền có sẵn (1)"));
   assert.ok(dlg.querySelector(".wp-presets.wp-zalo-grid"));
   assert.equal(dlg.querySelectorAll(".wp-pr.zalo").length, 1);
 
@@ -506,7 +506,7 @@ test("Bug 1.2: bộ hình nền có sẵn Zalo (1565/0) hiển thị lưới, l�
 
   const zaloTiles = dlg.querySelectorAll(".wp-pr.zalo");
   assert.equal(zaloTiles.length, 2, "làm mới cập nhật đủ 2 mẫu Zalo");
-  assert.ok(dlg.textContent.includes("Hình nền có sẵn Zalo (2)"));
+  assert.ok(dlg.textContent.includes("Hình nền có sẵn (2)"));
 
   zaloTiles[0].click();
   dlg.querySelector("#wp-save").click();

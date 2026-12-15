@@ -378,10 +378,10 @@ describe("2.1 Regressions & errors.js", () => {
     vm.runInContext(errorsJs, ctx);
     const tr = ctx.window.RaloErrors.text;
 
-    assert.equal(tr("session_rejected"), "Phiên PC/Web bị Zalo từ chối. Hãy đăng nhập lại.");
+    assert.equal(tr("session_rejected"), "Phiên PC/Web bị máy chủ từ chối. Hãy đăng nhập lại.");
     assert.equal(tr("remote_revoked"), "Phiên PC/Web đã bị thu hồi hoặc đăng nhập ở nơi khác. Hãy đăng nhập lại.");
     assert.equal(tr("ma_loi_chua_biet"), "Chưa thực hiện được thao tác. Vui lòng thử lại.");
-    assert.equal(tr("Lỗi: session_rejected"), "Lỗi: Phiên PC/Web bị Zalo từ chối. Hãy đăng nhập lại.");
+    assert.equal(tr("Lỗi: session_rejected"), "Lỗi: Phiên PC/Web bị máy chủ từ chối. Hãy đăng nhập lại.");
 
     const detailed1 = "Zalo từ chối thời lượng tự xoá: error_code=114";
     assert.equal(tr(detailed1), detailed1);
@@ -394,7 +394,7 @@ describe("2.1 Regressions & errors.js", () => {
 
 describe("2.2 Req 1: Composer TTL popover & strict api() whitelist", () => {
   it("index.html and app.css contain composer TTL popover, auto-delete modal, and session badge styles", () => {
-    for (const id of ["btn-ttl", "ttl-chip", "btn-auto-delete", "ttl-pop", "ttl-close", "tu-xoa-sau", "ttl-apply", "session-badges", "session-badge-pc", "session-badge-phone"]) {
+    for (const id of ["btn-ttl", "ttl-chip", "btn-auto-delete", "ttl-pop", "ttl-close", "tu-xoa-sau", "ttl-apply", "session-badges", "session-badge-pc"]) {
       assert.ok(indexHtml.includes(`id="${id}"`), `index.html missing #${id}`);
     }
     for (const preset of ["", "10s", "1m", "5m", "1h", "1d", "7d"]) {
@@ -1681,7 +1681,7 @@ describe("2.4b Unified Delete/Schedule Modal & Live Countdown Badges", () => {
     const badgeTtl = rowOfMsg("m2").querySelector(".msg-ttl");
     assert.ok(badgeTtl);
     assert.equal(badgeTtl.tagName, "SPAN");
-    assert.equal(badgeTtl.title, "Zalo tự huỷ");
+    assert.equal(badgeTtl.title, "Máy chủ tự huỷ");
     assert.equal(badgeTtl.querySelector(".msg-ttl-t").textContent, "08:20");
 
     const badgeRule = rowOfMsg("m3").querySelector(".msg-ttl");
@@ -1938,7 +1938,7 @@ describe("2.5 Req 5: PC is PC, Phone is Phone", () => {
     assert.match(hook.sessionEndText({ client: "pc", ws: { kicked: true, last_close: { code: 3003 } } }), /3003 KICKOUT_BY_WORKER/);
     assert.match(
       hook.sessionEndText({ client: "pc", health: { last_transport_end: { detail: "3003 KICKOUT" } }, sessions: { phone: { logged_in: true } } }),
-      /Phiên PC bị Zalo đăng xuất vì tài khoản vừa đăng nhập kiểu Điện thoại/
+      /Phiên PC bị máy chủ đăng xuất vì tài khoản vừa đăng nhập kiểu Điện thoại/
     );
     assert.equal(hook.sessionEndText({ sessions: { phone: { last_error: "expired" } } }), "");
 
@@ -1974,7 +1974,7 @@ describe("2.5 Req 5: PC is PC, Phone is Phone", () => {
         last_session_end: { t: 200, detail: "session_rejected" },
         last_transport_end: { t: 100, detail: "3003 KICKOUT" },
       },
-    }), /^Phiên Web đã hết hạn hoặc bị Zalo từ chối/);
+    }), /^Phiên Web đã hết hạn hoặc bị máy chủ từ chối/);
     assert.equal(hook.sessionEndText({
       login: false,
       client: "pc",
@@ -2007,10 +2007,6 @@ describe("2.5 Req 5: PC is PC, Phone is Phone", () => {
     hook.renderSessionBadges(st);
     assert.equal(getEl("session-badge-pc").textContent, "PC: Đang nối");
     assert.equal(getEl("session-badge-pc").className, "sbadge ok");
-    assert.equal(getEl("session-badge-phone").textContent, "Điện thoại: Hết hạn");
-    assert.equal(getEl("session-badge-phone").className, "sbadge bad");
-    assert.equal(getEl("session-badge-phone").title, "Phiên Điện thoại bị Zalo từ chối. Hãy đăng nhập lại kiểu Điện thoại.");
-    assert.equal(getEl("session-badge-phone").title.includes("Phiên PC/Web"), false);
 
     // accountMobileStatusPill prioritizes expired and pending_otp over logged_in
     const mobExpPill = hook.accountMobileStatusPill({ mode: "mobile", mobile: { logged_in: true, expired_code: 2048 } });
@@ -2021,7 +2017,7 @@ describe("2.5 Req 5: PC is PC, Phone is Phone", () => {
     assert.equal(mobOtpPill.className, "pill warn");
 
     // phoneErrText never leaks Phiên PC/Web for session_rejected / remote_revoked / expired_reason
-    assert.equal(hook.phoneErrText({ last_error: "session_rejected" }), "Phiên Điện thoại bị Zalo từ chối. Hãy đăng nhập lại kiểu Điện thoại.");
+    assert.equal(hook.phoneErrText({ last_error: "session_rejected" }), "Phiên Điện thoại bị máy chủ từ chối. Hãy đăng nhập lại kiểu Điện thoại.");
     assert.equal(hook.phoneErrText({ last_error: "remote_revoked" }), "Phiên Điện thoại đã bị thu hồi hoặc đăng xuất. Hãy đăng nhập lại kiểu Điện thoại.");
     assert.equal(hook.phoneErrText({ expired_reason: "Phiên mobile hết hạn lúc 10:00", last_error: "session_rejected" }), "Phiên mobile hết hạn lúc 10:00");
 
@@ -2030,8 +2026,8 @@ describe("2.5 Req 5: PC is PC, Phone is Phone", () => {
     assert.ok(accTxt.includes("Phiên PC/Web"));
     assert.ok(accTxt.includes("Phiên Điện thoại"));
     assert.ok(accTxt.includes("Hết hạn"));
-    assert.ok(accTxt.includes("Phiên Điện thoại bị Zalo từ chối"));
-    assert.equal(accTxt.includes("Phiên PC/Web bị Zalo từ chối"), false);
+    assert.ok(accTxt.includes("Phiên Điện thoại bị máy chủ từ chối"));
+    assert.equal(accTxt.includes("Phiên PC/Web bị máy chủ từ chối"), false);
 
     // Logged-out PC/Web in setAccount does NOT duplicate "Chưa đăng nhập" text next to pill and renders endNote as notice bad
     const loggedOutEnv = loadApp({
@@ -2075,7 +2071,7 @@ describe("2.5 Req 5: PC is PC, Phone is Phone", () => {
       client: "pc",
       sessions: { pc_web: { logged_in: false, client: "pc", last_error: "session_rejected" } },
     });
-    assert.equal(getEl("session-badge-pc").title, "Phiên PC/Web bị Zalo từ chối. Hãy đăng nhập lại.");
+    assert.equal(getEl("session-badge-pc").title, "Phiên PC/Web bị máy chủ từ chối. Hãy đăng nhập lại.");
   });
 
   it("30s poll keeps SSE running when PC/Web logs out while Phone session remains logged in, and stops when Phone is expired", async () => {

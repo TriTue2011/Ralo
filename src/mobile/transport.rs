@@ -235,7 +235,7 @@ impl MobileSocket {
             1,
         );
 
-        let mut last_err = MobileError::Transport("Không thể kết nối máy chủ socket Zalo".into());
+        let mut last_err = MobileError::Transport("Không thể kết nối máy chủ socket".into());
         // Lỗi của endpoint đã nối được TCP nói thật về phiên/giao thức; lỗi không nối được
         // (vd IPv6 «Network is unreachable» trên máy không có IPv6) không được đè lên nó.
         let mut reached_server = false;

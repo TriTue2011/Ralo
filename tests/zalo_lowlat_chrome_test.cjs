@@ -1028,7 +1028,7 @@ test("ZALO-ACCOUNTS: mục «Tài khoản Zalo»: danh sách + Đang dùng, chuy
   const ps = app.indexOf("// ---- Nhiều tài khoản Zalo"), pe = app.indexOf("async function setAccount() {");
   assert.ok(hs > 0 && ps > 0 && pe > ps, "không trích được mã nhiều tài khoản");
   assert.match(app, /accounts: setAccounts, account: setAccount/, "mục được nối vào màn cài đặt");
-  assert.match(app, /\["accounts", "Tài khoản Zalo \(nhiều tài khoản\)"/, "mục có trong menu cài đặt");
+  assert.match(app, /\["accounts", "Tài khoản \(nhiều tài khoản\)"/, "mục có trong menu cài đặt");
   await evaluate(`
     window.calls = []; window.answer = true; window.reloaded = 0; window.qr = { state: "waiting", qr_image: "data:image/png;base64,AAAA", countdown: 80 };
     window.accts = [{ uid: "111", phonenum: "0900000001", login: true, label: "Nhà", default: true }, { uid: "222", phonenum: "0900000002", login: false, label: "", default: false }];

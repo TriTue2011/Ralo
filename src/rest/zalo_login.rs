@@ -53,11 +53,11 @@ fn notice_for_end_reason(
         health::REASON_REMOTE_REVOKED if is_3003 => {
             if phone_logged_in {
                 format!(
-                    "{label} bị Zalo đăng xuất ({reason}) vì tài khoản vừa đăng nhập kiểu Điện thoại (cùng lúc chỉ giữ được một)."
+                    "{label} bị máy chủ đăng xuất ({reason}) vì tài khoản vừa đăng nhập kiểu Điện thoại (cùng lúc chỉ giữ được một)."
                 )
             } else {
                 format!(
-                    "{label} bị Zalo đăng xuất (3003 KICKOUT_BY_WORKER, {reason}) vì tài khoản vừa đăng nhập kiểu Điện thoại hoặc ở nơi khác (cùng lúc chỉ giữ được một)."
+                    "{label} bị máy chủ đăng xuất (3003 KICKOUT_BY_WORKER, {reason}) vì tài khoản vừa đăng nhập kiểu Điện thoại hoặc ở nơi khác (cùng lúc chỉ giữ được một)."
                 )
             }
         }
@@ -68,7 +68,7 @@ fn notice_for_end_reason(
         }
         health::REASON_SESSION_REJECTED => {
             format!(
-                "{label} đã hết hạn hoặc bị Zalo từ chối ({reason}). Hãy quét mã QR để đăng nhập lại."
+                "{label} đã hết hạn hoặc bị máy chủ từ chối ({reason}). Hãy quét mã QR để đăng nhập lại."
             )
         }
         _ => String::new(),
@@ -849,7 +849,7 @@ impl AccountRuntime {
                     .expired_reason
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| {
-                        "Phiên Điện thoại đã hết hạn hoặc bị Zalo từ chối. Hãy đăng nhập lại kiểu Điện thoại."
+                        "Phiên Điện thoại đã hết hạn hoặc bị máy chủ từ chối. Hãy đăng nhập lại kiểu Điện thoại."
                             .to_owned()
                     });
             }

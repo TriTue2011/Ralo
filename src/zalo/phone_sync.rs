@@ -1328,7 +1328,7 @@ fn parse_sync_control_item_detailed(
                 10 => Some(MobileSyncControlEvent::SyncV2Error {
                     sync_id: sid,
                     err: 1107,
-                    message: "Zalo trên điện thoại đã đăng xuất".to_owned(),
+                    message: "Ứng dụng trên điện thoại đã đăng xuất".to_owned(),
                     is_last: true,
                 }),
                 _ => None,
@@ -7686,7 +7686,7 @@ impl PhoneSync {
             st.auto_qr_pending = false;
             if server_only && !has_queued {
                 st.stage = "draining_queues";
-                st.detail = "Đang đồng bộ tin nhắn từ máy chủ Zalo…".to_owned();
+                st.detail = "Đang đồng bộ tin nhắn từ máy chủ…".to_owned();
             } else {
                 st.stage = "requesting";
                 st.detail = "Đang chuẩn bị yêu cầu đồng bộ tới điện thoại…".to_owned();
@@ -8281,7 +8281,7 @@ impl PhoneSync {
             st.import_stage = "running";
             st.import_detail = "Đang nhập lịch sử vào khung chat…".to_owned();
             st.stage = "importing_local";
-            st.detail = "Đang nhập lịch sử từ tệp cục bộ & máy chủ Zalo…".to_owned();
+            st.detail = "Đang nhập lịch sử từ tệp cục bộ & máy chủ…".to_owned();
             st.progress = 10.0;
             st.enriched_messages = 0;
             st.last_error.clear();
@@ -9129,7 +9129,7 @@ impl PhoneSync {
         {
             let mut st = self.state.lock().unwrap();
             st.stage = "draining_queues";
-            st.detail = "Đang nhận hàng đợi tin nhắn từ máy chủ Zalo…".to_owned();
+            st.detail = "Đang nhận hàng đợi tin nhắn từ máy chủ…".to_owned();
             st.progress = st.progress.max(50.0);
             st.updated_at = auth::now();
         }
@@ -14066,7 +14066,7 @@ mod tests {
                                         {"idTo": "peer-1", "isGroup": 0, "lastMsgId": "u2", "ts": 1700000020000_i64, "type": 0},
                                         {"idTo": "peer-keep", "isGroup": 0, "lastMsgId": "k1", "ts": 1700000010000_i64, "type": 0},
                                         {"idTo": "peer-keep", "isGroup": 0, "lastMsgId": "sub-1", "ts": 1700000099000_i64, "type": 2, "sct": 1},
-                                        {"idTo": "7953696368991176113", "isGroup": 1, "lastMsgId": "0", "ts": 1700000090000_i64, "type": 0}
+                                        {"idTo": "7500000000000006113", "isGroup": 1, "lastMsgId": "0", "ts": 1700000090000_i64, "type": 0}
                                     ]
                                 },
                                 "msgs": [
@@ -14077,7 +14077,7 @@ mod tests {
                         })
                     } else if idx == 1 {
                         let obj = req_map.as_object().unwrap();
-                        assert!(obj.contains_key("7953696368991176113_1"), "keys={obj:?}");
+                        assert!(obj.contains_key("7500000000000006113_1"), "keys={obj:?}");
                         assert!(obj.contains_key("peer-keep_0"), "keys={obj:?}");
                         assert!(!obj.contains_key("peer-1_0"), "keys={obj:?}");
                         assert!(!obj.contains_key("peer-self-reply_0"), "keys={obj:?}");
@@ -14086,7 +14086,7 @@ mod tests {
                             "data": {
                                 "statusMap": {
                                     "clearUnreads": [
-                                        {"idTo": "7953696368991176113", "isGroup": 1, "lastMsgId": "g2", "ts": 1700000040000_i64, "type": 0}
+                                        {"idTo": "7500000000000006113", "isGroup": 1, "lastMsgId": "g2", "ts": 1700000040000_i64, "type": 0}
                                     ]
                                 }
                             }
@@ -14119,8 +14119,8 @@ mod tests {
                     {"msgId": "k2", "uidFrom": "peer-keep", "idTo": "1000", "content": "k2", "ts": 1700000050000_i64}
                 ],
                 "groupMsgs": [
-                    {"msgId": "g1", "uidFrom": "9991", "idTo": "7953696368991176113", "content": "g1", "ts": 1700000030000_i64},
-                    {"msgId": "g2", "uidFrom": "9992", "idTo": "7953696368991176113", "content": "g2", "ts": 1700000040000_i64}
+                    {"msgId": "g1", "uidFrom": "9991", "idTo": "7500000000000006113", "content": "g1", "ts": 1700000030000_i64},
+                    {"msgId": "g2", "uidFrom": "9992", "idTo": "7500000000000006113", "content": "g2", "ts": 1700000040000_i64}
                 ]
             }))
             .await
@@ -14169,7 +14169,7 @@ mod tests {
         };
         assert_eq!(unread_of("peer-1"), 0);
         assert_eq!(unread_of("peer-self-reply"), 0);
-        assert_eq!(unread_of("7953696368991176113"), 0);
+        assert_eq!(unread_of("7500000000000006113"), 0);
         assert_eq!(unread_of("peer-keep"), 1);
 
         store

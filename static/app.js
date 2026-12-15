@@ -337,13 +337,13 @@ function endReasonText(detail) {
   if (m)
     return "Đã kết thúc (người dùng bấm Kết thúc; tín hiệu "
       + (m[1] === "cancel" ? "hủy" : "kết thúc")
-      + " chưa được máy chủ Zalo xác nhận: " + m[2] + ").";
+      + " chưa được máy chủ xác nhận: " + m[2] + ").";
   const m2 = detail.match(/^ring_timeout; zalo_(cancel|endcall): (.*)$/);
   if (m2)
     return "Đã hết thời gian đổ chuông (30 giây) — bên kia không "
       + "trả lời; tín hiệu "
       + (m2[1] === "cancel" ? "hủy" : "kết thúc")
-      + " chưa được máy chủ Zalo xác nhận: " + m2[2] + ".";
+      + " chưa được máy chủ xác nhận: " + m2[2] + ".";
   return detail;
 }
 function typePill(type) {
@@ -548,11 +548,11 @@ function syncNoteText(sync) {
              showRetry: true };
   }
   if (sync === "refresh_failed") {
-    return { text: "Tin nhắn đến chưa tự cập nhật — không lấy được kênh sync từ Zalo (lỗi làm mới phiên). Bấm “Thử kết nối lại”; nếu vẫn không được, đăng xuất rồi quét QR lại một lần.",
+    return { text: "Tin nhắn đến chưa tự cập nhật — không lấy được kênh sync từ máy chủ (lỗi làm mới phiên). Bấm “Thử kết nối lại”; nếu vẫn không được, đăng xuất rồi quét QR lại một lần.",
              showRetry: true };
   }
   if (sync === "kicked_out") {
-    return { text: "Kênh nhận tin (sync) của phiên PC/Web đã bị Zalo đá hoặc thu hồi từ xa (remote_revoked) — cần đăng nhập lại (quét QR) để nhận tin đến.",
+    return { text: "Kênh nhận tin (sync) của phiên PC/Web đã bị máy chủ đá hoặc thu hồi từ xa (remote_revoked) — cần đăng nhập lại (quét QR) để nhận tin đến.",
              showRetry: false };
   }
   if (sync === "auth_failed") {
@@ -650,13 +650,13 @@ function updateContactsMeta(data) {
   // rate_limited alone is stale history once the wait has passed —
   // only a live countdown (left > 0) keeps the warning up.
   if (left > 0) {
-    el.textContent = "Zalo đang giới hạn (429) — đang hiển thị danh bạ đã lưu lúc "
+    el.textContent = "Máy chủ đang giới hạn (429) — đang hiển thị danh bạ đã lưu lúc "
       + when + ", thử lại sau " + Math.max(left, d.retry_after_seconds || 0) + " giây.";
     el.className = "contacts-meta warn";
     return;
   }
   if (d.source === "cache-after-429") {
-    el.textContent = "Danh bạ đã lưu lúc " + when + " (Zalo vừa giới hạn, đã qua cơn).";
+    el.textContent = "Danh bạ đã lưu lúc " + when + " (máy chủ vừa giới hạn, đã qua cơn).";
     el.className = "contacts-meta";
     return;
   }
@@ -710,10 +710,10 @@ async function loadMain(force, background) {
   } catch (e) { /* giu desktopPlatform hien tai */ }
   $("who").textContent = st.login
     ? ((st.client === "mobile" || st.session_mode === "mobile")
-        ? ("Đã đăng nhập kiểu Điện thoại: " + (st.phonenum || st.uid || "tài khoản Zalo"))
+        ? ("Đã đăng nhập kiểu Điện thoại: " + (st.phonenum || st.uid || "tài khoản"))
         : (st.client === "pc" || st.client === "web")
-          ? ("Đã đăng nhập kiểu " + (st.client === "pc" ? "PC" : "Web") + ": " + (st.phonenum || "tài khoản Zalo"))
-          : ("Đã đăng nhập: " + (st.phonenum || "tài khoản Zalo")))
+          ? ("Đã đăng nhập kiểu " + (st.client === "pc" ? "PC" : "Web") + ": " + (st.phonenum || "tài khoản"))
+          : ("Đã đăng nhập: " + (st.phonenum || "tài khoản")))
     : "Chưa đăng nhập";
   // Chan khung chat phan anh dung trang thai sync that tu /api/status
   // (st.sync) — khong de text tinh "chua co" cu hien mai.
@@ -749,8 +749,8 @@ async function loadMain(force, background) {
         qrSt.textContent = serverNotice;
       } else if (is3003) {
         qrSt.textContent = phoneActive
-          ? `${label} bị Zalo đăng xuất vì tài khoản vừa đăng nhập kiểu Điện thoại (cùng lúc chỉ giữ được một).`
-          : `${label} bị Zalo đăng xuất (3003 KICKOUT_BY_WORKER) — có thể tài khoản vừa đăng nhập kiểu Điện thoại hoặc ở nơi khác (cùng lúc chỉ giữ được một).`;
+          ? `${label} bị máy chủ đăng xuất vì tài khoản vừa đăng nhập kiểu Điện thoại (cùng lúc chỉ giữ được một).`
+          : `${label} bị máy chủ đăng xuất (3003 KICKOUT_BY_WORKER) — có thể tài khoản vừa đăng nhập kiểu Điện thoại hoặc ở nơi khác (cùng lúc chỉ giữ được một).`;
       } else if (detail === "remote_revoked" || st.sync === "kicked_out" || ws.kicked) {
         qrSt.textContent = `${label} đã bị đá hoặc đăng nhập ở nơi khác (remote_revoked). App không tự đăng nhập lại; hãy bấm “Lấy mã QR” khi sẵn sàng.`;
       } else if (detail === "session_rejected" || st.sync === "auth_failed") {
@@ -815,7 +815,7 @@ async function loadMain(force, background) {
 const SVC_STATUS_LABEL = {
   supported: "Thao tác được",
   chat: "Thuộc khung chat",
-  zalobot: "Thuộc máy chủ zalobot",
+  zalobot: "Thuộc máy chủ bot",
   view: "Đã xem được",
   unsupported: "Chưa hỗ trợ",
 };
@@ -1140,7 +1140,7 @@ function svcSpecialForm(s, cat) {
         add(k, { bold: "In đậm", italic: "In nghiêng", underline: "Gạch chân", heading: "Tiêu đề" }[k], svcSelect(st.toggle || [], "(mặc định)")));
       add("auto_color", "Màu cho chế độ auto", svcSelect(st.auto_color || [], "(đỏ)"));
       add("emoji", "Emoji (chèn đầu tin)", svcSelect(Object.keys(ui.emoji || {}).map((k) => [k, (ui.emoji[k] || "") + " " + k]), "(không)"));
-      add("zalo_emoji", "Emoji Zalo (mã /-heart…)", svcSelect(ui.reactions || [], "(không)"));
+      add("zalo_emoji", "Emoji (mã /-heart…)", svcSelect(ui.reactions || [], "(không)"));
       add("auto_emoji", "Tự thêm emoji", svcSelect([["true", "Bật"], ["false", "Tắt"]], "(mặc định)"));
       add("auto_emphasis", "Tự nhấn mạnh số (màu)", svcSelect(["red", "orange", "yellow", "green"], "(không)"));
       const styleKeys = ["size", "color", "bold", "italic", "underline", "heading", "auto_color"];
@@ -2498,7 +2498,7 @@ function attachCheck(file) {
   if (!file) return "Chưa chọn file để gửi.";
   if (!file.name) return "File không có tên — hãy chọn file khác.";
   if (!file.size) {
-    return "File “" + file.name + "” rỗng (0 byte) — Zalo không nhận "
+    return "File “" + file.name + "” rỗng (0 byte) — máy chủ không nhận "
       + "file rỗng, hãy chọn file khác.";
   }
   if (isPhotoFile(file) && file.size > MAX_PHOTO_BYTES) {
@@ -2820,7 +2820,7 @@ async function pollQr(gen, expectedClient) {
     $("qr-img").src = s.qr_image;
     $("qr-img").style.display = "";
     $("qr-wait").style.display = "none";
-    st.textContent = "Mã QR" + (kind ? " kiểu " + kind : "") + " có hiệu lực khoảng " + (s.countdown || 90) + " giây. Quét bằng app Zalo.";
+    st.textContent = "Mã QR" + (kind ? " kiểu " + kind : "") + " có hiệu lực khoảng " + (s.countdown || 90) + " giây. Quét bằng app điện thoại.";
   }
   if (s.state === "scanned") st.textContent = "Đã quét. Chờ bạn bấm xác nhận trên điện thoại...";
   if (s.state === "done") { stopQrPoll(); qrClient = null; loadMain(); return; }
@@ -3059,7 +3059,7 @@ async function endCall() {
       { uid_to: uidTo, call_id: callId, type: callType });
     if (r && r.zalo_endcall_ok === false) {
       endNote = "Đã kết thúc cuộc gọi. "
-        + "(Máy chủ Zalo chưa xác nhận kết thúc: "
+        + "(Máy chủ chưa xác nhận kết thúc: "
         + (r.zalo_error || "?") + ")";
     }
   } catch (e) { /* poll below reconciles; the call is ended locally */ }
@@ -3705,7 +3705,7 @@ const PW_ERRORS = {
   mat_khau_qua_ngan: "Mật khẩu mới phải từ 8 ký tự.",
   mat_khau_qua_dai: "Mật khẩu mới quá dài (tối đa 256 ký tự).",
   mat_khau_trung: "Mật khẩu mới phải khác mật khẩu cũ.",
-  managed_by_env: "Mật khẩu đang đặt bằng biến môi trường ZALO_PC_APP_PASSWORD_HASH của container: đổi ở cấu hình container, không đổi được ở đây.",
+  managed_by_env: "Mật khẩu đang đặt bằng biến môi trường mật khẩu của container: đổi ở cấu hình container, không đổi được ở đây.",
   qua_nhieu_lan_sai: "Sai quá nhiều lần, thử lại sau 15 phút.",
 };
 async function openAccount() {

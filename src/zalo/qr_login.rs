@@ -159,9 +159,9 @@ pub struct ServerFlags {
 impl ServerFlags {
     pub fn warning(&self) -> Option<&'static str> {
         if self.trusted {
-            Some("Zalo yêu cầu QR thiết bị tin cậy. App vẫn thử ảnh QR do máy chủ cấp.")
+            Some("Máy chủ yêu cầu QR thiết bị tin cậy. App vẫn thử ảnh QR do máy chủ cấp.")
         } else if self.self_generated {
-            Some("Zalo bật self_g=1. App vẫn thử ảnh QR do máy chủ cấp.")
+            Some("Máy chủ bật self_g=1. App vẫn thử ảnh QR do máy chủ cấp.")
         } else {
             None
         }

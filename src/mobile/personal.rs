@@ -686,7 +686,7 @@ fn check_envelope_error_code(obj: &Value) -> Result<(), MobileError> {
         .or_else(|| obj.get("msg"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Zalo trả mã lỗi")
+        .unwrap_or("Máy chủ trả mã lỗi")
         .to_owned();
     if ec == ERR_SESSION_EXPIRED || ec == ERR_FEMC_INVALID_SESSION {
         return Err(MobileError::SessionExpired {
@@ -796,7 +796,7 @@ fn unwrap_value_depth(resp: Value, zcid: Option<&str>, depth: u8) -> Result<Valu
         }
         if zcid.is_some_and(|z| !z.trim().is_empty()) || (is_hex(trimmed) && trimmed.len() >= 32) {
             return Err(MobileError::Crypto(
-                "Không giải mã được dữ liệu ZCID từ máy chủ Zalo".into(),
+                "Không giải mã được dữ liệu phiên từ máy chủ".into(),
             ));
         }
         return Ok(Value::String(trimmed.to_owned()));
@@ -826,7 +826,7 @@ pub fn check_inner_code(val: &Value) -> Result<(), MobileError> {
                 .get("message")
                 .or_else(|| val.get("msg"))
                 .and_then(Value::as_str)
-                .unwrap_or("Zalo trả mã lỗi")
+                .unwrap_or("Máy chủ trả mã lỗi")
                 .to_owned();
             return Err(MobileError::Server { code, message });
         }

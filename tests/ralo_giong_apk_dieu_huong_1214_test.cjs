@@ -918,7 +918,7 @@ test("1b. Thông tin nhóm (APK V2 y34.java): buildExtras đầy đủ mục nh�
     "Sắp xếp và phân loại",
     "Dịch trò chuyện",
     "Ẩn trò chuyện",
-    "Tin nhắn tự xoá (Zalo)",
+    "Tin nhắn tự xoá (máy chủ)",
     "Bảo vệ trò chuyện",
     "Hiện tin đã tự huỷ",
     "Hình nền cuộc trò chuyện",
@@ -1039,7 +1039,7 @@ test("2. Thông tin người (APK V2 r24.java): menu sửa 2 mục, dải 3 nút
     "Dịch trò chuyện",
     "Mã hóa đầu cuối",
     "Ẩn trò chuyện",
-    "Tin nhắn tự xoá (Zalo)",
+    "Tin nhắn tự xoá (máy chủ)",
     "Bảo vệ trò chuyện",
     "Hiện tin đã tự huỷ",
     "Hình nền cuộc trò chuyện",
@@ -1305,7 +1305,7 @@ test("4. Bấm giữ / chạm số điện thoại, chuỗi số, email & liên 
   assert.ok(dlg);
   assert.deepEqual(
     dlg.querySelectorAll(".span-dlg-item").map((b) => b.textContent),
-    ["Sao chép liên kết", "Mở liên kết", "Mở bằng Zalo"]
+    ["Sao chép liên kết", "Mở liên kết", "Mở trong ứng dụng"]
   );
   findButtonByText(dlg, "Mở liên kết").click();
   assert.equal(env.openedUrls.length, 1);
@@ -1317,9 +1317,9 @@ test("4. Bấm giữ / chạm số điện thoại, chuỗi số, email & liên 
   assert.ok(dlg);
   assert.deepEqual(
     dlg.querySelectorAll(".span-dlg-item").map((b) => b.textContent),
-    ["Sao chép liên kết", "Mở liên kết", "Mở bằng Zalo"]
+    ["Sao chép liên kết", "Mở liên kết", "Mở trong ứng dụng"]
   );
-  findButtonByText(dlg, "Mở bằng Zalo").click();
+  findButtonByText(dlg, "Mở trong ứng dụng").click();
   assert.equal(env.doc.getElementById("span-action-dlg"), null);
   assert.match(env.byId.get("toast").textContent, /chưa hỗ trợ/i);
 
@@ -1341,8 +1341,8 @@ test("4. Bấm giữ / chạm số điện thoại, chuỗi số, email & liên 
   dlg._close();
 });
 
-test("5. Thanh trên khung chat & Nút + màn danh sách", async () => {
-  const env = createVm();
+test("5. Thanh trên khung chat & Nút + trên máy tính", async () => {
+  const env = createVm({ innerWidth: 1440 });
   const groupRow = { type: "group", id: "9002", name: "Nhóm Đầu Khung Chat" };
   const userRow = { type: "user", id: "301", name: "Bạn Chat" };
 
@@ -1366,7 +1366,7 @@ test("5. Thanh trên khung chat & Nút + màn danh sách", async () => {
       "Tạo nhóm",
       "Cloud của tôi",
       "Quét mã QR",
-      "Lịch Zalo",
+      "Lịch",
       "Trợ lý AI & Tự trả lời",
       "Tài khoản & Thiết bị",
     ]
@@ -1377,7 +1377,7 @@ test("5. Thanh trên khung chat & Nút + màn danh sách", async () => {
 
   plusBtn.click();
   pop = env.doc.querySelector(".pop");
-  findButtonByText(pop, "Lịch Zalo").click();
+  findButtonByText(pop, "Lịch").click();
   assert.match(env.byId.get("toast").textContent, /chưa hỗ trợ/i);
 });
 

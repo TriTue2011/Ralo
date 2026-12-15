@@ -81,11 +81,11 @@ pub(crate) enum Error {
 impl Error {
     pub(crate) fn message(self) -> String {
         match self {
-            Self::Blocked => "dia chi khong thuoc ten mien Zalo".into(),
+            Self::Blocked => "dia chi khong thuoc ten mien cho phep".into(),
             Self::TooLarge => "tep qua lon".into(),
-            Self::Network => "khong toi duoc Zalo".into(),
-            Self::Timeout => "may chu Zalo phan hoi cham (het gio)".into(),
-            Self::Upstream(code) => format!("Zalo tra HTTP {code}"),
+            Self::Network => "khong toi duoc may chu".into(),
+            Self::Timeout => "may chu phan hoi cham (het gio)".into(),
+            Self::Upstream(code) => format!("may chu tra HTTP {code}"),
             Self::Integrity => "tep sai kich thuoc hoac checksum".into(),
             Self::Local => "khong mo hoac ghi duoc tep".into(),
         }
@@ -709,7 +709,7 @@ mod tests {
                 }
             }
         });
-        let att1 = Attachment::from_message("group", "7953696368991176113", "8525926446307", sample1).unwrap();
+        let att1 = Attachment::from_message("group", "7500000000000006113", "8525926446307", sample1).unwrap();
         assert!(att1.has_thumb());
         assert_eq!(att1.view_url(false), "https://fg41.dlfl.vn/fake/video1");
         assert_eq!(att1.view_url(true), "https://fg40.dlfl.vn/fake/thumb1");
@@ -725,7 +725,7 @@ mod tests {
                 }
             }
         });
-        let att2 = Attachment::from_message("group", "7953696368991176113", "8533300531212", sample2).unwrap();
+        let att2 = Attachment::from_message("group", "7500000000000006113", "8533300531212", sample2).unwrap();
         assert!(!att2.has_thumb());
         assert_eq!(att2.url, "https://fg41.dlfl.vn/fake/video2");
         assert_eq!(att2.view_url(false), "https://fg41.dlfl.vn/fake/video2");

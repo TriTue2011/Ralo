@@ -216,7 +216,7 @@ pub(super) fn mobile_not_applicable_reason(action: &str) -> Option<&'static str>
         }
         "get_todo_list" | "get_todo_detail" | "create_todo" | "update_todo"
         | "update_todo_status" | "delete_todo" | "ding_todo" | "ack_ding_todo"
-        | "verify_todo" => Some("Zalo To-Do (/api/board/personal/*) là tính năng riêng của PC/Web"),
+        | "verify_todo" => Some("To-Do (/api/board/personal/*) là tính năng riêng của PC/Web"),
         "fetch_important" => {
             Some("Danh sách tin nhắn quan trọng (/api/message/fetchImportant) chỉ có trên PC/Web")
         }
@@ -225,7 +225,7 @@ pub(super) fn mobile_not_applicable_reason(action: &str) -> Option<&'static str>
             Some("Duyệt danh mục/từ điển Giphy chỉ có trên PC/Web; điện thoại tìm GIF trực tiếp")
         }
         "get_enterprise_profiles" => Some(
-            "Hồ sơ ZEnterprise qua API này chỉ áp dụng trên Zalo PC/Web",
+            "Hồ sơ doanh nghiệp qua API này chỉ áp dụng trên PC/Web",
         ),
         "register_trial_biz_account" => Some(
             "Đăng ký dùng thử Business trên điện thoại thực hiện qua WebView IAP, không có API riêng",
@@ -252,13 +252,13 @@ pub(super) fn mobile_not_applicable_reason(action: &str) -> Option<&'static str>
             "Chính sách bảo mật không xuất phiên/context/cookie qua gateway và phiên điện thoại không dùng cookie trình duyệt",
         ),
         "get_cloud_upload_url" => Some(
-            "API lấy URL tải lên di trú ZCloud (/zalocloud/migration/v1/getuploadurl) chỉ có trên PC/Web; điện thoại tải trực tiếp qua luồng upload gốc",
+            "API lấy URL tải lên di trú Cloud chỉ có trên PC/Web; điện thoại tải trực tiếp qua luồng upload gốc",
         ),
         "migrate_cloud_recent" => Some(
-            "API di trú tệp gần đây lên ZCloud (/zalocloud/migration/v1/migraterecent) chỉ có trên PC/Web; điện thoại chỉ đồng bộ trạng thái qua migratestatus",
+            "API di trú tệp gần đây lên Cloud chỉ có trên PC/Web; điện thoại chỉ đồng bộ trạng thái qua migratestatus",
         ),
         "submit_cloud_verify_action" => Some(
-            "API xác thực khởi tạo ZCloud v2 (/cloudmedia/onboarding/pc/ack/v2) chỉ có trên PC/Web; điện thoại chỉ dùng onboarding/ack/v1",
+            "API xác thực khởi tạo Cloud v2 chỉ có trên PC/Web; điện thoại chỉ dùng onboarding/ack/v1",
         ),
         "request_share_screen_call" => Some(
             "Chia sẻ màn hình trong cuộc gọi 1-1 (/api/voicecall/requestsharescreen) chỉ có trên PC/Web",
@@ -282,7 +282,7 @@ pub(super) fn mobile_not_applicable_reason(action: &str) -> Option<&'static str>
             "Đăng nhập bằng mã QR PC/Web không áp dụng ở chế độ Điện thoại; hãy dùng /api/mobile/login hoặc /api/mobile/secure/qr",
         ),
         "mentions_1to1" => Some(
-            "Zalo không hỗ trợ @nhắc tên (mentions) trong hội thoại 1-1, chỉ áp dụng cho nhóm (ZolaClient.swift:2550-2588, src/rest/send.rs:142)",
+            "Máy chủ không hỗ trợ @nhắc tên (mentions) trong hội thoại 1-1, chỉ áp dụng cho nhóm",
         ),
         p if p == "history_sync" || p.starts_with("/api/history-sync/") => Some(
             "Đồng bộ lịch sử từ điện thoại sang PC chỉ áp dụng cho phiên PC/Web; ở chế độ Điện thoại ứng dụng đã kết nối trực tiếp như điện thoại",

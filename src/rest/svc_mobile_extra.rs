@@ -1831,7 +1831,7 @@ fn catalog_business_required_response(action: &str) -> Response {
         StatusCode::FORBIDDEN,
         Json(json!({
             "error": "tai_khoan_khong_ho_tro_catalog",
-            "message": "Danh mục sản phẩm chỉ khả dụng cho tài khoản Zalo Business đã bật tính năng danh mục (máy chủ trả mã 112)",
+            "message": "Danh mục sản phẩm chỉ khả dụng cho tài khoản Business đã bật tính năng danh mục (máy chủ trả mã 112)",
             "code": 112,
             "action": action,
         })),

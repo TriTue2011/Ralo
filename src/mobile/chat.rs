@@ -742,7 +742,7 @@ pub fn parse_chat_themes_catalog_response(val: &Value) -> Result<ChatThemeCatalo
                 .get("error_message")
                 .or_else(|| val.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or("Không tải được danh sách hình nền Zalo")
+                .unwrap_or("Không tải được danh sách hình nền từ máy chủ")
                 .to_owned();
             return Err(MobileError::Server { code: ec, message });
         }

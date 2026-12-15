@@ -197,5 +197,6 @@ test("3. RaloErrors.text('tai_khoan_khong_ho_tro_catalog') trả chuỗi tiếng
   assert.notEqual(txt, "tai_khoan_khong_ho_tro_catalog");
   assert.notEqual(txt, "Chưa thực hiện được thao tác. Vui lòng thử lại.");
   assert.match(txt, /Danh mục sản phẩm/);
-  assert.match(txt, /Zalo Business/);
+  assert.match(txt, /Business/);
+  assert.doesNotMatch(txt, /Zalo/);
 });

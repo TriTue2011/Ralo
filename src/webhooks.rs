@@ -171,7 +171,7 @@ impl Webhooks {
             "account": uid,
             "sent_at": now as u64,
             "test": true,
-            "message": "Gui thu webhook tu Zalo PC"
+            "message": "Gui thu webhook tu Ralo"
         });
         if kind == "call" {
             payload["status"] = json!("sent");
@@ -188,7 +188,7 @@ impl Webhooks {
             payload["sender_id"] = json!("0");
             payload["message_id"] = json!("");
             payload["sender_name"] = json!("Kiểm tra kết nối");
-            payload["content"] = json!("Gui thu webhook tu Zalo PC");
+            payload["content"] = json!("Gui thu webhook tu Ralo");
             payload["is_self"] = json!(false);
             payload["is_stranger"] = json!(false);
             payload["contact_status"] = json!("friend");

@@ -264,7 +264,7 @@ fn sync_notifications(
         batch.push((
             notif_id,
             "sync_error".to_owned(),
-            "Lỗi đồng bộ tin nhắn Zalo".to_owned(),
+            "Lỗi đồng bộ tin nhắn".to_owned(),
             body,
             String::new(),
             String::new(),
@@ -280,7 +280,7 @@ fn sync_notifications(
         batch.push((
             notif_id,
             "sync_error".to_owned(),
-            "Lỗi kênh điều khiển Zalo".to_owned(),
+            "Lỗi kênh điều khiển".to_owned(),
             body,
             String::new(),
             String::new(),

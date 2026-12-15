@@ -208,7 +208,7 @@ fn media_processing_response() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::RETRY_AFTER, "2"), (header::CACHE_CONTROL, "no-store")],
         Json(json!({
-            "error": "anh dang duoc Zalo xu ly, vui long thu lai sau",
+            "error": "anh dang duoc may chu xu ly, vui long thu lai sau",
             "code": "media_processing",
             "retry_after_seconds": 2
         })),
@@ -682,7 +682,7 @@ mod tests {
             write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
         }
         let base = format!("http://{}", fake.addr);
-        let thread = "7953696368991176113";
+        let thread = "7500000000000006113";
         let store = crate::store::Store::open(&second, "two").unwrap();
         assert!(store.record("group", thread, &json!({
             "id": "8525926446307",
@@ -782,7 +782,7 @@ mod tests {
             write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
         }
         let base = format!("http://{}", fake.addr);
-        let thread = "7953696368991176113";
+        let thread = "7500000000000006113";
         let store = crate::store::Store::open(&second, "two").unwrap();
         assert!(store.record("group", thread, &json!({
             "id": "vid-slow35",
@@ -822,7 +822,7 @@ mod tests {
             send(&app, "GET", &format!("/api/file/view?thread_type=group&thread_id={thread}&msg_id=vid-hang&account=two"), &cookie, "").await
         }).await;
         assert_eq!(hang_code, 504);
-        assert_eq!(hang_body["error"], "may chu Zalo phan hoi cham (het gio)");
+        assert_eq!(hang_body["error"], "may chu phan hoi cham (het gio)");
     }
 
     #[tokio::test]
@@ -872,7 +872,7 @@ mod tests {
                 "zpw_enk":"MDEyMzQ1Njc4OWFiY2RlZg=="});
             write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
         }
-        let thread = "7953696368991176113";
+        let thread = "7500000000000006113";
         let store = crate::store::Store::open(&second, "two").unwrap();
         assert!(store.record("group", thread, &json!({
             "id": "vid-retry",
@@ -940,7 +940,7 @@ mod tests {
             write_private_atomic(&dir.join("session.json"), data.to_string().as_bytes()).unwrap();
         }
         let base = format!("http://{}", fake.addr);
-        let thread = "7953696368991176113";
+        let thread = "7500000000000006113";
         let store = crate::store::Store::open(&second, "two").unwrap();
         for (id, name, file_url, thumb_url) in [
             ("photo-202-ok", "ok.png", format!("{base}/thumb-202-then-200"), format!("{base}/thumb-202-then-200")),

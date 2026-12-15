@@ -506,7 +506,7 @@ test("3. Loi + Thu lai & Lam moi o che do Dien thoai", async () => {
   const dlg = bodyEl.querySelector("#wp-dlg");
   const errBox = dlg.querySelector(".wp-zalo-err");
   assert.ok(errBox, "hiện khối lỗi khi tải chủ đề Zalo thất bại");
-  assert.match(errBox.textContent, /Không tải được bộ hình nền có sẵn từ Zalo\./);
+  assert.match(errBox.textContent, /Không tải được bộ hình nền có sẵn từ máy chủ\./);
   const retryBtn = errBox.querySelector(".wp-zalo-refresh");
   assert.ok(retryBtn && retryBtn.textContent === "Thử lại");
 

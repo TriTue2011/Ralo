@@ -517,7 +517,7 @@ test("Login điện thoại: cảnh báo nguyên văn, checkbox khoá nút gửi
   const warn = page.querySelector(".tl-warn");
   assert.ok(warn);
   assert.ok(
-    warn.textContent.includes("Sẽ ĐĂNG XUẤT Zalo trên điện thoại VÀ phiên Web/PC của Ralo cùng tài khoản. Chỉ dùng tài khoản không cần Zalo trên điện thoại."),
+    warn.textContent.includes("Sẽ ĐĂNG XUẤT ứng dụng trên điện thoại VÀ phiên Web/PC của Ralo cùng tài khoản. Chỉ dùng tài khoản không cần dùng trên điện thoại."),
     "phải hiển thị nguyên văn cảnh báo rủi ro đăng nhập điện thoại"
   );
 
@@ -1294,8 +1294,8 @@ test("Verify QR 2048: safeQrImageUrl, load QR, poll scanned/expired/rejected, v�
   const qrImg = vmEnv.byId.get("tl-secure-qr-img");
   assert.ok(qrImg, "phải render #tl-secure-qr-img");
   assert.equal(qrImg.getAttribute("src"), "data:image/png;base64,AAAA");
-  assert.ok(page.textContent.includes("Nhờ một người bạn quét mã QR này bằng Zalo"));
-  assert.ok(page.textContent.includes("mở Zalo → biểu tượng quét QR"));
+  assert.ok(page.textContent.includes("Nhờ một người bạn quét mã QR này bằng app điện thoại"));
+  assert.ok(page.textContent.includes("mở app điện thoại → biểu tượng quét QR"));
   assert.equal(page.querySelector(".tl-qr-conds").querySelectorAll("li").length, 3);
   assert.ok(vmEnv.byId.get("tl-qr-countdown").textContent.includes("45"));
   assert.equal(getQrTimers(vmEnv).length, 2, "phải bật interval poll (3s) và countdown (1s)");
@@ -1718,12 +1718,12 @@ test("G/H: JSON permission/empty reactions giữ tổng, unknown/session errors 
   await new Promise(r=>setTimeout(r,5));
   const modal=env.byId.get('tl-modal');
   assert.match(modal.textContent,/13 người bày tỏ cảm xúc/);
-  assert.match(modal.textContent,/Bạn chỉ xem được cảm xúc của bạn bè Zalo/);
+  assert.match(modal.textContent,/Bạn chỉ xem được cảm xúc của bạn bè/);
   assert.match(modal.textContent,response.list?.length?/12 người khác/:/13 người khác/);
   if(response.code===900 || response.code===401) {assert.match(modal.querySelector('.notice').textContent,new RegExp(response.error));assert.match(modal.querySelector('.notice').textContent,new RegExp(String(response.code)));}
   else assert.equal(modal.querySelector('.notice'),null);
   if(response.list?.length) {modal.querySelector('.tn-reactor').querySelector('button').click();assert.equal(messaged,22);}
-  else {modal.querySelector('button').click();assert.match(modal.textContent,/Có 6 bình luận. Bạn chỉ xem được bình luận của bạn bè Zalo./);}
+  else {modal.querySelector('button').click();assert.match(modal.textContent,/Có 6 bình luận. Bạn chỉ xem được bình luận của bạn bè./);}
   tl.closePostModal();
  }
 });
@@ -1832,8 +1832,8 @@ test("ba thẻ ngang hàng, đúng nghĩa Zalo và bảng lỗi dùng chung", ()
   for (const client of ["web", "pc", "mobile"]) assert.ok(indexHtml.includes('data-client="' + client + '"'));
   assert.ok(!indexHtml.includes("qr-open-timeline"));
   assert.match(indexHtml, /VÀ phiên Web\/PC của Ralo cùng tài khoản/);
-  assert.match(appJs, /bị Zalo từ chối/);
-  assert.match(appJs, /Máy chủ Zalo từ chối/);
+  assert.match(appJs, /bị máy chủ từ chối/);
+  assert.match(appJs, /Máy chủ từ chối/);
   assert.ok(!indexHtml.includes("bằng Ralo trên điện thoại"));
   const ctx = { window: {} }; vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/zalo/errors.js"), "utf8"), ctx);

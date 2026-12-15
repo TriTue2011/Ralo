@@ -264,7 +264,7 @@
     if (handleDockClose(msg)) return true;
     return handleBridgeState(msg);
   }
-  const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Zalo không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
+  const MEDIA_ERR = { chua_co_camera: "chưa có camera — quy tắc (automation) của người này chưa chọn camera", chua_co_mic_url: "chưa có mic — quy tắc (automation) của người này chưa chọn mic", chua_co_speaker_url: "chưa có loa — quy tắc (automation) của người này chưa chọn loa", no_live_transport: "cuộc gọi chưa sẵn sàng", no_live_call: "không có cuộc gọi đang diễn ra", upgrade_video_unsupported: "Máy chủ không hỗ trợ chuyển cuộc gọi thoại sang video", video_ffmpeg_missing: FFMPEG_MISSING_MSG, khong_tim_thay_ffmpeg: FFMPEG_MISSING_MSG };
   const mediaErr = (e) => MEDIA_ERR[e] || e || "lỗi";
   const fmtErr = (e) => (typeof window !== "undefined" && window.RaloErrors && typeof window.RaloErrors.text === "function")
     ? window.RaloErrors.text(e)
@@ -1236,7 +1236,7 @@
 
     if (answered && !ready) {
       lastOpenTgSig = "";
-      tg.replaceChildren(h("div", { class: "ops-wait", role: "status" }, "Đang nối với Zalo, mic, loa, camera…"));
+      tg.replaceChildren(h("div", { class: "ops-wait", role: "status" }, "Đang nối với máy chủ, mic, loa, camera…"));
     } else if (ready) {
       const micOn = !!(S.cm.bmic || S.cm.mic) && (!S.cm.src || !S.cm.src.mic || S.cm.src.mic.mode !== "off");
       const camOn = !!(S.cm.bcam || S.cm.video) && (!S.cm.src || !S.cm.src.camera || S.cm.src.camera.mode !== "off");

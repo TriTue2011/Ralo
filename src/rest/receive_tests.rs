@@ -791,19 +791,19 @@ async fn zalo_ttl_expired_messages_are_hidden_by_default_and_exposed_with_includ
     assert_eq!(code, 200);
     let txt_def = String::from_utf8(txt_def_bytes).unwrap();
     assert!(!txt_def.contains("tin tu huy"));
-    assert!(!txt_def.contains("[Đã tự huỷ trên Zalo]"));
+    assert!(!txt_def.contains("[Đã tự huỷ (máy chủ)]"));
 
     let (code, txt_inc_bytes) = send_bytes(&app, "/api/thread/peer-mixed/export?format=txt&include_expired=1", &cookie).await;
     assert_eq!(code, 200);
     let txt_inc = String::from_utf8(txt_inc_bytes).unwrap();
     assert!(txt_inc.contains("tin tu huy"));
-    assert!(txt_inc.contains("[Đã tự huỷ trên Zalo]"));
+    assert!(txt_inc.contains("[Đã tự huỷ (máy chủ)]"));
 
     let (code, html_inc_bytes) = send_bytes(&app, "/api/thread/peer-mixed/export?format=html&include_expired=1", &cookie).await;
     assert_eq!(code, 200);
     let html_inc = String::from_utf8(html_inc_bytes).unwrap();
     assert!(html_inc.contains("tin tu huy"));
-    assert!(html_inc.contains("[Đã tự huỷ trên Zalo]"));
+    assert!(html_inc.contains("[Đã tự huỷ (máy chủ)]"));
 
     let (code, _, files_def) = send(&app, "GET", "/api/file/list?thread_type=user&thread_id=peer-mixed", &cookie, "").await;
     assert_eq!(code, 200);

@@ -3867,7 +3867,7 @@ mod tests {
             store
                 .record(
                     "group",
-                    "7953696368991176113",
+                    "7500000000000006113",
                     &json!({
                         "id": "g1",
                         "sender_id": "peer-2",
@@ -3930,7 +3930,7 @@ mod tests {
                                 json!({
                                     "statusMap": {
                                         "clearUnreads": [{
-                                            "idTo": "7953696368991176113",
+                                            "idTo": "7500000000000006113",
                                             "isGroup": 1,
                                             "ts": 1700000030000_i64,
                                             "lastMsgId": "g1"
@@ -3992,7 +3992,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(3), async {
             while !(unread_for("user", "peer-1") == Some(0)
-                && unread_for("group", "7953696368991176113") == Some(0))
+                && unread_for("group", "7500000000000006113") == Some(0))
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

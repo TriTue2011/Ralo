@@ -1300,7 +1300,7 @@ test("9. APP JS VM: 18 dịch vụ moi_lam mới, svcVerifyInfo, svcHasSideEffec
       assert.equal(svcCalls[0].body && svcCalls[0].body.confirm, true, "reset_cloud_queue phải gửi kèm confirm: true");
       assert.ok(confirmCalls[0].includes("không hoàn tác được"), "reset_cloud_queue phải dùng thông báo danger");
     } else {
-      assert.ok(confirmCalls[0].includes("có tác dụng lên Zalo"), `${action} phải dùng thông báo svcConfirmMessage`);
+      assert.ok(confirmCalls[0].includes("có tác dụng lên máy chủ"), `${action} phải dùng thông báo svcConfirmMessage`);
     }
   }
 

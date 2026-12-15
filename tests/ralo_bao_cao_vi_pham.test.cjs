@@ -80,7 +80,7 @@ test("mock mặc định BẬT: nhánh mock trả về trước khi gọi mạng
   const mockPos = block.indexOf("if (st.mock) {");
   const apiPos = block.indexOf('api("/api/svc/send_report"');
   assert.ok(mockPos > 0 && apiPos > mockPos, "nhánh mock đứng trước lệnh gọi mạng");
-  assert.match(block, /Chạy thử xong \(mock\): đã xem trước đầy đủ, chưa gửi gì lên Zalo/);
+  assert.match(block, /Chạy thử xong \(mock\): đã xem trước đầy đủ, chưa gửi gì lên máy chủ/);
 });
 
 test("lỗi gửi được hiện đúng thông báo server, không nuốt lỗi", () => {

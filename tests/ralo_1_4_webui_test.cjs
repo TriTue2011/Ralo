@@ -630,7 +630,8 @@ describe("ralo 1-4 webui (P1-5/P1-6)", () => {
     const m = { _id: "m9", kind: "contact", text: "An", raw: { content: { action: "recommened.user", title: "An", thumb: "", params: "u1" } } };
     const el = env.hook.bubbleBody(m);
     assert.ok(findNode(el, (n) => n.textContent.includes("An")));
-    assert.ok(findNode(el, (n) => n.textContent.includes("Danh thiếp Zalo")));
+    assert.ok(findNode(el, (n) => n.textContent.includes("Danh thiếp")));
+    assert.equal(el.textContent.includes("Zalo"), false);
   });
 
   // P1-6: nút "Thu hồi" mở hộp thoại thống nhất ở tab "Thu hồi ngay", chỉ gửi tin thỏa canUndo, bỏ tin nhận; xong thoát chế độ chọn

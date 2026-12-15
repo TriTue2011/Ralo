@@ -508,8 +508,8 @@ describe("Zalo TTL expired messages", () => {
     const badge = expRow.querySelector(".msg-ttl");
     assert.ok(badge);
     assert.equal(badge.classList.contains("is-expired-zalo"), true);
-    assert.equal(badge.title, "Đã tự huỷ trên Zalo (vẫn lưu trong kho Ralo)");
-    assert.equal(badge.querySelector(".msg-ttl-t").textContent, "Đã tự huỷ trên Zalo");
+    assert.equal(badge.title, "Đã tự huỷ trên máy chủ (vẫn lưu trong kho Ralo)");
+    assert.equal(badge.querySelector(".msg-ttl-t").textContent, "Đã tự huỷ (máy chủ)");
 
     // Hover .macts strips reply/recall/react, keeps copy
     const actLabels = expRow.querySelectorAll(".mact").map((b) => b.textContent || b.getAttribute("title"));
@@ -543,7 +543,7 @@ describe("Zalo TTL expired messages", () => {
     assert.equal(findNode(getEl("msgs"), (n) => n.dataset && n.dataset.msgId === "m-exp"), null);
   });
 
-  it("3. live expiry while toggle is ON transitions bubble in-place to .is-expired + 'Đã tự huỷ trên Zalo' and strips actions", async () => {
+  it("3. live expiry while toggle is ON transitions bubble in-place to .is-expired + 'Đã tự huỷ (máy chủ)' and strips actions", async () => {
     let nowMs = 1700000000000;
     class StepDate extends Date {
       constructor(...args) { super(...(args.length ? args : [nowMs])); }
@@ -593,7 +593,7 @@ describe("Zalo TTL expired messages", () => {
     const badge = rowEl.querySelector(".msg-ttl");
     assert.ok(badge);
     assert.equal(badge.classList.contains("is-expired-zalo"), true);
-    assert.equal(badge.querySelector(".msg-ttl-t").textContent, "Đã tự huỷ trên Zalo");
+    assert.equal(badge.querySelector(".msg-ttl-t").textContent, "Đã tự huỷ (máy chủ)");
     assert.equal(active1s[0].cleared, true);
 
     const actLabels = rowEl.querySelectorAll(".mact").map((b) => b.textContent || b.getAttribute("title"));

@@ -4,7 +4,7 @@
 function createRaloMobileView() {
 "use strict";
 
-var WARNING_TEXT = "Sẽ ĐĂNG XUẤT Zalo trên điện thoại VÀ phiên Web/PC của Ralo cùng tài khoản. Chỉ dùng tài khoản không cần Zalo trên điện thoại.";
+var WARNING_TEXT = "Sẽ ĐĂNG XUẤT ứng dụng trên điện thoại VÀ phiên Web/PC của Ralo cùng tài khoản. Chỉ dùng tài khoản không cần dùng trên điện thoại.";
 var RISK_ACK_LABEL = "Tôi hiểu rủi ro và muốn tiếp tục (khuyên dùng tài khoản thử)";
 
 var ctx = {
@@ -642,11 +642,11 @@ function postAuthorUid(post) {
 }
 
 function postAuthorName(post) {
-  if (!post) return "Người dùng Zalo";
+  if (!post) return "Người dùng";
   return String(
     post.author_name || post.authorName
     || (post.author && (post.author.display_name || post.author.name))
-    || "Người dùng Zalo"
+    || "Người dùng"
   );
 }
 
@@ -865,7 +865,7 @@ function openCaptcha() {
     draw();
     return;
   }
-  state.loginErr = "Zalo yêu cầu Captcha: kéo miếng ghép trong cửa sổ vừa mở, xong Ralo tự đăng nhập tiếp.";
+  state.loginErr = "Máy chủ yêu cầu Captcha: kéo miếng ghép trong cửa sổ vừa mở, xong Ralo tự đăng nhập tiếp.";
   draw();
 }
 window.addEventListener("message", function (ev) {
@@ -2115,7 +2115,7 @@ function renderModalBody() {
   var hasAggregate = state.likers.some(isStrangerAggregate);
   var hidden = hasAggregate ? 0 : Math.max(0, total - state.likers.length);
   var likersNode = h("div", { class: "tl-likers-list" },
-    h("p", { class: "inote" }, "Bạn chỉ xem được cảm xúc của bạn bè Zalo"),
+    h("p", { class: "inote" }, "Bạn chỉ xem được cảm xúc của bạn bè"),
     state.likersLoading ? h("p", { class: "inote" }, "Đang tải lượt thích…") : null,
     state.likersErr ? h("p", { class: "notice bad" }, window.RaloErrors.text(state.likersErr)) : null,
     state.likers.map(function (u) {
@@ -2217,7 +2217,7 @@ function renderModalBody() {
       who ? h("button", { type: "button", class: "tn-cs-who", onclick: function () { state.reactionsOnly = true; renderModalBody(); } },
         h("span", { class: "tn-heart-dot" }, "❤"), " " + who) : null,
       h("div", { class: "tl-modal-scroll" },
-        Number(post.comment_count || post.commentCount || 0) > 0 ? h("p", { class: "inote" }, "Có " + Number(post.comment_count || post.commentCount) + " bình luận. Bạn chỉ xem được bình luận của bạn bè Zalo.") : null,
+        Number(post.comment_count || post.commentCount || 0) > 0 ? h("p", { class: "inote" }, "Có " + Number(post.comment_count || post.commentCount) + " bình luận. Bạn chỉ xem được bình luận của bạn bè.") : null,
         state.commentsErr ? h("p", { class: "notice bad" }, window.RaloErrors.text(state.commentsErr)) : null,
         sheetEmpty || commentsNode, commentsMoreBtn),
       h("form", { class: "tl-comment-form tn-cs-form", onsubmit: function (e) {
@@ -2262,7 +2262,7 @@ function renderModalBody() {
 
       h("div", { class: "tl-modal-sec", id: "tl-modal-comments" },
         h("h4", {}, "Bình luận"),
-        Number(post.comment_count || post.commentCount || 0) > 0 ? h("p", { class: "inote" }, "Có " + Number(post.comment_count || post.commentCount) + " bình luận. Bạn chỉ xem được bình luận của bạn bè Zalo.") : null,
+        Number(post.comment_count || post.commentCount || 0) > 0 ? h("p", { class: "inote" }, "Có " + Number(post.comment_count || post.commentCount) + " bình luận. Bạn chỉ xem được bình luận của bạn bè.") : null,
         state.commentsErr ? h("p", { class: "notice bad" }, window.RaloErrors.text(state.commentsErr)) : null,
         commentsNode,
         commentsMoreBtn)),
@@ -2405,7 +2405,7 @@ function renderLoginView() {
     completeBtn.disabled = Boolean(state.loginBusy);
 
     wrap.append(h("div", { class: "card wide tl-login-card" },
-      h("h3", {}, "Xác minh bảo mật Zalo"),
+      h("h3", {}, "Xác minh bảo mật"),
       legacySecureHost() ? h("div", { class: "tl-secure-section" },
         h("h4", {}, "1. Chọn 3 người bạn trò chuyện gần đây nhất"),
         h("div", { class: "tl-login-acts" }, seqLoadBtn),
@@ -2422,7 +2422,7 @@ function renderLoginView() {
         })),
         state.twoFaMethod !== null ? h("div", {},
           state.twoFaMethods.some(function (m) { return m.method === state.twoFaMethod && m.id === "btn_manual_otp"; })
-            ? h("p", { class: "inote" }, "Làm theo hướng dẫn Zalo: gọi 1900 636 069 / soạn ZALO gửi 8066 để nhận mã.") : null,
+            ? h("p", { class: "inote" }, "Làm theo hướng dẫn từ tổng đài (gọi tổng đài hỗ trợ hoặc nhắn tin theo cú pháp hiển thị trên điện thoại) để nhận mã.") : null,
           h("input", { id: "tl-2fa-code", type: "text", inputmode: "numeric", autocomplete: "one-time-code", value: state.twoFaCode,
             oninput: function (e) { state.twoFaCode = e.target.value; } }),
           h("button", { id: "tl-2fa-verify", type: "button", disabled: state.secureOtpBusy || state.loginBusy,
@@ -2430,9 +2430,9 @@ function renderLoginView() {
         state.secureOtpErr ? h("p", { id: "tl-secure-otp-err", class: "notice bad", role: "alert" }, window.RaloErrors.text(state.secureOtpErr)) : null),
       legacySecureHost() ? h("div", { class: "tl-secure-section" },
         h("h4", {}, "3. Nhờ bạn bè quét mã QR"),
-        h("p", { class: "inote" }, "Nhờ một người bạn quét mã QR này bằng Zalo (mở Zalo → biểu tượng quét QR. Không quét bằng camera điện thoại, không tự quét bằng chính tài khoản đang đăng nhập)."),
+        h("p", { class: "inote" }, "Nhờ một người bạn quét mã QR này bằng app điện thoại (mở app điện thoại → biểu tượng quét QR. Không quét bằng camera điện thoại, không tự quét bằng chính tài khoản đang đăng nhập)."),
         h("ol", { class: "tl-qr-conds" },
-          h("li", {}, "Đã là bạn bè Zalo trên 15 ngày"),
+          h("li", {}, "Đã là bạn bè trên 15 ngày"),
           h("li", {}, "Không bị khoá tài khoản do vi phạm trong 15 ngày"),
           h("li", {}, "Không hỗ trợ người khác đăng nhập trong 15 ngày")),
         h("div", { class: "tl-qr-box" },
@@ -2442,7 +2442,7 @@ function renderLoginView() {
                 id: "tl-secure-qr-img",
                 class: "tl-qr-img",
                 src: safeQrImg,
-                alt: "Mã QR xác minh Zalo",
+                alt: "Mã QR xác minh",
                 referrerpolicy: "no-referrer",
               })
             : null,
@@ -2566,7 +2566,7 @@ function renderLoginView() {
     id: "tl-password",
     type: "password",
     autocomplete: "current-password",
-    placeholder: "Mật khẩu Zalo",
+    placeholder: "Mật khẩu tài khoản",
     oninput: function (e) { state.password = e.target.value; },
   });
   passIn.value = state.password;
@@ -2594,7 +2594,7 @@ function renderLoginView() {
         h("span", {}, RISK_ACK_LABEL)),
       profileBox,
       h("div", { class: "field" },
-        h("label", { for: "tl-phone" }, "Số điện thoại Zalo"),
+        h("label", { for: "tl-phone" }, "Số điện thoại"),
         phoneIn),
       h("div", { class: "field" },
         h("label", { for: "tl-password" }, "Mật khẩu"),
@@ -2606,8 +2606,8 @@ function renderLoginView() {
 }
 
 var DEVICE_PROFILE_NOTES = {
-  iphone: "Mặc định: Zalo chỉ cho 1 điện thoại đăng nhập cùng lúc — đăng nhập này sẽ đăng xuất Zalo trên điện thoại thật của bạn, và đăng nhập lại trên điện thoại thật sẽ đá phiên này.",
-  ipad: "Khai báo hồ sơ phần cứng iPad (iPad16,3, ZDK dev_type=tablet) trên cùng luồng mật khẩu/OTP iOS để thử giữ điện thoại thật. LƯU Ý: chưa được kiểm chứng với máy chủ Zalo thật (chưa thấy luồng QR iPad riêng trong mã nguồn), nên Zalo vẫn có thể đá điện thoại thật, đòi xác minh thêm hoặc đá máy tính bảng khác — hãy thử bằng tài khoản thử trước.",
+  iphone: "Mặc định: máy chủ chỉ cho 1 điện thoại đăng nhập cùng lúc — đăng nhập này sẽ đăng xuất ứng dụng trên điện thoại thật của bạn, và đăng nhập lại trên điện thoại thật sẽ đá phiên này.",
+  ipad: "Khai báo hồ sơ phần cứng iPad (iPad16,3, dev_type=tablet) trên cùng luồng mật khẩu/OTP iOS để thử giữ điện thoại thật. LƯU Ý: chưa được kiểm chứng với máy chủ thật (chưa thấy luồng QR iPad riêng trong mã nguồn), nên máy chủ vẫn có thể đá điện thoại thật, đòi xác minh thêm hoặc đá máy tính bảng khác — hãy thử bằng tài khoản thử trước.",
 };
 
 function currentDeviceProfile() {
@@ -3518,7 +3518,7 @@ function renderLoggedInView() {
   // 0 bạn bè, 1 chỉ mình tôi, 2 một số bạn bè, 3 bạn bè ngoại trừ. 2/3 chưa có giao diện
   // chọn danh sách bạn bè/nhóm trong trình soạn bài ⇒ hiện đúng chỗ, bấm báo chưa hỗ trợ.
   var PRIV = {
-    friends: { title: "Bạn bè Zalo", sub: "Trừ bạn bè đã bị chặn xem", icon: "friends" },
+    friends: { title: "Bạn bè", sub: "Trừ bạn bè đã bị chặn xem", icon: "friends" },
     only_me: { title: "Mình tôi", sub: "Chỉ mình bạn được xem", icon: "lock" },
   };
   var privCur = PRIV[state.composePrivacy] || PRIV.only_me;
@@ -3540,7 +3540,7 @@ function renderLoggedInView() {
     h("div", { class: "tn-priv-panel" },
       h("div", { class: "tn-priv-head" }, h("strong", {}, "Ai được xem bài đăng này?"),
         h("button", { type: "button", class: "tn-priv-done", onclick: function () { state.composePrivOpen = false; draw(); } }, "XONG")),
-      privRow("friends", "Bạn bè Zalo", "Trừ bạn bè đã bị chặn xem", "friends"),
+      privRow("friends", "Bạn bè", "Trừ bạn bè đã bị chặn xem", "friends"),
       privRow("only_me", "Mình tôi", "Chỉ mình bạn được xem", "lock"),
       privRow("some", "Một số bạn bè", "Chọn bạn bè được xem", "tag"),
       privRow("some_contacts", "Bạn bè từ danh bạ", "Chọn bạn bè được xem từ danh bạ", null, true),
@@ -3820,7 +3820,7 @@ function renderLoggedInView() {
         h("strong", {}, "Gắn thẻ bạn bè (" + state.composeTags.length + "/20)"),
         h("button", { type: "button", class: "tn-chip-x", onclick: function () { state.composeTagOpen = false; draw(); } }, "Xong")),
       state.friendsList.length > 0
-        ? h("p", { class: "inote" }, "Từ danh bạ Zalo và người tương tác trong Nhật ký.")
+        ? h("p", { class: "inote" }, "Từ danh bạ và người tương tác trong Nhật ký.")
         : (!state.friendsLoading
           ? h("p", { class: "inote" }, "Chưa tải được danh bạ — hiện người đã tương tác trong Nhật ký (hoặc nhập UID bên dưới).")
           : null),

@@ -371,7 +371,7 @@ fn render_txt(
             row.time_local.as_str()
         };
         let recall_tag = if row.recalled { " [Đã thu hồi]" } else { "" };
-        let expired_tag = if row.expired { " [Đã tự huỷ trên Zalo]" } else { "" };
+        let expired_tag = if row.expired { " [Đã tự huỷ (máy chủ)]" } else { "" };
         let ralo_deleted_tag = if row.ralo_deleted { " [Đã tự xoá (Ralo)]" } else { "" };
         let _ = writeln!(out, "[{ts}] {}{recall_tag}{expired_tag}{ralo_deleted_tag}:", row.sender);
         if !row.reply_text.is_empty() || !row.reply_sender.is_empty() {
@@ -468,7 +468,7 @@ h1{font-size:20px;margin:0 0 8px 0;}
         let sender_esc = escape_html(&row.sender);
         let time_esc = escape_html(&row.time_local);
         let exp_badge = if row.expired {
-            r##" <span class="expired-badge">[Đã tự huỷ trên Zalo]</span>"##
+            r##" <span class="expired-badge">[Đã tự huỷ (máy chủ)]</span>"##
         } else {
             ""
         };

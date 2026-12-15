@@ -1869,6 +1869,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         // Stable sequence independent of message timestamp, deletion, VACUUM and rowid reuse.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS drive_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_type TEXT, thread_id TEXT, dedup_key TEXT);
+CREATE INDEX IF NOT EXISTS idx_drive_changes_key ON drive_changes(thread_type,thread_id,dedup_key);
 CREATE TRIGGER IF NOT EXISTS drive_insert AFTER INSERT ON messages BEGIN INSERT INTO drive_changes(thread_type,thread_id,dedup_key) VALUES(NEW.thread_type,NEW.thread_id,NEW.dedup_key); END;
 CREATE TRIGGER IF NOT EXISTS drive_update AFTER UPDATE ON messages BEGIN INSERT INTO drive_changes(thread_type,thread_id,dedup_key) VALUES(NEW.thread_type,NEW.thread_id,NEW.dedup_key); END;
 CREATE TRIGGER IF NOT EXISTS drive_delete AFTER DELETE ON messages BEGIN INSERT INTO drive_changes(thread_type,thread_id,dedup_key) VALUES(OLD.thread_type,OLD.thread_id,OLD.dedup_key); END;")?;
@@ -6223,10 +6224,10 @@ mod tests {
                 }
             }
         });
-        assert!(store.record("group", "7953696368991176113", &video).unwrap());
-        assert_eq!(store.m7_attachment("group", "7953696368991176113", "8533300531212").unwrap().unwrap()["id"], "8533300531212");
-        assert_eq!(store.m7_attachment("group", "7953696368991176113", "1795735224819").unwrap().unwrap()["id"], "8533300531212");
-        assert!(store.m7_attachment("group", "7953696368991176113", "").unwrap().is_none());
+        assert!(store.record("group", "7500000000000006113", &video).unwrap());
+        assert_eq!(store.m7_attachment("group", "7500000000000006113", "8533300531212").unwrap().unwrap()["id"], "8533300531212");
+        assert_eq!(store.m7_attachment("group", "7500000000000006113", "1795735224819").unwrap().unwrap()["id"], "8533300531212");
+        assert!(store.m7_attachment("group", "7500000000000006113", "").unwrap().is_none());
     }
 
     #[test]

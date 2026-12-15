@@ -35,7 +35,7 @@ pub(super) async fn start(State(app): State<Arc<App>>, request: Request) -> Resp
         Ok(data) => data, Err(error) => return send::upstream(error),
     };
     let Some(id) = request_id(&data, 0) else {
-        return (StatusCode::BAD_GATEWAY, Json(json!({"ok":false,"error":"Zalo khong tra req_id"}))).into_response();
+        return (StatusCode::BAD_GATEWAY, Json(json!({"ok":false,"error":"may chu khong tra req_id"}))).into_response();
     };
     let results = &receive.ingress.voice2text;
     let item = if wait == 0.0 { results.get(&id) } else { results.wait(&id, Duration::from_secs_f64(wait)).await };
@@ -99,7 +99,7 @@ mod tests {
         let path = "/api/voice2text?account=two";
         assert_eq!(send(&app,"POST",path,&cookie,r#"{"url":"file:///fake"}"#).await.0,400);
         assert_eq!(send(&app,"POST",path,&cookie,r#"{"url":"https://example.invalid/missing.aac"}"#).await.2,
-            json!({"ok":false,"error":"Zalo khong tra req_id"}));
+            json!({"ok":false,"error":"may chu khong tra req_id"}));
         let (status, _, result) = send(&app,"POST",path,&cookie,r#"{"url":"https://example.invalid/fake.aac","wait":4}"#).await;
         assert_eq!(status,200);
         let expected = json!({"ok":true,"done":true,"text":"fake transcript","error":null,"at":result["at"]});

@@ -1009,7 +1009,7 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
         my_avatars,
         profiles,
         history,
-        "Tổng hợp hoạt động hồ sơ mạng xã hội bạn bè và kho ảnh đại diện (Zalo Web/PC không cung cấp API dòng thời gian đầy đủ như di động).",
+        "Tổng hợp hoạt động hồ sơ mạng xã hội bạn bè và kho ảnh đại diện (phiên Web/PC không cung cấp API dòng thời gian đầy đủ như di động).",
     )
     .await)
 }

@@ -219,7 +219,7 @@ fn result(result: Result<Value, crate::calls::service::CallServiceError>) -> Res
         Err(CallServiceError::Unsupported("group_call_unsupported")) => Json(json!({"ok":false,"error":"group_call_unsupported","hint":"app chua ho tro cuoc goi nhom"})).into_response(),
         Err(CallServiceError::Conflict("upgrade_video_unsupported")) => (
             StatusCode::CONFLICT,
-            Json(json!({"ok": false, "error": "upgrade_video_unsupported", "hint": "Zalo khong ho tro chuyen cuoc goi thoai sang video"})),
+            Json(json!({"ok": false, "error": "upgrade_video_unsupported", "hint": "May chu khong ho tro chuyen cuoc goi thoai sang video"})),
         ).into_response(),
         Err(CallServiceError::Conflict(code)) => (
             StatusCode::CONFLICT,

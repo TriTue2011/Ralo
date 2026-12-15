@@ -35,7 +35,7 @@ pub(super) fn upstream_for_ttl(e:chat::Error,explicit_ttl:bool)->Response {
             return upstream(e);
         }
     }
-    error(StatusCode::BAD_GATEWAY,&format!("Zalo từ chối thời lượng tự xoá hoặc yêu cầu gửi tin: {e}"))
+    error(StatusCode::BAD_GATEWAY,&format!("Máy chủ từ chối thời lượng tự xoá hoặc yêu cầu gửi tin: {e}"))
 }
 pub(super) fn kind(body:&Value)->Result<&str,Response> {
     match body.get("type").and_then(Value::as_str).unwrap_or(if body.get("type").is_none(){"user"}else{""}) {

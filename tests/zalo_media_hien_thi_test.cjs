@@ -353,7 +353,7 @@ test("1. Dữ liệu thật MAU.anh_tu_gui: 2 ảnh cùng group_layout_id + 1 �
 test("2. Album 3 ảnh camera HA khác sender_id và extraData-only -> renderMsgs() gom 1 lưới .album.n3; gid=0 bị loại", () => {
   const { hook, getEl } = createSandbox();
   hook.S.uid = "9100000000000002936";
-  hook.S.cur = { id: "7953696368991176113", type: "group", name: "Camera" };
+  hook.S.cur = { id: "7500000000000006113", type: "group", name: "Camera" };
 
   const GID = "1795753504835";
   const m1 = {
@@ -418,7 +418,7 @@ test("3. Đột biến album: lọc lại theo sender_id -> 3 ảnh khác sender
 
   const { hook, getEl } = createSandbox({ src: mutatedSrc });
   hook.S.uid = "9100000000000002936";
-  hook.S.cur = { id: "7953696368991176113", type: "group" };
+  hook.S.cur = { id: "7500000000000006113", type: "group" };
 
   const GID = "1795753504835";
   hook.mergeMsgs([
@@ -438,7 +438,7 @@ test("3. Đột biến album: lọc lại theo sender_id -> 3 ảnh khác sender
 test("4. Video MAU.view_404: preload=metadata + poster=?thumb=1; không thumb không gắn poster; đột biến preload=auto -> đỏ", () => {
   const { hook } = createSandbox();
   hook.S.uid = "9100000000000002936";
-  hook.S.cur = { id: "7953696368991176113", type: "group" };
+  hook.S.cur = { id: "7500000000000006113", type: "group" };
 
   for (const row of MAU.view_404) {
     const m = hook.normMsg(rowToMsg(row));
@@ -471,7 +471,7 @@ test("4. Video MAU.view_404: preload=metadata + poster=?thumb=1; không thumb kh
   assert.notEqual(mutatedSrc, appSrc);
   const { hook: mutatedHook } = createSandbox({ src: mutatedSrc });
   mutatedHook.S.uid = "9100000000000002936";
-  mutatedHook.S.cur = { id: "7953696368991176113", type: "group" };
+  mutatedHook.S.cur = { id: "7500000000000006113", type: "group" };
   const mutatedVid = mutatedHook.bubbleBody(mutatedHook.normMsg(rowToMsg(MAU.view_404[0]))).querySelector("video");
   assert.notEqual(mutatedVid.getAttribute("preload"), "metadata", "đột biến bỏ preload=metadata khiến kiểm thử đỏ");
 });

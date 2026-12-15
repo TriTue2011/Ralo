@@ -20,7 +20,7 @@ pub(super) async fn diagnostics(State(app): State<Arc<App>>, headers: HeaderMap)
     let receive = app.zalo.receive_status();
     // Chỉ dùng cờ/trạng thái đã chọn; không đưa env, log, uid, đường đĩa hay lỗi mạng tự do vào báo cáo.
     let sync = match receive["sync"].as_str() { Some("running") => "running", Some("error") => "error", _ => "idle" };
-    let text = format!("== Zalo Call — báo cáo chẩn đoán Rust ==\nphiên bản nhị phân: {}\nhệ điều hành: {}\nWebUI: {}\nđã đăng nhập Zalo: {}\nđồng bộ: {}\nPIN riêng tư: {}\nmedia engine: {}\nHTTPS: rustls, xác minh chứng chỉ; không thực hiện probe mạng trong báo cáo.\nNhật ký: không nhúng log vào báo cáo.\n",
+    let text = format!("== Ralo — báo cáo chẩn đoán Rust ==\nphiên bản nhị phân: {}\nhệ điều hành: {}\nWebUI: {}\nđã đăng nhập máy chủ: {}\nđồng bộ: {}\nPIN riêng tư: {}\nmedia engine: {}\nHTTPS: rustls, xác minh chứng chỉ; không thực hiện probe mạng trong báo cáo.\nNhật ký: không nhúng log vào báo cáo.\n",
         env!("CARGO_PKG_VERSION"), std::env::consts::OS, app.config.ui, app.zalo.is_logged_in(), sync, app.config.pin.is_some(), engine(&app)["attached"]);
     Json(json!({"text":text})).into_response()
 }
@@ -139,7 +139,7 @@ pub(super) fn catalog_value() -> Value {
             {"id":"board","label":"Bảng tin / bình chọn / việc"},
             {"id":"sticker","label":"Nhãn dán / GIF"},
             {"id":"call","label":"Cuộc gọi"},
-            {"id":"zcloud","label":"Đám mây (ZCloud)"},
+            {"id":"zcloud","label":"Đám mây"},
             {"id":"media","label":"Kho lưu trữ / tệp"},
             {"id":"auth","label":"Xác thực / mã hóa"},
             {"id":"sync","label":"Đồng bộ"}
@@ -229,7 +229,7 @@ pub(super) fn service_status_trace(app: &App) -> String {
     let kc = &v["kiem_chung"];
     let mut out = String::new();
     out.push_str("== Ralo — tinh trang dich vu (B8) ==\n");
-    out.push_str(&format!("phien ban nhi phan: {}\nhe dieu hanh: {}\nwebui: {}\nda dang nhap Zalo: {}\n",
+    out.push_str(&format!("phien ban nhi phan: {}\nhe dieu hanh: {}\nwebui: {}\nda dang nhap may chu: {}\n",
         v["phien_ban_nhi_phan"].as_str().unwrap_or("?"),
         v["he_dieu_hanh"].as_str().unwrap_or("?"),
         v["webui"].as_bool().unwrap_or(false),

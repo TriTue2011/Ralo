@@ -9,7 +9,7 @@ const pick = (name) => { const m = src.match(new RegExp(`^const ${name} = .*$`, 
 test("URL xem/tải tệp và hình nền luôn ghim tài khoản đang xem", () => {
   const code = [pick("withAcct"), pick("wpUrl"), pick("wpPackUrl"), pick("downloadUrl"), pick("viewUrl"),
     "return { withAcct, wpUrl, wpPackUrl, downloadUrl, viewUrl };"].join("\n");
-  const S = { uid: "9100000000000002936", cur: { id: "7953696368991176113" } };
+  const S = { uid: "9100000000000002936", cur: { id: "7500000000000006113" } };
   const f = new Function("S", "window", "typeParam", code)(S, {}, () => "group");
   const m = { _id: "8525783246079" };
   for (const url of [f.viewUrl(m), f.viewUrl(m, true), f.downloadUrl(m), f.wpUrl("a.jpg"), f.wpPackUrl("p.jpg")]) {

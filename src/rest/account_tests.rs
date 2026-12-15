@@ -72,11 +72,11 @@ async fn m7_post_routes_and_info_endpoints_respect_body_account_and_mismatch() {
 
     let (code, _, diag_two) = send(&app, "GET", "/api/diagnostics?account=two", &cookie, "").await;
     assert_eq!(code, 200);
-    assert!(diag_two["text"].as_str().unwrap().contains("đã đăng nhập Zalo: false"));
+    assert!(diag_two["text"].as_str().unwrap().contains("đã đăng nhập máy chủ: false"));
 
     let (code, _, diag_one) = send(&app, "GET", "/api/diagnostics?account=one", &cookie, "").await;
     assert_eq!(code, 200);
-    assert!(diag_one["text"].as_str().unwrap().contains("đã đăng nhập Zalo: true"));
+    assert!(diag_one["text"].as_str().unwrap().contains("đã đăng nhập máy chủ: true"));
 
     let (code, _, body) = send(&app, "GET", "/api/engine/status?account=unknown", &cookie, "").await;
     assert_eq!((code, body), (404, json!({"error":"khong_ro_tai_khoan"})));
@@ -1384,7 +1384,7 @@ async fn accounts_list_reports_mode_aware_login_for_mobile_active_expired_and_pc
 
     let (dcode, _, diag) = send(&app, "GET", "/api/diagnostics?account=200", &cookie, "").await;
     assert_eq!(dcode, 200);
-    assert!(diag["text"].as_str().unwrap().contains("đã đăng nhập Zalo: true"));
+    assert!(diag["text"].as_str().unwrap().contains("đã đăng nhập máy chủ: true"));
 
     let (scode, _, svc_st) = send(&app, "GET", "/api/svc/status?account=200", &cookie, "").await;
     assert_eq!(scode, 200);

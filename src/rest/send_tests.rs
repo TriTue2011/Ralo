@@ -815,7 +815,7 @@ async fn auto_delete_options_preview_validation_ttl_errors_and_session_status() 
     assert_eq!(code, 502);
     assert_eq!(
         ttl_err,
-        json!({"error": "Zalo từ chối thời lượng tự xoá hoặc yêu cầu gửi tin: outer error_code=114"})
+        json!({"error": "Máy chủ từ chối thời lượng tự xoá hoặc yêu cầu gửi tin: outer error_code=114"})
     );
 
     // 6. /api/status includes sessions.pc_web, sessions.phone, health.session_type, health.last_transport_end.

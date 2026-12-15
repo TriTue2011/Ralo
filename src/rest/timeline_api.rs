@@ -146,7 +146,7 @@ fn unwrap_socket_data_with_zcid(resp: Value, zcid: Option<&str>) -> Result<Value
                 .get("error_message")
                 .or_else(|| resp.get("errMessage"))
                 .and_then(Value::as_str)
-                .unwrap_or("Zalo trả mã lỗi")
+                .unwrap_or("Máy chủ trả mã lỗi")
                 .to_owned();
             if ec == ERR_SESSION_EXPIRED || ec == ERR_FEMC_INVALID_SESSION {
                 return Err(MobileError::SessionExpired {
@@ -207,7 +207,7 @@ fn unwrap_socket_data_with_zcid(resp: Value, zcid: Option<&str>) -> Result<Value
                     )
                 {
                     return Err(MobileError::Crypto(
-                        "Không giải mã được dữ liệu ZCID từ máy chủ Zalo".into(),
+                        "Không giải mã được dữ liệu phiên từ máy chủ".into(),
                     ));
                 }
             }
@@ -1179,7 +1179,7 @@ fn options_catalog() -> Value {
             "colors": {"encoding": "signed_i32", "values": []},
             "backgrounds": [], "fonts": [], "font_sizes": [], "alignments": [], "render_types": [],
             "catalog_status": "observed", "templates": [], "source": "account_feed", "preview_images_available": false, "catalog_endpoint": null,
-            "reason": "Chỉ các mã đã gặp trong feed tài khoản; nguồn ZolaKit không cung cấp catalog/phông/ảnh nền."},
+            "reason": "Chỉ các mã đã gặp trong feed tài khoản; nguồn di động không cung cấp catalog/phông/ảnh nền."},
         "supported_settings": {
             "text": ["privacy", "typofeed_id", "typofeed", "tags", "location", "checkin"],
             "photo": ["privacy", "typofeed_id", "typofeed", "tags", "location", "song"],

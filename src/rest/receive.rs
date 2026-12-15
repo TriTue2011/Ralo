@@ -204,7 +204,7 @@ async fn finalize_contacts_response(
                         .or_else(|| book.name("user", &raw_tid))
                         .unwrap_or_else(|| {
                             if meta.is_bot {
-                                "Zalo Bot".to_owned()
+                                "Bot".to_owned()
                             } else {
                                 crate::zalo::contacts::PLACEHOLDER_OA.to_owned()
                             }
@@ -230,7 +230,7 @@ async fn finalize_contacts_response(
                     .or_else(|| book.name("user", &raw_id))
                     .unwrap_or_else(|| {
                         if meta.is_bot {
-                            "Zalo Bot".to_owned()
+                            "Bot".to_owned()
                         } else {
                             crate::zalo::contacts::PLACEHOLDER_OA.to_owned()
                         }

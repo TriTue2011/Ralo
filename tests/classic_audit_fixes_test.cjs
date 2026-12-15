@@ -952,7 +952,7 @@ describe("Classic WebUI audit fixes", () => {
     assert.equal(getEl("chat-empty").hidden, true);
     assert.equal(getEl("chat-notice").hidden, false);
     assert.ok(getEl("chat-notice").textContent.includes("1/2"));
-    assert.ok(getEl("chat-notice").textContent.includes("Hết thời gian chờ máy chủ Zalo"));
+    assert.ok(getEl("chat-notice").textContent.includes("Hết thời gian chờ máy chủ"));
     assert.equal(getEl("chat-input").value, "b".repeat(1000));
 
     getEl("btn-chat-send").click();
@@ -1050,7 +1050,7 @@ describe("Classic WebUI audit fixes", () => {
     case3.api.setCurrentThread({ id: "t1", type: "user", name: "Peer 1" });
     await case3.api.loadThreadHistory();
     assert.equal(case3.getEl("chat-notice").hidden, false);
-    assert.ok(case3.getEl("chat-notice").textContent.includes("Hết thời gian chờ máy chủ Zalo"));
+    assert.ok(case3.getEl("chat-notice").textContent.includes("Hết thời gian chờ máy chủ"));
 
     // Case 4: non-partial error without partial: true restores full original text
     case3.sandbox._fetch = async (url) => {
@@ -1120,7 +1120,7 @@ describe("Classic WebUI audit fixes", () => {
       "Tiêu đề",
       "Màu cho chế độ auto",
       "Emoji (chèn đầu tin)",
-      "Emoji Zalo (mã /-heart…)",
+      "Emoji (mã /-heart…)",
       "Tự thêm emoji",
       "Tự nhấn mạnh số (màu)",
     ];
@@ -1139,7 +1139,7 @@ describe("Classic WebUI audit fixes", () => {
       fieldsByLabel["Tiêu đề"].value = "on";
       fieldsByLabel["Màu cho chế độ auto"].value = "green";
       fieldsByLabel["Emoji (chèn đầu tin)"].value = "ok";
-      fieldsByLabel["Emoji Zalo (mã /-heart…)"].value = "heart";
+      fieldsByLabel["Emoji (mã /-heart…)"].value = "heart";
       fieldsByLabel["Tự thêm emoji"].value = "true";
       fieldsByLabel["Tự nhấn mạnh số (màu)"].value = "red";
     };
@@ -1198,7 +1198,7 @@ describe("Classic WebUI audit fixes", () => {
     }
     assert.ok(getEl("svc-result").className.includes("svc-err"));
     assert.ok(getEl("svc-result").textContent.includes("1/2"));
-    assert.ok(getEl("svc-result").textContent.includes("Hết thời gian chờ máy chủ Zalo"));
+    assert.ok(getEl("svc-result").textContent.includes("Hết thời gian chờ máy chủ"));
 
     // Retry: click Gửi again -> must send only remaining 1000 chars without re-applying format/style/emoji
     sendBtn.click();

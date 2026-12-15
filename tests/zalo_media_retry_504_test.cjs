@@ -333,13 +333,13 @@ function createSandbox(opts = {}) {
   return { sandbox, hook: hookData, document, getEl };
 }
 
-const GROUP_A = { id: "7953696368991176113", type: "group", name: "Nhóm A" };
+const GROUP_A = { id: "7500000000000006113", type: "group", name: "Nhóm A" };
 const GROUP_B = { id: "1226188476715737044", type: "group", name: "Nhóm B" };
 const ACCOUNT = "9100000000000002936";
 
 test("0. retryViewUrl strips old _r=<n> cleanly and leaves non-/api/file/view URLs untouched", () => {
   const { hook } = createSandbox();
-  assert.equal(hook.MEDIA_SLOW_MSG, "Máy chủ Zalo chậm, thử lại");
+  assert.equal(hook.MEDIA_SLOW_MSG, "Máy chủ chậm, thử lại");
   assert.equal(hook.retryViewUrl("/api/file/view?a=1&_r=1", 2), "/api/file/view?a=1&_r=2");
   assert.equal(hook.retryViewUrl("/api/file/view?a=1&_r=1&b=2", 2), "/api/file/view?a=1&b=2&_r=2");
   assert.equal(hook.retryViewUrl("/api/file/view?_r=1&a=1", 2), "/api/file/view?a=1&_r=2");
@@ -380,7 +380,7 @@ test("1. Video <video src='/api/file/view?...'>: 1st error auto-retries once (_r
   assert.equal(loadCalls, 1);
   const notice = wrap.querySelector("div.media-retry");
   assert.ok(notice, "phải hiện .media-retry sau khi thử lại tự động vẫn lỗi");
-  assert.match(notice.textContent, /Máy chủ Zalo chậm, thử lại/);
+  assert.match(notice.textContent, /Máy chủ chậm, thử lại/);
   const btn = notice.querySelector("button.media-retry-btn");
   assert.ok(btn);
   assert.equal(btn.textContent, "Thử lại");
@@ -448,7 +448,7 @@ test("2. Photo <img src='/api/file/view?...'> without external thumb: 1st error 
   assert.ok(notice);
   assert.equal(box.children[0], a);
   assert.equal(box.children[1], notice);
-  assert.match(notice.textContent, /Máy chủ Zalo chậm, thử lại/);
+  assert.match(notice.textContent, /Máy chủ chậm, thử lại/);
 
   // Clicking .media-retry-text stops propagation and does not open #lightbox
   const textEl = notice.querySelector(".media-retry-text");
@@ -505,7 +505,7 @@ test("3. Photo with external safeThumb: 1st error auto-retries /api/file/view (_
   const notice = box.querySelector("div.media-retry");
   assert.ok(notice);
   assert.equal(box.children[1], notice);
-  assert.match(notice.textContent, /Máy chủ Zalo chậm, thử lại/);
+  assert.match(notice.textContent, /Máy chủ chậm, thử lại/);
 
   const textEvt = notice.querySelector(".media-retry-text").click();
   assert.equal(textEvt.propagationStopped, true);
@@ -522,7 +522,7 @@ test("3. Photo with external safeThumb: 1st error auto-retries /api/file/view (_
   assert.ok(box.querySelector("div.media-retry"));
 });
 
-test("4. redownload() and saveToDevice() on HTTP 504 show toast containing 'Máy chủ Zalo chậm, thử lại'", async () => {
+test("4. redownload() and saveToDevice() on HTTP 504 show toast containing 'Máy chủ chậm, thử lại'", async () => {
   const { hook, getEl } = createSandbox({
     fetch: async (url) => {
       if (String(url).includes("/api/file/redownload")) {
@@ -557,13 +557,13 @@ test("4. redownload() and saveToDevice() on HTTP 504 show toast containing 'Máy
   await hook.redownload(m);
   const toastEl = getEl("toast");
   assert.equal(toastEl.hidden, false);
-  assert.match(toastEl.textContent, /Máy chủ Zalo chậm, thử lại/);
+  assert.match(toastEl.textContent, /Máy chủ chậm, thử lại/);
 
   toastEl.textContent = "";
   toastEl.hidden = true;
   await hook.saveToDevice(m);
   assert.equal(toastEl.hidden, false);
-  assert.match(toastEl.textContent, /Máy chủ Zalo chậm, thử lại/);
+  assert.match(toastEl.textContent, /Máy chủ chậm, thử lại/);
 });
 
 test("5. openLightbox on /api/file/view image: 1st error retries _r=1, 2nd falls back to thumb, 3rd shows slow notice in lb-cap", () => {
@@ -588,7 +588,7 @@ test("5. openLightbox on /api/file/view image: 1st error retries _r=1, 2nd falls
 
   img.dispatchEvent({ type: "error", bubbles: false });
   assert.equal(cap.hidden, false);
-  assert.equal(cap.textContent, "Máy chủ Zalo chậm, thử lại");
+  assert.equal(cap.textContent, "Máy chủ chậm, thử lại");
   hook.closeLightbox();
 });
 
@@ -699,7 +699,7 @@ test("8. openLightbox #lb-next / #lb-prev reset retriedView/triedThumb/capEl and
   img.dispatchEvent({ type: "error", bubbles: false });
   assert.notEqual(img.src, "javascript:alert(1)");
   assert.equal(cap.hidden, false);
-  assert.equal(cap.textContent, "Máy chủ Zalo chậm, thử lại");
+  assert.equal(cap.textContent, "Máy chủ chậm, thử lại");
 
   // Navigate next -> cap resets to item[1].caption, retriedView & triedThumb reset
   nextBtn.click();
@@ -745,22 +745,22 @@ test("9. api() and apiForm() HTTP 504 handling with JSON { error: 'het gio tai t
 
   const r1 = await hook.api("/api/test", "GET");
   assert.equal(r1.status, 504);
-  assert.equal(r1.error, "Máy chủ Zalo chậm, thử lại");
+  assert.equal(r1.error, "Máy chủ chậm, thử lại");
   assert.equal(r1.code, "timeout");
 
   const r2 = await hook.apiForm("/api/upload", {});
   assert.equal(r2.status, 504);
-  assert.equal(r2.error, "Máy chủ Zalo chậm, thử lại");
+  assert.equal(r2.error, "Máy chủ chậm, thử lại");
   assert.equal(r2.code, "timeout");
 
   mode = "non-json";
   const r3 = await hook.api("/api/test", "GET");
   assert.equal(r3.status, 504);
-  assert.equal(r3.error, "Máy chủ Zalo chậm, thử lại");
+  assert.equal(r3.error, "Máy chủ chậm, thử lại");
 
   const r4 = await hook.apiForm("/api/upload", {});
   assert.equal(r4.status, 504);
-  assert.equal(r4.error, "Máy chủ Zalo chậm, thử lại");
+  assert.equal(r4.error, "Máy chủ chậm, thử lại");
 });
 
 const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));

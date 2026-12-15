@@ -2713,7 +2713,7 @@ async fn get_catalog_list_maps_server_112_to_clear_business_error_and_accepts_em
     assert_eq!(b_112["action"], "get_catalog_list");
     let msg = b_112["message"].as_str().unwrap_or("");
     assert!(!msg.trim().is_empty(), "{b_112}");
-    assert!(msg.contains("Zalo Business"), "{b_112}");
+    assert!(msg.contains("tài khoản Business"), "{b_112}");
 
     let (c_500, _, b_500) = send(&app, "POST", "/api/svc/get_catalog_list", &cookie, "{}").await;
     assert_eq!(c_500, 502, "{b_500}");

@@ -185,7 +185,7 @@ mod tests {
                         {
                             "actionId": "9001003",
                             "cliMsgId": "c9001003",
-                            "idTo": "7953696368991176113",
+                            "idTo": "7500000000000006113",
                             "msgId": "9001003",
                             "msgType": "chat.reaction",
                             "ts": "1793984355845",
@@ -255,12 +255,12 @@ mod tests {
 
         await_reactions(&app, "/api/reaction/list?thread_type=user&thread_id=2006620018766825736", &cookie, expected_peer.clone()).await;
         await_reactions(&app, "/api/reaction/list?thread_type=user&thread_id=7602591761395115371", &cookie, expected_self_thread.clone()).await;
-        await_reactions(&app, "/api/reaction/list?thread_type=group&thread_id=7953696368991176113", &cookie, expected_group.clone()).await;
+        await_reactions(&app, "/api/reaction/list?thread_type=group&thread_id=7500000000000006113", &cookie, expected_group.clone()).await;
 
         let persisted = crate::zalo::reaction::Reactions::open(&root.0, "fake-own");
         assert_eq!(persisted.for_thread("user", "2006620018766825736"), expected_peer);
         assert_eq!(persisted.for_thread("user", "7602591761395115371"), expected_self_thread);
-        assert_eq!(persisted.for_thread("group", "7953696368991176113"), expected_group);
+        assert_eq!(persisted.for_thread("group", "7500000000000006113"), expected_group);
 
         let _ = done_tx.send(());
         drop(app);

@@ -3803,13 +3803,13 @@ mod tests {
         let data = serde_json::json!({
             "_ws_cmd": 524, "_ws_sub": 0,
             "clearUnreads": [
-                {"idTo": "7953696368991176113", "isGroup": 1, "lastMsgId": "8536001214894", "ts": "1795768504000", "type": 0},
+                {"idTo": "7500000000000006113", "isGroup": 1, "lastMsgId": "8536001214894", "ts": "1795768504000", "type": 0},
                 {"idTo": "fake-peer-1", "isGroup": 0, "lastMsgId": "8536001214900", "ts": 1795768505000_u64, "type": 0}
             ],
             "delivereds": [], "eesession": [], "groupMsgs": [], "groupSeens": [], "more": 0, "msgs": [], "pageMsgs": [], "seens": []
         });
         let ev = self_seen_events(&data, "fake-own");
-        assert!(ev.contains(&("group".into(), "7953696368991176113".into(), Some(1795768504000.0), Some("8536001214894".into()))), "{ev:?}");
+        assert!(ev.contains(&("group".into(), "7500000000000006113".into(), Some(1795768504000.0), Some("8536001214894".into()))), "{ev:?}");
         assert!(ev.contains(&("user".into(), "fake-peer-1".into(), Some(1795768505000.0), Some("8536001214900".into()))), "{ev:?}");
         assert_eq!(ev.len(), 2);
     }
@@ -3945,7 +3945,7 @@ mod tests {
             ],
             "statusMap": {
                 "clearUnreads": [
-                    {"idTo": "g7953696368991176113", "isGroup": 1, "lastMsgId": "mg1", "ts": 1700000003000_i64, "type": 0}
+                    {"idTo": "g7500000000000006113", "isGroup": 1, "lastMsgId": "mg1", "ts": 1700000003000_i64, "type": 0}
                 ]
             }
         });
@@ -3955,7 +3955,7 @@ mod tests {
         // lastMsgId="0" luôn bỏ, kể cả có ts — theo ctdozlite unread.rs::merge_read_points (và test phone_sync peer-v2)
         assert!(!ev.iter().any(|e| e.1 == "zero-with-ts" || e.1 == "zero-1"), "{ev:?}");
         assert!(ev.contains(&("user".into(), "peer-2".into(), Some(1700000002000.0), Some("m2".into()))), "{ev:?}");
-        assert!(ev.contains(&("group".into(), "7953696368991176113".into(), Some(1700000003000.0), Some("mg1".into()))), "{ev:?}");
+        assert!(ev.contains(&("group".into(), "7500000000000006113".into(), Some(1700000003000.0), Some("mg1".into()))), "{ev:?}");
 
         let data_str = json!({
             "statusMap": json!({
@@ -4035,8 +4035,8 @@ mod tests {
                 {"msgId": "u2", "uidFrom": "peer-1", "idTo": "fake-own", "content": "b", "ts": 1700000002000_i64}
             ],
             "groupMsgs": [
-                {"msgId": "g1", "uidFrom": "peer-1", "idTo": "7953696368991176113", "content": "ga", "ts": 1700000004000_i64},
-                {"msgId": "g2", "uidFrom": "peer-2", "idTo": "7953696368991176113", "content": "gb", "ts": 1700000005000_i64}
+                {"msgId": "g1", "uidFrom": "peer-1", "idTo": "7500000000000006113", "content": "ga", "ts": 1700000004000_i64},
+                {"msgId": "g2", "uidFrom": "peer-2", "idTo": "7500000000000006113", "content": "gb", "ts": 1700000005000_i64}
             ]
         })).await.unwrap();
         for _ in 0..4 {
@@ -4046,25 +4046,25 @@ mod tests {
         let unread_of = |tid: &str| {
             store.threads().unwrap().into_iter().find(|t| t["thread_id"] == tid).unwrap()["unread"].as_u64().unwrap()
         };
-        assert_eq!((unread_of("peer-1"), unread_of("7953696368991176113")), (2, 2));
+        assert_eq!((unread_of("peer-1"), unread_of("7500000000000006113")), (2, 2));
 
         let batch = json!({
             "_ws_cmd": 524,
             "clearUnreads": [
                 {"idTo": "peer-1", "isGroup": 0, "lastMsgId": "u2", "ts": 1700000002000_i64, "type": 0},
-                {"idTo": "g7953696368991176113", "isGroup": 1, "lastMsgId": "g2", "ts": 1700000005000_i64, "type": 0}
+                {"idTo": "g7500000000000006113", "isGroup": 1, "lastMsgId": "g2", "ts": 1700000005000_i64, "type": 0}
             ],
             "msgs": [
                 {"msgId": "u-new", "uidFrom": "peer-1", "idTo": "fake-own", "content": "ignored", "ts": 1700000009000_i64}
             ],
             "groupMsgs": [
-                {"msgId": "g-new", "uidFrom": "peer-1", "idTo": "7953696368991176113", "content": "ignored-g", "ts": 1700000009000_i64}
+                {"msgId": "g-new", "uidFrom": "peer-1", "idTo": "7500000000000006113", "content": "ignored-g", "ts": 1700000009000_i64}
             ]
         });
 
         let res = ingress.apply_self_seen_only(&batch).await.unwrap();
         assert_eq!(res, (2, 2));
-        assert_eq!((unread_of("peer-1"), unread_of("7953696368991176113")), (0, 0));
+        assert_eq!((unread_of("peer-1"), unread_of("7500000000000006113")), (0, 0));
 
         let ev1 = sub.next().await;
         let ev2 = sub.next().await;
@@ -4075,11 +4075,11 @@ mod tests {
             (ev2["thread_type"].as_str(), ev2["thread_id"].as_str(), ev2["unread"].as_u64()),
         ];
         assert!(pairs.contains(&(Some("user"), Some("peer-1"), Some(0))), "{pairs:?}");
-        assert!(pairs.contains(&(Some("group"), Some("7953696368991176113"), Some(0))), "{pairs:?}");
+        assert!(pairs.contains(&(Some("group"), Some("7500000000000006113"), Some(0))), "{pairs:?}");
         assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
 
         assert_eq!(store.history("user", "peer-1", 10, 0, None).unwrap().0.len(), 2);
-        assert_eq!(store.history("group", "7953696368991176113", 10, 0, None).unwrap().0.len(), 2);
+        assert_eq!(store.history("group", "7500000000000006113", 10, 0, None).unwrap().0.len(), 2);
     }
 
     #[tokio::test]
@@ -4250,7 +4250,7 @@ mod tests {
                 {"uidFrom": "0", "idTo": "peer-1", "content": {"rMsg": [{"rMsgId": "m-self", "rIcon": "like"}]}}
             ],
             "reactGroups": [
-                {"groupId": "g7953696368991176113", "uidFrom": "peer-2", "msgId": "m-grp", "icon": "haha"}
+                {"groupId": "g7500000000000006113", "uidFrom": "peer-2", "msgId": "m-grp", "icon": "haha"}
             ]
         })).await.unwrap();
 
@@ -4262,7 +4262,7 @@ mod tests {
         assert_eq!(events[0]["data"]["sender_id"], "peer-1");
         assert_eq!(events[1]["data"]["thread_id"], "peer-1");
         assert_eq!(events[1]["data"]["sender_id"], "fake-own");
-        assert_eq!(events[2]["data"]["thread_id"], "7953696368991176113");
+        assert_eq!(events[2]["data"]["thread_id"], "7500000000000006113");
         assert_eq!(events[2]["data"]["thread_type"], 1);
 
         assert_eq!(
@@ -4270,7 +4270,7 @@ mod tests {
             json!({"m-in": {"peer-1": "heart"}, "m-self": {"fake-own": "like"}})
         );
         assert_eq!(
-            ingress.reactions.for_thread("group", "7953696368991176113"),
+            ingress.reactions.for_thread("group", "7500000000000006113"),
             json!({"m-grp": {"peer-2": "haha"}})
         );
     }
@@ -4458,7 +4458,7 @@ mod tests {
                 {
                     "actionId": "ev-rt3",
                     "uidFrom": "peer-9",
-                    "idTo": "7953696368991176113",
+                    "idTo": "7500000000000006113",
                     "content": {"rType": 3, "rMsg": [{"gMsgID": "998877"}]}
                 }
             ]
@@ -4466,7 +4466,7 @@ mod tests {
         let r_only = extract_reactions(&data_rtype_only, "fake-own");
         assert_eq!(r_only.len(), 1);
         assert_eq!((r_only[0].kind, r_only[0].thread.as_str(), r_only[0].msg_id.as_str(), r_only[0].icon.as_str()),
-            ("group", "7953696368991176113", "998877", "/-strong"));
+            ("group", "7500000000000006113", "998877", "/-strong"));
 
         // 3) Gói gỡ rType=-1 (icon rỗng) và rType < -1 bị bỏ qua
         let data_remove = json!({
@@ -5530,7 +5530,7 @@ mod tests {
             "groupMsgs": [
                 {
                     "uidFrom": "peer-1",
-                    "idTo": "group_7953696368991176113",
+                    "idTo": "group_7500000000000006113",
                     "msgId": "grp-cmd-1",
                     "content": "/help"
                 }
@@ -5548,7 +5548,7 @@ mod tests {
         assert!(msgs[1]["local_only"].is_null());
 
         assert_eq!(msgs[2]["thread_type"], "group");
-        assert_eq!(msgs[2]["thread_id"], "7953696368991176113");
+        assert_eq!(msgs[2]["thread_id"], "7500000000000006113");
         assert_eq!(msgs[2]["text"], "/help");
 
         let stored_poor = json!({

@@ -1166,7 +1166,7 @@ impl MobileLoginClient {
             format!("Vui lòng gửi SMS \"{kw}\" tới {gw} để nhận mã xác minh {} chữ số.", challenge.otp_length)
         } else if sent {
             if normalized_method == "recentDevice" {
-                format!("Đã gửi mã xác minh đến thiết bị Zalo gần đây ({} chữ số).", challenge.otp_length)
+                format!("Đã gửi mã xác minh đến thiết bị gần đây ({} chữ số).", challenge.otp_length)
             } else {
                 format!("Đã gửi yêu cầu mã xác minh qua SMS/cuộc gọi ({} chữ số).", challenge.otp_length)
             }
@@ -1462,7 +1462,7 @@ impl MobileLoginClient {
             return if initial.crypt_key.is_empty() {
                 Ok(LoginOutcome::Rejected {
                     error_code: None,
-                    error_message: "Chưa lấy được khoá phiên từ Zalo. Vui lòng đăng nhập lại.".into(),
+                    error_message: "Chưa lấy được khoá phiên từ máy chủ. Vui lòng đăng nhập lại.".into(),
                 })
             } else {
                 Ok(LoginOutcome::Authenticated { session: initial })
@@ -1497,7 +1497,7 @@ impl MobileLoginClient {
             return if initial.crypt_key.is_empty() {
                 Ok(LoginOutcome::Rejected {
                     error_code: None,
-                    error_message: "Chưa lấy được khoá phiên từ Zalo. Vui lòng đăng nhập lại.".into(),
+                    error_message: "Chưa lấy được khoá phiên từ máy chủ. Vui lòng đăng nhập lại.".into(),
                 })
             } else {
                 Ok(LoginOutcome::Authenticated { session: initial })
@@ -1568,7 +1568,7 @@ impl MobileLoginClient {
         if initial.crypt_key.is_empty() {
             Ok(LoginOutcome::Rejected {
                 error_code: None,
-                error_message: "Chưa lấy được khoá phiên từ Zalo. Vui lòng đăng nhập lại.".into(),
+                error_message: "Chưa lấy được khoá phiên từ máy chủ. Vui lòng đăng nhập lại.".into(),
             })
         } else {
             Ok(LoginOutcome::Authenticated { session: initial })
@@ -2251,7 +2251,7 @@ impl MobileLoginClient {
             return Ok(());
         }
         eprintln!("[mobile_verify] 2fa verify result shape={}", two_fa_shape(&result, 0));
-        Err(MobileError::InvalidArgument("Zalo đã xác minh nhưng result.data chưa có token được nhận diện; đã log hình dạng để phân tích tiếp".into()))
+        Err(MobileError::InvalidArgument("Máy chủ đã xác minh nhưng result.data chưa có token được nhận diện; đã log hình dạng để phân tích tiếp".into()))
     }
 
     /// Chẩn đoán: tải trang `secure_url` + script cùng origin, ghi vào log các đường dẫn API tìm thấy.
@@ -3837,15 +3837,15 @@ const AUTH_ERROR_MESSAGES: &[(i32, &str)] = &[
     (102, "Phiên làm việc đã hết hạn, vui lòng đăng nhập lại."),
     (2002, "Mã xác minh không đúng. Vui lòng kiểm tra và thử lại."),
     (2003, "Mã xác minh hoặc phiên đã hết hạn. Vui lòng thử lại."),
-    (2012, "Zalo yêu cầu xác minh bằng mã OTP để tiếp tục đăng nhập."),
-    (2021, "Zalo yêu cầu gửi tin nhắn kích hoạt để nhận mã xác minh."),
-    (2034, "Zalo yêu cầu xác minh tài khoản trước khi đăng nhập."),
-    (2036, "Tài khoản yêu cầu trả lời câu hỏi bảo mật trên ứng dụng Zalo chính thức."),
-    (2037, "Zalo yêu cầu xác minh mã OTP trước khi đăng nhập."),
-    (2046, "Zalo báo mật khẩu tài khoản đã bị đặt lại — đặt mật khẩu mới trong app Zalo (Cá nhân → Tài khoản và bảo mật → Mật khẩu) rồi đăng nhập lại"),
-    (2048, "Zalo yêu cầu xác minh bảo mật trực tiếp trên ứng dụng Zalo chính thức trước khi đăng nhập."),
+    (2012, "Máy chủ yêu cầu xác minh bằng mã OTP để tiếp tục đăng nhập."),
+    (2021, "Máy chủ yêu cầu gửi tin nhắn kích hoạt để nhận mã xác minh."),
+    (2034, "Máy chủ yêu cầu xác minh tài khoản trước khi đăng nhập."),
+    (2036, "Tài khoản yêu cầu trả lời câu hỏi bảo mật trên ứng dụng gốc."),
+    (2037, "Máy chủ yêu cầu xác minh mã OTP trước khi đăng nhập."),
+    (2046, "Máy chủ báo mật khẩu tài khoản đã bị đặt lại — đặt mật khẩu mới trong app điện thoại (Cá nhân → Tài khoản và bảo mật → Mật khẩu) rồi đăng nhập lại"),
+    (2048, "Máy chủ yêu cầu xác minh bảo mật trực tiếp trên ứng dụng gốc trước khi đăng nhập."),
     (2052, "Đã vượt quá số lần nhận mã xác minh trong ngày. Vui lòng thử lại sau."),
-    (2060, "Zalo yêu cầu xác minh Captcha trước khi đăng nhập. Vui lòng thử lại sau."),
+    (2060, "Máy chủ yêu cầu xác minh Captcha trước khi đăng nhập. Vui lòng thử lại sau."),
 ];
 
 fn localized_auth_error(code: Option<i32>, raw_message: Option<&str>) -> Option<String> {
@@ -4953,7 +4953,7 @@ mod tests {
 
     #[test]
     fn localized_auth_error_maps_2046_and_known_codes_to_vietnamese() {
-        let expected_2046 = "Zalo báo mật khẩu tài khoản đã bị đặt lại — đặt mật khẩu mới trong app Zalo (Cá nhân → Tài khoản và bảo mật → Mật khẩu) rồi đăng nhập lại";
+        let expected_2046 = "Máy chủ báo mật khẩu tài khoản đã bị đặt lại — đặt mật khẩu mới trong app điện thoại (Cá nhân → Tài khoản và bảo mật → Mật khẩu) rồi đăng nhập lại";
         assert_eq!(
             localized_auth_error(Some(2046), Some("Password is reset")).as_deref(),
             Some(expected_2046)

@@ -82,7 +82,7 @@
     "status": "zalo_404_bo",
     "ngay": "2026-11-29",
     "nguon": ":8095",
-    "ly_do": "Zalo trả HTTP 404 — API không còn tồn tại"
+    "ly_do": "Máy chủ trả HTTP 404 — API không còn tồn tại"
   },
   "get_alias_list": {
     "status": "da_kiem_chung",
@@ -142,7 +142,7 @@
     "status": "zalo_404_bo",
     "ngay": "2026-11-29",
     "nguon": ":8095",
-    "ly_do": "Zalo trả HTTP 404 — API không còn tồn tại"
+    "ly_do": "Máy chủ trả HTTP 404 — API không còn tồn tại"
   },
   "get_cloud_download_urls": "moi_lam",
   "get_cloud_info": "moi_lam",
@@ -191,7 +191,7 @@
     "status": "zalo_404_bo",
     "ngay": "2026-11-29",
     "nguon": ":8095",
-    "ly_do": "Zalo trả HTTP 404 — API không còn tồn tại"
+    "ly_do": "Máy chủ trả HTTP 404 — API không còn tồn tại"
   },
   "get_friend_recommendations": {
     "status": "da_kiem_chung",
@@ -208,7 +208,7 @@
     "status": "zalo_404_bo",
     "ngay": "2026-11-29",
     "nguon": ":8095",
-    "ly_do": "Zalo trả HTTP 404 — API không còn tồn tại"
+    "ly_do": "Máy chủ trả HTTP 404 — API không còn tồn tại"
   },
   "get_friends_emoji_status": {
     "status": "da_kiem_chung",
@@ -303,13 +303,13 @@
     "status": "zalo_404_bo",
     "ngay": "2026-11-29",
     "nguon": ":8095",
-    "ly_do": "Zalo trả HTTP 404 — API không còn tồn tại"
+    "ly_do": "Máy chủ trả HTTP 404 — API không còn tồn tại"
   },
   "get_personal_media_preview": {
     "status": "zalo_404_bo",
     "ngay": "2026-11-29",
     "nguon": ":8095",
-    "ly_do": "Zalo trả HTTP 404 — API không còn tồn tại"
+    "ly_do": "Máy chủ trả HTTP 404 — API không còn tồn tại"
   },
   "get_personalized_sticker_list": {
     "status": "da_kiem_chung",
@@ -394,7 +394,7 @@
     "status": "loi_212",
     "ngay": "2026-11-29",
     "nguon": ":8095",
-    "ly_do": "Mã 212: tài khoản hoặc máy khách chưa được bật tính năng dịch Zalo AI"
+    "ly_do": "Mã 212: tài khoản hoặc máy khách chưa được bật tính năng dịch AI tích hợp"
   },
   "get_trending_gifs": {
     "status": "da_kiem_chung",
@@ -539,7 +539,7 @@
     "status": "loi_-69",
     "ngay": "2026-11-29",
     "nguon": ":8095",
-    "ly_do": "Mã -69: bị từ chối phiên/quyền hoặc loại máy khách không hợp lệ cho Zalo To-Do"
+    "ly_do": "Mã -69: bị từ chối phiên/quyền hoặc loại máy khách không hợp lệ cho To-Do"
   },
   "vote_poll": "co_tac_dung_chua_kiem"
 }

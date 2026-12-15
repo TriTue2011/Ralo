@@ -234,7 +234,7 @@ function createSandbox(opts = {}) {
   return { sandbox, hook: hookData, document, getEl };
 }
 
-const GROUP_A = { id: "7953696368991176113", type: "group", name: "Nhóm A" };
+const GROUP_A = { id: "7500000000000006113", type: "group", name: "Nhóm A" };
 const GROUP_B = { id: "1226188476715737044", type: "group", name: "Nhóm B" };
 const ACCOUNT = "9100000000000002936";
 

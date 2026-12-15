@@ -300,7 +300,7 @@ async fn ws_routes_reaction_frames_612_sub_0_and_1_with_cmd_sub_and_routed_ctrl(
         let mut ws = accept_async(stream).await.unwrap();
         ws.send(Message::Binary(encode(1, 1, &json!({"key": STANDARD.encode([7; 32])})))).await.unwrap();
         let react_user = json!({"data": {"reacts": [{"uidFrom": "peer-1", "idTo": "0", "content": {"rType": 5, "rIcon": "/-heart", "rMsg": [{"gMsgID": "8537370937379", "cMsgID": 1793984341063_u64}]}}], "reactGroups": []}});
-        let react_group = json!({"data": {"reacts": [], "reactGroups": [{"uidFrom": "peer-2", "idTo": "7953696368991176113", "content": {"rType": 3, "rMsg": [{"gMsgID": "8537370937380"}]}}]}});
+        let react_group = json!({"data": {"reacts": [], "reactGroups": [{"uidFrom": "peer-2", "idTo": "7500000000000006113", "content": {"rType": 3, "rMsg": [{"gMsgID": "8537370937380"}]}}]}});
         ws.send(Message::Binary(encode(612, 0, &packed(&react_user, 0, &[7; 32])))).await.unwrap();
         ws.send(Message::Binary(encode(612, 1, &packed(&react_group, 0, &[7; 32])))).await.unwrap();
         ws.send(Message::Binary(encode(3003, 1, &json!({})))).await.unwrap();

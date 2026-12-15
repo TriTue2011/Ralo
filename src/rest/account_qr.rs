@@ -151,9 +151,9 @@ impl AccountQr {
         }
         if let Some(flags) = &state.flags {
             let text = if !flags.known { "Chưa đọc được cờ máy chủ. App dùng QR loại cũ." }
-                else if flags.trusted { "Zalo bật QR thiết bị tin cậy." }
-                else if flags.self_generated { "Zalo PC tự dựng mã QR." }
-                else { "Zalo cấp ảnh QR loại cũ." };
+                else if flags.trusted { "Máy chủ bật QR thiết bị tin cậy." }
+                else if flags.self_generated { "Phiên PC tự dựng mã QR." }
+                else { "Máy chủ cấp ảnh QR loại cũ." };
             value["server_flags"] = json!({"known":flags.known,"qr_format_trust_device":flags.trusted,
                 "self_g":flags.self_generated,"logo_qr":flags.logo,"detail":flags.detail,"text":text});
             if let Some(warning) = flags.warning() { value["warning"] = json!(warning); }

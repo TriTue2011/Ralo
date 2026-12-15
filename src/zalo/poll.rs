@@ -486,7 +486,7 @@ mod tests {
                     {"msgId": "k2", "uidFrom": "peer-keep", "idTo": "fake-own", "content": "giu 2", "ts": 1700000050000i64}
                 ],
                 "groupMsgs": [
-                    {"msgId": "g1", "uidFrom": "peer-1", "idTo": "7953696368991176113", "content": "nhom 1", "ts": 1700000030000i64}
+                    {"msgId": "g1", "uidFrom": "peer-1", "idTo": "7500000000000006113", "content": "nhom 1", "ts": 1700000030000i64}
                 ]
             }))
             .await
@@ -540,7 +540,7 @@ mod tests {
                                 "lastActionId": "200",
                                 "statusMap": {
                                     "clearUnreads": [
-                                        {"idTo": "g7953696368991176113", "isGroup": 1, "lastMsgId": "g1", "ts": "1700000030000"}
+                                        {"idTo": "g7500000000000006113", "isGroup": 1, "lastMsgId": "g1", "ts": "1700000030000"}
                                     ]
                                 },
                                 "clearUnreadInfo": [
@@ -591,7 +591,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(unread_of("peer-1"), 1);
-        assert_eq!(unread_of("7953696368991176113"), 0);
+        assert_eq!(unread_of("7500000000000006113"), 0);
         assert_eq!(unread_of("peer-keep"), 1);
         let (hist_p1, _) = store.history("user", "peer-1", 10, 0, None).unwrap();
         assert_eq!(hist_p1.len(), 3);
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(ev2["unread"], 1);
         let ev3 = sub.next().await;
         assert_eq!(ev3["type"], "mark_seen");
-        assert_eq!(ev3["thread_id"], "7953696368991176113");
+        assert_eq!(ev3["thread_id"], "7500000000000006113");
         assert_eq!(ev3["unread"], 0);
         assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
 

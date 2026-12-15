@@ -1636,7 +1636,7 @@ describe("Feature 3: Tự xoá của Ralo đặt thời gian bất kỳ + Dải 
     const rZalo = hook.buildMsgRowEl({ _id: "m_zalo", _t: nowSec - 30, ttl: 150000, kind: "text", text: "hi", sender_id: "u1" }, true, false, false);
     const bZalo = rZalo.querySelector(".msg-ttl");
     assert.ok(bZalo && bZalo.classList.contains("is-zalo"));
-    assert.equal(bZalo.querySelector(".msg-ttl-k").textContent, "Zalo");
+    assert.equal(bZalo.querySelector(".msg-ttl-k").textContent, "Máy chủ");
     assert.equal(bZalo.querySelector(".msg-ttl-t").textContent, "02:00");
   });
 

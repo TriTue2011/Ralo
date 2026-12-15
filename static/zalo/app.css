@@ -364,6 +364,8 @@ input[type="search"] { -webkit-appearance: none; appearance: none; }
 .row-top { display: flex; justify-content: space-between; gap: 0.5rem; align-items: baseline; }
 .row-name { font-size: 0.9375rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-time { color: var(--muted); font-size: 0.75rem; flex: none; }
+.row-status { display: contents; }
+#btn-list-qr, .row-group, .row-phone-pin, .row-phone-mute, #dot-timeline { display: none; }
 .row-sub { color: var(--muted); font-size: 0.8438rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
 .row.unread .row-name, .row.unread .row-sub { color: var(--text); font-weight: 600; }
 .row-meta.unmapped-group-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.375rem; margin-top: 0.125rem; font-size: 0.75rem; line-height: 1.3; color: var(--muted); }
@@ -985,19 +987,69 @@ html[data-bp="phone"] .row-name { font-size: 1.0625rem; }
 html[data-bp="phone"] .row-sub { font-size: .9375rem; }
 html[data-bp="phone"] .listcol { border-right: 0; }
 /* thanh tab dưới: nền trắng, biểu tượng xám + nhãn, mục đang chọn xanh */
-html[data-bp="phone"] .rail { background: var(--surface); background-image: none; box-shadow: none; color: var(--muted); border-top: 1px solid var(--line); padding: .25rem .125rem calc(.25rem + env(safe-area-inset-bottom)); }
-html[data-bp="phone"] .rail-btn { flex: 1; min-width: 0; width: auto; height: 3.375rem; min-height: 3.375rem; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .1875rem; color: var(--muted); border-radius: .5rem; }
-html[data-bp="phone"] .rail-ico { width: 3.125rem; height: 1.875rem; border-radius: 999px; background: none; color: inherit; box-shadow: none; transform: none; }
-html[data-bp="phone"] .rail-lbl { display: none !important; }
-html[data-bp="phone"] .rail-btn svg.i { width: 1.5rem; height: 1.5rem; }
-html[data-bp="phone"] .rail-btn::after { content: attr(data-label); font-size: .6875rem; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+html[data-bp="phone"] .rail { background: var(--surface); background-image: none; box-shadow: none; color: var(--muted); border-top: 1px solid var(--line); padding: 4px 2px calc(4px + env(safe-area-inset-bottom)); }
+html[data-bp="phone"] .rail-btn { flex: 1; min-width: 0; width: auto; height: 54px; min-height: 54px; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--muted); border-radius: 8px; }
+html[data-bp="phone"] .rail-ico { width: 32px; height: 26px; background: none; color: inherit; box-shadow: none; transform: none; }
+html[data-bp="phone"] .rail-lbl { color: inherit; font-size: .8125rem; text-shadow: none; }
+html[data-bp="phone"] .rail-btn svg.i { width: 28px; height: 28px; }
 html[data-bp="phone"] .rail-btn:hover { background: var(--hover); color: var(--muted); }
 html[data-bp="phone"] .rail-btn:hover .rail-ico { background: none; transform: none; }
 html[data-bp="phone"] .rail-btn::before { display: none; }
-html[data-bp="phone"] .rail-btn[aria-current="page"], html[data-bp="phone"] .rail-btn.is-active { background: none; color: var(--accent-fg); font-weight: 500; box-shadow: none; }
-html[data-bp="phone"] .rail-btn[aria-current="page"] .rail-ico, html[data-bp="phone"] .rail-btn.is-active .rail-ico { background: var(--accent-soft); color: var(--accent-fg); box-shadow: none; }
+html[data-bp="phone"] .rail-btn[aria-current="page"], html[data-bp="phone"] .rail-btn.is-active { flex: 1.55; background: none; color: var(--accent-fg); font-weight: 500; box-shadow: none; }
+html[data-bp="phone"] .rail-btn[aria-current="page"] .rail-ico, html[data-bp="phone"] .rail-btn.is-active .rail-ico { width: 32px; height: 26px; background: none; color: var(--accent-fg); box-shadow: none; }
 html[data-bp="phone"] .rail :focus-visible { outline-color: var(--accent-fg); }
-html[data-bp="phone"] .rail .dot { top: .125rem; right: calc(50% - 1.75rem); }
+html[data-bp="phone"] .rail .dot { top: 7px; right: calc(50% - 24px); border-color: var(--surface); box-shadow: none; }
+html[data-bp="phone"] #dot-discover { width: 12px; height: 12px; min-width: 0; padding: 0; }
+html[data-bp="phone"] #dot-timeline { display: block; }
+/* Danh sách tin nhắn trên điện thoại. Kích thước hàng và ảnh độc lập với cỡ chữ. */
+html[data-bp="phone"] #app[data-tab="chats"] :is(#chips, #btn-reload) { display: none; }
+html[data-bp="phone"] #app[data-tab="chats"] #list-foot { padding: 0; border: 0; }
+html[data-bp="phone"] #app[data-tab="chats"] #session-badges { padding: 8px 16px; border-top: 1px solid var(--line); }
+html[data-bp="phone"] #app[data-tab="chats"] #btn-list-qr { display: inline-grid; }
+html[data-bp="phone"] #app[data-tab="chats"] .list-head { padding: env(safe-area-inset-top) 6px 0 10px; }
+html[data-bp="phone"] #app[data-tab="chats"] .searchbar { min-height: 54px; padding: 0; gap: 4px; }
+html[data-bp="phone"] #app[data-tab="chats"] .search { min-width: 0; }
+html[data-bp="phone"] #app[data-tab="chats"] .search input { height: 44px; padding-left: 56px; font-size: 1.125rem; }
+html[data-bp="phone"] #app[data-tab="chats"] .search svg { left: 10px; }
+html[data-bp="phone"] #app[data-tab="chats"] .searchbar .icon-btn { width: 50px; height: 44px; }
+html[data-bp="phone"] #app[data-tab="chats"] .searchbar svg { width: 24px; height: 24px; }
+html[data-bp="phone"] #app[data-tab="chats"] #list { padding: 0; }
+html[data-bp="phone"] #app[data-tab="chats"] #list .row { gap: 22px; padding: 10px 18px 10px 22px; min-height: 85px; border-radius: 0; }
+html[data-bp="phone"] #app[data-tab="chats"] #list .row > .av { width: 56px; height: 56px; border: 0; box-shadow: none; }
+html[data-bp="phone"] #app[data-tab="chats"] #list > li[data-conv-key] { margin-bottom: 0; }
+html[data-bp="phone"] #app[data-tab="chats"] #list > li[data-conv-key]::after { left: 96px; z-index: 1; pointer-events: none; }
+html[data-bp="phone"] #list > li[data-conv-key] .row { position: relative; }
+html[data-bp="phone"] #list > li[data-conv-key] .row.pinned:not([aria-current="true"]):not(:hover) { background: var(--surface-2); }
+html[data-bp="phone"] #list > li[data-conv-key] .row-top { align-items: center; gap: 5px; }
+html[data-bp="phone"] #list > li[data-conv-key] .row-name { min-width: 0; margin-right: auto; font-weight: 500; }
+html[data-bp="phone"] #list > li[data-conv-key] .row-sub { margin-top: 3px; }
+html[data-bp="phone"] #list > li[data-conv-key] .row-status { display: flex; flex: none; align-items: center; gap: 6px; color: var(--muted); }
+html[data-bp="phone"] #list > li[data-conv-key] .row-time { font-size: .8125rem; white-space: nowrap; }
+html[data-bp="phone"] #list > li[data-conv-key] .row.unread :is(.row-name, .row-sub, .row-time) { font-weight: 600; color: var(--text); }
+html[data-bp="phone"] #list > li[data-conv-key] .pinmark { display: none; }
+html[data-bp="phone"] #list > li[data-conv-key] :is(.row-group, .pinned .row-phone-pin, .muted .row-phone-mute) { display: grid; place-items: center; flex: none; }
+html[data-bp="phone"] #list > li[data-conv-key] .row-group { width: 22px; height: 22px; border-radius: 5px; background: var(--accent-soft); color: var(--accent-fg); }
+html[data-bp="phone"] #list > li[data-conv-key] :is(.row-group, .row-status) svg { width: 16px; height: 16px; }
+html[data-bp="phone"] #list > li[data-conv-key] .row-phone-pin svg { transform: rotate(35deg); }
+html[data-bp="phone"] #list > li[data-conv-key] .row.unread .row-sub { padding-right: 3rem; }
+html[data-bp="phone"] #list > li[data-conv-key] .row-oa.unread .row-sub { padding-right: 20px; }
+html[data-bp="phone"] #list > li[data-conv-key] .row > .badge {
+  position: absolute; top: calc(50% + .75rem); right: 18px; transform: translateY(-50%);
+  height: 18px; min-width: 22px; padding: 0 5px; line-height: 18px; box-shadow: none;
+}
+html[data-bp="phone"] #list > li[data-conv-key] .row-oa > .badge { width: 11px; min-width: 0; height: 11px; padding: 0; font-size: 0; background: #e5352b; }
+html[data-bp="phone"] #list .row > .mosaic { border-radius: 0; background: transparent; gap: 2px; }
+html[data-bp="phone"] #list .row > .mosaic > .av { width: 100%; height: 100%; font-size: .65em; }
+html[data-bp="phone"] #list .row > .mosaic > .av, html[data-bp="phone"] #list .row > .mosaic > .av > img { border-radius: 50%; }
+html[data-bp="phone"] #list .row > .mosaic > .av-count { background: var(--surface-2); color: var(--muted); font: 600 12px/1 system-ui, sans-serif; }
+html[data-bp="phone"] #list .row > .mosaic[data-count="2"] { grid-template-rows: 27px; place-content: center; }
+html[data-bp="phone"] #list .row > .mosaic[data-count="3"] { grid-template-columns: repeat(4, 1fr); }
+html[data-bp="phone"] #list .row > .mosaic[data-count="3"] > .av { grid-row: 2; grid-column: span 2; }
+html[data-bp="phone"] #list .row > .mosaic[data-count="3"] > .av:first-child { grid-row: 1; grid-column: 2 / 4; }
+#personal-qr .fwd-box { width: min(320px, calc(100% - 32px)); grid-template-rows: auto; text-align: center; }
+#personal-qr p { margin: 0; }
+#personal-qr h2 { margin: 0; font-size: 1.125rem; }
+#personal-qr img { display: block; width: min(220px, 100%); margin: auto; background: #fff; border: 6px solid #fff; }
 /* thanh đầu của mọi trang (chat, danh bạ, cuộc gọi, cài đặt…) */
 html[data-bp="phone"] .head { background: linear-gradient(90deg, var(--hdr-a), var(--hdr-b)); color: #fff; border-bottom: 0; min-height: 3.5rem; padding: calc(.375rem + env(safe-area-inset-top)) .375rem .375rem .25rem; gap: .125rem; }
 html[data-bp="phone"] .head .icon-btn { color: #fff; }

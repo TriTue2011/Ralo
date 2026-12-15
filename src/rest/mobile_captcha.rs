@@ -93,7 +93,7 @@ window.ZaloJavaScriptInterface={{jsCall:function(a,b,c,d,e){{fetch("/api/mobile/
 
 fn pending_or_err(app: &App) -> Result<(crate::mobile::CaptchaPending, String, String), Response> {
     let Some(p) = app.zalo.mobile.captcha_pending() else {
-        return Err(error(StatusCode::NOT_FOUND, "khong_co_captcha_dang_cho (đăng nhập lại để Zalo cấp Captcha mới)"));
+        return Err(error(StatusCode::NOT_FOUND, "khong_co_captcha_dang_cho (đăng nhập lại để máy chủ cấp Captcha mới)"));
     };
     let Some((origin, path)) = split_origin(&p.challenge.url) else {
         return Err(error(StatusCode::BAD_GATEWAY, "dia_chi_captcha_khong_hop_le"));

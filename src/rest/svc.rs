@@ -289,9 +289,9 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
                 .and_then(|v| v["error"].as_str().map(str::to_owned))
                 .unwrap_or_default();
             Err(if msg.is_empty() {
-                error(StatusCode::BAD_GATEWAY, "Zalo từ chối thời lượng tự xoá hoặc yêu cầu gửi tin")
+                error(StatusCode::BAD_GATEWAY, "Máy chủ từ chối thời lượng tự xoá hoặc yêu cầu gửi tin")
             } else {
-                error(StatusCode::BAD_GATEWAY, &format!("Zalo từ chối thời lượng tự xoá hoặc yêu cầu gửi tin: {msg}"))
+                error(StatusCode::BAD_GATEWAY, &format!("Máy chủ từ chối thời lượng tự xoá hoặc yêu cầu gửi tin: {msg}"))
             })
         }
         other => other,

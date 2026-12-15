@@ -233,7 +233,7 @@ function createZaloVm(options = {}) {
 
   for (const id of [
     "app", "rail", "me-btn", "dot-chats", "dot-calls", "dot-watch", "btn-cog",
-    "session-badge-pc", "session-badge-phone",
+    "session-badges", "session-badge-pc",
     "listcol", "q", "btn-reload", "chips", "list", "list-foot",
     "mainpane", "pane-empty", "pane-chat", "chat-back", "chat-av", "chat-name", "chat-sub",
     "btn-call", "btn-video", "btn-info", "btn-report", "chat-notice", "msgs", "selbar", "composer",
@@ -449,38 +449,19 @@ function createLegacyVm(statusPayload) {
 }
 
 describe("Mobile status UI (static/zalo/app.js, ai-settings.js, static/app.js)", () => {
-  it("renderSessionBadges shows 'Điện thoại: Đã kết nối' when connected, 'Đã đăng nhập' when disconnected, and preserves PC/Web badges", () => {
+  it("renderSessionBadges hides the list badges for a Phone session and preserves PC/Web badges", () => {
     const env = createZaloVm();
     const { hooks, byId } = env;
+    for (const connected of [true, false]) {
+      hooks.renderSessionBadges({
+        session_mode: "mobile",
+        login: true,
+        sessions: { phone: { logged_in: true, connected, uid: "100" } },
+      });
+      assert.equal(byId.get("session-badges").hidden, true);
+      assert.equal(byId.get("session-badge-pc").hidden, true);
+    }
 
-    // Mobile connected: true -> "Điện thoại: Đã kết nối", PC badge hidden
-    hooks.renderSessionBadges({
-      session_mode: "mobile",
-      login: true,
-      sessions: {
-        pc_web: { logged_in: false, client: "pc" },
-        phone: { logged_in: true, connected: true, uid: "100" },
-      },
-    });
-    assert.equal(byId.get("session-badge-pc").hidden, true);
-    assert.equal(byId.get("session-badge-phone").hidden, false);
-    assert.equal(byId.get("session-badge-phone").textContent, "Điện thoại: Đã kết nối");
-    assert.equal(byId.get("session-badge-phone").title, "Phiên Điện thoại đã kết nối");
-    assert.equal(byId.get("session-badge-phone").className, "sbadge ok");
-
-    // Mobile connected: false -> "Điện thoại: Đã đăng nhập"
-    hooks.renderSessionBadges({
-      session_mode: "mobile",
-      login: true,
-      sessions: {
-        pc_web: { logged_in: false },
-        phone: { logged_in: true, connected: false, uid: "100" },
-      },
-    });
-    assert.equal(byId.get("session-badge-phone").textContent, "Điện thoại: Đã đăng nhập");
-    assert.equal(byId.get("session-badge-phone").title, "Phiên Điện thoại đã đăng nhập");
-
-    // PC mode still shows "PC: Đang nối" and hides phone badge
     hooks.renderSessionBadges({
       session_mode: "pc",
       login: true,
@@ -494,9 +475,8 @@ describe("Mobile status UI (static/zalo/app.js, ai-settings.js, static/app.js)",
     });
     assert.equal(byId.get("session-badge-pc").hidden, false);
     assert.equal(byId.get("session-badge-pc").textContent, "PC: Đang nối");
-    assert.equal(byId.get("session-badge-phone").hidden, true);
+    assert.equal(byId.get("session-badges").hidden, false);
 
-    // Web mode still shows "Web: Đang nối" and hides phone badge
     hooks.renderSessionBadges({
       session_mode: "web",
       login: true,
@@ -509,7 +489,7 @@ describe("Mobile status UI (static/zalo/app.js, ai-settings.js, static/app.js)",
       },
     });
     assert.equal(byId.get("session-badge-pc").textContent, "Web: Đang nối");
-    assert.equal(byId.get("session-badge-phone").hidden, true);
+    assert.equal(byId.get("session-badges").hidden, false);
   });
 
   it("sessionEndText never returns PC session_rejected/3003 text in mobile mode, and returns phone error when expired", () => {
@@ -548,7 +528,7 @@ describe("Mobile status UI (static/zalo/app.js, ai-settings.js, static/app.js)",
         phone: { logged_in: true, expired_code: 2048, last_error: "session_rejected" },
       },
     });
-    assert.match(expText, /Phiên Điện thoại bị Zalo từ chối/);
+    assert.match(expText, /Phiên Điện thoại bị máy chủ từ chối/);
     assert.equal(expText.includes("Phiên PC/Web"), false);
   });
 
