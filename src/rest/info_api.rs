@@ -21,7 +21,7 @@ pub(super) async fn diagnostics(State(app): State<Arc<App>>, headers: HeaderMap)
     // Chỉ dùng cờ/trạng thái đã chọn; không đưa env, log, uid, đường đĩa hay lỗi mạng tự do vào báo cáo.
     let sync = match receive["sync"].as_str() { Some("running") => "running", Some("error") => "error", _ => "idle" };
     let text = format!("== Zalo Call — báo cáo chẩn đoán Rust ==\nphiên bản nhị phân: {}\nhệ điều hành: {}\nWebUI: {}\nđã đăng nhập Zalo: {}\nđồng bộ: {}\nPIN riêng tư: {}\nmedia engine: {}\nHTTPS: rustls, xác minh chứng chỉ; không thực hiện probe mạng trong báo cáo.\nNhật ký: không nhúng log vào báo cáo.\n",
-        env!("CARGO_PKG_VERSION"), std::env::consts::OS, app.config.ui, app.zalo.has_session(), sync, app.config.pin.is_some(), engine(&app)["attached"]);
+        env!("CARGO_PKG_VERSION"), std::env::consts::OS, app.config.ui, app.zalo.is_logged_in(), sync, app.config.pin.is_some(), engine(&app)["attached"]);
     Json(json!({"text":text})).into_response()
 }
 
@@ -164,7 +164,10 @@ fn account_rows(app: &App) -> Value {
     for (uid, runtime) in std::iter::once((root_uid.as_str(), &accounts.root))
         .chain(accounts.additional.iter().map(|(u, r)| (u.as_str(), r)))
     {
-        let (login, _, _, client) = runtime.summary();
+        let (pc_login, _, _, pc_client) = runtime.summary();
+        let is_mobile = accounts.metadata.mode(uid) == crate::accounts::SessionMode::Mobile;
+        let login = if is_mobile { runtime.is_logged_in() } else { pc_login };
+        let server = if !login { "" } else if is_mobile { "mobile" } else { pc_client };
         let status = runtime.receive_status();
         let sync = status.get("sync").and_then(Value::as_str).unwrap_or("chua_biet");
         let has_error = status.get("sync_error").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
@@ -172,7 +175,7 @@ fn account_rows(app: &App) -> Value {
             "nhan": accounts.metadata.label(uid),
             "mac_dinh": uid == default_uid,
             "da_dang_nhap": login,
-            "may_chu": if login { client } else { "" },
+            "may_chu": server,
             "dong_bo": sync,
             "co_loi_dong_bo": has_error,
         }));
@@ -211,7 +214,7 @@ pub(super) fn service_status_value(app: &App) -> Value {
         "phien_ban_nhi_phan": env!("CARGO_PKG_VERSION"),
         "he_dieu_hanh": std::env::consts::OS,
         "webui": app.config.ui,
-        "da_dang_nhap_zalo": app.zalo.has_session(),
+        "da_dang_nhap_zalo": app.zalo.is_logged_in(),
         "handler": svc::handler_summary(),
         "kiem_chung": kc_counts,
         "chua_kiem_chung": chua_kiem,

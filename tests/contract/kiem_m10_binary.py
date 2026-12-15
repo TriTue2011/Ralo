@@ -22,7 +22,7 @@ def run(base, username, password):
             check_error(client, "GET", f"/api/call/audio/{kind}/fake-invalid{selector}", 404, "token_khong_hop_le")
     for uid, selector in (("one", ""), ("one", "?account=one"), ("two", "?account=two")):
         code, _, status = client.request("GET", "/api/status" + selector)
-        require(code == 200 and status["login"] and status["uid"] == uid and len(status) == 19,
+        require(code == 200 and status["login"] and status["uid"] == uid and len(status) == 20,
                 "M10: status route/schema")
         code, _, calls = client.request("GET", "/api/calls" + selector)
         require(code == 200 and calls == {"calls": [], "active": None}, "M10: calls route/schema")

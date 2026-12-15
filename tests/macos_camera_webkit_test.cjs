@@ -515,7 +515,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     envA.hook.S.cm.loaded = true;
     await envA.hook.startBrowserCam();
 
-    const tickA = envA.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 15));
+    const tickA = envA.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
     assert.ok(tickA, "camera capture interval must be active");
     tickA.fn();
     await flushMicrotasks();
@@ -544,7 +544,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     envB.hook.S.cm.id = "503";
     envB.hook.S.cm.loaded = true;
     await envB.hook.startBrowserCam();
-    envB.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 15)).fn();
+    envB.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20)).fn();
     await flushMicrotasks();
     assert.ok(envB.fetchCalls.some((c) => c.base === "/api/call/video/in/503"), "must recover via toDataURL when toBlob returns null");
     envB.hook.stopBrowserCam(false);
@@ -561,7 +561,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     envC.hook.S.cm.id = "504";
     envC.hook.S.cm.loaded = true;
     await envC.hook.startBrowserCam();
-    const tickC = envC.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 15));
+    const tickC = envC.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
     for (let i = 0; i < 10; i++) {
       tickC.fn();
       await flushMicrotasks();
@@ -603,7 +603,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     assert.equal(env.createdVideos[0].playCalls, 2);
 
     // Advance 4.1s while videoWidth is still 0 -> surfaces [NoVideoFrame]
-    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 15));
+    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
     env.advanceNow(4100);
     tick.fn();
     await flushMicrotasks();
@@ -701,7 +701,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     env.hook.S.cm.loaded = true;
 
     await env.hook.startBrowserCam();
-    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 15));
+    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
     tick.fn();
     await flushMicrotasks();
 
@@ -748,7 +748,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
 
     const callApiSrc = fs.readFileSync(path.join(ROOT, "src/rest/call_api.rs"), "utf8");
     assert.match(callApiSrc, /pub\(super\) async fn client_trace/);
-    assert.match(callApiSrc, /existing_call_id\(&r,\s*parsed_call_id\)/, "client_trace must guard call_id against existing_call_id");
+    assert.match(callApiSrc, /existing_call_id(?:_calls)?\(&\w+,\s*parsed_call_id\)/, "client_trace must guard call_id against existing_call_id");
     assert.match(callApiSrc, /app\.zalo\.trace\.should_log_video_in\(id\)/);
 
     const videoSrc = fs.readFileSync(path.join(ROOT, "src/calls/video.rs"), "utf8");
@@ -783,7 +783,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     env.hook.S.cm.loaded = true;
     await env.hook.startBrowserCam();
 
-    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 15));
+    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
     // First frame OK
     tick.fn();
     await flushMicrotasks();

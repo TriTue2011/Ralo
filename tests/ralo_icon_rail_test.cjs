@@ -190,6 +190,7 @@ function createRailAppVm(customSrc) {
     { tab: "chats", icon: "chat" },
     { tab: "contacts", icon: "contact" },
     { tab: "calls", icon: "phone" },
+    { tab: "discover", icon: "grid" },
     { id: "btn-cog", icon: "cog" },
   ];
   const initialIcons = [];
@@ -349,7 +350,8 @@ test("RAIL JS: 6 icon hai tông + biến thể tô đầy, setTab() bật tô đ
     assert.ok(hooks.ICONS[name + "_fill"].includes('class="fill"'), `ICONS.${name}_fill thiếu lớp .fill`);
   }
 
-  const findBtn = (tab) => (tab === "settings" ? cogBtn : railButtons.find((b) => b.dataset.tab === tab));
+  // Điều hướng 5 tab (13/12): Cuộc gọi mở từ «Khám phá» ⇒ setTab("calls") làm sáng nút Khám phá.
+  const findBtn = (tab) => (tab === "settings" ? cogBtn : railButtons.find((b) => b.dataset.tab === ({ calls: "discover" }[tab] || tab)));
 
   // Khi khởi động: tab mặc định là "chats"
   const chatSvg = findBtn("chats").querySelector("svg.i");
@@ -360,7 +362,7 @@ test("RAIL JS: 6 icon hai tông + biến thể tô đầy, setTab() bật tô đ
 
   for (const [tab, icon] of [
     ["contacts", "contact"],
-    ["calls", "phone"],
+    ["calls", "grid"],
     ["settings", "cog"],
     ["chats", "chat"],
   ]) {
@@ -375,7 +377,7 @@ test("RAIL JS: 6 icon hai tông + biến thể tô đầy, setTab() bật tô đ
     for (const [otherTab, otherIcon] of [
       ["chats", "chat"],
       ["contacts", "contact"],
-      ["calls", "phone"],
+      ["calls", "grid"],
       ["settings", "cog"],
     ]) {
       if (otherTab === tab) continue;
@@ -408,7 +410,9 @@ test("CSS & TƯƠNG PHẢN: giữ màu gốc logo, rail gradient + viền avatar
   assert.equal(emptyBrand.includes("--accent"), false);
   assert.equal(qrBrand.includes("--accent"), false);
   assert.equal(markCss.includes("--accent"), false);
-  assert.match(appCss, /\.qrbox img:not\(\.brand-img\)\s*\{/);
+  // Ảnh mã QR có khung trắng riêng; quy tắc đó không được chạm logo (.brand-img) trong .qrbox.
+  assert.match(appCss, /#qr-slot img[^{]*\{[^}]*background:\s*#fff/);
+  assert.doesNotMatch(appCss, /\.qrbox img\s*[,{]/);
 
   // Rail gradient + hoạ tiết + viền avatar + nhãn dưới icon đang chọn + hover scale <= 1.06
   assert.match(appCss, /\.rail\s*\{[^}]*linear-gradient\(/);

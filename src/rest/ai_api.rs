@@ -750,7 +750,7 @@ pub(super) async fn suggest(State(app): State<Arc<App>>, request: Request) -> Re
     if !authenticated(&app, request.headers()) {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
-    if !app.zalo.has_session() {
+    if !app.zalo.is_logged_in() {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap");
     }
     let body = match read_json_object(request, false).await {
@@ -815,19 +815,37 @@ pub(super) async fn suggest(State(app): State<Arc<App>>, request: Request) -> Re
         return error(StatusCode::BAD_REQUEST, "chua_chon_model");
     }
 
-    let Some(uid) = app.zalo.uid() else {
+    let Some(uid) = app.zalo.active_uid() else {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap");
+    };
+    let aliases = if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        let id_kind = if thread_type == "group" {
+            crate::mobile::id_map::IdKind::Group
+        } else {
+            crate::mobile::id_map::IdKind::User
+        };
+        let mut list = app.zalo.mobile.id_map().alias_ids(id_kind, thread_id);
+        if list.is_empty() {
+            list.push(thread_id.to_owned());
+        }
+        Some(list)
+    } else {
+        None
     };
     let tt = thread_type.to_owned();
     let tid = thread_id.to_owned();
-    let existing_store = app.zalo.receive().map(|r| r.ingress.store.clone());
+    let existing_store = app.zalo.local_ingress().map(|r| r.store.clone());
     let dir = app.zalo.dir.clone();
     let history_res = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, bool), ()> {
         let store = match existing_store {
             Some(s) => s,
             None => Arc::new(crate::store::Store::open(&dir, &uid).map_err(|_| ())?),
         };
-        store.history(&tt, &tid, count, 0, None).map_err(|_| ())
+        if let Some(aliases) = aliases {
+            store.history_many(&tt, &aliases, count, 0, None).map_err(|_| ())
+        } else {
+            store.history(&tt, &tid, count, 0, None).map_err(|_| ())
+        }
     })
     .await;
     let (msgs, _) = match history_res {

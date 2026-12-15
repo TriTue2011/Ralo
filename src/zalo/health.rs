@@ -175,6 +175,8 @@ impl AccountHealth {
             "events": tail,
             "counts": counts,
             "last_session_end": last_session_end,
+            "session_type": "pc_web",
+            "last_transport_end": events.iter().rev().find(|e|e.kind=="session_transport"),
             "last_login": last_login,
         })
     }

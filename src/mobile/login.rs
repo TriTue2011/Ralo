@@ -22,7 +22,7 @@ use crate::mobile::{
     },
     session::{
         MobileDeviceIdentity, MobileSession, SocketServerEntry, normalize_friend_host,
-        sanitize_service_hosts,
+        sanitize_service_host_lists, sanitize_service_hosts,
     },
 };
 
@@ -141,9 +141,15 @@ pub struct PendingLoginChallenge {
     pub title: Option<String>,
     pub created_at_ms: i64,
     /// Phiên xác minh thiết bị (tham số `session` trong secure_url khi Zalo trả mã 2048).
-    /// Dùng để poll `accounts.zalo.me/verify/v3/api/...` tới khi người dùng duyệt thiết bị.
+    /// Dùng cùng secure_origin để gọi đúng máy chủ do Zalo trả về.
     #[serde(default)]
     pub secure_session: Option<String>,
+    /// Origin lấy từ secure_url; phiên cũ thiếu trường này phải đăng nhập lại.
+    #[serde(default)]
+    pub secure_origin: Option<String>,
+    /// Query nguyên bản (không tái mã hoá session).
+    #[serde(default)]
+    pub secure_query: Option<String>,
     #[serde(default)]
     pub verify_qr_token: Option<String>,
     #[serde(default)]
@@ -181,6 +187,8 @@ impl PendingLoginChallenge {
             title: None,
             created_at_ms: now_ms,
             secure_session: extract_url_query(secure_url, "session"),
+            secure_origin: verification_origin(secure_url).ok(),
+            secure_query: reqwest::Url::parse(secure_url).ok().and_then(|u| u.query().map(str::to_owned)),
             verify_qr_token: None,
             verified_token: None,
             seq_question_type: None,
@@ -227,6 +235,13 @@ pub enum LoginOutcome {
         secure_url: String,
         error_code: i32,
     },
+    /// Zalo đòi Captcha kéo trượt (2060). Đường dẫn + mã phiên giữ ở máy chủ (không gửi ra trình duyệt);
+    /// WebUI mở `/api/mobile/captcha/view` (Ralo làm proxy) rồi đăng nhập lại kèm `captcha_token`.
+    CaptchaRequired {
+        error_code: i32,
+        #[serde(skip_serializing)]
+        captcha: CaptchaChallenge,
+    },
     Rejected {
         error_code: Option<i32>,
         error_message: String,
@@ -241,10 +256,19 @@ fn login_outcome_tag(o: &LoginOutcome) -> String {
         LoginOutcome::SecureVerification { error_code, .. } => {
             format!("SecureVerification ec={error_code}")
         }
+        LoginOutcome::CaptchaRequired { error_code, .. } => format!("CaptchaRequired ec={error_code}"),
         LoginOutcome::Rejected { error_code, error_message } => {
             format!("Rejected ec={error_code:?} msg={error_message}")
         }
     }
+}
+
+/// Captcha kéo trượt Zalo (mã 2060): trang `secureUrl` (zmcaptcha) + `sessionToken`. App nạp trang trong webview với cookie
+/// `<host>_zlink3rd` = url, `<host>_zacc_session` = sessionToken (LoginSecurityQuestionWebView + q1f, APK 26.11.02).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptchaChallenge {
+    pub url: String,
+    pub session_token: String,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +281,7 @@ pub struct PrecheckResult {
     pub raw_error_message: Option<String>,
     pub secure_url: Option<String>,
     pub pwd_token: Option<String>,
+    pub captcha: Option<CaptchaChallenge>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -334,13 +359,14 @@ pub enum VerifyAnswerResult {
     },
 }
 
+#[derive(Clone)]
 pub struct MobileLoginClient {
     register_host: String,
     zdk_base_url: String,
     api_key: String,
     api_secret: String,
     password_key_prefix: String,
-    verify_host: String,
+    verify_host: Option<String>,
     http: reqwest::Client,
 }
 
@@ -361,15 +387,53 @@ impl MobileLoginClient {
             api_key: DEFAULT_API_KEY.to_owned(),
             api_secret: DEFAULT_API_SECRET.to_owned(),
             password_key_prefix: PASSWORD_KEY_PREFIX.to_owned(),
-            verify_host: VERIFY_HOST.to_owned(),
+            verify_host: None,
             http,
         })
     }
 
-    /// Đổi host xác minh web (mặc định `accounts.zalo.me`) — dùng cho test với máy chủ giả.
+    /// Chỉ test được phép dùng HTTP tới máy chủ giả.
+    #[cfg(test)]
     pub(crate) fn with_verify_host(mut self, host: impl Into<String>) -> Self {
-        self.verify_host = host.into().trim_end_matches('/').to_owned();
+        self.verify_host = Some(host.into().trim_end_matches('/').to_owned());
         self
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    fn resolved_register_candidates(&self, session: &MobileSession) -> Vec<String> {
+        let register_keys = ["register_talk_m_s", "register_talk_m", "register"];
+        let has_loopback_service = register_keys.iter().any(|k| {
+            session
+                .service_hosts
+                .get(*k)
+                .is_some_and(|u| crate::mobile::service_map::is_loopback_http_url(u))
+                || session.service_host_lists.get(*k).is_some_and(|list| {
+                    list.iter()
+                        .any(|u| crate::mobile::service_map::is_loopback_http_url(u))
+                })
+        });
+        let defaults: Vec<&str> = if has_loopback_service
+            && !crate::mobile::service_map::is_loopback_http_url(&self.register_host)
+        {
+            Vec::new()
+        } else {
+            vec![&self.register_host]
+        };
+        session.resolved_service_hosts(&register_keys, &defaults)
+    }
+
+    pub(crate) fn for_challenge(&self, challenge: &PendingLoginChallenge) -> Result<Self, MobileError> {
+        // Giữ override HTTP trong các test cũ; production luôn lấy origin từ challenge.
+        #[cfg(test)]
+        if self.verify_host.is_some() { return Ok(self.clone()); }
+        let origin = challenge.secure_origin.as_deref().ok_or_else(||
+            MobileError::InvalidArgument("Thiếu host xác minh từ secure_url; hãy đăng nhập lại".into()))?;
+        let mut client = self.clone();
+        client.verify_host = Some(verification_origin(origin)?);
+        Ok(client)
     }
 
     pub async fn ensure_device_identifier(
@@ -659,6 +723,30 @@ impl MobileLoginClient {
             identity.device_identifier = Some(found_dev_id);
         }
 
+        if ec == Some(2060) {
+            // Chẩn đoán captcha: chỉ ghi HÌNH DẠNG (tên khoá, kiểu, độ dài; URL cắt bỏ query) — không ghi giá trị.
+            fn shape(v: &Value, depth: u8) -> String {
+                match v {
+                    Value::Object(m) if depth < 3 => format!(
+                        "{{{}}}",
+                        m.iter().map(|(k, x)| format!("{k}:{}", shape(x, depth + 1))).collect::<Vec<_>>().join(",")
+                    ),
+                    Value::Array(a) => format!("[{}x{}]", a.len(), a.first().map(|x| shape(x, depth + 1)).unwrap_or_default()),
+                    Value::String(t) if t.starts_with("http") => {
+                        format!("url:{}", t.split('?').next().unwrap_or("").chars().take(120).collect::<String>())
+                    }
+                    Value::String(t) if t.starts_with("data:") => format!("datauri:{}:len{}", t.chars().take(22).collect::<String>(), t.len()),
+                    Value::String(t) => format!("str{}", t.len()),
+                    Value::Number(_) => "num".into(),
+                    Value::Bool(_) => "bool".into(),
+                    Value::Null => "null".into(),
+                    _ => "obj".into(),
+                }
+            }
+            let shp = obj.as_ref().map(|o| shape(o, 0)).unwrap_or_else(|| "không-JSON".into());
+            eprintln!("[mobile_verify] precheck 2060 captcha hình dạng phản hồi: {shp}");
+        }
+
         let token = if ec == Some(2060) || ec == Some(2048) {
             None
         } else {
@@ -686,8 +774,17 @@ impl MobileLoginClient {
             error_code: ec,
             error_message: localized_msg,
             raw_error_message: raw_msg,
-            secure_url: if ec == Some(2048) { secure_url } else { None },
+            secure_url: if ec == Some(2048) { secure_url.clone() } else { None },
             pwd_token,
+            captcha: if ec == Some(2060) {
+                secure_url.zip(first_non_empty_str(&[
+                    data.and_then(|d| d.get("sessionToken")),
+                    data.and_then(|d| d.get("session_token")),
+                ]))
+                .map(|(url, session_token)| CaptchaChallenge { url, session_token })
+            } else {
+                None
+            },
         })
     }
 
@@ -703,9 +800,12 @@ impl MobileLoginClient {
             return Err(MobileError::InvalidArgument("Mật khẩu không được rỗng".into()));
         }
         let pre = self.precheck(identity, &phone, captcha_token).await?;
+        if let Some(captcha) = pre.captcha.clone() {
+            return Ok((LoginOutcome::CaptchaRequired { error_code: 2060, captcha }, None));
+        }
         if let Some(url) = pre.secure_url {
             // Zalo bắt xác minh thiết bị (mã 2048). Lưu `session` trong secure_url vào challenge
-            // để poll `accounts.zalo.me/verify/v3/api/...` tới khi người dùng duyệt thiết bị.
+            // cùng origin do máy chủ trả về để xác minh thiết bị.
             let now_ms = (crate::auth::now() * 1000.0) as i64;
             let challenge = PendingLoginChallenge::new_secure(
                 phone,
@@ -713,6 +813,8 @@ impl MobileLoginClient {
                 pre.pwd_token.clone(),
                 now_ms,
             );
+            // Chẩn đoán (không ảnh hưởng đăng nhập): ghi các đường dẫn API trong trang xác minh công khai.
+            self.probe_secure_page(&url).await;
             return Ok((
                 LoginOutcome::SecureVerification {
                     secure_url: url,
@@ -765,7 +867,12 @@ impl MobileLoginClient {
                     .await?;
                 return Ok((hydrated, None));
             }
-            LoginOutcome::OtpRequired { .. } | LoginOutcome::SecureVerification { .. } => {
+            LoginOutcome::OtpRequired { .. }
+            | LoginOutcome::SecureVerification { .. }
+            | LoginOutcome::CaptchaRequired { .. } => {
+                if let LoginOutcome::SecureVerification { secure_url, .. } = &primary_outcome {
+                    self.probe_secure_page(secure_url).await;
+                }
                 return Ok((primary_outcome, primary_challenge));
             }
             LoginOutcome::Rejected { error_code, .. } => {
@@ -788,6 +895,7 @@ impl MobileLoginClient {
                 fallback_pre.pwd_token,
                 now_ms,
             );
+            self.probe_secure_page(&url).await;
             return Ok((
                 LoginOutcome::SecureVerification {
                     secure_url: url,
@@ -841,6 +949,9 @@ impl MobileLoginClient {
                 "Phiên đăng nhập chờ OTP đã hết hạn, vui lòng đăng nhập lại".into(),
             ));
         }
+        if method.trim().eq_ignore_ascii_case("email") {
+            return Err(MobileError::InvalidArgument("Phiên OTP đăng ký này không hỗ trợ email".into()));
+        }
         if challenge.otp_length <= 0 {
             challenge.otp_length = 6;
         }
@@ -867,18 +978,11 @@ impl MobileLoginClient {
             );
             if pre.error_code == Some(2048) {
                 if let Some(ref url) = pre.secure_url {
-                    if challenge
-                        .secure_session
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .is_none()
-                    {
-                        challenge.secure_session = extract_url_query(url, "session");
-                    }
+                    challenge.secure_session = extract_url_query(url, "session");
+                    challenge.secure_origin = Some(verification_origin(url)?);
                 }
             }
-            let err_msg = pre.raw_error_message.clone().or(pre.error_message.clone());
+            let err_msg = pre.error_message.clone().or(pre.raw_error_message.clone());
             let msg = err_msg
                 .clone()
                 .unwrap_or_else(|| "Chưa thể khởi tạo phiên nhận mã xác minh.".into());
@@ -1037,10 +1141,14 @@ impl MobileLoginClient {
         ]) {
             challenge.title = Some(title);
         }
+        let localized_em = match ec {
+            Some(c) if c != 0 => localized_auth_error(Some(c), em.as_deref()).or(em),
+            _ => em,
+        };
         challenge.session_token = None;
         challenge.method = Some(normalized_method.to_owned());
         challenge.error_code = ec;
-        challenge.error_message = em.clone();
+        challenge.error_message = localized_em.clone();
         challenge.created_at_ms = (crate::auth::now() * 1000.0) as i64;
 
         let requires_sms = challenge.sms_gateway.as_deref().is_some_and(|g| !g.is_empty())
@@ -1063,8 +1171,8 @@ impl MobileLoginClient {
                 format!("Đã gửi yêu cầu mã xác minh qua SMS/cuộc gọi ({} chữ số).", challenge.otp_length)
             }
         } else {
-            em.clone()
-                .or_else(|| localized_auth_error(ec, None))
+            localized_em
+                .clone()
                 .unwrap_or_else(|| "Chưa thể gửi mã xác minh. Vui lòng thử lại.".into())
         };
 
@@ -1078,15 +1186,8 @@ impl MobileLoginClient {
             None
         };
         if let Some(ref url) = secure_url {
-            if challenge
-                .secure_session
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                challenge.secure_session = extract_url_query(url, "session");
-            }
+            challenge.secure_session = extract_url_query(url, "session");
+            challenge.secure_origin = Some(verification_origin(url)?);
         }
 
         Ok(OtpChallengeInfo {
@@ -1100,7 +1201,7 @@ impl MobileLoginClient {
             title: challenge.title.clone(),
             delivery_message,
             error_code: ec,
-            error_message: em,
+            error_message: localized_em,
             secure_url,
         })
     }
@@ -1424,8 +1525,12 @@ impl MobileLoginClient {
             if updated.send_to_me_id > 0 {
                 merged.send_to_me_id = updated.send_to_me_id;
             }
-            if !updated.service_hosts.is_empty() {
-                merged.service_hosts = updated.service_hosts;
+            if !updated.service_host_lists.is_empty() || !updated.service_hosts.is_empty() {
+                let mut incoming = updated.service_host_lists;
+                for (k, v) in updated.service_hosts {
+                    incoming.entry(k).or_insert_with(|| vec![v]);
+                }
+                merged.apply_service_map(incoming, updated.service_map_synced_at_ms);
             }
             if !updated.socket_servers.is_empty() {
                 merged.socket_servers = updated.socket_servers;
@@ -1444,6 +1549,9 @@ impl MobileLoginClient {
             }
             if updated.access_token.is_some() {
                 merged.access_token = updated.access_token;
+            }
+            if updated.feed_reactions_json.is_some() {
+                merged.feed_reactions_json = updated.feed_reactions_json;
             }
             merged.sanitize();
             return Ok(LoginOutcome::Authenticated { session: merged });
@@ -1528,39 +1636,54 @@ impl MobileLoginClient {
         outer.insert("sig".into(), sig);
         let body = form_encode_map(&outer);
 
-        let url = format!("{}/api/helper/getKeySet?", self.register_host);
+        let candidates = self.resolved_register_candidates(session);
         let zcid_clean = session.zcid.strip_prefix("1_").unwrap_or(&session.zcid);
         let short_model = platform_model.split("_@").next().unwrap_or(DEFAULT_SHORT_MODEL);
         let os_ver = platform_model.split("_@").nth(1).unwrap_or(DEFAULT_IOS_VERSION);
         let ua = user_agent_for_platform(short_model, os_ver);
+        let ua_ref = ua.as_str();
+        let body_ref = body.as_str();
+        let sk = session.session_key.as_str();
+        let zcid = session.zcid.as_str();
 
-        let resp = self
-            .http
-            .post(&url)
-            .header("accept", "*/*")
-            .header("user-agent", ua)
-            .header("zcid", zcid_clean)
-            .header("session_key", &session.session_key)
-            .header("cookie", format!("session_key={}", session.session_key))
-            .header("v", "v2")
-            .header("retry", "0")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    MobileError::Timeout(format!("getKeySet timeout: {e}"))
-                } else {
-                    MobileError::Transport(format!("getKeySet request failed: {e}"))
+        let env = try_host_candidates(
+            &candidates,
+            "Chặn host Zalo Web cho getKeySet",
+            |base| async move {
+                let url = format!("{}/api/helper/getKeySet?", base.trim_end_matches('/'));
+                let resp = self
+                    .http
+                    .post(&url)
+                    .header("accept", "*/*")
+                    .header("user-agent", ua_ref)
+                    .header("zcid", zcid_clean)
+                    .header("session_key", sk)
+                    .header("cookie", format!("session_key={sk}"))
+                    .header("v", "v2")
+                    .header("retry", "0")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(body_ref.to_owned())
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        if e.is_timeout() {
+                            MobileError::Timeout(format!("getKeySet timeout: {e}"))
+                        } else {
+                            MobileError::Transport(format!("getKeySet request failed: {e}"))
+                        }
+                    })?;
+                let status = resp.status();
+                if crate::mobile::service_map::is_retryable_http_status(status) {
+                    return Err(MobileError::Transport(format!("getKeySet HTTP {status}")));
                 }
-            })?;
-        let raw_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| MobileError::Transport(format!("getKeySet body read failed: {e}")))?;
-
-        let env = Self::unwrap_register_response(&raw_bytes, &session.zcid)?;
+                let raw_bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| MobileError::Transport(format!("getKeySet body read failed: {e}")))?;
+                Self::unwrap_register_response(&raw_bytes, zcid)
+            },
+        )
+        .await?;
         let ec = env
             .get("error_code")
             .or_else(|| env.get("e"))
@@ -1620,6 +1743,373 @@ impl MobileLoginClient {
         Ok(())
     }
 
+    fn build_zcid_signed_outer(
+        inner: &Value,
+        zcid: &str,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<String, MobileError> {
+        let enc_hex = encrypt_zcid_params(inner, zcid)?;
+        let mut outer = BTreeMap::new();
+        outer.insert("api_key".into(), api_key.to_owned());
+        outer.insert("data".into(), enc_hex);
+        outer.insert("encryptParams".into(), "1".into());
+        let sig = make_signature(&outer, api_secret);
+        outer.insert("sig".into(), sig);
+        Ok(form_encode_map(&outer))
+    }
+
+    /// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/vfl.java:236-246, xpf.java:89-112
+    pub async fn fetch_remote_settings(
+        &self,
+        session: &MobileSession,
+        keys_lv0: &[&str],
+    ) -> Result<Value, MobileError> {
+        if session.is_expired() {
+            return Err(MobileError::SessionExpired {
+                code: session.expired_code.unwrap_or(ERR_SESSION_EXPIRED),
+                message: session
+                    .expired_reason
+                    .clone()
+                    .unwrap_or_else(|| "Phiên đã hết hạn".into()),
+            });
+        }
+        if session.session_key.trim().is_empty() {
+            return Err(MobileError::SafetyGate("Thiếu session_key".into()));
+        }
+        let candidates = self.resolved_register_candidates(session);
+        if candidates.is_empty() {
+            return Err(MobileError::SafetyGate(
+                "Chặn host Zalo Web cho getListZaloSettings".into(),
+            ));
+        }
+        let list_key_lv0 = serde_json::to_string(keys_lv0)
+            .map_err(|e| MobileError::InvalidArgument(format!("keys_lv0 invalid: {e}")))?;
+        let now_ms = (crate::auth::now() * 1000.0) as i64;
+        let (imei, platform_model) = extract_zcid_identity(&session.zcid);
+        let inner = json!({
+            "type": CLIENT_TYPE_IOS,
+            "client_type": CLIENT_TYPE_IOS,
+            "client_version": CLIENT_VERSION_IOS,
+            "language": "vi",
+            "user_language": "vi",
+            "imei": imei,
+            "model": platform_model,
+            "zcid": session.zcid,
+            "api_key": session.api_key,
+            "v": API_VERSION_V3,
+            "call_id": now_ms.to_string(),
+            "encryptParams": true,
+            "error_code_fallback": "1",
+            "session_key": session.session_key,
+            "listKeyLv0": list_key_lv0,
+        });
+        let body = Self::build_zcid_signed_outer(
+            &inner,
+            &session.zcid,
+            &session.api_key,
+            &session.api_secret,
+        )?;
+        let body_ref = body.as_str();
+        let zcid_clean = session.zcid.strip_prefix("1_").unwrap_or(&session.zcid);
+        let short_model = platform_model.split("_@").next().unwrap_or(DEFAULT_SHORT_MODEL);
+        let os_ver = platform_model.split("_@").nth(1).unwrap_or(DEFAULT_IOS_VERSION);
+        let ua = user_agent_for_platform(short_model, os_ver);
+        let ua_ref = ua.as_str();
+        let sk = session.session_key.as_str();
+        let zcid = session.zcid.as_str();
+
+        let (status, env) = try_host_candidates(
+            &candidates,
+            "Chặn host Zalo Web cho getListZaloSettings",
+            |base| async move {
+                let url = format!(
+                    "{}/api/settings/getListZaloSettings",
+                    base.trim_end_matches('/')
+                );
+                let resp = self
+                    .http
+                    .post(&url)
+                    .header("accept", "*/*")
+                    .header("user-agent", ua_ref)
+                    .header("zcid", zcid_clean)
+                    .header("session_key", sk)
+                    .header("cookie", format!("session_key={sk}"))
+                    .header("v", "v2")
+                    .header("retry", "0")
+                    .header(
+                        "content-type",
+                        "application/x-www-form-urlencoded; charset=utf-8",
+                    )
+                    .body(body_ref.to_owned())
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        if e.is_timeout() {
+                            MobileError::Timeout(format!("getListZaloSettings timeout: {e}"))
+                        } else {
+                            MobileError::Transport(format!(
+                                "getListZaloSettings request failed: {e}"
+                            ))
+                        }
+                    })?;
+                let status_code = resp.status();
+                if crate::mobile::service_map::is_retryable_http_status(status_code) {
+                    return Err(MobileError::Transport(format!(
+                        "getListZaloSettings HTTP {status_code}"
+                    )));
+                }
+                let status = status_code.as_u16();
+                let raw_bytes = resp.bytes().await.map_err(|e| {
+                    MobileError::Transport(format!("getListZaloSettings body read failed: {e}"))
+                })?;
+                let env = Self::unwrap_register_response(&raw_bytes, zcid)?;
+                Ok((status, env))
+            },
+        )
+        .await?;
+        let ec = env
+            .get("error_code")
+            .or_else(|| env.get("e"))
+            .map(|v| json_i64(Some(v)) as i32)
+            .unwrap_or(if (200..300).contains(&status) { 0 } else { status as i32 });
+        if ec == ERR_SESSION_EXPIRED || ec == ERR_FEMC_INVALID_SESSION {
+            return Err(MobileError::SessionExpired {
+                code: ec,
+                message: env
+                    .get("error_message")
+                    .or_else(|| env.get("errMessage"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Phiên đã hết hạn")
+                    .to_owned(),
+            });
+        }
+        if ec != 0 {
+            let msg = env
+                .get("error_message")
+                .or_else(|| env.get("errMessage"))
+                .and_then(Value::as_str)
+                .unwrap_or("getListZaloSettings failed");
+            return Err(MobileError::Server {
+                code: ec,
+                message: msg.to_owned(),
+            });
+        }
+        Ok(env)
+    }
+
+    /// tham-khao/zolakit/Sources/ZolaKit/ZolaClient.swift:1591-1641
+    pub async fn fetch_mobile_friends(
+        &self,
+        session: &MobileSession,
+    ) -> Result<Vec<Value>, MobileError> {
+        if session.is_expired() {
+            return Err(MobileError::SessionExpired {
+                code: session.expired_code.unwrap_or(ERR_SESSION_EXPIRED),
+                message: session
+                    .expired_reason
+                    .clone()
+                    .unwrap_or_else(|| "Phiên đã hết hạn".into()),
+            });
+        }
+        if session.session_key.trim().is_empty() {
+            return Err(MobileError::SafetyGate("Thiếu session_key".into()));
+        }
+        if !session.zcid_is_native {
+            return Err(MobileError::SafetyGate(
+                "Phiên không có zcid native cho api/friend/loginfriend".into(),
+            ));
+        }
+        let friend_host_is_loopback =
+            crate::mobile::service_map::is_loopback_http_url(&session.friend_host);
+        let service_map_has_loopback = ["friend", "friend_talk_s", "friend_talk"].iter().any(|k| {
+            session
+                .service_hosts
+                .get(*k)
+                .is_some_and(|u| crate::mobile::service_map::is_loopback_http_url(u))
+                || session.service_host_lists.get(*k).is_some_and(|list| {
+                    list.iter()
+                        .any(|u| crate::mobile::service_map::is_loopback_http_url(u))
+                })
+        });
+        let defaults: Vec<&str> = if friend_host_is_loopback {
+            vec![&session.friend_host]
+        } else if service_map_has_loopback || cfg!(test) {
+            Vec::new()
+        } else {
+            vec![&session.friend_host, DEFAULT_FRIEND_HOST]
+        };
+        let candidates = session.resolved_service_hosts(
+            &["friend", "friend_talk_s", "friend_talk"],
+            &defaults,
+        );
+        if candidates.is_empty() {
+            return Err(MobileError::SafetyGate(
+                "Chặn host Zalo Web cho loginfriend".into(),
+            ));
+        }
+        let now_ms = (crate::auth::now() * 1000.0) as i64;
+        let inner = json!({
+            "api_key": session.api_key,
+            "call_id": now_ms,
+            "v": API_VERSION_V3,
+            "error_code_fallback": "1",
+            "client_type": CLIENT_TYPE_IOS,
+            "client_version": CLIENT_VERSION_IOS,
+            "session_key": session.session_key,
+            "avtSize": 120,
+            "avatarSize": 120,
+            "actiontime": 1,
+            "type": CLIENT_TYPE_IOS,
+            "isSorted": 1,
+        });
+        let qs = Self::build_zcid_signed_outer(
+            &inner,
+            &session.zcid,
+            &session.api_key,
+            &session.api_secret,
+        )?;
+        let qs_ref = qs.as_str();
+        let zcid_clean = session.zcid.strip_prefix("1_").unwrap_or(&session.zcid);
+        let (_, platform_model) = extract_zcid_identity(&session.zcid);
+        let short_model = platform_model.split("_@").next().unwrap_or(DEFAULT_SHORT_MODEL);
+        let os_ver = platform_model.split("_@").nth(1).unwrap_or(DEFAULT_IOS_VERSION);
+        let ua = user_agent_for_platform(short_model, os_ver);
+        let ua_ref = ua.as_str();
+        let sk = session.session_key.as_str();
+        let zcid = session.zcid.as_str();
+
+        let (status, mut env) = try_host_candidates(
+            &candidates,
+            "Chặn host Zalo Web cho loginfriend",
+            |friend_base| async move {
+                let url = format!(
+                    "{}/api/friend/loginfriend?{qs_ref}",
+                    friend_base.trim_end_matches('/')
+                );
+                let resp = self
+                    .http
+                    .get(&url)
+                    .header("accept", "*/*")
+                    .header("user-agent", ua_ref)
+                    .header("zcid", zcid_clean)
+                    .header("session_key", sk)
+                    .header("cookie", format!("session_key={sk}"))
+                    .header("v", "v2")
+                    .header("retry", "0")
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        if e.is_timeout() {
+                            MobileError::Timeout(format!("loginfriend timeout: {e}"))
+                        } else {
+                            MobileError::Transport(format!("loginfriend request failed: {e}"))
+                        }
+                    })?;
+                let status_code = resp.status();
+                if crate::mobile::service_map::is_retryable_http_status(status_code) {
+                    return Err(MobileError::Transport(format!(
+                        "loginfriend HTTP {status_code}"
+                    )));
+                }
+                let status = status_code.as_u16();
+                let raw_bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| MobileError::Transport(format!("loginfriend body read failed: {e}")))?;
+                let env = Self::unwrap_register_response(&raw_bytes, zcid)?;
+                Ok((status, env))
+            },
+        )
+        .await?;
+        let ec = env
+            .get("error_code")
+            .or_else(|| env.get("e"))
+            .map(|v| json_i64(Some(v)) as i32)
+            .unwrap_or(if (200..300).contains(&status) { 0 } else { status as i32 });
+        if ec == ERR_SESSION_EXPIRED || ec == ERR_FEMC_INVALID_SESSION {
+            return Err(MobileError::SessionExpired {
+                code: ec,
+                message: env
+                    .get("error_message")
+                    .or_else(|| env.get("errMessage"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Phiên đã hết hạn")
+                    .to_owned(),
+            });
+        }
+        if ec != 0 {
+            let msg = env
+                .get("error_message")
+                .or_else(|| env.get("errMessage"))
+                .and_then(Value::as_str)
+                .unwrap_or("loginfriend failed");
+            return Err(MobileError::Server {
+                code: ec,
+                message: msg.to_owned(),
+            });
+        }
+
+        if let Some(data_str) = env.get("data").and_then(Value::as_str).map(str::to_owned) {
+            let replacement = if is_hex(&data_str) {
+                decrypt_zcid_params(&data_str, &session.zcid).ok()
+            } else {
+                serde_json::from_str::<Value>(&data_str).ok()
+            };
+            if let Some(rep) = replacement {
+                if let Some(m) = env.as_object_mut() {
+                    m.insert("data".into(), rep);
+                }
+            }
+        }
+
+        let empty_arr: Vec<Value> = Vec::new();
+        let raw_list = if let Some(arr) = env.get("data").and_then(Value::as_array) {
+            arr
+        } else if let Some(data_obj) = env.get("data").and_then(Value::as_object) {
+            ["friends", "data", "list", "items"]
+                .iter()
+                .find_map(|k| data_obj.get(*k).and_then(Value::as_array))
+                .unwrap_or(&empty_arr)
+        } else {
+            &empty_arr
+        };
+
+        let mut friends = Vec::with_capacity(raw_list.len());
+        for item in raw_list {
+            let uid = json_i64(
+                item.get("userId")
+                    .or_else(|| item.get("uid"))
+                    .or_else(|| item.get("id"))
+                    .or_else(|| item.get("zaloId")),
+            );
+            if uid <= 0 {
+                continue;
+            }
+            let dpn = first_non_empty_str(&[
+                item.get("displayName"),
+                item.get("dName"),
+                item.get("dpn"),
+                item.get("dname"),
+                item.get("display_name"),
+                item.get("zaloName"),
+                item.get("zalo_name"),
+                item.get("uname"),
+                item.get("username"),
+                item.get("name"),
+            ])
+            .unwrap_or_else(|| format!("UID {uid}"));
+            let avt = first_non_empty_str(&[item.get("avatar"), item.get("avt")])
+                .unwrap_or_default();
+            friends.push(json!({
+                "uid": uid,
+                "dpn": dpn,
+                "avt": avt,
+            }));
+        }
+        Ok(friends)
+    }
+
     pub fn unwrap_register_response(raw: &[u8], zcid: &str) -> Result<Value, MobileError> {
         let body = gunzip_or_inflate(raw, DEFAULT_MAX_DECOMPRESS_BYTES)
             .unwrap_or_else(|| raw.to_vec());
@@ -1673,7 +2163,152 @@ impl MobileLoginClient {
         Ok(obj)
     }
 
-    /// POST form-urlencoded tới host xác minh web (`accounts.zalo.me/verify/v3/api/...`).
+    fn two_fa_url(&self, challenge: &PendingLoginChallenge, path: &str) -> Result<String, MobileError> {
+        if challenge.is_expired((crate::auth::now() * 1000.0) as i64) {
+            return Err(MobileError::SessionExpired { code: 102, message: "Phiên làm việc đã hết hạn, vui lòng đăng nhập lại. (102)".into() });
+        }
+        let client = self.for_challenge(challenge)?;
+        let query = challenge.secure_query.as_deref().filter(|q| !q.is_empty())
+            .ok_or_else(|| MobileError::InvalidArgument("Thiếu query xác minh; hãy đăng nhập lại".into()))?;
+        Ok(format!("{}{path}?{query}", client.verify_host.as_deref().unwrap_or_default()))
+    }
+
+    pub async fn fetch_2fa_methods(&self, challenge: &PendingLoginChallenge) -> Result<Vec<TwoFaMethod>, MobileError> {
+        let url = self.two_fa_url(challenge, "/2fa")?;
+        let html = self.http.get(url).header("User-Agent", UA_UX_HTTP).timeout(Duration::from_secs(10)).send().await
+            .map_err(|_| MobileError::Transport("Không tải được cách xác minh 2FA".into()))?
+            .error_for_status().map_err(|_| MobileError::Transport("Trang 2FA trả HTTP lỗi".into()))?
+            .text().await.map_err(|_| MobileError::Transport("Không đọc được trang 2FA".into()))?;
+        let methods = parse_two_fa_methods(&html);
+        if methods.is_empty() {
+            return Err(MobileError::InvalidArgument("Trang 2FA không có phương thức khả dụng; phiên có thể đã hết hạn".into()));
+        }
+        Ok(methods)
+    }
+
+    async fn post_2fa(&self, challenge: &PendingLoginChallenge, path: &str, body: Value, selecting: bool) -> Result<Value, MobileError> {
+        let url = self.two_fa_url(challenge, path)?;
+        let raw = self.http.post(url).header("User-Agent", UA_UX_HTTP)
+            .header("Content-Type", "application/json").body(body.to_string()).timeout(Duration::from_secs(15)).send().await
+            .map_err(|_| MobileError::Transport("Không gửi được yêu cầu 2FA".into()))?
+            .error_for_status().map_err(|_| MobileError::Transport("API 2FA trả HTTP lỗi".into()))?
+            .bytes().await.map_err(|_| MobileError::Transport("Không đọc được API 2FA".into()))?;
+        let result: Value = serde_json::from_slice(&raw).map_err(|_| MobileError::Transport("API 2FA không trả JSON".into()))?;
+        let code = result.get("error_code").and_then(Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| MobileError::Transport("API 2FA thiếu error_code hợp lệ".into()))?;
+        if code != 0 {
+            let message = if code == 102 {
+                "Phiên làm việc đã hết hạn, vui lòng đăng nhập lại. (102)".to_owned()
+            } else if selecting {
+                format!("Phương thức hiện không còn khả dụng ({code})")
+            } else {
+                format!("{} ({code})", result.get("error_message").and_then(Value::as_str).unwrap_or("Lỗi xác minh"))
+            };
+            return Err(if code == 102 { MobileError::SessionExpired { code, message } } else { MobileError::Server { code, message } });
+        }
+        Ok(result)
+    }
+
+    pub async fn select_2fa_method(&self, challenge: &PendingLoginChallenge, method: i32) -> Result<(), MobileError> {
+        self.post_2fa(challenge, "/api/v1/2fa/methods", json!({"method": method}), true).await?;
+        // Chẩn đoán không được làm yêu cầu gửi mã vượt timeout của giao diện.
+        let _ = tokio::time::timeout(Duration::from_secs(4), self.probe_otp_input(challenge, method)).await;
+        Ok(())
+    }
+
+    pub async fn probe_otp_input(&self, challenge: &PendingLoginChallenge, method: i32) {
+        let Ok(url) = self.two_fa_url(challenge, "/otp-input") else { return };
+        // Probe chỉ ghi các tên khoá đã biết và đường dẫn tĩnh; không ghi JS hoặc giá trị.
+        let url = format!("{url}&method={method}");
+        if let Ok(response) = self.http.get(&url).header("User-Agent", UA_UX_HTTP).timeout(Duration::from_secs(10)).send().await {
+            if let Ok(html) = response.text().await {
+                let keys: Vec<_> = TWO_FA_TOKEN_KEYS.iter().chain(["result", "data", "error_code", "delegateActionToNativeApp"].iter())
+                    .filter(|key| html.contains(**key)).copied().collect();
+                eprintln!("[mobile_verify] otp-input js keys={keys:?}");
+                // Dùng probe cũ để tìm đường dẫn inline và script cùng origin.
+            }
+        }
+        self.probe_secure_page(&url).await;
+    }
+
+    pub async fn verify_2fa_code(&self, challenge: &mut PendingLoginChallenge, method: i32, code: &str) -> Result<(), MobileError> {
+        if code.trim().is_empty() {
+            return Err(MobileError::InvalidArgument("Chưa nhập mã xác minh".into()));
+        }
+        let result = self.post_2fa(challenge, "/api/v1/2fa/verify", json!({"method": method, "code": code.trim()}), false).await?;
+        let data = result.get("result").and_then(|r| r.get("data")).or_else(|| result.get("data"));
+        if let Some(token) = data.and_then(|v| two_fa_token(v, 0)) {
+            challenge.verified_token = Some(token);
+            return Ok(());
+        }
+        eprintln!("[mobile_verify] 2fa verify result shape={}", two_fa_shape(&result, 0));
+        Err(MobileError::InvalidArgument("Zalo đã xác minh nhưng result.data chưa có token được nhận diện; đã log hình dạng để phân tích tiếp".into()))
+    }
+
+    /// Chẩn đoán: tải trang `secure_url` + script cùng origin, ghi vào log các đường dẫn API tìm thấy.
+    /// Chỉ ghi ĐƯỜNG DẪN — không ghi session/token/nội dung trang. Mọi lỗi bị bỏ qua.
+    async fn probe_secure_page(&self, secure_url: &str) {
+        let Ok(origin) = verification_origin(secure_url) else { return };
+        let get = |u: String| {
+            let http = self.http.clone();
+            async move {
+                let r = http
+                    .get(&u)
+                    .header("User-Agent", UA_UX_HTTP)
+                    .header("Accept-Encoding", "identity")
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                    .ok()?;
+                let st = r.status().as_u16();
+                let t = r.text().await.ok()?;
+                Some((st, t))
+            }
+        };
+        let Some((st, html)) = get(secure_url.to_owned()).await else {
+            eprintln!("[mobile_verify] probe: không tải được trang xác minh");
+            return;
+        };
+        let path_of = |url: &str| reqwest::Url::parse(url).map(|u| u.path().to_owned()).unwrap_or_default();
+        eprintln!("[mobile_verify] probe origin={origin} page_path={} status={st} bytes={}", path_of(secure_url), html.len());
+        let mut scripts: Vec<String> = Vec::new();
+        for part in html.split("src=\"").skip(1) {
+            if let Some(end) = part.find('"') {
+                let src = &part[..end];
+                if src.contains(".js") {
+                    let abs = if src.starts_with("http") { src.to_owned() } else if src.starts_with('/') { format!("{origin}{src}") } else { continue };
+                    if verification_origin(&abs).ok().as_deref() == Some(origin.as_str()) && !scripts.contains(&abs) {
+                        scripts.push(abs);
+                    }
+                }
+            }
+        }
+        let scan = |text: &str, found: &mut Vec<String>| {
+            for m in text.split(|c: char| c == '"' || c == '\'' || c == '`' || c == ' ').filter(|w| {
+                w.starts_with('/')
+                    && w.len() < 90
+                    && (w.contains("/api/") || w.contains("verify") || w.contains("otp") || w.contains("email") || w.contains("call"))
+                    && w.chars().all(|c| c.is_ascii_alphanumeric() || "/_-.".contains(c))
+            }) {
+                if !found.iter().any(|f| f == m) {
+                    found.push(m.to_owned());
+                }
+            }
+        };
+        let mut found: Vec<String> = Vec::new();
+        scan(&html, &mut found);
+        for u in scripts.iter().take(6) {
+            if let Some((_, js)) = get(u.clone()).await {
+                eprintln!("[mobile_verify] probe script={} bytes={}", path_of(u), js.len());
+                scan(&js, &mut found);
+            }
+        }
+        found.truncate(80);
+        eprintln!("[mobile_verify] probe paths={found:?}");
+    }
+
+    /// POST form-urlencoded tới origin của secure_url trong challenge.
     /// Khác post_register_form: KHÔNG mã hoá zcid, body là form thường theo JS main-3.0.1.js.
     /// Trả về JSON đã parse (envelope thô — người gọi tự lấy status/token/verifyToken).
     async fn post_verify_api(
@@ -1682,7 +2317,9 @@ impl MobileLoginClient {
         params: &[(&str, &str)],
     ) -> Result<Value, MobileError> {
         let body = form_encode_pairs(params);
-        let url = format!("{}{path}", self.verify_host);
+        let host = self.verify_host.as_deref().ok_or_else(||
+            MobileError::InvalidArgument("Thiếu host xác minh từ secure_url; hãy đăng nhập lại".into()))?;
+        let url = format!("{host}{path}");
         let resp = self
             .http
             .post(&url)
@@ -2134,7 +2771,7 @@ impl MobileLoginClient {
                             "Thiếu phiên xác minh (secure_session). Hãy đăng nhập lại.".into(),
                         )
                     })?;
-                self.poll_verify_result(session, challenge.verify_qr_token.as_deref())
+                self.for_challenge(challenge)?.poll_verify_result(session, challenge.verify_qr_token.as_deref())
                     .await?
             }
         };
@@ -2376,11 +3013,23 @@ impl MobileLoginClient {
                             .or_else(|| d.get("sendToMeId"))
                             .or_else(|| profile.and_then(|p| p.get("send2me_id"))),
                     );
-                    let service_hosts = parse_service_hosts(
+                    let mut service_host_lists = parse_service_host_lists(
                         d.get("zpw_service_map_v3")
                             .or_else(|| d.get("zpw_service_map_new"))
                             .or_else(|| d.get("zpw_service_map")),
                     );
+                    if let Some(settings) = d.get("settings") {
+                        let upload_urls =
+                            crate::mobile::service_map::extract_upload_config_urls(settings);
+                        if !upload_urls.is_empty() {
+                            service_host_lists.insert("upload_config".to_owned(), upload_urls);
+                        }
+                        let domain_hosts =
+                            crate::mobile::service_map::extract_domain_config_hosts(settings);
+                        for (k, urls) in domain_hosts {
+                            service_host_lists.entry(k).or_insert(urls);
+                        }
+                    }
                     let ks_obj = d.get("keySet");
                     let key_set_id = first_non_empty_str(&[
                         ks_obj.and_then(|k| k.get("keySetId")),
@@ -2407,6 +3056,19 @@ impl MobileLoginClient {
                         d.get("socketServers").or_else(|| d.get("socket_servers")),
                     );
                     let access_token = first_non_empty_str(&[d.get("token")]);
+                    let feed_reactions_json = d.get("settings").and_then(|settings| {
+                        if let Some(fr) = settings
+                            .get("social")
+                            .and_then(|s| s.get("feed_reactions"))
+                            .or_else(|| settings.get("social@feed_reactions"))
+                        {
+                            serde_json::to_string(fr).ok()
+                        } else if crate::mobile::timeline::parse_feed_reactions_config(settings).is_some() {
+                            serde_json::to_string(settings).ok()
+                        } else {
+                            None
+                        }
+                    });
                     let mut session = MobileSession {
                         uid,
                         session_key: sk.to_owned(),
@@ -2431,7 +3093,9 @@ impl MobileLoginClient {
                         },
                         group_ids: Vec::new(),
                         session_box_tokens: BTreeMap::new(),
-                        service_hosts,
+                        service_hosts: BTreeMap::new(),
+                        service_host_lists: BTreeMap::new(),
+                        service_map_synced_at_ms: 0,
                         socket_servers,
                         key_set_id,
                         key_set_value,
@@ -2441,7 +3105,11 @@ impl MobileLoginClient {
                         login_phone: Some(phone.to_owned()),
                         expired_code: None,
                         expired_reason: None,
+                        feed_reactions_json,
                     };
+                    if !service_host_lists.is_empty() {
+                        session.apply_service_map(service_host_lists, 0);
+                    }
                     session.sanitize();
                     return (LoginOutcome::Authenticated { session }, None);
                 }
@@ -2477,7 +3145,7 @@ impl MobileLoginClient {
             return (
                 LoginOutcome::Rejected {
                     error_code: Some(2048),
-                    error_message: "Zalo yêu cầu xác minh bảo mật trên ứng dụng Zalo chính thức.".into(),
+                    error_message: localized_auth_error(Some(2048), em.as_deref()).unwrap(),
                 },
                 None,
             );
@@ -2581,6 +3249,10 @@ impl MobileLoginClient {
                 zotp.and_then(|z| z.get("title")),
             ]);
             let now_ms = (crate::auth::now() * 1000.0) as i64;
+            let localized_em = match ec {
+                Some(c) if c != 0 => localized_auth_error(Some(c), em.as_deref()).or(em),
+                _ => em,
+            };
             let challenge = PendingLoginChallenge {
                 phone: phone.to_owned(),
                 fields: fields.clone(),
@@ -2592,7 +3264,7 @@ impl MobileLoginClient {
                 method: None,
                 is_forgot_password: false,
                 error_code: ec,
-                error_message: em.clone(),
+                error_message: localized_em.clone(),
                 otp_length,
                 sms_gateway: sms_gateway.clone(),
                 sms_content_hint: sms_content_hint.clone(),
@@ -2601,6 +3273,8 @@ impl MobileLoginClient {
                 title,
                 created_at_ms: now_ms,
                 secure_session: None,
+                secure_origin: None,
+                secure_query: None,
                 verify_qr_token: None,
                 verified_token: None,
                 seq_question_type: None,
@@ -2610,7 +3284,7 @@ impl MobileLoginClient {
                 LoginOutcome::OtpRequired {
                     fields,
                     error_code: ec,
-                    error_message: em,
+                    error_message: localized_em,
                     otp_length,
                     sms_gateway,
                     sms_content_hint,
@@ -2635,8 +3309,26 @@ impl MobileLoginClient {
 
 pub fn build_http_client(proxy_path: Option<&Path>) -> Result<reqwest::Client, MobileError> {
     let mut builder = reqwest::Client::builder()
+        .dns_resolver(std::sync::Arc::new(crate::mobile::service_map::SinkholeGuardDns))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(path) = proxy_path {
+        if let Some(proxy_url) = crate::proxy::active_url(path) {
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| MobileError::Transport(format!("invalid proxy URL: {e}")))?;
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| MobileError::Transport(format!("build reqwest client failed: {e}")))
+}
+
+pub fn build_streaming_http_client(proxy_path: Option<&Path>) -> Result<reqwest::Client, MobileError> {
+    let mut builder = reqwest::Client::builder()
+        .dns_resolver(std::sync::Arc::new(crate::mobile::service_map::SinkholeGuardDns))
+        .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
     if let Some(path) = proxy_path {
         if let Some(proxy_url) = crate::proxy::active_url(path) {
@@ -2654,8 +3346,112 @@ fn form_encode(s: &str) -> String {
     utf8_percent_encode(s, FORM_SAFE).to_string()
 }
 
-/// Host web phục vụ luồng xác minh thiết bị verify/v3 (POST form thường, không mã hoá zcid).
-const VERIFY_HOST: &str = "https://accounts.zalo.me";
+/// Phương thức đọc từ trang 2FA công khai; số method do máy chủ quyết định.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct TwoFaMethod {
+    pub id: String,
+    pub method: i32,
+    pub label: String,
+}
+
+const TWO_FA_TOKEN_KEYS: [&str; 7] = ["access_token", "token", "verifyToken", "verify_token", "activation_token", "accessToken", "activationToken"];
+
+fn two_fa_token(value: &Value, depth: u8) -> Option<String> {
+    if depth > 8 { return None; }
+    let map = value.as_object()?;
+    for key in TWO_FA_TOKEN_KEYS {
+        if let Some(token) = map.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(token.to_owned());
+        }
+    }
+    map.values().find_map(|v| two_fa_token(v, depth + 1))
+}
+
+fn two_fa_shape(value: &Value, depth: u8) -> String {
+    if depth > 5 { return "…".into(); }
+    match value {
+        Value::Object(map) => format!("{{{}}}", map.iter().take(40).map(|(k, v)| {
+            // Only schema-like keys: dynamic keys may themselves contain secrets.
+            let safe = if k.len() <= 48 && k.chars().all(|c| c.is_ascii_alphabetic() || c == '_') { k.as_str() } else { "<key>" };
+            format!("{safe}:{}", two_fa_shape(v, depth + 1))
+        }).collect::<Vec<_>>().join(",")),
+        Value::Array(a) => format!("array({})", a.len()),
+        Value::String(_) => "string".into(), Value::Number(_) => "number".into(),
+        Value::Bool(_) => "bool".into(), Value::Null => "null".into(),
+    }
+}
+
+// Read HTML attributes without assuming order, quote style or a fixed method number.
+fn two_fa_attrs(tag: &str) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    let mut rest = tag.trim_start_matches('/').trim_start();
+    rest = rest.trim_start_matches(|c: char| !c.is_ascii_whitespace());
+    while !rest.trim().is_empty() {
+        rest = rest.trim_start();
+        let n = rest.find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/').unwrap_or(rest.len());
+        if n == 0 { break; }
+        let key = rest[..n].to_ascii_lowercase();
+        rest = rest[n..].trim_start();
+        let mut value = String::new();
+        if let Some(r) = rest.strip_prefix('=') {
+            rest = r.trim_start();
+            if let Some(quote) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') {
+                rest = &rest[1..];
+                let end = rest.find(quote).unwrap_or(rest.len());
+                value = rest[..end].to_owned();
+                rest = rest.get(end + 1..).unwrap_or("");
+            } else {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                value = rest[..end].to_owned(); rest = &rest[end..];
+            }
+        }
+        attrs.insert(key, value);
+    }
+    attrs
+}
+
+fn parse_two_fa_methods(html: &str) -> Vec<TwoFaMethod> {
+    let mut methods = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start + 1..];
+        // Respect '>' inside quoted attributes.
+        let mut quote = None;
+        let end = rest.char_indices().find_map(|(i, c)| {
+            if let Some(q) = quote { if c == q { quote = None; } }
+            else if c == '\'' || c == '"' { quote = Some(c); }
+            else if c == '>' { return Some(i); }
+            None
+        });
+        let Some(end) = end else { break };
+        let tag = &rest[..end];
+        let attrs = two_fa_attrs(tag);
+        rest = &rest[end + 1..];
+        let Some(id) = attrs.get("id").filter(|id| ["btn_email", "btn_auto_otp", "btn_manual_otp"].contains(&id.as_str())) else { continue };
+        let Some(method) = attrs.get("method").and_then(|v| v.parse::<i32>().ok()) else { continue };
+        let name = tag.split_whitespace().next().unwrap_or("button");
+        let close = format!("</{name}>");
+        let inner = rest.split(&close).next().unwrap_or("");
+        let mut text = String::new(); let mut in_tag = false;
+        for c in inner.chars() { match c { '<' => in_tag = true, '>' => { in_tag = false; text.push(' '); }, _ if !in_tag => text.push(c), _ => {} } }
+        let label = text.replace("&amp;", "&").replace("&nbsp;", " ").replace("&#39;", "'").replace("&quot;", "\"");
+        let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !label.is_empty() { methods.push(TwoFaMethod { id: id.clone(), method, label }); }
+    }
+    methods
+}
+
+/// Origin xác minh phải là HTTPS (HTTP loopback chỉ trong test).
+fn verification_origin(raw: &str) -> Result<String, MobileError> {
+    let url = reqwest::Url::parse(raw).map_err(|_| MobileError::InvalidArgument("secure_url không hợp lệ".into()))?;
+    let https = url.scheme() == "https";
+    #[cfg(test)]
+    let https = https || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+    if !https || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(MobileError::InvalidArgument("secure_url phải là HTTPS và không chứa thông tin đăng nhập".into()));
+    }
+    Ok(url.origin().ascii_serialization())
+}
 /// Trạng thái poll qr/get-verify-result (từ JS main-3.0.1.js): 0=đang chờ, 1=đã quét+duyệt, 2=từ chối.
 const VERIFY_STATUS_WAITING: i64 = 0;
 const VERIFY_STATUS_SCANNED: i64 = 1;
@@ -2905,37 +3701,97 @@ fn json_i64(val: Option<&Value>) -> i64 {
     }
 }
 
-fn parse_service_hosts(raw: Option<&Value>) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+async fn try_host_candidates<T, F, Fut>(
+    candidates: &[String],
+    empty_err: &str,
+    mut op: F,
+) -> Result<T, MobileError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, MobileError>>,
+{
+    let mut last_err: Option<MobileError> = None;
+    for base in candidates {
+        if is_forbidden_web_host(base) {
+            continue;
+        }
+        match op(base.clone()).await {
+            Ok(val) => return Ok(val),
+            Err(err) if crate::mobile::service_map::is_retryable_host_error(&err) => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| MobileError::SafetyGate(empty_err.to_owned())))
+}
+
+fn normalize_and_validate_service_url(raw: &str, is_friend: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    if is_forbidden_web_host(&candidate) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    let out = if is_friend {
+        normalize_friend_host(&candidate)
+    } else {
+        candidate
+    };
+    if is_forbidden_web_host(&out) {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_service_host_lists(raw: Option<&Value>) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let Some(obj) = raw.and_then(Value::as_object) else {
         return map;
     };
     for (k, v) in obj {
-        let candidate = if let Some(arr) = v.as_array() {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .find(|s| !s.is_empty() && !is_forbidden_web_host(s))
-                .map(str::to_owned)
-        } else if let Some(s) = v.as_str() {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() && !is_forbidden_web_host(trimmed) {
-                Some(trimmed.to_owned())
-            } else {
-                None
+        let is_friend = matches!(k.as_str(), "friend" | "friend_talk" | "friend_talk_s");
+        let mut urls = Vec::new();
+        if let Some(arr) = v.as_array() {
+            for s in arr.iter().filter_map(Value::as_str) {
+                if let Some(url) = normalize_and_validate_service_url(s, is_friend) {
+                    urls.push(url);
+                }
             }
-        } else {
-            None
-        };
-        if let Some(url) = candidate {
-            let normalized = if k == "friend" {
-                normalize_friend_host(&url)
-            } else {
-                url
-            };
-            map.insert(k.clone(), normalized);
+        } else if let Some(s) = v.as_str() {
+            if let Some(url) = normalize_and_validate_service_url(s, is_friend) {
+                urls.push(url);
+            }
+        }
+        if !urls.is_empty() {
+            map.insert(k.clone(), urls);
         }
     }
+    sanitize_service_host_lists(map)
+}
+
+#[allow(dead_code)]
+fn parse_service_hosts(raw: Option<&Value>) -> BTreeMap<String, String> {
+    let map = parse_service_host_lists(raw)
+        .into_iter()
+        .filter_map(|(k, mut list)| {
+            if list.is_empty() {
+                None
+            } else {
+                Some((k, list.swap_remove(0)))
+            }
+        })
+        .collect();
     sanitize_service_hosts(map)
 }
 
@@ -2968,27 +3824,38 @@ fn parse_socket_servers(raw: Option<&Value>) -> Vec<SocketServerEntry> {
     out
 }
 
+const AUTH_ERROR_MESSAGES: &[(i32, &str)] = &[
+    (102, "Phiên làm việc đã hết hạn, vui lòng đăng nhập lại."),
+    (2002, "Mã xác minh không đúng. Vui lòng kiểm tra và thử lại."),
+    (2003, "Mã xác minh hoặc phiên đã hết hạn. Vui lòng thử lại."),
+    (2012, "Zalo yêu cầu xác minh bằng mã OTP để tiếp tục đăng nhập."),
+    (2021, "Zalo yêu cầu gửi tin nhắn kích hoạt để nhận mã xác minh."),
+    (2034, "Zalo yêu cầu xác minh tài khoản trước khi đăng nhập."),
+    (2036, "Tài khoản yêu cầu trả lời câu hỏi bảo mật trên ứng dụng Zalo chính thức."),
+    (2037, "Zalo yêu cầu xác minh mã OTP trước khi đăng nhập."),
+    (2046, "Zalo báo mật khẩu tài khoản đã bị đặt lại — đặt mật khẩu mới trong app Zalo (Cá nhân → Tài khoản và bảo mật → Mật khẩu) rồi đăng nhập lại"),
+    (2048, "Zalo yêu cầu xác minh bảo mật trực tiếp trên ứng dụng Zalo chính thức trước khi đăng nhập."),
+    (2052, "Đã vượt quá số lần nhận mã xác minh trong ngày. Vui lòng thử lại sau."),
+    (2060, "Zalo yêu cầu xác minh Captcha trước khi đăng nhập. Vui lòng thử lại sau."),
+];
+
 fn localized_auth_error(code: Option<i32>, raw_message: Option<&str>) -> Option<String> {
-    match code {
-        Some(2002) => Some("Mã xác minh không đúng. Vui lòng kiểm tra và thử lại.".into()),
-        Some(2003) => Some("Mã xác minh hoặc phiên đã hết hạn. Vui lòng thử lại.".into()),
-        Some(2036) => Some("Tài khoản yêu cầu trả lời câu hỏi bảo mật trên ứng dụng Zalo chính thức.".into()),
-        Some(2048) => Some("Zalo yêu cầu xác minh bảo mật trực tiếp trên ứng dụng Zalo chính thức trước khi đăng nhập.".into()),
-        Some(2052) => Some("Đã vượt quá số lần nhận mã xác minh trong ngày. Vui lòng thử lại sau.".into()),
-        _ => {
-            let trimmed = raw_message.unwrap_or("").trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("successful")
-                || trimmed.eq_ignore_ascii_case("successful.")
-            {
-                return None;
-            }
-            Some(match code {
-                Some(c) => format!("{trimmed} (mã {c})"),
-                None => trimmed.to_owned(),
-            })
+    if let Some(c) = code {
+        if let Some(&(_, msg)) = AUTH_ERROR_MESSAGES.iter().find(|&&(k, _)| k == c) {
+            return Some(msg.to_owned());
         }
     }
+    let trimmed = raw_message.unwrap_or("").trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("successful")
+        || trimmed.eq_ignore_ascii_case("successful.")
+    {
+        return None;
+    }
+    Some(match code {
+        Some(c) => format!("{trimmed} (mã {c})"),
+        None => trimmed.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -2998,11 +3865,79 @@ mod tests {
     use axum::{Json, Router, extract::State, routing::post};
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn two_fa_mock_contract_query_methods_selection_and_tokens() {
+        use axum::{routing::get, response::Html};
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route("/2fa", get(|uri: axum::http::Uri| async move {
+                assert_eq!(uri.query(), Some("session=A%2BB&lang=vi&x=a+b"));
+                Html("<button method='37' class='x' id='btn_email'><span>Email</span> của bạn</button><div id=btn_manual_otp method=91>Gọi tổng đài</div><button id='btn_zotp'>ZOTP</button>")
+            }))
+            .route("/otp-input", get(|| async { Html("<script>delegateActionToNativeApp(result.error_code, result.data);</script>") }))
+            .route("/api/v1/2fa/methods", post({ let calls = calls.clone(); move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                let calls = calls.clone(); async move {
+                    assert_eq!(uri.query(), Some("session=A%2BB&lang=vi&x=a+b"));
+                    assert_eq!(headers.get("content-type").unwrap(), "application/json");
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    calls.lock().unwrap().push(body);
+                    Json(match v["method"].as_i64().unwrap() {
+                        37 => json!({"error_code": 0}),
+                        102 => json!({"error_code": 102}),
+                        _ => json!({"error_code": 33})
+                    })
+                }
+            }}))
+            .route("/api/v1/2fa/verify", post(|uri: axum::http::Uri, body: String| async move {
+                assert_eq!(uri.query(), Some("session=A%2BB&lang=vi&x=a+b"));
+                let v: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["method"], 37);
+                Json(match v["code"].as_str().unwrap() {
+                    "123456" => json!({"error_code": 0, "result": {"data": {"verifyToken": "MOCK_TOKEN"}}}),
+                    "unknown" => json!({"error_code": 0, "result": {"data": {"unknown": "SECRET"}}}),
+                    _ => json!({"error_code": 45, "error_message": "Sai mã"})
+                })
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let client = MobileLoginClient::with_hosts("http://127.0.0.1:1", "http://127.0.0.1:1", None).unwrap();
+        let mut ch = PendingLoginChallenge::new_secure("phone".into(), &format!("http://{addr}/2fa?session=A%2BB&lang=vi&x=a+b"), None, (crate::auth::now() * 1000.0) as i64);
+        let methods = client.fetch_2fa_methods(&ch).await.unwrap();
+        assert_eq!(methods.iter().map(|m| m.method).collect::<Vec<_>>(), vec![37, 91]);
+        assert_eq!(methods[0].label, "Email của bạn");
+        client.select_2fa_method(&ch, 37).await.unwrap();
+        assert!(matches!(client.select_2fa_method(&ch, 102).await.unwrap_err(), MobileError::SessionExpired { code: 102, .. }));
+        assert!(client.select_2fa_method(&ch, 9).await.unwrap_err().to_string().contains("Phương thức hiện không còn khả dụng"));
+        assert!(client.verify_2fa_code(&mut ch, 37, "bad").await.unwrap_err().to_string().contains("Sai mã (45)"));
+        assert!(client.verify_2fa_code(&mut ch, 37, "unknown").await.unwrap_err().to_string().contains("chưa có token"));
+        assert!(ch.verified_token.is_none());
+        client.verify_2fa_code(&mut ch, 37, "123456").await.unwrap();
+        assert_eq!(ch.verified_token.as_deref(), Some("MOCK_TOKEN"));
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        task.abort();
+    }
+
+    #[test]
+    fn two_fa_token_and_shape_do_not_invent_or_expose_values() {
+        for key in TWO_FA_TOKEN_KEYS {
+            let mut map = serde_json::Map::new();
+            map.insert(key.into(), json!("SECRET"));
+            let data = Value::Object(map);
+            assert_eq!(two_fa_token(&data, 0).as_deref(), Some("SECRET"));
+            assert!(!two_fa_shape(&data, 0).contains("SECRET"));
+        }
+        assert!(two_fa_token(&json!({"ticket": "SECRET"}), 0).is_none());
+        assert!(two_fa_token(&json!("SECRET"), 0).is_none());
+    }
+
     #[derive(Default)]
     struct MockAuthState {
         mode: String,
         calls: Vec<String>,
         zcid: String,
+        bodies: Vec<(String, String)>,
+        headers: Vec<(String, String)>,
     }
 
     fn encrypt_response_data(val: &Value, zcid: &str) -> String {
@@ -3014,17 +3949,27 @@ mod tests {
             mode: mode.to_owned(),
             calls: Vec::new(),
             zcid,
+            bodies: Vec::new(),
+            headers: Vec::new(),
         }));
 
         async fn handler(
             State(st): State<Arc<Mutex<MockAuthState>>>,
             uri: axum::http::Uri,
+            headers: axum::http::HeaderMap,
             body: String,
         ) -> Json<Value> {
             let path = uri.path().to_owned();
+            let ua = headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
             let (mode, zcid) = {
                 let mut g = st.lock().unwrap();
                 g.calls.push(format!("{path}:{body_len}", body_len = body.len()));
+                g.bodies.push((path.clone(), body.clone()));
+                g.headers.push((path.clone(), ua));
                 (g.mode.clone(), g.zcid.clone())
             };
 
@@ -3105,7 +4050,7 @@ mod tests {
                         "session_key": "p-5E.100000101.a1.HYDRATED_SK",
                         "CrypKey": STANDARD.encode([0x44_u8; 16]),
                         "token": "tok_hydrated",
-                        "send2me_id": 204_278_670_i64,
+                        "send2me_id": 204278670_i64,
                         "zpw_service_map_v3": {
                             "chat": ["https://s1-wpa.chat.zalo.me"],
                             "profile": ["https://profile.api.zaloapp.com"],
@@ -3147,6 +4092,49 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (format!("http://{addr}"), state, task)
+    }
+
+    #[test]
+    fn secure_challenge_keeps_origin_and_rejects_invalid_origins() {
+        let ch = PendingLoginChallenge::new_secure("phone".into(),
+            "https://zm-verification-center.zaloapp.com:9443/verify/v3/seq?session=A%2BB", None, 0);
+        assert_eq!(ch.secure_origin.as_deref(), Some("https://zm-verification-center.zaloapp.com:9443"));
+        assert_eq!(ch.secure_session.as_deref(), Some("A+B"));
+        for raw in ["http://example.com/a", "https://user:pass@example.com/a", "javascript:alert(1)", "/relative"] {
+            assert!(verification_origin(raw).is_err(), "{raw}");
+        }
+        let mut old = serde_json::to_value(&ch).unwrap();
+        old.as_object_mut().unwrap().remove("secure_origin");
+        let old: PendingLoginChallenge = serde_json::from_value(old).unwrap();
+        let client = MobileLoginClient::with_hosts("http://unused", "http://unused", None).unwrap();
+        assert!(client.for_challenge(&old).is_err());
+    }
+
+    #[tokio::test]
+    async fn verify_requests_follow_each_challenge_origin_without_register_precheck() {
+        use axum::{Router, Json, routing::post};
+        use tokio::net::TcpListener;
+        let app = Router::new().route("/verify/v3/api/check-session", post(|| async { Json(json!({})) }))
+            .route("/verify/v3/api/qr/get-qr-info", post(|| async { Json(json!({
+                "token": "MOCK", "qr_image": "data:image/png;base64,AAAA", "remain_secs": 60
+            })) }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let mut ch = PendingLoginChallenge::new_secure("phone".into(),
+            &format!("http://{addr}/verify/v3/seq?session=S1"), None, (crate::auth::now() * 1000.0) as i64);
+        let client = MobileLoginClient::with_hosts("http://127.0.0.1:1", "http://127.0.0.1:1", None).unwrap();
+        let bound = client.for_challenge(&ch).unwrap();
+        assert_eq!(bound.start_verify_qr("S1", false, None).await.unwrap().token, "MOCK");
+        assert!(client.start_verify_qr("S1", false, None).await.is_err());
+        let mut dev = MobileDeviceIdentity::generate_new().unwrap();
+        // Phiên 2048 không còn bị chặn trước: nhập mã khi chưa có activation_token ⇒ Zalo-style Rejected 2003, không panic.
+        assert!(matches!(client.verify_otp(&mut dev, &mut ch, "123456").await.unwrap(), LoginOutcome::Rejected { error_code: Some(2003), .. }));
+        ch.error_code = None;
+        ch.secure_session = None;
+        ch.secure_origin = None;
+        assert!(matches!(client.request_otp(&mut dev, &mut ch, "email").await.unwrap_err(), MobileError::InvalidArgument(_)));
+        task.abort();
     }
 
     #[tokio::test]
@@ -3259,6 +4247,148 @@ mod tests {
         assert_eq!(dev.device_identifier.as_deref(), Some("2001.MOCK.DEV.1"));
         assert!(state.lock().unwrap().calls.iter().any(|c| c.starts_with("/api/login/doLogin:")));
         task.abort();
+    }
+
+    fn form_pairs(body: &str) -> BTreeMap<String, String> {
+        reqwest::Url::parse(&format!("http://x/?{body}"))
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    struct CapturedLoginPackets {
+        precheck: Value,
+        password: Value,
+        id_data: Value,
+        sdk_form: BTreeMap<String, String>,
+        user_agents: BTreeMap<String, String>,
+        raw_bodies: BTreeMap<String, String>,
+    }
+
+    /// Gói đăng nhập gửi tới máy chủ giả: payload giải mã của register, form ZDK, User-Agent và raw bodies.
+    async fn capture_login_packets(dev: &mut MobileDeviceIdentity) -> CapturedLoginPackets {
+        let (base, state, task) = spawn_mock_auth("direct", dev.zcid.clone()).await;
+        let client = MobileLoginClient::with_hosts(&base, &base, None).unwrap();
+        let (outcome, _) = client
+            .login_password(dev, "0912345678", "secret_pw", None)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, LoginOutcome::Authenticated { .. }), "{outcome:?}");
+        let (bodies, hdrs) = {
+            let g = state.lock().unwrap();
+            (g.bodies.clone(), g.headers.clone())
+        };
+        task.abort();
+        let body_of = |path: &str| bodies.iter().find(|(p, _)| p == path).map(|(_, b)| b.clone()).unwrap();
+        let inner_of = |path: &str| {
+            let pairs = form_pairs(&body_of(path));
+            decrypt_zcid_params(&pairs["data"], &dev.zcid).unwrap()
+        };
+        let precheck = inner_of("/api/register/verifyClientInfo");
+        let password = inner_of("/api/register/activePasswordWithQuestion");
+        let id_form = form_pairs(&body_of("/id/mobile/ios"));
+        let id_data: Value = serde_json::from_str(&id_form["data"]).unwrap();
+        let sdk_form = form_pairs(&body_of("/sdk/mobile/ios"));
+        let user_agents: BTreeMap<String, String> = hdrs.into_iter().collect();
+        let raw_bodies: BTreeMap<String, String> = bodies.into_iter().collect();
+        CapturedLoginPackets {
+            precheck,
+            password,
+            id_data,
+            sdk_form,
+            user_agents,
+            raw_bodies,
+        }
+    }
+
+    #[tokio::test]
+    async fn ipad_profile_login_packets_match_source_and_iphone_is_unchanged() {
+        // iPad: model/zcid/UA/dev_type theo ZolaLogin.swift:329-330,1029-1038 + ZolaCrypto.swift:440-447.
+        let mut ipad = MobileDeviceIdentity::generate_new().unwrap();
+        assert!(ipad.apply_profile(crate::mobile::session::DeviceProfile::Ipad, 1_700_000_000_000).unwrap());
+        let ipad_pkt = capture_login_packets(&mut ipad).await;
+        assert_eq!(
+            ipad_pkt.user_agents.get("/sdk/mobile/ios").map(String::as_str),
+            Some("Zalo/261002 (iPad; iOS 26.3.1; Scale/2.00)")
+        );
+        assert_eq!(
+            ipad_pkt.user_agents.get("/id/mobile/ios").map(String::as_str),
+            Some("Zalo/261002 (iPad; iOS 26.3.1; Scale/2.00)")
+        );
+        assert_eq!(
+            ipad_pkt.user_agents.get("/api/register/verifyClientInfo").map(String::as_str),
+            Some("vng.com.vn.zalo.useragent")
+        );
+        assert_eq!(
+            ipad_pkt.user_agents.get("/api/register/activePasswordWithQuestion").map(String::as_str),
+            Some("vng.com.vn.zalo.useragent")
+        );
+        for inner in [&ipad_pkt.precheck, &ipad_pkt.password] {
+            assert_eq!(inner["client_type"], 2);
+            assert_eq!(inner["type"], 2);
+            assert_eq!(inner["client_version"], 261_002_802_i64);
+            assert_eq!(inner["model"], "iPadPro_@26.3.1_@NJ");
+            assert_eq!(inner["device_name"], "iPad Pro");
+            assert_eq!(inner["width"], 834);
+            assert_eq!(inner["height"], 1210);
+            assert_eq!(inner["zcid"], ipad.zcid.as_str());
+        }
+        assert_eq!(ipad_pkt.id_data["dev_type"], "tablet");
+        assert_eq!(ipad_pkt.id_data["mod"], "iPad16,3");
+        assert_eq!(ipad_pkt.id_data["dpi"], "2.00");
+        assert_eq!(ipad_pkt.id_data["ss"], "834x1210");
+        assert_eq!(ipad_pkt.sdk_form["model"], "iPad16,3");
+        assert_eq!(ipad_pkt.sdk_form["screenSize"], "834x1210");
+        assert_eq!(extract_zcid_identity(&ipad.zcid), (ipad.idfa.clone(), "iPadPro_@26.3.1_@NJ".to_owned()));
+        assert_eq!(user_agent_for_platform(&ipad.short_model(), &ipad.os_version()), "Zalo/261002 (iPad; iOS 26.3.1; Scale/2.00)");
+
+        // iPhone (mặc định): gói giữ nguyên từng byte như trước khi có hồ sơ.
+        let mut phone_default = MobileDeviceIdentity::generate_new().unwrap();
+        let mut phone_explicit = phone_default.clone();
+        assert!(!phone_explicit.apply_profile(crate::mobile::session::DeviceProfile::Iphone, 1).unwrap());
+        assert_eq!(phone_explicit, phone_default);
+        let def_pkt = capture_login_packets(&mut phone_default).await;
+        let exp_pkt = capture_login_packets(&mut phone_explicit).await;
+        assert_eq!(
+            exp_pkt.raw_bodies["/sdk/mobile/ios"],
+            def_pkt.raw_bodies["/sdk/mobile/ios"]
+        );
+        assert_eq!(exp_pkt.id_data, def_pkt.id_data);
+        assert_eq!(def_pkt.id_data["dev_type"], "mobile");
+        assert_eq!(def_pkt.id_data["mod"], "iPhone17,1");
+        assert_eq!(def_pkt.id_data["dpi"], "3.00");
+        assert_eq!(def_pkt.id_data["ss"], "402x874");
+        assert_eq!(def_pkt.sdk_form["model"], "iPhone17,1");
+        assert_eq!(def_pkt.sdk_form["screenSize"], "402x874");
+        for pkt in [&def_pkt, &exp_pkt] {
+            assert_eq!(
+                pkt.user_agents.get("/sdk/mobile/ios").map(String::as_str),
+                Some("Zalo/261002 (iPhone; iOS 26.3.1; Scale/3.00)")
+            );
+            assert_eq!(
+                pkt.user_agents.get("/id/mobile/ios").map(String::as_str),
+                Some("Zalo/261002 (iPhone; iOS 26.3.1; Scale/3.00)")
+            );
+            assert_eq!(
+                pkt.user_agents.get("/api/register/verifyClientInfo").map(String::as_str),
+                Some("vng.com.vn.zalo.useragent")
+            );
+            assert_eq!(
+                pkt.user_agents.get("/api/register/activePasswordWithQuestion").map(String::as_str),
+                Some("vng.com.vn.zalo.useragent")
+            );
+            for inner in [&pkt.precheck, &pkt.password] {
+                assert_eq!(inner["client_type"], 2);
+                assert_eq!(inner["type"], 2);
+                assert_eq!(inner["client_version"], 261_002_802_i64);
+                assert_eq!(inner["model"], "iP16Pro_@26.3.1_@NJ");
+                assert_eq!(inner["device_name"], "iPhone 16 Pro");
+                assert_eq!(inner["width"], 402);
+                assert_eq!(inner["height"], 874);
+                assert_eq!(inner["zcid"], phone_default.zcid.as_str());
+            }
+        }
     }
 
     #[tokio::test]
@@ -3810,5 +4940,145 @@ mod tests {
         );
 
         task.abort();
+    }
+
+    #[test]
+    fn localized_auth_error_maps_2046_and_known_codes_to_vietnamese() {
+        let expected_2046 = "Zalo báo mật khẩu tài khoản đã bị đặt lại — đặt mật khẩu mới trong app Zalo (Cá nhân → Tài khoản và bảo mật → Mật khẩu) rồi đăng nhập lại";
+        assert_eq!(
+            localized_auth_error(Some(2046), Some("Password is reset")).as_deref(),
+            Some(expected_2046)
+        );
+
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let client = MobileLoginClient::with_hosts("http://127.0.0.1:1", "http://127.0.0.1:1", None).unwrap();
+        let obj_2046 = json!({
+            "error_code": 2046,
+            "error_message": "Password is reset"
+        });
+        let (outcome, chal) = client.parse_login_response(&dev, "+84912345678", Some(&obj_2046), "", None);
+        assert!(chal.is_none());
+        match outcome {
+            LoginOutcome::Rejected { error_code, error_message } => {
+                assert_eq!(error_code, Some(2046));
+                assert_eq!(error_message, expected_2046);
+            }
+            other => panic!("expected Rejected 2046, got {other:?}"),
+        }
+
+        for code in [2002, 2003, 2012, 2021, 2034, 2036, 2037, 2048, 2052, 2060] {
+            let mapped = localized_auth_error(Some(code), Some("OTP required / Limit exceeded")).unwrap();
+            assert!(!mapped.contains("OTP required"), "code {code} leaked English: {mapped}");
+            assert!(!mapped.contains("Limit exceeded"), "code {code} leaked English: {mapped}");
+        }
+
+        let obj_2012 = json!({
+            "error_code": 2012,
+            "error_message": "OTP required",
+            "data": { "verify_methods": ["sms"] }
+        });
+        let (otp_outcome, otp_chal) = client.parse_login_response(&dev, "+84912345678", Some(&obj_2012), "", None);
+        match otp_outcome {
+            LoginOutcome::OtpRequired { error_code, error_message, .. } => {
+                assert_eq!(error_code, Some(2012));
+                assert_eq!(
+                    error_message.as_deref(),
+                    localized_auth_error(Some(2012), None).as_deref()
+                );
+            }
+            other => panic!("expected OtpRequired 2012, got {other:?}"),
+        }
+        assert_eq!(
+            otp_chal.unwrap().error_message.as_deref(),
+            localized_auth_error(Some(2012), None).as_deref()
+        );
+
+        assert_eq!(
+            localized_auth_error(Some(2999), Some("Some raw")).as_deref(),
+            Some("Some raw (mã 2999)")
+        );
+    }
+
+    #[test]
+    fn parse_login_response_extracts_upload_config_and_multi_host_lists() {
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let client =
+            MobileLoginClient::with_hosts("http://127.0.0.1:1", "http://127.0.0.1:1", None)
+                .unwrap();
+        let payload = json!({
+            "error_code": 0,
+            "data": {
+                "user_id": 100_000_101_i64,
+                "session_key": "p-5E.100000101.a1.SK_UP",
+                "CrypKey": STANDARD.encode([0x44_u8; 16]),
+                "zpw_service_map_v3": {
+                    "photo_talk": [
+                        "https://photo1.api.zaloapp.com",
+                        "https://s1-wpa.chat.zalo.me",
+                        "https://photo2.api.zaloapp.com/"
+                    ],
+                    "register_talk_m_s": [
+                        "https://reg1.zaloapp.com",
+                        "https://reg2.zaloapp.com"
+                    ],
+                    "friend": "https://friend.talk.zing.vn"
+                },
+                "settings": {
+                    "uploadConfig": {
+                        "api_url": "https://upcfg.zaloapp.com/api/v1/video/upload-config"
+                    },
+                    "domain_config": {
+                        "group_api": ["https://group1.api.zaloapp.com", "https://group2.api.zaloapp.com"]
+                    }
+                }
+            }
+        });
+        let (outcome, chal) =
+            client.parse_login_response(&dev, "+84912345678", Some(&payload), "", None);
+        assert!(chal.is_none());
+        let LoginOutcome::Authenticated { session } = outcome else {
+            panic!("expected Authenticated, got {outcome:?}");
+        };
+        assert_eq!(
+            session.service_hosts.get("upload_config").map(String::as_str),
+            Some("https://upcfg.zaloapp.com/api/v1/video/upload-config")
+        );
+        assert_eq!(
+            session.service_host_lists.get("upload_config"),
+            Some(&vec![
+                "https://upcfg.zaloapp.com/api/v1/video/upload-config".to_owned()
+            ])
+        );
+        assert_eq!(
+            session.service_host_lists.get("photo_talk"),
+            Some(&vec![
+                "https://photo1.api.zaloapp.com".to_owned(),
+                "https://photo2.api.zaloapp.com/".to_owned(),
+            ])
+        );
+        assert_eq!(
+            session.service_host_lists.get("register_talk_m_s"),
+            Some(&vec![
+                "https://reg1.zaloapp.com".to_owned(),
+                "https://reg2.zaloapp.com".to_owned(),
+            ])
+        );
+        assert_eq!(
+            session.service_hosts.get("friend").map(String::as_str),
+            Some(DEFAULT_FRIEND_HOST)
+        );
+        assert_eq!(
+            session.service_host_lists.get("group_api"),
+            Some(&vec![
+                "https://group1.api.zaloapp.com".to_owned(),
+                "https://group2.api.zaloapp.com".to_owned(),
+            ])
+        );
+
+        let first_only = parse_service_hosts(payload["data"].get("zpw_service_map_v3"));
+        assert_eq!(
+            first_only.get("photo_talk").map(String::as_str),
+            Some("https://photo1.api.zaloapp.com")
+        );
     }
 }

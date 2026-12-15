@@ -11,6 +11,8 @@ pub struct RelayInfo {
     /// Deduplicated by key material with static source labels. Populated only for incoming calls.
     pub srtp_key_candidates: Vec<(&'static str, Vec<u8>)>,
     pub srtp_auto_plain: bool,
+    pub srtp_fallback_plain: bool,
+    pub is_mobile: bool,
     pub backup_relays: Vec<RelayEndpoint>,
     /// Server-issued uint32 media IDs, never derived from account/thread IDs.
     pub local_session: Option<u32>,
@@ -75,6 +77,7 @@ pub enum MediaEvent {
     VideoReceive {
         packets: u32, assembled: u64, frames: u64, keys: u64, dropped: u64, damaged: u64,
         bad: u64, lost: u32, reordered: u64, late: u64, pli: u32,
+        nack_tx: u32, nack_rx: u64, rtx_hit: u64,
         decoded: u64, decode_fps_milli: u32, decode_errors: u64,
     },
     VideoDecode { on: bool, viewers: usize, reason: &'static str },
@@ -87,6 +90,7 @@ pub enum MediaEvent {
         stderr: String,
     },
     SrtpAuto { result: &'static str, packets: u32 },
+    SrtpFallback { stream: &'static str, pt: u8, packets: u32 },
     SrtpKeyProbe { tried: Vec<&'static str>, ok: &'static str, packets: u32 },
 }
 
@@ -171,6 +175,82 @@ impl Drop for VideoViewer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawViewerErr {
+    Lagged,
+    Closed,
+}
+
+pub struct RawVideoViewer {
+    initial: std::collections::VecDeque<super::video::RawVideoFrame>,
+    rx: tokio::sync::broadcast::Receiver<super::video::RawVideoFrame>,
+    closed: tokio::sync::watch::Receiver<bool>,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl RawVideoViewer {
+    pub fn new(
+        initial: Vec<super::video::RawVideoFrame>,
+        rx: tokio::sync::broadcast::Receiver<super::video::RawVideoFrame>,
+        closed: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self::with_on_drop(initial, rx, closed, None)
+    }
+
+    pub fn with_on_drop(
+        initial: Vec<super::video::RawVideoFrame>,
+        rx: tokio::sync::broadcast::Receiver<super::video::RawVideoFrame>,
+        closed: tokio::sync::watch::Receiver<bool>,
+        on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+    ) -> Self {
+        Self {
+            initial: std::collections::VecDeque::from(initial),
+            rx,
+            closed,
+            on_drop,
+        }
+    }
+
+    pub fn take_initial(&mut self) -> Vec<super::video::RawVideoFrame> {
+        self.initial.drain(..).collect()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    pub async fn recv(&mut self) -> Result<super::video::RawVideoFrame, RawViewerErr> {
+        if let Some(frame) = self.initial.pop_front() {
+            return Ok(frame);
+        }
+        if self.is_closed() {
+            return Err(RawViewerErr::Closed);
+        }
+        tokio::select! {
+            biased;
+            _ = self.closed.changed() => Err(RawViewerErr::Closed),
+            res = self.rx.recv() => match res {
+                Ok(frame) => Ok(frame),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if self.is_closed() {
+                        Err(RawViewerErr::Closed)
+                    } else {
+                        Err(RawViewerErr::Lagged)
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => Err(RawViewerErr::Closed),
+            }
+        }
+    }
+}
+impl Drop for RawVideoViewer {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
 /// M4b contract. Default extension methods preserve the M4a test doubles.
 pub trait MediaTransport: Send + Sync {
     fn start(&self, call_id: u32, relay: &RelayInfo, role: CallRole, options: MediaOptions,
@@ -193,6 +273,7 @@ pub trait MediaTransport: Send + Sync {
     fn video_in(&self,_call_id:u32,_jpeg:&[u8])->Result<(),super::browser_cam::FeedError>{Err(super::browser_cam::FeedError::NoSource)}
     fn video_snapshot(&self,_call_id:u32)->Option<Option<Vec<u8>>>{None}
     fn subscribe_video(&self, _token: &str) -> Option<VideoViewer> { None }
+    fn subscribe_video_raw(&self, _token: &str) -> Option<RawVideoViewer> { None }
     fn self_video_snapshot(&self, _call_id: u32) -> Option<Option<Vec<u8>>> { None }
     fn subscribe_self_video(&self, _call_id: u32) -> Option<VideoViewer> { None }
     fn peer_video_state(&self,_call_id:u32,_enabled:bool){}

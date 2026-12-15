@@ -221,6 +221,7 @@ function loadZaloApp(opts = {}) {
   const sseSrc = fs.readFileSync(path.join(ROOT, "static/zalo/sse.js"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "static/zalo/app.js"), "utf8");
   const env = makeSandbox(opts);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/zalo/errors.js"), "utf8"), env.sandbox);
   vm.runInContext(sseSrc, env.sandbox);
   let hook = null;
   env.sandbox.__ZALO_TEST_HOOK__ = (h) => { hook = h; };
@@ -269,7 +270,8 @@ describe("Zalo Web/PC QR login UI clarifications and client flows", () => {
 
     const webDesc = webDescMatch[1];
     assert.match(webDesc, /song song với Zalo PC/);
-    assert.match(webDesc, /Không hỗ trợ gọi thoại\/video/);
+    assert.match(webDesc, /gọi thoại\/video/);
+    assert.doesNotMatch(webDesc, /Không hỗ trợ/);
     assert.match(webDesc, /Mở Zalo Web nơi khác sẽ đá phiên này/);
 
     const pcDesc = pcDescMatch[1];
@@ -477,7 +479,7 @@ describe("Zalo Web/PC QR login UI clarifications and client flows", () => {
     assert.equal(hook.webQrUserAgent(wkIos), wkIos);
   });
 
-  it("Web session hides/blocks calls across thread, info, contactMenu, startCall, callsPage, and setAccount", async () => {
+  it("Web session enables calls across thread, info, contactMenu, startCall, callsPage, and setAccount", async () => {
     const callPosts = [];
     const statusPayload = {
       login: true,
@@ -506,48 +508,49 @@ describe("Zalo Web/PC QR login UI clarifications and client flows", () => {
     hook.S.status = statusPayload;
     const row = { id: "u1", type: "user", name: "An" };
 
-    // 1. openThread -> #btn-call and #btn-video hidden, disabled, with Web tooltip
     hook.openThread(row);
-    assert.equal(getEl("btn-call").hidden, true);
-    assert.equal(getEl("btn-call").disabled, true);
-    assert.equal(getEl("btn-call").title, "Gọi điện cần đăng nhập kiểu PC");
-    assert.equal(getEl("btn-video").hidden, true);
-    assert.equal(getEl("btn-video").disabled, true);
-    assert.equal(getEl("btn-video").title, "Gọi điện cần đăng nhập kiểu PC");
+    assert.equal(getEl("btn-call").hidden, false);
+    assert.equal(getEl("btn-call").disabled, false);
+    assert.equal(getEl("btn-call").title, "Gọi thoại");
+    assert.equal(getEl("btn-video").hidden, false);
+    assert.equal(getEl("btn-video").disabled, false);
+    assert.equal(getEl("btn-video").title, "Gọi video");
+    hook.S.calls.active = { call_id: "502", thread_id: "u1", peer: "An", type: "user", direction: "in", status: "incoming", started_at: Date.now() / 1000 };
+    hook.renderCallCard();
+    assert.ok(collectText(getEl("callcard")).includes("Nghe"));
+    assert.ok(collectText(getEl("callcard")).includes("Từ chối"));
+    hook.S.calls.active = null;
 
-    // 2. renderInfo -> no "Gọi thoại" or "Gọi video" buttons
+
     hook.renderInfo(row);
     const infoText = collectText(getEl("info"));
-    assert.equal(infoText.includes("Gọi thoại"), false, "Web session renderInfo must hide Gọi thoại");
-    assert.equal(infoText.includes("Gọi video"), false, "Web session renderInfo must hide Gọi video");
+    assert.equal(infoText.includes("Gọi thoại"), true, "Web session renderInfo must show Gọi thoại");
+    assert.equal(infoText.includes("Gọi video"), true, "Web session renderInfo must show Gọi video");
 
-    // 3. contactMenu -> no "Gọi thoại" or "Gọi video" menuitems
     sandbox.document.body.children = [];
     const anchor = sandbox.document.createElement("button");
     anchor.getBoundingClientRect = () => ({ left: 0, right: 20, bottom: 20, top: 0 });
     hook.contactMenu(anchor, row);
     const menuText = collectText(sandbox.document.body);
-    assert.equal(menuText.includes("Gọi thoại"), false, "Web session contactMenu must hide Gọi thoại");
-    assert.equal(menuText.includes("Gọi video"), false, "Web session contactMenu must hide Gọi video");
+    assert.equal(menuText.includes("Gọi thoại"), true, "Web session contactMenu must show Gọi thoại");
+    assert.equal(menuText.includes("Gọi video"), true, "Web session contactMenu must show Gọi video");
     assert.ok(menuText.includes("Nhắn tin"), "Web session contactMenu still shows Nhắn tin");
 
-    // 4. startCall(false) -> no POST /api/call/request, toast shows Web call tooltip
+    sandbox.localStorage.setItem("zalo-calldev", JSON.stringify({ skip: true }));
     await hook.startCall(false);
-    assert.equal(callPosts.length, 0, "Web session startCall must not call POST /api/call/request");
-    assert.ok(getEl("toast").textContent.includes("Gọi điện cần đăng nhập kiểu PC"));
+    assert.equal(callPosts.length, 1, "Web session startCall must call POST /api/call/request");
+    assert.ok(!getEl("toast").textContent.includes("Gọi điện cần đăng nhập kiểu PC"));
 
-    // 5. renderCallsPage() -> shows PC requirement note and "Nhận trên ĐT/PC" pill
     hook.S.calls.calls = [{ call_id: "501", thread_id: "u1", peer: "An", type: "user", status: "ended", detail: "web_incoming_only", started_at: 1700000000, ended_at: 1700000000 }];
     hook.renderCallsPage();
     const callsText = collectText(getEl("calls-page"));
-    assert.ok(callsText.includes("Gọi điện cần đăng nhập kiểu PC"));
+    assert.ok(!callsText.includes("Gọi điện cần đăng nhập kiểu PC"));
     assert.ok(callsText.includes("Nhận trên ĐT/PC"));
 
-    // 6. setAccount() -> shows " · Web" and "Gọi điện cần đăng nhập kiểu PC"
     const accWebEl = await hook.setAccount();
     const accWebText = collectText(accWebEl);
     assert.ok(accWebText.includes(" · Web"), "expected ' · Web' in setAccount()");
-    assert.ok(accWebText.includes("Gọi điện cần đăng nhập kiểu PC"), "expected Web call note in setAccount()");
+    assert.ok(!accWebText.includes("Gọi điện cần đăng nhập kiểu PC"), "Web call restriction must be absent in setAccount()");
   });
 
   it("PC session keeps call buttons, info actions, contactMenu items, and shows · PC in setAccount", async () => {

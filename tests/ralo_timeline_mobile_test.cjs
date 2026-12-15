@@ -192,9 +192,10 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
     return el;
   }
 
+  const headEl = makeEl("", "head");
   const bodyEl = makeEl("", "body");
   const rootEl = makeEl("", "html");
-  rootEl.append(bodyEl);
+  rootEl.append(headEl, bodyEl);
 
   for (const id of [
     "app", "rail", "me-btn", "dot-chats", "dot-calls", "dot-watch", "dot-timeline", "btn-cog",
@@ -207,6 +208,7 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
     "pane-calls", "calls-sub", "calls-page",
     "pane-feed", "feed-sub", "btn-feed-refresh", "feed-page",
     "pane-timeline", "timeline-sub", "btn-timeline-refresh", "timeline-page",
+    "pane-notifications", "notif-page", "notif-sub",
     "pane-watch", "watch-sub", "watch-page",
     "pane-services", "svc-sub", "svc-page",
     "pane-cloud", "cloud-sub", "cloud-page",
@@ -222,7 +224,8 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
     bodyEl.append(el);
   }
   const qrTimelineBox = makeEl("qr-timeline-box");
-  const qrOpenTimelineBtn = makeEl("qr-open-timeline", "button");
+  const qrOpenTimelineBtn = makeEl("qr-mobile", "button");
+  qrOpenTimelineBtn.dataset.client = "mobile";
   qrTimelineBox.append(qrOpenTimelineBtn);
   byId.get("qr-choose").append(qrTimelineBox);
 
@@ -284,11 +287,13 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
     self: null,
     document: {
       documentElement: rootEl,
+      head: headEl,
       body: bodyEl,
       hidden: false,
       activeElement: bodyEl,
       getElementById: (id) => byId.get(id) || null,
       createElement: (tag) => makeEl("", tag),
+      createDocumentFragment: () => makeEl("", "#fragment"),
       createElementNS: (_ns, tag) => makeEl("", tag),
       createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
       querySelector(sel) {
@@ -298,6 +303,7 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
         return bodyEl.querySelector(sel);
       },
       querySelectorAll(sel) {
+        if (sel === "#qr [data-client]") return [byId.get("qr-mobile")];
         if (sel === ".pane") return panes;
         if (sel === ".rail-btn[data-tab]") return railButtons;
         if (sel === "[data-i]") return [];
@@ -330,7 +336,7 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
       let data = fetchHandler ? await fetchHandler(url, method, body, opts) : undefined;
       if (data === undefined) {
         if (url.startsWith("/api/app/status")) data = { logged_in: true, desktop: "macos" };
-        else if (url.startsWith("/api/status")) data = { login: true, uid: "1001" };
+        else if (url.startsWith("/api/status")) data = { login: false, uid: "1001", session_mode: "mobile" };
         else data = {};
       }
       return {
@@ -380,12 +386,14 @@ function createTimelineDomAndVm({ fetchHandler, confirmResult = true, withAppJs 
   ctx.window = ctx;
   ctx.self = ctx;
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/zalo/errors.js"), "utf8"), ctx);
   vm.runInContext(timelineJs, ctx, { filename: "static/zalo/timeline.js" });
   if (withAppJs) {
     vm.runInContext(appJs, ctx, { filename: "static/zalo/app.js" });
     if (appHooks && appHooks.S) {
       appHooks.S.uid = "1001";
       appHooks.S.desktop = "macos";
+      appHooks.S.status = { login: false, session_mode: "mobile", uid: "1001" };
     }
   }
   return { ctx, appHooks, byId, panes, railButtons, apiCalls, formCalls, toasts, confirms, sseSources, makeEl, activeIntervals, intervals, docListeners };
@@ -396,10 +404,10 @@ test("HTML & CSS: giữ nguyên #pane-feed, thêm tab Tường nhà (#pane-timel
   assert.match(indexHtml, /data-tab="feed"[^>]*>[\s\S]*Thay đổi hồ sơ/);
   assert.match(indexHtml, /<div class="pane" id="pane-feed">/);
 
-  // Thêm tab Tường nhà ngay sau feed
+  // Điều hướng 5 tab như Zalo (13/12): Khám phá rồi Nhật ký (Tường nhà) rồi Cá nhân
   assert.match(
     indexHtml,
-    /data-tab="feed"[\s\S]*?<\/button>\s*<button[^>]*data-tab="timeline"[^>]*>[\s\S]*Tường nhà[\s\S]*id="dot-timeline"/
+    /data-tab="discover"[\s\S]*?<\/button>\s*<button[^>]*data-tab="timeline"[^>]*>[\s\S]*?Nhật ký[\s\S]*?id="dot-timeline"[\s\S]*?<\/button>\s*<button[^>]*data-tab="settings"[^>]*>[\s\S]*?Cá nhân/
   );
   assert.match(indexHtml, /<div class="pane" id="pane-timeline">[\s\S]*id="timeline-sub"[\s\S]*id="btn-timeline-refresh"[\s\S]*id="timeline-page"/);
   assert.match(indexHtml, /<script src="\/ui\/timeline\.js" defer><\/script>\s*<script src="\/ui\/app\.js" defer><\/script>/);
@@ -509,7 +517,7 @@ test("Login điện thoại: cảnh báo nguyên văn, checkbox khoá nút gửi
   const warn = page.querySelector(".tl-warn");
   assert.ok(warn);
   assert.ok(
-    warn.textContent.includes("Đăng nhập kiểu điện thoại có thể đăng xuất Zalo trên điện thoại đang dùng tài khoản này; có rủi ro bị Zalo khoá"),
+    warn.textContent.includes("Sẽ ĐĂNG XUẤT Zalo trên điện thoại VÀ phiên Web/PC của Ralo cùng tài khoản. Chỉ dùng tài khoản không cần Zalo trên điện thoại."),
     "phải hiển thị nguyên văn cảnh báo rủi ro đăng nhập điện thoại"
   );
 
@@ -680,7 +688,7 @@ test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, c
         return { users: [{ uid: 2002, display_name: "Bạn bè A" }] };
       }
       if (url.startsWith("/api/timeline/post/101/react")) {
-        return { ok: true, like_count: body.like ? 2 : 1 };
+        return { ok: true, like_count: (body && body.new_reaction_id > 0) ? 2 : 1 };
       }
       if (url.startsWith("/api/timeline/post/101/comments")) {
         return { comments: commentsList, has_more: false };
@@ -691,9 +699,6 @@ test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, c
       }
       if (url.startsWith("/api/timeline/post/101/delete")) {
         return { ok: true };
-      }
-      if (url.startsWith("/api/timeline/post_photo")) {
-        return { ok: true, fid: 201 };
       }
       if (url.startsWith("/api/timeline/post")) {
         return { ok: true, fid: 200 };
@@ -732,6 +737,8 @@ test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, c
   const typo = cards[4].querySelector(".tl-typofeed");
   assert.ok(typo);
   assert.match(typo.style.cssText, /background:rgba\(33, 150, 243, 1\)/);
+  // text_color -1 = ARGB 0xFFFFFFFF ⇒ chữ trắng (trước đây rơi về màu tối, khó đọc trên nền đậm).
+  assert.match(typo.style.cssText, /color:(#ffffff|rgb\(255, 255, 255\))/);
 
   // Chỉ bài của mình (author_uid === 1001) mới có nút Xoá
   assert.ok(cards[0].querySelector(".tl-delete-btn"));
@@ -740,14 +747,14 @@ test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, c
   // Thích bài 101
   cards[0].querySelector(".tl-react-btn").click();
   await new Promise((r) => setTimeout(r, 20));
-  assert.ok(apiCalls.some((c) => c.url.includes("/api/timeline/post/101/react") && c.body && c.body.like === true));
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/timeline/post/101/react") && c.body && c.body.new_reaction_id === 1 && c.body.react_context === 0));
 
   // Mở modal bình luận, kiểm tra người đã thích + gửi bình luận mới
   page.querySelectorAll(".tl-card")[0].querySelector(".tl-comment-btn").click();
   await new Promise((r) => setTimeout(r, 25));
   const modal = byId.get("tl-modal");
   assert.ok(modal);
-  assert.ok(byId.get("tl-modal-likers").textContent.includes("Bạn bè A"));
+  assert.equal(modal.querySelector(".tl-modal-title").textContent, "Bình luận");
   assert.ok(byId.get("tl-modal-comments").textContent.includes("Bình luận <b>XSS</b>"));
   byId.get("tl-comment-in").value = "Bình luận mới";
   byId.get("tl-comment-in").dispatchEvent({ type: "input", target: byId.get("tl-comment-in") });
@@ -765,7 +772,7 @@ test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, c
   await new Promise((r) => setTimeout(r, 25));
   assert.ok(apiCalls.some((c) => c.url.includes("/api/timeline/post?") && c.body && c.body.text === "Bài mới" && c.body.privacy === "only_me"));
 
-  // Đăng bài kèm ảnh -> FormData tới /api/timeline/post_photo
+  // Đăng bài kèm ảnh -> FormData tới /api/timeline/post
   const fileIn = byId.get("tl-compose-file");
   fileIn.files = [{ name: "anh.jpg", type: "image/jpeg" }];
   fileIn.dispatchEvent({ type: "change", target: fileIn });
@@ -773,7 +780,7 @@ test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, c
   byId.get("tl-compose-text").dispatchEvent({ type: "input", target: byId.get("tl-compose-text") });
   page.querySelector(".tl-composer").dispatchEvent({ type: "submit", preventDefault() {} });
   await new Promise((r) => setTimeout(r, 25));
-  assert.ok(formCalls.some((c) => c.url.includes("/api/timeline/post_photo") && c.fields.some(([k, v]) => k === "privacy" && v === "only_me")));
+  assert.ok(formCalls.some((c) => c.url.includes("/api/timeline/post") && c.fields.some(([k, v]) => k === "privacy" && v === "only_me")));
 
   // Tải thêm (cursor=page2)
   byId.get("tl-load-more").click();
@@ -807,12 +814,12 @@ test("Tường nhà đã đăng nhập: render đủ loại bài, proxy ảnh, c
   assert.equal(appHooks.RaloTimeline.getState().status.logged_in, false);
 });
 
-test("Issue 6: boot() tự vào Tường nhà khi chỉ đăng nhập điện thoại, hoặc mở QR có nút vào Tường nhà", async () => {
+test("boot() mở chat khi Điện thoại đã đăng nhập, QR vẫn có nút Tường nhà", async () => {
   // Case 1: Web/PC logged out, mobile logged in -> auto open timeline, hide #qr, no /api/conversations
   const mobileOnlyVm = createTimelineDomAndVm({
     fetchHandler: async (url) => {
       if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
-      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "1001", session_mode: "mobile" };
       if (url.startsWith("/api/mobile/status")) {
         return { logged_in: true, connected: true, uid: 1001, display_name: "Tester" };
       }
@@ -829,19 +836,19 @@ test("Issue 6: boot() tự vào Tường nhà khi chỉ đăng nhập điện th
   await mobileOnlyVm.appHooks.boot();
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(mobileOnlyVm.byId.get("qr").hidden, true);
-  assert.equal(mobileOnlyVm.appHooks.S.tab, "timeline");
-  assert.ok(mobileOnlyVm.byId.get("timeline-page").textContent.includes("Bài mobile-only"));
+  assert.equal(mobileOnlyVm.appHooks.S.tab, "chats");
+
   assert.equal(
     mobileOnlyVm.apiCalls.some((c) => c.url.startsWith("/api/conversations")),
-    false,
-    "mobile-only mode không được gọi /api/conversations khi Web/PC chưa đăng nhập"
+    true,
+    "mobile-only đã đăng nhập tải hội thoại từ kho chung"
   );
 
-  // Case 2: Both Web/PC and mobile logged out -> show #qr and #qr-open-timeline inside #qr-choose, clicking enters timeline
+  // Case 2: Both Web/PC and mobile logged out -> show #qr and #qr-mobile inside #qr-choose, clicking enters timeline
   const loggedOutVm = createTimelineDomAndVm({
     fetchHandler: async (url) => {
       if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
-      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "", session_mode: "pc" };
       if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
       return undefined;
     },
@@ -850,13 +857,12 @@ test("Issue 6: boot() tự vào Tường nhà khi chỉ đăng nhập điện th
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(loggedOutVm.byId.get("qr").hidden, false);
   const qrChoose = loggedOutVm.byId.get("qr-choose");
-  const openTlBtn = qrChoose.querySelector("#qr-open-timeline");
-  assert.ok(openTlBtn, "phải có #qr-open-timeline bên trong #qr-choose");
+  const openTlBtn = qrChoose.querySelector("#qr-mobile");
+  assert.ok(openTlBtn, "phải có #qr-mobile bên trong #qr-choose");
   openTlBtn.click();
   await new Promise((r) => setTimeout(r, 25));
-  assert.equal(loggedOutVm.byId.get("qr").hidden, true);
-  assert.equal(loggedOutVm.appHooks.S.tab, "timeline");
-  assert.ok(loggedOutVm.byId.get("timeline-page").querySelector(".tl-warn"));
+  assert.equal(loggedOutVm.byId.get("qr").hidden, false);
+  assert.ok(loggedOutVm.byId.get("qr-mobile-form").querySelector(".tl-warn"));
 });
 
 test("Issue 11: /api/mobile/otp/request trả về error_code 2048 + secure_url chuyển sang bước xác minh bảo mật", async () => {
@@ -961,7 +967,7 @@ test("Helpers & edges: argbToCss, safeExternalHttpsUrl, rejected login, notifica
   assert.ok(vmEnv.apiCalls.some((c) => c.url === "/api/timeline/post/303" || c.url.startsWith("/api/timeline/post/303?")));
   const modal = vmEnv.byId.get("tl-modal");
   assert.ok(modal);
-  assert.ok(modal.querySelector(".tl-modal-title").textContent.includes("Bài viết của Tác giả gốc"));
+  assert.equal(modal.querySelector(".tl-modal-title").textContent, "Bình luận");
   assert.ok(modal.querySelector(".tl-caption").textContent.includes("Nội dung thật của bài 303"));
   assert.equal(modal.querySelector(".tl-modal-title").textContent.includes("Bài viết của Bạn D"), false);
   assert.equal(modal.querySelector(".tl-modal-post").textContent.includes("đã bình luận"), false);
@@ -978,8 +984,8 @@ test("Helpers & edges: argbToCss, safeExternalHttpsUrl, rejected login, notifica
   await new Promise((r) => setTimeout(r, 30));
   const errModal = vmEnv.byId.get("tl-modal");
   assert.ok(errModal);
-  assert.equal(errModal.querySelector(".tl-modal-title").textContent, "Chi tiết bài viết");
-  assert.ok(errModal.querySelector(".tl-modal-post").textContent.includes("khong_tim_thay_bai_viet"));
+  assert.equal(errModal.querySelector(".tl-modal-title").textContent, "Bình luận");
+  assert.ok(errModal.querySelector(".tl-modal-post").textContent.includes("Chưa thực hiện được thao tác"));
   assert.equal(errModal.querySelector(".tl-modal-title").textContent.includes("Bạn E"), false);
 });
 
@@ -994,6 +1000,7 @@ test("SSE onOpen/onRecover chỉ bỏ qua loadConversations khi biết chắc kh
     },
   });
   await new Promise((r) => setTimeout(r, 25));
+  unsetVm.appHooks.S.status = null;
   assert.equal(unsetVm.appHooks.S.status, null);
   unsetVm.apiCalls.length = 0;
   unsetVm.appHooks.connectSse();
@@ -1015,7 +1022,7 @@ test("SSE onOpen/onRecover chỉ bỏ qua loadConversations khi biết chắc kh
   const mobileOnlyVm = createTimelineDomAndVm({
     fetchHandler: async (url) => {
       if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
-      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "1001", session_mode: "mobile" };
       if (url.startsWith("/api/mobile/status")) {
         return { logged_in: true, connected: true, uid: 1001, display_name: "Tester" };
       }
@@ -1035,8 +1042,8 @@ test("SSE onOpen/onRecover chỉ bỏ qua loadConversations khi biết chắc kh
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(
     mobileOnlyVm.apiCalls.filter((c) => c.url.startsWith("/api/conversations")).length,
-    0,
-    "khi S.status.login === false (mobile-only), không được gọi /api/conversations"
+    2,
+    "mobile-only đã đăng nhập nạp lại hội thoại khi SSE mở/khôi phục"
   );
 
   // Subcase C: đã đăng nhập web (S.status = { login: true, uid: "1001" }) -> vẫn gọi loadConversations
@@ -1067,7 +1074,7 @@ test("Finding 5: Cô lập SSE theo tài khoản khi chỉ đăng nhập điện
   const vmEnv = createTimelineDomAndVm({
     fetchHandler: async (url) => {
       if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
-      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "1001", session_mode: "mobile" };
       if (url.startsWith("/api/mobile/status")) {
         return { logged_in: true, connected: true, uid: 1001, display_name: "Mobile 1001" };
       }
@@ -1110,7 +1117,7 @@ test("Finding 5: Ưu tiên account_uid định tuyến Ralo khi account_uid khá
   const vmEnv = createTimelineDomAndVm({
     fetchHandler: async (url) => {
       if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
-      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "ralo-acc-1", session_mode: "mobile" };
       if (url.startsWith("/api/mobile/status")) {
         return { logged_in: true, connected: true, account_uid: "ralo-acc-1", uid: 1001, display_name: "Acc 1" };
       }
@@ -1142,21 +1149,23 @@ test("Finding 5: Ưu tiên account_uid định tuyến Ralo khi account_uid khá
   assert.equal(vmEnv.appHooks.RaloTimeline.getState().notifications[0].id, "n-acc1");
 });
 
-test("Finding 5: Bấm #qr-open-timeline khi chưa đăng nhập không mở bare /api/events; mở ?account=1001 sau login và đóng khi logout", async () => {
+test("Finding 5: Bấm #qr-mobile khi chưa đăng nhập không mở bare /api/events; mở ?account=1001 sau login và đóng khi logout", async () => {
   let mobileAuthed = false;
   const vmEnv = createTimelineDomAndVm({
     fetchHandler: async (url) => {
       if (url.startsWith("/api/app/status")) return { logged_in: true, desktop: "macos" };
-      if (url.startsWith("/api/status")) return { login: false, uid: "" };
+      if (url.startsWith("/api/status")) return { login: false, uid: "", session_mode: "pc" };
       if (url.startsWith("/api/mobile/status")) {
         return mobileAuthed
           ? { logged_in: true, connected: true, uid: 1001, display_name: "Tester 1001" }
           : { logged_in: false, connected: false };
       }
-      if (url.startsWith("/api/mobile/login")) {
-        return { status: "otp_required", otp_length: 6, sms_content_hint: "OTP" };
+      if (url.startsWith("/api/accounts/mobile/login")) {
+        return { status: "otp_required", login_id: "pending-test", otp_length: 6, sms_content_hint: "OTP" };
       }
       if (url.startsWith("/api/mobile/otp/verify")) {
+        assert.ok(url.includes("login_id=pending-test"));
+        assert.ok(!url.includes("account="));
         mobileAuthed = true;
         return { status: "authenticated", session: { uid: 1001 } };
       }
@@ -1173,10 +1182,10 @@ test("Finding 5: Bấm #qr-open-timeline khi chưa đăng nhập không mở bar
   assert.equal(vmEnv.byId.get("qr").hidden, false);
   assert.equal(vmEnv.sseSources.length, 0, "khi chưa đăng nhập cả web lẫn mobile, không được mở SSE");
 
-  // Bấm #qr-open-timeline khi chưa đăng nhập mobile -> KHÔNG được mở bare /api/events
-  vmEnv.byId.get("qr-choose").querySelector("#qr-open-timeline").click();
+  // Bấm #qr-mobile khi chưa đăng nhập mobile -> KHÔNG được mở bare /api/events
+  vmEnv.byId.get("qr-choose").querySelector("#qr-mobile").click();
   await new Promise((r) => setTimeout(r, 25));
-  assert.equal(vmEnv.appHooks.S.tab, "timeline");
+  assert.ok(vmEnv.byId.get("qr-mobile-form"));
   assert.equal(vmEnv.sseSources.length, 0, "vào Tường nhà khi chưa đăng nhập không được mở bare /api/events");
 
   // Đăng nhập mobile qua OTP
@@ -1187,12 +1196,12 @@ test("Finding 5: Bấm #qr-open-timeline khi chưa đăng nhập không mở bar
   vmEnv.byId.get("tl-phone").dispatchEvent({ type: "input", target: vmEnv.byId.get("tl-phone") });
   vmEnv.byId.get("tl-password").value = "pw";
   vmEnv.byId.get("tl-password").dispatchEvent({ type: "input", target: vmEnv.byId.get("tl-password") });
-  vmEnv.byId.get("timeline-page").querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  vmEnv.byId.get("qr-mobile-form").querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
   await new Promise((r) => setTimeout(r, 25));
 
   vmEnv.byId.get("tl-otp-code").value = "123456";
   vmEnv.byId.get("tl-otp-code").dispatchEvent({ type: "input", target: vmEnv.byId.get("tl-otp-code") });
-  vmEnv.byId.get("timeline-page").querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  vmEnv.byId.get("qr-mobile-form").querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
   await new Promise((r) => setTimeout(r, 35));
 
   assert.equal(vmEnv.sseSources.length, 1, "sau khi đăng nhập mobile phải mở SSE theo uid");
@@ -1246,7 +1255,7 @@ test("Verify QR 2048: safeQrImageUrl, load QR, poll scanned/expired/rejected, v�
           : { logged_in: false, connected: false };
       }
       if (url.startsWith("/api/mobile/login")) {
-        return { status: "secure_verification", secure_url: "https://verify.zalo.me/qr-2048" };
+        return { status: "secure_verification", secure_url: "https://accounts.zalo.me/qr-2048" };
       }
       if (url.startsWith("/api/mobile/secure/qr/status")) {
         return qrStatusResp;
@@ -1366,7 +1375,7 @@ test("Verify QR 2048: safeQrImageUrl, load QR, poll scanned/expired/rejected, v�
   const scannedVm = createTimelineDomAndVm({
     fetchHandler: async (url) => {
       if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
-      if (url.startsWith("/api/mobile/login")) return { status: "secure_verification", secure_url: "https://verify.zalo.me/qr-2048" };
+      if (url.startsWith("/api/mobile/login")) return { status: "secure_verification", secure_url: "https://accounts.zalo.me/qr-2048" };
       if (url.startsWith("/api/mobile/secure/qr/status")) return { status: "scanned", ten_ban: "Minh Anh" };
       if (url.startsWith("/api/mobile/secure/qr")) return { qr_image: "data:image/png;base64,AAAA", remain_secs: 60 };
       if (url.startsWith("/api/mobile/secure/complete")) return new Promise(() => {}); // giữ trạng thái đang đăng nhập
@@ -1391,7 +1400,7 @@ test("Verify QR 2048: Câu hỏi bảo mật chọn 3 bạn bè (-1003, -1002, v
           : { logged_in: false, connected: false };
       }
       if (url.startsWith("/api/mobile/login")) {
-        return { status: "secure_verification", secure_url: "https://verify.zalo.me/qr-seq" };
+        return { status: "secure_verification", secure_url: "https://accounts.zalo.me/qr-seq" };
       }
       if (url.startsWith("/api/mobile/secure/qr")) {
         return { qr_image: "data:image/png;base64,AAAA", remain_secs: 60 };
@@ -1463,11 +1472,11 @@ test("Verify QR 2048: Câu hỏi bảo mật chọn 3 bạn bè (-1003, -1002, v
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(vmEnv.byId.get("tl-seq-err").textContent.includes("trả lời sai"));
 
-  // -1002 exhausted -> hiện gợi ý SMS / cuộc gọi
+  // -1002 exhausted -> giữ nguyên văn thông báo Zalo
   answerMode = "exhausted";
   vmEnv.byId.get("tl-seq-submit").click();
   await new Promise((r) => setTimeout(r, 20));
-  assert.ok(vmEnv.byId.get("tl-seq-err").textContent.includes("SMS"));
+  assert.equal(vmEnv.byId.get("tl-seq-err").textContent, "Hãy sử dụng mã kích hoạt để tiếp tục đăng nhập");
 
   // verified -> gọi /api/mobile/secure/complete đúng 1 lần
   answerMode = "verified";
@@ -1483,50 +1492,908 @@ test("Verify QR 2048: Câu hỏi bảo mật chọn 3 bạn bè (-1003, -1002, v
   assert.equal(vmEnv.appHooks.RaloTimeline.getState().status.logged_in, true);
 });
 
-test("Verify QR 2048: Mục 2 nhận OTP khi 2048 giữ màn hình khi lỗi và chuyển sang OTP khi sent: true", async () => {
-  let otpSent = false;
+test("2FA host mới: phương thức động, lỗi nguyên văn, nhập mã và hoàn tất", async () => {
+  let reject = true;
+  let loggedIn = false;
+  const vmEnv = createTimelineDomAndVm({ fetchHandler: async (url) => {
+    if (url.startsWith("/api/mobile/status")) return { logged_in: loggedIn, connected: loggedIn };
+    if (url.startsWith("/api/mobile/login")) return { status: "secure_verification", secure_url: "https://zm-verification-center.zaloapp.com/2fa?session=TEST" };
+    if (url.split("?")[0].endsWith("/2fa/methods")) return { methods: [{ id: "btn_email", method: 37, label: "Nhận mã qua email" }, { id: "btn_manual_otp", method: 91, label: "Mã thủ công" }] };
+    if (url.split("?")[0].endsWith("/2fa/select")) return reject ? { _status: 502, error_message: "Phương thức hiện không còn khả dụng (33)" } : { selected: true };
+    if (url.split("?")[0].endsWith("/2fa/verify")) return reject ? { _status: 400, error_message: "Sai mã (45)" } : { verified: true };
+    if (url.split("?")[0].endsWith("/secure/complete")) { loggedIn = true; return { status: "authenticated" }; }
+  }});
+  await enterSecureVerificationInVm(vmEnv);
+  const page = vmEnv.byId.get("timeline-page");
+  const methodButton = () => page.querySelectorAll("button").find(b => b.dataset.secureOtpMethod === "91");
+  assert.ok(methodButton());
+  assert.equal(page.querySelector("#tl-seq-load"), null);
+  assert.equal(page.querySelector("#tl-secure-qr-img"), null);
+  assert.equal(vmEnv.apiCalls.some(c => /secure\/(qr|question)/.test(c.url)), false);
+  methodButton().click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(vmEnv.byId.get("tl-secure-otp-err").textContent, "Phương thức hiện không còn khả dụng (33)");
+  reject = false;
+  methodButton().click();
+  await new Promise(r => setTimeout(r, 20));
+  const input = vmEnv.byId.get("tl-2fa-code");
+  assert.ok(input);
+  input.value = "123456";
+  input.dispatchEvent({ type: "input", target: input });
+  reject = true;
+  vmEnv.byId.get("tl-2fa-verify").click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(vmEnv.byId.get("tl-secure-otp-err").textContent, "Sai mã (45)");
+  reject = false;
+  vmEnv.byId.get("tl-2fa-verify").click();
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(vmEnv.apiCalls.some(c => c.url.split("?")[0].endsWith("/2fa/verify") && c.body.method === 91 && c.body.code === "123456"));
+  assert.equal(vmEnv.apiCalls.filter(c => c.url.split("?")[0].endsWith("/secure/complete")).length, 1);
+  assert.equal(vmEnv.appHooks.RaloTimeline.getState().status.logged_in, true);
+});
+
+test("Nhật ký mới: soạn bài giữ nháp, chip ảnh/quyền, lưới +N và chi tiết giữ đầy đủ ảnh", async () => {
+  const env = createTimelineDomAndVm({ fetchHandler: async (url) => {
+    if (url.startsWith("/api/mobile/status")) return { logged_in: true, connected: true, uid: 1001, display_name: "Tôi" };
+    if (url.includes("/comments")) return { comments: [] };
+    if (url.includes("/reactions")) return { users: [] };
+    if (url.startsWith("/api/timeline/feed")) return { posts: [] };
+    if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+  } });
+  env.appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 20));
+  const timeline = env.appHooks.RaloTimeline;
+  const state = timeline.getState();
+  const page = env.byId.get("timeline-page");
+  assert.ok(page.querySelector(".tn-wall"));
+  assert.equal(env.byId.get("tl-compose-privacy").value, "only_me");
+  assert.equal(env.byId.get("tl-compose-submit").disabled, true);
+  page.querySelector(".tn-compose-prompt").click();
+  assert.ok(page.querySelector(".tn-expanded"));
+  const text = env.byId.get("tl-compose-text");
+  text.value = "Nháp vẫn còn";
+  text.dispatchEvent({ type: "input", target: text });
+  assert.equal(env.byId.get("tl-compose-submit").disabled, false);
+  page.querySelector(".tn-back").click();
+  assert.equal(page.querySelector(".tn-expanded"), null);
+  page.querySelector(".tn-compose-prompt").click();
+  assert.equal(env.byId.get("tl-compose-text").value, "Nháp vẫn còn");
+  const privacy = env.byId.get("tl-compose-privacy");
+  privacy.value = "friends";
+  privacy.dispatchEvent({ type: "change", target: privacy });
+  assert.equal(state.composePrivacy, "friends");
+  const readers = [];
+  env.ctx.FileReader = class {
+    constructor() { readers.push(this); }
+    readAsDataURL(file) { this.file = file; }
+  };
+  const file = env.byId.get("tl-compose-file");
+  let opened = 0;
+  file.click = () => { opened++; };
+  page.querySelector(".tn-photo-chip").dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  assert.equal(opened, 1);
+  assert.equal(file.classList.contains("tn-file-input"), true);
+  file.files = [{ name: "test.png", type: "image/png" }];
+  file.dispatchEvent({ type: "change", target: file });
+  readers[0].result = "data:image/png;base64,AA==";
+  readers[0].onload();
+  assert.ok(page.querySelector(".tn-selected-preview"));
+  page.querySelectorAll("button").find((b) => b.textContent === "Xoá ảnh").click();
+  assert.equal(state.selectedFile, null);
+  assert.equal(page.querySelector(".tn-selected-preview"), null);
+  // A late reader must not restore a removed selection.
+  readers[0].onload();
+  assert.equal(state.composePreview, "");
+
+  for (const count of [1, 2, 3, 4, 7]) {
+    state.posts = [{ fid: 22, author_uid: 2002, author_name: "Bạn A", caption: "Album", photos:
+      Array.from({ length: count }, (_, i) => "https://example.com/" + i + ".jpg").concat(["javascript:alert(1)", "http://example.com/no.jpg"]) }];
+    await timeline.render(false);
+    const grid = page.querySelector(".tn-photos");
+    assert.ok(grid.classList.contains("tn-photos-" + Math.min(count, 4)));
+    assert.equal(grid.querySelectorAll("img").length, Math.min(count, 4));
+    const extra = grid.querySelector(".tn-photo-more");
+    assert.equal(extra && extra.textContent, count > 4 ? "+3" : null);
+    for (const img of grid.querySelectorAll("img")) {
+      assert.match(img.getAttribute("src"), /^\/api\/timeline\/image\?url=https/);
+      assert.equal(img.getAttribute("loading"), "lazy");
+    }
+  }
+  page.querySelector(".tl-comment-btn").click();
+  await new Promise((r) => setTimeout(r, 20));
+  const modal = env.byId.get("tl-modal");
+  assert.ok(modal.classList.contains("tn-sheet"));
+  assert.equal(modal.querySelector(".tn-photos-detail").querySelectorAll("img").length, 7);
+  assert.equal(modal.querySelector(".tn-photo-more"), null);
+  assert.ok(modal.querySelector(".tn-comments-empty"));
+  assert.equal(env.byId.get("tl-comment-submit").disabled, true);
+  const input = env.byId.get("tl-comment-in");
+  input.value = "Đang viết";
+  input.dispatchEvent({ type: "input", target: input });
+  const requests = env.apiCalls.length;
+  modal.querySelector(".tl-comment-btn").click();
+  modal.querySelector(".tl-likers-btn").click();
+  modal.querySelector("button").click();
+  assert.equal(env.byId.get("tl-comment-in").value, "Đang viết");
+  assert.equal(env.apiCalls.length, requests, "thao tác chi tiết không mở lại/reset bảng bình luận");
+});
+
+
+test("CSS Nhật ký nằm ở phạm vi gốc, không bị khối AI chưa đóng nuốt mất", () => {
+  const css = appCss.replace(/\/\*[\s\S]*?\*\//g, "").replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "");
+  let depth = 0;
+  for (const line of css.split("\n")) {
+    if (line.startsWith(".tl-wrap {") || line.startsWith(".tl-notif-item {") || line.startsWith(".tn-wall, .tn-sheet")) {
+      assert.equal(depth, 0, "CSS Tường nhà phải ở cấp gốc: " + line);
+    }
+    for (const ch of line) {
+      if (ch === "{") depth++;
+      if (ch === "}") depth--;
+      assert.ok(depth >= 0, "không có dấu đóng thừa");
+    }
+  }
+  assert.equal(depth, 0, "mọi khối CSS phải được đóng");
+});
+
+
+test("Composer loads observed presets, previews colors and submits selected ID", async () => {
+  const env = createTimelineDomAndVm({ fetchHandler: async (url) => {
+    if (url.startsWith("/api/mobile/status")) return { logged_in: true, connected: true, uid: 1001 };
+    if (url.startsWith("/api/timeline/feed")) return { posts: [] };
+    if (url.startsWith("/api/timeline/post_options")) return { typo_presets: [{id: "observed-id", sample: "Chữ mẫu", bg_color: -132877, text_color: -1}] };
+    if (url.startsWith("/api/timeline/post")) return {ok: true, feed_id: 100};
+  } });
+  env.appHooks.setTab("timeline");
+  await new Promise(r => setTimeout(r, 25));
+  const page = env.byId.get("timeline-page");
+  assert.equal(page.querySelector(".tl-preset"), null, "bảng nền đóng cho tới khi bấm Aa");
+  page.querySelector(".tn-aa").click();
+  assert.equal(env.appHooks.RaloTimeline.getState().composePreset, "", "mở bảng nền không tự chọn nền");
+  const button = env.byId.get("timeline-page").querySelector(".tl-preset");
+  assert.ok(button);
+  button.click();
+  assert.equal(env.appHooks.RaloTimeline.getState().composePreset, "observed-id");
+  assert.ok(env.byId.get("tl-compose-text").style.cssText.includes("background:"));
+  env.byId.get("tl-compose-text").value = "Bài có nền";
+  page.querySelector(".tl-composer").dispatchEvent({type: "submit", preventDefault() {}});
+  await new Promise(r => setTimeout(r, 25));
+  assert.ok(env.apiCalls.some(c => c.body && c.body.typo_preset === "observed-id"));
+});
+
+test("Nền chữ: danh mục thật theo nhóm, mặc định không nền, gửi typofeed_id", async () => {
+  const env = createTimelineDomAndVm({ fetchHandler: async (url) => {
+    if (url.startsWith("/api/mobile/status")) return { logged_in: true, connected: true, uid: 1001 };
+    if (url.startsWith("/api/timeline/feed")) return { posts: [] };
+    if (url.startsWith("/api/timeline/post_options")) return { typo_presets: [{id: "observed-id", bg_color: -132877, text_color: -1}],
+      typo_catalog: [{id: 204737, preview: "https://zalo-api.zadn.vn/rain.jpg", cate_title: "Mưa", cate_order: 2, color: -1},
+        {id: 13600, preview: "https://zalo-api.zadn.vn/earth.jpg", cate_title: "Màu sắc", cate_order: 3, color: -1}] };
+    if (url.startsWith("/api/timeline/post")) return {ok: true, feed_id: 100};
+  } });
+  env.appHooks.setTab("timeline");
+  await new Promise(r => setTimeout(r, 25));
+  let page = env.byId.get("timeline-page");
+  page.querySelector(".tn-c-typo").click();
+  const st = env.appHooks.RaloTimeline.getState();
+  assert.equal(st.composePreset, "", "chip Nền chữ mở bảng nhưng không tự chọn nền");
+  page = env.byId.get("timeline-page");
+  assert.equal(env.byId.get("tl-compose-text").style.cssText.includes("background"), false);
+  const titles = page.querySelectorAll(".tn-bg-cat-title").map(n => n.textContent);
+  assert.deepEqual(titles, ["MƯA", "MÀU SẮC"]);
+  const keys = page.querySelectorAll(".tn-bg-tile").map(n => n.getAttribute("data-preset"));
+  assert.deepEqual(keys, ["c:204737", "c:13600"], "có danh mục thật thì không trộn mẫu nhặt từ feed");
+  page.querySelectorAll(".tn-bg-tile")[0].click();
+  assert.ok(env.byId.get("tl-compose-text").style.cssText.includes("url("));
+  env.byId.get("tl-compose-text").value = "Trời mưa";
+  env.byId.get("timeline-page").querySelector(".tl-composer").dispatchEvent({type: "submit", preventDefault() {}});
+  await new Promise(r => setTimeout(r, 25));
+  const call = env.apiCalls.find(c => c.body && c.body.text === "Trời mưa");
+  assert.ok(call);
+  assert.equal(call.body.typofeed_id, 204737);
+  assert.equal(call.body.typo_preset, undefined);
+});
+
+test("Người thích: dòng gộp «N người khác» của máy chủ (uid 100617995) không bị cộng lặp, không có nút nhắn tin", async () => {
+  const env=createTimelineDomAndVm({withAppJs:false});
+  const tl=env.ctx.RaloTimeline;
+  // Hình dạng đo thật 13/12 (bài 9 lượt thích): 1 bạn + dòng gộp «8 người khác».
+  tl.init({api:async url=>url.endsWith('/reactions')?{total_like:9,list:[{uid:128,dpn:"Bạn A",reaction_id:1},{uid:100617995,dpn:"8 người khác",reaction_id:1}]}:{comments:[]}, S:{uid:'1001'}, openTimelineChat:()=>{}});
+  tl.openPostModal({fid:5,like_count:9},'likers_only');
+  await new Promise(r=>setTimeout(r,5));
+  const modal=env.byId.get('tl-modal');
+  assert.match(modal.textContent,/8 người khác/);
+  assert.doesNotMatch(modal.textContent,/7 người khác/);
+  const rows=modal.querySelectorAll('.tn-reactor');
+  assert.equal(rows.length,2);
+  assert.ok(rows[0].querySelector('button'));
+  assert.equal(rows[1].querySelector('button'),null);
+  tl.closePostModal();
+});
+
+test("G/H: JSON permission/empty reactions giữ tổng, unknown/session errors vẫn hiện, mở chat", async () => {
+ for (const response of [{list:[]}, {error:"permission denied",code:403}, {error:"socket unavailable",code:900}, {error:"session expired",code:401}, {list:[{uid:22,display_name:"Bạn chung"}]}]) {
+  const env=createTimelineDomAndVm({withAppJs:false});
+  const tl=env.ctx.RaloTimeline; let messaged;
+  tl.init({api:async url=>url.endsWith('/reactions')?response:(response.error?response:{comments:[]}), S:{uid:'1001'}, openTimelineChat:u=>{messaged=u.uid;}});
+  tl.openPostModal({fid:123,like_count:13,comment_count:6},'likers_only');
+  await new Promise(r=>setTimeout(r,5));
+  const modal=env.byId.get('tl-modal');
+  assert.match(modal.textContent,/13 người bày tỏ cảm xúc/);
+  assert.match(modal.textContent,/Bạn chỉ xem được cảm xúc của bạn bè Zalo/);
+  assert.match(modal.textContent,response.list?.length?/12 người khác/:/13 người khác/);
+  if(response.code===900 || response.code===401) {assert.match(modal.querySelector('.notice').textContent,new RegExp(response.error));assert.match(modal.querySelector('.notice').textContent,new RegExp(String(response.code)));}
+  else assert.equal(modal.querySelector('.notice'),null);
+  if(response.list?.length) {modal.querySelector('.tn-reactor').querySelector('button').click();assert.equal(messaged,22);}
+  else {modal.querySelector('button').click();assert.match(modal.textContent,/Có 6 bình luận. Bạn chỉ xem được bình luận của bạn bè Zalo./);}
+  tl.closePostModal();
+ }
+});
+
+test("G/H: HTTP 502 JSON giữ error/code qua API app; nút nhắn tin mở Ralo", async () => {
+ let response={_status:502,error:'permission denied',code:403};
+ const env=createTimelineDomAndVm({fetchHandler:async url=>url.includes('/reactions')?response:undefined});
+ const tl=env.appHooks.RaloTimeline;
+ tl.openPostModal({fid:991,like_count:6},'likers_only');
+ await new Promise(r=>setTimeout(r,10));
+ assert.match(env.byId.get('tl-modal').textContent,/6 người khác/);
+ assert.equal(env.byId.get('tl-modal').querySelector('.notice'),null);
+ response={_status:502,error:'Socket đã đóng',code:999};
+ tl.openPostModal({fid:991,like_count:6},'likers_only'); await new Promise(r=>setTimeout(r,10));
+ assert.match(env.byId.get('tl-modal').textContent,/Socket đã đóng \(999\)/);
+ assert.doesNotMatch(env.byId.get('tl-modal').textContent,/HTTP 502/);
+ response={list:[{uid:22,dpn:'Bạn chung',avt:''}]};
+ tl.openPostModal({fid:991,like_count:6},'likers_only'); await new Promise(r=>setTimeout(r,10));
+ env.byId.get('tl-modal').querySelector('.tn-reactor').querySelector('button').click();
+ assert.equal(env.appHooks.S.tab,'chats');assert.equal(env.appHooks.S.cur.id,'22');
+});
+
+test("form đăng nhập dùng chung có trạng thái riêng và trả UID cho màn thêm tài khoản", async () => {
+  const env = createTimelineDomAndVm({withAppJs:false});
+  const host = env.makeEl("mobile-add-host");
+  let completed = null;
+  const calls = [];
+  const view = env.ctx.RaloTimeline.createLogin({loginHost:host, S:{uid:""},
+    api:async (...args) => {calls.push(args); return {status:"authenticated", uid:2002};},
+    onAuthenticated:r => {completed=r;}});
+  assert.ok(host.querySelector(".tl-login-form"));
+  assert.ok(host.textContent.includes("Sẽ ĐĂNG XUẤT"));
+  assert.equal(view.getState().riskAck, false);
+  const otherHost = env.makeEl("other-mobile-host");
+  const other = env.ctx.RaloTimeline.createLogin({loginHost:otherHost});
+  const firstAck = host.querySelector("#tl-risk-ack");
+  firstAck.checked = true;
+  firstAck.dispatchEvent({type:"change", target:firstAck});
+  assert.equal(host.querySelector("#tl-login-submit").disabled, false);
+  assert.equal(otherHost.querySelector("#tl-login-submit").disabled, true);
+  other.onLeave();
+  Object.assign(view.getState(), {phone:"0900000002", password:"secret", riskAck:true});
+  await view.render();
+  host.querySelector(".tl-login-form").dispatchEvent({type:"submit", preventDefault(){}});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(completed.uid, 2002);
+  assert.equal(calls[0][2].risk_ack, true);
+  assert.equal(env.ctx.RaloTimeline.getState().phone, "");
+  assert.equal(view.getState().password, "");
+  view.onLeave();
+});
+
+test("form dùng chung chuyển 2048 sang OTP rồi hoàn tất ngay tại màn thêm", async () => {
+  const env = createTimelineDomAndVm({withAppJs:false});
+  const host = env.makeEl("mobile-sequence-host");
+  let done = null;
+  const view = env.ctx.RaloTimeline.createLogin({loginHost:host, S:{uid:""},
+    api:async path => {
+      if (path === "/api/mobile/login") return {status:"secure_verification", secure_url:"https://accounts.zalo.me/verify", error_code:2048};
+      if (path === "/api/mobile/secure/complete") return {status:"otp_required", otp_length:6};
+      if (path === "/api/mobile/otp/verify") return {status:"authenticated", uid:2002};
+      return {};
+    }, onAuthenticated:r => {done=r;}});
+  Object.assign(view.getState(), {phone:"0900000002", password:"secret", riskAck:true});
+  await view.render();
+  host.querySelector(".tl-login-form").dispatchEvent({type:"submit", preventDefault(){}});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(view.getState().loginStep, "secure_verification");
+  host.querySelectorAll("button").find(b => b.textContent.includes("Hoàn tất (đã duyệt")).dispatchEvent({type:"click"});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(view.getState().loginStep, "otp");
+  env.byId.get("tl-otp-code").value = "123456";
+  host.querySelector(".tl-login-form").dispatchEvent({type:"submit", preventDefault(){}});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(done.uid, 2002);
+  view.onLeave();
+});
+
+test("Kiểu Điện thoại mở form ngay, không hỏi UID, gọi API tạo tài khoản", async () => {
+  const env = createTimelineDomAndVm({fetchHandler:(url, method, body) => {
+    if (url.startsWith("/api/accounts/mobile/login")) return {status:"authenticated", uid:2002, login_id:"new-login"};
+    if (url.startsWith("/api/accounts")) return {accounts:[]};
+    return {};
+  }});
+  await env.appHooks.setAccounts();
+  env.byId.get("acc-add-mobile").dispatchEvent({type:"click"});
+  const box = env.byId.get("acc-add");
+  assert.ok(box.querySelector(".tl-login-form"));
+  assert.ok(!box.textContent.includes("UID tài khoản"));
+  const field = id => box.querySelector("#" + id);
+  field("tl-phone").value = "0900000002";
+  field("tl-password").value = "secret";
+  field("tl-risk-ack").checked = true;
+  field("tl-risk-ack").dispatchEvent({type:"change", target:field("tl-risk-ack")});
+  box.querySelector(".tl-login-form").dispatchEvent({type:"submit", preventDefault(){}});
+  await new Promise(r => setTimeout(r, 20));
+  const call = env.apiCalls.find(c => c.url.startsWith("/api/accounts/mobile/login"));
+  assert.ok(call);
+  assert.equal(call.body.phone, "0900000002");
+  assert.equal(call.body.risk_ack, true);
+  assert.equal(call.body.uid, undefined);
+});
+
+test("ba thẻ ngang hàng, đúng nghĩa Zalo và bảng lỗi dùng chung", () => {
+  assert.equal((indexHtml.match(/class="kind"/g) || []).length, 3);
+  for (const client of ["web", "pc", "mobile"]) assert.ok(indexHtml.includes('data-client="' + client + '"'));
+  assert.ok(!indexHtml.includes("qr-open-timeline"));
+  assert.match(indexHtml, /VÀ phiên Web\/PC của Ralo cùng tài khoản/);
+  assert.match(appJs, /bị Zalo từ chối/);
+  assert.match(appJs, /Máy chủ Zalo từ chối/);
+  assert.ok(!indexHtml.includes("bằng Ralo trên điện thoại"));
+  const ctx = { window: {} }; vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/zalo/errors.js"), "utf8"), ctx);
+  const tr = ctx.window.RaloErrors.text;
+  assert.equal(tr("chua_dang_nhap"), "Phiên Web/PC của tài khoản này đã đăng xuất. Đăng nhập lại để xem thông báo, tin nhắn, cuộc gọi.");
+  assert.equal(tr("ma_loi_chua_biet"), "Chưa thực hiện được thao tác. Vui lòng thử lại.");
+  assert.equal(tr("Thông báo bình thường"), "Thông báo bình thường");
+  assert.equal(tr("Đã gửi báo_cáo.pdf"), "Đã gửi báo_cáo.pdf");
+  assert.equal(tr("Đã gửi report_2026.pdf"), "Đã gửi report_2026.pdf");
+  for (const page of ["static/zalo/index.html", "static/app.html", "static/zalo/call.html", "static/zalo/call-video.html"]) {
+    assert.match(fs.readFileSync(path.join(ROOT, page), "utf8"), /src="\/ui\/errors.js"/);
+  }
+  assert.match(fs.readFileSync(path.join(ROOT, "Dockerfile"), "utf8"), /COPY static \.\/static/);
+  assert.match(fs.readFileSync(path.join(ROOT, "src/rest/webui.rs"), "utf8"), /asset!\("\/ui\/errors.js", "zalo\/errors.js"/);
+});
+
+test("thông báo hết phiên: dịch mã, đăng nhập lại ghim tài khoản; nút cũ không tác động tài khoản mới", async () => {
+  const e = createTimelineDomAndVm({ fetchHandler: async url => url.startsWith("/api/notifications") ? {error:"chua_dang_nhap"} : undefined });
+  await new Promise(r => setTimeout(r, 25));
+  const hooks = e.appHooks;
+  hooks.S.uid = "account-A";
+  hooks.S.tab = "notifications";
+  // Thông báo hết phiên Web/PC chỉ đúng với tài khoản chế độ PC/Web (môi trường test mặc định mobile).
+  hooks.S.status = Object.assign({}, hooks.S.status, { session_mode: "pc" });
+  await hooks.loadNotifications(false);
+  const page = e.byId.get("notif-page");
+  assert.ok(page.textContent.includes("Phiên Web/PC"));
+  assert.ok(!page.textContent.includes("chua_dang_nhap"));
+  const btn = page.querySelectorAll("button").find(b => b.textContent === "Đăng nhập lại");
+  assert.ok(btn);
+  e.byId.get("qr").hidden = true;
+  hooks.S.uid = "account-B";
+  btn.click();
+  assert.equal(e.byId.get("qr").hidden, true);
+  hooks.S.uid = "account-A";
+  btn.click();
+  assert.equal(e.byId.get("qr").hidden, false);
+  assert.equal(hooks.S.uid, "account-A");
+});
+
+test("PC khóa Tường nhà kể cả khi trên đĩa còn phiên Điện thoại", () => {
+  const env = createTimelineDomAndVm({ fetchHandler: async url => {
+    if (url.startsWith("/api/status")) return { login: true, uid: "1001", session_mode: "pc" };
+    return undefined;
+  }});
+  env.appHooks.S.status = { login: true, uid: "1001", session_mode: "pc" };
+  env.appHooks.setTab("timeline");
+  assert.match(env.byId.get("timeline-page").textContent, /Tường nhà chỉ có ở chế độ Điện thoại/);
+  assert.equal(env.apiCalls.some(c => c.url.startsWith("/api/timeline/feed")), false);
+});
+
+test("Chọn Điện thoại khi máy chủ còn phiên Điện thoại hợp lệ ⇒ dùng lại phiên (đặt chế độ mobile), không mở form mật khẩu", async () => {
+  // Sự cố 8095 12/12: phiên Web hết hạn, phiên ĐT còn trên máy chủ nhưng nút «Điện thoại» luôn bắt đăng nhập mật khẩu ⇒ Zalo báo 2046.
   const vmEnv = createTimelineDomAndVm({
     fetchHandler: async (url) => {
-      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
-      if (url.startsWith("/api/mobile/login")) {
-        return { status: "secure_verification", secure_url: "https://verify.zalo.me/qr-otp" };
+      if (url.startsWith("/api/app/status")) return { logged_in: true };
+      if (url.startsWith("/api/status")) return { login: false, uid: "710000000000001393", session_mode: null };
+      if (url.startsWith("/api/mobile/status")) return { logged_in: true, has_key_set: true, connected: false, uid: 900005311 };
+      if (url.startsWith("/api/account/710000000000001393/mode")) return { ok: true, mode: "mobile", login_required: false };
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      return undefined;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  vmEnv.byId.get("qr-choose").querySelector("#qr-mobile").click();
+  await new Promise((r) => setTimeout(r, 30));
+  const form = vmEnv.byId.get("qr-mobile-form");
+  assert.ok(form);
+  assert.equal(vmEnv.byId.get("tl-phone"), undefined, "không được mở form mật khẩu khi có phiên dùng lại được");
+  const buttons = form.querySelectorAll("button");
+  const use = buttons.find((b) => /Dùng phiên Điện thoại/.test(b.textContent));
+  assert.ok(use, "phải có nút dùng lại phiên");
+  use.click();
+  await new Promise((r) => setTimeout(r, 30));
+  const modeCall = vmEnv.apiCalls.find((c) => c.url.startsWith("/api/account/710000000000001393/mode"));
+  assert.ok(modeCall, "phải gọi đặt chế độ");
+  assert.equal(modeCall.method, "POST");
+  assert.deepEqual(modeCall.body, { mode: "mobile", risk_ack: true });
+  assert.equal(vmEnv.apiCalls.some((c) => c.url.startsWith("/api/accounts/mobile/login")), false, "không được đăng nhập mật khẩu");
+});
+
+test("Chế độ Điện thoại: Hồ sơ/Thông báo gọi API thật; khi máy chủ trả lỗi không áp dụng thì hiện lý do máy chủ, không giả trống, không nhãn PC", async () => {
+  const e = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/notifications")) {
+        return { error: "khong_ap_dung_dien_thoai", message: "Thông báo đang tạm giới hạn từ máy chủ" };
       }
-      if (url.startsWith("/api/mobile/secure/qr")) {
-        return { qr_image: "data:image/png;base64,AAAA", remain_secs: 60 };
-      }
-      if (url.startsWith("/api/mobile/otp/request")) {
-        if (!otpSent) {
-          return {
-            sent: false,
-            error_code: 2048,
-            error_message: "Zalo tu choi gui ma o phien nay",
-          };
-        }
-        return { sent: true, method: "sms", delivery_message: "Da gui ma OTP qua SMS" };
+      if (url.startsWith("/api/feed")) {
+        return { error: "chua_ho_tro_dien_thoai" };
       }
       return undefined;
     },
   });
+  await new Promise((r) => setTimeout(r, 25));
+  const hooks = e.appHooks;
+  hooks.S.status = Object.assign({}, hooks.S.status, { session_mode: "mobile" });
+  hooks.S.notif = { items: [], counts: null, unread: 0, filter: "all", loading: false, loaded: false, err: "", errCode: "" };
+  hooks.S.feed = null;
+  hooks.S.feedErr = "";
+  hooks.S.feedErrCode = "";
 
-  await enterSecureVerificationInVm(vmEnv);
-  const page = vmEnv.byId.get("timeline-page");
-  const smsBtn = page.querySelectorAll("button").find((b) => b.dataset.secureOtpMethod === "sms");
-  assert.ok(smsBtn);
-  smsBtn.click();
+  hooks.setTab("notifications");
+  await new Promise((r) => setTimeout(r, 25));
+  const notifPage = e.byId.get("notif-page");
+  assert.ok(notifPage.textContent.includes("Thông báo đang tạm giới hạn từ máy chủ"), notifPage.textContent);
+  assert.ok(!notifPage.textContent.includes("Phiên Web/PC"));
+  assert.ok(!notifPage.textContent.includes("Chưa có thông báo nào"));
+  assert.ok(!notifPage.textContent.includes("hiện mới dùng được Nhật ký"));
+
+  hooks.setTab("feed");
+  await new Promise((r) => setTimeout(r, 25));
+  const feedPage = e.byId.get("feed-page");
+  assert.ok(feedPage.textContent.includes("Chưa hỗ trợ ở chế độ Điện thoại"), feedPage.textContent);
+  assert.ok(!feedPage.textContent.includes("Phiên Web/PC"));
+  assert.ok(!feedPage.textContent.includes("hiện mới dùng được Nhật ký"));
+});
+
+test("mobile gửi chữ dùng API thread hiện có, lỗi chưa rõ không tự gửi lại", async () => {
+  const calls=[];let unknown=false;let notice="";
+  const ctx={S:{cur:{type:"user",id:"42"},status:{session_mode:"mobile"}},encodeURIComponent,
+    api:async (url,method,body)=>{calls.push({url,method,body});return unknown?{error:"chua_ro_da_gui",delivery:"unknown",client_id:"123",message:"Chưa rõ đã gửi; hãy đối chiếu tin nhắn trước khi gửi lại"}:{ok:true};},
+    setNotice:(s)=>{notice=s;},toast:()=>{},touchConv:()=>{},NETWORK_ERR_MSG:"network"};
+  vm.createContext(ctx);
+  const start=appJs.indexOf("async function sendRaw(");
+  const end=appJs.indexOf("\nfunction ",start);
+  vm.runInContext(appJs.slice(start,end),ctx);
+  assert.equal(await ctx.sendRaw("hello"),true);
+  assert.equal(calls[0].url,"/api/thread/42/send");assert.equal(calls[0].method,"POST");
+  assert.equal(calls[0].body.message,"hello");assert.equal(calls[0].body.type,"user");
+  unknown=true;calls.length=0;
+  assert.equal(await ctx.sendRaw("hello"),false);assert.equal(calls.length,1);assert.match(notice,/Chưa rõ đã gửi/);
+});
+
+test("Nền chữ đầy đủ: tile dùng preview, composer dùng bg_url/ratio/color/color_hint/align/size, @font-face với account và __zIng", async () => {
+  const catItem = {
+    id: 15709,
+    version: 3,
+    name: "Mưa đêm",
+    preview: "https://zalo-api.zadn.vn/preview_15709.jpg",
+    bg_url: "https://zalo-api.zadn.vn/bg_15709.jpg",
+    bg_holder_color: -15724528,
+    font_url: "/api/timeline/typo_font/15709/3",
+    cate_title: "Đặc biệt",
+    cate_order: 1,
+    color: -1,
+    color_hint: -855638017,
+    ratio: 0.8,
+    align: 0,
+    size: 18,
+    line_height: 24,
+    max_size: 28,
+    max_line_height: 36,
+  };
+  const unsafeFontItem = {
+    id: 15710,
+    version: 1,
+    preview: "https://zalo-api.zadn.vn/preview_15710.jpg",
+    bg_url: "https://zalo-api.zadn.vn/bg_15710.jpg",
+    font_url: "https://evil.example.com/bad.ttf",
+    cate_title: "Đặc biệt",
+    cate_order: 1,
+    color: -1,
+  };
+
+  const env = createTimelineDomAndVm({ fetchHandler: async (url) => {
+    if (url.startsWith("/api/mobile/status")) return { logged_in: true, connected: true, uid: 1001 };
+    if (url.startsWith("/api/timeline/feed")) return { posts: [] };
+    if (url.startsWith("/api/timeline/post_options")) return { typo_presets: [], typo_catalog: [catItem, unsafeFontItem] };
+  } });
+  env.appHooks.setTab("timeline");
+  await new Promise(r => setTimeout(r, 25));
+
+  let page = env.byId.get("timeline-page");
+  page.querySelector(".tn-c-typo").click();
+  page = env.byId.get("timeline-page");
+  const tiles = page.querySelectorAll(".tn-bg-tile");
+  assert.equal(tiles.length, 2);
+  assert.ok(tiles[0].style.cssText.includes(encodeURIComponent("https://zalo-api.zadn.vn/preview_15709.jpg")));
+  assert.equal(tiles[0].style.cssText.includes("bg_15709.jpg"), false, "tile chỉ dùng preview");
+
+  tiles[0].click();
+  let ta = env.byId.get("tl-compose-text");
+  assert.ok(ta.style.cssText.includes(encodeURIComponent("https://zalo-api.zadn.vn/bg_15709.jpg")), "composer dùng bg_url");
+  assert.equal(ta.style.cssText.includes("preview_15709.jpg"), false);
+  assert.match(ta.style.cssText, /aspect-ratio:0\.8/);
+  assert.match(ta.style.cssText, /color:#ffffff/);
+  assert.match(ta.style.cssText, /--tn-typo-hint:rgba\(/);
+  assert.match(ta.style.cssText, /--tn-typo-hint-op:1/);
+  assert.match(ta.style.cssText, /text-align:left/);
+  assert.match(ta.style.cssText, /justify-items:start/);
+  assert.match(ta.style.cssText, /font-family:"ralo-typo-15709-v3",Roboto,system-ui,-apple-system,"Segoe UI",sans-serif/);
+  assert.doesNotMatch(ta.style.cssText, /font-family:[^;]*\b(?:inherit|initial|unset|revert)\b/);
+  assert.match(ta.style.cssText, /font-size:28px/);
+  assert.match(ta.style.cssText, /line-height:36px/);
+
+  const styleEl = env.ctx.document.getElementById("ralo-typo-fonts");
+  assert.ok(styleEl, "phải tiêm <style id=ralo-typo-fonts>");
+  assert.equal(styleEl.parentElement, env.ctx.document.head);
+  assert.equal(
+    styleEl.textContent,
+    '@font-face{font-family:"ralo-typo-15709-v3";src:url("/api/timeline/typo_font/15709/3?account=1001");font-display:swap;}\n'
+  );
+
+  // Gõ > 100 ký tự => cập nhật live sang size / line_height, quay lại <= 100 => max_size / max_line_height.
+  const longTxt = "a".repeat(101);
+  ta.value = longTxt;
+  ta.dispatchEvent({ type: "input", target: ta });
+  assert.equal(ta.style.fontSize, "18px");
+  assert.equal(ta.style.lineHeight, "24px");
+  ta.value = "Ngắn";
+  ta.dispatchEvent({ type: "input", target: ta });
+  assert.equal(ta.style.fontSize, "28px");
+  assert.equal(ta.style.lineHeight, "36px");
+
+  // Chọn mẫu có font_url không hợp lệ => không tiêm @font-face hay font-family.
+  env.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[1].click();
+  ta = env.byId.get("tl-compose-text");
+  assert.doesNotMatch(ta.style.cssText, /font-family/);
+  assert.equal(styleEl.textContent.match(/@font-face/g).length, 1);
+
+  // Kiểm tra HA Ingress prefix (__zIng).
+  const ingEnv = createTimelineDomAndVm({ fetchHandler: async (url) => {
+    if (url.startsWith("/api/mobile/status")) return { logged_in: true, connected: true, uid: 1001 };
+    if (url.startsWith("/api/timeline/feed")) return { posts: [] };
+    if (url.startsWith("/api/timeline/post_options")) return { typo_presets: [], typo_catalog: [catItem] };
+  } });
+  ingEnv.ctx.__zIng = "/api/hassio_ingress/tok123";
+  ingEnv.appHooks.setTab("timeline");
+  await new Promise(r => setTimeout(r, 25));
+  ingEnv.byId.get("timeline-page").querySelector(".tn-c-typo").click();
+  ingEnv.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[0].click();
+  const ingTa = ingEnv.byId.get("tl-compose-text");
+  assert.ok(ingTa.style.cssText.includes('url("/api/hassio_ingress/tok123/api/timeline/image?url='));
+  const ingStyle = ingEnv.ctx.document.getElementById("ralo-typo-fonts");
+  assert.ok(ingStyle.textContent.includes('url("/api/hassio_ingress/tok123/api/timeline/typo_font/15709/3?account=1001")'));
+});
+
+test("Feed bài viết ftype 1 với typofeed 15709 và typofeed_info null dựng bằng metadata danh mục", async () => {
+  const catItem = {
+    id: 15709,
+    version: 2,
+    preview: "https://zalo-api.zadn.vn/p15709.jpg",
+    bg_url: "https://zalo-api.zadn.vn/b15709.jpg",
+    font_url: "/api/timeline/typo_font/15709/2",
+    cate_title: "Đặc biệt",
+    cate_order: 1,
+    color: -1,
+    ratio: 0.85,
+    align: 2,
+    size: 20,
+    line_height: 28,
+    max_size: 30,
+    max_line_height: 40,
+  };
+  const env = createTimelineDomAndVm({ fetchHandler: async (url) => {
+    if (url.startsWith("/api/mobile/status")) return { logged_in: true, connected: true, uid: 1001 };
+    if (url.startsWith("/api/timeline/feed")) {
+      return {
+        posts: [
+          { fid: 888, ftype: 1, caption: "Chào ngày mới", typofeed: 15709, typofeed_info: null },
+          { fid: 889, ftype: 1, caption: "Mẫu lạ", typofeed: 99999, typofeed_info: { bg_color: -16557194, text_color: -1, ratio: 0.85, align: 1 } },
+        ],
+      };
+    }
+    if (url.startsWith("/api/timeline/post_options")) return { typo_presets: [], typo_catalog: [catItem] };
+  } });
+  env.appHooks.setTab("timeline");
+  await new Promise(r => setTimeout(r, 25));
+
+  const typoCards = env.byId.get("timeline-page").querySelectorAll(".tl-typofeed");
+  assert.equal(typoCards.length, 2);
+  assert.ok(typoCards[0].classList.contains("tn-typo-img"));
+  assert.ok(typoCards[0].style.cssText.includes(encodeURIComponent("https://zalo-api.zadn.vn/b15709.jpg")));
+  assert.match(typoCards[0].style.cssText, /font-family:"ralo-typo-15709-v2",Roboto,system-ui,-apple-system,"Segoe UI",sans-serif/);
+  assert.doesNotMatch(typoCards[0].style.cssText, /font-family:[^;]*\b(?:inherit|initial|unset|revert)\b/);
+  assert.match(typoCards[0].style.cssText, /aspect-ratio:0\.85/);
+  assert.match(typoCards[0].style.cssText, /color:#ffffff/);
+  assert.match(typoCards[0].style.cssText, /text-align:right/);
+  assert.match(typoCards[0].style.cssText, /justify-items:end/);
+  assert.match(typoCards[0].style.cssText, /font-size:30px/);
+  assert.match(typoCards[0].style.cssText, /line-height:40px/);
+  assert.ok(env.ctx.document.getElementById("ralo-typo-fonts").textContent.includes("ralo-typo-15709-v2"));
+
+  assert.equal(typoCards[1].classList.contains("tn-typo-img"), false);
+  assert.doesNotMatch(typoCards[1].style.cssText, /font-family/);
+});
+
+
+test("Hồ sơ thiết bị đăng nhập điện thoại: mặc định iPhone không gửi device_profile; chọn iPad cập nhật ghi chú & gửi device_profile='ipad'", async () => {
+  const vmEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false };
+      if (url.startsWith("/api/mobile/login")) return { status: "rejected", error_message: "Sai mật khẩu" };
+      return undefined;
+    },
+  });
+  const { appHooks, byId, apiCalls } = vmEnv;
+  appHooks.setTab("timeline");
   await new Promise((r) => setTimeout(r, 20));
 
-  assert.equal(vmEnv.appHooks.RaloTimeline.getState().loginStep, "secure_verification");
-  assert.equal(vmEnv.byId.get("tl-secure-otp-err").textContent, "Zalo tu choi gui ma o phien nay");
-  assert.equal(vmEnv.byId.get("tl-seq-load").disabled, false, "Mục 1 vẫn bấm được sau khi mục 2 báo lỗi");
-  assert.ok(vmEnv.byId.get("tl-secure-qr-img"), "Mục 3 QR vẫn giữ nguyên sau khi mục 2 báo lỗi");
-  assert.equal(getQrTimers(vmEnv).length, 2, "polling QR vẫn chạy khi mục 2 từ chối");
+  const page = byId.get("timeline-page");
+  const iphoneRadio = byId.get("tl-profile-iphone");
+  const ipadRadio = byId.get("tl-profile-ipad");
+  const note = byId.get("tl-profile-note");
+  assert.ok(iphoneRadio && ipadRadio && note, "phải render lựa chọn hồ sơ thiết bị và ghi chú");
+  assert.equal(iphoneRadio.checked, true);
+  assert.equal(ipadRadio.checked, false);
+  assert.match(note.textContent, /điện thoại thật/);
 
-  // Khi sent: true -> dừng polling và chuyển sang màn hình nhập OTP
-  otpSent = true;
-  const smsBtn2 = page.querySelectorAll("button").find((b) => b.dataset.secureOtpMethod === "sms");
-  smsBtn2.click();
+  const riskBox = byId.get("tl-risk-ack");
+  riskBox.checked = true;
+  riskBox.dispatchEvent({ type: "change", target: riskBox });
+  byId.get("tl-phone").value = "0900000011";
+  byId.get("tl-phone").dispatchEvent({ type: "input", target: byId.get("tl-phone") });
+  byId.get("tl-password").value = "pass-1";
+  byId.get("tl-password").dispatchEvent({ type: "input", target: byId.get("tl-password") });
+  page.querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(vmEnv.appHooks.RaloTimeline.getState().loginStep, "otp");
-  assert.equal(getQrTimers(vmEnv).length, 0, "chuyển sang màn hình OTP phải dừng polling QR");
-  assert.ok(vmEnv.byId.get("tl-otp-code"));
+
+  const defaultLoginCall = apiCalls.find((c) => c.url.startsWith("/api/mobile/login"));
+  assert.ok(defaultLoginCall);
+  assert.equal(Object.prototype.hasOwnProperty.call(defaultLoginCall.body, "device_profile"), false, "không gửi device_profile khi chưa đổi lựa chọn");
+
+  apiCalls.length = 0;
+  ipadRadio.checked = true;
+  ipadRadio.dispatchEvent({ type: "change", target: ipadRadio });
+  assert.match(note.textContent, /iPad16,3/);
+  assert.match(note.textContent, /dev_type=tablet/);
+  assert.match(note.textContent, /chưa được kiểm chứng/i);
+  assert.match(note.textContent, /tài khoản thử/);
+
+  page.querySelector(".tl-login-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const ipadLoginCall = apiCalls.find((c) => c.url.startsWith("/api/mobile/login"));
+  assert.ok(ipadLoginCall);
+  assert.equal(ipadLoginCall.body.device_profile, "ipad");
+});
+
+test("Hồ sơ iPad từ /api/mobile/status: hiện · iPad ở subheader, chọn sẵn #tl-profile-ipad và giữ nguyên sau khi đăng xuất", async () => {
+  const loggedOutEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: false, connected: false, device_profile: "ipad" };
+      return undefined;
+    },
+  });
+  loggedOutEnv.appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(loggedOutEnv.byId.get("tl-profile-ipad").checked, true);
+  assert.equal(loggedOutEnv.byId.get("tl-profile-iphone").checked, false);
+  assert.match(loggedOutEnv.byId.get("tl-profile-note").textContent, /chưa được kiểm chứng/i);
+
+  const authedEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) {
+        return { logged_in: true, connected: true, uid: 1001, display_name: "Tester", device_profile: "ipad" };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      if (url.startsWith("/api/mobile/logout")) return { ok: true };
+      return undefined;
+    },
+  });
+  authedEnv.appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(authedEnv.byId.get("timeline-sub").textContent, "Tester · Đã kết nối · iPad");
+
+  authedEnv.byId.get("tl-logout-btn").click();
+  await new Promise((r) => setTimeout(r, 10));
+  authedEnv.byId.get("ui-modal-dlg").querySelector(".primary").click();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(authedEnv.appHooks.RaloTimeline.getState().status.logged_in, false);
+  assert.equal(authedEnv.appHooks.RaloTimeline.getState().status.device_profile, "ipad");
+  assert.equal(authedEnv.byId.get("tl-profile-ipad").checked, true);
+  assert.equal(authedEnv.byId.get("tl-profile-iphone").checked, false);
+
+  const iphoneEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) {
+        return { logged_in: true, connected: true, uid: 1001, display_name: "Tester", device_profile: "iphone" };
+      }
+      if (url.startsWith("/api/timeline/notifications")) return { notifications: [] };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [], next_cursor: null };
+      return undefined;
+    },
+  });
+  iphoneEnv.appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(iphoneEnv.byId.get("timeline-sub").textContent, "Tester · Đã kết nối");
+});
+
+test("CSS hồ sơ thiết bị & errors.js: có đủ selector radio, không dùng :has(), dịch device_profile_khong_hop_le", () => {
+  assert.match(appCss, /\.tl-device-profile\s*\{/);
+  assert.match(appCss, /\.tl-profile-opt\s*\{/);
+  assert.match(appCss, /\.tl-profile-opt\s+input\[type="radio"\]\s*\{/);
+  assert.match(appCss, /html\[data-dev="touch"\]\s+\.tl-profile-opt\s+input\[type="radio"\]\s*\{/);
+  const tlCssSlice = appCss.slice(appCss.indexOf("/* ---- Tường nhà"));
+  assert.equal(/:has\(/.test(tlCssSlice), false, "không được dùng :has() trong CSS Tường nhà");
+
+  const ctx = { window: {} };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/zalo/errors.js"), "utf8"), ctx);
+  assert.equal(
+    ctx.window.RaloErrors.text("device_profile_khong_hop_le"),
+    "Hồ sơ thiết bị không hợp lệ (chỉ hỗ trợ Điện thoại hoặc iPad)."
+  );
+});
+
+test("Bộ soạn nền chữ: chọn mẫu có font_url áp phông hợp lệ & chờ font tải trước khi đo, mẫu không có giữ mặc định", async () => {
+  function makeDeferred() {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  }
+  const greenItem = {
+    id: 15709,
+    version: 1548125000,
+    name: "Green",
+    preview: "https://zalo-api.zadn.vn/preview_green.jpg",
+    bg_url: "https://zalo-api.zadn.vn/bg_green.jpg",
+    font_url: "/api/timeline/typo_font/15709/1548125000",
+    cate_title: "Đặc biệt",
+    cate_order: 1,
+    color: -1,
+    size: 18,
+    line_height: 24,
+    max_size: 30,
+    max_line_height: 38,
+  };
+  const plainItem = {
+    id: 15714,
+    version: 1,
+    name: "Không phông",
+    preview: "https://zalo-api.zadn.vn/preview_15714.jpg",
+    bg_url: "https://zalo-api.zadn.vn/bg_15714.jpg",
+    cate_title: "Màu sắc",
+    cate_order: 2,
+    color: -1,
+    size: 24,
+    line_height: 32,
+  };
+  const secondFontItem = {
+    id: 15720,
+    version: 5,
+    name: "Chờ chậm",
+    preview: "https://zalo-api.zadn.vn/preview_15720.jpg",
+    bg_url: "https://zalo-api.zadn.vn/bg_15720.jpg",
+    font_url: "/api/timeline/typo_font/15720/5",
+    cate_title: "Đặc biệt",
+    cate_order: 1,
+    color: -1,
+    size: 16,
+    line_height: 22,
+    max_size: 28,
+    max_line_height: 36,
+  };
+
+  const fontDeferred = {
+    "ralo-typo-15709-v1548125000": makeDeferred(),
+    "ralo-typo-15720-v5": makeDeferred(),
+  };
+  const fontLoadCalls = [];
+
+  const env = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: true, connected: true, uid: 1001 };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [] };
+      if (url.startsWith("/api/timeline/post_options")) {
+        return { typo_presets: [], typo_catalog: [greenItem, secondFontItem, plainItem] };
+      }
+    },
+  });
+  env.ctx.document.fonts = {
+    load(fontStr) {
+      fontLoadCalls.push(fontStr);
+      const m = String(fontStr).match(/"([^"]+)"/);
+      const fam = m ? m[1] : "";
+      return fontDeferred[fam] ? fontDeferred[fam].promise : Promise.resolve([]);
+    },
+  };
+
+  env.appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 25));
+
+  env.byId.get("timeline-page").querySelector(".tn-c-typo").click();
+  let tiles = env.byId.get("timeline-page").querySelectorAll(".tn-bg-tile");
+  assert.equal(tiles.length, 3);
+
+  // 1) Chọn mẫu Green có font_url => áp font-family hợp lệ, không có keyword inherit, chờ font tải xong mới đo.
+  tiles[0].click();
+  let ta = env.byId.get("tl-compose-text");
+  assert.match(
+    ta.style.cssText,
+    /font-family:"ralo-typo-15709-v1548125000",Roboto,system-ui,-apple-system,"Segoe UI",sans-serif/
+  );
+  assert.doesNotMatch(ta.style.cssText, /font-family:[^;]*\b(?:inherit|initial|unset|revert)\b/);
+  assert.ok(fontLoadCalls.includes('1em "ralo-typo-15709-v1548125000"'));
+
+  const styleEl = env.ctx.document.getElementById("ralo-typo-fonts");
+  assert.ok(styleEl);
+  assert.ok(
+    styleEl.textContent.includes(
+      '@font-face{font-family:"ralo-typo-15709-v1548125000";src:url("/api/timeline/typo_font/15709/1548125000?account=1001");font-display:swap;}'
+    )
+  );
+
+  // Mô phỏng chữ tràn sau khi đặt chiều cao: trước khi font tải xong CHƯA hạ cỡ chữ xuống 18px.
+  ta.clientHeight = 320;
+  ta.scrollHeight = 420;
+  await Promise.resolve();
+  assert.notEqual(ta.style.fontSize, "18px");
+
+  // Sau khi font tải xong => đo và hạ xuống size/line_height của mẫu.
+  fontDeferred["ralo-typo-15709-v1548125000"].resolve([]);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(ta.style.fontSize, "18px");
+  assert.equal(ta.style.lineHeight, "24px");
+
+  // 2) Chọn mẫu thứ hai rồi đổi ngay sang mẫu KHÔNG có font_url => giữ phông mặc định và bỏ qua callback cũ.
+  env.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[1].click();
+  const taWaiting = env.byId.get("tl-compose-text");
+  taWaiting.clientHeight = 320;
+  taWaiting.scrollHeight = 420;
+
+  env.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[2].click();
+  ta = env.byId.get("tl-compose-text");
+  assert.doesNotMatch(ta.style.cssText, /font-family/);
+  assert.match(ta.style.cssText, /font-size:24px/);
+
+  fontDeferred["ralo-typo-15720-v5"].resolve([]);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.doesNotMatch(ta.style.cssText, /font-family/);
+  assert.notEqual(ta.style.fontSize, "16px");
+  assert.equal(styleEl.textContent.match(/@font-face/g).length, 2);
+
+  // 3) Chọn «Không nền» => xoá style, giữ phông mặc định.
+  env.byId.get("timeline-page").querySelector(".tn-typo-none").click();
+  ta = env.byId.get("tl-compose-text");
+  assert.equal(ta.style.cssText, "");
+
+  // 4) HA Ingress __zIng có dấu / cuối => chuẩn hoá sạch, không sinh //api/timeline/typo_font/...
+  const ingEnv = createTimelineDomAndVm({
+    fetchHandler: async (url) => {
+      if (url.startsWith("/api/mobile/status")) return { logged_in: true, connected: true, uid: 1001 };
+      if (url.startsWith("/api/timeline/feed")) return { posts: [] };
+      if (url.startsWith("/api/timeline/post_options")) return { typo_presets: [], typo_catalog: [greenItem] };
+    },
+  });
+  ingEnv.ctx.__zIng = "/api/hassio_ingress/tok123/";
+  ingEnv.appHooks.setTab("timeline");
+  await new Promise((r) => setTimeout(r, 25));
+  ingEnv.byId.get("timeline-page").querySelector(".tn-c-typo").click();
+  ingEnv.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[0].click();
+  const ingStyle = ingEnv.ctx.document.getElementById("ralo-typo-fonts");
+  assert.ok(
+    ingStyle.textContent.includes('url("/api/hassio_ingress/tok123/api/timeline/typo_font/15709/1548125000?account=1001")')
+  );
+  assert.equal(ingStyle.textContent.includes("//api/timeline/typo_font/"), false);
 });

@@ -41,6 +41,7 @@ pub struct Config {
     pub personal_mode: bool,
     pub personal_token: Option<String>,
     pub desktop: Option<String>,
+    pub mobile_auto_reconcile: bool,
 }
 
 impl Config {
@@ -172,6 +173,10 @@ impl Config {
             personal_mode,
             personal_token,
             desktop,
+            mobile_auto_reconcile: !matches!(
+                value("ZALO_PC_MOBILE_AUTO_RECONCILE", "1").trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ),
         })
     }
 }
@@ -429,5 +434,30 @@ mod tests {
             ]).unwrap();
             assert_eq!((fallback.ws_deaf_silent_seconds, fallback.ws_deaf_cooldown_seconds), (150, 30));
         }
+    }
+
+    #[test]
+    fn mobile_auto_reconcile_defaults_on_in_prod_and_off_in_fixture() {
+        let root = Fixture::new();
+        let prod = Config::from_values(|k| match k {
+            "ZALO_PC_APP_USER" => Some("nguoi-thu".into()),
+            "ZALO_PC_APP_PASSWORD" => Some("mat-khau-gia-de-thu".into()),
+            "ZALO_PC_DATA_DIR" => Some(root.0.to_str().unwrap().into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(prod.mobile_auto_reconcile);
+        assert!(!root.config(&[]).unwrap().mobile_auto_reconcile);
+        assert!(
+            root.config(&[("ZALO_PC_MOBILE_AUTO_RECONCILE", "1")])
+                .unwrap()
+                .mobile_auto_reconcile
+        );
+        assert!(
+            !root
+                .config(&[("ZALO_PC_MOBILE_AUTO_RECONCILE", "false")])
+                .unwrap()
+                .mobile_auto_reconcile
+        );
     }
 }

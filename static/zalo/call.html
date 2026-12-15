@@ -19,7 +19,7 @@
     <div class="cw-tm" id="cw-tm" aria-live="off"></div>
   </header>
   <section class="cw-stage" id="cw-stage" aria-label="Hình từ bên kia">
-    <div class="cw-vbox" id="cw-vbox"><img class="cw-vview" id="cw-vview" alt="Hình từ bên kia" hidden><div class="cw-wait" id="cw-wait">Đang chờ hình…</div></div>
+    <div class="cw-vbox" id="cw-vbox"><img class="cw-vview" id="cw-vview" alt="Hình từ bên kia" hidden><div class="cw-wait" id="cw-wait">Đang chờ hình…</div><div class="vv-self cw-self cam-off" id="cw-self" hidden role="button" tabindex="0" title="Bấm để đổi chỗ hình" aria-label="Camera của bạn — bấm để đổi chỗ hình"><img class="vv-self-img" id="cw-self-img" alt="Camera của bạn" hidden><div class="vv-self-off" id="cw-self-off"><div class="vv-self-off-lbl" id="cw-self-off-lbl">Camera tắt</div></div><span class="vv-self-tag">Bạn</span></div></div>
   </section>
   <aside class="cw-panel" id="cw-panel" aria-label="Điều khiển cuộc gọi">
     <div class="cw-vup" id="cw-vup" hidden></div>
@@ -29,7 +29,9 @@
   </aside>
 </main>
 <div class="cw-toast" id="cw-toast" role="status" hidden></div>
+<script src="/ui/errors.js"></script>
 <script src="/ui/look.js"></script>
+<script src="/ui/video-ws.js"></script>
 <script src="/ui/call.js"></script>
 </body>
 </html>

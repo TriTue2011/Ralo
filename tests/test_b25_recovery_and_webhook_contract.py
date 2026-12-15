@@ -102,6 +102,19 @@ def make_status_payload(
         "engine": {"attached": False, "ready": True, "detail": "Sẵn sàng"},
         "health": health_obj,
         "ws": ws_obj,
+        "sessions": {
+            "pc_web": {
+                "logged_in": login,
+                "client": "pc",
+                "health": health_obj,
+                "ws": ws_obj,
+                "sync": sync,
+                "sync_error": "ws_bi_da" if ws_kicked else "",
+                "keepalive": keepalive_state,
+                "session_end_notice": "",
+            },
+            "phone": {"logged_in": False},
+        },
         "keepalive": {"opened": 0, "state": keepalive_state},
         "sync_lag_ms": {},
         "receipts": {},
@@ -119,7 +132,8 @@ class TestB25RecoveryAndWebhookContract(unittest.TestCase):
             ws_state="connected",
             ws_active=True,
         )
-        self.assertEqual(len(online), 19)
+        self.assertEqual(len(online), 20)
+        self.assertIn("sessions", online)
         self.assertIsInstance(online["ws"]["events"], dict)
         self.assertEqual(health_state.account_state(online), "online")
         attrs_online = health_state.attributes(online)

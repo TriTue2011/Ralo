@@ -735,6 +735,7 @@ describe("UI chọn danh bạ cho nguoi_cu_the", () => {
       bat: true,
       che_do: "goi_y",
       ai_source_id: "gemini",
+      chi_noi_dung: false,
       dung_cong_cu: false,
       data_scope: [],
       mcp_server_ids: [],

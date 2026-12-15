@@ -292,11 +292,52 @@ async fn run_ws_consumer(
 }
 
 impl SyncCoordinator {
-    fn revoke(&self, poll_state: &'static str, reason: &'static str, err_text: &str) {
+    fn client_label(&self) -> &'static str {
+        if let Some(client) = self.session.lock().unwrap().client() {
+            return match client {
+                qr_login::ClientKind::Web => "Web",
+                qr_login::ClientKind::Pc => "PC",
+            };
+        }
+        match self.health.last("login").map(|e| e.detail).as_deref() {
+            Some("web") => "Web",
+            Some("pc") => "PC",
+            _ if self.chat.is_web_session() => "Web",
+            _ => "PC",
+        }
+    }
+
+    fn revoke(
+        &self,
+        poll_state: &'static str,
+        reason: &'static str,
+        err_text: &str,
+        transport_detail: Option<&str>,
+    ) {
+        // last_close is saved by the WS reader before the async 3003 probe.
+        // A poll can revoke and abort that probe; retain the observed kickout.
+        let ws_close = {
+            let ws = self.ws.lock().unwrap();
+            ws.last_close.as_ref()
+                .filter(|c| ws.kicked && c.code == 3003)
+                .map(|c| (c.code, c.reason.clone()))
+        };
+        let ws_detail = ws_close.map(|(code, reason)| {
+            let reason = if reason.is_empty() { "KICKOUT_BY_WORKER" } else { &reason };
+            format!("{}: {code} {reason}", self.client_label())
+        });
+        let (poll_state, reason, transport_detail) = if let Some(detail) = ws_detail.as_deref() {
+            ("kicked_out", health::REASON_REMOTE_REVOKED, Some(detail))
+        } else {
+            (poll_state, reason, transport_detail)
+        };
         {
             let mut end = self.end_reason.lock().unwrap();
             if end.is_none() {
                 *end = Some(reason);
+                if let Some(detail) = transport_detail {
+                    self.health.record("session_transport", detail);
+                }
             }
         }
         for st in [&self.msg, &self.ctrl] {
@@ -371,7 +412,8 @@ impl SyncCoordinator {
                 } else {
                     "auth_failed"
                 };
-                c.revoke(state, reason, "");
+                let label = c.client_label();
+                c.revoke(state, reason, "", Some(&format!("{label}: {reason} (poll)")));
             }
         }))
         .with_auth_probe(Arc::new(move || {
@@ -551,6 +593,7 @@ impl SyncCoordinator {
                 let Some(c) = coord.upgrade() else { return; };
                 let is_kicked_3003 = state == "disabled" && c.ws.lock().unwrap().kicked;
                 if is_kicked_3003 {
+                    c.chat.trace_web_call_kick();
                     c.spawn_ws_3003_check();
                     return;
                 }
@@ -656,8 +699,19 @@ impl SyncCoordinator {
                         "[ws] 3003_kiem_phien {} code={close_code} ly_do={close_reason:?} ket_qua={outcome_label} noi_lai=false",
                         crate::auth::now() as u64
                     );
+                    let label = coord.client_label();
+                    let reason_text = if close_reason.is_empty() {
+                        "KICKOUT_BY_WORKER"
+                    } else {
+                        close_reason.as_str()
+                    };
                     coord.health.record("ws", "disabled: bi da (3003)");
-                    coord.revoke("kicked_out", health::REASON_REMOTE_REVOKED, "ws_bi_da");
+                    coord.revoke(
+                        "kicked_out",
+                        health::REASON_REMOTE_REVOKED,
+                        "ws_bi_da",
+                        Some(&format!("{label}: {close_code} {reason_text}")),
+                    );
                 }
                 SessionProbeOutcome::Alive => {
                     let repeated_within_window = coord
@@ -930,7 +984,13 @@ impl SyncCoordinator {
                         *count
                     };
                     if fails >= 2 {
-                        self.revoke("auth_failed", health::REASON_SESSION_REJECTED, &text);
+                        let label = self.client_label();
+                        self.revoke(
+                            "auth_failed",
+                            health::REASON_SESSION_REJECTED,
+                            &text,
+                            Some(&format!("{label}: {} ({text})", health::REASON_SESSION_REJECTED)),
+                        );
                         return Err(health::REASON_SESSION_REJECTED);
                     }
                 } else {
@@ -1296,6 +1356,7 @@ pub struct Receive {
     pub calls: Arc<crate::calls::service::CallService>,
     pub(crate) file_inbox: Arc<crate::zalo::file_inbox::FileInbox>,
     pub recall: Arc<crate::zalo::recall::RecallQueue>,
+    pub deletion: Arc<crate::auto_delete::Scheduler>,
     pub phone_sync: Arc<crate::zalo::phone_sync::PhoneSync>,
     coordinator: Arc<SyncCoordinator>,
     ws: Arc<Mutex<ws::Status>>,
@@ -1361,6 +1422,32 @@ impl Receive {
         media: Option<Arc<dyn crate::calls::MediaTransport>>,
         health: Arc<AccountHealth>,
         trace: Arc<crate::calls::trace::CallTrace>,
+    ) -> Result<Self, &'static str> {
+        Self::start_with_health_trace_and_deletion(
+            settings,
+            session,
+            endpoints,
+            identity,
+            hooks,
+            events,
+            media,
+            health,
+            trace,
+            None,
+        )
+    }
+
+    pub fn start_with_health_trace_and_deletion(
+        settings: &Settings,
+        session: &Session,
+        endpoints: ZaloEndpoints,
+        identity: (i64, i64),
+        hooks: Arc<Webhooks>,
+        events: Arc<EventHub>,
+        media: Option<Arc<dyn crate::calls::MediaTransport>>,
+        health: Arc<AccountHealth>,
+        trace: Arc<crate::calls::trace::CallTrace>,
+        deletion: Option<Arc<crate::auto_delete::Scheduler>>,
     ) -> Result<Self, &'static str> {
         let own_uin = session.uin_text();
         let store = Arc::new(
@@ -1722,7 +1809,16 @@ impl Receive {
                         }
                         Err(error) if crate::zalo::chat::keep_alive_auth_error(&error) => {
                             auth_fails += 1;
-                            if auth_fails >= 2 { coord.revoke("auth_failed", health::REASON_SESSION_REJECTED, "keepalive_auth"); break; }
+                            if auth_fails >= 2 {
+                                let label = coord.client_label();
+                                coord.revoke(
+                                    "auth_failed",
+                                    health::REASON_SESSION_REJECTED,
+                                    "keepalive_auth",
+                                    Some(&format!("{label}: {} (keepalive_auth)", health::REASON_SESSION_REJECTED)),
+                                );
+                                break;
+                            }
                         }
                         Err(_) => {}
                     }
@@ -1806,11 +1902,18 @@ impl Receive {
         let (backup_store, backup_valid, backup_data_dir) =
             (ingress.store.clone(), valid.clone(), settings.data_dir.clone());
         workers.push(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(120)).await;
+            // Drive kéo/đẩy ngay khi phiên sẵn sàng; sao lưu cục bộ giữ độ trễ 120 s như trước
+            // (không chạy bản sao lưu đĩa ngay lúc khởi động).
+            let local_after = tokio::time::Instant::now() + Duration::from_secs(120);
             loop {
                 if !backup_valid.load(Ordering::Acquire) { break; }
                 let store = backup_store.clone();
                 let data_dir = backup_data_dir.clone();
+                crate::drive_backup::scheduled(store.clone()).await;
+                if tokio::time::Instant::now() < local_after {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = crate::backup::maybe_run_scheduled(&store, &data_dir, crate::auth::now());
                 })
@@ -1819,10 +1922,16 @@ impl Receive {
             }
         }));
 
+        let deletion = deletion.unwrap_or_else(|| {
+            Arc::new(crate::auto_delete::Scheduler::open_resilient(
+                settings.dir.join("auto_delete.json"),
+            ))
+        });
         let recall = Arc::new(crate::zalo::recall::RecallQueue::open(
             settings.dir.join("recall_queue.json"),
         ));
         {
+            let deletion_worker=deletion.clone();
             let recall_worker = recall.clone();
             let recall_chat = chat.clone();
             let recall_ingress = ingress.clone();
@@ -1834,6 +1943,7 @@ impl Receive {
                     if !recall_valid.load(Ordering::Acquire) {
                         break;
                     }
+                    if let Err(e)=deletion_worker.tick(&recall_chat,&recall_ingress).await {eprintln!("[auto_delete] {e}");}
                     let chat = recall_chat.clone();
                     let ingress = recall_ingress.clone();
                     let _ = recall_worker
@@ -1856,6 +1966,7 @@ impl Receive {
             calls,
             file_inbox,
             recall,
+            deletion,
             phone_sync,
             valid,
             coordinator,
@@ -2558,6 +2669,78 @@ mod tests {
         assert_eq!(st["ws"]["active"], false);
         assert_eq!(st["ws"]["last_close"]["code"], 3003);
         assert_eq!(st["ws"]["last_error"], "ws_bi_da");
+        receive.stop();
+    }
+
+    #[tokio::test]
+    async fn poll_revoke_during_ws_3003_probe_preserves_kickout_reason() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::protocol::{CloseFrame, frame::coding::CloseCode}};
+
+        let probe_started = Arc::new(Notify::new());
+        let probe_release = Arc::new(Notify::new());
+        let started = probe_started.clone();
+        let release = probe_release.clone();
+        let fake_http = FakeZalo::spawn(Router::new().route(
+            "/keepalive",
+            get(move || {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Json(json!({"error_code": 600, "data": {}}))
+                }
+            }),
+        )).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let fake_ws = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let _ = socket.close(Some(CloseFrame {
+                code: CloseCode::Library(3003),
+                reason: "KICKOUT_BY_WORKER".into(),
+            })).await;
+        });
+        let root = Fixture::new();
+        let config = root.config(&[("ZALO_PC_WS", "1")]).unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "uid": "fake-own", "zpw_sek": "fake-cookie", "zpw_enk": KEY,
+            "device_id": "fake-dev", "client": "pc",
+            "ws_endpoint": [format!("ws://{ws_addr}/ws")]
+        })).unwrap();
+        let mut settings = Settings::from_config(&config);
+        settings.ws_deaf_check_interval = Duration::ZERO;
+        let receive = Receive::start(
+            &settings, &session,
+            ZaloEndpoints::loopback_multi(fake_http.addr, &[ws_addr]), (24, 697),
+            Webhooks::open(&root.0, &json!({})), Arc::new(EventHub::default()), None,
+        ).unwrap();
+        // Hold the actual WS auth probe open, then deliver the poll callback.
+        tokio::time::timeout(Duration::from_secs(3), probe_started.notified()).await.unwrap();
+        assert!(receive.valid.load(Ordering::Acquire));
+        assert!(receive.coordinator.ws_3003_checking.load(Ordering::Acquire));
+        receive.coordinator.revoke(
+            "auth_failed", health::REASON_SESSION_REJECTED, "",
+            Some("PC: session_rejected (poll)"),
+        );
+        assert_eq!(receive.end_reason(), Some(health::REASON_REMOTE_REVOKED));
+        assert_eq!(receive.status()["sync"], "kicked_out");
+        let transport = receive.coordinator.health.last("session_transport").unwrap();
+        assert_eq!(transport.detail, "PC: 3003 KICKOUT_BY_WORKER");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while receive.coordinator.ws_3003_checking.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        // A later poll failure must not overwrite the recorded WS cause.
+        receive.coordinator.revoke(
+            "auth_failed", health::REASON_SESSION_REJECTED, "", Some("PC: poll"),
+        );
+        assert_eq!(receive.coordinator.health.last("session_transport").unwrap().detail, transport.detail);
+        probe_release.notify_one();
+        fake_ws.await.unwrap();
         receive.stop();
     }
 

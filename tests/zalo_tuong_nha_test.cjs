@@ -197,6 +197,7 @@ function createFeedVm(customSrc, fetchHandler) {
     { tab: "feed", icon: "feed" },
     { tab: "watch", icon: "eye" },
     { tab: "services", icon: "grid" },
+    { tab: "discover", icon: "grid" },
     { id: "btn-cog", icon: "cog" },
   ];
   const initialIcons = [];
@@ -344,7 +345,7 @@ function sampleFeedPayload() {
 
 test("HTML & CSS: nút rail Thay đổi hồ sơ, #pane-feed, #btn-feed-refresh và ẩn .listcol khi tab=feed", () => {
   assert.ok(
-    indexHtml.includes('<button class="rail-btn" data-tab="feed" data-label="Thay đổi hồ sơ" aria-label="Thay đổi hồ sơ" title="Thay đổi hồ sơ"><span class="rail-ico"><span data-i="feed"></span></span><span class="rail-lbl" aria-hidden="true">Thay đổi hồ sơ</span></button>'),
+    indexHtml.includes('<button class="rail-btn rail-old" data-tab="feed" data-label="Thay đổi hồ sơ" aria-label="Thay đổi hồ sơ" title="Thay đổi hồ sơ"><span class="rail-ico"><span data-i="feed"></span></span><span class="rail-lbl" aria-hidden="true">Thay đổi hồ sơ</span></button>'),
     "index.html thiếu nút rail Thay đổi hồ sơ đúng định dạng",
   );
   assert.ok(
@@ -378,11 +379,11 @@ test("FEED JS: ICONS.feed/feed_fill, setTab('feed'), proxy ảnh /api/feed/image
   assert.equal(byId.get("app").dataset.pane, "main");
   assert.equal(byId.get("pane-feed").classList.contains("on"), true);
 
-  const feedBtn = railButtons.find((b) => b.dataset.tab === "feed");
-  assert.equal(feedBtn.getAttribute("aria-current"), "page");
-  assert.equal(feedBtn.classList.contains("is-active"), true);
-  assert.equal(feedBtn.querySelector("svg.i").getAttribute("data-i"), "feed_fill");
-  assert.equal(feedBtn.querySelector("svg.i").classList.contains("is-filled"), true);
+  // Điều hướng 5 tab (13/12): Thay đổi hồ sơ mở từ «Khám phá» ⇒ nút Khám phá sáng, nút feed cũ (ẩn) không sáng.
+  const discBtn = railButtons.find((b) => b.dataset.tab === "discover");
+  assert.equal(discBtn.getAttribute("aria-current"), "page");
+  assert.equal(discBtn.classList.contains("is-active"), true);
+  assert.equal(railButtons.find((b) => b.dataset.tab === "feed").hasAttribute("aria-current"), false);
 
   assert.ok(calls.some((c) => c.method === "GET" && c.url.startsWith("/api/feed?account=1000")), "setTab('feed') phải gọi GET /api/feed");
 

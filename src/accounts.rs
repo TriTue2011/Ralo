@@ -18,6 +18,15 @@ fn private_account_dir(path: &Path) -> io::Result<()> {
     private_dir(path)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SessionMode {
+    #[default]
+    Pc,
+    Web,
+    Mobile,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct AccountProfile {
@@ -31,10 +40,13 @@ struct AccountProfile {
 #[serde(default)]
 struct Metadata {
     root_uid: String,
+    modes: BTreeMap<String, SessionMode>,
     default: String,
     labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     profiles: BTreeMap<String, AccountProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    mobile_uids: BTreeMap<String, i64>,
 }
 
 pub(crate) struct Accounts {
@@ -45,18 +57,80 @@ pub(crate) struct Accounts {
 
 impl Accounts {
     pub(crate) fn open(root: &Path, root_session: Option<&Session>) -> Self {
-        let (mut metadata, writable) = match fs::read(root.join("accounts.json")) {
-            Ok(bytes) => match serde_json::from_slice::<Metadata>(&bytes) {
-                Ok(metadata) => (metadata, true),
-                Err(_) => (Metadata::default(), false),
-            },
-            Err(e) => (Metadata::default(), e.kind() == io::ErrorKind::NotFound),
+        let (mut metadata, writable, migrated) = match fs::read(root.join("accounts.json")) {
+            Ok(bytes) => {
+                let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|mut value| {
+                    if !value.is_object() { return serde_json::from_value::<Metadata>(value).map(|m| (m, false)); }
+                    let root_uid = root_session.map(Session::uid_text).unwrap_or_else(|| value["root_uid"].as_str().unwrap_or("").to_owned());
+                    let mut mobile_uids = value.get("mobile_uids").cloned().unwrap_or(serde_json::json!({}));
+                    if !mobile_uids.is_object() { return serde_json::from_value::<Metadata>(value).map(|m| (m, false)); }
+                    let mut migrated = false;
+                    if let Some(modes) = value.get_mut("modes").and_then(|v| v.as_object_mut()) {
+                        for (uid, mode) in modes {
+                            if mode == "both" {
+                                let dir = if *uid == root_uid { root.to_path_buf() } else { root.join("accounts").join(uid) };
+                                let session = valid_uid(uid).then(|| crate::mobile::session::MobileSessionStore::new(&dir).load().ok().and_then(|state| state.session)).flatten();
+                                let mobile = valid_uid(uid) && mode == "both" && session.as_ref()
+                                    .is_some_and(|session| {
+                                        session.uid > 0 && !session.is_expired() && session.has_valid_key_set()
+                                            && mobile_uids[uid.as_str()].as_i64().is_none_or(|expected| expected == session.uid)
+                                    });
+                                if mobile { mobile_uids[uid.as_str()] = serde_json::json!(session.unwrap().uid); }
+                                let web = valid_uid(uid) && crate::zalo::session::SessionStore::new(&dir).load().is_some_and(|s| s.client() == Some(crate::zalo::qr_login::ClientKind::Web));
+                                *mode = serde_json::json!(if mobile { "mobile" } else if web { "web" } else { "pc" });
+                                migrated = true;
+                            }
+                        }
+                    }
+                    value["mobile_uids"] = mobile_uids;
+                    serde_json::from_value::<Metadata>(value).map(|m| (m, migrated))
+                });
+                match parsed { Ok((m, changed)) => (m, true, changed), Err(_) => (Metadata::default(), false, false) }
+            }
+            Err(e) => (Metadata::default(), e.kind() == io::ErrorKind::NotFound, false),
         };
         if let Some(session) = root_session {
             metadata.root_uid = session.uid_text();
         }
         if !valid_uid(&metadata.root_uid) { metadata.root_uid.clear(); }
-        Self { root: root.into(), metadata, writable }
+        let mut accounts = Self { root: root.into(), metadata, writable };
+        if migrated && accounts.persist(accounts.metadata.clone()).is_err() {
+            accounts.writable = false;
+        }
+        accounts
+    }
+
+    pub(crate) fn has_mode(&self, uid: &str) -> bool { self.metadata.modes.contains_key(uid) }
+
+    pub(crate) fn mode(&self, uid: &str) -> SessionMode {
+        self.metadata.modes.get(uid).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn login_mode(&self, uid: &str, _client: &str) -> SessionMode {
+        self.mode(uid)
+    }
+
+    pub(crate) fn set_mode(&mut self, uid: &str, mode: SessionMode) -> io::Result<()> {
+        if !valid_uid(uid) { return Err(io::Error::other("uid_khong_hop_le")); }
+        let mut next = self.metadata.clone();
+        next.modes.insert(uid.into(), mode);
+        self.persist(next)
+    }
+
+    pub(crate) fn mobile_uid(&self, uid: &str) -> Option<i64> {
+        self.metadata.mobile_uids.get(uid).copied().filter(|&id| id > 0)
+    }
+
+    pub(crate) fn set_mobile_uid(&mut self, uid: &str, mobile_uid: i64) -> io::Result<()> {
+        if !valid_uid(uid) || mobile_uid <= 0 {
+            return Err(io::Error::other("uid_khong_hop_le"));
+        }
+        if self.metadata.mobile_uids.get(uid).copied() == Some(mobile_uid) {
+            return Ok(());
+        }
+        let mut next = self.metadata.clone();
+        next.mobile_uids.insert(uid.into(), mobile_uid);
+        self.persist(next)
     }
 
     pub(crate) fn root_uid(&self) -> &str { &self.metadata.root_uid }
@@ -187,6 +261,19 @@ mod tests {
     use crate::test_support::Fixture;
 
     #[test]
+    fn mode_defaults_pc_and_survives_restart_per_account() {
+        let root = Fixture::new();
+        let mut accounts = Accounts::open(&root.0, None);
+        assert_eq!(accounts.mode("one"), SessionMode::Pc);
+        accounts.set_mode("one", SessionMode::Mobile).unwrap();
+        accounts.set_mode("two", SessionMode::Mobile).unwrap();
+        let restored = Accounts::open(&root.0, None);
+        assert_eq!(restored.mode("one"), SessionMode::Mobile);
+        assert_eq!(restored.mode("two"), SessionMode::Mobile);
+        assert_eq!(restored.mode("old"), SessionMode::Pc);
+    }
+
+    #[test]
     fn legacy_root_is_discovered_in_place_and_logout_keeps_account_metadata() {
         let root = Fixture::new();
         let path = root.0.join("session.json");
@@ -281,5 +368,25 @@ mod tests {
             reopened.profile("123"),
             ("Nguyễn Văn A", "HTTPS://example.invalid/avatar.png")
         );
+    }
+
+    #[test]
+    fn mobile_uid_persists_in_accounts_json_and_reads_legacy_without_field() {
+        let root = Fixture::new();
+        let path = root.0.join("accounts.json");
+        write_private_atomic(&path, br#"{"root_uid":"710000000000001393"}"#).unwrap();
+
+        let mut accounts = Accounts::open(&root.0, None);
+        assert!(accounts.mobile_uid("710000000000001393").is_none());
+
+        assert!(accounts.set_mobile_uid("710000000000001393", 0).is_err());
+        assert!(accounts.set_mobile_uid("710000000000001393", -1).is_err());
+        assert!(accounts.set_mobile_uid("", 900_005_311).is_err());
+
+        accounts.set_mobile_uid("710000000000001393", 900_005_311).unwrap();
+        assert_eq!(accounts.mobile_uid("710000000000001393"), Some(900_005_311));
+
+        let reopened = Accounts::open(&root.0, None);
+        assert_eq!(reopened.mobile_uid("710000000000001393"), Some(900_005_311));
     }
 }

@@ -7,6 +7,7 @@ use crate::{auth::{self, Auth}, config::Config, zalo::{http::ZaloEndpoints, qr_l
 mod zalo_login;
 mod receive;
 mod send;
+mod auto_delete;
 mod attachment;
 pub(crate) mod upload_policy;
 mod svc;
@@ -20,6 +21,7 @@ mod info_api;
 mod proxy_api;
 mod account_registry;
 mod account_api;
+mod account_mode;
 mod account_qr;
 mod m7_account;
 mod sticker;
@@ -34,11 +36,39 @@ mod ai_api;
 mod ai_autoreply_api;
 mod export_api;
 mod backup_api;
+mod drive_api;
 mod notifications_api;
+mod pin_hidden_api;
 mod mobile_api;
+mod mobile_captcha;
 mod timeline_api;
+mod typo_pack;
 #[cfg(test)]
 mod mobile_timeline_tests;
+#[cfg(test)]
+mod mobile_personal_tests;
+#[cfg(test)]
+mod mobile_extra_tests;
+#[cfg(test)]
+mod mobile_test_harness;
+#[cfg(test)]
+mod mobile_groups_tests;
+#[cfg(test)]
+mod mobile_conv_tests;
+#[cfg(test)]
+mod mobile_board_tests;
+#[cfg(test)]
+mod mobile_msg_tests;
+#[cfg(test)]
+mod mobile_sticker_tests;
+#[cfg(test)]
+mod mobile_call_tests;
+#[cfg(test)]
+mod mobile_id_map_tests;
+#[cfg(test)]
+mod mobile_svc_id_tests;
+#[cfg(test)]
+mod unified_identity_tests;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -89,21 +119,66 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     let auth = Arc::new(Mutex::new(Auth::load(&config)));
     let media_slot=Arc::new(tokio::sync::Semaphore::new(1));
     let events = Arc::new(crate::events::EventHub::default());
-    let zalo = Arc::new(AccountRuntime::load(&config,&config.data_dir,None,endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
-    let metadata=crate::accounts::Accounts::open(&config.data_dir,crate::zalo::session::SessionStore::new(&config.data_dir).load().as_ref());
-    if !metadata.root_uid().is_empty() && zalo.uid().is_none() {
-        zalo.mobile.set_account_uid_hint(Some(metadata.root_uid().to_owned()));
+    let mut metadata = crate::accounts::Accounts::open(
+        &config.data_dir,
+        crate::zalo::session::SessionStore::new(&config.data_dir).load().as_ref(),
+    );
+    let recorded_mobile_uid = |meta: &crate::accounts::Accounts, uid: &str| -> Option<i64> {
+        meta.mobile_uid(uid).or_else(|| {
+            (meta.mode(uid) == crate::accounts::SessionMode::Mobile)
+                .then(|| uid.parse::<i64>().ok().filter(|&n| n > 0))
+                .flatten()
+        })
+    };
+    let root_uid_owned = metadata.root_uid().to_owned();
+    let root_mobile_uid = (!root_uid_owned.is_empty())
+        .then(|| recorded_mobile_uid(&metadata, &root_uid_owned))
+        .flatten();
+    let zalo = Arc::new(AccountRuntime::load_with_mobile_uid(
+        &config,
+        &config.data_dir,
+        (!root_uid_owned.is_empty()).then_some(root_uid_owned.as_str()),
+        root_mobile_uid,
+        endpoints.clone(),
+        media.clone(),
+        media_slot.clone(),
+        events.clone(),
+    ));
+    if !root_uid_owned.is_empty() && metadata.mobile_uid(&root_uid_owned).is_none() {
+        if let Some(muid) = zalo.mobile.expected_mobile_uid() {
+            let _ = metadata.set_mobile_uid(&root_uid_owned, muid);
+        }
     }
-    let additional=metadata.additional().into_iter().map(|(uid,dir)| {
-        let runtime=Arc::new(AccountRuntime::load(&config,&dir,Some(&uid),endpoints.clone(),media.clone(),media_slot.clone(),events.clone()));
+    let additional_dirs: Vec<(String, std::path::PathBuf)> = metadata.additional().into_iter().collect();
+    let mut additional = std::collections::BTreeMap::new();
+    for (uid, dir) in additional_dirs {
+        let mob_uid = recorded_mobile_uid(&metadata, &uid);
+        let runtime = Arc::new(AccountRuntime::load_with_mobile_uid(
+            &config,
+            &dir,
+            Some(&uid),
+            mob_uid,
+            endpoints.clone(),
+            media.clone(),
+            media_slot.clone(),
+            events.clone(),
+        ));
         runtime.hooks.inherit_if_empty(&zalo.hooks.config());
-        (uid,runtime)
-    }).collect();
-    let accounts=Arc::new(Mutex::new(AccountRegistry {metadata,root:zalo.clone(),additional}));
+        if metadata.mobile_uid(&uid).is_none() {
+            if let Some(muid) = runtime.mobile.expected_mobile_uid() {
+                let _ = metadata.set_mobile_uid(&uid, muid);
+            }
+        }
+        additional.insert(uid, runtime);
+    }
+    let accounts=Arc::new(Mutex::new(AccountRegistry {metadata,root:zalo.clone(),additional,pending_mobile:Default::default()}));
     let runtimes: Vec<_> = accounts.lock().unwrap().runtimes().cloned().collect();
     for runtime in runtimes {
-        runtime.start_receiving(Arc::downgrade(&accounts));
-        runtime.mobile.start_background();
+        if runtime.pc_enabled() { runtime.start_receiving(Arc::downgrade(&accounts)); }
+        else {
+            runtime.mobile.start_background();
+            runtime.start_mobile_local_workers();
+        }
     }
     let devices=zalo.devices.clone();
     let qr=Arc::new(account_qr::AccountQr::new(endpoints));
@@ -132,6 +207,9 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/qr/new", post(qr_new))
         .route("/api/qr/status", get(qr_status))
         .route("/api/zalo/logout", post(zalo_logout))
+        .route("/api/account/{uid}/mode",get(account_mode::get).post(account_mode::set))
+        .route("/api/accounts/mobile",post(account_mode::prepare))
+        .route("/api/accounts/mobile/login",post(mobile_api::add_login))
         .route("/api/accounts",get(account_api::list))
         .route("/api/accounts/default",post(account_api::default))
         .route("/api/accounts/label",post(account_api::label))
@@ -146,6 +224,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/call/video",post(call_api::video))
         .route("/api/call/video/snapshot",get(call_video::snapshot))
         .route("/api/call/video/view",get(call_video::view))
+        .route("/api/call/video/ws",get(call_video::ws))
         .route("/api/call/video/self/snapshot",get(call_video::self_snapshot))
         .route("/api/call/video/self/view",get(call_video::self_view))
         .route("/api/call/say",post(call_api::say))
@@ -163,7 +242,15 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/thread/{id}/sendcontact",post(send::sendcontact))
         .route("/api/thread/{id}/sendfile",post(send::sendfile))
         .route("/api/thread/{id}/sendvoice",post(send::sendvoice))
+        .route("/api/auto-delete",get(auto_delete::list))
+        .route("/api/auto-delete/options",get(auto_delete::options))
+        .route("/api/auto-delete/{action}",post(auto_delete::action))
         .route("/api/thread/{id}/seen",post(svc::seen_route))
+        .route("/api/thread/{id}/pins", get(pin_hidden_api::get_pins))
+        .route("/api/thread/{id}/pin", post(pin_hidden_api::pin_message))
+        .route("/api/thread/{id}/unpin", post(pin_hidden_api::unpin_message))
+        .route("/api/hidden", get(pin_hidden_api::get_hidden_state))
+        .route("/api/hidden/verify", post(pin_hidden_api::verify_hidden_pin))
         .route("/api/svc/{action}",post(svc::dispatch))
         .route("/api/sync/retry",post(m7_ops::retry_sync))
         .route("/api/contacts",get(receive::contacts))
@@ -184,6 +271,9 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/feed/image", get(feed::image))
         .route("/api/mobile/status", get(mobile_api::status))
         .route("/api/mobile/login", post(mobile_api::login))
+        .route("/api/mobile/secure/2fa/methods", get(mobile_api::secure_2fa_methods))
+        .route("/api/mobile/secure/2fa/select", post(mobile_api::secure_2fa_select))
+        .route("/api/mobile/secure/2fa/verify", post(mobile_api::secure_2fa_verify))
         .route("/api/mobile/secure/complete", post(mobile_api::secure_complete))
         .route("/api/mobile/secure/qr", post(mobile_api::secure_qr))
         .route("/api/mobile/secure/qr/status", get(mobile_api::secure_qr_status))
@@ -193,8 +283,14 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/mobile/otp/verify", post(mobile_api::otp_verify))
         .route("/api/mobile/logout", post(mobile_api::logout))
         .route("/api/mobile/trace", get(mobile_api::trace))
+        .route("/api/mobile/id-map", get(mobile_api::id_map_get).post(mobile_api::id_map_upsert).put(mobile_api::id_map_upsert).delete(mobile_api::id_map_delete))
+        .route("/api/mobile/id-map/reconcile", post(mobile_api::id_map_reconcile))
+        .route("/api/mobile/captcha/view", get(mobile_captcha::view))
+        .route("/api/mobile/captcha/result", post(mobile_captcha::result))
+        .route("/api/mobile/captcha/p/{*rest}", axum::routing::any(mobile_captcha::proxy))
         .route("/api/timeline/feed", get(timeline_api::feed))
         .route("/api/timeline/post", post(timeline_api::create_post))
+        .route("/api/timeline/post_options", get(timeline_api::post_options))
         .route("/api/timeline/post_photo", post(timeline_api::create_photo_post))
         .route("/api/timeline/post/{fid}", get(timeline_api::post_detail).delete(timeline_api::delete_post))
         .route("/api/timeline/post/{fid}/comments", get(timeline_api::comments))
@@ -204,6 +300,15 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/timeline/post/{fid}/delete", post(timeline_api::delete_post))
         .route("/api/timeline/notifications", get(timeline_api::notifications))
         .route("/api/timeline/image", get(timeline_api::image))
+        .route("/api/timeline/video", get(timeline_api::video))
+        .route("/api/timeline/typo_font/{id}/{version}", get(timeline_api::typo_font))
+        .route("/api/timeline/link_preview", post(timeline_api::link_preview))
+        .route("/api/timeline/stickers", get(timeline_api::sticker_packs))
+        .route("/api/timeline/stickers/{cate_id}", get(timeline_api::sticker_pack_items))
+        .route("/api/timeline/music", get(timeline_api::music_catalog))
+        .route("/api/timeline/music/search", get(timeline_api::music_search))
+        .route("/api/timeline/music/{song_id}", get(timeline_api::music_info))
+        .route("/api/timeline/friends", get(timeline_api::friends))
         .route("/api/group/{id}/polls", get(group_polls::polls))
         .route("/api/group/{id}/poll_non_voters",
             get(group_polls::non_voters).post(group_polls::non_voters))
@@ -226,6 +331,8 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/settings/wallpapers/pack/{name}",get(receive::wallpaper_pack_image))
         .route("/api/settings/wallpapers/tele",get(receive::wallpaper_tele))
         .route("/api/settings/wallpapers/tele/{name}",get(receive::wallpaper_tele_image))
+        .route("/api/settings/wallpapers/zalo", get(receive::wallpaper_zalo))
+        .route("/api/settings/wallpapers/zalo/image", get(receive::wallpaper_zalo_image))
         .route("/api/retention/run",post(receive::prune))
         .route("/api/retention/preview",post(receive::prune_preview))
         .route("/api/history-sync/status",get(receive::history_sync_status))
@@ -252,6 +359,12 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/notifications", get(notifications_api::list))
         .route("/api/notifications/read", post(notifications_api::mark_read))
         .route("/api/thread/{id}/export", get(export_api::export_thread))
+        .route("/api/backup/drive", get(drive_api::handle).post(drive_api::handle))
+        .route("/api/backup/drive/authorize", post(drive_api::handle))
+        .route("/api/backup/drive/exchange", post(drive_api::handle))
+        .route("/api/backup/drive/files", get(drive_api::handle))
+        .route("/api/backup/drive/restore", post(drive_api::handle))
+        .route("/api/backup/drive/sync", post(drive_api::handle))
         .route("/api/backup", get(backup_api::get_config).post(backup_api::save_config))
         .route("/api/backup/run", post(backup_api::run_now))
         .route("/api/backup/download/{name}", get(backup_api::download));
@@ -273,7 +386,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
             let caller = if is_call_path { call_api::caller_kind(&app, request.headers()) } else { "" };
             let fallback_trace = app.zalo.trace.clone();
             let response=match account_registry::context(app,request).await {
-                Ok((scoped,request))=>{
+                Ok((scoped,request,_mode_guard))=>{
                     let scoped_trace = scoped.zalo.trace.clone();
                     let resp = routes.with_state(scoped).oneshot(request).await.unwrap();
                     if is_call_path && resp.status() == StatusCode::LOCKED {
@@ -429,13 +542,87 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
-    let (logged_in, uid, phonenum, client) = app.zalo.summary();
-    let receive=app.zalo.receive_status();
+    let mode = app.zalo.mode();
+    let is_mobile = mode == crate::accounts::SessionMode::Mobile;
+    let (pc_logged_in, pc_uid, pc_phonenum, pc_client) = app.zalo.summary();
+    let phone_status = app.zalo.mobile.status();
+    let receive = app.zalo.receive_status();
+    let (logged_in, uid, phonenum, client, keepalive_opened, pc_web_sess) = if is_mobile {
+        let mob_logged_in = phone_status.logged_in && phone_status.expired_code.is_none();
+        let mob_uid = if mob_logged_in {
+            phone_status
+                .account_uid
+                .clone()
+                .or_else(|| phone_status.uid.map(|u| u.to_string()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mob_phone = if mob_logged_in {
+            app.zalo
+                .mobile
+                .session_snapshot()
+                .and_then(|s| s.login_phone)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let opened: u64 = if mob_logged_in && phone_status.connected { 1_u64 } else { 0_u64 };
+        let pc_off = json!({
+            "logged_in": false,
+            "client": pc_client,
+            "health": { "session_type": "pc_web", "receive_valid": false },
+            "ws": crate::zalo::ws::Status::off_json(app.zalo.ping_seconds()),
+            "sync": "off",
+            "sync_error": "",
+            "keepalive": "off",
+            "session_end_notice": "",
+        });
+        (mob_logged_in, mob_uid, mob_phone, "mobile", opened, pc_off)
+    } else {
+        let pc_sess = json!({
+            "logged_in": pc_logged_in,
+            "client": pc_client,
+            "health": receive["health"],
+            "ws": receive["ws"],
+            "sync": receive["sync"],
+            "sync_error": receive["sync_error"],
+            "keepalive": app.zalo.keepalive_state(),
+            "session_end_notice": app.zalo.session_end_notice(),
+        });
+        (pc_logged_in, pc_uid, pc_phonenum, pc_client, 0_u64, pc_sess)
+    };
     let mut body = json!({
         "version":app.config.version,"login":logged_in,"uid":uid,"phonenum":phonenum,"app_user":app.config.username,
+        "sessions":{
+            "pc_web":pc_web_sess,
+            "phone":phone_status,
+        },
         "client":client,"sync":receive["sync"],"sync_error":receive["sync_error"],"ctrl":receive["ctrl"],"ctrl_error":receive["ctrl_error"],"native_app":app.config.native_app,"ui":app.config.ui,
-        "deps":{},"engine":info_api::engine(&app),"health":receive["health"],"ws":receive["ws"],"keepalive":{"opened":0,"state":app.zalo.keepalive_state()},"sync_lag_ms":{},"receipts":{}
+        "deps":{},"engine":info_api::engine(&app),"health":receive["health"],"ws":receive["ws"],"keepalive":{"opened":keepalive_opened,"state":app.zalo.keepalive_state()},"sync_lag_ms":{},"receipts":{}
     });
+    body["session_mode"] = json!(mode);
+    let notice = app.zalo.session_end_notice();
+    if !notice.is_empty() { body["session_notice"] = json!(notice); }
+    if !logged_in {
+        let uid = {
+            let accounts = app.accounts.lock().unwrap();
+            if Arc::ptr_eq(&app.zalo, &accounts.root) { accounts.root_uid() }
+            else { accounts.additional.iter().find(|(_, r)| Arc::ptr_eq(r, &app.zalo)).map(|(uid, _)| uid.clone()).unwrap_or_default() }
+        };
+        body["uid"] = json!(uid);
+        // Chưa từng chọn chế độ ⇒ không khoá màn đăng nhập vào một kiểu (để người dùng chọn PC/Web/Điện thoại).
+        if !uid.is_empty() && !app.accounts.lock().unwrap().metadata.has_mode(&uid) {
+            body["session_mode"] = Value::Null;
+        }
+        if let Some(uid) = app.zalo.mobile.routing_uid() {
+            let mode = app.accounts.lock().unwrap().metadata.mode(&uid);
+            if mode == crate::accounts::SessionMode::Mobile {
+                body["uid"] = json!(uid);
+                body["session_mode"] = json!(mode);
+            }
+        }
+    }
     if logged_in {
         let categories = app.zalo.business_categories();
         if !categories.is_empty() {
@@ -444,7 +631,7 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             receive.request_business_categories();
         }
     }
-    let s2m = app.zalo.send2me_id();
+    let s2m = app.zalo.send2me_id_any();
     if !s2m.is_empty() {
         body["send2me_id"] = json!(s2m);
     }
@@ -471,6 +658,14 @@ async fn qr_new(State(app): State<Arc<App>>, request: Request) -> Response {
         body.get("user_agent").and_then(Value::as_str),
     );
     let add=body["add"].as_bool().unwrap_or(false);
+    let known_account = {
+        let accounts = app.accounts.lock().unwrap();
+        let uid = accounts.selected_uid();
+        !uid.is_empty() && accounts.metadata.has_mode(&uid)
+    };
+    if !add && known_account && client.name() != if app.zalo.mode() == crate::accounts::SessionMode::Web { "web" } else { "pc" } {
+        return error(StatusCode::CONFLICT, "kieu_phien_khong_khop_che_do");
+    }
     let owner=app.clone();let source=app.zalo.clone();
     app.qr.start(client, user_agent, &app.zalo, add, Box::new(move |session, protocol| {
         account_api::install(&owner, &source, add, session, protocol)
@@ -567,7 +762,7 @@ pub(crate) mod tests {
         let (code, _, status) = send(&app,"GET","/api/status",&cookie,"").await;
         assert_eq!(code, 200);
         assert_eq!(status["login"], false);
-        assert_eq!(status.as_object().unwrap().len(), 19);
+        assert_eq!(status.as_object().unwrap().len(), 21);
         assert_eq!(send(&app,"GET","/api/contacts",&cookie,"").await.2, json!({"error":"chua_dang_nhap"}));
         for cookie in [cookie.as_str(), ""] { assert_eq!(send(&app,"GET","/api/khong-co",cookie,"").await.0, 404); }
         let (code, headers, body) = send(&app,"POST","/api/app/logout",&cookie,"").await;
@@ -762,6 +957,13 @@ pub(crate) mod tests {
             assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap_app"})), "{method} {path}");
             let (code, _, body) = send(&app, method, path, cookie, "{}").await;
             assert_eq!((code, body), (401, json!({"error":"chua_dang_nhap"})), "{method} {path}");
+        }
+        for (method, path) in [
+            ("GET", "/api/mobile/secure/2fa/methods"),
+            ("POST", "/api/mobile/secure/2fa/select"),
+            ("POST", "/api/mobile/secure/2fa/verify"),
+        ] {
+            assert_eq!(send(&app, method, path, "", "{}").await.0, 401);
         }
         for (method, path) in [("POST","/api/qr/new"),("GET","/api/qr/status"),("POST","/api/zalo/logout")] {
             assert_eq!(send(&app,method,path,"","{}").await.2,json!({"error":"chua_dang_nhap_app"}));

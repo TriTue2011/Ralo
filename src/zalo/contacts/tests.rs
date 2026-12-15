@@ -320,3 +320,35 @@ async fn contacts_get_prepends_my_documents_and_preserves_oa_bot_fields() {
     assert_eq!(contacts.book().contact_status("user", "cloud-999", "fake-own"), "cloud");
     assert_eq!(contacts.book().contact_status("user", "bot-1", "fake-own"), "bot");
 }
+
+#[test]
+fn fallback_group_name_uses_members_or_short_id_and_never_placeholder() {
+    let members: Vec<String> = vec![
+        "Bạn".into(),
+        PLACEHOLDER_GROUP.into(),
+        PLACEHOLDER_GROUP_MEMBER.into(),
+        "987654321".into(),
+        " An ".into(),
+        "an".into(),
+        "Bình".into(),
+        "Chi".into(),
+        "Dũng".into(),
+    ];
+    let joined = fallback_group_name(&members, "987654321");
+    assert_eq!(joined, "An, Bình, Chi");
+    assert_ne!(joined, PLACEHOLDER_GROUP);
+
+    let self_only = vec!["Bạn".to_owned()];
+    let self_with_id = fallback_group_name(&self_only, "group-987654");
+    assert_eq!(self_with_id, "Nhóm (Bạn) #7654");
+    assert_ne!(self_with_id, PLACEHOLDER_GROUP);
+    assert_eq!(fallback_group_name(&self_only, "   "), "Nhóm (Bạn)");
+
+    let empty_with_id = fallback_group_name(&[], "group-123456");
+    assert_eq!(empty_with_id, "Nhóm #3456");
+    assert_ne!(empty_with_id, PLACEHOLDER_GROUP);
+
+    let empty_no_id = fallback_group_name(&[], "");
+    assert_eq!(empty_no_id, "Nhóm chưa đặt tên");
+    assert_ne!(empty_no_id, PLACEHOLDER_GROUP);
+}

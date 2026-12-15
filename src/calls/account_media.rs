@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 
-use super::media::{CallRole, MediaCommand, MediaError, MediaEvent, MediaOptions, MediaState, MediaTransport, RelayEndpoint, RelayInfo, VideoViewer};
+use super::media::{CallRole, MediaCommand, MediaError, MediaEvent, MediaOptions, MediaState, MediaTransport, RawVideoViewer, RelayEndpoint, RelayInfo, VideoViewer};
 
 /// Each receive generation gets its own view of the process-wide UDP transport.
 /// An upstream call ID is scoped to its account and may collide with another one.
@@ -115,6 +115,12 @@ impl MediaTransport for AccountMedia {
         self.transport.subscribe_video(token)
     }
 
+    fn subscribe_video_raw(&self, token: &str) -> Option<RawVideoViewer> {
+        let owned = self.owned.lock().unwrap();
+        owned.as_ref()?;
+        self.transport.subscribe_video_raw(token)
+    }
+
     fn self_video_snapshot(&self, call: u32) -> Option<Option<Vec<u8>>> {
         self.with(call, |media| media.self_video_snapshot(call)).flatten()
     }
@@ -179,6 +185,13 @@ mod tests {
         fn video_snapshot(&self, _: u32) -> Option<Option<Vec<u8>>> { Some(Some(vec![1])) }
         fn self_video_snapshot(&self, _: u32) -> Option<Option<Vec<u8>>> { Some(Some(vec![2])) }
         fn subscribe_self_video(&self, _: u32) -> Option<VideoViewer> { Some(VideoViewer::standalone(watch::channel(None).1)) }
+        fn subscribe_video_raw(&self, token: &str) -> Option<RawVideoViewer> {
+            (token == "tok-ok").then(|| {
+                let (_tx, rx) = tokio::sync::broadcast::channel(4);
+                let (_ctx, crx) = watch::channel(false);
+                RawVideoViewer::new(Vec::new(), rx, crx)
+            })
+        }
     }
 
     #[test]
@@ -195,6 +208,8 @@ mod tests {
         assert_eq!(owner.video_snapshot(5), Some(Some(vec![1])));
         assert_eq!(owner.self_video_snapshot(5), Some(Some(vec![2])));
         assert!(owner.subscribe_self_video(5).is_some());
+        assert!(owner.subscribe_video_raw("tok-ok").is_some());
+        assert!(other.subscribe_video_raw("tok-ok").is_none());
         assert_eq!(owner.diagnostics(5), Some(serde_json::json!({"probe_tx": 1})));
         assert!(owner.initial_init(6).is_none() && owner.configure_p2p(6, &offer, &hosts).is_none());
         assert!(owner.relay_selected(6).is_none());

@@ -44,8 +44,13 @@ pub(super) fn safe_call_path(path: &str) -> String {
     clean.chars().take(48).collect()
 }
 
+pub(super) fn existing_call_id_calls(calls: &crate::calls::service::CallService, cid: Option<u32>) -> Option<u32> {
+    cid.filter(|id| calls.store.has_call(*id))
+}
+
+#[allow(dead_code)]
 pub(super) fn existing_call_id(receive: &crate::receive::Receive, cid: Option<u32>) -> Option<u32> {
-    cid.filter(|id| receive.calls.store.has_call(*id))
+    existing_call_id_calls(&receive.calls, cid)
 }
 
 pub(super) fn trace_rest_call(
@@ -79,6 +84,7 @@ pub(super) fn trace_rest_call(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn receiving_traced(
     app: &App,
     request: &Request,
@@ -96,6 +102,30 @@ pub(super) fn receiving_traced(
     }
     match app.zalo.receive() {
         Some(receive) => Ok(receive),
+        None => {
+            trace_rest_call(&app.zalo.trace, call_id, caller, path, StatusCode::SERVICE_UNAVAILABLE, Some("kho_nhan_tin_chua_san_sang"), "");
+            Err(error(StatusCode::SERVICE_UNAVAILABLE, "kho_nhan_tin_chua_san_sang"))
+        }
+    }
+}
+
+pub(super) fn call_service_traced(
+    app: &App,
+    request: &Request,
+    caller: &str,
+    path: &str,
+    call_id: Option<u32>,
+) -> Result<Arc<crate::calls::service::CallService>, Response> {
+    if !super::authenticated(app, request.headers()) {
+        trace_rest_call(&app.zalo.trace, call_id, caller, path, StatusCode::UNAUTHORIZED, Some("chua_dang_nhap_app"), "");
+        return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"));
+    }
+    if !app.zalo.is_logged_in() {
+        trace_rest_call(&app.zalo.trace, call_id, caller, path, StatusCode::UNAUTHORIZED, Some("chua_dang_nhap"), "");
+        return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"));
+    }
+    match app.zalo.call_service() {
+        Some(calls) => Ok(calls),
         None => {
             trace_rest_call(&app.zalo.trace, call_id, caller, path, StatusCode::SERVICE_UNAVAILABLE, Some("kho_nhan_tin_chua_san_sang"), "");
             Err(error(StatusCode::SERVICE_UNAVAILABLE, "kho_nhan_tin_chua_san_sang"))
@@ -191,10 +221,6 @@ fn result(result: Result<Value, crate::calls::service::CallServiceError>) -> Res
             StatusCode::CONFLICT,
             Json(json!({"ok": false, "error": "upgrade_video_unsupported", "hint": "Zalo khong ho tro chuyen cuoc goi thoai sang video"})),
         ).into_response(),
-        Err(CallServiceError::Conflict(crate::zalo::chat::WEB_CALL_UNSUPPORTED_ERROR)) => (
-            StatusCode::CONFLICT,
-            Json(json!({"ok": false, "error": crate::zalo::chat::WEB_CALL_UNSUPPORTED_ERROR, "hint": crate::zalo::chat::WEB_CALL_UNSUPPORTED_HINT})),
-        ).into_response(),
         Err(CallServiceError::Conflict(code)) => (
             StatusCode::CONFLICT,
             Json(json!({"ok": false, "error": code})),
@@ -214,23 +240,17 @@ fn result(result: Result<Value, crate::calls::service::CallServiceError>) -> Res
     }
 }
 
-pub(super) fn check_pc_session(
-    app: &App,
-    receive: &crate::receive::Receive,
-    caller: &str,
-    path: &str,
-) -> Result<(), Response> {
-    if let Err(err) = receive.calls.ensure_pc_session() {
-        let (status, code) = service_error_status_and_code(&err);
-        trace_rest_call(&app.zalo.trace, None, caller, path, status, Some(code), "");
-        return Err(result(Err(err)));
-    }
-    Ok(())
-}
-
 pub(super) async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
-    let receive = match send::receiving(&app, &request) { Ok(receive) => receive, Err(error) => return error };
-    Json(receive.calls.snapshot()).into_response()
+    if !super::authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    if !app.zalo.is_logged_in() {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap");
+    }
+    let Some(calls) = app.zalo.call_service() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "kho_nhan_tin_chua_san_sang");
+    };
+    Json(calls.snapshot()).into_response()
 }
 
 pub(super) async fn audio_out(State(app): State<Arc<App>>, Path(token): Path<String>, uri: Uri, headers: HeaderMap) -> Response {
@@ -252,8 +272,8 @@ pub(super) async fn audio_out(State(app): State<Arc<App>>, Path(token): Path<Str
     };
     let Some((trace, rx)) = runtimes.iter().find_map(|runtime| {
         runtime
-            .receive()
-            .and_then(|r| r.calls.subscribe_audio(&token).map(|rx| (runtime.trace.clone(), rx)))
+            .call_service()
+            .and_then(|calls| calls.subscribe_audio(&token).map(|rx| (runtime.trace.clone(), rx)))
     }) else {
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::NOT_FOUND, Some("token_khong_hop_le"), "");
         return error(StatusCode::NOT_FOUND, "token_khong_hop_le");
@@ -261,11 +281,12 @@ pub(super) async fn audio_out(State(app): State<Arc<App>>, Path(token): Path<Str
     trace_rest_call(&trace, None, caller, &path, StatusCode::OK, None, "");
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let stream = futures_util::stream::unfold((true, rx, tick), |(first, mut rx, mut tick)| async move {
-        if first { return Some((Ok::<_, std::io::Error>(crate::calls::audio::wav_header()), (false, rx, tick))); }
+    let playout = crate::calls::audio::AudioPlayout::new();
+    let stream = futures_util::stream::unfold((true, rx, tick, playout), |(first, mut rx, mut tick, mut playout)| async move {
+        if first { return Some((Ok::<_, std::io::Error>(crate::calls::audio::wav_header()), (false, rx, tick, playout))); }
         tick.tick().await;
-        let frame = crate::calls::audio::output_frame(&mut rx)?;
-        Some((Ok(frame), (false, rx, tick)))
+        let frame = playout.next_frame(&mut rx)?;
+        Some((Ok(frame), (false, rx, tick, playout)))
     });
     ([(header::CONTENT_TYPE, "audio/wav"), (header::CACHE_CONTROL, "no-store")], axum::body::Body::from_stream(stream)).into_response()
 }
@@ -290,13 +311,13 @@ pub(super) async fn audio_in(State(app): State<Arc<App>>, Path(id): Path<u32>, r
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::BAD_REQUEST, Some("am_thanh_rong"), &req_extra);
         return error(StatusCode::BAD_REQUEST, "am_thanh_rong");
     }
-    let Some(receive) = app.zalo.receive() else {
+    let Some(calls) = app.zalo.call_service() else {
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::CONFLICT, Some("chua_co_media"), &req_extra);
         return error(StatusCode::CONFLICT, "chua_co_media");
     };
-    let log_id = existing_call_id(&receive, Some(id));
+    let log_id = existing_call_id_calls(&calls, Some(id));
     let extra = if log_id.is_none() { req_extra.as_str() } else { "" };
-    match receive.calls.send_pcm(id, &bytes) {
+    match calls.send_pcm(id, &bytes) {
         Ok(frames) => {
             if app.zalo.trace.should_log_audio_in(id) {
                 trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::OK, None, extra);
@@ -327,13 +348,13 @@ pub(super) async fn video_in(State(app): State<Arc<App>>, Path(id): Path<u32>, r
             return response;
         }
     };
-    let Some(receive) = app.zalo.receive() else {
+    let Some(calls) = app.zalo.call_service() else {
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::CONFLICT, Some("chua_co_media"), &req_extra);
         return error(StatusCode::CONFLICT, "chua_co_media");
     };
-    let log_id = existing_call_id(&receive, Some(id));
+    let log_id = existing_call_id_calls(&calls, Some(id));
     let extra = if log_id.is_none() { req_extra.as_str() } else { "" };
-    match receive.calls.video_in(id, &bytes) {
+    match calls.video_in(id, &bytes) {
         Ok(()) => {
             if app.zalo.trace.should_log_video_in(id) {
                 trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::OK, None, extra);
@@ -390,8 +411,8 @@ pub(super) async fn client_trace(State(app): State<Arc<App>>, request: Request) 
         .filter(|&n| n > 0);
     let target_id: u32 = app
         .zalo
-        .receive()
-        .and_then(|r| existing_call_id(&r, parsed_call_id))
+        .call_service()
+        .and_then(|calls| existing_call_id_calls(&calls, parsed_call_id))
         .unwrap_or(0);
     let cam_stage = match body
         .get("stage")
@@ -463,9 +484,8 @@ pub(super) async fn client_trace(State(app): State<Arc<App>>, request: Request) 
 pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Response {
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
-    let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
-    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
-    let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
+    let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
+    let mut body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     if let Some(kind) = body.get("type").filter(|value| !value.is_null()).and_then(Value::as_str) {
         if !matches!(kind, "user"|"video"|"group") {
             trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
@@ -494,6 +514,32 @@ pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Re
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
         return send::bad("extend_profile khong hop le");
     }
+    if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        let mapped = body
+            .get("callee_id")
+            .filter(|&v| matches!(v, Value::String(_) | Value::Number(_)))
+            .map(crate::zalo::cursor::text)
+            .map(|raw| raw.trim().to_owned())
+            .filter(|trimmed| !trimmed.is_empty() && crate::mobile::id_map::is_pc_id(trimmed))
+            .map(|trimmed| {
+                let id_kind = if body.get("type").and_then(Value::as_str) == Some("group") {
+                    crate::mobile::id_map::IdKind::Group
+                } else {
+                    crate::mobile::id_map::IdKind::User
+                };
+                let id_map = app.zalo.mobile.id_map();
+                let wire = id_map.wire_mobile_id(id_kind, &trimmed);
+                let canonical = id_map.canonical_id(id_kind, &trimmed);
+                (wire, canonical)
+            });
+        if let Some((wire, canonical)) = mapped {
+            if crate::mobile::id_map::is_pc_id(&wire) {
+                trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::CONFLICT, Some("chua_anh_xa_id_dien_thoai"), "");
+                return super::error(StatusCode::CONFLICT, "chua_anh_xa_id_dien_thoai");
+            }
+            body["callee_id"] = json!(canonical);
+        }
+    }
     let settings = match call_options(&app, &body) {
         Ok(settings) => settings,
         Err(error) => {
@@ -501,12 +547,12 @@ pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Re
             return error;
         }
     };
-    let response = receive.calls.request(&body).await;
+    let response = calls.request(&body).await;
     if let Ok(value) = &response {
         if value.get("ended_reason").is_none() {
-            if let Some(id) = value["call_id"].as_u64().filter(|id| receive.calls.active_call(Some(*id as u32)).is_some()) {
-                receive.calls.remember_devices(id as u32, settings);
-                receive.calls.auto_media_devices(id as u32);
+            if let Some(id) = value["call_id"].as_u64().filter(|id| calls.active_call(Some(*id as u32)).is_some()) {
+                calls.remember_devices(id as u32, settings);
+                calls.auto_media_devices(id as u32);
             }
         }
     }
@@ -527,11 +573,10 @@ pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Re
 pub(super) async fn answer(State(app): State<Arc<App>>, request: Request) -> Response {
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
-    let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
-    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
+    let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
     let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
-    let existing = existing_call_id(&receive, call_id);
+    let existing = existing_call_id_calls(&calls, call_id);
     let settings = match call_options(&app, &body) {
         Ok(settings) => settings,
         Err(error) => {
@@ -544,15 +589,15 @@ pub(super) async fn answer(State(app): State<Arc<App>>, request: Request) -> Res
         return error;
     }
     let pre_status = call_id
-        .and_then(|cid| receive.calls.store.find(cid))
+        .and_then(|cid| calls.store.find(cid))
         .map(|c| c.status)
-        .or_else(|| if call_id.is_none() { receive.calls.active_call(None).map(|c| c.status) } else { None });
-    let response = receive.calls.answer_with(call_id, &body).await;
+        .or_else(|| if call_id.is_none() { calls.active_call(None).map(|c| c.status) } else { None });
+    let response = calls.answer_with(call_id, &body).await;
     if let Ok(value) = &response {
         if value["already"] != true {
-            if let Some(id) = value["call_id"].as_u64().filter(|id| receive.calls.active_call(Some(*id as u32)).is_some()) {
-                receive.calls.remember_devices(id as u32, settings);
-                receive.calls.auto_media_devices(id as u32);
+            if let Some(id) = value["call_id"].as_u64().filter(|id| calls.active_call(Some(*id as u32)).is_some()) {
+                calls.remember_devices(id as u32, settings);
+                calls.auto_media_devices(id as u32);
             }
         }
     }
@@ -607,12 +652,11 @@ pub(super) async fn answer(State(app): State<Arc<App>>, request: Request) -> Res
 pub(super) async fn reject(State(app): State<Arc<App>>, request: Request) -> Response {
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
-    let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
-    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
+    let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
     let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
-    let existing = existing_call_id(&receive, call_id);
-    match receive.calls.reject(call_id).await {
+    let existing = existing_call_id_calls(&calls, call_id);
+    match calls.reject(call_id).await {
         Ok(value) => {
             let cid = value["ended_call_id"].as_u64().map(|n| n as u32).or(existing);
             let err_opt = value["zalo_error"].as_str().filter(|s| !s.is_empty());
@@ -631,12 +675,11 @@ pub(super) async fn reject(State(app): State<Arc<App>>, request: Request) -> Res
 pub(super) async fn end(State(app): State<Arc<App>>, request: Request) -> Response {
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
-    let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
-    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
+    let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
     let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
-    let existing = existing_call_id(&receive, call_id);
-    let response = receive.calls.end(call_id).await;
+    let existing = existing_call_id_calls(&calls, call_id);
+    let response = calls.end(call_id).await;
     match &response {
         Ok(val) => {
             let cid = val["ended_call_id"].as_u64().map(|n| n as u32).or(existing);
@@ -660,11 +703,10 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
     let upgrade = forced == Some("upgrade");
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
-    let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
-    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
+    let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
     let mut body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
-    let existing = existing_call_id(&receive, call_id);
+    let existing = existing_call_id_calls(&calls, call_id);
     if body.get("action").is_some_and(|value| !value.is_null() && !value.is_string()) {
         trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::BAD_REQUEST, Some("action_khong_hop_le"), "");
         return error(StatusCode::BAD_REQUEST, "action_khong_hop_le");
@@ -690,20 +732,20 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
         trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::BAD_REQUEST, Some("target_khong_hop_le"), "");
         return error(StatusCode::BAD_REQUEST, "target_khong_hop_le");
     }
-    for key in ["source", "ha_device"] {
+    for key in ["source", "ha_device", "mode"] {
         if let Err(error) = send::text(&body, key) {
             trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
             return error;
         }
     }
-    let Some(call) = receive.calls.active_call(call_id) else {
+    let Some(call) = calls.active_call(call_id) else {
         let code = if upgrade { "chua_nghe_may" } else { "no_live_call" };
         trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::OK, Some(code), "");
         return business(code);
     };
     let call_id = call.call_id.parse::<u32>().unwrap();
     let defaults = app.devices.get(app.zalo.summary().3);
-    let mut settings = receive.calls.call_devices(call_id, defaults);
+    let mut settings = calls.call_devices(call_id, defaults.clone());
     if action == "standby" {
         let got = match remember_standby(&mut settings, &body, app.devices.personal_mode) {
             Ok(got) => got,
@@ -712,7 +754,7 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
                 return error;
             }
         };
-        receive.calls.remember_devices(call_id, settings);
+        calls.remember_devices(call_id, settings);
         trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, "action=standby");
         return Json(json!({"ok":true,"call_id":call_id,"standby":got})).into_response();
     }
@@ -727,7 +769,7 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
             trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "action=gain");
             return send::bad("can level hoac step");
         }
-        let (mic_g, spk_g) = receive.calls.effective_gain(call_id, &settings);
+        let (mic_g, spk_g) = calls.effective_gain(call_id, &settings);
         let key = format!("{target}_gain");
         let current = if target == "mic" { mic_g as f64 } else { spk_g as f64 };
         let value = if let Some(level) = level {
@@ -779,8 +821,73 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
         trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
         return send::bad(&code);
     }
+    let explicit_auto = body["mode"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
+    let is_auto_url = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off") && *s != "browser")
+            .map(str::to_owned)
+    };
+    if explicit_auto {
+        if matches!(target, "video" | "upgrade" | "accept_video" | "both")
+            && body.get("camera_url").is_none()
+            && body.get("camera_sub_url").is_none()
+            && body.get("ha_device").is_none()
+            && body.get("source").is_none()
+        {
+            settings["camera_url"] = json!("");
+            if let Some(obj) = settings.as_object_mut() {
+                obj.remove("camera_sub_url");
+            }
+            if let Some(val) = is_auto_url(&settings["standby"]["camera_url"]) {
+                settings["camera_url"] = json!(val);
+            } else if crate::calls::devices::select_camera_url(&defaults).is_some_and(|u| u != "browser") {
+                if let Some(val) = is_auto_url(&defaults["camera_url"]) {
+                    settings["camera_url"] = json!(val);
+                }
+                if let Some(sub) = is_auto_url(&defaults["camera_sub_url"]) {
+                    settings["camera_sub_url"] = json!(sub);
+                }
+            }
+        }
+        if matches!(target, "mic" | "both")
+            && body.get("mic_url").is_none()
+            && body.get("ha_device").is_none()
+            && body.get("source").is_none()
+        {
+            settings["mic_url"] = json!("");
+            let standby_mic_fmt = settings["standby"].get("mic_format").filter(|v| !v.is_null()).cloned();
+            if let Some(val) = is_auto_url(&settings["standby"]["mic_url"]) {
+                settings["mic_url"] = json!(val);
+                if body.get("mic_format").is_none() {
+                    if let Some(fmt) = standby_mic_fmt {
+                        settings["mic_format"] = fmt;
+                    }
+                }
+            } else if let Some(val) = is_auto_url(&defaults["mic_url"]) {
+                settings["mic_url"] = json!(val);
+                if body.get("mic_format").is_none() {
+                    if let Some(fmt) = defaults.get("mic_format").filter(|v| !v.is_null()) {
+                        settings["mic_format"] = fmt.clone();
+                    }
+                }
+            }
+        }
+        if matches!(target, "speaker" | "both")
+            && body.get("speaker_url").is_none()
+            && body.get("ha_device").is_none()
+            && body.get("source").is_none()
+        {
+            settings["speaker_url"] = json!("");
+            if let Some(val) = is_auto_url(&settings["standby"]["speaker_url"]) {
+                settings["speaker_url"] = json!(val);
+            } else if let Some(val) = is_auto_url(&defaults["speaker_url"]) {
+                settings["speaker_url"] = json!(val);
+            }
+        }
+    }
     if upgrade && action == "request" {
-        if ["ha_device", "source", "camera_url", "camera_sub_url", "width", "height", "fps", "bitrate_kbps", "video"]
+        if ["ha_device", "source", "camera_url", "camera_sub_url", "width", "height", "fps", "bitrate_kbps", "video", "mode"]
             .iter()
             .any(|key| body.get(*key).is_some_and(|v| !v.is_null()))
         {
@@ -789,10 +896,10 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
                     standby.remove("camera_url");
                 }
             }
-            receive.calls.remember_devices(call_id, settings);
+            calls.remember_devices(call_id, settings);
         }
         let extra = format!("action={action} target={target}");
-        let response = receive.calls.request_video_upgrade(call_id).await;
+        let response = calls.request_video_upgrade(call_id).await;
         match &response {
             Ok(_) => trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, &extra),
             Err(err) => {
@@ -809,7 +916,7 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
             }
         }
         let extra = format!("action={action} target={target}");
-        let response = receive.calls.respond_video_upgrade(call_id, true, None, Some(settings)).await;
+        let response = calls.respond_video_upgrade(call_id, true, None, Some(settings)).await;
         match &response {
             Ok(_) => trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, &extra),
             Err(err) => {
@@ -829,7 +936,7 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
         };
         let reason_opt = (!reason_raw.trim().is_empty()).then_some(reason_raw.trim());
         let extra = format!("action={action} target={target}");
-        let response = receive.calls.respond_video_upgrade(call_id, false, reason_opt, None).await;
+        let response = calls.respond_video_upgrade(call_id, false, reason_opt, None).await;
         match &response {
             Ok(_) => trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, &extra),
             Err(err) => {
@@ -877,7 +984,21 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
             }
         }
     }
-    let response = receive.calls.control_media(call_id, action, target, settings).await;
+    let has_auto_cam = |v: &Value| crate::calls::devices::select_camera_url(v).is_some_and(|u| u != "browser");
+    let standby_camera = has_auto_cam(&settings)
+        || settings["standby"]["camera_url"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != "browser" && !s.eq_ignore_ascii_case("off"))
+        || has_auto_cam(&defaults);
+    let mut response = calls.control_media(call_id, action, target, settings).await;
+    if action == "status" {
+        if let Ok(val) = &mut response {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("standby_camera".into(), json!(standby_camera));
+            }
+        }
+    }
     let extra = format!("action={action} target={target}");
     match &response {
         Ok(_) => trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, &extra),
@@ -942,8 +1063,7 @@ fn call_options(app: &App, body: &Value) -> Result<Value, Response> {
 pub(super) async fn say(State(app): State<Arc<App>>, request: Request) -> Response {
     let caller = caller_kind(&app, request.headers());
     let path = request.uri().path().to_owned();
-    let receive = match receiving_traced(&app, &request, caller, &path, None) { Ok(receive) => receive, Err(error) => return error };
-    if let Err(resp) = check_pc_session(&app, &receive, caller, &path) { return resp; }
+    let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
     if request.headers().get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<usize>().ok()).is_some_and(|size| size > 8 * 1024 * 1024 + 4096) {
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::PAYLOAD_TOO_LARGE, Some("am_thanh_qua_lon"), "");
         return error(StatusCode::PAYLOAD_TOO_LARGE, "am_thanh_qua_lon");
@@ -979,13 +1099,13 @@ pub(super) async fn say(State(app): State<Arc<App>>, request: Request) -> Respon
     }
     let body = json!({"call_id": attachment.fields.get("call_id").cloned().unwrap_or_default()});
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
-    let existing = existing_call_id(&receive, call_id);
-    let Some(call) = receive.calls.active_call(call_id) else {
+    let existing = existing_call_id_calls(&calls, call_id);
+    let Some(call) = calls.active_call(call_id) else {
         trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::OK, Some("chua_nghe_may"), "");
         return Json(json!({"ok":false,"error":"chua_nghe_may"})).into_response();
     };
     let call_id = call.call_id.parse::<u32>().unwrap_or(0);
-    match receive.calls.send_audio(call_id, &file.data) {
+    match calls.send_audio(call_id, &file.data) {
         Ok(()) => {
             trace_rest_call(&app.zalo.trace, Some(call_id), caller, &path, StatusCode::OK, None, "");
             Json(json!({"ok":true,"call_id":call_id,"bytes":file.data.len()})).into_response()
@@ -999,7 +1119,7 @@ pub(super) async fn say(State(app): State<Arc<App>>, request: Request) -> Respon
 }
 
 pub(super) async fn devices(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = send::receiving(&app, &request) { return error; }
+    if let Err(error) = super::receive::require_local_auth(&app, request.headers()) { return error; }
     let active = app.zalo.summary().3;
     let mut url = reqwest::Url::parse("http://loopback.invalid/").unwrap();
     url.set_query(request.uri().query());
@@ -1011,7 +1131,7 @@ pub(super) async fn devices(State(app): State<Arc<App>>, request: Request) -> Re
     Json(json!({"ok":true,"devices":crate::calls::devices::public(app.devices.get(client)),"client":client,"active":active,"all":app.devices.public_all(active)})).into_response()
 }
 pub(super) async fn save_devices(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = send::receiving(&app, &request) { return error; }
+    if let Err(error) = super::receive::require_local_auth(&app, request.headers()) { return error; }
     let body = match send::body(request).await { Ok(body) => body, Err(error) => return error };
     let active = app.zalo.summary().3;
     if body.get("client").is_some_and(|v| !v.is_null() && !v.is_string()) {
@@ -1027,7 +1147,7 @@ pub(super) async fn save_devices(State(app): State<Arc<App>>, request: Request) 
     }
 }
 pub(super) async fn ha_devices(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = send::receiving(&app, &request) { return error; }
+    if let Err(error) = super::receive::require_local_auth(&app, request.headers()) { return error; }
     if app.config.personal_mode {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":"che_do_may_ca_nhan_khong_dung_ha"}))).into_response();
     }
@@ -1039,16 +1159,16 @@ pub(super) async fn ha_devices(State(app): State<Arc<App>>, request: Request) ->
 }
 
 pub(super) async fn ha_devices_get(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(error) = send::receiving(&app, &request) { return error; }
+    if let Err(error) = super::receive::require_local_auth(&app, request.headers()) { return error; }
     Json(json!({"ok":true,"devices":app.devices.catalog()})).into_response()
 }
 
 pub(super) async fn calltrace(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !super::authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
     let trace = &app.zalo.trace;
-    let receive = app.zalo.receive();
+    let calls = app.zalo.call_service();
     let empty = crate::calls::CallStore::default();
-    let store = receive.as_ref().map(|receive| receive.calls.store.as_ref()).unwrap_or(&empty);
+    let store = calls.as_ref().map(|calls| calls.store.as_ref()).unwrap_or(&empty);
     Json(json!({"ok":true,"enabled":trace.enabled(),"keep":trace.keep(),"calls":trace.list(store)})).into_response()
 }
 

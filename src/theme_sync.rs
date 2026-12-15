@@ -25,7 +25,7 @@ fn obj(v: &Value) -> Value {
     match v { Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null), other => other.clone() }
 }
 
-/// `{id, title, background_url, action_bar_color}` từ nội dung tin; None nếu không có `backgroundUrl`. Chịu cả dạng lồng trong `params`.
+/// `{id, title, background_url, action_bar_color}` từ nội dung tin (kể cả gói reset mặc định `id == "0"` kèm `reset: true`); None nếu không có `backgroundUrl` và không phải reset. Chịu cả dạng lồng trong `params`.
 pub fn parse(content: &Value) -> Option<Value> {
     let c = obj(content);
     if !c.is_object() { return None; }
@@ -38,6 +38,19 @@ pub fn parse(content: &Value) -> Option<Value> {
                 "action_bar_color": data["actionBarColor"].as_i64().unwrap_or(0)}));
         }
     }
+    // Reset về chủ đề mặc định (`StickyChatThemesView.java:97-99`, `ry3.java:5952-5957`): `id == "0"` và `backgroundUrl == ""`.
+    for root in [&c, &params] {
+        if string(&root["id"]) == "0" {
+            let data = obj(&root["data"]);
+            return Some(json!({
+                "id": "0",
+                "title": string(&root["title"]),
+                "background_url": "",
+                "action_bar_color": data["actionBarColor"].as_i64().unwrap_or(0),
+                "reset": true
+            }));
+        }
+    }
     None
 }
 
@@ -47,7 +60,7 @@ pub fn url_ok(url: &str) -> bool {
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() || u.port().is_some() { return false; }
     let Some(host) = u.host_str() else { return false; };
     let host = host.to_ascii_lowercase();
-    ["zadn.vn", "zdn.vn", "zalo.me", "zaloapp.com"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    ["zadn.vn", "zdn.vn", "zalo.me", "zaloapp.com", "zalocdn.com"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 /// Lưu ảnh (JPEG/PNG/WebP thật ≤ 3 MB) và đặt làm hình nền của hội thoại `kind|thread`. Trả tên tệp ảnh.
@@ -70,7 +83,7 @@ fn client() -> Result<&'static reqwest::Client, &'static str> {
     Ok(CLIENT.get_or_init(|| built))
 }
 
-async fn fetch(url: &str) -> Result<Vec<u8>, &'static str> {
+pub async fn fetch_image(url: &str) -> Result<Vec<u8>, &'static str> {
     let client = client()?;
     let mut response = client.get(url).send().await.map_err(|_| "khong_tai_duoc_anh_chu_de")?;
     if !response.status().is_success() { return Err("may_chu_anh_tu_choi"); }
@@ -83,12 +96,23 @@ async fn fetch(url: &str) -> Result<Vec<u8>, &'static str> {
     Ok(data)
 }
 
-/// Áp chủ đề của một tin `chat.sync.theme`. Ok(true) = đã đổi hình nền; Ok(false) = đang tắt đồng bộ chủ đề.
+/// Áp chủ đề của một tin `chat.sync.theme`. Ok(true) = đã đổi hoặc xoá hình nền; Ok(false) = đang tắt đồng bộ chủ đề.
 pub async fn apply(dir: &Path, kind: &str, thread: &str, info: &Value) -> Result<bool, &'static str> {
     if !enabled(dir) { return Ok(false); }
+    let is_reset = info["reset"].as_bool() == Some(true)
+        || (info["id"].as_str() == Some("0") && info["background_url"].as_str().unwrap_or("").is_empty());
+    if is_reset {
+        let key = format!("{kind}|{thread}");
+        if !crate::wallpaper::key_ok(&key) { return Err("khoa_hoi_thoai_khong_hop_le"); }
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::wallpaper::set(&dir, &dir, &key, None))
+            .await
+            .map_err(|_| "loi_luu_hinh_nen")??;
+        return Ok(true);
+    }
     let url = info["background_url"].as_str().unwrap_or("");
     if !url_ok(url) { return Err("dia_chi_anh_chu_de_khong_duoc_phep"); }
-    let data = fetch(url).await?;
+    let data = fetch_image(url).await?;
     let (dir, kind, thread) = (dir.to_path_buf(), kind.to_owned(), thread.to_owned());
     tokio::task::spawn_blocking(move || apply_bytes(&dir, &kind, &thread, &data)).await.map_err(|_| "loi_luu_hinh_nen")??;
     Ok(true)
@@ -131,8 +155,8 @@ mod tests {
     /// Người gửi tin không được bắt máy chủ này tải địa chỉ tuỳ ý (SSRF): chỉ HTTPS tới máy chủ ảnh của Zalo.
     #[test]
     fn url_ok_allows_only_https_zalo_image_hosts() {
-        for ok in ["https://res-zalo.zadn.vn/a.jpg", "https://zinst-stc.zadn.vn/static/x/y.png", "https://bg.avatar.talk.zdn.vn/a", "https://zalo.me/x.jpg"] { assert!(url_ok(ok), "{ok}"); }
-        for bad in ["http://res-zalo.zadn.vn/a.jpg", "https://evil.com/a.jpg", "https://zadn.vn.evil.com/a.jpg", "https://evilzadn.vn/a.jpg", "https://user:pw@res-zalo.zadn.vn/a.jpg",
+        for ok in ["https://res-zalo.zadn.vn/a.jpg", "https://zinst-stc.zadn.vn/static/x/y.png", "https://bg.avatar.talk.zdn.vn/a", "https://zalo.me/x.jpg", "https://res.zalocdn.com/a.jpg", "https://zalocdn.com/b.png"] { assert!(url_ok(ok), "{ok}"); }
+        for bad in ["http://res-zalo.zadn.vn/a.jpg", "https://evil.com/a.jpg", "https://zadn.vn.evil.com/a.jpg", "https://zalocdn.com.evil.com/a.jpg", "https://evilzadn.vn/a.jpg", "https://user:pw@res-zalo.zadn.vn/a.jpg",
             "https://res-zalo.zadn.vn:8443/a.jpg", "https://127.0.0.1/a.jpg", "https://localhost/a.jpg", "file:///etc/passwd", "ftp://res-zalo.zadn.vn/a", "", "không phải url"] { assert!(!url_ok(bad), "{bad}"); }
     }
 
@@ -159,5 +183,34 @@ mod tests {
         set_enabled(&root.0, true).unwrap();
         assert!(enabled(&root.0));
         assert!(crate::wallpaper::load(&root.0)["chats"].as_object().unwrap().is_empty(), "không có hình nền nào bị đặt");
+    }
+
+    #[test]
+    fn parse_reads_reset_to_default_theme() {
+        let flat = json!({"id": "0", "title": "Mặc định", "data": {"actionBarColor": -16750337_i64, "backgroundUrl": ""}});
+        let want = json!({"id": "0", "title": "Mặc định", "background_url": "", "action_bar_color": -16750337_i64, "reset": true});
+        assert_eq!(parse(&flat), Some(want.clone()));
+        assert_eq!(parse(&Value::String(flat.to_string())), Some(want.clone()));
+        assert_eq!(parse(&json!({"params": flat.to_string()})), Some(want.clone()));
+        assert_eq!(parse(&json!({"params": flat})), Some(want));
+        assert_eq!(parse(&json!({"data": {"backgroundUrl": ""}})), None);
+        let with_url = json!({"id": "0", "title": "Custom", "data": {"actionBarColor": 0, "backgroundUrl": "https://res.zalocdn.com/a.jpg"}});
+        let parsed_url = parse(&with_url).unwrap();
+        assert_eq!(parsed_url["background_url"], "https://res.zalocdn.com/a.jpg");
+        assert!(parsed_url.get("reset").is_none());
+    }
+
+    #[tokio::test]
+    async fn apply_reset_clears_existing_chat_wallpaper() {
+        let root = Fixture::new();
+        let name = apply_bytes(&root.0, "user", "fake-peer", &png_1x1()).unwrap();
+        assert!(crate::wallpaper::load(&root.0)["chats"].get("user|fake-peer").is_some());
+        assert!(crate::wallpaper::image_path(&root.0, &name).unwrap().is_file());
+
+        let reset_info = parse(&json!({"id": "0", "title": "", "data": {"actionBarColor": -16750337_i64, "backgroundUrl": ""}})).unwrap();
+        assert_eq!(apply(&root.0, "user", "fake-peer", &reset_info).await, Ok(true));
+        assert!(crate::wallpaper::load(&root.0)["chats"].get("user|fake-peer").is_none());
+        assert!(!crate::wallpaper::image_path(&root.0, &name).unwrap().exists());
+        assert_eq!(apply(&root.0, "user", "a b", &reset_info).await, Err("khoa_hoi_thoai_khong_hop_le"));
     }
 }

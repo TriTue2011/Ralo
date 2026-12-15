@@ -95,6 +95,7 @@ impl Error {
 pub(crate) struct FileInbox {
     dir: PathBuf,
     namespace: String,
+    drive_uid: String,
     endpoints: ZaloEndpoints,
     headers: HeaderMap,
     slots: Semaphore,
@@ -112,7 +113,7 @@ impl FileInbox {
             HeaderValue::from_str(agent)
                 .unwrap_or_else(|_| HeaderValue::from_static(super::qr_login::WEB_USER_AGENT)),
         );
-        Self { dir: dir.into(), namespace: format!("m7-downloads-{}", crate::auth::digest(uid)),
+        Self { dir: dir.into(), drive_uid:uid.into(), namespace: format!("m7-downloads-{}", crate::auth::digest(uid)),
             endpoints, headers, slots: Semaphore::new(2), big: Semaphore::new(1), valid }
     }
 
@@ -327,6 +328,11 @@ impl FileInbox {
     }
 
     /// Mở tệp cục bộ đã tải KHÔNG đọc vào RAM (để đọc theo khoảng Range): trả (tệp, độ dài). Cùng kiểm an toàn đường dẫn như `read`; > MAX_BYTES bị từ chối.
+    pub(crate) async fn hydrate_drive(&self,file:&Attachment) {
+        let keys=[file.key(),crate::auth::digest(&json!([file.kind,file.thread,file.id,""]).to_string())];
+        let _=crate::drive_backup::hydrate(&self.dir,&self.drive_uid,&keys).await;
+    }
+
     pub(crate) fn open_local(&self, file: &Attachment) -> io::Result<(File, u64)> {
         let dir = self.directory(false)?;
         let key_no_url = crate::auth::digest(&json!([file.kind, file.thread, file.id, ""]).to_string());

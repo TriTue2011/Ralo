@@ -25,18 +25,32 @@ use crate::mobile::{
     session::MobileSession,
     timeline::{
         CMD_FEED_COMMENT, CMD_FEED_COMMENT_LIST, CMD_FEED_DELETE, CMD_FEED_DETAIL,
-        CMD_FEED_POST_PHOTO, CMD_FEED_POST_TEXT, CMD_FEED_REACTION, CMD_FEED_REACTIONS_LIST,
-        CMD_TIMELINE_FEED, DEFAULT_TIMELINE_RECORD, FEED_SOURCE_TIMELINE, PostPrivacy,
+        CMD_FEED_POST_ALBUM, CMD_FEED_POST_PHOTO, CMD_FEED_POST_TEXT, CMD_FEED_POST_VIDEO,
+        CMD_FEED_REACTION, CMD_FEED_REACTIONS_LIST, CMD_FEED_UNREACT, CMD_LINK_PREVIEW,
+        CMD_MUSIC_CATALOG, CMD_MUSIC_INFO, CMD_MUSIC_SEARCH, CMD_STICKER_CATES,
+        CMD_STICKER_ITEMS, CMD_TIMELINE_FEED, CMD_TYPO_CATALOG, DEFAULT_TIMELINE_RECORD,
+        FEED_SOURCE_TIMELINE, FeedReactionsConfig, PostExtras, PostPrivacy, PostSong,
         SUBCMD_FEED_COMMENT, SUBCMD_FEED_COMMENT_LIST, SUBCMD_FEED_DELETE, SUBCMD_FEED_DETAIL,
-        SUBCMD_FEED_POST_PHOTO, SUBCMD_FEED_POST_TEXT, SUBCMD_FEED_REACTION,
-        SUBCMD_FEED_REACTIONS_LIST, SUBCMD_TIMELINE_FEED, TimelineCursor, TypofeedInfo,
-        build_comments_list_params, build_create_photo_post_params, build_create_text_post_params,
-        build_delete_post_params, build_feed_detail_params, build_post_comment_params,
-        build_react_params, build_reactions_list_params, build_timeline_feed_params,
-        parse_comment, parse_comments_list, parse_feed_detail, parse_posted_feed_id,
-        parse_reactions_list, parse_timeline_feed,
+        SUBCMD_FEED_POST_ALBUM, SUBCMD_FEED_POST_PHOTO, SUBCMD_FEED_POST_TEXT,
+        SUBCMD_FEED_POST_VIDEO, SUBCMD_FEED_REACTION, SUBCMD_FEED_REACTIONS_LIST,
+        SUBCMD_FEED_UNREACT, SUBCMD_LINK_PREVIEW, SUBCMD_MUSIC_CATALOG, SUBCMD_MUSIC_INFO,
+        SUBCMD_MUSIC_SEARCH, SUBCMD_STICKER_CATES, SUBCMD_STICKER_ITEMS, SUBCMD_TIMELINE_FEED,
+        SUBCMD_TYPO_CATALOG, TYPO_CATALOG_GROUP_FEED, TimelineCursor, TypofeedInfo,
+        build_comments_list_params, build_create_album_post_params,
+        build_create_photo_post_with_extras, build_create_text_post_with_extras,
+        build_create_video_post_params, build_delete_post_params, build_feed_detail_params,
+        build_link_preview_params, build_music_catalog_params, build_music_info_params,
+        build_music_search_params, build_post_comment_params, build_react_params_with_context,
+        build_reactions_list_params, build_sticker_cates_params, build_sticker_items_params,
+        build_timeline_feed_params, build_unreact_params, default_android_feed_reactions,
+        parse_comment, parse_comments_list, parse_feed_detail, parse_feed_reactions_config,
+        parse_link_preview, parse_music_songs, parse_posted_feed_id, parse_reactions_list,
+        parse_sticker_cates, parse_sticker_items, parse_timeline_feed,
     },
-    upload::{MAX_TIMELINE_PHOTO_BYTES, upload_timeline_photo},
+    upload::{
+        MAX_TIMELINE_PHOTO_BYTES, MAX_TIMELINE_VIDEO_BYTES, upload_timeline_photo,
+        upload_timeline_video,
+    },
 };
 
 const ALLOWED_IMAGE_SUFFIXES: &[&str] = &[
@@ -45,6 +59,17 @@ const ALLOWED_IMAGE_SUFFIXES: &[&str] = &[
     "zaloapp.com",
     "zalo.me",
     "zing.vn",
+];
+
+const ALLOWED_VIDEO_SUFFIXES: &[&str] = &[
+    "zadn.vn",
+    "zdn.vn",
+    "zaloapp.com",
+    "zalo.me",
+    "zing.vn",
+    "zalocdn.com",
+    "dlfl.vn",
+    "dlmd.me",
 ];
 
 fn require_mobile_with_gen(app: &App, headers: &HeaderMap) -> Result<(u64, MobileSession), Response> {
@@ -229,14 +254,101 @@ async fn socket_json(
         .map_err(mobile_error_response)
 }
 
+// Serialize read/merge/write so simultaneous feed/detail reads cannot lose observed IDs.
+static TYPO_CATALOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Danh mục nền bài Nhật ký thật của Zalo (cmd 1413/0, nhóm 12 — Android tar.d/g1v.W0). Lưu đệm theo
+/// expireTimeInSecs máy chủ trả (mặc định 20 phút như Android); lỗi mạng ⇒ dùng bản đệm cũ.
+async fn typo_catalog(app: &App, uid: i64) -> Value {
+    let path = app.zalo.dir.join(format!("timeline_typo_catalog_{uid}_g{TYPO_CATALOG_GROUP_FEED}.json"));
+    let cached: Option<Value> = tokio::fs::read(&path).await.ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let now = now_ms();
+    if let Some(c) = &cached {
+        let fetched = c["fetched_ms"].as_i64().unwrap_or(0);
+        let ttl = c["expire_ms"].as_i64().filter(|v| *v > 0).unwrap_or(1_200_000);
+        let schema = c["pack_schema"].as_i64().unwrap_or(0);
+        if now - fetched < ttl && schema == 2 {
+            let mut items = c["items"].as_array().cloned().unwrap_or_default();
+            let changed = super::typo_pack::hydrate_catalog_items(&app.zalo.dir, || app.zalo.mobile.http_client().ok(), &mut items).await;
+            let items_val = json!(items);
+            if changed {
+                let mut record = c.clone();
+                record["items"] = items_val.clone();
+                if let Ok(bytes) = serde_json::to_vec(&record) {
+                    if let Err(e) = crate::storage::write_private_atomic_async(&path, &bytes).await {
+                        eprintln!("cannot persist typo catalog: {e}");
+                    }
+                }
+            }
+            return items_val;
+        }
+    }
+    let params = TYPO_CATALOG_GROUP_FEED.to_le_bytes().to_vec();
+    let data = match socket_json(app, CMD_TYPO_CATALOG, SUBCMD_TYPO_CATALOG, params).await {
+        Ok(v) => v,
+        Err(resp) => {
+            eprintln!("[timeline] typo catalog status={}", resp.status());
+            let Some(c) = cached else { return json!([]); };
+            let mut items = c["items"].as_array().cloned().unwrap_or_default();
+            super::typo_pack::hydrate_catalog_items(&app.zalo.dir, || app.zalo.mobile.http_client().ok(), &mut items).await;
+            return json!(items);
+        }
+    };
+    log_shape_once(&TYPO_CATALOG_SHAPE_LOGGED, "typo_catalog", &data);
+    let d = data.get("data").filter(|v| v.is_object()).unwrap_or(&data);
+    let mut items: Vec<Value> = d["effects"].as_array().map(|a| a.iter().filter_map(|e| {
+        let id = e["id"].as_i64().filter(|v| *v > 0)?;
+        let version = e["version"].as_i64().filter(|v| *v >= 0).unwrap_or(0);
+        Some(json!({"id": id, "version": version, "preview": e["preview"].as_str().unwrap_or("").trim(),
+            "name": e["name"].as_str().unwrap_or(""), "cate_id": e["cateID"], "cate_title": e["cate_title"].as_str().unwrap_or(""),
+            "cate_order": e["cate_order"], "color": e["color"], "color_hint": e["color_hint"],
+            "attachment": e["attachment"]}))
+    }).collect()).unwrap_or_default();
+    super::typo_pack::hydrate_catalog_items(&app.zalo.dir, || app.zalo.mobile.http_client().ok(), &mut items).await;
+    let expire_ms = d["expireTimeInSecs"].as_i64().unwrap_or(0).saturating_mul(1000);
+    let record = json!({"pack_schema": 2, "fetched_ms": now, "expire_ms": expire_ms, "items": items});
+    if let Ok(bytes) = serde_json::to_vec(&record) {
+        if let Err(e) = crate::storage::write_private_atomic_async(&path, &bytes).await {
+            eprintln!("cannot persist typo catalog: {e}");
+        }
+    }
+    record["items"].clone()
+}
+
+async fn observed_templates(app: &App, uid: i64, posts: &[crate::mobile::timeline::TimelinePost]) -> Value {
+    let _guard = TYPO_CATALOG_LOCK.lock().await;
+    let path = app.zalo.dir.join(format!("timeline_typofeed_{uid}.json"));
+    let mut entries: Vec<Value> = match tokio::fs::read(&path).await {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(entries) => entries,
+            Err(e) => { eprintln!("invalid typofeed catalog: {e}"); return json!([]); }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => { eprintln!("cannot read typofeed catalog: {e}"); return json!([]); },
+    };
+    for post in posts.iter().filter(|p| p.typofeed != 0) {
+        let entry = json!({"typofeed_id": post.typofeed, "typofeed_info": post.typofeed_info,
+            "sample": "Chữ mẫu", "ftype": post.ftype}); // không lưu chữ của bài (có thể chứa tên người)
+        if let Some(old) = entries.iter_mut().find(|v| v["typofeed_id"] == post.typofeed && v["ftype"] == post.ftype) {
+            *old = entry;
+        } else { entries.push(entry); }
+    }
+    if !posts.is_empty() {
+        if let Ok(bytes) = serde_json::to_vec(&entries) {
+            if let Err(e) = crate::storage::write_private_atomic_async(&path, &bytes).await {
+                eprintln!("cannot persist observed typofeed catalog: {e}");
+            }
+        }
+    }
+    json!(entries)
+}
+
 pub(super) async fn feed(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(resp) = require_mobile(&app, &headers) {
-        return resp;
-    }
+    let session = match require_mobile(&app, &headers) { Ok(s) => s, Err(r) => return r };
     let page = query_i32(&uri, "page");
     let last_feed_id = query_i64(&uri, "last_feed_id");
     let max_feed_id = query_i64(&uri, "max_feed_id");
@@ -266,7 +378,9 @@ pub(super) async fn feed(
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    Json(parse_timeline_feed(&data, cursor.as_ref())).into_response()
+    let page = parse_timeline_feed(&data, cursor.as_ref());
+    observed_templates(&app, session.uid, &page.posts).await;
+    Json(page).into_response()
 }
 
 pub(super) async fn post_detail(
@@ -274,9 +388,7 @@ pub(super) async fn post_detail(
     headers: HeaderMap,
     Path(fid_str): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_mobile(&app, &headers) {
-        return resp;
-    }
+    let session = match require_mobile(&app, &headers) { Ok(s) => s, Err(r) => return r };
     let fid = match parse_feed_id(&fid_str) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -287,7 +399,10 @@ pub(super) async fn post_detail(
         Err(resp) => return resp,
     };
     match parse_feed_detail(&data) {
-        Some(post) => Json(post).into_response(),
+        Some(post) => {
+            observed_templates(&app, session.uid, std::slice::from_ref(&post)).await;
+            Json(post).into_response()
+        },
         None => error(StatusCode::NOT_FOUND, "khong_tim_thay_bai_viet"),
     }
 }
@@ -335,18 +450,43 @@ pub(super) async fn reactions(
         Err(resp) => return resp,
     };
     let last_uid = query_i64(&uri, "last_uid").max(0);
-    let limit = {
-        let l = query_i32(&uri, "limit");
-        if l > 0 { l.clamp(1, 100) } else { 100 }
+    let params = build_reactions_list_params(fid, last_uid, DEFAULT_DEVICE_TYPE);
+    // Log protocol failures before converting them to HTTP; never log the user cursor.
+    let result = match app.zalo.mobile
+        .send_socket_command_with_meta(CMD_FEED_REACTIONS_LIST, SUBCMD_FEED_REACTIONS_LIST, params).await {
+        Ok(raw) => unwrap_socket_data_for_gen(&app, raw).await,
+        Err(err) => Err(err),
     };
-    let params = build_reactions_list_params(fid, limit, last_uid);
-    let data =
-        match socket_json(&app, CMD_FEED_REACTIONS_LIST, SUBCMD_FEED_REACTIONS_LIST, params).await
-        {
-            Ok(d) => d,
-            Err(resp) => return resp,
-        };
+    let data = match result {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("[timeline] reactions fid={} ec={:?} msg={}", fid, err.code(), err.to_string().replace(['\r', '\n'], " "));
+            return mobile_error_response(err);
+        }
+    };
+    log_shape_once(&REACTIONS_SHAPE_LOGGED, "reactions", &data);
     Json(parse_reactions_list(&data)).into_response()
+}
+
+static REACTIONS_SHAPE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TYPO_CATALOG_SHAPE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REACTIONS_SETTINGS_SHAPE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ghi MỘT lần tên khoá (không ghi giá trị) để đối chiếu bộ phân tích với phản hồi thật.
+fn log_shape_once(flag: &std::sync::atomic::AtomicBool, what: &str, data: &Value) {
+    if flag.swap(true, std::sync::atomic::Ordering::Relaxed) { return; }
+    fn keys(v: &Value) -> String {
+        match v {
+            Value::Object(m) => m.iter().map(|(k, v)| match v {
+                Value::Array(a) => format!("{k}[{}]{{{}}}", a.len(), a.first().map(keys).unwrap_or_default()),
+                Value::Object(_) => format!("{k}{{{}}}", keys(v)),
+                _ => k.clone(),
+            }).collect::<Vec<_>>().join(","),
+            Value::Array(a) => format!("[{}]{{{}}}", a.len(), a.first().map(keys).unwrap_or_default()),
+            _ => String::new(),
+        }
+    }
+    eprintln!("[timeline] {what} shape: {}", keys(data));
 }
 
 pub(super) async fn react(
@@ -371,6 +511,11 @@ pub(super) async fn react(
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0) as i32;
+    let react_context = body
+        .get("react_context")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, 10) as i32;
 
     let (new_reaction_id, current_reaction_id) =
         if let Some(new_id) = body.get("new_reaction_id").and_then(Value::as_i64) {
@@ -388,13 +533,32 @@ pub(super) async fn react(
             return error(StatusCode::BAD_REQUEST, "thieu_new_reaction_id_hoac_like");
         };
 
-    let params = build_react_params(
-        fid,
-        new_reaction_id,
-        current_reaction_id,
-        FEED_SOURCE_TIMELINE,
-    );
-    if let Err(resp) = socket_json(&app, CMD_FEED_REACTION, SUBCMD_FEED_REACTION, params).await {
+    // co20.java:141-177 (unreact 190/3) vs co20.java:17-22 (react 189/5)
+    let (cmd, subcmd, params) = if new_reaction_id == 0 {
+        let prev = if current_reaction_id > 0 {
+            current_reaction_id
+        } else {
+            1
+        };
+        (
+            CMD_FEED_UNREACT,
+            SUBCMD_FEED_UNREACT,
+            build_unreact_params(fid, prev, FEED_SOURCE_TIMELINE),
+        )
+    } else {
+        (
+            CMD_FEED_REACTION,
+            SUBCMD_FEED_REACTION,
+            build_react_params_with_context(
+                fid,
+                new_reaction_id,
+                current_reaction_id,
+                FEED_SOURCE_TIMELINE,
+                react_context,
+            ),
+        )
+    };
+    if let Err(resp) = socket_json(&app, cmd, subcmd, params).await {
         return resp;
     }
     Json(json!({
@@ -402,8 +566,50 @@ pub(super) async fn react(
         "feed_id": fid,
         "new_reaction_id": new_reaction_id,
         "current_reaction_id": current_reaction_id,
+        "react_context": react_context,
     }))
     .into_response()
+}
+
+fn extract_id_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(n) => n
+            .as_i64()
+            .map(|v| v.to_string())
+            .or_else(|| n.as_u64().map(|v| v.to_string())),
+        _ => None,
+    }
+}
+
+fn resolve_user_pc_id(app: &App, raw: &str) -> Result<String, Response> {
+    let trimmed = raw.trim();
+    if crate::mobile::id_map::is_pc_id(trimmed) {
+        let wire = app
+            .zalo
+            .mobile
+            .id_map()
+            .wire_mobile_id(crate::mobile::id_map::IdKind::User, trimmed);
+        if !crate::mobile::id_map::is_pc_id(&wire) {
+            return Ok(wire);
+        }
+        let own_uid = app
+            .zalo
+            .local_ingress()
+            .map(|ing| ing.own_uid().to_owned())
+            .or_else(|| app.zalo.active_uid());
+        if own_uid.as_deref().map(str::trim) == Some(trimmed)
+            && let Some(sess) = app.zalo.mobile.session_snapshot()
+            && sess.uid > 0
+        {
+            return Ok(sess.uid.to_string());
+        }
+        return Err(super::error(StatusCode::CONFLICT, "chua_anh_xa_id_dien_thoai"));
+    }
+    Ok(trimmed.to_owned())
 }
 
 pub(super) async fn post_comment(
@@ -423,11 +629,13 @@ pub(super) async fn post_comment(
         Err(e) => return e,
     };
     let text = body.get("text").and_then(Value::as_str).unwrap_or("");
-    let reply_to_uid = body
-        .get("reply_to_uid")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
+    let reply_to_uid = match body.get("reply_to_uid").and_then(extract_id_text) {
+        Some(raw) => match resolve_user_pc_id(&app, &raw) {
+            Ok(resolved) => resolved.parse::<i64>().unwrap_or(0).max(0),
+            Err(resp) => return resp,
+        },
+        None => 0,
+    };
     let reply_to_cid = body
         .get("reply_to_cid")
         .and_then(Value::as_i64)
@@ -459,46 +667,785 @@ pub(super) async fn post_comment(
     .into_response()
 }
 
-pub(super) async fn create_post(State(app): State<Arc<App>>, request: Request) -> Response {
-    if let Err(resp) = require_mobile(&app, request.headers()) {
-        return resp;
+/// Danh sách cho UI/HA: mỗi mẫu đã gặp ⇒ id = mã typofeed (chuỗi), kèm typofeed_info nếu có.
+fn presets_from_templates(templates: &Value) -> Vec<Value> {
+    templates.as_array().map(|a| a.iter().filter_map(|t| {
+        let id = t["typofeed_id"].as_i64().filter(|v| *v > 0)?;
+        let mut p = json!({"id": id.to_string(), "typofeed_id": id, "ftype": t["ftype"],
+            "sample": t["sample"], "typofeed_info": t["typofeed_info"]});
+        // Phẳng hoá màu để UI xem trước (bg_color/text_color…) đọc trực tiếp như trước.
+        if let Some(info) = t["typofeed_info"].as_object() {
+            for (k, v) in info { p[k.as_str()] = v.clone(); }
+        }
+        Some(p)
+    }).collect()).unwrap_or_default()
+}
+fn resolve_preset(body: &mut Value, catalog: &[Value]) -> Result<(), String> {
+    let Some(id) = body.get("typo_preset") else { return Ok(()) };
+    let id = match id { Value::String(s) => s.trim().to_owned(), Value::Number(n) => n.to_string(), _ => return Err("typo_preset_khong_hop_le".into()) };
+    if body.get("typofeed").is_some() || body.get("typofeed_id").is_some() { return Err("typo_preset_typofeed_xung_dot".into()); }
+    let preset = catalog.iter().find(|p| p["id"].as_str() == Some(id.as_str())).ok_or("typo_preset_khong_tim_thay")?;
+    body["typofeed_id"] = preset["typofeed_id"].clone();
+    if !preset["typofeed_info"].is_null() { body["typofeed"] = preset["typofeed_info"].clone(); }
+    body.as_object_mut().unwrap().remove("typo_preset");
+    Ok(())
+}
+#[derive(Debug, PartialEq, Eq)]
+enum MultipartPayload {
+    Photo(Vec<u8>),
+    Album(Vec<Vec<u8>>),
+    Video { bytes: Vec<u8>, ext: String },
+}
+
+fn validate_photo_bytes(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
+    if bytes.len() > MAX_TIMELINE_PHOTO_BYTES {
+        return Err("anh_qua_lon");
     }
-    let body = match super::send::body(request).await {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let text = body.get("text").and_then(Value::as_str).unwrap_or("");
-    let privacy = PostPrivacy::from_json_or_default(body.get("privacy"));
-    let typofeed = match body.get("typofeed") {
-        Some(v) if !v.is_null() => match serde_json::from_value::<TypofeedInfo>(v.clone()) {
-            Ok(tf) => Some(tf),
-            Err(_) => return error(StatusCode::BAD_REQUEST, "typofeed_khong_hop_le"),
-        },
-        _ => None,
+    if !matches!(
+        crate::zalo::image_size::format(bytes),
+        Some("jpg" | "png" | "webp")
+    ) {
+        return Err("anh_khong_hop_le");
+    }
+    let (w, h) = crate::zalo::image_size::image_size(bytes);
+    if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 {
+        return Err("anh_khong_hop_le");
+    }
+    Ok((w, h))
+}
+
+fn validate_http_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("link_url_khong_hop_le");
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "link_url_khong_hop_le")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("link_url_khong_hop_le");
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("link_url_khong_hop_le");
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn feed_reactions_config(
+    app: &App,
+    session: &MobileSession,
+) -> (FeedReactionsConfig, &'static str) {
+    if let Some(raw_json) = session.feed_reactions_json.as_deref() {
+        if let Ok(v) = serde_json::from_str::<Value>(raw_json) {
+            if let Some(cfg) = parse_feed_reactions_config(&v) {
+                return (cfg, "session_settings");
+            }
+        }
+    }
+
+    let path = app
+        .zalo
+        .dir
+        .join(format!("timeline_feed_reactions_{}.json", session.uid));
+    let now = now_ms();
+    let cached: Option<Value> = tokio::fs::read(&path)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let cached_cfg = cached
+        .as_ref()
+        .and_then(|c| c.get("config").cloned())
+        .and_then(|v| serde_json::from_value::<FeedReactionsConfig>(v).ok())
+        .filter(|cfg| !cfg.items.is_empty());
+
+    if let (Some(c), Some(cfg)) = (&cached, &cached_cfg) {
+        let fetched = c.get("fetched_ms").and_then(Value::as_i64).unwrap_or(0);
+        if now.saturating_sub(fetched) < 21_600_000 {
+            return (cfg.clone(), "remote_settings_cache");
+        }
+    }
+
+    if let Ok(raw) = app.zalo.mobile.fetch_remote_settings(&["social"]).await {
+        log_shape_once(
+            &REACTIONS_SETTINGS_SHAPE_LOGGED,
+            "feed_reactions_settings",
+            &raw,
+        );
+        if let Some(cfg) = parse_feed_reactions_config(&raw) {
+            let record = json!({"fetched_ms": now, "config": &cfg});
+            if let Ok(bytes) = serde_json::to_vec(&record) {
+                if let Err(e) = crate::storage::write_private_atomic_async(&path, &bytes).await {
+                    eprintln!("cannot persist feed reactions config: {e}");
+                }
+            }
+            return (cfg, "remote_settings");
+        }
+    }
+
+    if let Some(cfg) = cached_cfg {
+        return (cfg, "remote_settings_stale");
+    }
+
+    (default_android_feed_reactions(), "android_default_ew9")
+}
+
+fn multipart_post(mut att: super::attachment::Attachment) -> Result<(Value, MultipartPayload), String> {
+    let mut body = json!({});
+    for (key, value) in att.fields {
+        let value = if matches!(
+            key.as_str(),
+            "tags"
+                | "location"
+                | "checkin"
+                | "typofeed"
+                | "typofeed_id"
+                | "sticker_id"
+                | "width"
+                | "height"
+                | "song"
+        ) {
+            serde_json::from_str(&value).map_err(|_| format!("{key}_khong_hop_le"))?
+        } else {
+            Value::String(value)
+        };
+        body[&key] = value;
+    }
+
+    if att.files.contains_key("video") && att.files.len() > 1 {
+        return Err("khong_ho_tro:video_va_anh_cung_bai".into());
+    }
+
+    let video_via_file_key = !att.files.contains_key("video")
+        && att.files.len() == 1
+        && body["type"] == "video"
+        && att
+            .files
+            .get("file")
+            .is_some_and(|p| crate::zalo::image_size::format(&p.data).is_none());
+
+    if att.files.contains_key("video") || video_via_file_key {
+        if att.files.len() != 1 {
+            return Err("khong_ho_tro:video_va_anh_cung_bai".into());
+        }
+        let part = att.files.into_iter().next().unwrap().1;
+        if body.get("type").is_none() {
+            body["type"] = json!("video");
+        }
+        if body["type"] != "video" {
+            return Err("video_can_type_video".into());
+        }
+        if part.data.is_empty() {
+            return Err("video_khong_hop_le".into());
+        }
+        if part.data.len() > MAX_TIMELINE_VIDEO_BYTES {
+            return Err("video_qua_lon".into());
+        }
+        if crate::zalo::image_size::format(&part.data).is_some() {
+            return Err("khong_ho_tro:video_va_anh_cung_bai".into());
+        }
+        if body.get("video_id").is_some() {
+            return Err("video_input_xung_dot".into());
+        }
+        let raw_ext = part
+            .filename
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let ext = match raw_ext.as_str() {
+            "mp4" | "mov" | "webm" => raw_ext,
+            _ => "mp4".to_owned(),
+        };
+        if body.get("width").is_none() || body["width"].is_null() {
+            body["width"] = json!(720);
+        }
+        if body.get("height").is_none() || body["height"].is_null() {
+            body["height"] = json!(1280);
+        }
+        return Ok((
+            body,
+            MultipartPayload::Video {
+                bytes: part.data,
+                ext,
+            },
+        ));
+    }
+
+    if att.files.is_empty() {
+        return Err("chua_ho_tro:photos".into());
+    }
+
+    let parts: Vec<Vec<u8>> = if att.files.len() == 1 && att.files.contains_key("file") {
+        vec![att.files.remove("file").unwrap().data]
+    } else {
+        let mut indexed: Vec<(usize, Vec<u8>)> = Vec::with_capacity(att.files.len());
+        for (key, part) in att.files {
+            let Some(idx) = key
+                .strip_prefix("file_")
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                return Err("chua_ho_tro:photos".into());
+            };
+            indexed.push((idx, part.data));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, data)| data).collect()
     };
 
-    let params = match build_create_text_post_params(
-        text,
-        privacy,
-        typofeed.as_ref(),
-        now_ms(),
-        DEFAULT_DEVICE_TYPE,
-    ) {
-        Ok(p) => p,
-        Err(err) => return mobile_error_response(err),
+    if body.get("video").is_some() || body["type"] == "video" {
+        return Err("khong_ho_tro:video_va_anh_cung_bai".into());
+    }
+
+    if parts.len() == 1 {
+        let bytes = parts.into_iter().next().unwrap();
+        if body.get("type").is_none() {
+            body["type"] = json!("photo");
+        }
+        if body["type"] != "photo" {
+            return Err("file_can_type_photo".into());
+        }
+        if ["data_base64", "photo_id", "width", "height", "photos", "video_id"]
+            .iter()
+            .any(|k| body.get(*k).is_some())
+        {
+            return Err("photo_input_xung_dot".into());
+        }
+        validate_photo_bytes(&bytes)?;
+        return Ok((body, MultipartPayload::Photo(bytes)));
+    }
+
+    if parts.len() > 20 {
+        return Err("album_qua_20_anh".into());
+    }
+    if body.get("type").is_none() {
+        body["type"] = json!("album");
+    }
+    if body["type"] != "album" {
+        return Err("chua_ho_tro:photos".into());
+    }
+    if ["data_base64", "photo_id", "width", "height", "photos", "video_id"]
+        .iter()
+        .any(|k| body.get(*k).is_some())
+    {
+        return Err("photo_input_xung_dot".into());
+    }
+    for bytes in &parts {
+        validate_photo_bytes(bytes)?;
+    }
+    Ok((body, MultipartPayload::Album(parts)))
+}
+
+/// Reject unknown settings before any upload/write: silently dropping one can change the audience.
+fn validate_post_request(body: &Value) -> Result<(&str, PostPrivacy, Option<TypofeedInfo>, PostExtras), String> {
+    let fields = body.as_object().ok_or("json_phai_la_object")?;
+    let video = fields.contains_key("video") || fields.contains_key("video_id") || body["type"] == "video";
+    let photo = ["data_base64", "photo_id", "photos", "image"]
+        .iter()
+        .any(|k| fields.contains_key(*k))
+        || matches!(body["type"].as_str(), Some("photo" | "album"));
+    if video && photo {
+        return Err("khong_ho_tro:video_va_anh_cung_bai".into());
+    }
+    for key in fields.keys() {
+        if !matches!(
+            key.as_str(),
+            "account"
+                | "type"
+                | "text"
+                | "caption"
+                | "privacy"
+                | "typofeed_id"
+                | "typofeed"
+                | "tags"
+                | "location"
+                | "checkin"
+                | "photo_id"
+                | "width"
+                | "height"
+                | "data_base64"
+                | "photos"
+                | "video_id"
+                | "sticker_id"
+                | "link_url"
+                | "song"
+        ) {
+            return Err(format!("chua_ho_tro:{key}"));
+        }
+    }
+    let kind = match body.get("type") {
+        None => "text",
+        Some(v) => v.as_str().ok_or("type_khong_hop_le")?,
     };
-    let data = match socket_json(&app, CMD_FEED_POST_TEXT, SUBCMD_FEED_POST_TEXT, params).await {
-        Ok(d) => d,
-        Err(resp) => return resp,
+    if !matches!(kind, "text" | "photo" | "album" | "video" | "sticker" | "link") {
+        return Err(format!("chua_ho_tro:{kind}"));
+    }
+    let privacy = match body.get("privacy") {
+        None | Some(Value::Null) => PostPrivacy::OnlyMe,
+        Some(Value::String(s)) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("only_me") || s.trim() == "1" => PostPrivacy::OnlyMe,
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("friends") || s.trim() == "0" => PostPrivacy::Friends,
+        Some(Value::Number(n)) if n.as_i64() == Some(1) => PostPrivacy::OnlyMe,
+        Some(Value::Number(n)) if n.as_i64() == Some(0) => PostPrivacy::Friends,
+        _ => return Err("chua_ho_tro:privacy".into()),
     };
-    let feed_id = parse_posted_feed_id(&data);
-    Json(json!({
-        "ok": true,
-        "feed_id": feed_id,
-        "privacy": privacy,
-        "data": data,
-    }))
-    .into_response()
+    for key in ["text", "caption"] {
+        if body.get(key).is_some_and(|v| !v.is_string()) { return Err(format!("{key}_khong_hop_le")); }
+    }
+    if body.get("text").is_some() && body.get("caption").is_some() {
+        return Err("text_caption_xung_dot".into());
+    }
+    let typofeed_id = match body.get("typofeed_id") {
+        None => 0,
+        Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n >= 0)
+            .ok_or("typofeed_id_khong_hop_le")?,
+    };
+    let tf = match body.get("typofeed").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let obj = v.as_object().ok_or("typofeed_khong_hop_le")?;
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "typo_type" | "text_color" | "bg_color" | "ratio" | "align" | "type_bg_render") {
+                    return Err(format!("chua_ho_tro:typofeed.{key}"));
+                }
+            }
+            Some(serde_json::from_value::<TypofeedInfo>(v.clone()).map_err(|_| "typofeed_khong_hop_le")?)
+        }
+        None => None,
+    };
+    if tf.as_ref().is_some_and(|tf| !tf.ratio.is_finite() || tf.ratio <= 0.0) { return Err("typofeed_ratio_khong_hop_le".into()); }
+    if tf.is_some() && typofeed_id == 0 { return Err("typofeed_thieu_id".into()); }
+    if let Some(obj) = body.get("location").and_then(Value::as_object) {
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "longitude" | "latitude" | "name") {
+                return Err(format!("chua_ho_tro:location.{key}"));
+            }
+        }
+    }
+    let sticker_id = match body.get("sticker_id") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n >= 0)
+            .ok_or("sticker_id_khong_hop_le")?,
+    };
+    let song = match body.get("song").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let obj = v.as_object().ok_or("song_khong_hop_le")?;
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "id" | "enable_lyric") {
+                    return Err(format!("chua_ho_tro:song.{key}"));
+                }
+            }
+            Some(serde_json::from_value::<PostSong>(v.clone()).map_err(|_| "song_khong_hop_le")?)
+        }
+        None => None,
+    };
+    let extras: PostExtras = serde_json::from_value(json!({
+        "typofeed_id": typofeed_id,
+        "tags": body.get("tags").cloned().unwrap_or(json!([])),
+        "location": body.get("location").cloned().unwrap_or(Value::Null),
+        "checkin": body.get("checkin").cloned().unwrap_or(json!(false)),
+        "sticker_id": sticker_id,
+        "song": song,
+    })).map_err(|_| "tags_location_checkin_khong_hop_le")?;
+    extras.validate().map_err(|e| e.to_string())?;
+
+    match kind {
+        "text" => {
+            for key in ["photo_id", "width", "height", "data_base64", "photos", "video_id", "link_url"] {
+                if body.get(key).is_some() {
+                    return Err(format!("chua_ho_tro:text.{key}"));
+                }
+            }
+            if extras.sticker_id > 0 {
+                return Err("chua_ho_tro:text.sticker_id".into());
+            }
+            if extras.song.is_some() {
+                return Err("chua_ho_tro:text.song".into());
+            }
+        }
+        "photo" => {
+            if extras.checkin {
+                return Err("chua_ho_tro:photo.checkin".into());
+            }
+            if extras.sticker_id > 0 {
+                return Err("chua_ho_tro:photo.sticker_id".into());
+            }
+            for key in ["photos", "video_id", "link_url"] {
+                if body.get(key).is_some() {
+                    return Err(format!("chua_ho_tro:photo.{key}"));
+                }
+            }
+        }
+        "album" => {
+            if extras.checkin {
+                return Err("chua_ho_tro:album.checkin".into());
+            }
+            if extras.sticker_id > 0 {
+                return Err("chua_ho_tro:album.sticker_id".into());
+            }
+            if tf.is_some() {
+                return Err("chua_ho_tro:album.typofeed".into());
+            }
+            for key in ["photo_id", "width", "height", "data_base64", "video_id", "link_url"] {
+                if body.get(key).is_some() {
+                    return Err(format!("chua_ho_tro:album.{key}"));
+                }
+            }
+        }
+        "video" => {
+            if extras.checkin {
+                return Err("chua_ho_tro:video.checkin".into());
+            }
+            if extras.sticker_id > 0 {
+                return Err("chua_ho_tro:video.sticker_id".into());
+            }
+            if extras.song.is_some() {
+                return Err("chua_ho_tro:video.song".into());
+            }
+            if tf.is_some() {
+                return Err("chua_ho_tro:video.typofeed".into());
+            }
+            for key in ["photo_id", "data_base64", "photos", "link_url"] {
+                if body.get(key).is_some() {
+                    return Err(format!("chua_ho_tro:video.{key}"));
+                }
+            }
+        }
+        "sticker" => {
+            if extras.checkin {
+                return Err("chua_ho_tro:sticker.checkin".into());
+            }
+            if extras.sticker_id <= 0 {
+                return Err("sticker_id_khong_hop_le".into());
+            }
+            if tf.is_some() || extras.typofeed_id > 0 {
+                return Err("chua_ho_tro:sticker.typofeed".into());
+            }
+            if extras.song.is_some() {
+                return Err("chua_ho_tro:sticker.song".into());
+            }
+            for key in ["photo_id", "width", "height", "data_base64", "photos", "video_id", "link_url"] {
+                if body.get(key).is_some() {
+                    return Err(format!("chua_ho_tro:sticker.{key}"));
+                }
+            }
+        }
+        "link" => {
+            if extras.checkin {
+                return Err("chua_ho_tro:link.checkin".into());
+            }
+            let raw_url = body
+                .get("link_url")
+                .and_then(Value::as_str)
+                .ok_or("link_url_khong_hop_le")?;
+            validate_http_url(raw_url)?;
+            if tf.is_some() || extras.typofeed_id > 0 {
+                return Err("chua_ho_tro:link.typofeed".into());
+            }
+            if extras.sticker_id > 0 {
+                return Err("chua_ho_tro:link.sticker_id".into());
+            }
+            if extras.song.is_some() {
+                return Err("chua_ho_tro:link.song".into());
+            }
+            for key in ["photo_id", "width", "height", "data_base64", "photos", "video_id"] {
+                if body.get(key).is_some() {
+                    return Err(format!("chua_ho_tro:link.{key}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok((kind, privacy, tf, extras))
+}
+
+fn options_catalog() -> Value {
+    json!({
+        "version": 1, "default_privacy": "only_me",
+        "types": ["text", "photo", "album", "video", "sticker", "link"], "privacy": ["only_me", "friends"],
+        "limits": {
+            "text_utf8_bytes": 10000,
+            "tags": 255,
+            "json_bytes": super::MAX_JSON,
+            "album_min_photos": 2,
+            "album_max_photos": 20,
+            "photos_per_post": 20,
+            "photo_bytes": MAX_TIMELINE_PHOTO_BYTES,
+            "video_bytes": MAX_TIMELINE_VIDEO_BYTES
+        },
+        "typofeed": {"fields": ["typo_type", "text_color", "bg_color", "ratio", "align", "type_bg_render"],
+            "colors": {"encoding": "signed_i32", "values": []},
+            "backgrounds": [], "fonts": [], "font_sizes": [], "alignments": [], "render_types": [],
+            "catalog_status": "observed", "templates": [], "source": "account_feed", "preview_images_available": false, "catalog_endpoint": null,
+            "reason": "Chỉ các mã đã gặp trong feed tài khoản; nguồn ZolaKit không cung cấp catalog/phông/ảnh nền."},
+        "supported_settings": {
+            "text": ["privacy", "typofeed_id", "typofeed", "tags", "location", "checkin"],
+            "photo": ["privacy", "typofeed_id", "typofeed", "tags", "location", "song"],
+            "album": ["privacy", "typofeed_id", "tags", "location", "song"],
+            "video": ["privacy", "typofeed_id", "tags", "location", "width", "height"],
+            "sticker": ["privacy", "sticker_id", "tags", "location"],
+            "link": ["privacy", "link_url", "tags", "location"]
+        },
+        "unsupported": ["story", "public", "custom", "exclude", "privacy_ids", "schedule_at", "expires_in", "comments_enabled",
+            "font", "font_size", "gradient", "background_url", "add_mutual_timeline"],
+        "unsupported_error_prefix": "chua_ho_tro:",
+        "photo_input": ["photo_id+width+height", "data_base64 (within JSON limit)", "multipart /api/timeline/post", "multipart /api/timeline/post_photo"]
+    })
+}
+
+pub(super) async fn post_options(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
+    let mut options = options_catalog();
+    if let Some(session) = app.zalo.mobile.session_with_gen().map(|(_, s)| s) {
+        let templates = observed_templates(&app, session.uid, &[]).await;
+        options["typo_presets"] = json!(presets_from_templates(&templates));
+        options["typofeed"]["templates"] = templates;
+        options["typo_catalog"] = typo_catalog(&app, session.uid).await;
+        let (reactions_cfg, reactions_source) = feed_reactions_config(&app, &session).await;
+        options["reactions"] = json!(reactions_cfg.items);
+        options["reactions_enabled"] = json!(reactions_cfg.enabled);
+        options["reactions_source"] = json!(reactions_source);
+    }
+    Json(options).into_response()
+}
+
+pub(super) async fn create_post(State(app): State<Arc<App>>, request: Request) -> Response {
+    let (session_gen, session) = match require_mobile_with_gen(&app, request.headers()) {
+        Ok(s) => s, Err(resp) => return resp,
+    };
+    let multipart = request.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("multipart/form-data"));
+    let (mut body, media) = if multipart {
+        let att = match super::attachment::read_limited(request, MAX_TIMELINE_VIDEO_BYTES + super::MAX_JSON + 8192).await { Ok(a) => a, Err(e) => return e };
+        match multipart_post(att) { Ok((b, m)) => (b, Some(m)), Err(e) => return error(StatusCode::BAD_REQUEST, &e) }
+    } else {
+        (match super::send::body(request).await { Ok(v) => v, Err(e) => return e }, None)
+    };
+    let expected_account = app.zalo.mobile.routing_uid();
+    if multipart && body.get("account").is_some_and(|v| v.as_str() != expected_account.as_deref()) {
+        return error(StatusCode::BAD_REQUEST, "account_xung_dot");
+    }
+    if body.get("typo_preset").is_some() {
+        let catalog = presets_from_templates(&observed_templates(&app, session.uid, &[]).await);
+        if let Err(e) = resolve_preset(&mut body, &catalog) { return error(StatusCode::BAD_REQUEST, &e); }
+    }
+    if let Some(tags) = body.get_mut("tags").and_then(Value::as_array_mut) {
+        for tag in tags.iter_mut() {
+            let Some(raw) = extract_id_text(tag) else {
+                continue;
+            };
+            if crate::mobile::id_map::is_pc_id(&raw) {
+                let wire = match resolve_user_pc_id(&app, &raw) {
+                    Ok(c) => c,
+                    Err(resp) => return resp,
+                };
+                let uid_i32 = match wire.parse::<u32>().ok().filter(|&v| v > 0) {
+                    Some(id) => id as i32,
+                    None => return super::error(StatusCode::BAD_REQUEST, "tags_khong_hop_le"),
+                };
+                *tag = json!(uid_i32);
+            }
+        }
+    }
+    let (kind, privacy, typofeed, extras) = match validate_post_request(&body) {
+        Ok(v) => v, Err(e) => return error(StatusCode::BAD_REQUEST, &e),
+    };
+    let text = body.get("text").or_else(|| body.get("caption")).and_then(Value::as_str).unwrap_or("");
+    let (cmd, subcmd, params) = match kind {
+        "photo" => {
+            let file_bytes = match media {
+                Some(MultipartPayload::Photo(bytes)) => Some(bytes),
+                Some(_) => return error(StatusCode::BAD_REQUEST, "photo_input_xung_dot"),
+                None => None,
+            };
+            let (id, width, height) = if file_bytes.is_some() || body.get("data_base64").is_some() {
+                if ["photo_id", "width", "height"].iter().any(|key| body.get(*key).is_some()) {
+                    return error(StatusCode::BAD_REQUEST, "photo_input_xung_dot");
+                }
+                let bytes = match file_bytes.or_else(|| body.get("data_base64").and_then(Value::as_str).and_then(|s| STANDARD.decode(s).ok())) {
+                    Some(v) if !v.is_empty() => v,
+                    _ => return error(StatusCode::BAD_REQUEST, "data_base64_khong_hop_le"),
+                };
+                let (w, h) = match validate_photo_bytes(&bytes) {
+                    Ok(dims) => dims,
+                    Err(e) => return error(StatusCode::BAD_REQUEST, e),
+                };
+                // Validate caption/options before creating an uploaded resource.
+                if let Err(e) = build_create_photo_post_with_extras(1, text, privacy, w as i32, h as i32, now_ms(), DEFAULT_DEVICE_TYPE, &extras) {
+                    return mobile_error_response(e);
+                }
+                let client = match app.zalo.mobile.http_client() { Ok(c) => c, Err(e) => return mobile_error_response(e) };
+                let session = app.zalo.mobile.ensure_service_map_ready(session_gen, session).await;
+                let id = match upload_timeline_photo(&client, &session, &bytes, w, h, None).await {
+                    Ok(id) => id,
+                    Err(MobileError::SessionExpired { code, message }) => {
+                        app.zalo.mobile.mark_session_expired_for_gen(session_gen, code, &message).await;
+                        return mobile_error_response(MobileError::SessionExpired { code, message });
+                    }
+                    Err(e) => return mobile_error_response(e),
+                };
+                (id, w as i32, h as i32)
+            } else {
+                let id = body.get("photo_id").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                let dimension = |key: &str| body.get(key).and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
+                match (id.filter(|n| *n > 0), dimension("width"), dimension("height")) {
+                    (Some(id), Some(w), Some(h)) => (id, w, h),
+                    _ => return error(StatusCode::BAD_REQUEST, "photo_id_width_height_khong_hop_le"),
+                }
+            };
+            (
+                CMD_FEED_POST_PHOTO,
+                SUBCMD_FEED_POST_PHOTO,
+                build_create_photo_post_with_extras(id, text, privacy, width, height, now_ms(), DEFAULT_DEVICE_TYPE, &extras),
+            )
+        }
+        "album" => {
+            let photos: Vec<(i64, i32, i32)> = match media {
+                Some(MultipartPayload::Album(list)) => {
+                    if body.get("photos").is_some() {
+                        return error(StatusCode::BAD_REQUEST, "photo_input_xung_dot");
+                    }
+                    let mut measured = Vec::with_capacity(list.len());
+                    for bytes in list {
+                        let (w, h) = match validate_photo_bytes(&bytes) {
+                            Ok(dims) => dims,
+                            Err(e) => return error(StatusCode::BAD_REQUEST, e),
+                        };
+                        measured.push((bytes, w, h));
+                    }
+                    // Pre-validate caption/extras before uploading any photo.
+                    if let Err(e) = build_create_album_post_params(&[(1, 10, 10), (2, 10, 10)], text, privacy, now_ms(), DEFAULT_DEVICE_TYPE, &extras) {
+                        return mobile_error_response(e);
+                    }
+                    let client = match app.zalo.mobile.http_client() { Ok(c) => c, Err(e) => return mobile_error_response(e) };
+                    let session = app.zalo.mobile.ensure_service_map_ready(session_gen, session).await;
+                    let mut uploaded = Vec::with_capacity(measured.len());
+                    for (bytes, w, h) in measured {
+                        let pid = match upload_timeline_photo(&client, &session, &bytes, w, h, None).await {
+                            Ok(id) => id,
+                            Err(MobileError::SessionExpired { code, message }) => {
+                                app.zalo.mobile.mark_session_expired_for_gen(session_gen, code, &message).await;
+                                return mobile_error_response(MobileError::SessionExpired { code, message });
+                            }
+                            Err(e) => return mobile_error_response(e),
+                        };
+                        uploaded.push((pid, w as i32, h as i32));
+                    }
+                    uploaded
+                }
+                Some(_) => return error(StatusCode::BAD_REQUEST, "photo_input_xung_dot"),
+                None => {
+                    let Some(arr) = body.get("photos").and_then(Value::as_array) else {
+                        return error(StatusCode::BAD_REQUEST, "photos_khong_hop_le");
+                    };
+                    if arr.len() < 2 {
+                        return error(StatusCode::BAD_REQUEST, "photos_khong_hop_le");
+                    }
+                    if arr.len() > 20 {
+                        return error(StatusCode::BAD_REQUEST, "album_qua_20_anh");
+                    }
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let pid = item.get("photo_id").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).filter(|n| *n > 0);
+                        let w = item.get("width").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
+                        let h = item.get("height").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
+                        match (pid, w, h) {
+                            (Some(id), Some(w), Some(h)) => parsed.push((id, w, h)),
+                            _ => return error(StatusCode::BAD_REQUEST, "photos_khong_hop_le"),
+                        }
+                    }
+                    parsed
+                }
+            };
+            (
+                CMD_FEED_POST_ALBUM,
+                SUBCMD_FEED_POST_ALBUM,
+                build_create_album_post_params(&photos, text, privacy, now_ms(), DEFAULT_DEVICE_TYPE, &extras),
+            )
+        }
+        "video" => {
+            let (video_id, width, height) = match media {
+                Some(MultipartPayload::Video { bytes, ext }) => {
+                    if body.get("video_id").is_some() {
+                        return error(StatusCode::BAD_REQUEST, "video_input_xung_dot");
+                    }
+                    let dim_or = |key: &str, default_val: i32| -> Result<i32, Response> {
+                        match body.get(key) {
+                            None | Some(Value::Null) => Ok(default_val),
+                            Some(v) => v
+                                .as_i64()
+                                .and_then(|n| i32::try_from(n).ok())
+                                .filter(|n| *n > 0)
+                                .ok_or_else(|| error(StatusCode::BAD_REQUEST, "kich_thuoc_video_khong_hop_le")),
+                        }
+                    };
+                    let w = match dim_or("width", 720) { Ok(v) => v, Err(r) => return r };
+                    let h = match dim_or("height", 1280) { Ok(v) => v, Err(r) => return r };
+                    if let Err(e) = build_create_video_post_params("1", text, privacy, w, h, now_ms(), &extras) {
+                        return mobile_error_response(e);
+                    }
+                    let client = match app.zalo.mobile.http_client() { Ok(c) => c, Err(e) => return mobile_error_response(e) };
+                    let session = app.zalo.mobile.ensure_service_map_ready(session_gen, session).await;
+                    let vid = match upload_timeline_video(&client, &session, &bytes, &ext, w as u32, h as u32, None).await {
+                        Ok(id) => id,
+                        Err(MobileError::SessionExpired { code, message }) => {
+                            app.zalo.mobile.mark_session_expired_for_gen(session_gen, code, &message).await;
+                            return mobile_error_response(MobileError::SessionExpired { code, message });
+                        }
+                        Err(e) => return mobile_error_response(e),
+                    };
+                    (vid, w, h)
+                }
+                Some(_) => return error(StatusCode::BAD_REQUEST, "video_input_xung_dot"),
+                None => {
+                    let vid = body.get("video_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let w = body.get("width").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
+                    let h = body.get("height").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
+                    match (vid, w, h) {
+                        (Some(v), Some(w), Some(h)) => (v.to_owned(), w, h),
+                        _ => return error(StatusCode::BAD_REQUEST, "video_id_width_height_khong_hop_le"),
+                    }
+                }
+            };
+            (
+                CMD_FEED_POST_VIDEO,
+                SUBCMD_FEED_POST_VIDEO,
+                build_create_video_post_params(&video_id, text, privacy, width, height, now_ms(), &extras),
+            )
+        }
+        "sticker" => (
+            CMD_FEED_POST_TEXT,
+            SUBCMD_FEED_POST_TEXT,
+            build_create_text_post_with_extras(text, privacy, None, now_ms(), DEFAULT_DEVICE_TYPE, &extras),
+        ),
+        "link" => {
+            let link_url = body.get("link_url").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let link_text = if text.trim().is_empty() {
+                link_url.to_owned()
+            } else if text.contains(link_url) {
+                text.to_owned()
+            } else {
+                format!("{}\n{}", text.trim(), link_url)
+            };
+            // Android FeedLinkAsyncOperation in dj8.invokeSuspend was skipped by JADX,
+            // so Ralo sends verified 1233/4 text+URL without guessing an unverified packet.
+            (
+                CMD_FEED_POST_TEXT,
+                SUBCMD_FEED_POST_TEXT,
+                build_create_text_post_with_extras(&link_text, privacy, None, now_ms(), DEFAULT_DEVICE_TYPE, &extras),
+            )
+        }
+        _ => (
+            CMD_FEED_POST_TEXT,
+            SUBCMD_FEED_POST_TEXT,
+            build_create_text_post_with_extras(text, privacy, typofeed.as_ref(), now_ms(), DEFAULT_DEVICE_TYPE, &extras),
+        ),
+    };
+    let params = match params { Ok(p) => p, Err(e) => return mobile_error_response(e) };
+    let data = match socket_json(&app, cmd, subcmd, params).await { Ok(d) => d, Err(resp) => return resp };
+    Json(json!({"ok": true, "feed_id": parse_posted_feed_id(&data), "privacy": privacy, "data": data})).into_response()
 }
 
 pub(super) async fn create_photo_post(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -518,7 +1465,30 @@ pub(super) async fn create_photo_post(State(app): State<Arc<App>>, request: Requ
         .get("caption")
         .map(String::as_str)
         .unwrap_or("");
-    let privacy = PostPrivacy::from_str_or_default(att.fields.get("privacy").map(String::as_str));
+    for key in att.fields.keys() {
+        if !matches!(key.as_str(), "caption" | "privacy" | "account" | "typofeed_id" | "typofeed") {
+            return error(StatusCode::BAD_REQUEST, &format!("chua_ho_tro:{key}"));
+        }
+    }
+    if att.files.len() != 1 {
+        return error(StatusCode::BAD_REQUEST, "chua_ho_tro:photos");
+    }
+    let id = match att.fields.get("typofeed_id") {
+        None => 0,
+        Some(v) => match v.parse::<i32>() { Ok(n) if n >= 0 => n, _ => return error(StatusCode::BAD_REQUEST, "typofeed_id_khong_hop_le") },
+    };
+    let tf: Value = match att.fields.get("typofeed") {
+        None => Value::Null,
+        Some(v) => match serde_json::from_str(v) { Ok(v) => v, Err(_) => return error(StatusCode::BAD_REQUEST, "typofeed_khong_hop_le") },
+    };
+    let privacy_body = json!({"type":"photo", "privacy": att.fields.get("privacy"), "typofeed_id":id, "typofeed":tf});
+    let (privacy, extras) = match validate_post_request(&privacy_body) {
+        Ok((_, privacy, _, extras)) => (privacy, extras),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e),
+    };
+    if caption.len() > crate::mobile::timeline::MAX_POST_UTF8_BYTES {
+        return error(StatusCode::BAD_REQUEST, "caption_qua_dai");
+    }
 
     let (measured_w, measured_h) = crate::zalo::image_size::image_size(&part.data);
     let width = if measured_w > 0 { measured_w } else { 720 };
@@ -528,6 +1498,11 @@ pub(super) async fn create_photo_post(State(app): State<Arc<App>>, request: Requ
         Ok(c) => c,
         Err(err) => return mobile_error_response(err),
     };
+    let session = app
+        .zalo
+        .mobile
+        .ensure_service_map_ready(session_gen, session)
+        .await;
     let photo_id = match upload_timeline_photo(&client, &session, &part.data, width, height, None).await {
         Ok(id) => id,
         Err(MobileError::SessionExpired { code, message }) => {
@@ -540,7 +1515,7 @@ pub(super) async fn create_photo_post(State(app): State<Arc<App>>, request: Requ
         Err(err) => return mobile_error_response(err),
     };
 
-    let params = match build_create_photo_post_params(
+    let params = match build_create_photo_post_with_extras(
         photo_id,
         caption,
         privacy,
@@ -548,6 +1523,7 @@ pub(super) async fn create_photo_post(State(app): State<Arc<App>>, request: Requ
         height as i32,
         now_ms(),
         DEFAULT_DEVICE_TYPE,
+        &extras,
     ) {
         Ok(p) => p,
         Err(err) => return mobile_error_response(err),
@@ -599,7 +1575,250 @@ pub(super) async fn notifications(State(app): State<Arc<App>>, headers: HeaderMa
     Json(app.zalo.mobile.notifications_snapshot()).into_response()
 }
 
-pub(super) fn validate_zalo_image_url(raw: &str) -> Result<reqwest::Url, ()> {
+pub(super) async fn link_preview(State(app): State<Arc<App>>, request: Request) -> Response {
+    if let Err(resp) = require_mobile(&app, request.headers()) {
+        return resp;
+    }
+    let body = match super::send::body(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let raw_url = body.get("url").and_then(Value::as_str).unwrap_or("");
+    let url = match validate_http_url(raw_url) {
+        Ok(u) => u,
+        Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
+    };
+    let params = match build_link_preview_params(&url) {
+        Ok(p) => p,
+        Err(e) => return mobile_error_response(e),
+    };
+    let data = match socket_json(&app, CMD_LINK_PREVIEW, SUBCMD_LINK_PREVIEW, params).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    Json(parse_link_preview(&data)).into_response()
+}
+
+pub(super) async fn sticker_packs(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let session = match require_mobile(&app, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let path = app
+        .zalo
+        .dir
+        .join(format!("timeline_sticker_packs_{}.json", session.uid));
+    let now = now_ms();
+    let cached: Option<Value> = tokio::fs::read(&path)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(c) = &cached {
+        let fetched = c.get("fetched_ms").and_then(Value::as_i64).unwrap_or(0);
+        if now.saturating_sub(fetched) < 1_800_000 {
+            if let Some(packs) = c.get("packs").filter(|v| v.is_array()).cloned() {
+                return Json(json!({"packs": packs})).into_response();
+            }
+        }
+    }
+    let params = build_sticker_cates_params();
+    let data = match socket_json(&app, CMD_STICKER_CATES, SUBCMD_STICKER_CATES, params).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let packs = parse_sticker_cates(&data);
+    let record = json!({"fetched_ms": now, "packs": &packs});
+    if let Ok(bytes) = serde_json::to_vec(&record) {
+        if let Err(e) = crate::storage::write_private_atomic_async(&path, &bytes).await {
+            eprintln!("cannot persist sticker packs: {e}");
+        }
+    }
+    Json(json!({"packs": packs})).into_response()
+}
+
+pub(super) async fn sticker_pack_items(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(cate_id_str): Path<String>,
+) -> Response {
+    if let Err(resp) = require_mobile(&app, &headers) {
+        return resp;
+    }
+    let cate_id = match cate_id_str.trim().parse::<i32>() {
+        Ok(id) if id > 0 => id,
+        _ => return error(StatusCode::BAD_REQUEST, "ma_bo_sticker_khong_hop_le"),
+    };
+    let params = match build_sticker_items_params(cate_id, 9, -1) {
+        Ok(p) => p,
+        Err(e) => return mobile_error_response(e),
+    };
+    let data = match socket_json(&app, CMD_STICKER_ITEMS, SUBCMD_STICKER_ITEMS, params).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    Json(json!({
+        "cate_id": cate_id,
+        "stickers": parse_sticker_items(&data, cate_id),
+    }))
+    .into_response()
+}
+
+pub(super) async fn music_catalog(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(resp) = require_mobile(&app, &headers) {
+        return resp;
+    }
+    let cate_id = query_i32(&uri, "cate_id").clamp(0, i16::MAX as i32) as i16;
+    let page = query_i32(&uri, "page").clamp(0, i16::MAX as i32) as i16;
+    let page_size = {
+        let raw = query_i32(&uri, "page_size");
+        if raw <= 0 {
+            20_i16
+        } else {
+            raw.clamp(1, 50) as i16
+        }
+    };
+    let params = build_music_catalog_params(cate_id, page_size, page, 0);
+    let data = match socket_json(&app, CMD_MUSIC_CATALOG, SUBCMD_MUSIC_CATALOG, params).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let has_more = data
+        .get("hasMore")
+        .is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true));
+    Json(json!({
+        "songs": parse_music_songs(&data),
+        "categories": data.get("categories").cloned().unwrap_or_else(|| json!([])),
+        "has_more": has_more,
+    }))
+    .into_response()
+}
+
+pub(super) async fn music_search(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(resp) = require_mobile(&app, &headers) {
+        return resp;
+    }
+    let raw_q = query_value(&uri, "q").unwrap_or_default();
+    let q = raw_q.trim();
+    if q.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "thieu_tu_khoa_nhac");
+    }
+    let count = {
+        let raw = query_i32(&uri, "count");
+        if raw <= 0 {
+            20_i16
+        } else {
+            raw.clamp(1, 50) as i16
+        }
+    };
+    let params = match build_music_search_params(q, count, 84) {
+        Ok(p) => p,
+        Err(e) => return mobile_error_response(e),
+    };
+    let data = match socket_json(&app, CMD_MUSIC_SEARCH, SUBCMD_MUSIC_SEARCH, params).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    Json(json!({
+        "songs": parse_music_songs(&data),
+    }))
+    .into_response()
+}
+
+pub(super) async fn music_info(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(song_id): Path<String>,
+) -> Response {
+    if let Err(resp) = require_mobile(&app, &headers) {
+        return resp;
+    }
+    let params = match build_music_info_params(&song_id) {
+        Ok(p) => p,
+        Err(e) => return mobile_error_response(e),
+    };
+    let data = match socket_json(&app, CMD_MUSIC_INFO, SUBCMD_MUSIC_INFO, params).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let song = parse_music_songs(&data).into_iter().next();
+    Json(json!({
+        "song": song,
+        "data": data,
+    }))
+    .into_response()
+}
+
+pub(super) async fn friends(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let session = match require_mobile(&app, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let path = app
+        .zalo
+        .dir
+        .join(format!("timeline_friends_{}.json", session.uid));
+    let now = now_ms();
+    let cached: Option<Value> = tokio::fs::read(&path)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let cached_friends = cached
+        .as_ref()
+        .and_then(|c| c.get("friends"))
+        .filter(|v| v.is_array())
+        .cloned();
+    if let (Some(c), Some(list)) = (&cached, &cached_friends) {
+        let fetched = c.get("fetched_ms").and_then(Value::as_i64).unwrap_or(0);
+        if now.saturating_sub(fetched) < 1_800_000 {
+            return Json(json!({
+                "source": "cache",
+                "friends": list,
+            }))
+            .into_response();
+        }
+    }
+    match app.zalo.mobile.fetch_mobile_friends().await {
+        Ok(list) => {
+            let record = json!({"fetched_ms": now, "friends": &list});
+            if let Ok(bytes) = serde_json::to_vec(&record) {
+                if let Err(e) = crate::storage::write_private_atomic_async(&path, &bytes).await {
+                    eprintln!("cannot persist timeline friends: {e}");
+                }
+            }
+            Json(json!({
+                "source": "loginfriend",
+                "friends": list,
+            }))
+            .into_response()
+        }
+        Err(e @ MobileError::SessionExpired { .. }) => mobile_error_response(e),
+        Err(_) => {
+            if let Some(list) = cached_friends {
+                Json(json!({
+                    "source": "cache_stale",
+                    "friends": list,
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "source": "feed_fallback",
+                    "friends": [],
+                }))
+                .into_response()
+            }
+        }
+    }
+}
+
+fn validate_zalo_media_url(raw: &str, allowed_suffixes: &[&str]) -> Result<reqwest::Url, ()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(());
@@ -619,13 +1838,21 @@ pub(super) fn validate_zalo_image_url(raw: &str) -> Result<reqwest::Url, ()> {
     if bare.parse::<IpAddr>().is_ok() {
         return Err(());
     }
-    let allowed = ALLOWED_IMAGE_SUFFIXES
+    let allowed = allowed_suffixes
         .iter()
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")));
     if !allowed {
         return Err(());
     }
     Ok(url)
+}
+
+pub(super) fn validate_zalo_image_url(raw: &str) -> Result<reqwest::Url, ()> {
+    validate_zalo_media_url(raw, ALLOWED_IMAGE_SUFFIXES)
+}
+
+pub(super) fn validate_zalo_video_url(raw: &str) -> Result<reqwest::Url, ()> {
+    validate_zalo_media_url(raw, ALLOWED_VIDEO_SUFFIXES)
 }
 
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -1285,6 +2512,280 @@ pub(super) async fn image(
     (StatusCode::OK, out_headers, Bytes::from(data)).into_response()
 }
 
+fn normalize_video_content_type(raw_ct: &str) -> Option<HeaderValue> {
+    let ct = raw_ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ct.is_empty() || ct == "application/octet-stream" || ct == "binary/octet-stream" {
+        return Some(HeaderValue::from_static("video/mp4"));
+    }
+    if ct.starts_with("video/")
+        || ct == "application/vnd.apple.mpegurl"
+        || ct == "application/x-mpegurl"
+    {
+        return HeaderValue::from_str(&ct).ok();
+    }
+    None
+}
+
+async fn stream_video_from_url(
+    client: &reqwest::Client,
+    initial_url: reqwest::Url,
+    is_head: bool,
+    range_header: Option<HeaderValue>,
+    if_range_header: Option<HeaderValue>,
+    allow_test_http: bool,
+) -> Response {
+    let mut current_url = initial_url.clone();
+    let mut resp_opt: Option<reqwest::Response> = None;
+
+    for hop in 0..=3_u8 {
+        let mut req = if is_head {
+            client.head(current_url.clone())
+        } else {
+            client.get(current_url.clone())
+        }
+        .header(header::USER_AGENT, UA_UX_HTTP)
+        .header(header::ACCEPT, "*/*");
+
+        if let Some(ref val) = range_header {
+            req = req.header(header::RANGE, val.clone());
+        }
+        if let Some(ref val) = if_range_header {
+            req = req.header(header::IF_RANGE, val.clone());
+        }
+
+        let resp = match tokio::time::timeout(Duration::from_secs(15), req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if e.is_timeout() {
+                    return error(StatusCode::GATEWAY_TIMEOUT, "het_gio_tai_video");
+                }
+                return error(StatusCode::BAD_GATEWAY, "khong_tai_duoc_video");
+            }
+            Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "het_gio_tai_video"),
+        };
+
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop == 3_u8 {
+                return error(StatusCode::FORBIDDEN, "chuyen_huong_bi_chan");
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return error(StatusCode::FORBIDDEN, "chuyen_huong_bi_chan");
+            };
+            let Ok(next) = current_url.join(loc) else {
+                return error(StatusCode::FORBIDDEN, "chuyen_huong_bi_chan");
+            };
+            if allow_test_http {
+                let same_or_loopback = matches!(next.scheme(), "http" | "https")
+                    && next.host_str().is_some_and(|h| {
+                        let bare = h.trim_matches(['[', ']']);
+                        initial_url.host_str() == Some(h)
+                            || bare == "127.0.0.1"
+                            || bare == "localhost"
+                            || bare == "::1"
+                    });
+                if !same_or_loopback {
+                    return error(StatusCode::FORBIDDEN, "chuyen_huong_bi_chan");
+                }
+            } else if validate_zalo_video_url(next.as_str()).is_err() {
+                return error(StatusCode::FORBIDDEN, "chuyen_huong_bi_chan");
+            }
+            current_url = next;
+            continue;
+        }
+
+        resp_opt = Some(resp);
+        break;
+    }
+
+    let Some(resp) = resp_opt else {
+        return error(StatusCode::FORBIDDEN, "chuyen_huong_bi_chan");
+    };
+
+    let status = resp.status();
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        let mut out_headers = HeaderMap::new();
+        if let Some(cr) = resp.headers().get(header::CONTENT_RANGE) {
+            out_headers.insert(header::CONTENT_RANGE, cr.clone());
+        }
+        out_headers.insert(
+            header::ACCEPT_RANGES,
+            resp.headers()
+                .get(header::ACCEPT_RANGES)
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("bytes")),
+        );
+        out_headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        out_headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        return (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            out_headers,
+            axum::body::Body::empty(),
+        )
+            .into_response();
+    }
+
+    if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
+        return error(StatusCode::BAD_GATEWAY, "zalo_tra_loi_video");
+    }
+
+    let raw_ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some(content_type) = normalize_video_content_type(raw_ct) else {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "khong_phai_video");
+    };
+
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(header::CONTENT_TYPE, content_type);
+    out_headers.insert(
+        header::ACCEPT_RANGES,
+        resp.headers()
+            .get(header::ACCEPT_RANGES)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("bytes")),
+    );
+    for name in [
+        header::CONTENT_RANGE,
+        header::CONTENT_LENGTH,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        if let Some(val) = resp.headers().get(&name).cloned() {
+            out_headers.insert(name, val);
+        }
+    }
+    out_headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
+    out_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    out_headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    out_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+
+    if is_head {
+        return (status, out_headers, axum::body::Body::empty()).into_response();
+    }
+
+    let stream = futures_util::stream::unfold(Some(resp), |state| async move {
+        let mut r = state?;
+        match tokio::time::timeout(Duration::from_secs(25), r.chunk()).await {
+            Ok(Ok(Some(chunk))) => Some((Ok::<Bytes, std::io::Error>(chunk), Some(r))),
+            Ok(Ok(None)) => None,
+            Ok(Err(err)) => Some((Err(std::io::Error::other(err)), None)),
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "video_chunk_timeout",
+                )),
+                None,
+            )),
+        }
+    });
+    (status, out_headers, axum::body::Body::from_stream(stream)).into_response()
+}
+
+pub(super) async fn video(
+    State(app): State<Arc<App>>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !authenticated(&app, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let raw_url = query_value(&uri, "url").unwrap_or_default();
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "thieu_url");
+    }
+    let url = match validate_zalo_video_url(trimmed) {
+        Ok(u) => u,
+        Err(()) => return error(StatusCode::FORBIDDEN, "dia_chi_khong_thuoc_ten_mien_zalo"),
+    };
+    if app.zalo.mobile.session_snapshot().is_none() {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_mobile");
+    }
+
+    let client = match app.zalo.mobile.streaming_http_client() {
+        Ok(c) => c,
+        Err(err) => return mobile_error_response(err),
+    };
+
+    stream_video_from_url(
+        &client,
+        url,
+        method == axum::http::Method::HEAD,
+        headers.get(header::RANGE).cloned(),
+        headers.get(header::IF_RANGE).cloned(),
+        false,
+    )
+    .await
+}
+
+pub(super) async fn typo_font(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path((id_str, ver_str)): Path<(String, String)>,
+) -> Response {
+    if let Err(resp) = require_mobile(&app, &headers) {
+        return resp;
+    }
+    let Some(id) = id_str.trim().parse::<i64>().ok().filter(|v| *v > 0) else {
+        return error(StatusCode::BAD_REQUEST, "ma_mau_nen_khong_hop_le");
+    };
+    let Some(version) = ver_str.trim().parse::<i64>().ok().filter(|v| *v >= 0) else {
+        return error(StatusCode::BAD_REQUEST, "ma_mau_nen_khong_hop_le");
+    };
+    let Some((mime, bytes)) = super::typo_pack::read_cached_font(&app.zalo.dir, id, version).await
+    else {
+        return error(StatusCode::NOT_FOUND, "khong_tim_thay_phong_chu");
+    };
+
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    out_headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    out_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    out_headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    out_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400, immutable"),
+    );
+    (StatusCode::OK, out_headers, Bytes::from(bytes)).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1295,6 +2796,164 @@ mod tests {
         crypto::{aes_cbc_encrypt, encrypt_zcid_params, gzip_compress},
         session::MobileDeviceIdentity,
     };
+
+    #[test]
+    fn presets_from_observed_templates_resolve_to_typofeed_id() {
+        let tf = json!({"typo_type":12,"text_color":-1,"bg_color":-132877,"align":1,"ratio":0.85,"type_bg_render":0});
+        let templates = json!([{"typofeed_id":15714,"typofeed_info":tf,"sample":"Chữ mẫu","ftype":1},
+                               {"typofeed_id":204737,"typofeed_info":null,"sample":"Chữ mẫu","ftype":7},
+                               {"typofeed_id":0,"typofeed_info":null,"sample":"x","ftype":1}]);
+        let presets = presets_from_templates(&templates);
+        assert_eq!(presets.len(), 2);
+        let mut body = json!({"text":"hello","typo_preset":"15714"});
+        resolve_preset(&mut body, &presets).unwrap();
+        assert_eq!(body["typofeed_id"], 15714);
+        assert_eq!(body["typofeed"], tf);
+        assert!(validate_post_request(&body).is_ok());
+        let mut body2 = json!({"text":"hi","typo_preset":204737});
+        resolve_preset(&mut body2, &presets).unwrap();
+        assert_eq!(body2["typofeed_id"], 204737);
+        assert!(body2.get("typofeed").is_none());
+        assert!(resolve_preset(&mut json!({"typo_preset":"missing"}), &presets).is_err());
+        assert!(resolve_preset(&mut json!({"typo_preset":"15714","typofeed_id":1}), &presets).is_err());
+    }
+
+    #[test]
+    fn multipart_fixture_keeps_large_image_and_structured_options() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(640u32.to_be_bytes()); png.extend(480u32.to_be_bytes());
+        png.resize(70 * 1024, 0);
+        let mut raw = b"--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fake.txt\"\r\nContent-Type: text/plain\r\n\r\n".to_vec();
+        raw.extend(&png);
+        raw.extend(b"\r\n--fixture\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\n[123]\r\n--fixture--\r\n");
+        let att = super::super::attachment::parse(&raw, "multipart/form-data; boundary=fixture").unwrap();
+        let (body, payload) = multipart_post(att).unwrap();
+        assert_eq!(payload, MultipartPayload::Photo(png));
+        assert_eq!(body["tags"], json!([123]));
+        assert_eq!(body["type"], "photo");
+        assert!(validate_post_request(&body).is_ok());
+        for body in [json!({"type":"video","photo_id":"12"}), json!({"type":"photo","video":{}}), json!({"video":{},"data_base64":"x"})] {
+            assert_eq!(validate_post_request(&body).unwrap_err(), "khong_ho_tro:video_va_anh_cung_bai");
+        }
+        let mut att = super::super::attachment::parse(&raw, "multipart/form-data; boundary=fixture").unwrap();
+        att.files.get_mut("file").unwrap().data = b"not an image".to_vec();
+        assert_eq!(multipart_post(att).unwrap_err(), "anh_khong_hop_le");
+    }
+
+    #[test]
+    fn multipart_album_and_video_validation() {
+        let mut png1 = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png1.extend(320u32.to_be_bytes());
+        png1.extend(240u32.to_be_bytes());
+        let mut png2 = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png2.extend(640u32.to_be_bytes());
+        png2.extend(480u32.to_be_bytes());
+
+        // 2-photo album in out-of-order multipart keys sorts numerically by index
+        let mut raw_album = b"--fix\r\nContent-Disposition: form-data; name=\"file_1\"; filename=\"b.png\"\r\n\r\n".to_vec();
+        raw_album.extend(&png2);
+        raw_album.extend(b"\r\n--fix\r\nContent-Disposition: form-data; name=\"file_0\"; filename=\"a.png\"\r\n\r\n");
+        raw_album.extend(&png1);
+        raw_album.extend(b"\r\n--fix\r\nContent-Disposition: form-data; name=\"song\"\r\n\r\n{\"id\":\"ZW123\",\"enable_lyric\":true}\r\n--fix--\r\n");
+        let att = super::super::attachment::parse(&raw_album, "multipart/form-data; boundary=fix").unwrap();
+        let (body, payload) = multipart_post(att).unwrap();
+        assert_eq!(payload, MultipartPayload::Album(vec![png1.clone(), png2.clone()]));
+        assert_eq!(body["type"], "album");
+        assert!(validate_post_request(&body).is_ok());
+
+        // <2 photos with type=album rejected
+        let mut raw_one = b"--fix\r\nContent-Disposition: form-data; name=\"file_0\"; filename=\"a.png\"\r\n\r\n".to_vec();
+        raw_one.extend(&png1);
+        raw_one.extend(b"\r\n--fix\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\nalbum\r\n--fix--\r\n");
+        let att_one = super::super::attachment::parse(&raw_one, "multipart/form-data; boundary=fix").unwrap();
+        assert_eq!(multipart_post(att_one).unwrap_err(), "file_can_type_photo");
+
+        // video + file conflict rejected
+        let mut raw_conflict = b"--fix\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\n".to_vec();
+        raw_conflict.extend(&png1);
+        raw_conflict.extend(b"\r\n--fix\r\nContent-Disposition: form-data; name=\"video\"; filename=\"v.mp4\"\r\n\r\nfakevideo\r\n--fix--\r\n");
+        let att_conflict = super::super::attachment::parse(&raw_conflict, "multipart/form-data; boundary=fix").unwrap();
+        assert_eq!(multipart_post(att_conflict).unwrap_err(), "khong_ho_tro:video_va_anh_cung_bai");
+
+        // video multipart defaults width/height and extracts lowercase ext
+        let raw_video = b"--fix\r\nContent-Disposition: form-data; name=\"video\"; filename=\"clip.MOV\"\r\n\r\n\x00\x00\x00\x18ftypqt  \r\n--fix--\r\n";
+        let att_video = super::super::attachment::parse(raw_video, "multipart/form-data; boundary=fix").unwrap();
+        let (vbody, vpayload) = multipart_post(att_video).unwrap();
+        assert_eq!(
+            vpayload,
+            MultipartPayload::Video {
+                bytes: b"\x00\x00\x00\x18ftypqt  ".to_vec(),
+                ext: "mov".to_owned(),
+            }
+        );
+        assert_eq!(vbody["type"], "video");
+        assert_eq!(vbody["width"], 720);
+        assert_eq!(vbody["height"], 1280);
+        assert!(validate_post_request(&vbody).is_ok());
+
+        // video key with non-video type rejected
+        let raw_bad_vtype = b"--fix\r\nContent-Disposition: form-data; name=\"video\"; filename=\"clip.mp4\"\r\n\r\nfakevideo\r\n--fix\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\nphoto\r\n--fix--\r\n";
+        let att_bad_vtype = super::super::attachment::parse(raw_bad_vtype, "multipart/form-data; boundary=fix").unwrap();
+        assert_eq!(multipart_post(att_bad_vtype).unwrap_err(), "video_can_type_video");
+    }
+
+    #[test]
+    fn post_contract_rejects_unsupported_settings_before_writes() {
+        for (body, expected) in [
+            (json!({"text":"x", "font_size":24}), "chua_ho_tro:font_size"),
+            (json!({"type":"story"}), "chua_ho_tro:story"),
+            (json!({"privacy":"public"}), "chua_ho_tro:privacy"),
+            (json!({"privacy":"custom", "tags":[]}), "chua_ho_tro:privacy"),
+            (json!({"typofeed":{"font":"a"}}), "chua_ho_tro:typofeed.font"),
+            (json!({"type":"photo", "checkin":true,"location":{"longitude":1,"latitude":2,"name":"a"}}), "chua_ho_tro:photo.checkin"),
+            (json!({"type":"sticker"}), "sticker_id_khong_hop_le"),
+            (json!({"type":"sticker", "sticker_id":0}), "sticker_id_khong_hop_le"),
+            (json!({"type":"sticker", "sticker_id":42, "typofeed_id":1}), "chua_ho_tro:sticker.typofeed"),
+            (json!({"type":"sticker", "sticker_id":42, "song":{"id":"s1"}}), "chua_ho_tro:sticker.song"),
+            (json!({"type":"sticker", "sticker_id":42, "checkin":true, "location":{"longitude":1,"latitude":2,"name":"a"}}), "chua_ho_tro:sticker.checkin"),
+            (json!({"type":"link"}), "link_url_khong_hop_le"),
+            (json!({"type":"link", "link_url":"ftp://example.com"}), "link_url_khong_hop_le"),
+            (json!({"type":"link", "link_url":"https://example.com\nfoo"}), "link_url_khong_hop_le"),
+            (json!({"type":"link", "link_url":"https://example.com", "song":{"id":"s1"}}), "chua_ho_tro:link.song"),
+            (json!({"type":"link", "link_url":"https://example.com", "checkin":true, "location":{"longitude":1,"latitude":2,"name":"a"}}), "chua_ho_tro:link.checkin"),
+            (json!({"type":"text", "song":{"id":"s1"}}), "chua_ho_tro:text.song"),
+            (json!({"type":"video", "song":{"id":"s1"}}), "chua_ho_tro:video.song"),
+            (json!({"type":"photo", "song":{"id":"s1", "extra":1}}), "chua_ho_tro:song.extra"),
+        ] {
+            assert_eq!(validate_post_request(&body).unwrap_err(), expected);
+        }
+        for id in [15714, 204737] {
+            for kind in ["text", "photo"] {
+                assert_eq!(validate_post_request(&json!({"type":kind, "typofeed_id":id})).unwrap().3.typofeed_id, id);
+            }
+        }
+        for id in [json!(-1), json!(2147483648_i64), json!(1.5), json!("15714")] {
+            assert!(validate_post_request(&json!({"typofeed_id":id})).is_err());
+        }
+        assert_eq!(validate_post_request(&json!({"type":"sticker", "sticker_id":999})).unwrap().3.sticker_id, 999);
+        assert!(validate_post_request(&json!({"type":"link", "link_url":"https://example.com/a", "text":"check"})).is_ok());
+        assert_eq!(
+            validate_post_request(&json!({"type":"photo", "photo_id":1, "width":10, "height":10, "song":{"id":"ZW123", "enable_lyric":true}})).unwrap().3.song,
+            Some(PostSong { id: "ZW123".into(), enable_lyric: true })
+        );
+        assert_eq!(validate_post_request(&json!({"text":"x","account":"123"})).unwrap().1, PostPrivacy::OnlyMe);
+        assert_eq!(validate_post_request(&json!({"privacy":0})).unwrap().1, PostPrivacy::Friends);
+        assert_eq!(validate_post_request(&json!({"privacy":""})).unwrap().1, PostPrivacy::OnlyMe);
+        assert_eq!(validate_post_request(&json!({"privacy":" FRIENDS "})).unwrap().1, PostPrivacy::Friends);
+        assert!(validate_post_request(&json!({"tags":[-1]})).is_err());
+        assert!(validate_post_request(&json!({"location":{"longitude":181,"latitude":0,"name":""}})).is_err());
+        assert!(validate_post_request(&json!({"text":42})).is_err());
+        assert!(validate_post_request(&json!({"text":"x", "caption":"y"})).is_err());
+    }
+
+    #[test]
+    fn catalog_discloses_missing_catalog_without_fabricated_values() {
+        let options = options_catalog();
+        assert_eq!(options["default_privacy"], "only_me");
+        assert_eq!(options["typofeed"]["catalog_status"], "observed");
+        assert_eq!(options["typofeed"]["fonts"], json!([]));
+        assert_eq!(options["types"], json!(["text", "photo", "album", "video", "sticker", "link"]));
+    }
 
     #[test]
     fn unwrap_socket_data_decrypts_zcid_and_rejects_corrupt_strings() {
@@ -2079,6 +3738,8 @@ mod tests {
             group_ids: vec![],
             session_box_tokens: BTreeMap::new(),
             service_hosts: BTreeMap::new(),
+            service_host_lists: BTreeMap::new(),
+            service_map_synced_at_ms: 0,
             socket_servers: vec![],
             key_set_id: None,
             key_set_value: None,
@@ -2088,6 +3749,7 @@ mod tests {
             login_phone: None,
             expired_code: None,
             expired_reason: None,
+            feed_reactions_json: None,
         };
         MobileSessionStore::new(&root.0)
             .save(&MobileStateFile {
@@ -2117,6 +3779,7 @@ mod tests {
             metadata,
             root: Arc::clone(&zalo),
             additional: BTreeMap::new(),
+            pending_mobile: BTreeMap::new(),
         }));
         let devices = Arc::clone(&zalo.devices);
         let qr = Arc::new(AccountQr::new(endpoints));
@@ -2180,5 +3843,296 @@ mod tests {
             app.zalo.mobile.status().expired_code,
             Some(ERR_SESSION_EXPIRED)
         );
+    }
+
+    #[test]
+    fn validate_zalo_video_url_allows_zalo_cdns_and_rejects_unsafe_urls() {
+        for ok in [
+            "https://video.zadn.vn/v.mp4",
+            "https://f12.zdn.vn/a.mp4",
+            "https://cdn.zaloapp.com/a.mp4",
+            "https://media.zalo.me/a.mp4",
+            "https://v.zing.vn/a.mp4",
+            "https://cdn.zalocdn.com/v.mp4",
+            "https://fg41.dlfl.vn/fake/video1",
+            "https://cdn.dlmd.me/v.mp4",
+            "https://zadn.vn:443/v.mp4",
+        ] {
+            assert!(validate_zalo_video_url(ok).is_ok(), "expected ok for {ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "http://video.zadn.vn/v.mp4",
+            "https://127.0.0.1/v.mp4",
+            "https://[::1]/v.mp4",
+            "https://localhost/v.mp4",
+            "https://sub.localhost/v.mp4",
+            "https://evil.example/v.mp4",
+            "https://zadn.vn.evil.com/v.mp4",
+            "https://user:pass@video.zadn.vn/v.mp4",
+            "https://video.zadn.vn:8443/v.mp4",
+            "https://video.zadn.vn/a b.mp4",
+        ] {
+            assert!(validate_zalo_video_url(bad).is_err(), "expected err for {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn video_proxy_streams_chunks_without_buffering_whole_file() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_srv = Arc::clone(&gate);
+        let app = Router::new().route(
+            "/stream.mp4",
+            get(move || {
+                let gate = Arc::clone(&gate_srv);
+                async move {
+                    let stream = futures_util::stream::unfold(0_u8, move |step| {
+                        let gate = Arc::clone(&gate);
+                        async move {
+                            match step {
+                                0_u8 => Some((
+                                    Ok::<Bytes, std::io::Error>(Bytes::from_static(b"chunk-one-")),
+                                    1_u8,
+                                )),
+                                1_u8 => {
+                                    gate.notified().await;
+                                    Some((
+                                        Ok::<Bytes, std::io::Error>(Bytes::from_static(b"chunk-two")),
+                                        2_u8,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "video/mp4")],
+                        axum::body::Body::from_stream(stream),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::mobile::login::build_streaming_http_client(None).unwrap();
+        let url = reqwest::Url::parse(&format!("http://{addr}/stream.mp4")).unwrap();
+        let resp = stream_video_from_url(&client, url, false, None, None, true).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+
+        let mut body_stream = resp.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("chunk 1 must arrive before chunk 2 is released")
+            .unwrap()
+            .unwrap();
+        assert!(!first.is_empty());
+        assert!(b"chunk-one-".starts_with(&first) || first.starts_with(b"chunk-one-"));
+
+        gate.notify_one();
+
+        let mut collected = first.to_vec();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .unwrap()
+        {
+            collected.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(collected.as_slice(), b"chunk-one-chunk-two");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn video_proxy_supports_range_head_and_rejects_non_video() {
+        let payload: Vec<u8> = (0_usize..131_072_usize).map(|i| (i % 251) as u8).collect();
+        let payload_arc = Arc::new(payload);
+
+        let app = Router::new()
+            .route(
+                "/video.mp4",
+                get({
+                    let payload = Arc::clone(&payload_arc);
+                    move |method: axum::http::Method, headers: HeaderMap| {
+                        let payload = Arc::clone(&payload);
+                        async move {
+                            let total = payload.len();
+                            let is_head = method == axum::http::Method::HEAD;
+                            if let Some(range_val) =
+                                headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                            {
+                                if range_val == "bytes=0-65535" {
+                                    let end: usize = 65_535;
+                                    let slice_len = end + 1_usize;
+                                    let mut out = HeaderMap::new();
+                                    out.insert(
+                                        header::CONTENT_TYPE,
+                                        HeaderValue::from_static("video/mp4"),
+                                    );
+                                    out.insert(
+                                        header::ACCEPT_RANGES,
+                                        HeaderValue::from_static("bytes"),
+                                    );
+                                    out.insert(
+                                        header::CONTENT_RANGE,
+                                        HeaderValue::from_str(&format!("bytes 0-{end}/{total}"))
+                                            .unwrap(),
+                                    );
+                                    out.insert(
+                                        header::CONTENT_LENGTH,
+                                        HeaderValue::from_str(&slice_len.to_string()).unwrap(),
+                                    );
+                                    let body = if is_head {
+                                        axum::body::Body::empty()
+                                    } else {
+                                        axum::body::Body::from(payload[..=end].to_vec())
+                                    };
+                                    return (StatusCode::PARTIAL_CONTENT, out, body)
+                                        .into_response();
+                                }
+                                let mut out = HeaderMap::new();
+                                out.insert(
+                                    header::CONTENT_RANGE,
+                                    HeaderValue::from_str(&format!("bytes */{total}")).unwrap(),
+                                );
+                                return (
+                                    StatusCode::RANGE_NOT_SATISFIABLE,
+                                    out,
+                                    axum::body::Body::empty(),
+                                )
+                                    .into_response();
+                            }
+                            let mut out = HeaderMap::new();
+                            out.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+                            out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                            out.insert(
+                                header::CONTENT_LENGTH,
+                                HeaderValue::from_str(&total.to_string()).unwrap(),
+                            );
+                            let body = if is_head {
+                                axum::body::Body::empty()
+                            } else {
+                                axum::body::Body::from((*payload).clone())
+                            };
+                            (StatusCode::OK, out, body).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/not-video",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html>nope</html>",
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::mobile::login::build_streaming_http_client(None).unwrap();
+        let video_url = reqwest::Url::parse(&format!("http://{addr}/video.mp4")).unwrap();
+
+        let resp_range = stream_video_from_url(
+            &client,
+            video_url.clone(),
+            false,
+            Some(HeaderValue::from_static("bytes=0-65535")),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(resp_range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp_range
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-65535/131072")
+        );
+        assert_eq!(
+            resp_range
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("65536")
+        );
+        assert_eq!(
+            resp_range
+                .headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        let range_bytes = axum::body::to_bytes(resp_range.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(range_bytes.len(), 65_536);
+
+        let resp_416 = stream_video_from_url(
+            &client,
+            video_url.clone(),
+            false,
+            Some(HeaderValue::from_static("bytes=999999-")),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(resp_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            resp_416
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes */131072")
+        );
+
+        let resp_head = stream_video_from_url(&client, video_url, true, None, None, true).await;
+        assert_eq!(resp_head.status(), StatusCode::OK);
+        assert_eq!(
+            resp_head
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("131072")
+        );
+        assert_eq!(
+            resp_head
+                .headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        let head_bytes = axum::body::to_bytes(resp_head.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(head_bytes.is_empty());
+
+        let html_url = reqwest::Url::parse(&format!("http://{addr}/not-video")).unwrap();
+        let resp_html = stream_video_from_url(&client, html_url, false, None, None, true).await;
+        assert_eq!(resp_html.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        srv.abort();
     }
 }

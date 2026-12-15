@@ -15,7 +15,7 @@ async fn fake(State(state):State<Capture>,request:Request)->Response {
     let q:std::collections::HashMap<_,_>=query.query_pairs().into_owned().collect();
     assert_eq!(q.get("zpw_ver").unwrap(),"697");assert_eq!(q.get("zpw_type").unwrap(),"24");
     assert_eq!(request.headers()[header::COOKIE],"zpw_sek=fake-cookie");
-    let encoded=if request.method()==Method::GET {q["params"].clone()}else{
+    let encoded=if request.method()==Method::GET || q.contains_key("params") {q["params"].clone()}else{
         let bytes=to_bytes(request.into_body(),1024*1024).await.unwrap();
         let form=reqwest::Url::parse(&format!("http://fake.invalid/?{}",String::from_utf8(bytes.to_vec()).unwrap())).unwrap();
         form.query_pairs().find(|(k,_)|k=="params").unwrap().1.into_owned()
@@ -52,7 +52,8 @@ async fn text_user_group_mention_wire_sqlite_and_burst_ids(){
         assert_eq!(wire.get("imei").is_some(),path!="/api/group/mention");
         if path.ends_with("mention"){assert_eq!(serde_json::from_str::<Value>(wire["mentionInfo"].as_str().unwrap()).unwrap()[0]["pos"],3);}
     }
-    let history=send(&app,"GET","/api/thread/g-raw-id/history?type=group",&cookie,"").await.2;
+    // 14/12: tin ttl 456 ms đã hết hạn lúc đọc ⇒ mặc định bị ẩn như Zalo; đọc kèm tin hết hạn để kiểm đủ 2 bản lưu
+    let history=send(&app,"GET","/api/thread/g-raw-id/history?type=group&include_expired=1",&cookie,"").await.2;
     assert_eq!(history["messages"].as_array().unwrap().len(),2);
     // 29/11 chủ máy «tôi đánh mới cũng bị»: bản lưu tin tự gửi phải mang mentions như tin nhận, không thì web không tô màu @Tên.
     let tagged=history["messages"].as_array().unwrap().iter().find(|m|m["text"]=="😀 @Tên").expect("tin gắn thẻ phải có trong lịch sử");
@@ -573,7 +574,7 @@ async fn long_text_partial_network_failure_keeps_first_part_and_retry_sends_only
         if path.ends_with("/conv/autodelete/getConvers"){return Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":{"convers":[]}})).unwrap()})).into_response();}
         let query=reqwest::Url::parse(&format!("http://fake.invalid{}",request.uri())).unwrap();
         let q:std::collections::HashMap<_,_>=query.query_pairs().into_owned().collect();
-        let encoded=if request.method()==Method::GET {q["params"].clone()}else{
+        let encoded=if request.method()==Method::GET || q.contains_key("params") {q["params"].clone()}else{
             let bytes=to_bytes(request.into_body(),1024*1024).await.unwrap();
             let form=reqwest::Url::parse(&format!("http://fake.invalid/?{}",String::from_utf8(bytes.to_vec()).unwrap())).unwrap();
             form.query_pairs().find(|(k,_)|k=="params").unwrap().1.into_owned()
@@ -618,4 +619,1008 @@ async fn long_text_partial_network_failure_keeps_first_part_and_retry_sends_only
     assert_eq!(sends[2].1["message"],"a");
     let history=send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2;
     assert_eq!(history["messages"].as_array().unwrap().len(),2,"sau retry lịch sử đủ 2 đoạn");
+}
+
+#[tokio::test]
+async fn auto_delete_ttl_wire_and_durable_jobs() {
+    let (app,root,_fake,state,cookie)=setup().await;
+    let (status,_,sent)=send(&app,"POST","/api/thread/fake-peer/send",&cookie,json!({"message":"TTL","tu_xoa_sau":"90s"}).to_string()).await;
+    assert_eq!(status,200);assert_eq!(state.calls.lock().unwrap().last().unwrap().2["ttl"],90000);
+    let mid=sent["message"]["id"].clone();
+    let (status,_,job)=send(&app,"POST","/api/auto-delete/hen",&cookie,json!({"thread_id":"fake-peer","message_id":mid,"sau":"1h","che_do":"phia_toi"}).to_string()).await;
+    assert_eq!(status,200,"{job}");
+    let disk:Value=serde_json::from_slice(&std::fs::read(root.0.join("auto_delete.json")).unwrap()).unwrap();assert_eq!(disk["jobs"][0]["id"],job["id"]);
+    assert_eq!(send(&app,"POST","/api/auto-delete/huy",&cookie,json!({"id":job["id"]}).to_string()).await.0,200);
+    assert_eq!(send(&app,"POST","/api/auto-delete/hen",&cookie,json!({"thread_id":"fake-peer","message_id":mid,"luc":0,"sau":"1m"}).to_string()).await.0,400);
+    assert_eq!(send(&app,"POST","/api/auto-delete/hen",&cookie,json!({"thread_id":"fake-peer","message_id":mid,"luc":0,"che_do":"phia_toi"}).to_string()).await.0,200);
+    tokio::time::timeout(std::time::Duration::from_secs(10),async {
+        loop { let (_,_,q)=send(&app,"GET","/api/auto-delete",&cookie,"").await;
+            if q["jobs"][1]["status"]!="pending" {assert_eq!(q["jobs"][1]["result"],"phia_toi","{q}");break;}
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    let calls=state.calls.lock().unwrap();let body=&calls.iter().find(|c|c.1.ends_with("/api/message/delete")).unwrap().2;
+    assert_eq!(body["onlyMe"],1);assert_eq!(body["msgs"][0]["globalMsgId"],mid);
+}
+
+#[tokio::test]
+async fn auto_delete_options_preview_validation_ttl_errors_and_session_status() {
+    let (app, _root, _fake, state, cookie) = setup().await;
+
+    // 1. /api/auto-delete/options requires auth (401) and returns catalog (200).
+    assert_eq!(send(&app, "GET", "/api/auto-delete/options", "", "").await.0, 401);
+    let (code, _, opts) = send(&app, "GET", "/api/auto-delete/options", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(opts["hoi_thoai_ngay"], json!([0, 1, 7, 14]));
+    assert_eq!(opts["che_do"], json!(["auto", "hai_phia", "phia_toi", "thu_hoi"]));
+    for mode in ["auto", "hai_phia", "phia_toi", "thu_hoi"] {
+        assert!(
+            opts["mo_ta_che_do"][mode].as_str().is_some_and(|s| !s.is_empty()),
+            "{opts}"
+        );
+    }
+    assert_eq!(opts["mac_dinh_quy_tac"], "phia_toi");
+    assert_eq!(opts["mac_dinh_hen"], "auto");
+
+    // 2. Empty/whitespace/null tu_xoa_sau is treated as unset (allowed, ttl=0).
+    for empty_ttl in [json!(""), json!("   "), Value::Null] {
+        let (code, _, res) = send(
+            &app,
+            "POST",
+            "/api/thread/fake-peer/send",
+            &cookie,
+            json!({"message": "tin binh thuong", "tu_xoa_sau": empty_ttl}).to_string(),
+        )
+        .await;
+        assert_eq!(code, 200, "{res}");
+        assert_eq!(state.calls.lock().unwrap().last().unwrap().2["ttl"], 0);
+    }
+
+    // 3. Send a message so we can test xem_truoc and validation.
+    let (code, _, sent) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "tin cho xem truoc"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let mid = sent["message"]["id"].clone();
+
+    // Empty message_id and invalid che_do/id are rejected with 400 without touching upstream.
+    let before = state.calls.lock().unwrap().len();
+    for bad_body in [
+        json!({"thread_id": "fake-peer", "message_id": "", "sau": "1h"}),
+        json!({"thread_id": "fake-peer", "message_id": "   ", "sau": "1h"}),
+    ] {
+        assert_eq!(
+            send(&app, "POST", "/api/auto-delete/hen", &cookie, bad_body.to_string()).await.0,
+            400,
+            "{bad_body}"
+        );
+    }
+    let (bad_mode_code, _, bad_mode_err) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/hen",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid, "sau": "1h", "che_do": "sai"}).to_string(),
+    )
+    .await;
+    assert_eq!(bad_mode_code, 400, "{bad_mode_err}");
+    assert!(
+        bad_mode_err["error"].as_str().unwrap().contains("thu_hoi"),
+        "{bad_mode_err}"
+    );
+    assert_eq!(
+        send(&app, "POST", "/api/auto-delete/xem_truoc", &cookie, json!({"thread_id": "fake-peer", "message_id": ""}).to_string()).await.0,
+        400
+    );
+    assert_eq!(
+        send(&app, "POST", "/api/auto-delete/huy", &cookie, json!({"id": 0}).to_string()).await.0,
+        400
+    );
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+
+    // 4. xem_truoc returns strategy preview without scheduling a job.
+    let (code, _, preview_auto) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid, "che_do": "auto"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{preview_auto}");
+    assert_eq!(preview_auto["ok"], true);
+    assert_eq!(preview_auto["message_id"], mid);
+    assert_eq!(preview_auto["preview"]["strategy"], "phia_toi");
+    assert_eq!(preview_auto["preview"]["scope"], "phia_toi");
+    assert_eq!(preview_auto["preview"]["two_sided"], false);
+
+    let (code, _, preview_thu_hoi) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid, "che_do": "thu_hoi"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{preview_thu_hoi}");
+    assert_eq!(preview_thu_hoi["preview"]["strategy"], "thu_hoi");
+    assert_eq!(preview_thu_hoi["preview"]["scope"], "thu_hoi");
+    assert_eq!(preview_thu_hoi["preview"]["two_sided"], true);
+
+    let (code, _, preview_hai_phia) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid, "che_do": "hai_phia"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{preview_hai_phia}");
+    assert_eq!(preview_hai_phia["preview"]["strategy"], "khong_the_hai_phia");
+    assert_eq!(preview_hai_phia["preview"]["scope"], "khong_the_hai_phia");
+    assert_eq!(preview_hai_phia["preview"]["two_sided"], false);
+
+    let (code, _, preview_only) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid, "che_do": "phia_toi"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(preview_only["preview"]["strategy"], "phia_toi");
+    assert_eq!(preview_only["preview"]["two_sided"], false);
+
+    let (code, _, job_thu_hoi) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/hen",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid, "sau": "1h", "che_do": "thu_hoi"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{job_thu_hoi}");
+    assert_eq!(job_thu_hoi["mode"], "thu_hoi");
+    assert_eq!(job_thu_hoi["strategy_preview"]["strategy"], "thu_hoi");
+
+    // 5. Upstream error preserves raw error without explicit TTL vs TTL hint with explicit TTL.
+    *state.reply.lock().unwrap() = Some((
+        200,
+        json!({"error_code": 114, "error_message": "FAKE-ERR"}),
+    ));
+    let (code, _, non_ttl_err) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "thuong"}).to_string(),
+    )
+    .await;
+    assert_eq!((code, non_ttl_err), (502, json!({"error": "outer error_code=114"})));
+
+    let (code, _, ttl_err) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "co ttl", "tu_xoa_sau": "90s"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 502);
+    assert_eq!(
+        ttl_err,
+        json!({"error": "Zalo từ chối thời lượng tự xoá hoặc yêu cầu gửi tin: outer error_code=114"})
+    );
+
+    // 6. /api/status includes sessions.pc_web, sessions.phone, health.session_type, health.last_transport_end.
+    let (code, _, st) = send(&app, "GET", "/api/status", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(st["sessions"]["pc_web"]["logged_in"], true);
+    assert_eq!(st["sessions"]["pc_web"]["client"], "pc");
+    assert!(st["sessions"]["pc_web"]["sync"].is_string());
+    assert!(st["sessions"]["pc_web"]["sync_error"].is_string());
+    assert!(st["sessions"]["pc_web"]["keepalive"].is_string());
+    assert!(st["sessions"]["pc_web"]["session_end_notice"].is_string());
+    assert_eq!(st["sessions"]["phone"]["logged_in"], false);
+    assert_eq!(st["health"]["session_type"], "pc_web");
+    assert!(st["health"].get("last_transport_end").is_some());
+}
+
+#[tokio::test]
+async fn auto_delete_zero_id_rejected_and_quote_message_separates_ttl_and_tu_xoa_sau() {
+    let (app, _root, _fake, state, cookie) = setup().await;
+
+    // 1. /api/auto-delete/hen with "0" must return 400 (Store::deletion_message rejects "0").
+    let before = state.calls.lock().unwrap().len();
+    let (code, _, body) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/hen",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": "0", "sau": "1h"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+
+    // 2. quote_message with both ttl and tu_xoa_sau sends qmsgTTL = ttl and ttl = tu_xoa_sau * 1000.
+    let (code, _, res) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "thread_id": "fake-peer",
+            "msg_id": "fake-mid",
+            "text": "reply",
+            "qmsg_owner": "fake-peer",
+            "qmsg_cli_id": "123",
+            "ttl": 5000,
+            "tu_xoa_sau": "90s"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{res}");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (_, path, wire) = calls.last().unwrap();
+        assert_eq!(path, "/api/message/quote");
+        assert_eq!(wire["qmsgTTL"], 5000);
+        assert_eq!(wire["ttl"], 90000);
+    }
+
+    // Invalid ttl for qmsgTTL returns 400 without touching upstream even when tu_xoa_sau is valid.
+    let before = state.calls.lock().unwrap().len();
+    let (code, _, _) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "thread_id": "fake-peer",
+            "msg_id": "fake-mid",
+            "text": "reply",
+            "qmsg_owner": "fake-peer",
+            "qmsg_cli_id": "123",
+            "ttl": "bad",
+            "tu_xoa_sau": "90s"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn svc_auto_delete_ngay_sticker_ttl_and_quote_zero_qmsg_ttl() {
+    let (app, _root, _fake, state, cookie) = setup().await;
+
+    // 1. update_auto_delete_chat: ngay=7 -> ttl=604_800_000; invalid ngay=3 -> 400; conflict ttl+ngay -> 400.
+    let (code, _, res) = send(
+        &app,
+        "POST",
+        "/api/svc/update_auto_delete_chat",
+        &cookie,
+        json!({"thread_id": "fake-peer", "type": "user", "ngay": 7}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{res}");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (_, path, wire) = calls.last().unwrap();
+        assert_eq!(path, "/api/conv/autodelete/updateConvers");
+        assert_eq!(wire["ttl"], 604_800_000_u64);
+    }
+
+    let before = state.calls.lock().unwrap().len();
+    for bad_body in [
+        json!({"thread_id": "fake-peer", "type": "user", "ngay": 3}),
+        json!({"thread_id": "fake-peer", "type": "user", "ttl": 86_400_000_u64, "ngay": 7}),
+    ] {
+        let (code, _, res) = send(
+            &app,
+            "POST",
+            "/api/svc/update_auto_delete_chat",
+            &cookie,
+            bad_body.to_string(),
+        )
+        .await;
+        assert_eq!(code, 400, "{res}");
+    }
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+
+    // 2. send_sticker with tu_xoa_sau: "90s" sends ttl=90000.
+    let (code, _, res) = send(
+        &app,
+        "POST",
+        "/api/svc/send_sticker",
+        &cookie,
+        json!({"thread_id": "fake-peer", "type": "user", "sticker_id": "123", "tu_xoa_sau": "90s"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{res}");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (_, path, wire) = calls.last().unwrap();
+        assert_eq!(path, "/api/message/sticker");
+        assert_eq!(wire["ttl"], 90_000_u64);
+    }
+
+    // 3. quote_message 1-1 with ttl: 0 + tu_xoa_sau: "90s" sends qmsgTTL=0 and ttl=90000;
+    //    without tu_xoa_sau, ttl only populates qmsgTTL and does not leak into reply ttl.
+    let (code, _, res) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "thread_id": "fake-peer",
+            "msg_id": "fake-mid",
+            "text": "reply",
+            "qmsg_owner": "fake-peer",
+            "qmsg_cli_id": "123",
+            "ttl": 0,
+            "tu_xoa_sau": "90s"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{res}");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (_, path, wire) = calls.last().unwrap();
+        assert_eq!(path, "/api/message/quote");
+        assert_eq!(wire["qmsgTTL"], 0);
+        assert_eq!(wire["ttl"], 90_000_u64);
+    }
+
+    let (code, _, res) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "thread_id": "fake-peer",
+            "msg_id": "fake-mid",
+            "text": "reply",
+            "qmsg_owner": "fake-peer",
+            "qmsg_cli_id": "123",
+            "ttl": 5000
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{res}");
+    {
+        let calls = state.calls.lock().unwrap();
+        let (_, path, wire) = calls.last().unwrap();
+        assert_eq!(path, "/api/message/quote");
+        assert_eq!(wire["qmsgTTL"], 5000);
+        assert!(wire.get("ttl").is_none(), "{wire}");
+    }
+}
+
+#[tokio::test]
+async fn auto_delete_rule_defaults_and_preview_is_read_only() {
+    let (app, root, _fake, _state, cookie) = setup().await;
+
+    // 1. quy_tac_xem_truoc mặc định che_do = "phia_toi" và hoàn toàn read-only.
+    let (code, _, res_1d) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac_xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "giu_toi_da": "1d"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{res_1d}");
+    assert_eq!(res_1d["ok"], true);
+    assert_eq!(res_1d["che_do"], "phia_toi");
+    assert_eq!(res_1d["tong"], 0u64);
+    assert_eq!(res_1d["chac_hai_phia"], 0u64);
+    assert_eq!(res_1d["co_the_hai_phia"], 0u64);
+    assert_eq!(res_1d["chi_phia_toi"], 0u64);
+    assert_eq!(res_1d["giu_nguyen"], 0u64);
+    assert!(res_1d["tom_tat"].as_str().unwrap().contains("1 ngày"), "{res_1d}");
+
+    let (code, _, res_0) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac_xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "giu_toi_da": 0}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{res_0}");
+    assert_eq!(res_0["ok"], true);
+    assert_eq!(res_0["che_do"], "phia_toi");
+    assert_eq!(res_0["tong"], 0u64);
+    assert_eq!(res_0["tom_tat"], "Tắt quy tắc tự xoá: không xoá tin nhắn nào.");
+
+    assert!(!root.0.join("auto_delete.json").exists());
+    let (code, _, list_empty) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(list_empty["rules"], json!([]));
+
+    // 2. Payload lỗi cho quy_tac_xem_truoc trả 400 và không tạo auto_delete.json.
+    for bad in [
+        json!({"thread_id": "", "giu_toi_da": "1d"}),
+        json!({"thread_id": "fake-peer", "type": "bad", "giu_toi_da": "1d"}),
+        json!({"thread_id": "fake-peer", "giu_toi_da": "1d", "che_do": "sai"}),
+        json!({"thread_id": "fake-peer", "giu_toi_da": ""}),
+        json!({"thread_id": "fake-peer", "giu_toi_da": "bad"}),
+        json!({"thread_id": "fake-peer"}),
+    ] {
+        let (code, _, err) = send(
+            &app,
+            "POST",
+            "/api/auto-delete/quy_tac_xem_truoc",
+            &cookie,
+            bad.to_string(),
+        )
+        .await;
+        assert_eq!(code, 400, "payload={bad} resp={err}");
+    }
+    assert!(!root.0.join("auto_delete.json").exists());
+
+    // 3. Gửi 1 tin rồi xem trước với giu_toi_da = "1s" sau khi tin cũ hơn 1s.
+    let (code, _, sent) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "tin test xem truoc quy tac"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{sent}");
+    let mid = sent["message"]["id"].clone();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+    let (code, _, prev_default) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac_xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "giu_toi_da": "1s"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{prev_default}");
+    assert_eq!(prev_default["che_do"], "phia_toi");
+    assert_eq!(prev_default["tong"], 1u64);
+    assert_eq!(prev_default["chi_phia_toi"], 1u64);
+
+    let (code, _, prev_two) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac_xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "giu_toi_da": "1s", "che_do": "hai_phia"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{prev_two}");
+    assert_eq!(prev_two["che_do"], "hai_phia");
+    assert_eq!(prev_two["tong"], 1u64);
+    assert_eq!(prev_two["giu_nguyen"], 1u64);
+    assert_eq!(prev_two["chac_hai_phia"], 0u64);
+
+    let (code, _, prev_thu_hoi) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac_xem_truoc",
+        &cookie,
+        json!({"thread_id": "fake-peer", "giu_toi_da": "1s", "che_do": "thu_hoi"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{prev_thu_hoi}");
+    assert_eq!(prev_thu_hoi["che_do"], "thu_hoi");
+    assert_eq!(prev_thu_hoi["tong"], 1u64);
+    assert_eq!(prev_thu_hoi["thu_hoi_duoc"], 1u64);
+    assert_eq!(prev_thu_hoi["giu_nguyen"], 0u64);
+    assert!(!root.0.join("auto_delete.json").exists());
+
+    // 4. POST /api/auto-delete/quy_tac không truyền che_do -> lưu mode == "phia_toi".
+    let (code, _, rule_res) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac",
+        &cookie,
+        json!({"thread_id": "fake-peer", "giu_toi_da": "1d"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{rule_res}");
+    let disk: Value = serde_json::from_slice(&std::fs::read(root.0.join("auto_delete.json")).unwrap()).unwrap();
+    assert_eq!(disk["rules"][0]["mode"], "phia_toi");
+
+    let (code, _, rule_thu_hoi) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac",
+        &cookie,
+        json!({"thread_id": "fake-peer-thu-hoi", "giu_toi_da": "1d", "che_do": "thu_hoi"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{rule_thu_hoi}");
+    let disk: Value = serde_json::from_slice(&std::fs::read(root.0.join("auto_delete.json")).unwrap()).unwrap();
+    assert_eq!(disk["rules"][1]["mode"], "thu_hoi");
+
+    // 5. POST /api/auto-delete/hen không truyền che_do -> job["mode"] == "auto".
+    let (code, _, job) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/hen",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid, "sau": "1h"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{job}");
+    assert_eq!(job["mode"], "auto");
+}
+
+#[tokio::test]
+async fn auto_delete_list_query_filter_and_unfiltered_compat() {
+    let (app, _root, _fake, _state, cookie) = setup().await;
+
+    let (c1, _, s1) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "peer msg 1"}).to_string(),
+    )
+    .await;
+    assert_eq!(c1, 200, "{s1}");
+    let mid1 = s1["message"]["id"].as_str().unwrap().to_owned();
+    let cid1 = s1["message"]["client_id"].as_str().unwrap().to_owned();
+
+    let (c2, _, s2) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "peer msg 2"}).to_string(),
+    )
+    .await;
+    assert_eq!(c2, 200, "{s2}");
+    let mid2 = s2["message"]["id"].as_str().unwrap().to_owned();
+
+    let (cg, _, sg) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-group/send",
+        &cookie,
+        json!({"message": "group msg", "type": "group"}).to_string(),
+    )
+    .await;
+    assert_eq!(cg, 200, "{sg}");
+    let mid_grp = sg["message"]["id"].as_str().unwrap().to_owned();
+
+    let (cj1, _, job1) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/hen",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid1, "sau": "1h"}).to_string(),
+    )
+    .await;
+    assert_eq!(cj1, 200, "{job1}");
+
+    let (cj2, _, job2) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/hen",
+        &cookie,
+        json!({"thread_id": "fake-peer", "message_id": mid2, "sau": "1h"}).to_string(),
+    )
+    .await;
+    assert_eq!(cj2, 200, "{job2}");
+
+    let (ch, _, cancel_res) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/huy",
+        &cookie,
+        json!({"id": job2["id"]}).to_string(),
+    )
+    .await;
+    assert_eq!(ch, 200, "{cancel_res}");
+
+    let (cjg, _, job_grp) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/hen",
+        &cookie,
+        json!({"type": "group", "thread_id": "fake-group", "message_id": mid_grp, "sau": "1h"}).to_string(),
+    )
+    .await;
+    assert_eq!(cjg, 200, "{job_grp}");
+
+    let (cr1, _, rr1) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac",
+        &cookie,
+        json!({"thread_id": "fake-peer", "giu_toi_da": "1d"}).to_string(),
+    )
+    .await;
+    assert_eq!(cr1, 200, "{rr1}");
+
+    let (cr2, _, rr2) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac",
+        &cookie,
+        json!({"type": "group", "thread_id": "fake-group", "giu_toi_da": "7d"}).to_string(),
+    )
+    .await;
+    assert_eq!(cr2, 200, "{rr2}");
+
+    let (code_all, _, list_all) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+    assert_eq!(code_all, 200, "{list_all}");
+    assert_eq!(list_all["jobs"].as_array().unwrap().len(), 3);
+    assert_eq!(list_all["rules"].as_array().unwrap().len(), 2);
+
+    let (code_empty, _, list_empty_q) =
+        send(&app, "GET", "/api/auto-delete?type=&thread_id=", &cookie, "").await;
+    assert_eq!(code_empty, 200, "{list_empty_q}");
+    assert_eq!(list_empty_q, list_all);
+
+    let (code_filt, _, res_filt) = send(
+        &app,
+        "GET",
+        "/api/auto-delete?type=user&thread_id=fake-peer",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code_filt, 200, "{res_filt}");
+    assert_eq!(res_filt["type"], "user");
+    assert_eq!(res_filt["thread_id"], "fake-peer");
+    let filt_jobs = res_filt["jobs"].as_array().unwrap();
+    assert_eq!(filt_jobs.len(), 1);
+    assert_eq!(filt_jobs[0]["id"], job1["id"]);
+    assert_eq!(filt_jobs[0]["status"], "pending");
+    let mids: Vec<&str> = filt_jobs[0]["message_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!mids.is_empty());
+    assert!(mids.contains(&mid1.as_str()), "{mids:?}");
+    assert!(mids.contains(&cid1.as_str()), "{mids:?}");
+    let filt_rules = res_filt["rules"].as_array().unwrap();
+    assert_eq!(filt_rules.len(), 1);
+    assert_eq!(filt_rules[0]["type"], "user");
+    assert_eq!(filt_rules[0]["thread_id"], "fake-peer");
+
+    let (code_def, _, res_def) = send(
+        &app,
+        "GET",
+        "/api/auto-delete?thread_id=fake-peer",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code_def, 200, "{res_def}");
+    assert_eq!(res_def, res_filt);
+
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/api/auto-delete?type=bad&thread_id=fake-peer",
+            &cookie,
+            "",
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        send(&app, "GET", "/api/auto-delete?type=user", &cookie, "")
+            .await
+            .0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn pc_send_ralo_tu_xoa_sau_validation_and_schedules_job() {
+    let (app, root, _fake, state, cookie) = setup().await;
+
+    let before = state.calls.lock().unwrap().len();
+    for bad_payload in [
+        json!({"message": "loi thoi luong", "ralo_tu_xoa_sau": "bad"}),
+        json!({"message": "loi che do", "ralo_tu_xoa_sau": "45s", "ralo_che_do": "sai"}),
+        json!({"message": "loi che do khi khong hen", "ralo_che_do": 123}),
+    ] {
+        let (code, _, body) = send(
+            &app,
+            "POST",
+            "/api/thread/fake-peer/send",
+            &cookie,
+            bad_payload.to_string(),
+        )
+        .await;
+        assert_eq!(code, 400, "payload={bad_payload} body={body}");
+    }
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+
+    let t0 = crate::auth::now();
+    let (code, _, sent) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "tin ralo 45s", "ralo_tu_xoa_sau": "45s"}).to_string(),
+    )
+    .await;
+    assert_eq!(code, 200, "{sent}");
+    assert_eq!(state.calls.lock().unwrap().last().unwrap().2["ttl"], 0);
+    let job = &sent["ralo_auto_delete"];
+    assert_eq!(job["status"], "pending");
+    assert_eq!(job["mode"], "auto");
+    assert_eq!(job["type"], "user");
+    assert_eq!(job["thread_id"], "fake-peer");
+    assert_eq!(job["message"]["id"], sent["message"]["id"]);
+    let delta = job["at"].as_f64().unwrap() - t0;
+    assert!((40.0_f64..=50.0_f64).contains(&delta), "delta={delta}");
+
+    let (code_list, _, list) = send(
+        &app,
+        "GET",
+        "/api/auto-delete?type=user&thread_id=fake-peer",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code_list, 200, "{list}");
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(list["jobs"][0]["id"], job["id"]);
+
+    let (code_lnk, _, sent_lnk) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-group/sendlink",
+        &cookie,
+        json!({
+            "type": "group",
+            "link": "https://example.com/tin",
+            "ralo_tu_xoa_sau": "30s",
+            "ralo_che_do": "phia_toi"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code_lnk, 200, "{sent_lnk}");
+    assert_eq!(sent_lnk["ralo_auto_delete"]["mode"], "phia_toi");
+    assert_eq!(sent_lnk["ralo_auto_delete"]["type"], "group");
+    assert_eq!(sent_lnk["ralo_auto_delete"]["thread_id"], "fake-group");
+
+    let disk: Value =
+        serde_json::from_slice(&std::fs::read(root.0.join("auto_delete.json")).unwrap()).unwrap();
+    assert_eq!(disk["jobs"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn mobile_send_ralo_auto_delete_rules_schedule_and_tick_mobile_execute() {
+    let root = Fixture::new();
+    {
+        let store = crate::store::Store::open(&root.0, "100").unwrap();
+        let now = crate::auth::now();
+        for (kind, tid, mid, cid, sid, is_self, text) in [
+            ("user", "42", "9001", "8001", "100", true, "tin 1-1 xoa"),
+            ("user", "42", "9004", "8004", "100", true, "tin 1-1 thu hoi"),
+            ("group", "900", "9003", "8003", "55", false, "tin nhom xoa"),
+            ("group", "900", "9002", "8002", "100", true, "tin nhom thu hoi"),
+        ] {
+            store
+                .record(
+                    kind,
+                    tid,
+                    &json!({
+                        "id": mid,
+                        "client_id": cid,
+                        "sender_id": sid,
+                        "is_self": is_self,
+                        "text": text,
+                        "time": now,
+                        "raw": {
+                            "msgId": mid,
+                            "cliMsgId": cid,
+                            "uidFrom": sid,
+                            "idTo": tid,
+                            "msgType": "webchat",
+                        }
+                    }),
+                )
+                .unwrap();
+        }
+    }
+
+    let replies = vec![
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+    ];
+    let (port, fake_sock) = super::mobile_test_harness::spawn_fake_mobile_socket(100, replies).await;
+    let session =
+        super::mobile_test_harness::session_with_fake_socket_and_http(100, port, None, &[]);
+    super::mobile_test_harness::seed_mobile_account(&root, session);
+    let app = super::router(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_RECALL_POLL_MS", "50")])
+            .unwrap(),
+    );
+    let cookie = login_ok(&app).await;
+
+    let (c_opts, _, opts) = send(&app, "GET", "/api/auto-delete/options", &cookie, "").await;
+    assert_eq!(c_opts, 200, "{opts}");
+    assert_eq!(opts["hoi_thoai_ngay"], json!([0, 1, 7, 14]));
+    assert_eq!(opts["hoi_thoai_ngay_apk"], json!([0, 1, 7, 30]));
+
+    let (c_bad, _, _) = send(
+        &app,
+        "POST",
+        "/api/thread/42/send",
+        &cookie,
+        json!({"message": "khong hop le", "ralo_tu_xoa_sau": "bad"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_bad, 400);
+
+    let t0 = crate::auth::now();
+    let (c_send, _, r_send) = send(
+        &app,
+        "POST",
+        "/api/thread/42/send",
+        &cookie,
+        json!({"message": "Mobile ralo 30s", "ralo_tu_xoa_sau": "30s"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_send, 200, "{r_send}");
+    let send_job = &r_send["ralo_auto_delete"];
+    assert_eq!(send_job["status"], "pending");
+    assert_eq!(send_job["mode"], "auto");
+    assert_eq!(send_job["type"], "user");
+    assert_eq!(send_job["thread_id"], "42");
+    let delta = send_job["at"].as_f64().unwrap() - t0;
+    assert!((25.0_f64..=35.0_f64).contains(&delta), "delta={delta}");
+
+    let (c_rule, _, r_rule) = send(
+        &app,
+        "POST",
+        "/api/auto-delete/quy_tac",
+        &cookie,
+        json!({"thread_id": "42", "giu_toi_da": "7d", "che_do": "phia_toi"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_rule, 200, "{r_rule}");
+    let (c_hist, _, hist) = send(&app, "GET", "/api/thread/42/history", &cookie, "").await;
+    assert_eq!(c_hist, 200, "{hist}");
+    let notice = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["kind"] == "system" && m["auto_delete_notice"].is_object())
+        .expect("expected auto_delete_notice system message");
+    assert_eq!(notice["text"], "Bạn đặt tự xóa của Ralo là 7 ngày.");
+    assert_eq!(notice["auto_delete_notice"]["source"], "ralo");
+    assert_eq!(notice["auto_delete_notice"]["state"], "on");
+    assert_eq!(notice["auto_delete_notice"]["ttl_ms"], 604_800_000_u64);
+    assert_eq!(notice["raw"]["action"], "msginfo.actionlist");
+
+    for (kind, tid, mid, mode, expected_result) in [
+        ("user", "42", "9001", "phia_toi", "phia_toi"),
+        ("user", "42", "9004", "thu_hoi", "thu_hoi"),
+        ("group", "900", "9003", "phia_toi", "phia_toi"),
+        ("group", "900", "9002", "thu_hoi", "thu_hoi"),
+    ] {
+        let (cj, _, job) = send(
+            &app,
+            "POST",
+            "/api/auto-delete/hen",
+            &cookie,
+            json!({
+                "type": kind,
+                "thread_id": tid,
+                "message_id": mid,
+                "luc": 0,
+                "che_do": mode,
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(cj, 200, "{kind}/{mid}/{mode}: {job}");
+        let jid = job["id"].clone();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (_, _, all) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+                let found = all["jobs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|j| j["id"] == jid)
+                    .unwrap();
+                if found["status"] != "pending" {
+                    assert_eq!(found["status"], "done", "{found}");
+                    assert_eq!(found["result"], expected_result, "{found}");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    {
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(
+            (
+                recorded[0].cmd,
+                recorded[0].sub_cmd,
+                recorded[0].destination,
+                recorded[0].destination_type
+            ),
+            (113, 41, 42, 3)
+        );
+        assert_eq!((recorded[1].cmd, recorded[1].sub_cmd), (118, 3));
+        let del_user: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+        assert_eq!(del_user["il"], 1);
+        assert_eq!(del_user["data"][0]["gmi"], "9001");
+
+        assert_eq!(
+            (
+                recorded[2].cmd,
+                recorded[2].sub_cmd,
+                recorded[2].destination,
+                recorded[2].destination_type
+            ),
+            (114, 2, 42, 3)
+        );
+        assert_eq!(recorded[2].body.len(), 28);
+
+        assert_eq!((recorded[3].cmd, recorded[3].sub_cmd), (205, 3));
+        let del_grp: Value = serde_json::from_slice(&recorded[3].body).unwrap();
+        assert_eq!(del_grp["il"], 1);
+        assert_eq!(del_grp["data"][0]["gmi"], "9003");
+
+        assert_eq!(
+            (
+                recorded[4].cmd,
+                recorded[4].sub_cmd,
+                recorded[4].destination,
+                recorded[4].destination_type
+            ),
+            (204, 2, 900, 4)
+        );
+        assert_eq!(recorded[4].body.len(), 28);
+    }
+
+    let store = crate::store::Store::open(&root.0, "100").unwrap();
+    let (u_hist, _) = store.history("user", "42", 20, 0, None).unwrap();
+    assert!(!u_hist.iter().any(|m| m["id"] == "9001"));
+    assert_eq!(
+        u_hist.iter().find(|m| m["id"] == "9004").unwrap()["recalled"],
+        true
+    );
+    let (g_hist, _) = store.history("group", "900", 20, 0, None).unwrap();
+    assert!(!g_hist.iter().any(|m| m["id"] == "9003"));
+    assert_eq!(
+        g_hist.iter().find(|m| m["id"] == "9002").unwrap()["recalled"],
+        true
+    );
+
+    fake_sock.peer.abort();
 }

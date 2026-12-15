@@ -264,6 +264,7 @@ struct ExportRow {
     kind: String,
     text: String,
     recalled: bool,
+    expired: bool,
     reply_sender: String,
     reply_text: String,
     attachment: Option<(String, String)>,
@@ -292,6 +293,7 @@ fn build_rows(
                 .unwrap_or_default();
             let msg_kind = msg["kind"].as_str().unwrap_or("text").to_owned();
             let recalled = msg["recalled"] == true;
+            let expired = msg["expired"] == true;
             let mut text_val = msg["text"].as_str().unwrap_or("").to_owned();
             if text_val.is_empty() && msg["sticker"].is_object() {
                 text_val = "[Sticker]".to_owned();
@@ -302,6 +304,7 @@ fn build_rows(
             let reply_sender = msg["reply_to"]["sender_name"]
                 .as_str()
                 .or_else(|| msg["reply_to"]["sender_id"].as_str())
+                .or_else(|| msg["reply_to"]["owner"].as_str())
                 .unwrap_or("")
                 .trim()
                 .to_owned();
@@ -315,6 +318,7 @@ fn build_rows(
                 kind: msg_kind,
                 text: text_val,
                 recalled,
+                expired,
                 reply_sender,
                 reply_text,
                 attachment,
@@ -354,8 +358,9 @@ fn render_txt(
         } else {
             row.time_local.as_str()
         };
-        let tag = if row.recalled { " [Đã thu hồi]" } else { "" };
-        let _ = writeln!(out, "[{ts}] {}{tag}:", row.sender);
+        let recall_tag = if row.recalled { " [Đã thu hồi]" } else { "" };
+        let expired_tag = if row.expired { " [Đã tự huỷ trên Zalo]" } else { "" };
+        let _ = writeln!(out, "[{ts}] {}{recall_tag}{expired_tag}:", row.sender);
         if !row.reply_text.is_empty() || !row.reply_sender.is_empty() {
             let _ = writeln!(out, "  > Trả lời {}: {}", row.reply_sender, row.reply_text);
         }
@@ -419,6 +424,8 @@ h1{font-size:20px;margin:0 0 8px 0;}
 .att a{color:#0b57d0;text-decoration:none;word-break:break-all;}
 .att a:hover{text-decoration:underline;}
 .recalled{font-style:italic;color:#6b7280;}
+.msg.expired{opacity:0.75;}
+.expired-badge{font-size:12px;color:#6b7280;margin-left:6px;}
 </style>
 </head>
 <body>
@@ -439,12 +446,22 @@ h1{font-size:20px;margin:0 0 8px 0;}
     );
 
     for row in rows {
-        let cls = if row.is_self { "msg self" } else { "msg" };
+        let cls = match (row.is_self, row.expired) {
+            (true, true) => "msg self expired",
+            (true, false) => "msg self",
+            (false, true) => "msg expired",
+            (false, false) => "msg",
+        };
         let sender_esc = escape_html(&row.sender);
         let time_esc = escape_html(&row.time_local);
+        let exp_badge = if row.expired {
+            r##" <span class="expired-badge">[Đã tự huỷ trên Zalo]</span>"##
+        } else {
+            ""
+        };
         let _ = write!(
             out,
-            r##"<div class="{cls}"><div class="head"><span class="sender">{sender_esc}</span><span class="time">{time_esc}</span></div>"##
+            r##"<div class="{cls}"><div class="head"><span class="sender">{sender_esc}{exp_badge}</span><span class="time">{time_esc}</span></div>"##
         );
         if !row.reply_text.is_empty() || !row.reply_sender.is_empty() {
             let rs_esc = escape_html(&row.reply_sender);
@@ -522,7 +539,7 @@ pub(super) async fn export_thread(
     Path(id): Path<String>,
     uri: Uri,
 ) -> Response {
-    let receive = match super::receive::receiving(&app, &headers) {
+    let ingress = match super::receive::local_ingress(&app, &headers) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -563,21 +580,77 @@ pub(super) async fn export_thread(
         }
     }
 
-    let store = receive.ingress.store.clone();
+    let include_expired = super::receive::include_expired_param(&params);
+
+    let id_map_opt = (app.zalo.mode() == crate::accounts::SessionMode::Mobile)
+        .then(|| app.zalo.mobile.id_map());
+    let (canonical, aliases) = if let Some(ref id_map) = id_map_opt {
+        let id_kind = if kind == "group" {
+            crate::mobile::id_map::IdKind::Group
+        } else {
+            crate::mobile::id_map::IdKind::User
+        };
+        let canonical = id_map.canonical_id(id_kind, &id);
+        let mut aliases = id_map.alias_ids(id_kind, &id);
+        if aliases.is_empty() {
+            aliases.push(id.clone());
+        }
+        (if canonical.is_empty() { id.clone() } else { canonical }, Some(aliases))
+    } else {
+        (id.clone(), None)
+    };
+
+    let store = ingress.store.clone();
     let kind_q = kind.clone();
     let id_q = id.clone();
     let exported = tokio::task::spawn_blocking(move || {
-        store.export_messages(&kind_q, &id_q, from_ts, to_ts, EXPORT_LIMIT)
+        if let Some(aliases) = aliases {
+            store.export_messages_many_with_options(&kind_q, &aliases, from_ts, to_ts, EXPORT_LIMIT, include_expired)
+        } else {
+            store.export_messages_with_options(&kind_q, &id_q, from_ts, to_ts, EXPORT_LIMIT, include_expired)
+        }
     })
     .await;
-    let (messages, truncated) = match exported {
+    let (mut messages, truncated) = match exported {
         Ok(Ok(pair)) => pair,
         Ok(Err(_)) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"),
     };
-
-    let book = receive.contacts.book();
-    let own = receive.chat.own();
-    let uid = receive.ingress.store.uid().to_owned();
+    let book = app.zalo.local_contact_book();
+    if let Some(ref id_map) = id_map_opt {
+        for m in &mut messages {
+            m["thread_id"] = json!(canonical);
+            if let Some(sid) = m["sender_id"].as_str().map(str::to_owned)
+                && !sid.is_empty()
+            {
+                let canon_sid = id_map.canonical_id(crate::mobile::id_map::IdKind::User, &sid);
+                if canon_sid != sid {
+                    if let Some(sname) = m["sender_name"].as_str().map(str::to_owned)
+                        && !crate::zalo::contacts::is_valid_display_name(&sname, &sid)
+                    {
+                        m["sender_name"] = json!(
+                            book.name("user", &canon_sid)
+                                .or_else(|| book.name("user", &sid))
+                                .unwrap_or_default()
+                        );
+                    }
+                    m["sender_id"] = json!(canon_sid);
+                }
+            }
+            for rkey in ["sender_id", "owner"] {
+                if let Some(rsid) = m["reply_to"][rkey].as_str().map(str::to_owned)
+                    && !rsid.is_empty()
+                {
+                    let canon_rsid =
+                        id_map.canonical_id(crate::mobile::id_map::IdKind::User, &rsid);
+                    if canon_rsid != rsid {
+                        m["reply_to"][rkey] = json!(canon_rsid);
+                    }
+                }
+            }
+        }
+    }
+    let own = ingress.own_uid().to_owned();
+    let uid = ingress.store.uid().to_owned();
     let (account_label, account_name, root_runtime) = {
         let accounts = app.accounts.lock().unwrap();
         let label = accounts.metadata.label(&uid);
@@ -593,11 +666,11 @@ pub(super) async fn export_thread(
     } else {
         uid.clone()
     };
-    let thread_title = book.name(&kind, &id).unwrap_or_else(|| id.clone());
+    let thread_title = book.name(&kind, &canonical).unwrap_or_else(|| canonical.clone());
     let now = crate::auth::now();
     let exported_at_local = format_local_dmy_hms(now, tz_offset_min);
-    let public_domain = receive.ingress.store.public_domain().or_else(|| {
-        root_runtime.receive().and_then(|r| r.ingress.store.public_domain())
+    let public_domain = ingress.store.public_domain().or_else(|| {
+        root_runtime.local_ingress().and_then(|r| r.store.public_domain())
     });
     let download_base = download_base_with_public_domain(
         &headers,
@@ -608,7 +681,7 @@ pub(super) async fn export_thread(
     let rows = build_rows(
         &messages,
         &kind,
-        &id,
+        &canonical,
         &own,
         &account_name,
         &book,
@@ -617,7 +690,7 @@ pub(super) async fn export_thread(
         &uid,
     );
 
-    let disposition = content_disposition_attachment(&thread_title, &id, &format);
+    let disposition = content_disposition_attachment(&thread_title, &canonical, &format);
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -637,7 +710,7 @@ pub(super) async fn export_thread(
             let body = render_txt(
                 &thread_title,
                 &kind,
-                &id,
+                &canonical,
                 &account_display,
                 &exported_at_local,
                 truncated,
@@ -659,7 +732,7 @@ pub(super) async fn export_thread(
             let body = render_html(
                 &thread_title,
                 &kind,
-                &id,
+                &canonical,
                 &account_display,
                 &exported_at_local,
                 truncated,
@@ -675,7 +748,7 @@ pub(super) async fn export_thread(
             let json_rows: Vec<Value> = rows
                 .iter()
                 .map(|r| {
-                    json!({
+                    let mut obj = json!({
                         "sender_name": r.sender,
                         "is_self": r.is_self,
                         "time": r.time_secs,
@@ -685,11 +758,15 @@ pub(super) async fn export_thread(
                         "recalled": r.recalled,
                         "attachment_name": r.attachment.as_ref().map(|(n, _)| n.as_str()),
                         "attachment_url": r.attachment.as_ref().map(|(_, u)| u.as_str()),
-                    })
+                    });
+                    if r.expired {
+                        obj["expired"] = json!(true);
+                    }
+                    obj
                 })
                 .collect();
             let payload = json!({
-                "thread_id": id,
+                "thread_id": canonical,
                 "thread_type": kind,
                 "thread_title": thread_title,
                 "account_uid": uid,
@@ -751,22 +828,22 @@ mod regression_tests {
     #[test]
     fn public_domain_overrides_lan_host_and_ingress_in_export() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::REFERER, HeaderValue::from_static("http://172.16.10.200:8095/"));
-        headers.insert(header::HOST, HeaderValue::from_static("172.16.10.200:8095"));
+        headers.insert(header::REFERER, HeaderValue::from_static("http://192.0.2.10:8095/"));
+        headers.insert(header::HOST, HeaderValue::from_static("192.0.2.10:8095"));
         let uri: Uri = "/api/thread/peer/export".parse().unwrap();
         let prefix = Some("/api/hassio_ingress/abcdefgh");
 
         assert_eq!(
-            download_base_with_public_domain(&headers, &uri, prefix, Some("  Ralo.Home-Labs.IO.VN ")).as_deref(),
-            Some("https://ralo.home-labs.io.vn")
+            download_base_with_public_domain(&headers, &uri, prefix, Some("  Ralo.Example.NET ")).as_deref(),
+            Some("https://ralo.example.net")
         );
         assert_eq!(
-            download_base_with_public_domain(&headers, &uri, prefix, Some("ralo.home-labs.io.vn")).as_deref(),
-            Some("https://ralo.home-labs.io.vn")
+            download_base_with_public_domain(&headers, &uri, prefix, Some("ralo.example.net")).as_deref(),
+            Some("https://ralo.example.net")
         );
 
         let fallback = download_base(&headers, &uri, prefix);
-        assert_eq!(fallback.as_deref(), Some("http://172.16.10.200:8095/api/hassio_ingress/abcdefgh"));
+        assert_eq!(fallback.as_deref(), Some("http://192.0.2.10:8095/api/hassio_ingress/abcdefgh"));
         for raw in [None, Some(""), Some("http://bad")] {
             assert_eq!(
                 download_base_with_public_domain(&headers, &uri, prefix, raw),

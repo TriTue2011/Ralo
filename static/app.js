@@ -4,6 +4,11 @@
 // Contacts are threads (addon model): a row's id IS the threadId
 // (userId for a friend, groupId for a group); calls go by threadID.
 const $ = (id) => document.getElementById(id);
+function errText(v) {
+  return (typeof window !== "undefined" && window.RaloErrors && typeof window.RaloErrors.text === "function")
+    ? window.RaloErrors.text(v)
+    : String(v ?? "");
+}
 let contacts = { friends: { rows: [] }, groups: { rows: [] } };
 let callsData = { calls: [], active: null };
 let currentFilter = "all";
@@ -332,13 +337,13 @@ function endReasonText(detail) {
   if (m)
     return "Đã kết thúc (người dùng bấm Kết thúc; tín hiệu "
       + (m[1] === "cancel" ? "hủy" : "kết thúc")
-      + " chưa được máy chủ Ralo xác nhận: " + m[2] + ").";
+      + " chưa được máy chủ Zalo xác nhận: " + m[2] + ").";
   const m2 = detail.match(/^ring_timeout; zalo_(cancel|endcall): (.*)$/);
   if (m2)
     return "Đã hết thời gian đổ chuông (30 giây) — bên kia không "
       + "trả lời; tín hiệu "
       + (m2[1] === "cancel" ? "hủy" : "kết thúc")
-      + " chưa được máy chủ Ralo xác nhận: " + m2[2] + ".";
+      + " chưa được máy chủ Zalo xác nhận: " + m2[2] + ".";
   return detail;
 }
 function typePill(type) {
@@ -543,15 +548,15 @@ function syncNoteText(sync) {
              showRetry: true };
   }
   if (sync === "refresh_failed") {
-    return { text: "Tin nhắn đến chưa tự cập nhật — không lấy được kênh sync từ Ralo (lỗi làm mới phiên). Bấm “Thử kết nối lại”; nếu vẫn không được, đăng xuất rồi quét QR lại một lần.",
+    return { text: "Tin nhắn đến chưa tự cập nhật — không lấy được kênh sync từ Zalo (lỗi làm mới phiên). Bấm “Thử kết nối lại”; nếu vẫn không được, đăng xuất rồi quét QR lại một lần.",
              showRetry: true };
   }
   if (sync === "kicked_out") {
-    return { text: "Kênh nhận tin (sync) đã bị Ralo đá hoặc thu hồi từ xa (remote_revoked) — cần đăng nhập lại (quét QR) để nhận tin đến.",
+    return { text: "Kênh nhận tin (sync) của phiên PC/Web đã bị Zalo đá hoặc thu hồi từ xa (remote_revoked) — cần đăng nhập lại (quét QR) để nhận tin đến.",
              showRetry: false };
   }
   if (sync === "auth_failed") {
-    return { text: "Phiên Ralo đã hết hạn hoặc bị từ chối (session_rejected) — cần đăng nhập lại (quét QR).",
+    return { text: "Phiên PC/Web đã hết hạn hoặc bị từ chối (session_rejected) — cần đăng nhập lại (quét QR).",
              showRetry: false };
   }
   if (sync === "backoff") {
@@ -645,13 +650,13 @@ function updateContactsMeta(data) {
   // rate_limited alone is stale history once the wait has passed —
   // only a live countdown (left > 0) keeps the warning up.
   if (left > 0) {
-    el.textContent = "Ralo đang giới hạn (429) — đang hiển thị danh bạ đã lưu lúc "
+    el.textContent = "Zalo đang giới hạn (429) — đang hiển thị danh bạ đã lưu lúc "
       + when + ", thử lại sau " + Math.max(left, d.retry_after_seconds || 0) + " giây.";
     el.className = "contacts-meta warn";
     return;
   }
   if (d.source === "cache-after-429") {
-    el.textContent = "Danh bạ đã lưu lúc " + when + " (Ralo vừa giới hạn, đã qua cơn).";
+    el.textContent = "Danh bạ đã lưu lúc " + when + " (Zalo vừa giới hạn, đã qua cơn).";
     el.className = "contacts-meta";
     return;
   }
@@ -704,9 +709,11 @@ async function loadMain(force, background) {
     }
   } catch (e) { /* giu desktopPlatform hien tai */ }
   $("who").textContent = st.login
-    ? ((st.client === "pc" || st.client === "web")
-        ? ("Đã đăng nhập kiểu " + (st.client === "pc" ? "PC" : "Web") + ": " + (st.phonenum || "tài khoản Ralo"))
-        : ("Đã đăng nhập: " + (st.phonenum || "tài khoản Ralo")))
+    ? ((st.client === "mobile" || st.session_mode === "mobile")
+        ? ("Đã đăng nhập kiểu Điện thoại: " + (st.phonenum || st.uid || "tài khoản Zalo"))
+        : (st.client === "pc" || st.client === "web")
+          ? ("Đã đăng nhập kiểu " + (st.client === "pc" ? "PC" : "Web") + ": " + (st.phonenum || "tài khoản Zalo"))
+          : ("Đã đăng nhập: " + (st.phonenum || "tài khoản Zalo")))
     : "Chưa đăng nhập";
   // Chan khung chat phan anh dung trang thai sync that tu /api/status
   // (st.sync) — khong de text tinh "chua co" cu hien mai.
@@ -717,14 +724,39 @@ async function loadMain(force, background) {
   $("engine-note").textContent = st.engine && st.engine.detail
     ? ("Tiếng: " + st.engine.detail) : "";
   if (!st.login) {
+    const pcSess = st.sessions && st.sessions.pc_web;
+    const clientKind = String((pcSess && pcSess.client) || st.client || "").toLowerCase();
+    const label = clientKind === "web" ? "Phiên Web" : clientKind === "pc" ? "Phiên PC" : "Phiên PC/Web";
     const end = st.health && st.health.last_session_end;
     const detail = end && end.detail;
+    const tEnd = st.health && st.health.last_transport_end;
+    const tDetail = String((tEnd && tEnd.detail) || "");
+    const lastLogin = st.health && st.health.last_login;
+    const transportStale = Boolean(lastLogin && tEnd && Number(lastLogin.t) > Number(tEnd.t));
+    const ws = st.ws || {};
+    const is3003 = detail !== "local_logout"
+      && detail !== "session_rejected"
+      && !transportStale
+      && (Number(ws.last_close && ws.last_close.code) === 3003 || /3003|KICKOUT/i.test(tDetail));
+    const phone = st.sessions && st.sessions.phone;
+    const phoneActive = Boolean(phone && phone.logged_in && !phone.expired_code);
+    const serverNotice = pcSess && String(pcSess.session_end_notice || "").trim();
     const qrSt = $("qr-status");
     if (qrSt) {
-      if (detail === "remote_revoked" || st.sync === "kicked_out" || (st.ws && st.ws.kicked)) {
-        qrSt.textContent = "Phiên Ralo đã bị đá hoặc đăng nhập ở nơi khác (remote_revoked). App không tự đăng nhập lại; hãy bấm “Lấy mã QR” khi sẵn sàng.";
+      if (st.session_mode === "mobile") {
+        qrSt.textContent = st.session_notice || "";
+      } else if (serverNotice) {
+        qrSt.textContent = serverNotice;
+      } else if (is3003) {
+        qrSt.textContent = phoneActive
+          ? `${label} bị Zalo đăng xuất vì tài khoản vừa đăng nhập kiểu Điện thoại (cùng lúc chỉ giữ được một).`
+          : `${label} bị Zalo đăng xuất (3003 KICKOUT_BY_WORKER) — có thể tài khoản vừa đăng nhập kiểu Điện thoại hoặc ở nơi khác (cùng lúc chỉ giữ được một).`;
+      } else if (detail === "remote_revoked" || st.sync === "kicked_out" || ws.kicked) {
+        qrSt.textContent = `${label} đã bị đá hoặc đăng nhập ở nơi khác (remote_revoked). App không tự đăng nhập lại; hãy bấm “Lấy mã QR” khi sẵn sàng.`;
       } else if (detail === "session_rejected" || st.sync === "auth_failed") {
-        qrSt.textContent = "Phiên Ralo đã hết hạn hoặc bị từ chối (session_rejected). Hãy bấm “Lấy mã QR” để đăng nhập lại.";
+        qrSt.textContent = `${label} đã hết hạn hoặc bị từ chối (session_rejected). Hãy bấm “Lấy mã QR” để đăng nhập lại.`;
+      } else if (detail === "local_logout") {
+        qrSt.textContent = `Bạn đã đăng xuất ${label.toLowerCase()} trước đó.`;
       }
     }
     show("view-login");
@@ -744,7 +776,7 @@ async function loadMain(force, background) {
       // stated and the reload button locked until it passes.
       if (data.retry_after_seconds) setContactsBackoff(data.retry_after_seconds);
       err.hidden = false;
-      $("contacts-error-text").textContent = "Lỗi tải danh bạ: " + data.error;
+      $("contacts-error-text").textContent = "Lỗi tải danh bạ: " + errText(data.error);
       updateContactsMeta(null);
     } else {
       // A 429 WITH cache still returns rows (source cache-after-429):
@@ -1108,7 +1140,7 @@ function svcSpecialForm(s, cat) {
         add(k, { bold: "In đậm", italic: "In nghiêng", underline: "Gạch chân", heading: "Tiêu đề" }[k], svcSelect(st.toggle || [], "(mặc định)")));
       add("auto_color", "Màu cho chế độ auto", svcSelect(st.auto_color || [], "(đỏ)"));
       add("emoji", "Emoji (chèn đầu tin)", svcSelect(Object.keys(ui.emoji || {}).map((k) => [k, (ui.emoji[k] || "") + " " + k]), "(không)"));
-      add("zalo_emoji", "Emoji Ralo (mã /-heart…)", svcSelect(ui.reactions || [], "(không)"));
+      add("zalo_emoji", "Emoji Zalo (mã /-heart…)", svcSelect(ui.reactions || [], "(không)"));
       add("auto_emoji", "Tự thêm emoji", svcSelect([["true", "Bật"], ["false", "Tắt"]], "(mặc định)"));
       add("auto_emphasis", "Tự nhấn mạnh số (màu)", svcSelect(["red", "orange", "yellow", "green"], "(không)"));
       const styleKeys = ["size", "color", "bold", "italic", "underline", "heading", "auto_color"];
@@ -1140,12 +1172,12 @@ function svcSpecialForm(s, cat) {
               ? ("Đã gửi " + sentParts + "/" + totalParts + " đoạn, phần còn lại bị lỗi: ")
               : "Đã gửi một phần, phần còn lại bị lỗi: ";
             svcResult(
-              partLabel + r.error + (remaining ? " (đã giữ phần chưa gửi trong ô Nội dung; bấm Gửi để gửi tiếp)" : ""),
+              partLabel + errText(r.error) + (remaining ? " (đã giữ phần chưa gửi trong ô Nội dung; bấm Gửi để gửi tiếp)" : ""),
               false
             );
             return;
           }
-          svcResult("Lỗi: " + r.error, false);
+          svcResult("Lỗi: " + errText(r.error), false);
           return;
         }
         if (partialRetryPending) {
@@ -1163,7 +1195,7 @@ function svcSpecialForm(s, cat) {
         const t = thread(); if (!t) return;
         if (!val("link")) { svcResult("Thiếu: Đường link.", false); return; }
         const r = await api("/api/thread/" + encodeURIComponent(t.id) + "/sendlink", "POST", { type: t.type, link: val("link"), message: val("message") });
-        if (r.error) svcResult("Lỗi: " + r.error, false); else showJson("Đã gửi", r.data || r);
+        if (r.error) svcResult("Lỗi: " + errText(r.error), false); else showJson("Đã gửi", r.data || r);
       });
       return { form, ui: "form" };
     }
@@ -1226,7 +1258,7 @@ function svcSpecialForm(s, cat) {
       const cfg = {};
       WEBHOOK_KINDS.forEach((k) => { cfg[k + "_webhook_url"] = ""; cfg[k + "_enabled"] = false; });
       const r = await api("/api/webhooks", "POST", cfg);
-      if (r.error) svcResult("Lỗi: " + r.error, false); else showJson("Đã xoá", r.config || r);
+      if (r.error) svcResult("Lỗi: " + errText(r.error), false); else showJson("Đã xoá", r.config || r);
     }, true, "Xoá toàn bộ cấu hình webhook?");
     return { form, ui: "button" };
   }
@@ -1241,7 +1273,7 @@ function svcSpecialForm(s, cat) {
       $("btn-qr-again").style.display = "none";
       $("qr-status").textContent = "Hãy chọn kiểu đăng nhập (Web hoặc PC) trước khi lấy mã QR.";
     }, true,
-        "Đăng nhập lại bằng mã QR sẽ thay phiên Ralo hiện tại. Tiếp tục?");
+        "Đăng nhập lại bằng mã QR sẽ thay phiên PC/Web hiện tại. Tiếp tục?");
     return { form, ui: "button" };
   }
   // get_proxies / add_proxy / remove_proxy: app Ralo PC chay mot tai khoan, khong co proxy
@@ -1711,7 +1743,7 @@ async function redownloadFile(m) {
       thread_id: currentThread.id, msg_id: m.id });
     if (r.error) {
       notice.hidden = false;
-      notice.textContent = "Tải lại lỗi: " + r.error;
+      notice.textContent = "Tải lại lỗi: " + errText(r.error);
       return;
     }
     await refreshThreadFiles();
@@ -1809,7 +1841,7 @@ async function submitForward() {
     thread_id: currentThread.id, msg_id: _forwardMsg.id,
     to_thread_type: parts[0], to_thread_id: parts.slice(1).join(":") });
   if (r.error) {
-    errEl.textContent = "Chuyển tiếp lỗi: " + r.error;
+    errEl.textContent = "Chuyển tiếp lỗi: " + errText(r.error);
     return;
   }
   document.getElementById("forward-overlay").style.display = "none";
@@ -1922,7 +1954,7 @@ function drawPollCard(card, gid, poll) {
       ok.disabled = true; msg.textContent = "Đang gửi…";
       try {
         const res = await api("/api/svc/vote_poll", "POST", { poll_id: String(poll.poll_id), option_ids: ids.join(",") });
-        if (res && res.error) { msg.textContent = res.error; ok.disabled = false; return; }
+        if (res && res.error) { msg.textContent = errText(res.error); ok.disabled = false; return; }
         renderPollCard(card, gid, poll.poll_id);
       } catch (e) { msg.textContent = "Lỗi: " + (e.message || e); ok.disabled = false; }
     };
@@ -2089,7 +2121,7 @@ function renderMessages(messages) {
       } else if (rec && rec.status === "failed") {
         const err = document.createElement("span");
         err.className = "bubble-file-err";
-        err.textContent = "Tải lỗi: " + (rec.error || "không rõ");
+        err.textContent = "Tải lỗi: " + (errText(rec.error) || "không rõ");
         actions.appendChild(err);
         const retry = document.createElement("button");
         retry.className = "btn-text";
@@ -2155,7 +2187,7 @@ async function loadThreadHistory() {
     if (seq !== threadSeq) return;
     if (data.error) {
       notice.hidden = false;
-      notice.textContent = "Lỗi tải lịch sử: " + data.error;
+      notice.textContent = "Lỗi tải lịch sử: " + errText(data.error);
       renderMessages([]);
       return;
     }
@@ -2224,7 +2256,7 @@ async function sendReaction(m, icon, picker) {
   }));
   if (r && r.error) {
     $("chat-notice").hidden = false;
-    $("chat-notice").textContent = "Lỗi thả cảm xúc: " + r.error;
+    $("chat-notice").textContent = "Lỗi thả cảm xúc: " + errText(r.error);
     return;
   }
   $("chat-notice").hidden = true;
@@ -2270,7 +2302,7 @@ async function sendReply(text, input, targetArg) {
     if (r && r.error) {
       if (sameThread) {
         $("chat-notice").hidden = false;
-        $("chat-notice").textContent = "Lỗi trả lời: " + r.error;
+        $("chat-notice").textContent = "Lỗi trả lời: " + errText(r.error);
         input.value = text;
       }
       return;
@@ -2294,7 +2326,7 @@ async function undoMessage(m) {
   const r = await api("/api/svc/undo_message", "POST", Object.assign(threadParams(), { msg_id: String(raw.msgId), cli_msg_id: String(raw.cliMsgId) }));
   if (r && r.error) {
     $("chat-notice").hidden = false;
-    $("chat-notice").textContent = "Lỗi thu hồi: " + r.error;
+    $("chat-notice").textContent = "Lỗi thu hồi: " + errText(r.error);
     return;
   }
   $("chat-notice").hidden = true;
@@ -2364,7 +2396,7 @@ async function sendChatText() {
         const partLabel = totalParts > 0
           ? ("Đã gửi " + sentParts + "/" + totalParts + " đoạn, phần còn lại bị lỗi: ")
           : "Đã gửi một phần, phần còn lại bị lỗi: ";
-        const errMsg = partLabel + r.error;
+        const errMsg = partLabel + errText(r.error);
         if (sameThread) {
           $("chat-notice").hidden = false;
           $("chat-notice").textContent = errMsg;
@@ -2375,10 +2407,10 @@ async function sendChatText() {
       }
       if (sameThread) {
         $("chat-notice").hidden = false;
-        $("chat-notice").textContent = "Lỗi gửi tin: " + r.error;
+        $("chat-notice").textContent = "Lỗi gửi tin: " + errText(r.error);
         input.value = text;
       }
-      _setSendError("Lỗi gửi tin: " + r.error, target.id);
+      _setSendError("Lỗi gửi tin: " + errText(r.error), target.id);
       return;
     }
     // The message just sent shows at once (local echo from the server).
@@ -2466,7 +2498,7 @@ function attachCheck(file) {
   if (!file) return "Chưa chọn file để gửi.";
   if (!file.name) return "File không có tên — hãy chọn file khác.";
   if (!file.size) {
-    return "File “" + file.name + "” rỗng (0 byte) — Ralo không nhận "
+    return "File “" + file.name + "” rỗng (0 byte) — Zalo không nhận "
       + "file rỗng, hãy chọn file khác.";
   }
   if (isPhotoFile(file) && file.size > MAX_PHOTO_BYTES) {
@@ -2554,8 +2586,8 @@ async function sendChatFile(file, photoBundle, targetArg, keepDisabled) {
     const r = await apiForm("/api/thread/" + encodeURIComponent(target.id) + "/sendfile", form);
     const same = sameThreadNow();
     if (r && r.error) {
-      if (same) attachNotice("Lỗi gửi file: " + r.error);
-      _setSendError("Lỗi gửi file: " + r.error, target.id);
+      if (same) attachNotice("Lỗi gửi file: " + errText(r.error));
+      _setSendError("Lỗi gửi file: " + errText(r.error), target.id);
       return { ok: false, error: r.error };
     }
     if (r && r.message) {
@@ -2641,7 +2673,7 @@ async function sendChatFiles(files) {
     btn.disabled = false;
   }
   const same = sameThreadNow();
-  const failedText = failed.map((f) => "“" + f.name + "” (" + f.error + ")").join(", ");
+  const failedText = failed.map((f) => "“" + f.name + "” (" + errText(f.error) + ")").join(", ");
   if (failed.length === 0) {
     if (same) attachNotice("Đã gửi " + okCount + "/" + list.length + " file.");
     _setSendError(null, target.id);
@@ -2730,9 +2762,9 @@ async function toggleRecord() {
       if (r && r.error) {
         if (sameThread) {
           $("chat-notice").hidden = false;
-          $("chat-notice").textContent = "Lỗi gửi tin nhắn thoại: " + r.error;
+          $("chat-notice").textContent = "Lỗi gửi tin nhắn thoại: " + errText(r.error);
         }
-        _setSendError("Lỗi gửi tin nhắn thoại: " + r.error, target.id);
+        _setSendError("Lỗi gửi tin nhắn thoại: " + errText(r.error), target.id);
         return;
       }
       if (r && r.message) {
@@ -2788,14 +2820,14 @@ async function pollQr(gen, expectedClient) {
     $("qr-img").src = s.qr_image;
     $("qr-img").style.display = "";
     $("qr-wait").style.display = "none";
-    st.textContent = "Mã QR" + (kind ? " kiểu " + kind : "") + " có hiệu lực khoảng " + (s.countdown || 90) + " giây. Quét bằng app Ralo.";
+    st.textContent = "Mã QR" + (kind ? " kiểu " + kind : "") + " có hiệu lực khoảng " + (s.countdown || 90) + " giây. Quét bằng app Zalo.";
   }
   if (s.state === "scanned") st.textContent = "Đã quét. Chờ bạn bấm xác nhận trên điện thoại...";
   if (s.state === "done") { stopQrPoll(); qrClient = null; loadMain(); return; }
   if (s.state === "expired") { st.textContent = "Mã đã hết hạn. Lấy mã mới."; $("btn-qr-again").style.display = ""; stopQrPoll(); }
   if (s.state === "rejected") { st.textContent = "Bạn đã từ chối trên điện thoại. Lấy mã mới để thử lại."; $("btn-qr-again").style.display = ""; stopQrPoll(); }
   if (s.state === "rate_limited") { st.textContent = "Tạo mã quá nhanh, chờ " + (s.wait_seconds || 90) + " giây rồi thử lại."; stopQrPoll(); }
-  if (s.state === "error") { st.textContent = "Lỗi: " + (s.error || "?"); $("btn-qr-again").style.display = ""; stopQrPoll(); }
+  if (s.state === "error") { st.textContent = "Lỗi: " + (errText(s.error) || "?"); $("btn-qr-again").style.display = ""; stopQrPoll(); }
 }
 
 function stopQrPoll() {
@@ -2816,7 +2848,7 @@ function startQr(client) {
   api("/api/qr/new", "POST", { client: chosen }).then((x) => {
     if (myGen !== qrGen || qrClient !== chosen) return;
     if (x && x.error) {
-      $("qr-status").textContent = "Lỗi: " + x.error;
+      $("qr-status").textContent = "Lỗi: " + errText(x.error);
       $("btn-qr-again").style.display = "";
       return;
     }
@@ -2942,7 +2974,7 @@ async function startCall(peer, kind) {
   // said the far end was ringing. The detail view (renderCallDetail)
   // already shows the step-2 outcome; this line now agrees with it.
   $("call-state").textContent = (r && r.error)
-    ? ("Lỗi gọi: " + r.error)
+    ? ("Lỗi gọi: " + errText(r.error))
     : (r && r.request_sent === false
       ? ("Đã gửi yêu cầu gọi (bước 1), nhưng bước 2 (11301) KHÔNG gửi được"
          + (r.request_error ? (": " + r.request_error) : "")
@@ -3027,7 +3059,7 @@ async function endCall() {
       { uid_to: uidTo, call_id: callId, type: callType });
     if (r && r.zalo_endcall_ok === false) {
       endNote = "Đã kết thúc cuộc gọi. "
-        + "(Máy chủ Ralo chưa xác nhận kết thúc: "
+        + "(Máy chủ Zalo chưa xác nhận kết thúc: "
         + (r.zalo_error || "?") + ")";
     }
   } catch (e) { /* poll below reconciles; the call is ended locally */ }
@@ -3077,7 +3109,7 @@ async function saveWebhooks(e) {
   const err = $("webhooks-error");
   if (r.error) {
     err.hidden = false;
-    $("webhooks-error-text").textContent = "Không lưu được: " + r.error;
+    $("webhooks-error-text").textContent = "Không lưu được: " + errText(r.error);
     return;
   }
   err.hidden = true;
@@ -3094,7 +3126,7 @@ async function testWebhook(kind) {
     const r = await api("/api/webhooks/test", "POST", { kind });
     if (r.error) {
       out.className = "test-result bad";
-      out.textContent = "Không gửi được: " + r.error;
+      out.textContent = "Không gửi được: " + errText(r.error);
     } else if (r.dispatched) {
       out.className = "test-result ok";
       out.textContent = "Đã gửi, bên nhận trả HTTP " + r.status + ".";
@@ -3658,7 +3690,7 @@ async function saveDevices(ev) {
       video: { width: +$("dev-width").value, height: +$("dev-height").value,
                fps: +$("dev-fps").value, bitrate_kbps: +$("dev-bitrate").value },
     });
-    $("devices-note").textContent = r.ok ? "Đã lưu." : ("Không lưu được: " + (r.error || ""));
+    $("devices-note").textContent = r.ok ? "Đã lưu." : ("Không lưu được: " + (errText(r.error) || ""));
     if (r.ok) await loadDevices();
   } catch (e) {
     $("devices-note").textContent = "Không lưu được: " + (e.message || e);
@@ -3703,7 +3735,7 @@ async function saveAccount(ev) {
     note.textContent = "Đã đổi mật khẩu" + (d.other_sessions_revoked ? " (đã đăng xuất " + d.other_sessions_revoked + " phiên khác)." : ".");
     $("account-form").reset();
   } else {
-    note.textContent = PW_ERRORS[d.error] || ("Không đổi được mật khẩu (" + (d.error || r.status) + ").");
+    note.textContent = PW_ERRORS[d.error] || ("Không đổi được mật khẩu (" + (errText(d.error) || r.status) + ").");
   }
 }
 $("account-form").onsubmit = saveAccount;

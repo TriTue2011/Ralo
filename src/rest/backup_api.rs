@@ -14,7 +14,7 @@ use super::{App, authenticated, error, token};
 
 const DOWNLOAD_CHUNK: u64 = 256_u64 * 1024_u64;
 
-fn require_admin(app: &App, headers: &HeaderMap) -> Result<(), Response> {
+pub(super) fn require_admin(app: &App, headers: &HeaderMap) -> Result<(), Response> {
     if !authenticated(app, headers) {
         return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"));
     }
@@ -79,13 +79,13 @@ pub(super) async fn run_now(State(app): State<Arc<App>>, headers: HeaderMap) -> 
     if let Err(e) = require_admin(&app, &headers) {
         return e;
     }
-    if !app.zalo.has_session() {
+    if !app.zalo.is_logged_in() {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap");
     }
-    let Some(receive) = app.zalo.receive() else {
+    let Some(ingress) = app.zalo.local_ingress() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "kho_nhan_tin_chua_san_sang");
     };
-    let store = receive.ingress.store.clone();
+    let store = ingress.store.clone();
     let data_dir = app.config.data_dir.clone();
     let now = crate::auth::now();
     let res = tokio::task::spawn_blocking(move || {

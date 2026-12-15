@@ -11,9 +11,9 @@ const blockStart = appSrc.indexOf("// ---- Ghim/bỏ ghim từng mục bảng ti
 const blockEnd = appSrc.indexOf("const PIN_URL_RE", blockStart);
 assert.ok(blockStart >= 0 && blockEnd > blockStart, "phải tìm thấy khối chức năng ghim bảng tin trong app.js");
 const featureSource = appSrc.slice(blockStart, blockEnd);
-const boardStart = appSrc.indexOf("    const boardItems = (bd && Array.isArray(bd.items)) ?", appSrc.indexOf("async function buildExtras"));
-const boardEnd = appSrc.indexOf("\n  } else if (!special)", boardStart);
-assert.ok(boardStart >= 0 && boardEnd > boardStart, "phải tìm thấy renderer bảng tin trong buildExtras");
+const boardStart = appSrc.indexOf("function renderGroupBoardBody(el, row, bd) {");
+const boardEnd = appSrc.indexOf("\nfunction infoGroupBoardSubPage(", boardStart);
+assert.ok(boardStart >= 0 && boardEnd > boardStart, "phải tìm thấy renderer bảng tin trong renderGroupBoardBody");
 const boardSource = appSrc.slice(boardStart, boardEnd);
 
 function boardSection(items, feature) {
@@ -21,11 +21,12 @@ function boardSection(items, feature) {
   const out = [];
   const context = {
     bd: { items }, out, h: makeNode, row: group, special: false,
+    put: (_el, node) => out.push(node),
     boardItemTopicId: feature.boardItemTopicId, boardItemTitle: feature.boardItemTitle,
     boardItemTypeLabel: feature.boardItemTypeLabel, isBoardItemPinned: feature.isBoardItemPinned,
     toggleBoardPin: feature.toggleBoardPin,
   };
-  vm.runInNewContext(`${boardSource}\nglobalThis.__boardOut = out;`, context);
+  vm.runInNewContext(`${boardSource}\nrenderGroupBoardBody(null, row, bd);`, context);
   return out[out.length - 1];
 }
 

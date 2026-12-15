@@ -1,6 +1,6 @@
 # Đưa Ralo ra Internet bằng Cloudflare Tunnel (miễn phí)
 
-Mục tiêu: truy cập Ralo từ bất cứ đâu qua tên miền (vd `https://ralo.home-labs.io.vn`)
+Mục tiêu: truy cập Ralo từ bất cứ đâu qua tên miền (vd `https://ralo.example.net`)
 mà **không cần mở cổng router, không cần IP tĩnh**. Dùng **Cloudflare Tunnel** (gói free).
 
 Có **2 cách**. Cách 1 (tích hợp trong Ralo) gọn nhất — chỉ cần dán token.
@@ -9,7 +9,7 @@ Có **2 cách**. Cách 1 (tích hợp trong Ralo) gọn nhất — chỉ cần d
 
 ## Chuẩn bị chung (trên Cloudflare, làm 1 lần)
 
-Cần một tên miền đã thêm vào Cloudflare (vd `home-labs.io.vn`). Chưa có thì mua qua
+Cần một tên miền đã thêm vào Cloudflare (vd `example.net`). Chưa có thì mua qua
 Cloudflare Registrar (giá gốc) hoặc dùng domain sẵn.
 
 1. Vào **Zero Trust** → **Networks** → **Tunnels** → **Create a tunnel**.

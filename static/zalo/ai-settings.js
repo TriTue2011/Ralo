@@ -525,7 +525,7 @@
           busy = false;
           okBtn.disabled = false;
           if (res && res.error) {
-            errEl.textContent = String(res.error);
+            errEl.textContent = String(window.RaloErrors.text(res.error));
             return;
           }
           finish(pin1);
@@ -1216,7 +1216,7 @@
           loadModelsBtn.disabled = false;
           if (!res) return;
           if (res.error) {
-            if (ctx.toast) ctx.toast("Không tải được model: " + res.error, 4500);
+            if (ctx.toast) ctx.toast("Không tải được model: " + window.RaloErrors.text(res.error), 4500);
             return;
           }
           if (!isSavedProbe || res.resolved_base_url_persisted !== false) {
@@ -1969,11 +1969,25 @@
     if (old && typeof old.remove === "function") old.remove();
 
     const st = (ctx.S && ctx.S.status) ? ctx.S.status : null;
+    const isMobile = Boolean(st && st.session_mode === "mobile");
     const versionText = (st && st.version) ? String(st.version) : "Chưa rõ";
-    const loginText = st ? (st.login ? "Đã đăng nhập" : "Chưa đăng nhập") : "Chưa có thông tin";
+    const pcSess = st && st.sessions && st.sessions.pc_web;
+    const pcClient = String((pcSess && pcSess.client) || (st && st.client) || "").toLowerCase();
+    const pcLabel = pcClient === "web" ? "Phiên Web" : pcClient === "pc" ? "Phiên PC" : "Phiên PC/Web";
+    const pcLoggedIn = pcSess ? Boolean(pcSess.logged_in) : Boolean(st && st.login);
+    const loginText = st ? (pcLoggedIn ? "Đã đăng nhập" : "Chưa đăng nhập") : "Chưa có thông tin";
+    const phoneSess = st && st.sessions && st.sessions.phone;
+    let phoneText = "";
+    if (phoneSess || isMobile) {
+      const expired = Boolean(phoneSess && (phoneSess.expired_code || phoneSess.last_error === "expired" || phoneSess.last_error === "session_rejected"));
+      if (expired) phoneText = "Hết hạn";
+      else if (phoneSess && phoneSess.pending_otp) phoneText = "Đang xác minh";
+      else if (phoneSess && phoneSess.logged_in) phoneText = phoneSess.connected ? "Đã kết nối" : "Đã đăng nhập";
+      else phoneText = "Chưa đăng nhập";
+    }
     let wsText = "Chưa có thông tin";
     if (st && st.ws) {
-      if (st.ws.active || st.ws.state === "connected") wsText = "Đang kết nối (WebSocket)";
+      if (st.ws.active || st.ws.state === "connected") wsText = isMobile ? "Đã kết nối (Socket Điện thoại)" : "Đang kết nối (WebSocket)";
       else if (st.ws.state) wsText = String(st.ws.state);
     }
 
@@ -2006,8 +2020,10 @@
       h("dl", { class: "kv" },
         h("dt", {}, "Phiên bản"),
         h("dd", {}, versionText),
-        h("dt", {}, "Phiên Zalo"),
-        h("dd", {}, loginText),
+        !isMobile ? h("dt", {}, pcLabel) : null,
+        !isMobile ? h("dd", {}, loginText) : null,
+        (phoneSess || isMobile) ? h("dt", {}, "Phiên Điện thoại") : null,
+        (phoneSess || isMobile) ? h("dd", {}, phoneText) : null,
         h("dt", {}, "Kết nối"),
         h("dd", {}, wsText)),
       h("div", { class: "wp-actions" },
@@ -2146,6 +2162,7 @@
       renderAiSettings,
       openFeaturesMenu,
       closeFeaturesMenu,
+      openAboutDialog,
     };
   }
 })();

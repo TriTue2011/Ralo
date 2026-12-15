@@ -362,6 +362,7 @@ function loadApp(opts = {}) {
   sandbox.self = sandbox;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/zalo/errors.js"), "utf8"), sandbox);
 
   const sseSrc = fs.readFileSync(path.join(ROOT, "static/zalo/sse.js"), "utf8");
   let appSrc = fs.readFileSync(path.join(ROOT, "static/zalo/app.js"), "utf8");
@@ -708,8 +709,16 @@ describe("macOS desktop call devices", () => {
     assert.ok(findNode(setUi, (n) => n.id === "dev-speaker-url"));
     assert.ok(findNode(setUi, (n) => n.id === "dev-camera-url"));
 
-    hook.S.cm = { id: "77", loaded: true, mic: false, speaker: false, video: false, bmic: false, listen: false, gain: { mic: 100, speaker: 100 } };
-    assert.ok(collectText(hook.mediaToggles()).includes("Mic nhà"));
+    hook.S.cm = { id: "77", loaded: true, mic: false, speaker: false, video: false, bmic: false, bcam: false, listen: false, gain: { mic: 100, speaker: 100 }, srcMenu: "" };
+    const mtBar = hook.mediaToggles();
+    assert.ok(findNode(mtBar, (n) => String(n.className || "").includes("zcall-web-bar")), "expected .zcall-web-bar in non-macOS mediaToggles");
+    assert.ok(findNode(mtBar, (n) => n["data-ctrl"] === "mic"), "expected [data-ctrl='mic'] in .zcall-web-bar");
+    assert.ok(findNode(mtBar, (n) => n["data-pick"] === "mic"), "expected [data-pick='mic'] in .zcall-web-bar");
+    hook.S.cm.srcMenu = "mic";
+    const mtMenuText = collectText(hook.mediaToggles());
+    assert.ok(mtMenuText.includes("Tự động (Home Assistant)"), "expected Auto HA option in .zcall-src-menu");
+    assert.ok(mtMenuText.includes("Thiết bị này"), "expected browser option in .zcall-src-menu");
+    assert.ok(mtMenuText.includes("Nhập URL"), "expected URL option in .zcall-src-menu");
   });
 
   it("9a. Mutation test: removing builtin priority over usb causes priority assertion to fail", async () => {

@@ -97,7 +97,75 @@ fn default_scale() -> String {
     "3.00".to_owned()
 }
 
+/// Hồ sơ thiết bị khai khi đăng nhập chế độ Điện thoại.
+/// `Iphone` (mặc định, giữ nguyên hành vi cũ) = «điện thoại chính»; `Ipad` = «máy tính bảng».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceProfile {
+    Iphone,
+    Ipad,
+}
+
+impl DeviceProfile {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "iphone" | "phone" | "dien_thoai" => Some(Self::Iphone),
+            "ipad" | "tablet" | "may_tinh_bang" => Some(Self::Ipad),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Iphone => "iphone",
+            Self::Ipad => "ipad",
+        }
+    }
+
+    /// (hardware_model, short_model, device_name, width, height, scale)
+    fn spec(self) -> (&'static str, &'static str, &'static str, i32, i32, &'static str) {
+        match self {
+            // Phải khớp default_* ở trên: iPhone 16 Pro 402x874 @3x.
+            Self::Iphone => ("iPhone17,1", DEFAULT_SHORT_MODEL, "iPhone 16 Pro", 402, 874, "3.00"),
+            // ZolaLogin.swift:329-330: iPad16,3 → iPadPro / iPad Pro / 834x1210 @2x.
+            Self::Ipad => ("iPad16,3", "iPadPro", "iPad Pro", 834, 1210, "2.00"),
+        }
+    }
+}
+
 impl MobileDeviceIdentity {
+    /// Hồ sơ hiện tại suy từ `hardware_model` (iPad… ⇒ Ipad, còn lại ⇒ Iphone).
+    pub fn profile(&self) -> DeviceProfile {
+        if self.hardware_model.trim().to_ascii_lowercase().starts_with("ipad") {
+            DeviceProfile::Ipad
+        } else {
+            DeviceProfile::Iphone
+        }
+    }
+
+    /// Đổi hồ sơ thiết bị. Trả `Ok(false)` và KHÔNG đổi gì nếu đã đúng hồ sơ.
+    /// Khi đổi: giữ idfa/vendor_id/phiên bản hệ điều hành, tạo lại zcid (zcid mã hoá chuỗi nền tảng
+    /// «<shortModel>_@<os>_@NJ») và xoá sdkId/device_identifier của ZDK để cấp lại theo model mới.
+    pub fn apply_profile(&mut self, profile: DeviceProfile, now_ms: i64) -> Result<bool, MobileError> {
+        if self.profile() == profile {
+            return Ok(false);
+        }
+        let (hw, short, name, width, height, scale) = profile.spec();
+        let platform_model = platform_string(short, &self.os_version(), false);
+        let zcid = generate_zcid(&self.idfa, &platform_model, now_ms)?;
+        self.hardware_model = hw.to_owned();
+        self.platform_model = platform_model;
+        self.device_name = name.to_owned();
+        self.width = width;
+        self.height = height;
+        self.scale = scale.to_owned();
+        self.zcid = zcid;
+        self.zcid_timestamp_ms = now_ms;
+        self.zdk_sdk_id = None;
+        self.device_identifier = None;
+        self.device_identifier_expires_at_ms = None;
+        Ok(true)
+    }
+
     pub fn generate_new() -> Result<Self, MobileError> {
         let idfa = random_uuid_v4_upper()?;
         let vendor_id = random_uuid_v4_upper()?;
@@ -248,6 +316,10 @@ pub struct MobileSession {
     #[serde(default)]
     pub service_hosts: BTreeMap<String, String>,
     #[serde(default)]
+    pub service_host_lists: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub service_map_synced_at_ms: i64,
+    #[serde(default)]
     pub socket_servers: Vec<SocketServerEntry>,
     #[serde(default)]
     pub key_set_id: Option<String>,
@@ -265,6 +337,8 @@ pub struct MobileSession {
     pub expired_code: Option<i32>,
     #[serde(default)]
     pub expired_reason: Option<String>,
+    #[serde(default)]
+    pub feed_reactions_json: Option<String>,
 }
 
 fn default_api_key() -> String {
@@ -326,6 +400,33 @@ pub fn normalize_friend_host(raw: &str) -> String {
     }
 }
 
+fn is_friend_host_key(key: &str) -> bool {
+    matches!(key, "friend" | "friend_talk" | "friend_talk_s")
+}
+
+fn canonical_alias_keys(key: &str) -> &'static [&'static str] {
+    match key {
+        "friend" => &["friend", "friend_talk_s", "friend_talk"],
+        "tapi" => &["tapi", "tapi_m_s"],
+        "api_talk" => &["api_talk", "api_talk_s"],
+        "register" => &["register", "register_talk_m_s", "register_talk_m"],
+        "register_talk_m_s" => &["register_talk_m_s", "register_talk_m", "register"],
+        "setting" | "system_setting_s" => &["system_setting_s", "setting"],
+        "alias" | "alias_api_s" => &["alias_api_s", "alias"],
+        "failover" | "failover_zaloapp_s" => &["failover_zaloapp_s", "failover"],
+        _ => &[],
+    }
+}
+
+fn normalize_host_for_key(key: &str, raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if is_friend_host_key(key) {
+        normalize_friend_host(trimmed)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 pub fn sanitize_service_hosts(hosts: BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut clean = BTreeMap::new();
     for (k, v) in hosts {
@@ -333,12 +434,45 @@ pub fn sanitize_service_hosts(hosts: BTreeMap<String, String>) -> BTreeMap<Strin
         if trimmed.is_empty() || is_forbidden_web_host(trimmed) {
             continue;
         }
-        let val = if k == "friend" {
+        let val = if is_friend_host_key(&k) {
             normalize_friend_host(trimmed)
         } else {
             trimmed.to_owned()
         };
         clean.insert(k, val);
+    }
+    clean
+}
+
+pub fn sanitize_service_host_lists(
+    lists: BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut clean = BTreeMap::new();
+    for (k, urls) in lists {
+        let mut deduped: Vec<String> = Vec::new();
+        for raw in urls {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || is_forbidden_web_host(trimmed) {
+                continue;
+            }
+            let val = if is_friend_host_key(&k) {
+                normalize_friend_host(trimmed)
+            } else {
+                trimmed.to_owned()
+            };
+            let norm = val.trim().trim_end_matches('/');
+            if norm.is_empty()
+                || deduped
+                    .iter()
+                    .any(|existing| existing.trim().trim_end_matches('/') == norm)
+            {
+                continue;
+            }
+            deduped.push(val);
+        }
+        if !deduped.is_empty() {
+            clean.insert(k, deduped);
+        }
     }
     clean
 }
@@ -351,6 +485,15 @@ impl MobileSession {
         }
         let taken = std::mem::take(&mut self.service_hosts);
         self.service_hosts = sanitize_service_hosts(taken);
+        let taken_lists = std::mem::take(&mut self.service_host_lists);
+        self.service_host_lists = sanitize_service_host_lists(taken_lists);
+        for (k, list) in &self.service_host_lists {
+            if !self.service_hosts.contains_key(k) {
+                if let Some(first) = list.first() {
+                    self.service_hosts.insert(k.clone(), first.clone());
+                }
+            }
+        }
         self.socket_servers
             .retain(|srv| !srv.host_name.trim().is_empty());
         if let Some(ref mut ks_id) = self.key_set_id {
@@ -381,10 +524,47 @@ impl MobileSession {
         if let Some(val) = self.service_hosts.get(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() && !is_forbidden_web_host(trimmed) {
-                return if key == "friend" {
+                return if is_friend_host_key(key) {
                     normalize_friend_host(trimmed)
                 } else {
                     trimmed.to_owned()
+                };
+            }
+        }
+        if let Some(first) = self
+            .service_host_lists
+            .get(key)
+            .and_then(|list| list.iter().find(|u| !u.trim().is_empty() && !is_forbidden_web_host(u)))
+        {
+            return if is_friend_host_key(key) {
+                normalize_friend_host(first)
+            } else {
+                first.trim().to_owned()
+            };
+        }
+        for &alias in canonical_alias_keys(key) {
+            if alias == key {
+                continue;
+            }
+            if let Some(val) = self.service_hosts.get(alias) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && !is_forbidden_web_host(trimmed) {
+                    return if is_friend_host_key(key) || is_friend_host_key(alias) {
+                        normalize_friend_host(trimmed)
+                    } else {
+                        trimmed.to_owned()
+                    };
+                }
+            }
+            if let Some(first) = self
+                .service_host_lists
+                .get(alias)
+                .and_then(|list| list.iter().find(|u| !u.trim().is_empty() && !is_forbidden_web_host(u)))
+            {
+                return if is_friend_host_key(key) || is_friend_host_key(alias) {
+                    normalize_friend_host(first)
+                } else {
+                    first.trim().to_owned()
                 };
             }
         }
@@ -393,6 +573,173 @@ impl MobileSession {
         } else {
             default_url.to_owned()
         }
+    }
+
+    /// Resolves ordered, deduplicated host candidates from `service_hosts`, `service_host_lists`, and `defaults`.
+    pub fn resolved_service_hosts(&self, keys: &[&str], defaults: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |candidate: String| {
+            let norm = candidate.trim().trim_end_matches('/').to_owned();
+            if norm.is_empty() || is_forbidden_web_host(&norm) {
+                return;
+            }
+            if !out.iter().any(|existing| existing == &norm) {
+                out.push(norm);
+            }
+        };
+
+        for &key in keys {
+            if let Some(raw) = self.service_hosts.get(key) {
+                if !raw.trim().is_empty() && !is_forbidden_web_host(raw) {
+                    push_unique(normalize_host_for_key(key, raw));
+                }
+            }
+            if let Some(list) = self.service_host_lists.get(key) {
+                for raw in list {
+                    if !raw.trim().is_empty() && !is_forbidden_web_host(raw) {
+                        push_unique(normalize_host_for_key(key, raw));
+                    }
+                }
+            }
+        }
+
+        let has_friend = keys.iter().any(|k| is_friend_host_key(k));
+        for &def in defaults {
+            let trimmed = def.trim().trim_end_matches('/');
+            if trimmed.is_empty() || is_forbidden_web_host(trimmed) {
+                continue;
+            }
+            let val = if has_friend {
+                normalize_friend_host(trimmed)
+            } else {
+                trimmed.to_owned()
+            };
+            push_unique(val);
+        }
+        out
+    }
+
+    /// Returns `[base_url, ...remaining hosts]` from any `service_host_lists` entry containing `base_url`.
+    pub fn fallback_hosts_for_base(&self, base_url: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let primary = base_url.trim().trim_end_matches('/').to_owned();
+        if primary.is_empty() || is_forbidden_web_host(&primary) {
+            return out;
+        }
+        let primary_lower = primary.to_ascii_lowercase();
+        out.push(primary);
+
+        for list in self.service_host_lists.values() {
+            let contains_primary = list
+                .iter()
+                .any(|u| u.trim().trim_end_matches('/').to_ascii_lowercase() == primary_lower);
+            if !contains_primary {
+                continue;
+            }
+            for u in list {
+                let norm = u.trim().trim_end_matches('/').to_owned();
+                if norm.is_empty() || is_forbidden_web_host(&norm) {
+                    continue;
+                }
+                if !out
+                    .iter()
+                    .any(|existing| existing.to_ascii_lowercase() == norm.to_ascii_lowercase())
+                {
+                    out.push(norm);
+                }
+            }
+        }
+        out
+    }
+
+    /// Merges a `service_map_all.bin` / `uploadConfig` host map into the session and refreshes convenience fields.
+    pub fn apply_service_map(
+        &mut self,
+        incoming: BTreeMap<String, Vec<String>>,
+        synced_at_ms: i64,
+    ) {
+        let clean = sanitize_service_host_lists(incoming);
+        let incoming_keys: std::collections::BTreeSet<String> = clean.keys().cloned().collect();
+        for (k, urls) in clean {
+            if let Some(first) = urls.first() {
+                self.service_hosts.insert(k.clone(), first.clone());
+            }
+            self.service_host_lists.insert(k, urls);
+        }
+
+        const ALIAS_MIRRORS: &[(&str, &[&str])] = &[
+            ("tapi", &["tapi_m_s"]),
+            ("friend", &["friend_talk_s", "friend_talk"]),
+            ("api_talk", &["api_talk_s"]),
+            ("register", &["register_talk_m_s", "register_talk_m"]),
+            ("setting", &["system_setting_s"]),
+            ("alias", &["alias_api_s"]),
+            ("failover", &["failover_zaloapp_s"]),
+        ];
+        for &(target, sources) in ALIAS_MIRRORS {
+            if incoming_keys.contains(target) {
+                continue;
+            }
+            for &src in sources {
+                if let Some(list) = self.service_host_lists.get(src).cloned() {
+                    if let Some(first) = list.first() {
+                        self.service_hosts.insert(target.to_owned(), first.clone());
+                    }
+                    self.service_host_lists.insert(target.to_owned(), list);
+                    break;
+                }
+            }
+        }
+
+        if let Some(h) = self.service_hosts.get("fe_mc").cloned() {
+            self.femc_host = h;
+        }
+        if let Some(h) = self.service_hosts.get("fe_gr").cloned() {
+            self.mfetch_host = h;
+        }
+        if let Some(h) = self.service_hosts.get("group_api").cloned() {
+            self.group_api_host = h;
+        }
+        if let Some(h) = self
+            .service_hosts
+            .get("tapi")
+            .or_else(|| self.service_hosts.get("tapi_m_s"))
+            .cloned()
+        {
+            self.tapi_host = h;
+        }
+        if let Some(h) = self
+            .service_hosts
+            .get("friend")
+            .or_else(|| self.service_hosts.get("friend_talk_s"))
+            .or_else(|| self.service_hosts.get("friend_talk"))
+            .cloned()
+        {
+            self.friend_host = normalize_friend_host(&h);
+        }
+        if let Some(h) = self
+            .service_hosts
+            .get("failover_zaloapp_s")
+            .or_else(|| self.service_hosts.get("failover"))
+            .cloned()
+        {
+            let trimmed = h.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && !is_forbidden_web_host(trimmed) {
+                self.failover_url = trimmed.to_owned();
+                self.failover_url_e2ee = format!("{trimmed}/api/e2e");
+            }
+        }
+        if synced_at_ms > 0 {
+            self.service_map_synced_at_ms = synced_at_ms;
+        }
+        self.sanitize();
+    }
+
+    pub fn needs_service_map_sync(&self, now_ms: i64) -> bool {
+        (self.service_hosts.is_empty() && self.service_host_lists.is_empty())
+            || self.service_map_synced_at_ms <= 0
+            || now_ms.saturating_sub(self.service_map_synced_at_ms)
+                >= DEFAULT_SERVICE_MAP_SYNC_TTL_MS
     }
 
     pub fn decoded_key_set_value(&self) -> Option<[u8; 32]> {
@@ -594,6 +941,8 @@ mod tests {
             group_ids: vec![1, 2],
             session_box_tokens: BTreeMap::new(),
             service_hosts,
+            service_host_lists: BTreeMap::new(),
+            service_map_synced_at_ms: 0,
             socket_servers: vec![],
             key_set_id: Some("m8Qp2Vx9Lz4Rn7Tw".into()),
             key_set_value: Some(STANDARD.encode([0x55_u8; 32])),
@@ -603,6 +952,7 @@ mod tests {
             login_phone: Some("+84912345678".into()),
             expired_code: None,
             expired_reason: None,
+            feed_reactions_json: None,
         }
     }
 
@@ -651,5 +1001,66 @@ mod tests {
         assert!(!dbg.contains("100000101"));
         assert!(!dbg.contains("tok_secret"));
         assert!(!dbg.contains("912345678"));
+    }
+
+    #[test]
+    fn device_profile_default_is_iphone_and_unchanged() {
+        assert_eq!(DeviceProfile::parse("iphone"), Some(DeviceProfile::Iphone));
+        assert_eq!(DeviceProfile::parse(" iPad "), Some(DeviceProfile::Ipad));
+        assert_eq!(DeviceProfile::parse("tablet"), Some(DeviceProfile::Ipad));
+        assert_eq!(DeviceProfile::parse("android"), None);
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        assert_eq!(dev.profile(), DeviceProfile::Iphone);
+        assert_eq!(dev.hardware_model, "iPhone17,1");
+        assert_eq!(dev.platform_model, "iP16Pro_@26.3.1_@NJ");
+        assert_eq!(dev.device_name, "iPhone 16 Pro");
+        assert_eq!((dev.width, dev.height, dev.scale.as_str()), (402, 874, "3.00"));
+        let mut same = dev.clone();
+        assert!(!same.apply_profile(DeviceProfile::Iphone, 42).unwrap());
+        assert_eq!(same, dev);
+        // Tệp cũ (chưa có trường hồ sơ) vẫn đọc ra iPhone.
+        let mut old = serde_json::to_value(&dev).unwrap();
+        old.as_object_mut().unwrap().remove("hardware_model");
+        let old: MobileDeviceIdentity = serde_json::from_value(old).unwrap();
+        assert_eq!(old.profile(), DeviceProfile::Iphone);
+    }
+
+    #[test]
+    fn apply_ipad_profile_rebuilds_zcid_and_persists_per_account_file() {
+        let mut dev = MobileDeviceIdentity::generate_new().unwrap();
+        dev.zdk_sdk_id = Some("sdk_old".into());
+        dev.device_identifier = Some("2001.OLD".into());
+        dev.device_identifier_expires_at_ms = Some(4_102_444_800_000);
+        let (idfa, vendor, old_zcid) = (dev.idfa.clone(), dev.vendor_id.clone(), dev.zcid.clone());
+        assert!(dev.apply_profile(DeviceProfile::Ipad, 1_700_000_000_123).unwrap());
+        assert_eq!(dev.profile(), DeviceProfile::Ipad);
+        assert_eq!(dev.hardware_model, "iPad16,3");
+        assert_eq!(dev.platform_model, "iPadPro_@26.3.1_@NJ");
+        assert_eq!(dev.device_name, "iPad Pro");
+        assert_eq!((dev.width, dev.height, dev.scale.as_str()), (834, 1210, "2.00"));
+        assert_eq!((dev.idfa.as_str(), dev.vendor_id.as_str()), (idfa.as_str(), vendor.as_str()));
+        assert_ne!(dev.zcid, old_zcid);
+        assert_eq!(dev.zcid_timestamp_ms, 1_700_000_000_123);
+        assert_eq!(
+            crate::mobile::crypto::extract_zcid_identity(&dev.zcid),
+            (idfa.clone(), "iPadPro_@26.3.1_@NJ".to_owned())
+        );
+        assert!(dev.zdk_sdk_id.is_none() && dev.device_identifier.is_none());
+        assert!(dev.device_identifier_expires_at_ms.is_none());
+        assert_eq!(dev.short_model(), "iPadPro");
+
+        let root = Fixture::new();
+        let store = MobileSessionStore::new(&root.0);
+        store.save(&MobileStateFile { device: Some(dev.clone()), session: None, updated_at_ms: 1 }).unwrap();
+        let loaded = store.load().unwrap().device.unwrap();
+        assert_eq!(loaded, dev);
+        assert_eq!(loaded.profile(), DeviceProfile::Ipad);
+
+        // Quay lại iPhone khôi phục đúng hồ sơ mặc định.
+        let mut back = loaded;
+        assert!(back.apply_profile(DeviceProfile::Iphone, 1_700_000_000_456).unwrap());
+        assert_eq!(back.hardware_model, "iPhone17,1");
+        assert_eq!(back.platform_model, "iP16Pro_@26.3.1_@NJ");
+        assert_eq!((back.width, back.height, back.scale.as_str()), (402, 874, "3.00"));
     }
 }

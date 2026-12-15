@@ -180,14 +180,19 @@ fn evaluate(template: &Value, input: &Value, thread: &str, device: &str) -> Resu
         }
         "int" | "optional_int" | "page" => {
             if value.is_none() && op == "optional_int" { return Ok(None); }
-            let n = value.or(expr.get(2)).ok_or_else(required)?;
-            let mut n = number(n).ok_or_else(wrong_type)?;
+            let raw = value.or(expr.get(2)).ok_or_else(required)?;
             if op == "page" {
+                let mut n = number(raw).ok_or_else(wrong_type)?;
                 let default = expr[2].as_i64().unwrap();
                 let max = expr[3].as_i64().unwrap();
                 n = if n == 0 { default } else { n.clamp(1, max) };
+                json!(n)
+            } else if let Some(n) = number(raw) {
+                json!(n)
+            } else {
+                let u = raw.as_u64().or_else(|| raw.as_str()?.trim().parse::<u64>().ok()).ok_or_else(wrong_type)?;
+                json!(u)
             }
-            json!(n)
         }
         "bool" | "bool01" | "optional_bool" => {
             if value.is_none() && op == "optional_bool" { return Ok(None); }

@@ -589,16 +589,16 @@ impl Input {
             }
             Source::Browser(feed) => {
                 input.browser = Some(feed);
-                &["-protocol_whitelist", "pipe", "-fflags", "nobuffer", "-f", "mjpeg", "-framerate", "15", "-i", "pipe:0"]
+                &["-protocol_whitelist", "pipe", "-fflags", "nobuffer", "-f", "mjpeg", "-framerate", "20", "-i", "pipe:0"]
             }
             Source::Network(url) if matches!(url.scheme(), "http" | "https") => {
                 input.http = Some(http(url, allow_loopback).await?);
-                &["-protocol_whitelist", "pipe", "-format_whitelist", FILE_FORMATS, "-i", "pipe:0"]
+                &["-protocol_whitelist", "pipe", "-format_whitelist", FILE_FORMATS, "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "500000", "-analyzeduration", "500000", "-i", "pipe:0"]
             }
             Source::Network(url) if matches!(url.scheme(), "rtsp" | "rtsps") => {
                 let (rtsp, local_url) = Rtsp::prepare(&url, allow_loopback).await?;
                 input.rtsp = Some(rtsp);
-                input.args = ["-protocol_whitelist", "rtp,tcp", "-rtsp_transport", "tcp", "-f", "rtsp", "-i"]
+                input.args = ["-protocol_whitelist", "rtp,tcp", "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "500000", "-analyzeduration", "500000", "-f", "rtsp", "-i"]
                     .into_iter().map(str::to_owned).chain([local_url]).collect();
                 return Ok(input);
             }
@@ -1147,7 +1147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_source_uses_nobuffer_mjpeg_framerate_15_without_wallclock_timestamps() {
+    async fn browser_source_uses_nobuffer_mjpeg_framerate_20_without_wallclock_timestamps() {
         let input = Input::prepare(
             Source::Browser(crate::calls::browser_cam::BrowserFeed::new()),
             false,
@@ -1164,11 +1164,66 @@ mod tests {
                 "-f",
                 "mjpeg",
                 "-framerate",
-                "15",
+                "20",
                 "-i",
                 "pipe:0",
             ]
         );
         assert!(!input.args.iter().any(|arg| arg == "-use_wallclock_as_timestamps"));
+    }
+
+    #[tokio::test]
+    async fn http_and_rtsp_sources_include_low_latency_flags() {
+        let server = crate::test_support::FakeZalo::spawn(axum::Router::new().route(
+            "/cam",
+            axum::routing::get(|| async { b"ok".as_slice() }),
+        ))
+        .await;
+        let http_url = Url::parse(&format!("http://{}/cam", server.addr)).unwrap();
+        let http_input = Input::prepare(Source::Network(http_url), true).await.unwrap();
+        assert_eq!(
+            http_input.args,
+            [
+                "-protocol_whitelist",
+                "pipe",
+                "-format_whitelist",
+                FILE_FORMATS,
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-probesize",
+                "500000",
+                "-analyzeduration",
+                "500000",
+                "-i",
+                "pipe:0",
+            ]
+        );
+
+        let rtsp_url = Url::parse("rtsp://127.0.0.1:554/stream").unwrap();
+        let rtsp_input = Input::prepare(Source::Network(rtsp_url), true).await.unwrap();
+        assert_eq!(
+            rtsp_input.args[..15],
+            [
+                "-protocol_whitelist",
+                "rtp,tcp",
+                "-rtsp_transport",
+                "tcp",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-probesize",
+                "500000",
+                "-analyzeduration",
+                "500000",
+                "-f",
+                "rtsp",
+                "-i",
+            ]
+        );
+        assert_eq!(rtsp_input.args.len(), 16);
+        assert!(rtsp_input.args[15].starts_with("rtsp://127.0.0.1:"));
     }
 }

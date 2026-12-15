@@ -415,6 +415,7 @@ function loadLegacyApp(opts = {}) {
   setCallsTimer: (t) => { callsTimer = t; },
 };`;
 
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/zalo/errors.js"), "utf8"), sandbox);
   vm.runInContext(wrapped, sandbox);
 
   // Enhance call-audio element with pause/load spies to detect media stop calls
@@ -680,7 +681,7 @@ describe("Classic WebUI audit fixes", () => {
     await flushMicrotasks(50);
     await api2.startCall({ id: "333", type: "user", name: "Alice" });
     assert.equal(getEl2("view-call").style.display, "", "view-call must remain visible on startCall error");
-    assert.ok(getEl2("call-state").textContent.includes("relays_failed"), "call-state must keep error message");
+    assert.ok(getEl2("call-state").textContent.includes("Chưa thực hiện được thao tác"), "call-state must keep error message");
   });
 
   it("(e) browser mic / audio leaks, MediaRecorder fallback, stopCallMedia, and POST cap", async () => {
@@ -951,7 +952,7 @@ describe("Classic WebUI audit fixes", () => {
     assert.equal(getEl("chat-empty").hidden, true);
     assert.equal(getEl("chat-notice").hidden, false);
     assert.ok(getEl("chat-notice").textContent.includes("1/2"));
-    assert.ok(getEl("chat-notice").textContent.includes("upstream_timeout"));
+    assert.ok(getEl("chat-notice").textContent.includes("Hết thời gian chờ máy chủ Zalo"));
     assert.equal(getEl("chat-input").value, "b".repeat(1000));
 
     getEl("btn-chat-send").click();
@@ -1049,7 +1050,7 @@ describe("Classic WebUI audit fixes", () => {
     case3.api.setCurrentThread({ id: "t1", type: "user", name: "Peer 1" });
     await case3.api.loadThreadHistory();
     assert.equal(case3.getEl("chat-notice").hidden, false);
-    assert.ok(case3.getEl("chat-notice").textContent.includes("upstream_timeout"));
+    assert.ok(case3.getEl("chat-notice").textContent.includes("Hết thời gian chờ máy chủ Zalo"));
 
     // Case 4: non-partial error without partial: true restores full original text
     case3.sandbox._fetch = async (url) => {
@@ -1063,7 +1064,7 @@ describe("Classic WebUI audit fixes", () => {
     await case3.api.sendChatText();
     assert.equal(case3.getEl("chat-input").value, "hello world");
     assert.equal(case3.getEl("chat-notice").hidden, false);
-    assert.equal(case3.getEl("chat-notice").textContent, "Lỗi gửi tin: send_failed");
+    assert.equal(case3.getEl("chat-notice").textContent, "Lỗi gửi tin: Chưa thực hiện được thao tác. Vui lòng thử lại.");
   });
 
   it("(k) svcSpecialForm send_message handles partial response: keeps only remaining, resets formatting/emoji on retry, avoids resending delivered prefix", async () => {
@@ -1119,7 +1120,7 @@ describe("Classic WebUI audit fixes", () => {
       "Tiêu đề",
       "Màu cho chế độ auto",
       "Emoji (chèn đầu tin)",
-      "Emoji Ralo (mã /-heart…)",
+      "Emoji Zalo (mã /-heart…)",
       "Tự thêm emoji",
       "Tự nhấn mạnh số (màu)",
     ];
@@ -1138,7 +1139,7 @@ describe("Classic WebUI audit fixes", () => {
       fieldsByLabel["Tiêu đề"].value = "on";
       fieldsByLabel["Màu cho chế độ auto"].value = "green";
       fieldsByLabel["Emoji (chèn đầu tin)"].value = "ok";
-      fieldsByLabel["Emoji Ralo (mã /-heart…)"].value = "heart";
+      fieldsByLabel["Emoji Zalo (mã /-heart…)"].value = "heart";
       fieldsByLabel["Tự thêm emoji"].value = "true";
       fieldsByLabel["Tự nhấn mạnh số (màu)"].value = "red";
     };
@@ -1197,7 +1198,7 @@ describe("Classic WebUI audit fixes", () => {
     }
     assert.ok(getEl("svc-result").className.includes("svc-err"));
     assert.ok(getEl("svc-result").textContent.includes("1/2"));
-    assert.ok(getEl("svc-result").textContent.includes("upstream_timeout"));
+    assert.ok(getEl("svc-result").textContent.includes("Hết thời gian chờ máy chủ Zalo"));
 
     // Retry: click Gửi again -> must send only remaining 1000 chars without re-applying format/style/emoji
     sendBtn.click();
@@ -1255,7 +1256,7 @@ describe("Classic WebUI audit fixes", () => {
     assert.equal(sendCalls[3].body.message, "tail-part");
     assert.equal(textarea.value, "tail-part");
     assert.ok(getEl("svc-result").className.includes("svc-err"));
-    assert.ok(getEl("svc-result").textContent.includes("temp_down"));
+    assert.ok(getEl("svc-result").textContent.includes("Chưa thực hiện được thao tác"));
 
     sendBtn.click();
     await flushMicrotasks();
@@ -1305,6 +1306,6 @@ describe("Classic WebUI audit fixes", () => {
     assert.equal(textarea.value, "hello *world*");
     assert.equal(fieldsByLabel["Định dạng chữ"].value, "markdown");
     assert.equal(fieldsByLabel["Emoji (chèn đầu tin)"].value, "ok");
-    assert.equal(getEl("svc-result").textContent, "Lỗi: send_failed");
+    assert.equal(getEl("svc-result").textContent, "Lỗi: Chưa thực hiện được thao tác. Vui lòng thử lại.");
   });
 });

@@ -750,6 +750,99 @@ pub fn self_group_membership(act: &str, inner: &Value, own: &str) -> Option<&'st
     }
 }
 
+fn group_control_act_to_msg_type(act: &str) -> Option<&'static str> {
+    match act.trim().to_ascii_lowercase().as_str() {
+        "join" | "add_member" | "invite" | "join_request" | "join_appr" => {
+            Some("group.join.v2")
+        }
+        "leave" | "leave_group" | "out_group" | "member_leave" => Some("group.leave"),
+        "remove_member" | "kick" | "kick_member" | "remove_user" | "remove_mem" => {
+            Some("group.remove_member")
+        }
+        "add_admin" | "add_deputy" | "promote_admin" => Some("group.add.admin"),
+        "remove_admin" | "remove_deputy" | "demote_admin" => Some("group.remove.admin"),
+        "new_owner" | "change_owner" | "change_creator" => Some("group.change.owner"),
+        "block_member" | "add_block_member" => Some("group.block"),
+        "unblock_member" | "remove_block_member" => Some("group.unblock"),
+        "update" | "update_info" => Some("group.update"),
+        "update_name" => Some("group.update_name"),
+        "update_avatar" => Some("group.update_avatar"),
+        "update_setting" | "update_settings" => Some("group.update.setting"),
+        "new_link" | "update_link" | "enable_link" | "disable_link" => Some("group.link"),
+        "update_topic" | "pin_topic" | "pin" => Some("group.update.topic"),
+        "remove_topic" | "unpin_topic" | "unpin" => Some("group.remove.topic"),
+        "destroy" | "disperse" | "disperse_group" | "delete" | "dissolve" | "group_disperse" => {
+            Some("group.destroy")
+        }
+        "reject" | "reject_join" => Some("group.reject"),
+        "cancel_invite" | "invited_cancel" => Some("group.invited.cancel"),
+        _ => None,
+    }
+}
+
+fn group_event_family(msg_type: &str) -> &str {
+    match msg_type {
+        "group.join.v2" | "group.join" | "group.invite" | "group.add_member" => "join",
+        "group.leave" => "leave",
+        "group.force.leave.v2" | "group.force.leave" | "group.kick" | "group.remove_member" => {
+            "remove_member"
+        }
+        "group.add.admin" => "add_admin",
+        "group.remove.admin" => "remove_admin",
+        "group.change.owner" | "group.new_owner" | "group.change_owner" => "change_owner",
+        "group.update.block" | "group.block" | "group.unblock" => "block",
+        "group.update" | "group.update_name" | "group.update_avatar" => "update",
+        "group.update.setting" => "update_setting",
+        "group.link" => "link",
+        "group.update.topic" | "group.pin" => "topic_pin",
+        "group.remove.topic" | "group.unpin" => "topic_unpin",
+        "group.delete" | "group.destroy" | "group.disperse" => "destroy",
+        _ => msg_type,
+    }
+}
+
+fn group_system_semantic_keys(
+    prefix: &str,
+    group: &str,
+    msg_type: &str,
+    msg: &Value,
+) -> Vec<String> {
+    let ts_sec = msg["time"]
+        .as_i64()
+        .or_else(|| {
+            msg["time"]
+                .as_f64()
+                .filter(|t| t.is_finite())
+                .map(|t| t as i64)
+        })
+        .unwrap_or(0_i64);
+    if group.is_empty() || ts_sec <= 0_i64 {
+        return Vec::new();
+    }
+    let family = group_event_family(msg_type);
+    let actor = text(&msg["system_event"]["actor_id"]);
+    let actor_norm = if actor == "0" { "" } else { actor.as_str() };
+    let mut targets: Vec<String> = msg["system_event"]["target_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .filter(|s| !s.is_empty() && s != "0")
+        .collect();
+    targets.sort();
+    targets.dedup();
+    let targets_str = targets.join(",");
+    let bucket = ts_sec / 10_i64;
+    let mut keys = Vec::new();
+    for b in (bucket - 1_i64)..=(bucket + 1_i64) {
+        keys.push(format!("{prefix}:{group}:{family}:{actor_norm}:{targets_str}:{b}"));
+        if !targets.is_empty() {
+            keys.push(format!("{prefix}_t:{group}:{family}:{targets_str}:{b}"));
+        }
+    }
+    keys
+}
+
 /// Chữ giữ chỗ của tin hệ thống (chat.py `_PLACEHOLDER_TEXT`).
 fn placeholder_text(msg_type: &str) -> Option<&'static str> {
     match msg_type { "chat.sticker" => Some("[Sticker]"), "chat.undo" => Some("Một tin nhắn đã được thu hồi"), _ => None }
@@ -760,28 +853,184 @@ fn placeholder_text(msg_type: &str) -> Option<&'static str> {
 pub fn system_text(msg_type: &str, content: &Value, item: &Value) -> String {
     if let Some(t) = placeholder_text(msg_type) { return t.to_owned(); }
     let params = parsed(&content["params"]);
-    let Some(msg) = params.get("msg").filter(|m| m.is_object()) else { return String::new(); };
-    let template = ["vi","en"].iter().filter_map(|k| msg.get(*k).and_then(Value::as_str)).find(|s| !s.is_empty()).map(str::to_owned)
-        .or_else(|| msg.as_object().into_iter().flat_map(|o| o.values()).filter_map(Value::as_str).find(|s| !s.is_empty()).map(str::to_owned))
-        .unwrap_or_default();
+    let msg_opt = params.get("msg").or_else(|| content.get("msg"));
+    let template = match msg_opt {
+        Some(msg) if msg.is_object() => ["vi", "en"]
+            .iter()
+            .filter_map(|k| msg.get(*k).and_then(Value::as_str))
+            .find(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                msg.as_object()
+                    .into_iter()
+                    .flat_map(|o| o.values())
+                    .filter_map(Value::as_str)
+                    .find(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default(),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => String::new(),
+    };
     if template.is_empty() { return String::new(); }
     let actor = [text(&params["dName"]), text(&item["dName"])].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "Ai đó".into());
-    let object = ["question","groupName","title","name","text"].iter().map(|k| text(&params[*k])).find(|s| !s.is_empty()).unwrap_or_default();
+    let object = ["question","groupName","title","name","text","ttl","duration","time","value"].iter().map(|k| text(&params[*k])).find(|s| !s.is_empty()).unwrap_or_default();
     template.replace("%1$s", &actor).replace("%2$s", &object).trim().to_owned()
 }
 
-/// Bản ghi cuộc gọi Zalo tự tạo: `chat.recommended` + content {action: «recommened.calltime»|«recommened.misscall», params{callId, duration, isCaller}}.
-/// `title` của Zalo chỉ là chữ giữ chỗ «sendBubbleMessage»; chữ hiển thị do CLIENT dựng từ action + duration (port `call_record_info`).
+fn is_auto_delete_text(lower: &str) -> bool {
+    lower.contains("đặt thời gian tự xóa")
+        || lower.contains("đặt thời gian tự xoá")
+        || lower.contains("tắt tin nhắn tự xóa")
+        || lower.contains("tắt tin nhắn tự xoá")
+        || lower.contains("thời gian tự xóa")
+        || lower.contains("thời gian tự xoá")
+        || lower.contains("tin nhắn tự xóa")
+        || lower.contains("tin nhắn tự xoá")
+        || lower.contains("disappearing")
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let wlen = word.len();
+    haystack.match_indices(word).any(|(idx, _)| {
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_idx = idx + wlen;
+        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+        left_ok && right_ok
+    })
+}
+
+pub fn auto_delete_notice_info(
+    msg_type: &str,
+    message_kind: &str,
+    content: &Value,
+    raw: &Value,
+    text_value: &str,
+) -> Option<Value> {
+    let mt_low = msg_type.trim().to_ascii_lowercase();
+    let raw_mt = parse_i64_field(raw, "msgType")
+        .or_else(|| parse_i64_field(raw, "cliMsgType"))
+        .or_else(|| parse_i64_field(raw, "mt"));
+    let is_system_msg = message_kind == "system"
+        || matches!(mt_low.as_str(), "msginfo.actionlist" | "45" | "nf4")
+        || mt_low.contains("autodelete")
+        || mt_low.contains("auto_delete")
+        || raw_mt == Some(45_i64);
+    if !is_system_msg || mt_low == "chat.undo" {
+        return None;
+    }
+
+    let params = parsed(&content["params"]);
+    let action_low = first(content, &["action"]).to_ascii_lowercase();
+    let param_action_low = first(&params, &["action", "type"]).to_ascii_lowercase();
+    let text_low = text_value.to_lowercase();
+    let raw_text_low = first_text(raw, &["message", "text", "body"]).to_lowercase();
+    let actionlist_match = content
+        .get("actionlist")
+        .or_else(|| params.get("actionlist"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            let s = Value::Array(arr.clone()).to_string().to_lowercase();
+            s.contains("autodelete")
+                || s.contains("auto_delete")
+                || s.contains("disappearing")
+                || is_auto_delete_text(&s)
+        });
+
+    let matches_signal = mt_low.contains("autodelete")
+        || mt_low.contains("auto_delete")
+        || action_low.contains("autodelete")
+        || action_low.contains("auto_delete")
+        || param_action_low.contains("autodelete")
+        || param_action_low.contains("auto_delete")
+        || actionlist_match
+        || is_auto_delete_text(&text_low)
+        || is_auto_delete_text(&raw_text_low);
+
+    if !matches_signal {
+        return None;
+    }
+
+    let has_text = |patterns: &[&str]| {
+        patterns
+            .iter()
+            .any(|p| text_low.contains(p) || raw_text_low.contains(p))
+    };
+    let ttl_param = parse_i64_field(&params, "ttl").or_else(|| parse_i64_field(content, "ttl"));
+    let state = if ttl_param == Some(0_i64)
+        || action_low.contains("off")
+        || param_action_low.contains("off")
+        || has_text(&["tắt", "ngừng", "huỷ", "hủy", "turned off", "turn off", "disable"])
+        || contains_ascii_word(&text_low, "off")
+        || contains_ascii_word(&raw_text_low, "off")
+    {
+        "off"
+    } else if action_low.contains("change")
+        || action_low.contains("update")
+        || param_action_low.contains("change")
+        || param_action_low.contains("update")
+        || has_text(&["đổi", "thay đổi", "cập nhật", "change", "update"])
+    {
+        "change"
+    } else {
+        "on"
+    };
+
+    Some(json!({
+        "state": state,
+        "source": "zalo",
+    }))
+}
+
+/// Bản ghi cuộc gọi Zalo tự tạo: `chat.recommended` + content {action: «recommened.calltime»|«recommened.misscall»|«recommened.groupcall», params{callId, calltype|callType, duration, isCaller}}.
+/// `title` của Zalo chỉ là chữ giữ chỗ «sendBubbleMessage»; chữ hiển thị do CLIENT dựng từ action + calltype + duration (port `call_record_info`).
 pub fn call_record_info(msg_type: &str, content: &Value) -> Option<Value> {
     if msg_type != "chat.recommended" || !content.is_object() { return None; }
     let action = text(&content["action"]);
-    if action != "recommened.calltime" && action != "recommened.misscall" { return None; }
+    if !matches!(action.as_str(), "recommened.calltime" | "recommened.misscall" | "recommened.groupcall") {
+        return None;
+    }
     let params = parsed(&content["params"]);
+    let call_type_num = parse_i64_field(&params, "calltype")
+        .or_else(|| parse_i64_field(&params, "callType"))
+        .unwrap_or(0);
+    let is_video = call_type_num == 1;
+    let is_group = action == "recommened.groupcall";
     let missed = action == "recommened.misscall";
     let duration = params["duration"].as_i64().or_else(|| text(&params["duration"]).parse::<i64>().ok()).unwrap_or(0).max(0);
-    let label = if missed { "Cuộc gọi nhỡ".to_owned() } else if duration > 0 { format!("Cuộc gọi · {}:{:02}", duration / 60, duration % 60) } else { "Cuộc gọi".to_owned() };
-    Some(json!({"call_id":text(&params["callId"]),"duration":duration,"missed":missed,"is_caller":params["isCaller"].as_bool().unwrap_or(false)
-        || text(&params["isCaller"]) == "1" || text(&params["isCaller"]).eq_ignore_ascii_case("true"),"text":label}))
+    let label = if is_group {
+        let base = if is_video { "Cuộc gọi video nhóm" } else { "Cuộc gọi nhóm" };
+        if duration > 0 {
+            format!("{base} · {}:{:02}", duration / 60, duration % 60)
+        } else {
+            base.to_owned()
+        }
+    } else if missed {
+        if is_video { "Cuộc gọi video nhỡ".to_owned() } else { "Cuộc gọi nhỡ".to_owned() }
+    } else if is_video {
+        if duration > 0 {
+            format!("Cuộc gọi video · {}:{:02}", duration / 60, duration % 60)
+        } else {
+            "Cuộc gọi video".to_owned()
+        }
+    } else if duration > 0 {
+        format!("Cuộc gọi · {}:{:02}", duration / 60, duration % 60)
+    } else {
+        "Cuộc gọi".to_owned()
+    };
+    let call_type = if is_group { "group" } else if is_video { "video" } else { "user" };
+    Some(json!({
+        "call_id": text(&params["callId"]),
+        "duration": duration,
+        "missed": missed,
+        "is_video": is_video,
+        "call_type": call_type,
+        "is_caller": params["isCaller"].as_bool().unwrap_or(false)
+            || text(&params["isCaller"]) == "1"
+            || text(&params["isCaller"]).eq_ignore_ascii_case("true"),
+        "text": label
+    }))
 }
 
 /// (poll_id, câu hỏi) của tin bình chọn `group.poll` (port `_poll_ref`).
@@ -1155,17 +1404,212 @@ fn heal_inner(message: &Value, own: &str) -> Value {
             return out;
         }
     }
+    if message["recalled"] == true || !raw.is_object() {
+        return message.clone();
+    }
     let kind = message["kind"].as_str().unwrap_or("text");
-    if kind != "text" && kind != "system" { return message.clone(); }
+    let needs_link_list_heal = kind == "unknown"
+        || (kind == "link_list" && message["items"].as_array().is_none_or(Vec::is_empty))
+        || (kind == "text" && first(raw, &["msgType", "type"]).starts_with("chat.list."));
     let placeholder = message["text"] == "sendBubbleMessage";
-    if (!text(&message["text"]).is_empty() && !placeholder) || (kind == "system" && !placeholder) { return message.clone(); }
-    if !raw.is_object() { return message.clone(); }
+    let needs_text_or_sys_heal = (kind == "text" || kind == "system")
+        && ((text(&message["text"]).is_empty() || placeholder)
+            && !(kind == "system" && !placeholder));
+    let needs_sys = crate::system_events::needs_system_heal(message);
+    if !needs_link_list_heal && !needs_text_or_sys_heal && !needs_sys {
+        return message.clone();
+    }
     let key = if message["thread_type"] == "group" { "groupMsgs" } else { "msgs" };
-    let data = json!({ key: [raw.clone()] });
+    let data = if needs_sys && crate::system_events::is_legacy_plain_webchat_system(message) {
+        let mut raw_for_heal = raw.clone();
+        raw_for_heal["layoutType"] = json!(1_i64);
+        json!({ key: [raw_for_heal] })
+    } else {
+        json!({ key: [raw.clone()] })
+    };
     match messages_inner(&data, own, false).into_iter().next() {
-        Some(n) if n["kind"] == "system" => { let mut out = message.clone(); out["text"] = n["text"].clone(); out["kind"] = json!("system"); out["call_record"] = n["call_record"].clone(); out }
+        Some(n) if n["kind"] == "link_list" && n["items"].as_array().is_some_and(|a| !a.is_empty()) => {
+            let mut out = message.clone();
+            out["kind"] = json!("link_list");
+            out["items"] = n["items"].clone();
+            let cur_txt = text(&out["text"]);
+            if cur_txt.is_empty()
+                || cur_txt == "sendBubbleMessage"
+                || cur_txt.trim_start().starts_with('[')
+                || cur_txt.trim_start().starts_with('{')
+            {
+                out["text"] = n["text"].clone();
+            }
+            if n["is_oa"] == true && out["is_oa"] != true {
+                for k in ["account_kind", "is_oa", "verified"] {
+                    if !n[k].is_null() {
+                        out[k] = n[k].clone();
+                    }
+                }
+            }
+            out
+        }
+        Some(n) if n["kind"] == "system" => {
+            let mut out = message.clone();
+            out["text"] = n["text"].clone();
+            out["kind"] = json!("system");
+            out["call_record"] = n["call_record"].clone();
+            out["system_event"] = n["system_event"].clone();
+            out["poll_id"] = n["poll_id"].clone();
+            out["poll_question"] = n["poll_question"].clone();
+            out["theme"] = n["theme"].clone();
+            if message["kind"].as_str() != Some("system")
+                || out["sender_name"]
+                    .as_str()
+                    .is_some_and(crate::zalo::contacts::is_placeholder_name)
+            {
+                out["sender_name"] = json!("");
+            }
+            if n["auto_delete_notice"].is_object() {
+                out["auto_delete_notice"] = n["auto_delete_notice"].clone();
+            }
+            let is_ttl_notice = crate::system_events::is_ttl_setting_notice(&out);
+            if is_ttl_notice {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.remove("ttl");
+                }
+            } else if out.get("ttl").and_then(Value::as_i64).is_none_or(|t| t <= 0_i64)
+                && let Some(t) = n.get("ttl").and_then(Value::as_i64).filter(|t| *t > 0_i64)
+            {
+                out["ttl"] = json!(t);
+            }
+            out
+        }
         _ => message.clone(),
     }
+}
+
+fn extract_localized_param_text(params: &Value, key: &str) -> String {
+    let Some(msg) = params.get(key).and_then(|v| v.get("msg")) else {
+        return String::new();
+    };
+    if let Some(obj) = msg.as_object() {
+        for lang in ["vi", "en"] {
+            if let Some(s) = obj.get(lang).and_then(Value::as_str) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return t.to_owned();
+                }
+            }
+        }
+        for val in obj.values() {
+            if let Some(s) = val.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return t.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_link_list_items(msg_type: &str, content: &Value) -> Option<(Vec<Value>, String)> {
+    if msg_type != "chat.list.action" && !msg_type.starts_with("chat.list.") {
+        return None;
+    }
+    let parsed_content = parsed(content);
+    let single_elem: [Value; 1];
+    let elems: &[Value] = if let Some(arr) = parsed_content.as_array() {
+        arr.as_slice()
+    } else if parsed_content.is_object() {
+        if let Some(arr) = ["items", "list", "articles", "data"]
+            .iter()
+            .find_map(|k| {
+                parsed_content
+                    .get(*k)
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+            })
+        {
+            arr.as_slice()
+        } else if text(&parsed_content["type"]).trim().starts_with("l.a.") {
+            single_elem = [parsed_content.clone()];
+            &single_elem
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let mut header_item: Option<Value> = None;
+    let mut header_is_full = false;
+    let mut children: Vec<Value> = Vec::new();
+    for elem in elems.iter().filter(|e| e.is_object()) {
+        let item_params = parsed(&elem["params"]);
+        let custom_title = extract_localized_param_text(&item_params, "customTitle");
+        let title = if !custom_title.is_empty() {
+            custom_title
+        } else {
+            text(&elem["title"]).trim().to_owned()
+        };
+        let custom_desc = extract_localized_param_text(&item_params, "customDesc");
+        let description = if !custom_desc.is_empty() {
+            custom_desc
+        } else {
+            first_text(elem, &["description", "desc"]).trim().to_owned()
+        };
+        let href = first_http_url(elem, &["href", "url"]);
+        let mut thumb = first_http_url(elem, &["thumb", "thumbUrl", "thumb_url"]);
+        let item_type = text(&elem["type"]).trim().to_owned();
+        if title.is_empty() && description.is_empty() && href.is_empty() && thumb.is_empty() {
+            continue;
+        }
+        if item_type == "l.a.header.only" || item_type == "l.a.header.full" {
+            header_item = Some(json!({
+                "title": title,
+                "description": description,
+                "href": href,
+                "thumb": thumb,
+                "role": "header",
+            }));
+            header_is_full = item_type == "l.a.header.full";
+        } else {
+            if !item_type.is_empty() && item_type != "l.a.child.full" {
+                thumb.clear();
+            }
+            children.push(json!({
+                "title": title,
+                "description": description,
+                "href": href,
+                "thumb": thumb,
+                "role": "child",
+            }));
+        }
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    if header_item.is_none() && !children.is_empty() {
+        let mut promoted = children.remove(0);
+        promoted["role"] = json!("header");
+        header_item = Some(promoted);
+    }
+    if let Some(h) = header_item {
+        items.push(h);
+    }
+    if !header_is_full {
+        items.extend(children);
+    }
+    if items.is_empty() {
+        return None;
+    }
+
+    let summary = [
+        text(&items[0]["title"]),
+        text(&items[0]["description"]),
+    ]
+    .into_iter()
+    .chain(items.iter().map(|it| text(&it["title"])))
+    .find(|s| !s.trim().is_empty())
+    .unwrap_or_else(|| "[Bản tin OA]".to_owned());
+
+    Some((items, summary))
 }
 
 pub fn messages(data: &Value, own: &str) -> Vec<Value> {
@@ -1184,8 +1628,10 @@ fn normalize_raw_message(
     }
     let mut sender = text(&raw["uidFrom"]);
     let mut peer = text(&raw["idTo"]);
+    let msg_type = first(&raw, &["msgType", "type"]);
+    let is_sys_type = crate::system_events::is_system_msg_type(&msg_type, &raw, &raw["content"]);
     if ((sender.is_empty() || sender == "0") && (peer.is_empty() || peer == "0"))
-        || (sender == "0" && !own.is_empty())
+        || (sender == "0" && !own.is_empty() && !is_sys_type)
     {
         sender = own.into();
         if peer.is_empty() || peer == "0" {
@@ -1193,6 +1639,9 @@ fn normalize_raw_message(
         }
         raw["uidFrom"] = json!(sender);
         raw["idTo"] = json!(peer);
+    }
+    if is_sys_type && sender == "0" {
+        sender.clear();
     }
     if peer == "0" && !own.is_empty() && sender == own {
         peer = own.into();
@@ -1204,7 +1653,7 @@ fn normalize_raw_message(
         } else {
             normalize_group_id(&peer)
         }
-    } else if !sender.is_empty() && sender != own {
+    } else if !sender.is_empty() && sender != "0" && sender != own {
         sender.clone()
     } else if !peer.is_empty() && peer != "0" {
         peer
@@ -1221,14 +1670,13 @@ fn normalize_raw_message(
     } else {
         first_text(&raw, &["message", "content", "text", "body"])
     };
-    let msg_type = first(&raw, &["msgType", "type"]);
     if msg_type == "chat.reaction" {
         return None;
     }
     let mut file_name = first(&raw, &["fileName", "file_name", "title"]);
     let message_kind = match msg_type.as_str() {
         "share.file" | "file" | "sharefile" => "file",
-        "chat.photo" | "chat.gif" | "photo" | "image" => "photo",
+        "chat.photo" | "chat.gif" | "chat.doodle" | "photo" | "image" => "photo",
         "chat.voice" | "voice" | "voicemp3" | "mp3" => "voice",
         "chat.video.msg" => "video",
         "chat.undo" => "system",
@@ -1295,8 +1743,17 @@ fn normalize_raw_message(
         message_kind = "system";
         text_value = text(&record["text"]);
     }
+    let mut system_event_meta: Option<Value> = None;
+    if call_record.is_none()
+        && let Some(ev) = crate::system_events::normalize_system_event(&msg_type, &raw, content, own, None)
+    {
+        message_kind = "system";
+        text_value = ev.text;
+        file_name.clear();
+        system_event_meta = Some(ev.meta);
+    }
     // Tin hệ thống khác (bình chọn mới, đổi tên nhóm…): theo mẫu params.msg; không có chữ + không đoán thì giữ nguyên.
-    if text_value.is_empty() && message_kind == "text" {
+    if system_event_meta.is_none() && text_value.is_empty() && message_kind == "text" {
         let sys = if content.is_object() || placeholder_text(&msg_type).is_some() {
             system_text(&msg_type, &content_dict, &raw)
         } else {
@@ -1309,6 +1766,11 @@ fn normalize_raw_message(
     }
     if text_value.is_empty() && message_kind == "text" && content.is_object() {
         text_value = first_text(content, &["description", "desc", "subTitle", "header"]);
+    }
+    let link_list = parse_link_list_items(&msg_type, content);
+    if let Some((_, ref summary)) = link_list {
+        message_kind = "link_list";
+        text_value = summary.clone();
     }
     let msg_id = first(
         &raw,
@@ -1349,7 +1811,7 @@ fn normalize_raw_message(
         None
     };
     // Có dữ liệu chủ đề ⇒ LUÔN là tin hệ thống (sao lưu điện thoại kèm chữ xem trước «… đã đổi chủ đề» nên trước đây rơi vào «text»).
-    if theme.is_some() {
+    if msg_type == "chat.sync.theme" || theme.is_some() {
         if text_value.is_empty() {
             text_value = "Đã đổi chủ đề trò chuyện".into();
         }
@@ -1361,22 +1823,48 @@ fn normalize_raw_message(
         .filter(|n| n.is_finite());
     let time = ts.map(|n| if n > 1e12 { (n / 1000.0) as i64 } else { n as i64 });
     let is_self = !sender.is_empty() && sender == own;
-    let mut url = first_http_url(content, &["href"]);
-    if url.is_empty() && matches!(message_kind, "file" | "photo" | "voice" | "video") {
-        url = first_http_url(content, &["oriUrl", "normalUrl", "hd", "fileUrl", "url"]);
+    let (url, thumb) = if message_kind == "link_list" {
+        (String::new(), String::new())
+    } else {
+        let mut url = first_http_url(content, &["href"]);
+        if url.is_empty() && matches!(message_kind, "file" | "photo" | "voice" | "video") {
+            url = first_http_url(content, &["oriUrl", "normalUrl", "hd", "fileUrl", "url"]);
+            if url.is_empty() {
+                url = first_http_url(&params, &["hd", "oriUrl", "normalUrl", "href", "url"]);
+            }
+        }
         if url.is_empty() {
-            url = first_http_url(&params, &["hd", "oriUrl", "normalUrl", "href", "url"]);
+            url = first_http_url(&raw, &["fileUrl", "file_url", "href"]);
+        }
+        let mut thumb = first_http_url(content, &["thumb", "thumbUrl"]);
+        if thumb.is_empty() {
+            thumb = first_http_url(&params, &["thumb", "thumbUrl"]);
+        }
+        if thumb.is_empty() {
+            thumb = first_http_url(&raw, &["thumbUrl", "thumb"]);
+        }
+        (url, thumb)
+    };
+    let auto_delete_notice =
+        auto_delete_notice_info(&msg_type, message_kind, &content_dict, &raw, &text_value);
+    if let Some(ref notice) = auto_delete_notice {
+        message_kind = "system";
+        if text_value.is_empty() {
+            text_value = match notice["state"].as_str() {
+                Some("off") => "Tin nhắn tự xóa đã được tắt".into(),
+                Some("change") => "Thời gian tự xóa tin nhắn đã được thay đổi".into(),
+                _ => "Tin nhắn tự xóa đã được bật".into(),
+            };
         }
     }
-    if url.is_empty() {
-        url = first_http_url(&raw, &["fileUrl", "file_url", "href"]);
-    }
-    let mut thumb = first_http_url(content, &["thumb", "thumbUrl"]);
-    if thumb.is_empty() {
-        thumb = first_http_url(&params, &["thumb", "thumbUrl"]);
-    }
-    if thumb.is_empty() {
-        thumb = first_http_url(&raw, &["thumbUrl", "thumb"]);
+    if message_kind == "text"
+        && text_value.is_empty()
+        && !msg_type.is_empty()
+        && !matches!(msg_type.as_str(), "webchat" | "chat.text" | "text")
+        && url.is_empty()
+        && thumb.is_empty()
+    {
+        message_kind = "unknown";
     }
     let is_e2ee = is_e2ee_flag(&raw) || is_e2ee_flag(content);
     let is_e2ee_unreadable = is_e2ee
@@ -1423,7 +1911,8 @@ fn normalize_raw_message(
     let ttl = parse_i64_field(&raw, "ttl")
         .filter(|n| *n > 0)
         .or_else(|| parse_i64_field(&raw, "msgTtl").filter(|n| *n > 0));
-    let meta = crate::zalo::contacts::classify_contact_meta(&raw, false, from_page);
+    let is_oa_list = message_kind == "link_list" && !is_self;
+    let meta = crate::zalo::contacts::classify_contact_meta(&raw, false, from_page || is_oa_list);
     let mut msg = json!({"id":msg_id,
         "client_id":first(&raw,&["cliMsgId","cliMsgID"]),"global_msg_id":text(&raw["globalMsgId"]),
         "sender_id":sender,"sender_name":text(&raw["dName"]),"text":text_value,"time":time,"kind":message_kind,
@@ -1434,13 +1923,24 @@ fn normalize_raw_message(
         "poll_id":poll_id,"poll_question":poll_question,"theme":theme.unwrap_or(Value::Null),"call_record":call_record.clone().unwrap_or(Value::Null),"sticker":sticker.unwrap_or(Value::Null),
         "reply_to":reply_to,"mentions":mentions,
         "direction":if is_self{"out"}else{"in"},"is_self":is_self,"thread_type":kind,"thread_id":thread,"raw":raw});
+    if let Some((list_items, _)) = link_list {
+        msg["items"] = Value::Array(list_items);
+    }
     if is_local_only {
         msg["local_only"] = json!(true);
     }
     if is_e2ee_unreadable {
         msg["e2ee"] = json!(true);
     }
-    if let Some(t) = ttl {
+    if let Some(se) = system_event_meta {
+        msg["system_event"] = se;
+    }
+    if let Some(notice) = auto_delete_notice {
+        msg["auto_delete_notice"] = notice;
+    }
+    if !crate::system_events::is_ttl_setting_notice(&msg)
+        && let Some(t) = ttl
+    {
         msg["ttl"] = json!(t);
     }
     meta.attach_to_value(&mut msg);
@@ -1505,6 +2005,7 @@ pub struct BatchStats {
     fresh_read_decreases: usize,
     pub call_events: usize,
     pub control_events: usize,
+    pub reactions_extracted: usize,
     pub first_call_id: Option<u32>,
     pub first_delay_ms: Option<i64>,
 }
@@ -1808,10 +2309,37 @@ impl Ingress {
     }
 
     fn enrich_sender_name(&self, msg: &mut Value, book: Option<&ContactBook>) {
+        if let Some(b) = book
+            && !msg["raw"].is_null()
+        {
+            crate::system_events::remember_event_member_profiles_from_raw(&msg["raw"], b);
+        }
+        if msg["kind"].as_str() == Some("system") {
+            let missing = crate::system_events::resolve_system_event_names(msg, &self.own, book);
+            if let Some(b) = book
+                && !missing.is_empty()
+            {
+                b.ensure_profiles(&missing);
+            }
+            let cur_name = text(&msg["sender_name"]);
+            if cur_name.trim().is_empty() || crate::zalo::contacts::is_placeholder_name(&cur_name) {
+                msg["sender_name"] = json!("");
+            }
+            return;
+        }
         if msg["is_self"] != true {
             let sid = text(&msg["sender_id"]);
             let cur_name = text(&msg["sender_name"]);
             let is_group = msg["thread_type"].as_str() == Some("group");
+            if !is_group
+                && !sid.is_empty()
+                && let Some(b) = book
+            {
+                let meta = crate::zalo::contacts::classify_contact_meta(msg, false, false);
+                if !meta.is_empty() {
+                    b.remember_meta(&sid, meta);
+                }
+            }
             if is_valid_display_name(&cur_name, &sid) {
                 if let Some(b) = book {
                     b.remember_profile(&sid, &cur_name);
@@ -1837,10 +2365,37 @@ impl Ingress {
         remembered: &mut std::collections::HashSet<(String, String)>,
         missing_profiles: &mut std::collections::HashSet<String>,
     ) {
+        if let Some(b) = book
+            && !msg["raw"].is_null()
+        {
+            crate::system_events::remember_event_member_profiles_from_raw(&msg["raw"], b);
+        }
+        if msg["kind"].as_str() == Some("system") {
+            let missing = crate::system_events::resolve_system_event_names(msg, &self.own, book);
+            for uid in missing {
+                if missing_profiles.len() < 200 {
+                    missing_profiles.insert(uid);
+                }
+            }
+            let cur_name = text(&msg["sender_name"]);
+            if cur_name.trim().is_empty() || crate::zalo::contacts::is_placeholder_name(&cur_name) {
+                msg["sender_name"] = json!("");
+            }
+            return;
+        }
         if msg["is_self"] != true {
             let sid = text(&msg["sender_id"]);
             let cur_name = text(&msg["sender_name"]);
             let is_group = msg["thread_type"].as_str() == Some("group");
+            if !is_group
+                && !sid.is_empty()
+                && let Some(b) = book
+            {
+                let meta = crate::zalo::contacts::classify_contact_meta(msg, false, false);
+                if !meta.is_empty() {
+                    b.remember_meta(&sid, meta);
+                }
+            }
             if is_valid_display_name(&cur_name, &sid) {
                 if let Some(b) = book
                     && remembered.insert((sid.clone(), cur_name.clone()))
@@ -2060,6 +2615,50 @@ impl Ingress {
         self.gate.lock().await
     }
 
+    async fn apply_conversation_ttl_event(
+        &self,
+        kind: &str,
+        thread: &str,
+        msg: &Value,
+        fallback_msg: Option<&Value>,
+    ) {
+        let ttl_ms = msg["system_event"]["ttl_ms"]
+            .as_i64()
+            .or_else(|| fallback_msg.and_then(|m| m["system_event"]["ttl_ms"].as_i64()));
+        if let Some(ttl_ms) = ttl_ms
+            && ttl_ms >= 0_i64
+        {
+            let ttl_ts = msg["time"]
+                .as_f64()
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .or_else(|| {
+                    fallback_msg.and_then(|m| {
+                        m["time"].as_f64().filter(|t| t.is_finite() && *t > 0.0)
+                    })
+                })
+                .unwrap_or_else(auth::now);
+            let store = self.store.clone();
+            let k = kind.to_owned();
+            let t = thread.to_owned();
+            if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+                store.set_conversation_ttl(&k, &t, ttl_ms, ttl_ts)
+            })
+            .await
+            {
+                self.events.publish_for(
+                    &self.own,
+                    json!({
+                        "type": "auto_delete_ttl",
+                        "thread_type": kind,
+                        "thread_id": thread,
+                        "ttl": ttl_ms,
+                        "at": crate::auth::now(),
+                    }),
+                );
+            }
+        }
+    }
+
     async fn handle_batch_data(&self, data: Value, via: &str, call_received_at: Option<f64>) -> Result<BatchStats, store::Error> {
         enum IngressWrite {
             Added,
@@ -2105,13 +2704,35 @@ impl Ingress {
                 }
             }
             self.enrich_sender_name(&mut msg, book.as_deref());
+            let group_sys_mt = if kind == "group" && msg["kind"] == "system" {
+                msg["raw"]["msgType"]
+                    .as_str()
+                    .filter(|t| t.starts_with("group."))
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            if let Some(mt) = group_sys_mt.as_deref()
+                && group_system_semantic_keys("grp_ctrl_sem", &thread, mt, &msg)
+                    .iter()
+                    .any(|k| self.known(k))
+            {
+                continue;
+            }
             let has_file = !text(&msg["file_url"]).is_empty();
             let has_thumb = !text(&msg["thumb_url"]).is_empty();
             let has_sticker = msg["sticker"].is_object();
             let has_e2ee = msg["e2ee"] == true;
             let has_name = !text(&msg["file_name"]).is_empty();
+            let has_items = msg.get("items").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            let has_sys_targets = msg["kind"].as_str() == Some("system")
+                && msg["system_event"]["target_ids"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty());
+            let has_sys_actor = msg["kind"].as_str() == Some("system")
+                && !text(&msg["system_event"]["actor_id"]).is_empty();
             let digest = auth::digest(&format!(
-                "{kind}|{thread}|{}|{}|{has_file}|{has_thumb}|{has_sticker}|{has_e2ee}|{has_name}",
+                "{kind}|{thread}|{}|{}|{has_file}|{has_thumb}|{has_sticker}|{has_e2ee}|{has_name}|{has_items}|{has_sys_targets}|{has_sys_actor}",
                 store::dedup_key(&msg),
                 text(&msg["raw"]["msgType"])
             ));
@@ -2146,6 +2767,13 @@ impl Ingress {
                 Err(_) => return Err(store::Error::Database),
             };
             self.remember(digest);
+            if !matches!(write, IngressWrite::Skip)
+                && let Some(mt) = group_sys_mt.as_deref()
+            {
+                for k in group_system_semantic_keys("grp_msg_sem", &thread, mt, &msg) {
+                    self.remember(k);
+                }
+            }
             let fresh = via != "ws" && !ws_message_keys(&msg, &kind, &thread).iter().any(|key| {
                 self.pending_ws_events.lock().unwrap().contains_key(key) || self.known(key)
             });
@@ -2165,6 +2793,7 @@ impl Ingress {
                 IngressWrite::Enriched(merged) => {
                     enriched_count += 1;
                     fresh_enrichments += fresh as usize;
+                    self.apply_conversation_ttl_event(&kind, &thread, &merged, Some(&msg)).await;
                     let contact_status = self.contact_status(&kind, &thread);
                     let stranger = contact_status == "stranger";
                     self.events.publish_for(&self.own,json!({"type":"message","thread_type":kind,"thread_id":thread,"msg":merged,"stranger":stranger,"contact_status":contact_status,"received_at":auth::now()}));
@@ -2193,6 +2822,7 @@ impl Ingress {
                     });
                 }
             }
+            self.apply_conversation_ttl_event(&kind, &thread, &msg, None).await;
             if let Some(sender) = &self.file_downloads
                 && let Some(file) = crate::zalo::file_inbox::Attachment::from_message(&kind, &thread, &text(&msg["id"]), msg.clone())
                 && file.auto_download(&self.store.retention()) {
@@ -2393,7 +3023,8 @@ impl Ingress {
             if self.control_event("group_event",&event,json!({"event":"group_event","type":format!("group_event.{act}"),"thread_id":group,"group_event":event})) {
                 control_events += 1;
             }
-            match self_group_membership(&act, &inner, &self.own) {
+            let self_membership = self_group_membership(&act, &inner, &self.own);
+            match self_membership {
                 Some("left") => {
                     let store = self.store.clone();
                     let g = group.clone();
@@ -2412,6 +3043,253 @@ impl Ingress {
                     if let Some(b) = &book { b.add_group(&group, &first(&inner, &["groupName", "name"])); }
                 }
                 _ => {}
+            }
+            if self_membership != Some("left")
+                && let Some(mapped_mt) = group_control_act_to_msg_type(&act)
+            {
+                let extract_pos_ts = |v: &Value| -> Option<i64> {
+                    for k in ["ts", "time", "createTime", "updateTime", "actTime"] {
+                        if let Some(n) = v
+                            .get(k)
+                            .and_then(|x| {
+                                x.as_i64()
+                                    .or_else(|| x.as_u64().and_then(|u| i64::try_from(u).ok()))
+                                    .or_else(|| {
+                                        x.as_f64()
+                                            .filter(|f| f.is_finite() && *f > 0.0_f64)
+                                            .map(|f| f as i64)
+                                    })
+                                    .or_else(|| {
+                                        x.as_str().and_then(|s| s.trim().parse::<i64>().ok())
+                                    })
+                            })
+                            .filter(|&n| n > 0_i64)
+                        {
+                            return Some(n);
+                        }
+                    }
+                    None
+                };
+                let first_nonzero = |v: &Value, keys: &[&str]| -> String {
+                    keys.iter()
+                        .map(|k| text(&v[k]))
+                        .find(|s| !s.is_empty() && s != "0")
+                        .unwrap_or_default()
+                };
+                let ev_ts = extract_pos_ts(&inner).or_else(|| extract_pos_ts(&content));
+                let explicit_mid = {
+                    let m =
+                        first_nonzero(&inner, &["msgId", "msgID", "globalMsgId", "cliMsgId"]);
+                    if m.is_empty() {
+                        first_nonzero(&content, &["msgId", "msgID", "globalMsgId", "cliMsgId"])
+                    } else {
+                        m
+                    }
+                };
+                let ev_actor = {
+                    let a = first_nonzero(&inner, &["sourceId", "actorId", "uidFrom"]);
+                    if a.is_empty() {
+                        first_nonzero(&content, &["sourceId", "actorId", "uidFrom"])
+                    } else {
+                        a
+                    }
+                };
+                let has_event_signal =
+                    ev_ts.is_some() || !explicit_mid.is_empty() || !ev_actor.is_empty();
+                if has_event_signal {
+                    let mut merged_content = if inner.is_object() {
+                        inner.clone()
+                    } else {
+                        json!({})
+                    };
+                    if let Some(dst) = merged_content.as_object_mut()
+                        && let Some(src) = content.as_object()
+                    {
+                        for (k, v) in src {
+                            if k != "data" && !v.is_null() && !dst.contains_key(k) {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    let mut raw_ev = json!({
+                        "msgType": mapped_mt,
+                        "idTo": group,
+                        "uidFrom": ev_actor,
+                        "ts": ev_ts.unwrap_or_else(|| (batch_now * 1000.0_f64) as i64),
+                        "content": merged_content,
+                    });
+                    if !explicit_mid.is_empty() {
+                        raw_ev["msgId"] = json!(explicit_mid);
+                    }
+                    let explicit_cid = {
+                        let c = first_nonzero(&inner, &["cliMsgId", "cliMsgID"]);
+                        if c.is_empty() {
+                            first_nonzero(&content, &["cliMsgId", "cliMsgID"])
+                        } else {
+                            c
+                        }
+                    };
+                    if !explicit_cid.is_empty() {
+                        raw_ev["cliMsgId"] = json!(explicit_cid);
+                    }
+                    let explicit_gmid = {
+                        let g = first_nonzero(&inner, &["globalMsgId"]);
+                        if g.is_empty() {
+                            first_nonzero(&content, &["globalMsgId"])
+                        } else {
+                            g
+                        }
+                    };
+                    if !explicit_gmid.is_empty() {
+                        raw_ev["globalMsgId"] = json!(explicit_gmid);
+                    }
+                    let ev_dname = {
+                        let d = first_text(
+                            &inner,
+                            &["sourceName", "actorName", "senderName", "dName"],
+                        );
+                        if d.is_empty() {
+                            first_text(
+                                &content,
+                                &["sourceName", "actorName", "senderName", "dName"],
+                            )
+                        } else {
+                            d
+                        }
+                    };
+                    if !ev_dname.is_empty() {
+                        raw_ev["dName"] = json!(ev_dname);
+                    }
+                    if let Some(mut sys_msg) =
+                        messages_inner(&json!({ "groupMsgs": [raw_ev] }), &self.own, false)
+                            .into_iter()
+                            .next()
+                    {
+                        self.enrich_sender_name(&mut sys_msg, book.as_deref());
+                        let sem_msg_keys =
+                            group_system_semantic_keys("grp_msg_sem", &group, mapped_mt, &sys_msg);
+                        let sem_ctrl_keys =
+                            group_system_semantic_keys("grp_ctrl_sem", &group, mapped_mt, &sys_msg);
+                        let mut is_dup = sem_msg_keys.iter().any(|k| self.known(k))
+                            || sem_ctrl_keys.iter().any(|k| self.known(k));
+                        if !is_dup && !explicit_mid.is_empty() {
+                            let store = self.store.clone();
+                            let g = group.clone();
+                            let mid = explicit_mid.clone();
+                            is_dup = tokio::task::spawn_blocking(move || {
+                                store.has_message_id("group", &g, &mid)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(false);
+                        }
+                        if !is_dup {
+                            if text(&sys_msg["id"]).is_empty() {
+                                let mut targets: Vec<String> = sys_msg["system_event"]["target_ids"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .map(text)
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                targets.sort();
+                                targets.dedup();
+                                let syn_id = format!(
+                                    "grp_ev_{}",
+                                    auth::digest(&format!(
+                                        "{group}|{mapped_mt}|{}|{}|{}|{}",
+                                        text(&sys_msg["time"]),
+                                        text(&sys_msg["system_event"]["actor_id"]),
+                                        targets.join(","),
+                                        text(&sys_msg["text"]),
+                                    ))
+                                );
+                                sys_msg["id"] = json!(syn_id);
+                                sys_msg["raw"]["msgId"] = json!(syn_id);
+                            }
+                            let store = self.store.clone();
+                            let g = group.clone();
+                            let m = sys_msg.clone();
+                            let outcome = match tokio::task::spawn_blocking(move || {
+                                store.record_with_outcome("group", &g, &m)
+                            })
+                            .await
+                            {
+                                Ok(Ok(o)) => o,
+                                Ok(Err(store::Error::TooLarge)) => continue,
+                                Ok(Err(e)) => return Err(e),
+                                Err(_) => return Err(store::Error::Database),
+                            };
+                            for k in sem_ctrl_keys {
+                                self.remember(k);
+                            }
+                            let fresh = via != "ws"
+                                && !ws_message_keys(&sys_msg, "group", &group)
+                                    .iter()
+                                    .any(|key| {
+                                        self.pending_ws_events.lock().unwrap().contains_key(key)
+                                            || self.known(key)
+                                    });
+                            match outcome {
+                                crate::store::RecordOutcome::Duplicate => {}
+                                crate::store::RecordOutcome::Enriched(merged) => {
+                                    enriched_count += 1;
+                                    fresh_enrichments += fresh as usize;
+                                    self.apply_conversation_ttl_event(
+                                        "group",
+                                        &group,
+                                        &merged,
+                                        Some(&sys_msg),
+                                    )
+                                    .await;
+                                    let contact_status = self.contact_status("group", &group);
+                                    let stranger = contact_status == "stranger";
+                                    self.events.publish_for(
+                                        &self.own,
+                                        json!({
+                                            "type": "message",
+                                            "thread_type": "group",
+                                            "thread_id": group,
+                                            "msg": merged,
+                                            "stranger": stranger,
+                                            "contact_status": contact_status,
+                                            "received_at": auth::now(),
+                                        }),
+                                    );
+                                }
+                                crate::store::RecordOutcome::Inserted => {
+                                    count += 1;
+                                    message_events += fresh as usize;
+                                    if fresh && first_delay_ms.is_none() {
+                                        first_delay_ms = message_delay_ms(&sys_msg, batch_now);
+                                    }
+                                    self.apply_conversation_ttl_event(
+                                        "group",
+                                        &group,
+                                        &sys_msg,
+                                        None,
+                                    )
+                                    .await;
+                                    let contact_status = self.contact_status("group", &group);
+                                    let stranger = contact_status == "stranger";
+                                    self.events.publish_for(
+                                        &self.own,
+                                        json!({
+                                            "type": "message",
+                                            "thread_type": "group",
+                                            "thread_id": group,
+                                            "msg": sys_msg,
+                                            "stranger": stranger,
+                                            "contact_status": contact_status,
+                                            "received_at": auth::now(),
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let read_stats =
@@ -2482,6 +3360,7 @@ impl Ingress {
             fresh_read_decreases: read_stats.fresh_decreases,
             call_events: call_report.fresh_events,
             control_events,
+            reactions_extracted: extracted.len(),
             first_call_id: call_report.first_call_id,
             first_delay_ms,
         })
@@ -4642,5 +5521,1548 @@ mod tests {
             "raw": {}
         });
         assert_eq!(heal(&stored_help, "own-1"), stored_help);
+    }
+
+    #[test]
+    fn call_record_video_and_group_labels_match_apk_calltype() {
+        let make = |action: &str, calltype_val: Value, duration: i64, is_group: bool| {
+            let item = json!({
+                "uidFrom": "fake-peer",
+                "idTo": if is_group { "fake-group" } else { "fake-own" },
+                "msgId": "rec-v-1",
+                "msgType": "chat.recommended",
+                "ts": 1_700_000_000_i64,
+                "content": {
+                    "action": action,
+                    "title": "sendBubbleMessage",
+                    "params": json!({
+                        "callId": "998877",
+                        "calltype": calltype_val,
+                        "duration": duration,
+                        "isCaller": 0
+                    }).to_string()
+                }
+            });
+            if is_group {
+                json!({ "groupMsgs": [item] })
+            } else {
+                json!({ "msgs": [item] })
+            }
+        };
+
+        let video_missed = messages(&make("recommened.misscall", json!(1), 0, false), "fake-own").remove(0);
+        assert_eq!(video_missed["kind"], "system");
+        assert_eq!(video_missed["text"], "Cuộc gọi video nhỡ");
+        assert_eq!(video_missed["call_record"]["missed"], true);
+        assert_eq!(video_missed["call_record"]["is_video"], true);
+        assert_eq!(video_missed["call_record"]["call_type"], "video");
+
+        let video_done = messages(&make("recommened.calltime", json!("1"), 65, false), "fake-own").remove(0);
+        assert_eq!(video_done["kind"], "system");
+        assert_eq!(video_done["text"], "Cuộc gọi video · 1:05");
+        assert_eq!(video_done["call_record"]["missed"], false);
+        assert_eq!(video_done["call_record"]["is_video"], true);
+        assert_eq!(video_done["call_record"]["call_type"], "video");
+
+        let video_short = messages(&make("recommened.calltime", json!(1), 0, false), "fake-own").remove(0);
+        assert_eq!(video_short["text"], "Cuộc gọi video");
+
+        let grp_voice = messages(&make("recommened.groupcall", json!(0), 0, true), "fake-own").remove(0);
+        assert_eq!(grp_voice["kind"], "system");
+        assert_eq!(grp_voice["text"], "Cuộc gọi nhóm");
+        assert_eq!(grp_voice["call_record"]["is_video"], false);
+        assert_eq!(grp_voice["call_record"]["call_type"], "group");
+
+        let grp_video = messages(&make("recommened.groupcall", json!(1), 125, true), "fake-own").remove(0);
+        assert_eq!(grp_video["kind"], "system");
+        assert_eq!(grp_video["text"], "Cuộc gọi video nhóm · 2:05");
+        assert_eq!(grp_video["call_record"]["is_video"], true);
+        assert_eq!(grp_video["call_record"]["call_type"], "group");
+    }
+
+    #[test]
+    fn unknown_msg_type_without_text_normalizes_to_unknown_kind_with_raw() {
+        let data = json!({
+            "msgs": [
+                {
+                    "uidFrom": "fake-peer",
+                    "idTo": "fake-own",
+                    "msgId": "unk-1",
+                    "msgType": "chat.alien.future",
+                    "ts": 1_700_000_000_i64,
+                    "content": { "customFlag": 42 }
+                },
+                {
+                    "uidFrom": "fake-peer",
+                    "idTo": "fake-own",
+                    "msgId": "doodle-1",
+                    "msgType": "chat.doodle",
+                    "ts": 1_700_000_001_i64,
+                    "content": { "href": "https://example.invalid/doodle.png" }
+                }
+            ]
+        });
+        let msgs = messages(&data, "fake-own");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["kind"], "unknown");
+        assert_eq!(msgs[0]["text"], "");
+        assert_eq!(msgs[0]["raw"]["msgType"], "chat.alien.future");
+        assert_eq!(msgs[0]["raw"]["content"]["customFlag"], 42);
+        assert_eq!(msgs[1]["kind"], "photo");
+        assert_eq!(msgs[1]["file_url"], "https://example.invalid/doodle.png");
+    }
+
+    #[test]
+    fn chat_list_action_normalizes_header_and_children_for_pc_and_page_msgs() {
+        let raw_item = json!({
+            "msgId": "oa-list-1",
+            "cliMsgId": "cli-oa-list-1",
+            "uidFrom": "376669503",
+            "idTo": "fake-own",
+            "dName": "Zalo Video",
+            "msgType": "chat.list.action",
+            "ts": 1_700_000_100_000_i64,
+            "content": [
+                {
+                    "type": "l.a.header.only",
+                    "title": "Video nổi bật hôm nay",
+                    "description": "Xem ngay các video thịnh hành",
+                    "href": "https://zalo.me/v/video/header-1",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/w480/header.jpg"
+                },
+                {
+                    "type": "l.a.child.full",
+                    "title": "Khoảnh khắc thể thao",
+                    "description": "Bàn thắng đẹp nhất tuần",
+                    "href": "https://zalo.me/v/video/child-1",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/w320/child1.jpg"
+                },
+                {
+                    "type": "l.a.child.full",
+                    "title": "Ẩm thực đường phố",
+                    "description": "Món ngon cuối tuần",
+                    "href": "https://zalo.me/v/video/child-2",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/w320/child2.jpg"
+                }
+            ]
+        });
+
+        for data in [
+            json!({ "msgs": [raw_item.clone()] }),
+            json!({ "pageMsgs": [raw_item.clone()] }),
+        ] {
+            let msgs = messages(&data, "fake-own");
+            assert_eq!(msgs.len(), 1);
+            let m = &msgs[0];
+            assert_eq!(m["kind"], "link_list");
+            assert_eq!(m["text"], "Video nổi bật hôm nay");
+            assert_eq!(m["is_oa"], true);
+            assert_eq!(m["account_kind"], "oa");
+            assert!(m["file_url"].is_null());
+            assert!(m["thumb_url"].is_null());
+            assert_eq!(m["raw"]["msgType"], "chat.list.action");
+            assert!(m["raw"]["content"].is_array());
+            let items = m["items"].as_array().unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0]["role"], "header");
+            assert_eq!(items[0]["title"], "Video nổi bật hôm nay");
+            assert_eq!(items[0]["description"], "Xem ngay các video thịnh hành");
+            assert_eq!(items[0]["href"], "https://zalo.me/v/video/header-1");
+            assert_eq!(items[0]["thumb"], "https://zchannel-photo-resize.zadn.vn/w480/header.jpg");
+            assert_eq!(items[1]["role"], "child");
+            assert_eq!(items[1]["title"], "Khoảnh khắc thể thao");
+            assert_eq!(items[1]["href"], "https://zalo.me/v/video/child-1");
+            assert_eq!(items[1]["thumb"], "https://zchannel-photo-resize.zadn.vn/w320/child1.jpg");
+            assert_eq!(items[2]["role"], "child");
+            assert_eq!(items[2]["title"], "Ẩm thực đường phố");
+        }
+    }
+
+    #[test]
+    fn chat_list_action_handles_header_full_string_content_custom_params_and_unsafe_urls() {
+        let stringified_array = json!([
+            {
+                "type": "l.a.header.full",
+                "title": "Fallback Title",
+                "description": "Fallback Desc",
+                "href": "javascript:alert(1)",
+                "thumb": "https://zchannel-photo-resize.zadn.vn/header-full.jpg",
+                "params": json!({
+                    "customTitle": { "msg": { "vi": "  Tiêu đề tuỳ chỉnh  ", "en": "Custom Title" } },
+                    "customDesc": { "msg": { "en": "  Custom English Desc  " } }
+                }).to_string()
+            },
+            {
+                "type": "l.a.child.full",
+                "title": "Should be omitted by header.full",
+                "href": "https://zalo.me/v/video/ignored",
+                "thumb": "https://zchannel-photo-resize.zadn.vn/ignored.jpg"
+            }
+        ])
+        .to_string();
+
+        let header_full_msg = messages(
+            &json!({
+                "msgs": [{
+                    "msgId": "oa-list-full-1",
+                    "uidFrom": "376669503",
+                    "idTo": "fake-own",
+                    "msgType": "chat.list.action",
+                    "ts": 1_700_000_200_000_i64,
+                    "content": stringified_array
+                }]
+            }),
+            "fake-own",
+        )
+        .remove(0);
+
+        assert_eq!(header_full_msg["kind"], "link_list");
+        assert_eq!(header_full_msg["text"], "Tiêu đề tuỳ chỉnh");
+        let items = header_full_msg["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["role"], "header");
+        assert_eq!(items[0]["title"], "Tiêu đề tuỳ chỉnh");
+        assert_eq!(items[0]["description"], "Custom English Desc");
+        assert_eq!(items[0]["href"], "");
+        assert_eq!(items[0]["thumb"], "https://zchannel-photo-resize.zadn.vn/header-full.jpg");
+
+        let child_only_thumb_stripped = messages(
+            &json!({
+                "msgs": [{
+                    "msgId": "oa-list-child-2",
+                    "uidFrom": "376669503",
+                    "idTo": "fake-own",
+                    "msgType": "chat.list.action",
+                    "ts": 1_700_000_201_000_i64,
+                    "content": {
+                        "items": [
+                            {
+                                "type": "l.a.header.only",
+                                "title": "Bản tin",
+                                "href": "https://zalo.me/v/video/h1",
+                                "thumb": "data:text/html,bad"
+                            },
+                            {
+                                "type": "l.a.child.only",
+                                "title": "Mục con không ảnh",
+                                "href": "https://zalo.me/v/video/c1",
+                                "thumb": "https://zchannel-photo-resize.zadn.vn/should-clear.jpg"
+                            }
+                        ]
+                    }
+                }]
+            }),
+            "fake-own",
+        )
+        .remove(0);
+
+        let items2 = child_only_thumb_stripped["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 2);
+        assert_eq!(items2[0]["thumb"], "");
+        assert_eq!(items2[1]["role"], "child");
+        assert_eq!(items2[1]["thumb"], "");
+    }
+
+    #[test]
+    fn stored_unknown_chat_list_action_heals_on_read_without_rewriting_db() {
+        let root = crate::test_support::Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let raw_list = json!({
+            "msgId": "heal-list-1",
+            "uidFrom": "376669503",
+            "idTo": "fake-own",
+            "msgType": "chat.list.action",
+            "ts": 1_700_000_300_000_i64,
+            "content": [
+                {
+                    "type": "l.a.header.only",
+                    "title": "Tin OA đã lưu dạng unknown",
+                    "description": "Tự hồi phục khi đọc",
+                    "href": "https://zalo.me/v/video/heal-1",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/heal-h.jpg"
+                },
+                {
+                    "type": "l.a.child.full",
+                    "title": "Tin con hồi phục",
+                    "href": "https://zalo.me/v/video/heal-2",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/heal-c.jpg"
+                }
+            ]
+        });
+
+        store
+            .record(
+                "user",
+                "376669503",
+                &json!({
+                    "id": "heal-list-1",
+                    "sender_id": "376669503",
+                    "text": "",
+                    "time": 1_700_000_300_i64,
+                    "kind": "unknown",
+                    "thread_type": "user",
+                    "thread_id": "376669503",
+                    "raw": raw_list
+                }),
+            )
+            .unwrap();
+
+        let (hist, _) = store.history("user", "376669503", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["kind"], "link_list");
+        assert_eq!(hist[0]["text"], "Tin OA đã lưu dạng unknown");
+        assert_eq!(hist[0]["is_oa"], true);
+        assert_eq!(hist[0]["items"].as_array().unwrap().len(), 2);
+
+        let threads = store.threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0]["last_text"], "Tin OA đã lưu dạng unknown");
+        assert_eq!(threads[0]["is_oa"], true);
+
+        let conn = rusqlite::Connection::open(root.0.join("messages.db")).unwrap();
+        let db_msg_type: String = conn
+            .query_row(
+                "SELECT msg_type FROM messages WHERE thread_type='user' AND thread_id='376669503' AND msg_id='heal-list-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_msg_type, "unknown");
+
+        let legacy_text_arr = json!([
+            {
+                "type": "l.a.header.only",
+                "title": "Tin OA legacy dạng text",
+                "description": "Lưu chuỗi JSON mảng trong text",
+                "href": "https://zalo.me/v/video/legacy-1",
+                "thumb": "https://zchannel-photo-resize.zadn.vn/legacy-h.jpg"
+            },
+            {
+                "type": "l.a.child.full",
+                "title": "Tin con legacy",
+                "href": "https://zalo.me/v/video/legacy-2",
+                "thumb": "https://zchannel-photo-resize.zadn.vn/legacy-c.jpg"
+            }
+        ])
+        .to_string();
+        store
+            .record(
+                "user",
+                "376669504",
+                &json!({
+                    "id": "heal-list-legacy-text",
+                    "sender_id": "376669504",
+                    "text": legacy_text_arr,
+                    "time": 1_700_000_310_i64,
+                    "kind": "text",
+                    "thread_type": "user",
+                    "thread_id": "376669504",
+                    "raw": {
+                        "msgId": "heal-list-legacy-text",
+                        "uidFrom": "376669504",
+                        "idTo": "fake-own",
+                        "msgType": "chat.list.action",
+                        "ts": 1_700_000_310_000_i64,
+                        "content": legacy_text_arr
+                    }
+                }),
+            )
+            .unwrap();
+        let (hist_legacy, _) = store.history("user", "376669504", 10, 0, None).unwrap();
+        assert_eq!(hist_legacy.len(), 1);
+        assert_eq!(hist_legacy[0]["kind"], "link_list");
+        assert_eq!(hist_legacy[0]["text"], "Tin OA legacy dạng text");
+        assert_eq!(hist_legacy[0]["is_oa"], true);
+        assert_eq!(hist_legacy[0]["items"].as_array().unwrap().len(), 2);
+        let db_legacy_msg_type: String = conn
+            .query_row(
+                "SELECT msg_type FROM messages WHERE thread_type='user' AND thread_id='376669504' AND msg_id='heal-list-legacy-text'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_legacy_msg_type, "text");
+    }
+
+    #[tokio::test]
+    async fn handle_batch_data_enriches_poor_chat_list_action_with_rich_duplicate_within_120s() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "own-1").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "own-1".into());
+
+        let poor_batch = json!({
+            "msgs": [{
+                "msgId": "oa-rich-dup-1",
+                "uidFrom": "376669503",
+                "idTo": "own-1",
+                "msgType": "chat.list.action",
+                "ts": 1_700_000_400_000_i64,
+                "content": {}
+            }]
+        });
+        let s1 = ingress.handle_from_with_stats(poor_batch, "ws:test").await.unwrap();
+        assert_eq!((s1.messages, s1.enriched), (1, 0));
+
+        let rich_batch = json!({
+            "msgs": [{
+                "msgId": "oa-rich-dup-1",
+                "uidFrom": "376669503",
+                "idTo": "own-1",
+                "msgType": "chat.list.action",
+                "ts": 1_700_000_400_000_i64,
+                "content": [
+                    {
+                        "type": "l.a.header.only",
+                        "title": "Tin OA giàu dữ liệu",
+                        "href": "https://zalo.me/v/video/rich-1",
+                        "thumb": "https://zchannel-photo-resize.zadn.vn/rich-h.jpg"
+                    }
+                ]
+            }]
+        });
+        let s2 = ingress.handle_from_with_stats(rich_batch, "ws:test").await.unwrap();
+        assert_eq!((s2.messages, s2.enriched), (0, 1));
+
+        let (hist, _) = store.history("user", "376669503", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["kind"], "link_list");
+        assert_eq!(hist[0]["text"], "Tin OA giàu dữ liệu");
+        assert_eq!(hist[0]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_chat_list_action_keeps_all_items_beyond_50() {
+        let mut elems = vec![json!({
+            "type": "l.a.header.only",
+            "title": "Tiêu đề chính",
+            "href": "https://zalo.me/v/video/header",
+            "thumb": "https://zchannel-photo-resize.zadn.vn/header.jpg"
+        })];
+        for i in 1_u32..=54_u32 {
+            elems.push(json!({
+                "type": "l.a.child.full",
+                "title": format!("Bài phụ {i}"),
+                "href": format!("https://zalo.me/v/video/{i}"),
+                "thumb": format!("https://zchannel-photo-resize.zadn.vn/{i}.jpg")
+            }));
+        }
+        let data = json!({
+            "msgs": [{
+                "msgId": "oa-list-55",
+                "uidFrom": "376669503",
+                "idTo": "own-1",
+                "msgType": "chat.list.action",
+                "ts": 1_700_000_500_000_i64,
+                "content": elems
+            }]
+        });
+
+        let msgs = messages(&data, "own-1");
+        assert_eq!(msgs.len(), 1);
+        let m = &msgs[0];
+        assert_eq!(m["kind"], "link_list");
+        let items = m["items"].as_array().unwrap();
+        assert_eq!(items.len(), 55);
+        assert_eq!(items[0]["role"], "header");
+        assert_eq!(items[54]["role"], "child");
+        assert_eq!(items[54]["title"], "Bài phụ 54");
+    }
+
+    #[test]
+    fn system_events_normalize_msginfo_group_theme_and_strip_ttl() {
+        let ttl_on = messages(
+            &json!({
+                "msgs": [{
+                    "msgId": "sys-ttl-1",
+                    "uidFrom": "own-1",
+                    "idTo": "peer-1",
+                    "msgType": "webchat",
+                    "layoutType": 1,
+                    "ttl": 86_400_000_i64,
+                    "ts": 1_700_000_600_000_i64,
+                    "content": {
+                        "action": "msginfo.ttl",
+                        "title": "sendBubbleMessage",
+                        "params": json!({
+                            "msg": { "vi": "%1$s đặt thời gian tự xóa là %2$s." },
+                            "highLightsV2": [
+                                { "uid": "own-1", "dpn": "Tôi", "type": 0 },
+                                { "uid": "0", "dpn": "7 ngày", "type": 0 }
+                            ],
+                            "ttl_section": 1,
+                            "actions": [{
+                                "actionType": "action.open.setting.disappear.msg",
+                                "actionLabelv2": { "vi": "Thay đổi" }
+                            }]
+                        }).to_string()
+                    }
+                }]
+            }),
+            "own-1",
+        )
+        .remove(0);
+
+        assert_eq!(ttl_on["kind"], "system");
+        assert_eq!(ttl_on["text"], "Bạn đặt thời gian tự xóa là 7 ngày.");
+        assert!(ttl_on.get("ttl").is_none());
+        assert_eq!(ttl_on["system_event"]["icon"], "timer");
+        assert_eq!(ttl_on["system_event"]["section_header"], "TIN NHẮN TỰ XÓA");
+        assert_eq!(ttl_on["system_event"]["section_pos"], "above");
+        assert_eq!(ttl_on["system_event"]["ttl_ms"], 604_800_000_i64);
+        assert_eq!(ttl_on["system_event"]["action"]["type"], "open_ttl_settings");
+        assert_eq!(ttl_on["system_event"]["highlights"][0]["bold"], false);
+        assert_eq!(ttl_on["system_event"]["highlights"][1]["bold"], true);
+
+        let webcontent = messages(
+            &json!({
+                "msgs": [{
+                    "msgId": "sys-wc-1",
+                    "uidFrom": "0",
+                    "idTo": "peer-1",
+                    "msgType": "chat.webcontent.v2",
+                    "ts": 1_700_000_601_000_i64,
+                    "content": {
+                        "params": {
+                            "customMsg": {
+                                "msg": { "vi": "%1$s đã gửi lời chúc đến %2$s lúc %3$s" },
+                                "iconType": 15,
+                                "highLightsV2": [
+                                    { "uid": "222", "dpn": "Minh", "type": 0 },
+                                    { "uid": "own-1", "dpn": "Tôi", "type": 0 },
+                                    { "uid": "0", "type": 1, "ts": 1_700_000_000_000_i64 }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }),
+            "own-1",
+        )
+        .remove(0);
+        assert_eq!(webcontent["kind"], "system");
+        assert_eq!(webcontent["system_event"]["icon"], "shield");
+        assert!(webcontent["text"].as_str().unwrap().starts_with("Minh đã gửi lời chúc đến bạn lúc "));
+
+        let ecard = messages(
+            &json!({
+                "msgs": [{
+                    "msgId": "sys-ecard-1",
+                    "uidFrom": "222",
+                    "idTo": "own-1",
+                    "msgType": "chat.ecard",
+                    "ts": 1_700_000_602_000_i64,
+                    "content": {
+                        "params": {
+                            "ecard_msg_info": 1,
+                            "msg": { "vi": "%1$s đã gửi thiệp mừng" },
+                            "highLightsV2": [{ "uid": "222", "dpn": "Lan", "type": 0 }]
+                        }
+                    }
+                }]
+            }),
+            "own-1",
+        )
+        .remove(0);
+        assert_eq!(ecard["kind"], "system");
+        assert_eq!(ecard["text"], "Lan đã gửi thiệp mừng");
+
+        let grp = messages(
+            &json!({
+                "groupMsgs": [
+                    {
+                        "msgId": "g-admin-1",
+                        "uidFrom": "0",
+                        "idTo": "grp-1",
+                        "msgType": "group.add.admin",
+                        "ts": 1_700_000_603_000_i64,
+                        "content": {
+                            "sourceId": "own-1",
+                            "updateMems": [{ "id": "333", "dName": "An" }]
+                        }
+                    },
+                    {
+                        "msgId": "g-rename-1",
+                        "uidFrom": "333",
+                        "idTo": "grp-1",
+                        "dName": "An",
+                        "msgType": "group.update",
+                        "ts": 1_700_000_604_000_i64,
+                        "content": {
+                            "extraInfo": { "updateType": 0, "groupName": "Nhóm Dev" }
+                        }
+                    },
+                    {
+                        "msgId": "g-setting-1",
+                        "uidFrom": "own-1",
+                        "idTo": "grp-1",
+                        "msgType": "group.update.setting",
+                        "ts": 1_700_000_605_000_i64,
+                        "content": {
+                            "setting": { "joinAppr": 1 }
+                        }
+                    },
+                    {
+                        "msgId": "g-unknown-1",
+                        "uidFrom": "0",
+                        "idTo": "grp-1",
+                        "msgType": "group.custom.future",
+                        "ts": 1_700_000_606_000_i64,
+                        "content": {}
+                    },
+                    {
+                        "msgId": "theme-1",
+                        "uidFrom": "0",
+                        "idTo": "grp-1",
+                        "msgType": "chat.sync.theme",
+                        "ts": 1_700_000_607_000_i64,
+                        "content": {}
+                    }
+                ]
+            }),
+            "own-1",
+        );
+        assert_eq!(grp[0]["kind"], "system");
+        assert_eq!(grp[0]["text"], "Bạn đã bổ nhiệm An làm phó nhóm");
+        assert_eq!(grp[0]["system_event"]["icon"], "key");
+
+        assert_eq!(grp[1]["kind"], "system");
+        assert_eq!(grp[1]["text"], "An đã đổi tên nhóm thành Nhóm Dev");
+        assert_eq!(grp[1]["system_event"]["icon"], "edit");
+
+        assert_eq!(grp[2]["kind"], "system");
+        assert_eq!(grp[2]["text"], "Bạn đã bật duyệt thành viên mới");
+        assert_eq!(grp[2]["system_event"]["icon"], "cog");
+
+        assert_eq!(grp[3]["kind"], "system");
+        assert_eq!(grp[3]["text"], "Sự kiện nhóm");
+
+        assert_eq!(grp[4]["kind"], "system");
+        assert_eq!(grp[4]["text"], "Đã đổi chủ đề trò chuyện");
+        assert_eq!(grp[4]["system_event"]["icon"], "theme");
+    }
+
+    #[test]
+    fn heal_upgrades_legacy_system_and_ttl_messages_and_removes_ttl() {
+        let legacy_group = json!({
+            "id": "legacy-sys-1",
+            "kind": "text",
+            "text": "sendBubbleMessage",
+            "time": 1_700_000_700_i64,
+            "ttl": 86_400_000_i64,
+            "thread_type": "group",
+            "thread_id": "grp-1",
+            "raw": {
+                "msgId": "legacy-sys-1",
+                "uidFrom": "222",
+                "idTo": "grp-1",
+                "dName": "Bình",
+                "msgType": "group.join.v2",
+                "ts": 1_700_000_700_000_i64,
+                "ttl": 86_400_000_i64,
+                "content": {
+                    "sourceId": "222",
+                    "updateMems": [{ "id": "333", "dName": "Chi" }]
+                }
+            }
+        });
+        let healed = heal(&legacy_group, "own-1");
+        assert_eq!(healed["kind"], "system");
+        assert_eq!(healed["text"], "Bình đã thêm Chi vào nhóm");
+        assert!(healed["system_event"].is_object());
+        // Tin hệ thống thường (`group.join.v2`) giữ TTL từ máy chủ/SQLite để tự xoá đồng bộ với cuộc trò chuyện
+        // (APK: `f0h.java:1282`, `ko3.java:474,492`, `m6d.java:35`, `p6d.java:24`, `y2y.java:65`, `pzk.java:168`).
+        assert_eq!(healed["ttl"], 86_400_000_i64);
+        assert!(!crate::system_events::needs_system_heal(&healed));
+
+        let legacy_ttl = json!({
+            "id": "legacy-ttl-1",
+            "kind": "text",
+            "text": "",
+            "sender_name": "Người dùng Ralo",
+            "time": 1_700_000_701_i64,
+            "ttl": 86_400_000_i64,
+            "thread_type": "user",
+            "thread_id": "peer-1",
+            "raw": {
+                "msgId": "legacy-ttl-1",
+                "uidFrom": "peer-1",
+                "idTo": "own-1",
+                "dName": "Dũng",
+                "msgType": "webchat",
+                "layoutType": 1,
+                "ttl": 86_400_000_i64,
+                "ts": 1_700_000_701_000_i64,
+                "content": {
+                    "params": {
+                        "ttl_section": 2,
+                        "actions": [{ "actionType": "action.open.setting.disappear.msg" }]
+                    }
+                }
+            }
+        });
+        let healed_ttl = heal(&legacy_ttl, "own-1");
+        assert_eq!(healed_ttl["kind"], "system");
+        assert_eq!(healed_ttl["text"], "Dũng đã tắt tin nhắn tự xóa.");
+        assert_eq!(healed_ttl["sender_name"], "");
+        assert_eq!(healed_ttl["system_event"]["section_header"], "ĐÃ TẮT TIN NHẮN TỰ XÓA");
+        assert_eq!(healed_ttl["system_event"]["section_pos"], "below");
+        assert_eq!(healed_ttl["system_event"]["ttl_ms"], 0_i64);
+        // Thông báo đặt/tắt tin nhắn tự xóa không gắn TTL để không bị tự xóa (APK: `g8n.java:158-179`, `ny3.java:32`).
+        assert!(healed_ttl.get("ttl").is_none());
+
+        let seq_pct = messages(
+            &json!({
+                "groupMsgs": [{
+                    "msgId": "seq-pct-1",
+                    "uidFrom": "own-1",
+                    "idTo": "grp-1",
+                    "msgType": "webchat",
+                    "layoutType": 1,
+                    "ts": 1_700_000_702_000_i64,
+                    "content": {
+                        "action": "msginfo.actionlist",
+                        "ttl_section": 1,
+                        "params": {
+                            "msg": { "vi": "%s đặt thời gian tự xóa là %s" },
+                            "highLightsV2": [
+                                { "uid": "own-1", "dpn": "Tôi", "type": 0 },
+                                { "uid": "0", "dpn": "1 ngày", "type": 0 }
+                            ],
+                            "actions": [{ "actionType": "action.open.setting.disappear.msg", "actionLabel": "Thay đổi" }]
+                        }
+                    }
+                }]
+            }),
+            "own-1",
+        )
+        .remove(0);
+        assert_eq!(seq_pct["kind"], "system");
+        assert_eq!(seq_pct["text"], "Bạn đặt thời gian tự xóa là 1 ngày");
+        assert_eq!(seq_pct["system_event"]["ttl_ms"], 86_400_000_i64);
+    }
+
+    #[test]
+    fn heal_upgrades_3015988_plain_webchat_system_and_store_recovers_from_original_event() {
+        let legacy_plain = json!({
+            "id": "3015988",
+            "kind": "text",
+            "text": "Bạn đã trở thành phó nhóm",
+            "sender_name": "Lê Văn Thử",
+            "time": 1_700_000_700_i64,
+            "ttl": 518_400_000_i64,
+            "thread_type": "group",
+            "thread_id": "grp-1",
+            "raw": {
+                "msgId": "3015988",
+                "cliMsgId": "9001",
+                "uidFrom": "202",
+                "idTo": "grp-1",
+                "ts": 1_700_000_700_000_i64,
+                "msgType": "webchat",
+                "content": "Bạn đã trở thành phó nhóm",
+                "dName": "Lê Văn Thử",
+                "ttl": 518_400_000_i64
+            }
+        });
+        let healed = heal(&legacy_plain, "own-1");
+        assert_eq!(healed["kind"], "system");
+        assert_eq!(healed["text"], "Bạn đã trở thành phó nhóm");
+        assert_eq!(healed["sender_name"], "");
+        assert_eq!(healed["system_event"]["icon"], "key");
+        // Tin hệ thống thường (webchat plain) giữ TTL gốc; UI ẩn huy hiệu theo `ChatRow.java:3406` + `ry3.java:9148-9150` `i4()`
+        // (APK TTL tin hệ thống: `ry3.java:419-421`, `y2y.java:65`, `pzk.java:168`).
+        assert_eq!(healed["ttl"], 518_400_000_i64);
+        assert!(!crate::system_events::needs_system_heal(&healed));
+
+        let normal_chat = json!({
+            "id": "norm-1",
+            "kind": "text",
+            "text": "Chào bạn",
+            "sender_name": "Lê Văn Thử",
+            "time": 1_700_000_700_i64,
+            "ttl": 518_400_000_i64,
+            "thread_type": "group",
+            "thread_id": "grp-1",
+            "raw": {
+                "msgId": "norm-1",
+                "cliMsgId": "9002",
+                "uidFrom": "202",
+                "idTo": "grp-1",
+                "ts": 1_700_000_700_000_i64,
+                "msgType": "webchat",
+                "content": "Chào bạn",
+                "dName": "Lê Văn Thử",
+                "ttl": 518_400_000_i64
+            }
+        });
+        let untouched = heal(&normal_chat, "own-1");
+        assert_eq!(untouched["kind"], "text");
+        assert_eq!(untouched["ttl"], 518_400_000_i64);
+
+        let root = crate::test_support::Fixture::new();
+        let store = Store::open(&root.0, "own-1").unwrap();
+        let legacy_ttl = json!({
+            "id": "3015988",
+            "client_id": "9003",
+            "sender_id": "202",
+            "sender_name": "Lê Văn Thử",
+            "text": "Lê Văn Thử đặt thời gian tự xóa là 1 ngày",
+            "time": 1_700_000_701_i64,
+            "kind": "text",
+            "ttl": 518_400_000_i64,
+            "thread_type": "group",
+            "thread_id": "grp-1",
+            "raw": {
+                "msgId": "3015988",
+                "cliMsgId": "9003",
+                "uidFrom": "202",
+                "idTo": "grp-1",
+                "ts": 1_700_000_701_000_i64,
+                "msgType": "webchat",
+                "content": "Lê Văn Thử đặt thời gian tự xóa là 1 ngày",
+                "dName": "Lê Văn Thử",
+                "ttl": 518_400_000_i64
+            }
+        });
+        assert!(matches!(
+            store.record_with_outcome("group", "grp-1", &legacy_ttl).unwrap(),
+            crate::store::RecordOutcome::Inserted
+        ));
+        let original_rich = messages(
+            &json!({
+                "groupMsgs": [{
+                    "msgId": "3015988",
+                    "cliMsgId": "9003",
+                    "uidFrom": "202",
+                    "idTo": "grp-1",
+                    "dName": "Lê Văn Thử",
+                    "msgType": "webchat",
+                    "layoutType": 1,
+                    "ttl": 518_400_000_i64,
+                    "ts": 1_700_000_701_000_i64,
+                    "content": {
+                        "action": "msginfo.actionlist",
+                        "ttl_section": 1,
+                        "params": {
+                            "msg": { "vi": "%s đặt thời gian tự xóa là %s" },
+                            "highLightsV2": [
+                                { "uid": "202", "dpn": "Lê Văn Thử", "type": 0 },
+                                { "uid": "0", "dpn": "1 ngày", "type": 0 }
+                            ],
+                            "actions": [{
+                                "actionType": "action.open.setting.disappear.msg",
+                                "actionLabel": "Thay đổi"
+                            }]
+                        }
+                    }
+                }]
+            }),
+            "own-1",
+        )
+        .remove(0);
+        let outcome = store
+            .record_with_outcome("group", "grp-1", &original_rich)
+            .unwrap();
+        let crate::store::RecordOutcome::Enriched(upgraded) = outcome else {
+            panic!("expected Enriched outcome, got {outcome:?}");
+        };
+        assert_eq!(upgraded["kind"], "system");
+        assert_eq!(upgraded["raw"]["layoutType"], 1_i64);
+        assert_eq!(upgraded["system_event"]["section_header"], "TIN NHẮN TỰ XÓA");
+        assert_eq!(upgraded["system_event"]["action"]["label"], "Thay đổi");
+        assert!(upgraded.get("ttl").is_none());
+
+        let (hist, _) = store.history("group", "grp-1", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["kind"], "system");
+        assert_eq!(hist[0]["raw"]["layoutType"], 1_i64);
+        assert_eq!(hist[0]["system_event"]["section_header"], "TIN NHẮN TỰ XÓA");
+        assert_eq!(hist[0]["system_event"]["action"]["label"], "Thay đổi");
+        assert!(hist[0].get("ttl").is_none());
+    }
+
+    #[tokio::test]
+    async fn pc_group_controls_and_603_create_system_history_and_dedup_with_group_msgs() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "own-1").unwrap());
+        let hub = Arc::new(EventHub::default());
+        let sub = hub.subscribe(None).unwrap();
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "own-1".into());
+
+        // Chiều 1: controls đến trước (không có msgId -> sinh id grp_ev_...), sau đó groupMsgs cùng sự kiện đến -> chống trùng
+        ingress
+            .handle(json!({
+                "controls": [{
+                    "content": {
+                        "act_type": "group",
+                        "data": json!({
+                            "groupId": "grp-dedup-1",
+                            "act": "add_admin",
+                            "sourceId": "222",
+                            "sourceName": "Bình",
+                            "ts": 1_700_001_000_000_i64,
+                            "updateMembers": [{ "id": "333", "dName": "Chi" }]
+                        }).to_string()
+                    }
+                }]
+            }))
+            .await
+            .unwrap();
+        let ev1a = sub.next().await;
+        let ev1b = sub.next().await;
+        let types1 = [ev1a["type"].as_str().unwrap(), ev1b["type"].as_str().unwrap()];
+        assert!(types1.contains(&"group_event") && types1.contains(&"message"), "{types1:?}");
+        let msg_ev1 = if ev1a["type"] == "message" { ev1a } else { ev1b };
+        assert_eq!(msg_ev1["msg"]["kind"], "system");
+        assert_eq!(msg_ev1["msg"]["text"], "Bình đã bổ nhiệm Chi làm phó nhóm");
+        assert!(
+            msg_ev1["msg"]["id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("grp_ev_"))
+        );
+
+        ingress
+            .handle(json!({
+                "groupMsgs": [{
+                    "msgId": "gm-dedup-1",
+                    "uidFrom": "222",
+                    "idTo": "grp-dedup-1",
+                    "dName": "Bình",
+                    "msgType": "group.add.admin",
+                    "ts": 1_700_001_003_000_i64,
+                    "content": {
+                        "sourceId": "222",
+                        "updateMems": [{ "id": "333", "dName": "Chi" }]
+                    }
+                }]
+            }))
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
+        let (hist1, _) = store.history("group", "grp-dedup-1", 10, 0, None).unwrap();
+        assert_eq!(hist1.len(), 1);
+        assert_eq!(hist1[0]["text"], "Bình đã bổ nhiệm Chi làm phó nhóm");
+
+        // Chiều 2: groupMsgs đến trước, sau đó cmd=603 đến -> chống trùng, không tạo tin hệ thống thứ 2
+        ingress
+            .handle(json!({
+                "groupMsgs": [{
+                    "msgId": "gm-dedup-2",
+                    "uidFrom": "222",
+                    "idTo": "grp-dedup-2",
+                    "dName": "Bình",
+                    "msgType": "group.remove.admin",
+                    "ts": 1_700_002_000_000_i64,
+                    "content": {
+                        "sourceId": "222",
+                        "updateMems": [{ "id": "333", "dName": "Chi" }]
+                    }
+                }]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sub.next().await["type"], "message");
+
+        ingress
+            .handle(json!({
+                "_ws_cmd": 603,
+                "data": {
+                    "groupId": "grp-dedup-2",
+                    "act": "remove_admin",
+                    "sourceId": "222",
+                    "sourceName": "Bình",
+                    "ts": 1_700_002_002_000_i64,
+                    "updateMembers": [{ "id": "333", "dName": "Chi" }]
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sub.next().await["type"], "group_event");
+        assert!(tokio::time::timeout(Duration::from_millis(40), sub.next()).await.is_err());
+        let (hist2, _) = store.history("group", "grp-dedup-2", 10, 0, None).unwrap();
+        assert_eq!(hist2.len(), 1);
+        assert_eq!(hist2[0]["text"], "Bình đã gỡ quyền phó nhóm của Chi");
+
+        // cmd=603 độc lập (chưa có groupMsgs) vẫn tạo lịch sử tin hệ thống
+        ingress
+            .handle(json!({
+                "_ws_cmd": 603,
+                "data": {
+                    "groupId": "grp-603-only",
+                    "act": "update_name",
+                    "sourceId": "222",
+                    "sourceName": "Bình",
+                    "ts": 1_700_003_000_000_i64,
+                    "groupName": "Nhóm Mới"
+                }
+            }))
+            .await
+            .unwrap();
+        let ev3a = sub.next().await;
+        let ev3b = sub.next().await;
+        let types3 = [ev3a["type"].as_str().unwrap(), ev3b["type"].as_str().unwrap()];
+        assert!(types3.contains(&"group_event") && types3.contains(&"message"), "{types3:?}");
+        let (hist3, _) = store.history("group", "grp-603-only", 10, 0, None).unwrap();
+        assert_eq!(hist3.len(), 1);
+        assert_eq!(hist3[0]["kind"], "system");
+        assert_eq!(hist3[0]["text"], "Bình đã đổi tên nhóm thành Nhóm Mới");
+    }
+
+    #[test]
+    fn group_update_description_reads_root_desc_before_extra_info() {
+        let msgs = messages(
+            &json!({
+                "groupMsgs": [
+                    {
+                        "msgId": "upd-desc-1",
+                        "uidFrom": "own-1",
+                        "idTo": "grp-1",
+                        "msgType": "group.update",
+                        "ts": 1_700_000_900_000_i64,
+                        "content": {
+                            "sourceId": "own-1",
+                            "desc": "Nội quy nhóm",
+                            "extraInfo": { "updateType": 3 }
+                        }
+                    },
+                    {
+                        "msgId": "upd-desc-2",
+                        "uidFrom": "own-1",
+                        "idTo": "grp-1",
+                        "msgType": "group.update",
+                        "ts": 1_700_000_901_000_i64,
+                        "content": {
+                            "sourceId": "own-1",
+                            "desc": "",
+                            "extraInfo": { "updateType": 3 }
+                        }
+                    }
+                ]
+            }),
+            "own-1",
+        );
+        assert_eq!(msgs[0]["kind"], "system");
+        assert_eq!(msgs[0]["text"], "Bạn đã cập nhật mô tả nhóm");
+        assert_eq!(msgs[1]["kind"], "system");
+        assert_eq!(msgs[1]["text"], "Bạn đã xóa mô tả nhóm");
+    }
+
+    #[tokio::test]
+    async fn ingress_persists_conversation_ttl_and_resolves_system_names() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "own-1").unwrap());
+        let book = Arc::new(ContactBook::default());
+        book.update_contacts(&json!({
+            "friends": { "rows": [{ "id": "333", "name": "Hải" }] },
+            "groups": { "rows": [{ "id": "grp-9", "name": "Nhóm 9" }] }
+        }));
+        store.set_contacts(book.clone());
+        let hub = Arc::new(EventHub::default());
+        let sub = hub.subscribe(None).unwrap();
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, "own-1".into());
+        ingress.set_contacts(book);
+
+        let batch = json!({
+            "groupMsgs": [{
+                "msgId": "sys-ttl-grp",
+                "uidFrom": "333",
+                "idTo": "grp-9",
+                "msgType": "webchat",
+                "layoutType": 1,
+                "ts": 1_700_000_800_000_i64,
+                "content": {
+                    "params": {
+                        "msg": { "vi": "%1$s đặt thời gian tự xóa là %2$s." },
+                        "highLightsV2": [
+                            { "uid": "333", "dpn": "", "type": 0 },
+                            { "uid": "0", "dpn": "1 ngày", "type": 0 }
+                        ],
+                        "actions": [{ "actionType": "action.open.setting.disappear.msg" }]
+                    }
+                }
+            }]
+        });
+        let stats = ingress.handle_from_with_stats(batch, "ws:test").await.unwrap();
+        assert_eq!(stats.messages, 1);
+
+        let ev1 = sub.next().await;
+        let ev2 = sub.next().await;
+        let ttl_ev = if ev1["type"] == "auto_delete_ttl" { ev1 } else { ev2 };
+        assert_eq!(ttl_ev["type"], "auto_delete_ttl");
+        assert_eq!(ttl_ev["thread_type"], "group");
+        assert_eq!(ttl_ev["thread_id"], "grp-9");
+        assert_eq!(ttl_ev["ttl"], 86_400_000_i64);
+
+        assert_eq!(
+            store.get_conversation_ttl("group", "grp-9").unwrap(),
+            Some(86_400_000_i64)
+        );
+        let threads = store.threads().unwrap();
+        assert_eq!(threads[0]["auto_delete_ttl"], 86_400_000_i64);
+
+        let (hist, _) = store.history("group", "grp-9", 10, 0, None).unwrap();
+        assert_eq!(hist[0]["kind"], "system");
+        assert_eq!(hist[0]["text"], "Hải đặt thời gian tự xóa là 1 ngày.");
+        assert_eq!(hist[0]["sender_name"], "");
+    }
+
+    #[test]
+    fn auto_delete_system_messages_attach_auto_delete_notice() {
+        let data = json!({
+            "msgs": [
+                {
+                    "msgId": "ad-on-1",
+                    "uidFrom": "peer-1",
+                    "idTo": "own-1",
+                    "msgType": "msginfo.actionlist",
+                    "ts": 1_700_000_600_000_i64,
+                    "content": {
+                        "params": {
+                            "dName": "An",
+                            "time": "1 ngày",
+                            "msg": { "vi": "%1$s đã đặt thời gian tự xóa tin nhắn là %2$s" }
+                        }
+                    }
+                },
+                {
+                    "msgId": "ad-off-1",
+                    "uidFrom": "peer-1",
+                    "idTo": "own-1",
+                    "msgType": "nf4",
+                    "ts": 1_700_000_601_000_i64,
+                    "content": "An đã tắt tin nhắn tự xóa"
+                },
+                {
+                    "msgId": "ad-plain-1",
+                    "uidFrom": "peer-1",
+                    "idTo": "own-1",
+                    "msgType": "webchat",
+                    "ts": 1_700_000_602_000_i64,
+                    "content": "bạn tắt tin nhắn tự xóa đi"
+                }
+            ]
+        });
+        let msgs = messages(&data, "own-1");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["kind"], "system");
+        assert_eq!(msgs[0]["auto_delete_notice"], json!({"state": "on", "source": "zalo"}));
+        assert_eq!(msgs[1]["kind"], "system");
+        assert_eq!(msgs[1]["auto_delete_notice"], json!({"state": "off", "source": "zalo"}));
+        assert_eq!(msgs[2]["kind"], "text");
+        assert!(msgs[2].get("auto_delete_notice").is_none());
+
+        let raw_off = auto_delete_notice_info(
+            "msginfo.actionlist",
+            "system",
+            &json!({}),
+            &json!({"message": "An đã tắt tin nhắn tự xóa"}),
+            "",
+        );
+        assert_eq!(raw_off, Some(json!({"state": "off", "source": "zalo"})));
+
+        let raw_stop = auto_delete_notice_info(
+            "nf4",
+            "system",
+            &json!({}),
+            &json!({"text": "An đã ngừng tin nhắn tự xóa"}),
+            "",
+        );
+        assert_eq!(raw_stop, Some(json!({"state": "off", "source": "zalo"})));
+
+        let raw_cancel = auto_delete_notice_info(
+            "nf4",
+            "system",
+            &json!({}),
+            &json!({"body": "An đã hủy tin nhắn tự xóa"}),
+            "",
+        );
+        assert_eq!(raw_cancel, Some(json!({"state": "off", "source": "zalo"})));
+
+        let raw_change = auto_delete_notice_info(
+            "msginfo.actionlist",
+            "system",
+            &json!({}),
+            &json!({"message": "An đã thay đổi thời gian tự xóa tin nhắn"}),
+            "",
+        );
+        assert_eq!(raw_change, Some(json!({"state": "change", "source": "zalo"})));
+
+        let raw_update = auto_delete_notice_info(
+            "nf4",
+            "system",
+            &json!({}),
+            &json!({"text": "Update disappearing messages"}),
+            "",
+        );
+        assert_eq!(raw_update, Some(json!({"state": "change", "source": "zalo"})));
+
+        let name_with_off = auto_delete_notice_info(
+            "nf4",
+            "system",
+            &json!({}),
+            &json!({"message": "Geoff đã đặt thời gian tự xóa tin nhắn là 1 ngày"}),
+            "",
+        );
+        assert_eq!(name_with_off, Some(json!({"state": "on", "source": "zalo"})));
+    }
+
+    fn test_mobile_contact_book(dir: &std::path::Path) -> Arc<ContactBook> {
+        let id_map = Arc::new(crate::mobile::id_map::IdMapStore::open(dir));
+        id_map
+            .upsert_manual(
+                crate::mobile::id_map::IdKind::User,
+                "7000000000000000699",
+                "699000111",
+                None,
+                1_700_000_000.0,
+            )
+            .unwrap();
+        id_map
+            .upsert_manual(
+                crate::mobile::id_map::IdKind::User,
+                "7000000000000000222",
+                "699000222",
+                None,
+                1_700_000_000.0,
+            )
+            .unwrap();
+        let book = Arc::new(ContactBook::default());
+        book.set_id_map(id_map);
+        book.set_own_mobile_uid("699000999");
+        book.update_contacts(&json!({
+            "friends": {
+                "rows": [
+                    { "id": "7000000000000000699", "name": "Trần Minh" },
+                    { "id": "7000000000000000222", "name": "Lê Hoa" }
+                ]
+            },
+            "groups": {
+                "rows": [
+                    { "id": "grp-mob-1", "name": "Nhóm Mobile" }
+                ]
+            }
+        }));
+        book
+    }
+
+    #[tokio::test]
+    async fn group_add_admin_real_mobile_uid_empty_content_resolves_actor_via_id_map() {
+        let root = crate::test_support::Fixture::new();
+        let own_pc = "own-pc-1";
+        let book = test_mobile_contact_book(&root.0);
+
+        let batch = json!({
+            "groupMsgs": [{
+                "msgId": "mob-add-admin-1",
+                "uidFrom": "699000111",
+                "idTo": "grp-mob-1",
+                "dName": "",
+                "msgType": "group.add.admin",
+                "ts": 1_700_001_100_000_i64,
+                "content": {}
+            }]
+        });
+
+        let mut msg = messages(&batch, own_pc).remove(0);
+        let missing = crate::system_events::resolve_system_event_names(&mut msg, own_pc, Some(&book));
+        assert_eq!(msg["kind"], "system");
+        assert_eq!(msg["text"], "Trần Minh đã bổ nhiệm phó nhóm");
+        assert_eq!(msg["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(msg["system_event"]["target_ids"], json!([]));
+        assert_eq!(
+            msg["system_event"]["highlights"],
+            json!([{ "text": "Trần Minh", "uid": "7000000000000000699", "bold": true }])
+        );
+        assert_eq!(msg["sender_name"], "");
+        assert!(missing.is_empty(), "expected no missing uids, got {missing:?}");
+
+        let store = Arc::new(Store::open(&root.0, own_pc).unwrap());
+        store.set_contacts(book.clone());
+        let hub = Arc::new(EventHub::default());
+        let hooks = Webhooks::open(&root.0, &json!({}));
+        let ingress = Ingress::new(store.clone(), hub, hooks, own_pc.into());
+        ingress.set_contacts(book);
+
+        let stats = ingress.handle_from_with_stats(batch, "phone_sync").await.unwrap();
+        assert_eq!(stats.messages, 1);
+        let (hist, _) = store.history("group", "grp-mob-1", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["text"], "Trần Minh đã bổ nhiệm phó nhóm");
+        assert_eq!(hist[0]["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(hist[0]["system_event"]["target_ids"], json!([]));
+        assert_eq!(
+            hist[0]["system_event"]["highlights"],
+            json!([{ "text": "Trần Minh", "uid": "7000000000000000699", "bold": true }])
+        );
+        assert_eq!(hist[0]["sender_name"], "");
+    }
+
+    #[test]
+    fn group_all_event_types_resolve_mobile_uid_from_and_own_mobile_uid() {
+        let root = crate::test_support::Fixture::new();
+        let own_pc = "own-pc-1";
+        let book = test_mobile_contact_book(&root.0);
+
+        let cases: [(&str, Value, &str, &str); 13] = [
+            (
+                "group.add.admin",
+                json!({}),
+                "Trần Minh đã bổ nhiệm phó nhóm",
+                "Bạn đã bổ nhiệm phó nhóm",
+            ),
+            (
+                "group.remove.admin",
+                json!({}),
+                "Trần Minh đã thay đổi quyền phó nhóm",
+                "Bạn đã thay đổi quyền phó nhóm",
+            ),
+            (
+                "group.change.owner",
+                json!({}),
+                "Trần Minh đã chuyển quyền trưởng nhóm",
+                "Bạn đã chuyển quyền trưởng nhóm",
+            ),
+            (
+                "group.join.v2",
+                json!({}),
+                "Trần Minh đã tham gia nhóm",
+                "Bạn đã tham gia nhóm",
+            ),
+            (
+                "group.leave",
+                json!({}),
+                "Trần Minh đã rời khỏi nhóm",
+                "Bạn đã rời khỏi nhóm",
+            ),
+            (
+                "group.force.leave.v2",
+                json!({}),
+                "Trần Minh đã xóa thành viên khỏi nhóm",
+                "Bạn đã xóa thành viên khỏi nhóm",
+            ),
+            (
+                "group.update.block",
+                json!({}),
+                "Trần Minh đã chặn thành viên",
+                "Bạn đã chặn thành viên",
+            ),
+            (
+                "group.update",
+                json!({ "updateType": 0 }),
+                "Trần Minh đã đổi tên nhóm",
+                "Bạn đã đổi tên nhóm",
+            ),
+            (
+                "group.update.setting",
+                json!({}),
+                "Trần Minh đã cập nhật cài đặt nhóm",
+                "Bạn đã cập nhật cài đặt nhóm",
+            ),
+            (
+                "group.update.topic",
+                json!({}),
+                "Trần Minh đã ghim tin nhắn",
+                "Bạn đã ghim tin nhắn",
+            ),
+            (
+                "group.note",
+                json!({}),
+                "Trần Minh đã cập nhật ghi chú nhóm",
+                "Bạn đã cập nhật ghi chú nhóm",
+            ),
+            (
+                "group.reminder",
+                json!({}),
+                "Trần Minh đã cập nhật nhắc hẹn nhóm",
+                "Bạn đã cập nhật nhắc hẹn nhóm",
+            ),
+            (
+                "chat.sync.theme",
+                json!({}),
+                "Trần Minh đã đổi chủ đề trò chuyện",
+                "Bạn đã đổi chủ đề trò chuyện",
+            ),
+        ];
+
+        for (idx, (msg_type, content, expected_friend, expected_own)) in cases.iter().enumerate() {
+            let friend_batch = json!({
+                "groupMsgs": [{
+                    "msgId": format!("mob-ev-friend-{idx}"),
+                    "uidFrom": "699000111",
+                    "idTo": "grp-mob-1",
+                    "dName": "",
+                    "msgType": msg_type,
+                    "ts": 1_700_001_200_000_i64 + (idx as i64) * 1_000_i64,
+                    "content": content
+                }]
+            });
+            let mut friend_msg = messages(&friend_batch, own_pc).remove(0);
+            let missing_friend =
+                crate::system_events::resolve_system_event_names(&mut friend_msg, own_pc, Some(&book));
+            assert_eq!(friend_msg["kind"], "system", "msg_type={msg_type}");
+            assert_eq!(friend_msg["text"], *expected_friend, "msg_type={msg_type}");
+            assert_eq!(
+                friend_msg["system_event"]["actor_id"],
+                "7000000000000000699",
+                "msg_type={msg_type}"
+            );
+            assert!(
+                missing_friend.is_empty(),
+                "msg_type={msg_type} missing={missing_friend:?}"
+            );
+
+            let own_batch = json!({
+                "groupMsgs": [{
+                    "msgId": format!("mob-ev-own-{idx}"),
+                    "uidFrom": "699000999",
+                    "idTo": "grp-mob-1",
+                    "dName": "",
+                    "msgType": msg_type,
+                    "ts": 1_700_001_300_000_i64 + (idx as i64) * 1_000_i64,
+                    "content": content
+                }]
+            });
+            let mut own_msg = messages(&own_batch, own_pc).remove(0);
+            let missing_own =
+                crate::system_events::resolve_system_event_names(&mut own_msg, own_pc, Some(&book));
+            assert_eq!(own_msg["kind"], "system", "msg_type={msg_type}");
+            assert_eq!(own_msg["text"], *expected_own, "msg_type={msg_type}");
+            assert_eq!(
+                own_msg["system_event"]["actor_id"],
+                own_pc,
+                "msg_type={msg_type}"
+            );
+            assert!(
+                missing_own.is_empty(),
+                "msg_type={msg_type} missing={missing_own:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_event_with_full_content_and_mobile_targets_preserved() {
+        let root = crate::test_support::Fixture::new();
+        let own_pc = "own-pc-1";
+        let book = test_mobile_contact_book(&root.0);
+
+        let batch_self_target = json!({
+            "groupMsgs": [{
+                "msgId": "mob-full-self-1",
+                "uidFrom": "699000111",
+                "idTo": "grp-mob-1",
+                "dName": "",
+                "msgType": "group.add.admin",
+                "ts": 1_700_001_400_000_i64,
+                "content": {
+                    "sourceId": "699000111",
+                    "updateMems": [{ "id": "699000999" }]
+                }
+            }]
+        });
+        let mut msg_self = messages(&batch_self_target, own_pc).remove(0);
+        let missing_self =
+            crate::system_events::resolve_system_event_names(&mut msg_self, own_pc, Some(&book));
+        assert_eq!(msg_self["text"], "Trần Minh đã bổ nhiệm bạn làm phó nhóm");
+        assert_eq!(msg_self["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(msg_self["system_event"]["target_ids"], json!([own_pc]));
+        assert!(missing_self.is_empty());
+
+        let batch_other_target = json!({
+            "groupMsgs": [{
+                "msgId": "mob-full-other-1",
+                "uidFrom": "699000111",
+                "idTo": "grp-mob-1",
+                "dName": "",
+                "msgType": "group.add.admin",
+                "ts": 1_700_001_401_000_i64,
+                "content": {
+                    "sourceId": "699000111",
+                    "updateMems": [{ "id": "699000222" }]
+                }
+            }]
+        });
+        let mut msg_other = messages(&batch_other_target, own_pc).remove(0);
+        let missing_other =
+            crate::system_events::resolve_system_event_names(&mut msg_other, own_pc, Some(&book));
+        assert_eq!(msg_other["text"], "Trần Minh đã bổ nhiệm Lê Hoa làm phó nhóm");
+        assert_eq!(msg_other["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(
+            msg_other["system_event"]["target_ids"],
+            json!(["7000000000000000222"])
+        );
+        assert!(missing_other.is_empty());
+    }
+
+    #[test]
+    fn heal_recovers_group_targets_from_params_ext_and_is_idempotent() {
+        let old_msg = json!({
+            "id": "heal-ext-1",
+            "kind": "system",
+            "text": "Đã bổ nhiệm phó nhóm",
+            "sender_name": "",
+            "time": 1_700_001_500_i64,
+            "thread_type": "group",
+            "thread_id": "grp-1",
+            "system_event": {
+                "icon": "key",
+                "highlights": [],
+                "section_header": null,
+                "section_pos": null,
+                "action": null,
+                "actor_id": null,
+                "target_ids": []
+            },
+            "raw": {
+                "msgId": "heal-ext-1",
+                "uidFrom": "222",
+                "idTo": "grp-1",
+                "dName": "Bình",
+                "msgType": "group.add.admin",
+                "ts": 1_700_001_500_000_i64,
+                "content": {},
+                "paramsExt": json!({
+                    "updateMems": [{ "id": "333", "dName": "Chi" }]
+                }).to_string()
+            }
+        });
+        assert!(crate::system_events::needs_system_heal(&old_msg));
+        let healed = heal(&old_msg, "own-1");
+        assert_eq!(healed["kind"], "system");
+        assert_eq!(healed["text"], "Bình đã bổ nhiệm Chi làm phó nhóm");
+        assert_eq!(healed["system_event"]["target_ids"], json!(["333"]));
+        assert!(!crate::system_events::needs_system_heal(&healed));
+
+        let empty_targets_msg = json!({
+            "id": "heal-empty-1",
+            "kind": "system",
+            "text": "Bình đã bổ nhiệm phó nhóm",
+            "sender_name": "",
+            "time": 1_700_001_501_i64,
+            "thread_type": "group",
+            "thread_id": "grp-1",
+            "system_event": {
+                "icon": "key",
+                "highlights": [{ "text": "Bình", "uid": "222", "bold": true }],
+                "section_header": null,
+                "section_pos": null,
+                "action": null,
+                "actor_id": "222",
+                "target_ids": []
+            },
+            "raw": {
+                "msgId": "heal-empty-1",
+                "uidFrom": "222",
+                "idTo": "grp-1",
+                "dName": "Bình",
+                "msgType": "group.add.admin",
+                "ts": 1_700_001_501_000_i64,
+                "content": {}
+            }
+        });
+        assert!(!crate::system_events::needs_system_heal(&empty_targets_msg));
     }
 }

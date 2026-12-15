@@ -501,6 +501,8 @@ fn valid_call_stem(stem: &str) -> bool {
 
 fn safe_stage(stage: &str) -> &'static str {
     match stage {
+        "web_voicecall" => "web_voicecall",
+        "web_call_kick" => "web_call_kick",
         "incoming_request" => "incoming_request",
         "signal_rx" => "signal_rx",
         "answer_request" => "answer_request",
@@ -516,6 +518,7 @@ fn safe_stage(stage: &str) -> &'static str {
         "srtp_key_probe" => "srtp_key_probe",
         "offer_shape" => "offer_shape",
         "srtp_auto" => "srtp_auto",
+        "srtp_fallback" => "srtp_fallback",
         "relay_registration" => "relay_registration",
         "media_start" => "media_start",
         "media_summary" => "media_summary",
@@ -648,8 +651,6 @@ pub fn safe_reason(reason: &str) -> String {
         | "nguoi_xem"
         | "chup_mot_lan"
         | "het_nguoi_xem"
-        | "goi_dien_can_dang_nhap_pc"
-        | "web_incoming_only"
         | "account_phai_la_chuoi"
         | "thiet_bi_ha_khong_co_trong_danh_sach"
         | "media_error"
@@ -978,7 +979,14 @@ pub fn sanitize_detail(detail: &str) -> String {
         }
         if let Some((k, v)) = tok.split_once('=') {
             let low = k.to_ascii_lowercase();
-            if low == "path" {
+            if low == "web_call_identity" {
+                out.push(format!("{k}={}", if matches!(v, "pc" | "web" | "mobile") { v } else { "<an>" }));
+            } else if low == "web_call_kick_suspect" {
+                out.push(format!("{k}={}", if v == "true" { v } else { "<an>" }));
+            } else if matches!(low.as_str(), "sent_at" | "kick_at" | "elapsed_ms" | "client_type" | "client_version" | "upstream_code" | "ws_code") {
+                let valid = !v.is_empty() && v.len() <= 24 && v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-'));
+                out.push(format!("{k}={}", if valid { v } else { "<an>" }));
+            } else if low == "path" {
                 out.push(format!("{k}={}", sanitize_path(v)));
             } else if low.len() >= 2 && low.len() <= 3 && low.starts_with('r') && low[1..].bytes().all(|b| b.is_ascii_digit()) {
                 // Ghi vết từng relay trong dead_media: «rN=<4|6><j|-><init>/<type02>/<nhận>» — chỉ số đếm, không địa chỉ.
@@ -1041,6 +1049,7 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "srtp_fail_len"
                     | "srtp_fail_b0"
                     | "srtp_fail_pt"
+                    | "pt"
                     | "srtp_fail_hdr"
                     | "rtcp_rx"
                     | "rtcp_tx"
@@ -1307,6 +1316,7 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "rule"
                     | "profile"
                     | "kind"
+                    | "stream"
                     | "layer"
                     | "next_role"
                     | "signal"
@@ -1355,6 +1365,14 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "video_late_rx"
                     | "video_pli_tx"
                     | "video_nack_tx"
+                    | "video_nack_rx"
+                    | "video_rtx_hit"
+                    | "nack_supported"
+                    | "audio_plc_frames"
+                    | "audio_fec_frames"
+                    | "jitter_target_ms"
+                    | "jitter_dropped_late"
+                    | "jitter_reordered"
                     | "video_decoded"
                     | "decode_fps_milli"
                     | "decode_errors"
@@ -1363,6 +1381,13 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "stall_ms"
                     | "restarts"
                     | "video_rtx_tx"
+                    | "video_encoder_restarts"
+                    | "pli_to_idr_ms"
+                    | "bwe_kbps"
+                    | "twcc_rx_fb"
+                    | "rtt_ms"
+                    | "video_suspended"
+                    | "aec_erle_db"
             ) {
                 out.push(format!("{k}={}", sanitize_bare_value(v)));
             } else if matches!(
@@ -2159,6 +2184,24 @@ mod tests {
     }
 
     #[test]
+    fn srtp_fallback_stage_and_fields_survive_sanitize() {
+        assert_eq!(safe_stage("srtp_fallback"), "srtp_fallback");
+
+        let audio = "stream=audio from=srtp to=plain pt=113 packets=10";
+        let video = "stream=video from=srtp to=plain pt=97 packets=10";
+        assert_eq!(sanitize_detail(audio), audio);
+        assert_eq!(sanitize_detail(video), video);
+
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 5, 4096);
+        trace.note(902, "srtp_fallback", audio);
+        trace.note(902, "srtp_fallback", video);
+        let body = trace.read("902").unwrap();
+        assert!(body.contains(&format!("stage=srtp_fallback {audio}")), "{body}");
+        assert!(body.contains(&format!("stage=srtp_fallback {video}")), "{body}");
+    }
+
+    #[test]
     fn media_summary_srtp_key_metadata_survives_sanitize_while_masking_key_material() {
         let safe_summary = "srtp_key_src=explicit srtp_key_probe=ok=true packets=3 srtp_key_probe_ok=true srtp_key_probe_packets=3";
         assert_eq!(sanitize_detail(safe_summary), safe_summary);
@@ -2435,5 +2478,63 @@ mod tests {
         assert!(body_125.contains("cooldown_bypass=true"), "missing cooldown_bypass=true in:\n{body_125}");
         assert!(!body_125.contains("<an>"), "unexpected redaction in:\n{body_125}");
         assert!(!body_125.contains("loi_tin_hieu"), "unexpected fallback reason in:\n{body_125}");
+    }
+
+    #[test]
+    fn p0_audio_and_video_nack_metrics_are_whitelisted_in_calltrace() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 10, 4096);
+
+        let video_detail = "video_rx=100 video_assembled_rx=20 video_frames_rx=18 video_keyframes_rx=2 \
+            video_dropped_rx=3 video_damaged_rx=1 video_bad_rx=1 video_seq_lost=4 \
+            video_reordered_rx=5 video_late_rx=6 video_pli_tx=2 video_nack_tx=4 \
+            nack_supported=yes video_decoded=16 decode_fps_milli=15500 decode_errors=1 \
+            video_nack_rx=2 video_rtx_hit=3";
+        trace.note(805, "video_receive", video_detail);
+
+        let summary_detail = "duration_s=12 rtp_rx=120 rtp_tx=110 video_rx=50 relay_selected=1 \
+            relay_switched=0 relay_count=1 srtp_key_src=probe srtp_key_probe=ok \
+            srtp_key_probe_ok=true srtp_key_probe_packets=5 video_nack_tx=4 video_nack_rx=2 \
+            video_rtx_hit=3 audio_plc_frames=7 audio_fec_frames=9 jitter_target_ms=40 \
+            jitter_dropped_late=1 jitter_reordered=6";
+        trace.note(805, "media_summary", summary_detail);
+
+        let body = trace.read("805").unwrap();
+        assert!(!body.contains("<an>"), "unexpected redaction in:\n{body}");
+        for expected in [
+            "video_nack_tx=4",
+            "video_nack_rx=2",
+            "video_rtx_hit=3",
+            "nack_supported=yes",
+            "audio_plc_frames=7",
+            "audio_fec_frames=9",
+            "jitter_target_ms=40",
+            "jitter_dropped_late=1",
+            "jitter_reordered=6",
+        ] {
+            assert!(body.contains(expected), "missing {expected} in:\n{body}");
+        }
+    }
+
+    #[test]
+    fn wave2_bwe_pli_and_aec_metrics_are_whitelisted_in_calltrace() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 10, 4096);
+        let detail = "video_encoder_restarts=0 pli_to_idr_ms=142 bwe_kbps=480 twcc_rx_fb=19 rtt_ms=34 video_suspended=false aec_erle_db=18.5";
+        assert_eq!(sanitize_detail(detail), detail);
+        trace.note(806, "media_summary", detail);
+        let body = trace.read("806").unwrap();
+        assert!(!body.contains("<an>"), "unexpected redaction in:\n{body}");
+        for expected in [
+            "video_encoder_restarts=0",
+            "pli_to_idr_ms=142",
+            "bwe_kbps=480",
+            "twcc_rx_fb=19",
+            "rtt_ms=34",
+            "video_suspended=false",
+            "aec_erle_db=18.5",
+        ] {
+            assert!(body.contains(expected), "missing {expected} in:\n{body}");
+        }
     }
 }

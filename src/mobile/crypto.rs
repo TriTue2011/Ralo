@@ -913,6 +913,49 @@ impl SocketCrypto {
         Ok(reconstructed)
     }
 
+    /// Mở khung trả lời AUTHEN. Máy chủ trả wireType 3/4 (khoá keySet, như khung dữ liệu)
+    /// hoặc wireType 5/6 = ceVersion+4, mã hoá AES-256-GCM bằng khoá X25519 giữa khoá tạm
+    /// của client và pubKey của endpoint (đo thật 13/12/2026: AUTHEN bị từ chối retCode=-67
+    /// về dạng wireType 6, 55 byte, nonce 12 byte ở cuối). ZolaKit chưa có nhánh này.
+    pub fn open_authen_response(
+        &self,
+        wire_frame: &[u8],
+        server_pub_key_b64: &str,
+    ) -> Result<Vec<u8>, MobileError> {
+        let wire_type = *wire_frame
+            .get(4)
+            .ok_or_else(|| MobileError::Crypto("AUTHEN response too short".into()))?;
+        if wire_type != 5 && wire_type != 6 {
+            return self.open_data_frame(wire_frame);
+        }
+        if wire_frame.len() < 5 + 16 + 12 + 18 {
+            return Err(MobileError::Crypto("AUTHEN response (outer key) too short".into()));
+        }
+        let total_wire_len = u32::from_le_bytes([wire_frame[0], wire_frame[1], wire_frame[2], wire_frame[3]]);
+        if total_wire_len as usize != wire_frame.len() {
+            return Err(MobileError::Crypto("AUTHEN response length mismatch".into()));
+        }
+        let srv_pub: [u8; 32] = STANDARD
+            .decode(server_pub_key_b64.trim())
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| MobileError::Crypto("SocketEntity.pubKey must decode to 32 bytes".into()))?;
+        let outer_key = x25519(self.client_private_key, srv_pub);
+        let nonce_start = wire_frame.len() - 12;
+        let plaintext = Aes256Gcm::new_from_slice(&outer_key)
+            .map_err(|_| MobileError::Crypto("invalid outer GCM key".into()))?
+            .decrypt(Nonce::from_slice(&wire_frame[nonce_start..]), &wire_frame[5..nonce_start])
+            .map_err(|_| {
+                MobileError::Crypto(format!("AUTHEN response outer GCM open failed (wireType={wire_type})"))
+            })?;
+        let ce_frame_size = (5 + plaintext.len()) as u32;
+        let mut reconstructed = Vec::with_capacity(ce_frame_size as usize);
+        reconstructed.extend_from_slice(&ce_frame_size.to_le_bytes());
+        reconstructed.push(wire_type - 4);
+        reconstructed.extend_from_slice(&plaintext);
+        Ok(reconstructed)
+    }
+
     #[cfg(test)]
     pub fn open_authen_frame<F>(
         wire_frame: &[u8],
@@ -1040,11 +1083,11 @@ mod tests {
         assert_eq!(u1.decoded_body_data, b"hello");
 
         // msgType = 2 (36B header)
-        let f2 = pack_chat_element_frame(b"msg2", 100_000_101, 2, 2, 113, 1, 8, 1, 204_278_670, 3, 1_793_167_535_592, 0, 2, SOCKET_KEY_DATA);
+        let f2 = pack_chat_element_frame(b"msg2", 100_000_101, 2, 2, 113, 1, 8, 1, 204278670, 3, 1_793_167_535_592, 0, 2, SOCKET_KEY_DATA);
         assert_eq!(f2.len(), 36 + 4);
         let u2 = unpack_chat_element_frame(&f2, SOCKET_KEY_DATA).unwrap();
         assert_eq!(u2.msg_type, 2);
-        assert_eq!(u2.des_id, 204_278_670);
+        assert_eq!(u2.des_id, 204278670);
         assert_eq!(u2.global_msg_id, 1_793_167_535_592);
         assert_eq!(u2.decoded_body_data, b"msg2");
 

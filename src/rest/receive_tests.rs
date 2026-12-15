@@ -609,3 +609,216 @@ async fn my_documents_and_oa_expose_cloud_endpoints_and_never_mark_strangers() {
     assert_eq!(sent["data"]["msgId"], "sent-cloud-1");
     assert_eq!(sms_hits.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn zalo_ttl_expired_messages_are_hidden_by_default_and_exposed_with_include_expired_across_rest_routes() {
+    async fn send_bytes(app: &Router, path: &str, cookie: &str) -> (u16, Vec<u8>) {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("Cookie", cookie)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let code = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (code, bytes.to_vec())
+    }
+
+    let upstream = FakeZalo::spawn(Router::new().fallback(|| async { Json(envelope(&json!({}))) })).await;
+    let root = Fixture::new();
+    let now = crate::auth::now();
+    let store = crate::store::Store::open(&root.0, "fake-own").unwrap();
+
+    store.record("user", "peer-mixed", &json!({
+        "id": "m-exp",
+        "sender_id": "peer-mixed",
+        "sender_name": "Ban A",
+        "text": "tin tu huy",
+        "time": now - 120.0,
+        "kind": "file",
+        "is_self": false,
+        "ttl": 10_000,
+        "file_name": "secret.pdf",
+        "file_url": "https://cdn.example/secret.pdf",
+        "raw": {"msgId": "m-exp", "ttl": 10_000, "msgType": "share.file"}
+    })).unwrap();
+    store.record("user", "peer-mixed", &json!({
+        "id": "m-keep",
+        "sender_id": "peer-mixed",
+        "sender_name": "Ban A",
+        "text": "tin thuong",
+        "time": now - 60.0,
+        "is_self": false,
+        "raw": {"msgId": "m-keep"}
+    })).unwrap();
+    store.record("user", "peer-mixed", &json!({
+        "id": "m-active",
+        "sender_id": "peer-mixed",
+        "sender_name": "Ban A",
+        "text": "tin dang chay",
+        "time": now - 10.0,
+        "is_self": false,
+        "ttl": 600_000,
+        "raw": {"msgId": "m-active", "ttl": 600_000}
+    })).unwrap();
+    store.record("user", "peer-all-exp", &json!({
+        "id": "m-only-exp",
+        "sender_id": "peer-all-exp",
+        "sender_name": "Ban B",
+        "text": "an hoan toan",
+        "time": now - 90.0,
+        "is_self": false,
+        "ttl": 10_000,
+        "raw": {"msgId": "m-only-exp", "ttl": 10_000}
+    })).unwrap();
+    store.record("user", "peer-stranger-exp", &json!({
+        "id": "m-stranger-exp",
+        "sender_id": "peer-stranger-exp",
+        "sender_name": "Nguoi La",
+        "text": "nguoi la tu huy",
+        "time": now - 80.0,
+        "is_self": false,
+        "ttl": 10_000,
+        "raw": {"msgId": "m-stranger-exp", "ttl": 10_000}
+    })).unwrap();
+    drop(store);
+
+    let cache_dir = root.0.join(format!("m7-downloads-{}", crate::auth::digest("fake-own")));
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let cache_key = crate::auth::digest(
+        &json!(["user", "peer-mixed", "m-exp", "https://cdn.example/secret.pdf"]).to_string(),
+    );
+    std::fs::write(cache_dir.join(cache_key), b"SECRET-PDF-BYTES").unwrap();
+
+    let session: Session = serde_json::from_value(json!({
+        "uid": "fake-own",
+        "zpw_sek": "fake-cookie",
+        "zpw_enk": fake_key(),
+        "device_id": "fake-device",
+        "client": "pc"
+    }))
+    .unwrap();
+    SessionStore::new(&root.0).save(&session).unwrap();
+
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000")]).unwrap(),
+        ZaloEndpoints::loopback(upstream.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    let (code, _, convs_def) = send(&app, "GET", "/api/conversations", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(convs_def["unread_total"], 2);
+    let threads_def = convs_def["threads"].as_array().unwrap();
+    assert_eq!(threads_def.len(), 1);
+    assert_eq!(threads_def[0]["thread_id"], "peer-mixed");
+    assert_eq!(threads_def[0]["count"], 2);
+    assert_eq!(threads_def[0]["unread"], 2);
+    assert_eq!(threads_def[0]["last_text"], "tin dang chay");
+    assert!(threads_def[0].get("last_expired").is_none());
+
+    let (code, _, convs_inc) = send(&app, "GET", "/api/conversations?include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    let threads_inc = convs_inc["threads"].as_array().unwrap();
+    assert_eq!(threads_inc.len(), 3);
+    assert_eq!(threads_inc.iter().find(|r| r["thread_id"] == "peer-all-exp").unwrap()["last_expired"], true);
+    assert_eq!(threads_inc.iter().find(|r| r["thread_id"] == "peer-mixed").unwrap()["count"], 3);
+
+    // nạp danh bạ trước (như test người lạ sẵn có): chưa có danh bạ thì chưa phân loại được ai là người lạ
+    let (code, _, _) = send(&app, "GET", "/api/contacts", &cookie, "").await;
+    assert_eq!(code, 200);
+    let (code, _, watch_def) = send(&app, "GET", "/api/watch", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(!watch_def["strangers"].as_array().unwrap().iter().any(|r| r["thread_id"] == "peer-stranger-exp"));
+    let (code, _, watch_inc) = send(&app, "GET", "/api/watch?include_expired=true", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        watch_inc["strangers"].as_array().unwrap().iter().find(|r| r["thread_id"] == "peer-stranger-exp").unwrap()["last_expired"],
+        true
+    );
+
+    let (code, _, inbox_def) = send(&app, "GET", "/api/inbox/summary", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(inbox_def["threads"].as_array().unwrap().len(), 1);
+    let (code, _, inbox_inc) = send(&app, "GET", "/api/inbox/summary?include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(inbox_inc["threads"].as_array().unwrap().len(), 3);
+
+    let (code, _, hist_def) = send(&app, "GET", "/api/thread/peer-mixed/history?mark_read=0", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(hist_def["returned"], 2);
+    assert!(!hist_def["messages"].as_array().unwrap().iter().any(|m| m["id"] == "m-exp"));
+
+    let (code, _, hist_inc) = send(&app, "GET", "/api/thread/peer-mixed/history?mark_read=0&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(hist_inc["returned"], 3);
+    let exp_msg = hist_inc["messages"].as_array().unwrap().iter().find(|m| m["id"] == "m-exp").unwrap();
+    assert_eq!(exp_msg["expired"], true);
+
+    let (code, _, upd_def) = send(&app, "GET", "/api/thread/peer-mixed/updates?after=0&mark_read=0", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(upd_def["messages"].as_array().unwrap().len(), 2);
+    let (code, _, upd_inc) = send(&app, "GET", "/api/thread/peer-mixed/updates?after=0&mark_read=0&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(upd_inc["messages"].as_array().unwrap().len(), 3);
+
+    let (code, _, search_def) = send(&app, "GET", "/api/history/search?q=tu%20huy", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(search_def["total"], 0);
+    let (code, _, search_inc) = send(&app, "GET", "/api/history/search?q=tu%20huy&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(search_inc["total"], 2);
+    assert!(search_inc["messages"].as_array().unwrap().iter().all(|m| m["expired"] == true));
+
+    let (code, _, exp_json_def) = send(&app, "GET", "/api/thread/peer-mixed/export?format=json", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(exp_json_def["count"], 2);
+    assert!(exp_json_def["messages"].as_array().unwrap().iter().all(|m| m.get("expired").is_none()));
+
+    let (code, _, exp_json_inc) = send(&app, "GET", "/api/thread/peer-mixed/export?format=json&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(exp_json_inc["count"], 3);
+    let exp_json_rows = exp_json_inc["messages"].as_array().unwrap();
+    assert_eq!(exp_json_rows[0]["expired"], true);
+    assert!(exp_json_rows[1].get("expired").is_none());
+    assert!(exp_json_rows[2].get("expired").is_none());
+
+    let (code, txt_def_bytes) = send_bytes(&app, "/api/thread/peer-mixed/export?format=txt", &cookie).await;
+    assert_eq!(code, 200);
+    let txt_def = String::from_utf8(txt_def_bytes).unwrap();
+    assert!(!txt_def.contains("tin tu huy"));
+    assert!(!txt_def.contains("[Đã tự huỷ trên Zalo]"));
+
+    let (code, txt_inc_bytes) = send_bytes(&app, "/api/thread/peer-mixed/export?format=txt&include_expired=1", &cookie).await;
+    assert_eq!(code, 200);
+    let txt_inc = String::from_utf8(txt_inc_bytes).unwrap();
+    assert!(txt_inc.contains("tin tu huy"));
+    assert!(txt_inc.contains("[Đã tự huỷ trên Zalo]"));
+
+    let (code, html_inc_bytes) = send_bytes(&app, "/api/thread/peer-mixed/export?format=html&include_expired=1", &cookie).await;
+    assert_eq!(code, 200);
+    let html_inc = String::from_utf8(html_inc_bytes).unwrap();
+    assert!(html_inc.contains("tin tu huy"));
+    assert!(html_inc.contains("[Đã tự huỷ trên Zalo]"));
+
+    let (code, _, files_def) = send(&app, "GET", "/api/file/list?thread_type=user&thread_id=peer-mixed", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(files_def["files"].as_array().unwrap().len(), 0);
+    let (code, _, files_inc) = send(&app, "GET", "/api/file/list?thread_type=user&thread_id=peer-mixed&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(files_inc["files"].as_array().unwrap().len(), 1);
+    assert_eq!(files_inc["files"][0]["msg_id"], "m-exp");
+    assert_eq!(files_inc["files"][0]["expired"], true);
+
+    let (code, dl_bytes) = send_bytes(&app, "/api/file/download?thread_type=user&thread_id=peer-mixed&msg_id=m-exp", &cookie).await;
+    assert_eq!(code, 200);
+    assert_eq!(dl_bytes, b"SECRET-PDF-BYTES");
+
+    let (code, _, retention) = send(&app, "GET", "/api/retention", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(retention["usage"]["messages"], 5);
+}

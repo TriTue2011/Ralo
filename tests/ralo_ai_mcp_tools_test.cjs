@@ -529,7 +529,14 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
     assert.ok(childIds.indexOf("ai-ar-overview") < childIds.indexOf("ai-ar-mcp-servers"));
     assert.ok(childIds.indexOf("ai-ar-mcp-servers") < childIds.indexOf("ai-ar-matrix-card"));
 
-    // 2. Thêm máy chủ MCP (ID tự tạo từ tên qua foldText) + Bearer token
+    // 2. Form MCP ẩn mặc định (dạng danh sách như nguồn AI); bấm "+ Thêm máy chủ MCP" mới hiện
+    const mcpFormEl = env.document.getElementById("ai-ar-mcp-form");
+    assert.equal(mcpFormEl.hidden, true, "Form MCP phải ẩn khi chưa bấm Thêm/Sửa");
+    env.document.getElementById("ai-ar-mcp-add-btn").click();
+    assert.equal(mcpFormEl.hidden, false, "Bấm + Thêm máy chủ MCP phải hiện form");
+    assert.equal(env.document.getElementById("ai-ar-mcp-cancel-btn").hidden, false, "Có nút Huỷ khi đang thêm");
+
+    // Thêm máy chủ MCP (ID tự tạo từ tên qua foldText) + Bearer token
     env.document.getElementById("ai-ar-mcp-name").value = "Thời tiết Hà Nội";
     env.document.getElementById("ai-ar-mcp-id").value = "";
     env.document.getElementById("ai-ar-mcp-url").value = "https://mcp.example.com/mcp";
@@ -550,8 +557,16 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
     assert.equal(addPut.body.mcp_servers[0].timeout_s, 20);
     assert.equal(addPut.body.mcp_servers[0].auth_token, "secret-mcp-key-9999");
 
+    assert.equal(mcpFormEl.hidden, true, "Lưu xong thì form MCP phải đóng lại");
     const mcpCard = root.querySelector('[data-mcp-id="thoi_tiet_ha_noi"]');
     assert.ok(mcpCard, "Thẻ MCP phải xuất hiện trong #ai-ar-mcp-list");
+    // Dạng danh sách gọn: mỗi máy chủ một dòng, chi tiết (nút Kiểm tra/Sửa/Xoá) chỉ mở khi bấm dòng
+    const mcpDetail = mcpCard.querySelector(".ai-ar-mcp-detail");
+    assert.equal(mcpDetail.hidden, true, "Chi tiết máy chủ MCP phải thu gọn mặc định");
+    mcpCard.querySelector(".ai-ar-mcp-row").click();
+    assert.equal(mcpDetail.hidden, false, "Bấm dòng phải mở chi tiết");
+    mcpCard.querySelector(".ai-ar-mcp-row").click();
+    assert.equal(mcpDetail.hidden, true, "Bấm lần nữa phải thu gọn");
     assert.ok(mcpCard.textContent.includes("Đã lưu khoá (…9999)"));
     assert.ok(mcpCard.textContent.includes("Cho phép LAN/nội bộ"));
     assert.equal(mcpCard.textContent.includes("secret-mcp-key-9999"), false, "Không được lộ token thô ra DOM");
@@ -585,6 +600,7 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
     assert.equal(env.document.getElementById("ai-ar-mcp-id").disabled, true);
     assert.equal(env.document.getElementById("ai-ar-mcp-clear-wrap").hidden, false);
     assert.equal(env.document.getElementById("ai-ar-mcp-cancel-btn").hidden, false);
+    assert.equal(mcpFormEl.hidden, false, "Bấm Sửa phải hiện form");
     assert.ok(env.document.getElementById("ai-ar-mcp-token").placeholder.includes("…9999"));
 
     env.document.getElementById("ai-ar-mcp-name").value = "Thời tiết Pro";

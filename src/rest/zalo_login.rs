@@ -32,17 +32,45 @@ struct State {
     last_sync_error: String,
     last_ctrl_error: String,
     last_ws: Option<Value>,
-    session_end_notice: String,
+    session_end_reason: &'static str,
+    /// Chế độ tài khoản không khớp kiểu phiên đã lưu (PC/Web) — báo thay cho lý do kết thúc phiên.
+    mode_mismatch_notice: Option<String>,
     keepalive_state: &'static str,
 }
 
-fn notice_for_end_reason(reason: &str) -> String {
+fn notice_for_end_reason(
+    reason: &str,
+    client: ClientKind,
+    last_transport: Option<&health::Event>,
+    phone_logged_in: bool,
+) -> String {
+    let label = match client {
+        ClientKind::Web => "Phiên Web",
+        ClientKind::Pc => "Phiên PC",
+    };
+    let is_3003 = last_transport
+        .is_some_and(|e| e.detail.contains("3003") || e.detail.contains("KICKOUT"));
     match reason {
+        health::REASON_REMOTE_REVOKED if is_3003 => {
+            if phone_logged_in {
+                format!(
+                    "{label} bị Zalo đăng xuất ({reason}) vì tài khoản vừa đăng nhập kiểu Điện thoại (cùng lúc chỉ giữ được một)."
+                )
+            } else {
+                format!(
+                    "{label} bị Zalo đăng xuất (3003 KICKOUT_BY_WORKER, {reason}) vì tài khoản vừa đăng nhập kiểu Điện thoại hoặc ở nơi khác (cùng lúc chỉ giữ được một)."
+                )
+            }
+        }
         health::REASON_REMOTE_REVOKED => {
-            "Phiên Zalo đã bị đá hoặc đăng nhập ở nơi khác (remote_revoked). App đã dừng tự nối lại; hãy quét mã QR để đăng nhập lại.".into()
+            format!(
+                "{label} đã bị đá hoặc đăng nhập ở nơi khác ({reason}). App đã dừng tự nối lại; hãy quét mã QR để đăng nhập lại."
+            )
         }
         health::REASON_SESSION_REJECTED => {
-            "Phiên Zalo hết hạn hoặc bị Zalo từ chối (session_rejected). Hãy quét mã QR để đăng nhập lại.".into()
+            format!(
+                "{label} đã hết hạn hoặc bị Zalo từ chối ({reason}). Hãy quét mã QR để đăng nhập lại."
+            )
         }
         _ => String::new(),
     }
@@ -50,6 +78,8 @@ fn notice_for_end_reason(reason: &str) -> String {
 
 pub(super) struct AccountRuntime {
     state: Mutex<State>,
+    session_mode: Mutex<crate::accounts::SessionMode>,
+    pub(super) mode_switch: Arc<tokio::sync::RwLock<()>>,
     store: SessionStore,
     endpoints: ZaloEndpoints,
     computer: String,
@@ -62,6 +92,8 @@ pub(super) struct AccountRuntime {
     media: Option<Arc<dyn crate::calls::MediaTransport>>,
     media_slot: Arc<tokio::sync::Semaphore>,
     sync_retry_at: Mutex<Option<Instant>>,
+    mobile_call_init: Mutex<()>,
+    mobile_deletion_task: Mutex<Option<(u64, JoinHandle<()>)>>,
     pub(super) dir: std::path::PathBuf,
     pub(super) devices: Arc<crate::calls::devices::Devices>,
     pub(super) trace: Arc<crate::calls::trace::CallTrace>,
@@ -69,6 +101,7 @@ pub(super) struct AccountRuntime {
     pub(super) feed_history: Arc<super::feed::FeedHistory>,
     pub(super) ai: Arc<crate::ai::AiStore>,
     pub(super) autoreply: Arc<crate::ai::autoreply::AutoReplyService>,
+    pub(super) deletion: Arc<crate::auto_delete::Scheduler>,
     pub(super) mobile: Arc<crate::mobile::MobileRuntime>,
 }
 
@@ -82,22 +115,51 @@ impl AccountRuntime {
         media_slot: Arc<tokio::sync::Semaphore>,
         events: Arc<crate::events::EventHub>,
     ) -> Self {
+        Self::load_with_mobile_uid(config, dir, expected_uid, None, endpoints, media, media_slot, events)
+    }
+
+    pub(super) fn load_with_mobile_uid(
+        config: &Config,
+        dir: &std::path::Path,
+        expected_uid: Option<&str>,
+        expected_mobile_uid: Option<i64>,
+        endpoints: ZaloEndpoints,
+        media: Option<Arc<dyn crate::calls::MediaTransport>>,
+        media_slot: Arc<tokio::sync::Semaphore>,
+        events: Arc<crate::events::EventHub>,
+    ) -> Self {
         let store = SessionStore::new(dir);
-        let session = if let Some(uid) = expected_uid {
+        let saved_session = if let Some(uid) = expected_uid {
             crate::accounts::Accounts::load_session(dir, uid)
         } else {
             store.load()
         }
         .filter(|session| crate::accounts::valid_uid(&session.uid_text()));
+        let health = AccountHealth::open(dir);
+        let metadata = crate::accounts::Accounts::open(&config.data_dir, if dir == config.data_dir { saved_session.as_ref() } else { None });
+        let saved_uid = saved_session.as_ref().map(Session::uid_text);
+        let mode_key = expected_uid.or(saved_uid.as_deref()).unwrap_or(metadata.root_uid()).to_owned();
+        // Chưa từng ghi chế độ (dữ liệu trước khi có chế độ) ⇒ kiểu phiên đã lưu là sự thật; không coi mặc định PC.
+        let mode = if metadata.has_mode(&mode_key) {
+            metadata.mode(&mode_key)
+        } else if saved_session.as_ref().and_then(Session::client) == Some(ClientKind::Web) {
+            crate::accounts::SessionMode::Web
+        } else {
+            crate::accounts::SessionMode::Pc
+        };
+        let pc_enabled = mode != crate::accounts::SessionMode::Mobile;
+        let expected_client = if mode == crate::accounts::SessionMode::Web { ClientKind::Web } else { ClientKind::Pc };
+        let mismatch = saved_session.as_ref().filter(|s| pc_enabled && s.client().unwrap_or(ClientKind::Pc) != expected_client)
+            .map(|s| format!("Phiên đã lưu là kiểu {}, tài khoản đang ở chế độ {}", s.client().unwrap_or(ClientKind::Pc).name(), expected_client.name()));
+        let session = saved_session.filter(|s| pc_enabled && s.client().unwrap_or(ClientKind::Pc) == expected_client);
         let saved_client = session.as_ref().and_then(Session::client);
-        let identity = saved_client.map_or(config.zalo_identity, ClientKind::identity);
-        let client = saved_client.unwrap_or_else(|| ClientKind::from_identity(identity));
+        let identity = saved_client.unwrap_or(expected_client).identity();
+        let client = expected_client;
         let mut settings = Settings::from_config(config);
         settings.dir = dir.into();
-        let health = AccountHealth::open(dir);
         health.record("start", if session.is_some() { "restored" } else { "idle" });
-        let (last_sync, last_ctrl, last_sync_error, keepalive_state, session_end_notice) = if session.is_some() {
-            ("idle", "idle", String::new(), "unknown", String::new())
+        let (last_sync, last_ctrl, last_sync_error, keepalive_state, session_end_reason) = if session.is_some() {
+            ("idle", "idle", String::new(), "unknown", "")
         } else {
             match health.last("session_end").map(|ev| ev.detail).as_deref() {
                 Some(health::REASON_REMOTE_REVOKED) => (
@@ -105,34 +167,59 @@ impl AccountRuntime {
                     "kicked_out",
                     health::REASON_REMOTE_REVOKED.to_owned(),
                     "expired",
-                    notice_for_end_reason(health::REASON_REMOTE_REVOKED),
+                    health::REASON_REMOTE_REVOKED,
                 ),
                 Some(health::REASON_SESSION_REJECTED) => (
                     "auth_failed",
                     "auth_failed",
                     health::REASON_SESSION_REJECTED.to_owned(),
                     "expired",
-                    notice_for_end_reason(health::REASON_SESSION_REJECTED),
+                    health::REASON_SESSION_REJECTED,
                 ),
                 Some(health::REASON_LOCAL_LOGOUT) => (
                     "logged_out",
                     "logged_out",
                     String::new(),
                     "unknown",
-                    String::new(),
+                    "",
                 ),
-                _ => ("idle", "idle", String::new(), "unknown", String::new()),
+                _ => ("idle", "idle", String::new(), "unknown", ""),
             }
         };
-        let mobile = Arc::new(crate::mobile::MobileRuntime::new(
+        let mobile = Arc::new(crate::mobile::MobileRuntime::new_with_mobile_uid(
             dir.to_path_buf(),
             config.data_dir.join("proxy.json"),
             events.clone(),
             expected_uid
                 .map(str::to_owned)
                 .or_else(|| session.as_ref().map(Session::uid_text)),
+            expected_mobile_uid,
         ));
+        let hooks = Webhooks::open(dir, &config.webhook_seed);
+        mobile.set_chat_hooks(hooks.clone());
+        mobile.set_auto_reconcile_enabled(config.mobile_auto_reconcile);
+        let autoreply = Arc::new(crate::ai::autoreply::AutoReplyService::new(dir));
+        let deletion = Arc::new(crate::auto_delete::Scheduler::open_resilient(dir.join("auto_delete.json")));
+        mobile.set_id_map_changed_hook(Arc::new({
+            let autoreply = Arc::clone(&autoreply);
+            let deletion = Arc::clone(&deletion);
+            move |id_map| {
+                autoreply.consolidate_ids(id_map);
+                deletion.consolidate_ids(id_map);
+            }
+        }));
+        if !pc_enabled {
+            let map = mobile.id_map();
+            autoreply.consolidate_ids(&map);
+            deletion.consolidate_ids(&map);
+        }
+        if pc_enabled { mobile.disable_background(); }
+        if !pc_enabled && mobile.session_snapshot().is_some() {
+            let _ = mobile.configure_chat(dir, hooks.clone());
+        }
         Self {
+            session_mode: Mutex::new(mode),
+            mode_switch: Arc::new(tokio::sync::RwLock::new(())),
             state: Mutex::new(State {
                 session,
                 client,
@@ -146,7 +233,8 @@ impl AccountRuntime {
                 last_sync_error,
                 last_ctrl_error: String::new(),
                 last_ws: None,
-                session_end_notice,
+                session_end_reason,
+                mode_mismatch_notice: mismatch,
                 keepalive_state,
             }),
             store,
@@ -156,24 +244,28 @@ impl AccountRuntime {
             cipher_key: config.zalo_cipher_key.clone(),
             settings,
             health,
-            hooks: Webhooks::open(dir, &config.webhook_seed),
+            hooks,
             events,
             media,
             media_slot,
             sync_retry_at: Mutex::new(None),
+            mobile_call_init: Mutex::new(()),
+            mobile_deletion_task: Mutex::new(None),
             dir: dir.into(),
             devices: Arc::new(crate::calls::devices::Devices::open_mode(dir, config.personal_mode)),
             trace: Arc::new(crate::calls::trace::CallTrace::new(dir)),
             feed_cache: Arc::new(super::feed::FeedCache::new()),
             feed_history: Arc::new(super::feed::FeedHistory::new(dir)),
-            autoreply: Arc::new(crate::ai::autoreply::AutoReplyService::new(dir)),
+            autoreply,
             ai: Arc::new(crate::ai::AiStore::open_for_account(dir, Some(&config.data_dir), config.port, config.ingress)),
+            deletion,
             mobile,
         }
     }
 
     pub(super) fn start_receiving(self: &Arc<Self>, accounts: Weak<Mutex<AccountRegistry>>) {
         let mut state = self.state.lock().unwrap();
+        if !self.pc_enabled() { return; }
         if state.receive.is_some() {
             return;
         }
@@ -184,7 +276,7 @@ impl AccountRuntime {
             Arc::new(crate::calls::account_media::AccountMedia::new(media.clone(), self.media_slot.clone()))
                 as Arc<dyn crate::calls::MediaTransport>
         });
-        match Receive::start_with_health_and_trace(
+        match Receive::start_with_health_trace_and_deletion(
             &self.settings,
             session,
             self.endpoints.clone(),
@@ -194,6 +286,7 @@ impl AccountRuntime {
             media,
             self.health.clone(),
             self.trace.clone(),
+            Some(self.deletion.clone()),
         ) {
             Ok(receive) => {
                 let receive = Arc::new(receive);
@@ -272,7 +365,7 @@ impl AccountRuntime {
                                 state.last_ctrl_error = final_status["ctrl_error"].as_str().unwrap_or("").to_owned();
                                 state.last_ws = Some(final_status["ws"].clone());
                                 state.keepalive_state = "expired";
-                                state.session_end_notice = notice_for_end_reason(reason);
+                                state.session_end_reason = reason;
                                 receive.stop();
                                 state.receive = None;
                                 state.session = None;
@@ -291,7 +384,29 @@ impl AccountRuntime {
         }
     }
 
+    pub(super) fn mode(&self) -> crate::accounts::SessionMode {
+        *self.session_mode.lock().unwrap()
+    }
+
+    pub(super) fn pc_enabled(&self) -> bool {
+        super::account_mode::supports(self.mode(), "pc")
+    }
+
+    pub(super) fn set_mode(&self, mode: crate::accounts::SessionMode) {
+        *self.session_mode.lock().unwrap() = mode;
+        if mode != crate::accounts::SessionMode::Mobile {
+            if let Some((_, h)) = self.mobile_deletion_task.lock().unwrap().take() {
+                h.abort();
+            }
+            self.mobile.clear_call_service();
+            let mut state = self.state.lock().unwrap();
+            state.client = if mode == crate::accounts::SessionMode::Web { ClientKind::Web } else { ClientKind::Pc };
+            state.identity = state.client.identity();
+        }
+    }
+
     pub(super) fn receive(&self) -> Option<Arc<Receive>> {
+        if !self.pc_enabled() { return None; }
         self.state
             .lock()
             .unwrap()
@@ -299,6 +414,171 @@ impl AccountRuntime {
             .as_ref()
             .filter(|r| r.valid.load(std::sync::atomic::Ordering::Acquire))
             .cloned()
+    }
+
+    pub(super) fn call_service(&self) -> Option<Arc<crate::calls::service::CallService>> {
+        if self.pc_enabled() {
+            return self.receive().map(|r| r.calls.clone());
+        }
+        if !self.is_logged_in() {
+            return None;
+        }
+        let uid = self.active_uid()?;
+        let _guard = self.mobile_call_init.lock().unwrap();
+        if let Some(existing) = self.mobile.call_service() {
+            if existing.mobile_signaling().is_some_and(|s| s.effective_own() == uid) {
+                return Some(existing);
+            }
+        }
+        let media = self.media.as_ref().map(|media| {
+            Arc::new(crate::calls::account_media::AccountMedia::new(
+                media.clone(),
+                self.media_slot.clone(),
+            )) as Arc<dyn crate::calls::MediaTransport>
+        });
+        let sig = Arc::new(crate::mobile::call::MobileCallSignaling::new(
+            self.mobile.clone(),
+            uid,
+        ));
+        let calls = crate::calls::service::CallService::new_mobile(
+            sig,
+            self.hooks.clone(),
+            self.events.clone(),
+            media,
+            &self.dir,
+            self.trace.clone(),
+        );
+        calls.set_contacts(self.mobile.contact_book());
+        calls.set_id_map(self.mobile.id_map());
+        self.mobile.set_call_service(calls.clone());
+        Some(calls)
+    }
+
+    pub(super) fn is_logged_in(&self) -> bool {
+        if self.mode() == crate::accounts::SessionMode::Mobile {
+            self.mobile.session_snapshot().is_some_and(|s| !s.is_expired())
+        } else {
+            self.has_session()
+        }
+    }
+
+    pub(super) fn active_uid(&self) -> Option<String> {
+        if self.mode() == crate::accounts::SessionMode::Mobile {
+            self.mobile.routing_uid()
+        } else {
+            self.uid()
+        }
+    }
+
+    pub(super) fn local_ingress(&self) -> Option<Arc<crate::ingress::Ingress>> {
+        if self.pc_enabled() {
+            self.receive().map(|r| r.ingress.clone())
+        } else {
+            self.mobile.configure_chat(&self.dir, self.hooks.clone()).ok()
+        }
+    }
+
+    pub(super) fn local_file_inbox(&self) -> Option<Arc<crate::zalo::file_inbox::FileInbox>> {
+        if self.pc_enabled() {
+            self.receive().map(|r| r.file_inbox.clone())
+        } else {
+            self.mobile.file_inbox(&self.dir, self.endpoints.clone())
+        }
+    }
+
+    pub(super) fn local_contact_book(&self) -> Arc<crate::zalo::contacts::ContactBook> {
+        if self.pc_enabled() {
+            self.receive().map(|r| r.contacts.book()).unwrap_or_default()
+        } else {
+            self.mobile.contact_book()
+        }
+    }
+
+    pub(super) fn send2me_id_any(&self) -> String {
+        if self.pc_enabled() {
+            self.send2me_id()
+        } else {
+            self.mobile
+                .session_snapshot()
+                .filter(|s| s.send_to_me_id > 0)
+                .map(|s| {
+                    let raw = s.send_to_me_id.to_string();
+                    self.mobile
+                        .id_map()
+                        .canonical_id(crate::mobile::id_map::IdKind::User, &raw)
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    pub(super) fn start_mobile_local_workers(&self) {
+        if !self.pc_enabled() && self.mobile.session_snapshot().is_some() {
+            let _ = self.mobile.configure_chat(&self.dir, self.hooks.clone());
+            self.mobile.start_retention_worker(&self.dir, self.endpoints.clone());
+            self.mobile.start_recall_worker(&self.dir, self.settings.recall_poll);
+            let _ = self.call_service();
+            self.start_mobile_deletion_worker();
+        }
+    }
+
+    fn start_mobile_deletion_worker(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if !self.mobile.is_session_active() {
+            return;
+        }
+        let Some((expected_gen, sess)) = self.mobile.session_with_gen() else {
+            return;
+        };
+        if sess.is_expired() {
+            return;
+        }
+        {
+            let guard = self.mobile_deletion_task.lock().unwrap();
+            if guard
+                .as_ref()
+                .is_some_and(|(g, h)| *g == expected_gen && !h.is_finished())
+            {
+                return;
+            }
+        }
+        let poll = if self.settings.recall_poll.is_zero() {
+            Duration::from_secs(1)
+        } else {
+            self.settings.recall_poll
+        };
+        let deletion = Arc::clone(&self.deletion);
+        let mobile = Arc::clone(&self.mobile);
+        let dir = self.dir.clone();
+        let hooks = Arc::clone(&self.hooks);
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some((cur_gen, cur_sess)) = mobile.session_with_gen() else {
+                    break;
+                };
+                if cur_gen != expected_gen || cur_sess.is_expired() || !mobile.is_session_active() {
+                    break;
+                }
+                let Ok(ingress) = mobile.configure_chat(&dir, hooks.clone()) else {
+                    break;
+                };
+                if let Err(e) = deletion.tick_mobile(&mobile, &ingress).await {
+                    eprintln!("[auto_delete_mobile] {e}");
+                }
+            }
+        });
+        if let Some((_, prev)) = self
+            .mobile_deletion_task
+            .lock()
+            .unwrap()
+            .replace((expected_gen, handle))
+        {
+            prev.abort();
+        }
     }
 
     pub(super) fn sync_retry_cooldown(&self) -> Result<(), u64> {
@@ -314,7 +594,24 @@ impl AccountRuntime {
         Ok(())
     }
 
+    pub(super) fn ping_seconds(&self) -> f64 {
+        self.settings.ping.as_secs_f64()
+    }
+
     pub(super) fn keepalive_state(&self) -> &'static str {
+        if self.mode() == crate::accounts::SessionMode::Mobile {
+            let st = self.mobile.status();
+            let active = self.mobile.is_session_active();
+            return if st.expired_code.is_some() {
+                "expired"
+            } else if st.logged_in && st.connected {
+                "connected"
+            } else if st.logged_in && !st.reconnect_tripped && active {
+                "reconnecting"
+            } else {
+                "unknown"
+            };
+        }
         let state = self.state.lock().unwrap();
         if state.session.is_some() && state.receive.as_ref().is_none_or(|r| r.valid.load(std::sync::atomic::Ordering::Acquire)) {
             "unknown"
@@ -324,10 +621,49 @@ impl AccountRuntime {
     }
 
     pub(super) fn session_end_notice(&self) -> String {
-        self.state.lock().unwrap().session_end_notice.clone()
+        if self.mode() == crate::accounts::SessionMode::Mobile {
+            let st = self.mobile.status();
+            if st.expired_code.is_some() {
+                return st
+                    .expired_reason
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        "Phiên Điện thoại đã hết hạn hoặc bị Zalo từ chối. Hãy đăng nhập lại kiểu Điện thoại."
+                            .to_owned()
+                    });
+            }
+            return String::new();
+        }
+        let (reason, client, has_session) = {
+            let state = self.state.lock().unwrap();
+            let active = state.session.is_some()
+                && state
+                    .receive
+                    .as_ref()
+                    .is_none_or(|r| r.valid.load(std::sync::atomic::Ordering::Acquire));
+            if !active {
+                if let Some(notice) = state.mode_mismatch_notice.clone() {
+                    return notice;
+                }
+            }
+            (state.session_end_reason, state.client, active)
+        };
+        if has_session || reason.is_empty() {
+            return String::new();
+        }
+        let last_login_t = self.health.last("login").map_or(0.0, |e| e.t);
+        let last_transport = self
+            .health
+            .last("session_transport")
+            .filter(|e| e.t >= last_login_t);
+        let phone_logged_in = self.mobile.status().logged_in;
+        notice_for_end_reason(reason, client, last_transport.as_ref(), phone_logged_in)
     }
 
     pub(super) fn receive_status(&self) -> Value {
+        if self.mode() == crate::accounts::SessionMode::Mobile {
+            return self.mobile.receive_status_json(&self.hooks);
+        }
         let (active_receive, last_sync, last_ctrl, sync_error, ctrl_error, last_ws) = {
             let state = self.state.lock().unwrap();
             let err = if !state.receive_error.is_empty() {
@@ -364,11 +700,22 @@ impl AccountRuntime {
     }
 
     pub(super) fn sibling(&self, config: &Config, dir: &std::path::Path, uid: &str) -> Self {
+        self.sibling_with_mobile_uid(config, dir, uid, None)
+    }
+
+    pub(super) fn sibling_with_mobile_uid(
+        &self,
+        config: &Config,
+        dir: &std::path::Path,
+        uid: &str,
+        expected_mobile_uid: Option<i64>,
+    ) -> Self {
         crate::ai::AiStore::mark_account_initialized(dir);
-        Self::load(
+        Self::load_with_mobile_uid(
             config,
             dir,
             Some(uid),
+            expected_mobile_uid,
             self.endpoints.clone(),
             self.media.clone(),
             self.media_slot.clone(),
@@ -426,6 +773,9 @@ impl AccountRuntime {
     }
 
     pub(super) fn install(&self, session: Session, protocol: (i64, i64)) -> Result<(), &'static str> {
+        if !self.pc_enabled() { return Err("chua_ho_tro_dien_thoai"); }
+        let expected = if self.mode() == crate::accounts::SessionMode::Web { ClientKind::Web } else { ClientKind::Pc };
+        if session.client().unwrap_or(ClientKind::Pc) != expected { return Err("kieu_phien_khong_khop_che_do"); }
         let uid_text = session.uid_text();
         if !crate::accounts::valid_uid(&uid_text) {
             return Err("uid_khong_hop_le");
@@ -452,7 +802,8 @@ impl AccountRuntime {
             state.last_sync_error.clear();
             state.last_ctrl_error.clear();
             state.last_ws = None;
-            state.session_end_notice.clear();
+            state.session_end_reason = "";
+            state.mode_mismatch_notice = None;
             state.keepalive_state = "unknown";
             state.client.name()
         };
@@ -521,6 +872,10 @@ impl AccountRuntime {
         if let Some(uid) = self.uid() {
             super::svc::clear_viewer_caches_for_uid(&uid);
         }
+        if let Some((_, h)) = self.mobile_deletion_task.lock().unwrap().take() {
+            h.abort();
+        }
+        self.mobile.clear_call_service();
         let had_session = {
             let mut state = self.state.lock().unwrap();
             let had = state.session.is_some();
@@ -542,7 +897,8 @@ impl AccountRuntime {
             state.last_sync_error.clear();
             state.last_ctrl_error.clear();
             state.last_ws = None;
-            state.session_end_notice.clear();
+            state.session_end_reason = "";
+            state.mode_mismatch_notice = None;
             state.keepalive_state = "unknown";
             had
         };

@@ -488,7 +488,65 @@ fn coerce(value: &Value, kind: &str) -> Result<Value, Response> {
     Ok(value.clone())
 }
 
-fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
+fn build_friend_pin_action(action: &str, input: &Value) -> Result<Value, Response> {
+    let conv_id = super::id(input, "conversationId")?;
+    let version = match input.get("version").filter(|v| !v.is_null() && *v != "") {
+        Some(v) => coerce(v, "number")?,
+        None => json!(0),
+    };
+    if action == "pinFriendMessage" {
+        let topic_val = input
+            .get("topic")
+            .filter(|v| !v.is_null() && *v != "")
+            .ok_or_else(|| bad("thieu topic"))?;
+        let topic = match topic_val {
+            Value::Object(_) => topic_val.clone(),
+            Value::String(s) => serde_json::from_str::<Value>(s.trim())
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| bad("topic phai la object JSON"))?,
+            _ => return Err(bad("topic phai la object JSON")),
+        };
+        Ok(json!({
+            "conversationId": conv_id,
+            "topic": topic,
+            "version": version,
+            "lang": "vi",
+        }))
+    } else {
+        let topics_val = input
+            .get("topics")
+            .filter(|v| !v.is_null() && *v != "")
+            .ok_or_else(|| bad("thieu topics"))?;
+        let topics = match topics_val {
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    return Err(bad("thieu topics"));
+                }
+                Value::Array(arr.clone())
+            }
+            Value::String(s) => {
+                let parsed = serde_json::from_str::<Value>(s.trim())
+                    .ok()
+                    .filter(Value::is_array)
+                    .ok_or_else(|| bad("topics phai la danh sach JSON"))?;
+                if parsed.as_array().is_none_or(Vec::is_empty) {
+                    return Err(bad("thieu topics"));
+                }
+                parsed
+            }
+            _ => return Err(bad("topics phai la danh sach JSON")),
+        };
+        Ok(json!({
+            "conversationId": conv_id,
+            "topics": topics,
+            "version": version,
+            "lang": "vi",
+        }))
+    }
+}
+
+fn params(chat: &Chat, action: &str, spec: &Spec, input: &Value) -> Result<Value, Response> {
     if matches!(spec.builder, Some(Builder::DeleteAvatar | Builder::ScanUrl)) {
         return build_custom(chat, spec.builder.unwrap(), input);
     }
@@ -498,6 +556,9 @@ fn params(chat: &Chat, spec: &Spec, input: &Value) -> Result<Value, Response> {
         if !raw.as_object().unwrap().is_empty(){return Ok(raw);}
     }
     if let Some(builder) = spec.builder { return build_custom(chat, builder, input); }
+    if matches!(action, "pinFriendMessage" | "unpinFriendMessages") {
+        return build_friend_pin_action(action, input);
+    }
     if spec.mode=="raw" {return Err(bad("can params JSON theo registry ZCA"));}
     for arg in &spec.args {
         if arg.required&&input.get(&arg.name).is_none_or(|v|v.is_null()||v==""){return Err(bad(&format!("thieu {}",arg.name)));}
@@ -592,7 +653,7 @@ pub(super) async fn run(chat: &Chat, action: &str, spec: &Spec, input: &Value) -
             .await
             .map_err(send::upstream);
     }
-    let body=params(chat,spec,input)?;
+    let body=params(chat,action,spec,input)?;
     let host = spec.endpoint.1.resolve(chat).map_err(send::upstream)?
         .ok_or_else(|| super::unavailable(action, "unsupported", "Domain dịch vụ chưa có trong service map của phiên; cần đăng nhập lại để lấy map."))?;
     let result = svc_transport::request(chat, spec.endpoint.0, &host, &spec.endpoint.2, Some(&body), spec.encrypted, &spec.query).await;

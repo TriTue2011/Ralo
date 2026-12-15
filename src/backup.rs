@@ -502,6 +502,8 @@ pub fn maybe_run_scheduled(
     data_dir: &Path,
     now: f64,
 ) -> Option<Result<BackupEntry, &'static str>> {
+    // Drive owns the daily full snapshot when enabled: avoid a second persistent local archive.
+    if crate::drive_backup::Config::load(store.dir()).enabled { return None; }
     let _guard = BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = load_config_unlocked(store.dir());
     if !cfg.enabled {

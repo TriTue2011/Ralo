@@ -573,9 +573,10 @@ describe("P0-7 WebUI browser mic error handling", () => {
 
     hook.S.calls.active = { call_id: "55", thread_id: "12345", peer: "Nguyen Van A", type: "user", status: "answered", answered_at: 1 };
     hook.S.cm.id = "55";
+    hook.S.cm.srcMenu = "mic";
     const toggles = hook.mediaToggles();
-    const bmicBtn = findButton(toggles, "Mic máy này");
-    assert.ok(bmicBtn, "expected 'Mic máy này' button in mediaToggles()");
+    const bmicBtn = findButton(toggles, "Thiết bị này (mặc định)");
+    assert.ok(bmicBtn, "expected browser mic source item in mediaToggles() .zcall-src-menu");
     bmicBtn.click();
     await flushMicrotasks();
     assert.equal(hook.S.cm.bmic, true, "browser mic should become active");

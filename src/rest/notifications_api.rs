@@ -59,17 +59,54 @@ fn normalize_ts(v: &Value, fallback: f64) -> f64 {
     if raw > 1e12 { raw / 1000.0 } else { raw }
 }
 
-fn resolve_sender(msg: &Value, book: &crate::zalo::contacts::ContactBook) -> String {
-    let sender_id = msg["sender_id"].as_str().unwrap_or("");
+fn canonicalize_thread_id(
+    id_map: Option<&crate::mobile::id_map::IdMapStore>,
+    thread_type: &str,
+    raw_id: &str,
+) -> String {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match id_map {
+        Some(map) => {
+            let kind = if thread_type == "group" {
+                crate::mobile::id_map::IdKind::Group
+            } else {
+                crate::mobile::id_map::IdKind::User
+            };
+            map.canonical_id(kind, trimmed)
+        }
+        None => trimmed.to_owned(),
+    }
+}
+
+fn resolve_sender(
+    msg: &Value,
+    book: &crate::zalo::contacts::ContactBook,
+    id_map: Option<&crate::mobile::id_map::IdMapStore>,
+) -> String {
+    let raw_sender_id = msg["sender_id"].as_str().unwrap_or("");
+    let sender_id = match id_map {
+        Some(map) if !raw_sender_id.trim().is_empty() => {
+            map.canonical_id(crate::mobile::id_map::IdKind::User, raw_sender_id)
+        }
+        _ => raw_sender_id.to_owned(),
+    };
     let raw_name = msg["sender_name"].as_str().unwrap_or("").trim();
-    if crate::zalo::contacts::is_valid_display_name(raw_name, sender_id) {
+    if crate::zalo::contacts::is_valid_display_name(raw_name, raw_sender_id)
+        && crate::zalo::contacts::is_valid_display_name(raw_name, &sender_id)
+    {
         return raw_name.to_owned();
     }
-    if let Some(name) = book.name("user", sender_id) {
+    if let Some(name) = book
+        .name("user", &sender_id)
+        .or_else(|| book.name("user", raw_sender_id))
+    {
         return name;
     }
     if !sender_id.is_empty() {
-        sender_id.to_owned()
+        sender_id
     } else {
         "Ai đó".to_owned()
     }
@@ -79,18 +116,21 @@ fn sync_notifications(
     store: &crate::store::Store,
     uid: &str,
     book: &crate::zalo::contacts::ContactBook,
+    id_map: Option<&crate::mobile::id_map::IdMapStore>,
     calls_snapshot: &Value,
     receive_status: &Value,
     health_summary: &Value,
     deliveries: &[Value],
+    is_mobile: bool,
     now: f64,
 ) -> Result<(), crate::store::Error> {
     let mut batch: Vec<(String, String, String, String, String, String, String, f64)> = Vec::new();
     let candidates = store.scan_recent_notification_candidates(CANDIDATE_SCAN_LIMIT)?;
-    for (thread_type, thread_id, dedup_key, msg) in candidates {
+    for (thread_type, raw_thread_id, dedup_key, msg) in candidates {
         if msg["is_self"] == true || msg["recalled"] == true {
             continue;
         }
+        let thread_id = canonicalize_thread_id(id_map, &thread_type, &raw_thread_id);
         let msg_id = crate::store::first(&msg, &["id", "client_id", "global_msg_id"]);
         let dedup_key = if dedup_key.is_empty() {
             crate::store::dedup_key(&msg)
@@ -98,8 +138,11 @@ fn sync_notifications(
             dedup_key
         };
         let ts = normalize_ts(&msg["time"], now);
-        let sender = resolve_sender(&msg, book);
-        let thread_title = book.name(&thread_type, &thread_id).unwrap_or_else(|| thread_id.clone());
+        let sender = resolve_sender(&msg, book, id_map);
+        let thread_title = book
+            .name(&thread_type, &thread_id)
+            .or_else(|| book.name(&thread_type, &raw_thread_id))
+            .unwrap_or_else(|| thread_id.clone());
 
         if msg["call_record"]["missed"] == true {
             let call_id = msg["call_record"]["call_id"].as_str().unwrap_or("").trim();
@@ -180,12 +223,13 @@ fn sync_notifications(
             if call_id.is_empty() {
                 continue;
             }
-            let thread_id = call["thread_id"].as_str().unwrap_or("");
+            let raw_thread_id = call["thread_id"].as_str().unwrap_or("");
             let thread_type = call["type"].as_str().filter(|s| !s.is_empty()).unwrap_or("user");
+            let thread_id = canonicalize_thread_id(id_map, thread_type, raw_thread_id);
             let peer = call["peer"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .unwrap_or(if thread_id.is_empty() { "Không rõ" } else { thread_id });
+                .unwrap_or(if thread_id.is_empty() { "Không rõ" } else { &thread_id });
             let detail = call["detail"].as_str().unwrap_or("").trim();
             let ts = call["ended_at"]
                 .as_f64()
@@ -205,7 +249,7 @@ fn sync_notifications(
                 title,
                 body,
                 thread_type.to_owned(),
-                thread_id.to_owned(),
+                thread_id,
                 call_id.to_owned(),
                 ts,
             ));
@@ -261,19 +305,24 @@ fn sync_notifications(
                 .unwrap_or(now);
             let detail_digest = crate::auth::digest(detail);
             let notif_id = format!("sync_error:session_end:{}:{}", at as u64, &detail_digest[..12]);
+            let session_label = if is_mobile {
+                "Phiên Điện thoại"
+            } else {
+                "Phiên PC/Web"
+            };
             let body = match detail {
                 crate::zalo::health::REASON_REMOTE_REVOKED => {
-                    "Phiên Zalo bị thu hồi hoặc đăng nhập ở thiết bị khác".to_owned()
+                    format!("{session_label} bị thu hồi hoặc đăng nhập ở thiết bị khác")
                 }
                 crate::zalo::health::REASON_SESSION_REJECTED => {
-                    "Phiên Zalo hết hạn hoặc bị máy chủ từ chối".to_owned()
+                    format!("{session_label} hết hạn hoặc bị máy chủ từ chối")
                 }
                 _ => redact_text(detail),
             };
             batch.push((
                 notif_id,
                 "sync_error".to_owned(),
-                "Phiên Zalo đã kết thúc".to_owned(),
+                format!("{session_label} đã kết thúc"),
                 body,
                 String::new(),
                 String::new(),
@@ -323,7 +372,7 @@ fn sync_notifications(
 }
 
 pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
-    let receive = match super::receive::receiving(&app, &headers) {
+    let ingress = match super::receive::local_ingress(&app, &headers) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -351,10 +400,18 @@ pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap, uri: U
         },
     };
 
-    let store = receive.ingress.store.clone();
+    let store = ingress.store.clone();
     let uid = store.uid().to_owned();
-    let book = receive.contacts.book();
-    let calls_snapshot = receive.calls.snapshot();
+    let book = app.zalo.local_contact_book();
+    let is_mobile = app.zalo.mode() == crate::accounts::SessionMode::Mobile;
+    let id_map_opt = is_mobile.then(|| app.zalo.mobile.id_map());
+    let id_map_for_sync = id_map_opt.clone();
+    let calls_snapshot = app
+        .zalo
+        .receive()
+        .map(|r| r.calls.snapshot())
+        .or_else(|| app.zalo.call_service().map(|c| c.snapshot()))
+        .unwrap_or_else(|| json!({"active": false, "calls": []}));
     let receive_status = app.zalo.receive_status();
     let health_summary = app.zalo.health.summary(20_usize);
     let deliveries = app.zalo.hooks.last_deliveries();
@@ -370,10 +427,12 @@ pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap, uri: U
             &store,
             &uid,
             &book,
+            id_map_for_sync.as_deref(),
             &calls_snapshot,
             &receive_status,
             &health_summary,
             &deliveries,
+            is_mobile,
             now,
         )?;
         store.list_notifications(kind_filter.as_deref(), unread_only, limit)
@@ -384,6 +443,16 @@ pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap, uri: U
         Ok(Ok((mut notifications, counts, unread))) => {
             for item in &mut notifications {
                 if let Some(obj) = item.as_object_mut() {
+                    if let Some(ref map) = id_map_opt
+                        && let Some(raw_tid) = obj.get("thread_id").and_then(Value::as_str).map(str::to_owned)
+                        && !raw_tid.trim().is_empty()
+                    {
+                        let tt = obj.get("thread_type").and_then(Value::as_str).unwrap_or("user");
+                        let canon = canonicalize_thread_id(Some(map.as_ref()), tt, &raw_tid);
+                        if canon != raw_tid {
+                            obj.insert("thread_id".to_owned(), json!(canon));
+                        }
+                    }
                     let is_read = obj.get("read").and_then(Value::as_bool).unwrap_or(false);
                     obj.entry("unread").or_insert_with(|| json!(!is_read));
                 }
@@ -407,7 +476,7 @@ pub(super) async fn list(State(app): State<Arc<App>>, headers: HeaderMap, uri: U
 }
 
 pub(super) async fn mark_read(State(app): State<Arc<App>>, request: Request) -> Response {
-    let receive = match super::receive::receiving(&app, request.headers()) {
+    let ingress = match super::receive::local_ingress(&app, request.headers()) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -452,7 +521,7 @@ pub(super) async fn mark_read(State(app): State<Arc<App>>, request: Request) -> 
         return error(StatusCode::BAD_REQUEST, "thieu_id_hoac_all");
     }
 
-    let store = receive.ingress.store.clone();
+    let store = ingress.store.clone();
     let uid = store.uid().to_owned();
     let now = crate::auth::now();
     let res = tokio::task::spawn_blocking(move || {
@@ -462,7 +531,7 @@ pub(super) async fn mark_read(State(app): State<Arc<App>>, request: Request) -> 
 
     match res {
         Ok(Ok((marked, unread))) => {
-            receive.ingress.events.publish_for(
+            ingress.events.publish_for(
                 &uid,
                 json!({
                     "type": "notifications_updated",

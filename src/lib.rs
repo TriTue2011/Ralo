@@ -46,6 +46,7 @@ async fn shutdown_signal() {
     eprintln!("zalo-rs: nhận tín hiệu dừng, đóng kết nối êm rồi thoát");
 }
 pub mod store;
+pub mod system_events;
 pub mod wallpaper;
 pub mod theme_sync;
 pub mod events;
@@ -57,3 +58,6 @@ pub mod ai;
 pub mod receive;
 pub mod calls;
 pub mod backup;
+
+pub mod auto_delete;
+pub mod drive_backup;

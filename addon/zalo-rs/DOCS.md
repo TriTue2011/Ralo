@@ -145,3 +145,15 @@ volumes:
 - **Safe default post privacy:** The timeline composer strictly defaults to **Only me (`only_me`)** to prevent accidental public posts (you can switch to **Friends (`friends`)** explicitly).
 - **Risk warning:** Mobile-style login may log out the Zalo session on the phone currently using that account and carries a risk of account lock/restriction by Zalo. Always test with a secondary or test account first.
 - **JXL image support (`/api/timeline/image`):** The image proxy tries `.jpg`/`.webp` fallbacks first for `.jxl`; raw JXL without a fallback requires **macOS 14+** or `FFMPEG_BIN` with `libjxl` (macOS 12–13 without `libjxl` returns HTTP `501` `jxl_can_macos_14_tro_len` instead of failing silently).
+
+## Tự xoá tin nhắn (Auto-Delete)
+
+- **Không cần tuỳ chọn cấu hình mới của add-on:** Tính năng tự xoá tin nhắn hoạt động sẵn qua giao diện web nhúng và bộ API `/api/auto-delete/*` mà không cần thêm biến hay tuỳ chọn nào trong `config.yaml`.
+- **Lưu trữ bền vững trong `/data/state`:** Lịch hẹn xoá tin và quy tắc tự xoá theo từng tài khoản được ghi nguyên tử vào tệp `auto_delete.json` nằm trong thư mục dữ liệu tài khoản (`/data/state`), nên được giữ lại qua các lần khởi động lại add-on.
+- **Chế độ xoá và hội thoại:** Hỗ trợ hẹn xoá từng tin nhắn (`auto`, `hai_phia`, `phia_toi`, `thu_hoi`), quy tắc giữ tin tối đa theo hội thoại, đặt tự xoá hội thoại phía Zalo (`0`, `1`, `7`, `14` ngày) và đặt `ttl` trực tiếp khi gửi tin nhắn.
+
+## Auto-Delete Messages
+
+- **No new add-on options required:** Scheduled deletion and conversation retention rules work out of the box through the embedded WebUI and `/api/auto-delete/*` endpoints without adding any new `config.yaml` options.
+- **Durable state inside `/data/state`:** Per-account deletion schedules and rules are stored atomically in `auto_delete.json` inside `/data/state`, surviving add-on restarts.
+- **Modes and TTL:** Supports per-message scheduled deletion (`auto`, `hai_phia`, `phia_toi`, `thu_hoi`), per-conversation retention rules, Zalo-native conversation auto-delete (`0`, `1`, `7`, `14` days), and per-message send `ttl`.

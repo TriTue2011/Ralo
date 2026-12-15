@@ -272,7 +272,7 @@ function startRemoteVideo(a) {
   const snapUrl = () => withAcct("/api/call/video/snapshot?call_id=" + enc + "&t=" + Date.now());
   const initPeerOn = (a.media && a.media.peer_video && typeof a.media.peer_video.on === "boolean") ? a.media.peer_video.on : null;
 
-  const rv = S.remote = { id, mode: "stream", errors: 0, timer: null, probeTimer: null, peerVideoOn: initPeerOn, dead: false };
+  const rv = S.remote = { id, mode: "stream", errors: 0, timer: null, probeTimer: null, wsHandle: null, peerVideoOn: initPeerOn, dead: false };
   box.classList.remove("on");
   if (stage) stage.dataset.state = "wait";
   const live = () => S.remote === rv && !rv.dead;
@@ -355,6 +355,38 @@ function startRemoteVideo(a) {
     }, 6000);
   };
 
+  const startWsOrStream = () => {
+    if (!live() || rv.peerVideoOn === false) return;
+    if (typeof VideoWs !== "undefined" && VideoWs.supported()) {
+      rv.mode = "ws";
+      let fellBack = false;
+      const handle = VideoWs.attach({
+        container: box,
+        img: el,
+        urlPath: withAcct("/api/call/video/ws?call_id=" + enc),
+        onLive: () => markReady(),
+        onResize: () => {},
+        onFallback: () => {
+          if (fellBack || !live()) return;
+          fellBack = true;
+          rv.wsHandle = null;
+          rv.mode = "stream";
+          rv.errors = 0;
+          if (rv.peerVideoOn !== false) startStreamAttempt();
+        },
+      });
+      if (!fellBack) rv.wsHandle = handle;
+      if (handle && handle.canvas) bindPipInteraction(handle.canvas, () => S.swapped);
+      if (!handle && !fellBack) {
+        rv.mode = "stream";
+        startStreamAttempt();
+      }
+      return;
+    }
+    rv.mode = "stream";
+    startStreamAttempt();
+  };
+
   rv.setPeerVideo = (on) => {
     if (!live() || typeof on !== "boolean" || on === rv.peerVideoOn) return;
     const prev = rv.peerVideoOn;
@@ -365,17 +397,21 @@ function startRemoteVideo(a) {
       stopProbe();
       box.classList.remove("on");
       if (stage) stage.dataset.state = "wait";
-      clearImg(el);
+      if (rv.mode === "ws" && rv.wsHandle) rv.wsHandle.pause();
+      else clearImg(el);
     } else if (prev === false && on === true) {
       rv.errors = 0;
       clearTimeout(rv.timer);
       rv.timer = null;
-      if (rv.mode === "snap") snapLoop();
+      if (rv.mode === "ws") {
+        if (rv.wsHandle) rv.wsHandle.resume();
+        else startWsOrStream();
+      } else if (rv.mode === "snap") snapLoop();
       else startStreamAttempt();
     }
   };
 
-  if (rv.peerVideoOn !== false) startStreamAttempt();
+  if (rv.peerVideoOn !== false) startWsOrStream();
 }
 
 function stopRemoteVideo() {
@@ -384,6 +420,10 @@ function stopRemoteVideo() {
     if (S.remote.probeTimer) {
       clearInterval(S.remote.probeTimer);
       S.remote.probeTimer = null;
+    }
+    if (S.remote.wsHandle) {
+      try { S.remote.wsHandle.stop(); } catch (e) { /* ignore */ }
+      S.remote.wsHandle = null;
     }
     S.remote.dead = true;
     S.remote = null;
@@ -1049,7 +1089,7 @@ function renderVideoUpgrade(a) {
       const errEl = document.createElement("div");
       errEl.className = "vup-err";
       errEl.setAttribute("role", "alert");
-      errEl.textContent = errMsg;
+      errEl.textContent = window.RaloErrors.text(errMsg);
       wrap.appendChild(errEl);
       box.hidden = false;
       if (typeof box.replaceChildren === "function") box.replaceChildren(wrap);
@@ -1128,7 +1168,7 @@ function renderVideoUpgrade(a) {
     const errEl = document.createElement("div");
     errEl.className = "vup-err";
     errEl.setAttribute("role", "alert");
-    errEl.textContent = errMsg;
+    errEl.textContent = window.RaloErrors.text(errMsg);
     wrap.appendChild(errEl);
   }
   box.hidden = false;

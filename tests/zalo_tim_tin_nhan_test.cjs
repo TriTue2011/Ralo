@@ -165,7 +165,7 @@ function createMockDom() {
     return el;
   }
 
-  const DYNAMIC_OVERLAY_IDS = new Set(["privacy-lock", "ui-modal-dlg", "report-dlg", "rx-sheet"]);
+  const DYNAMIC_OVERLAY_IDS = new Set(["privacy-lock", "ui-modal-dlg", "acc-add-dlg", "report-dlg", "rx-sheet"]);
   const getEl = (id) => {
     const key = String(id);
     if (DYNAMIC_OVERLAY_IDS.has(key)) return null;

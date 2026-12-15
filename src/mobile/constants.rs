@@ -37,10 +37,40 @@ pub const DEFAULT_MFETCH_HOST: &str = "https://fe-gr-chat.zalo.me";
 pub const DEFAULT_GROUP_API_HOST: &str = "https://group.api.zaloapp.com";
 pub const DEFAULT_TAPI_HOST: &str = "https://tapi.api.zaloapp.com";
 pub const DEFAULT_FRIEND_HOST: &str = "https://friend.api.zaloapp.com";
+pub const DEFAULT_SETTING_HOST: &str = "https://setting.api.zaloapp.com"; // Android d17.SYSTEM_SETTING_S (d17.java:35)
+pub const DEFAULT_ALIAS_HOST: &str = "https://alias.api.zaloapp.com"; // Android d17.ALIAS_API (d17.java:38)
+pub const DEFAULT_API_TALK_HOST: &str = "https://api-talk.api.zaloapp.com"; // Android d17.API_TALK (d17.java:18)
+pub const DEFAULT_ZALO_CLOUD_HOST: &str = "https://zcld.chat.zalo.me"; // Android d17.ZALO_CLOUD (d17.java:58)
+pub const DEFAULT_ZFML_HOST: &str = "https://zfml.chat.zalo.me"; // Android d17.ZFML (d17.java:68)
+pub const DEFAULT_BKMSG_TALK_HOST: &str = "https://bkmsg-talk.zaloapp.com"; // Android d17.BKMSG_TALK (d17.java:29)
+pub const DEFAULT_MEDIA_API_HOST: &str = "https://media.api.zaloapp.com"; // Android d17.MEDIA_API (d17.java:56)
+pub const DEFAULT_ZALO_M_HOST: &str = "https://zalo.api.zaloapp.com"; // Android d17.ZALO_M (d17.java:22)
+pub const DEFAULT_QR_WALLET_HOST: &str = "https://qrwallet.zalo.me"; // Android d17.QR_WALLET (d17.java:65)
+pub const DEFAULT_PROFILE_USER_PLATFORM_HOST: &str = "https://profile-userplatform.zaloapp.com"; // Android d17.PROFILE_USER_PLATFORM (d17.java:71)
+pub const DEFAULT_CALENDAR_HOST: &str = "https://calendar.api.zaloapp.com"; // Android d17.CALENDAR_API_S (d17.java:39)
+pub const DEFAULT_SUGGEST_STICKER_HOST: &str = "https://stickers.zaloapp.com"; // Android d17.SUGGEST_STICKER (d17.java:28)
+pub const DEFAULT_STICKERS_DOWNLOAD_HOST: &str = "https://zalo-api.zadn.vn"; // Android d17.STICKERS_DOWNLOAD (d17.java:55)
+pub const DEFAULT_GOOGLE_TRANSLATION_HOST: &str = "https://translation.googleapis.com"; // Android d17.GOOGLE_TRANSLATION (d17.java:40)
 pub const DEFAULT_FAILOVER_HOST: &str = "https://failover.zingmp3.vn";
 pub const DEFAULT_FAILOVER_URL_E2EE: &str = "https://failover.zingmp3.vn/api/e2e";
+pub const DEFAULT_PHOTO_TALK_HOST: &str = "https://photo.api.zaloapp.com"; // Android d17.PHOTO_TALK (d17.java:14)
+pub const UPLOAD_CONFIG_PATH: &str = "/api/v1/video/upload-config";
+pub const DEFAULT_PHOTO_TALK_UPLOAD_CONFIG_URL: &str = "https://photo.api.zaloapp.com/api/v1/video/upload-config";
+pub const DEFAULT_FAILOVER_ZALOAPP_HOST: &str = "https://failover.zaloapp.com"; // Android d17.FAILOVER_ZALOAPP_S (d17.java:19)
+pub const DEFAULT_SERVICE_MAP_SYNC_TTL_MS: i64 = 86_400_000; // Android len.java:32, qf0.java:143 (24h)
+pub const SERVICE_MAP_RETRY_BACKOFF_MS: i64 = 60_000; // Android len.java:7 (60s)
+pub const SERVICE_MAP_AES_PASSPHRASE: &str = "zalo@123ZALO"; // Android z0h.java:247
+pub const SERVICE_MAP_BIN_MIRRORS: &[&str] = &[
+    // Non-*.zing.vn mirrors first so DNS blockers on *.zing.vn do not block bootstrap.
+    "https://srv.zmap.app/service_map_all.bin",
+    "https://zaloapp.com/zdl/service_map_all.bin",
+    "https://mp3.zing.vn/zdl/service_map_all.bin",
+    "https://news.zing.vn/zdl/service_map_all.bin",
+    "https://n.zing.vn/zdl/service_map_all.bin",
+    "https://srv.mp3.zing.vn/zdl/service_map_all.bin",
+];
 
-pub const DEFAULT_SEND_TO_ME_ID: i64 = 204_278_670;
+pub const DEFAULT_SEND_TO_ME_ID: i64 = 204278670;
 pub const DEFAULT_IDFA: &str = "5A0C1E2D-7B3F-4C11-9D2E-0123456789AB";
 pub const DEFAULT_SHORT_MODEL: &str = "iP16Pro";
 pub const DEFAULT_IOS_VERSION: &str = "26.3.1";

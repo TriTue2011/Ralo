@@ -37,14 +37,19 @@ html, body.cv-page {
   user-select: none;
 }
 
-.cv-box .vview {
+.cv-box .vview,
+.cv-box .vview-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
 }
-.cv-box.fill .vview { object-fit: cover; }
+.cv-box .vview-canvas { display: none; }
+.cv-box .vview-canvas.on { display: block; }
+.cv-box:not(.on) .vview-canvas { opacity: 0; }
+.cv-box.fill .vview,
+.cv-box.fill .vview-canvas { object-fit: cover; }
 
 .cv-box .vv-self-vid {
   position: absolute;
@@ -62,6 +67,7 @@ html, body.cv-page {
 /* Kích thước & vị trí PiP cho cửa sổ video rộng, chừa thanh #cv-bar ở mép trên */
 .cv-box .vv-self,
 .cv-box.swapped .vview,
+.cv-box.swapped .vview-canvas,
 .cv-box.swapped .vv-wait {
   width: 24%;
   min-width: 7.5rem;
@@ -95,23 +101,30 @@ html, body.cv-page {
 .cv-box.swapped .vv-self-off-lbl { font-size: 0.9375rem; }
 
 .cv-box.swapped[data-corner="br"] .vview,
+.cv-box.swapped[data-corner="br"] .vview-canvas,
 .cv-box.swapped[data-corner="br"] .vv-wait { right: 0.875rem; bottom: 5.25rem; left: auto; top: auto; }
 .cv-box.swapped[data-corner="bl"] .vview,
+.cv-box.swapped[data-corner="bl"] .vview-canvas,
 .cv-box.swapped[data-corner="bl"] .vv-wait { left: 0.875rem; bottom: 5.25rem; right: auto; top: auto; }
 .cv-box.swapped[data-corner="tr"] .vview,
+.cv-box.swapped[data-corner="tr"] .vview-canvas,
 .cv-box.swapped[data-corner="tr"] .vv-wait { top: 3.75rem; right: 0.875rem; bottom: auto; left: auto; }
 .cv-box.swapped[data-corner="tl"] .vview,
+.cv-box.swapped[data-corner="tl"] .vview-canvas,
 .cv-box.swapped[data-corner="tl"] .vv-wait { top: 3.75rem; left: 0.875rem; bottom: auto; right: auto; }
 
 .cv-stage.cv-controls-hidden .cv-box[data-corner="br"] .vv-self { bottom: 0.875rem; }
 .cv-stage.cv-controls-hidden .cv-box[data-corner="bl"] .vv-self { bottom: 0.875rem; }
 .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="br"] .vview,
+.cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="br"] .vview-canvas,
 .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="br"] .vv-wait { bottom: 0.875rem; }
 .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="bl"] .vview,
+.cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="bl"] .vview-canvas,
 .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="bl"] .vv-wait { bottom: 0.875rem; }
 
 .cv-box.vv-dragging .vv-self { cursor: grabbing; transition: none; }
 .cv-box.swapped.vv-dragging .vview,
+.cv-box.swapped.vv-dragging .vview-canvas,
 .cv-box.swapped.vv-dragging .vv-wait { cursor: grabbing; transition: none; }
 
 /* Thanh tiêu đề + nút điều khiển nổi ở mép trên */
@@ -578,24 +591,30 @@ html, body.cv-page {
   .cv-box[data-corner="tr"] .vv-self,
   .cv-box[data-corner="tl"] .vv-self,
   .cv-box.swapped[data-corner="tr"] .vview,
+  .cv-box.swapped[data-corner="tr"] .vview-canvas,
   .cv-box.swapped[data-corner="tr"] .vv-wait,
   .cv-box.swapped[data-corner="tl"] .vview,
+  .cv-box.swapped[data-corner="tl"] .vview-canvas,
   .cv-box.swapped[data-corner="tl"] .vv-wait {
     top: 5.5rem;
   }
   .cv-box[data-corner="br"] .vv-self,
   .cv-box[data-corner="bl"] .vv-self,
   .cv-box.swapped[data-corner="br"] .vview,
+  .cv-box.swapped[data-corner="br"] .vview-canvas,
   .cv-box.swapped[data-corner="br"] .vv-wait,
   .cv-box.swapped[data-corner="bl"] .vview,
+  .cv-box.swapped[data-corner="bl"] .vview-canvas,
   .cv-box.swapped[data-corner="bl"] .vv-wait {
     bottom: 7.5rem;
   }
   .cv-stage.cv-controls-hidden .cv-box[data-corner="br"] .vv-self,
   .cv-stage.cv-controls-hidden .cv-box[data-corner="bl"] .vv-self,
   .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="br"] .vview,
+  .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="br"] .vview-canvas,
   .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="br"] .vv-wait,
   .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="bl"] .vview,
+  .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="bl"] .vview-canvas,
   .cv-stage.cv-controls-hidden .cv-box.swapped[data-corner="bl"] .vv-wait {
     bottom: 0.875rem;
   }

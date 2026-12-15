@@ -486,7 +486,7 @@ function createMainAppHarness(opts = {}) {
     if (u.startsWith("/api/app/status")) return { ok: true, status: 200, json: async () => ({ desktop: opts.desktop || "", logged_in: true }) };
     if (u.startsWith("/api/status")) return { ok: true, status: 200, json: async () => ({ uid: opts.uid || "accA", login: true, sync: "running", client: "pc" }) };
     if (u.startsWith("/api/calls")) return { ok: true, status: 200, json: async () => ({ active: getActive(), calls: [] }) };
-    if (u.startsWith("/api/call/media")) return { ok: true, status: 200, json: async () => ({ ok: true, mic: { alive: true }, speaker: { alive: true }, video: { alive: false }, gain: { mic: 100, speaker: 100 } }) };
+    if (u.startsWith("/api/call/media")) return { ok: true, status: 200, json: async () => ({ ok: true, mic: { alive: true }, speaker: { alive: true }, video: { alive: false }, standby_camera: true, gain: { mic: 100, speaker: 100 } }) };
     if (u.startsWith("/api/call/upgrade_video")) return { ok: true, status: 200, json: async () => ({ ok: true }) };
     if (u.startsWith("/api/contacts")) return { ok: true, status: 200, json: async () => ({ friends: { rows: [] }, groups: { rows: [] } }) };
     if (u.startsWith("/api/conversations")) return { ok: true, status: 200, json: async () => ({ rows: [] }) };
@@ -676,7 +676,7 @@ function createCallHarness(opts = {}) {
     }
     if (u.startsWith("/api/contacts")) return { ok: true, status: 200, json: async () => ({ friends: { rows: [] }, groups: { rows: [] } }) };
     if (u.startsWith("/api/calls")) return { ok: true, status: 200, json: async () => ({ active: getActive(), calls: [] }) };
-    if (u.startsWith("/api/call/media")) return { ok: true, status: 200, json: async () => ({ ok: true, mic: { alive: true }, speaker: { alive: true }, video: { alive: false }, gain: { mic: 100, speaker: 100 } }) };
+    if (u.startsWith("/api/call/media")) return { ok: true, status: 200, json: async () => ({ ok: true, mic: { alive: true }, speaker: { alive: true }, video: { alive: false }, standby_camera: true, gain: { mic: 100, speaker: 100 } }) };
     if (u.startsWith("/api/call/upgrade_video")) return { ok: true, status: 200, json: async () => ({ ok: true }) };
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   };
@@ -885,6 +885,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     env.hook.S.calls.active = voiceCall;
     env.hook.S.cm.id = "101";
     env.hook.S.cm.loaded = true;
+    env.hook.S.cm.standbyCamera = true;
     env.hook.connectSse();
     assert.ok(env.eventSources.length >= 1, "expected EventSource created");
     const es = env.eventSources[env.eventSources.length - 1];
@@ -938,6 +939,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     env.hook.S.calls.active = voiceCall2;
     env.hook.S.cm.id = "102";
     env.hook.S.cm.loaded = true;
+    env.hook.S.cm.standbyCamera = true;
     env.hook.renderCallCard();
 
     const box2 = env.findOne(card, '.vup-box[data-vup="incoming"]');
@@ -968,6 +970,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     env.hook.S.calls.active = voiceCall3;
     env.hook.S.cm.id = "103";
     env.hook.S.cm.loaded = true;
+    env.hook.S.cm.standbyCamera = true;
     env.hook.renderCallCard();
 
     env.setNowMs(1030 * 1000);
@@ -998,6 +1001,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     env.hook.S.calls.active = voiceNonMac;
     env.hook.S.cm.id = "201";
     env.hook.S.cm.loaded = true;
+    env.hook.S.cm.standbyCamera = true;
     env.hook.renderCallCard();
 
     const card = env.getEl("callcard");
@@ -1045,6 +1049,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     macEnv.hook.S.calls.active = voiceMac;
     macEnv.hook.S.cm.id = "202";
     macEnv.hook.S.cm.loaded = true;
+    macEnv.hook.S.cm.standbyCamera = true;
     macEnv.hook.renderCallCard();
 
     const macCard = macEnv.getEl("callcard");
@@ -1080,6 +1085,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     env.hook.S.call = voiceCall;
     env.hook.S.cm.id = "301";
     env.hook.S.cm.loaded = true;
+    env.hook.S.cm.standbyCamera = true;
     env.hook.render();
 
     const toggles = env.getEl("cw-toggles");
@@ -1126,6 +1132,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     env.hook.S.call = voiceCall2;
     env.hook.S.cm.id = "302";
     env.hook.S.cm.loaded = true;
+    env.hook.S.cm.standbyCamera = true;
     env.hook.render();
     env.setNowMs(1030 * 1000);
     env.tick1sIntervals();
@@ -1310,21 +1317,25 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     appEnv.hook.S.calls.active = callA;
     appEnv.hook.S.cm.id = "601";
     appEnv.hook.S.cm.loaded = true;
+    appEnv.hook.S.cm.standbyCamera = true;
     appEnv.hook.renderCallCard();
     assert.equal(appEnv.toastLog.filter((m) => m === "Bên kia đã từ chối bật video").length, 1);
 
-    // 2nd request at t=1010 via Camera nhà toggle (toggleMedia("video")) while /api/calls still returns old rejected { at: 1000 }
+    // 2nd request at t=1010 via Chuyển sang video button (toggleMedia("video") must stay decoupled on voice calls) while /api/calls still returns old rejected { at: 1000 }
     appEnv.setNowMs(1010 * 1000);
-    const camToggle = appEnv.findAll(appEnv.getEl("callcard"), ".tgs button.tg").find((b) => /Camera nhà/.test(b.textContent));
-    assert.ok(camToggle, "expected Camera nhà toggle button");
+    await appEnv.hook.toggleMedia("video");
+    await flushMicrotasks();
+    assert.equal(appEnv.requests.filter((r) => r.url === "/api/call/upgrade_video?account=accA" && r.body && r.body.action === "request").length, 0, "toggleMedia('video') on voice call must NOT trigger upgrade_video");
+    const camToggle = appEnv.findOne(appEnv.getEl("callcard"), 'button.tg.vup-btn[data-vup-act="request"]');
+    assert.ok(camToggle, "expected Chuyển sang video button");
     camToggle.click();
     await flushMicrotasks();
     assert.equal(appEnv.requests.filter((r) => r.url === "/api/call/upgrade_video?account=accA" && r.body && r.body.action === "request").length, 1);
     const outBox = appEnv.findOne(appEnv.getEl("callcard"), '.vup-box.vup-wait[data-vup="outgoing"]');
     assert.ok(outBox, "optimistic outgoing pending box must NOT be shadowed by stale diag.video_upgrade at:1000");
 
-    // Duplicate Camera nhà toggle while pending must be skipped
-    const camToggle2 = appEnv.findAll(appEnv.getEl("callcard"), ".tgs button.tg").find((b) => /Camera nhà/.test(b.textContent));
+    // Duplicate Chuyển sang video click while pending must be skipped
+    const camToggle2 = appEnv.findOne(appEnv.getEl("callcard"), 'button.tg.vup-btn[data-vup-act="request"]');
     camToggle2.click();
     await flushMicrotasks();
     assert.equal(appEnv.requests.filter((r) => r.url === "/api/call/upgrade_video?account=accA" && r.body && r.body.action === "request").length, 1);
@@ -1361,6 +1372,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     switchAppEnv.hook.S.calls.active = callSwitch1;
     switchAppEnv.hook.S.cm.id = "602";
     switchAppEnv.hook.S.cm.loaded = true;
+    switchAppEnv.hook.S.cm.standbyCamera = true;
     switchAppEnv.hook.renderCallCard();
     const slowRespP = switchAppEnv.hook.respondVideoUpgrade(true);
     switchAppEnv.setActiveCall(callSwitch2);
@@ -1387,6 +1399,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     callEnv.hook.S.call = callWinCall;
     callEnv.hook.S.cm.id = "701";
     callEnv.hook.S.cm.loaded = true;
+    callEnv.hook.S.cm.standbyCamera = true;
     callEnv.hook.render();
     assert.equal(callEnv.toastLog.filter((m) => m === "Bên kia đã từ chối bật video").length, 1);
 
@@ -1432,6 +1445,7 @@ describe("ralo-chuyen-video WebUI (voice <-> video upgrade)", () => {
     switchCallEnv.hook.S.call = cwSwitch1;
     switchCallEnv.hook.S.cm.id = "702";
     switchCallEnv.hook.S.cm.loaded = true;
+    switchCallEnv.hook.S.cm.standbyCamera = true;
     switchCallEnv.hook.render();
     const cwSlowP = switchCallEnv.hook.respondVideoUpgrade(true);
     switchCallEnv.setActiveCall(cwSwitch2);

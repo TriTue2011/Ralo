@@ -571,6 +571,43 @@ describe("RaloAiSettings + #ai-tab-autoreply — Ma trận tự trả lời, KB 
     const specificGroupsSec = env.document.getElementById("ai-ar-specific-groups");
     assert.ok(strangerCard && friendCard && specificUsersSec && specificGroupsSec);
 
+    // Hàng gọn dùng button bàn phím truy cập được, đóng/mở không tạo request hoặc mất nháp.
+    const beforeFold = calls.length;
+    const rowButton = strangerCard.querySelector(".ai-src-row");
+    const detail = strangerCard.querySelector(".ai-src-detail");
+    assert.equal(detail.hidden, true);
+    assert.equal(rowButton.getAttribute("aria-expanded"), "false");
+    rowButton.click();
+    assert.equal(detail.hidden, false);
+    assert.equal(rowButton.getAttribute("aria-expanded"), "true");
+    const modeDraft = strangerCard.querySelector('[data-ar-field="che_do"]');
+    const oldMode = modeDraft.value;
+    modeDraft.value = "goi_y";
+    detail.dispatchEvent({ type: "change", target: modeDraft });
+    assert.ok(rowButton.textContent.includes("Gợi ý"));
+    rowButton.click();
+    rowButton.click();
+    assert.equal(strangerCard.querySelector('[data-ar-field="che_do"]'), modeDraft);
+    assert.equal(modeDraft.value, "goi_y");
+    modeDraft.value = oldMode;
+    assert.equal(calls.length, beforeFold);
+    for (const id of ["ai-ar-dryrun", "ai-ar-logs"]) {
+      const section = env.document.getElementById(id);
+      assert.equal(section.querySelector(".ai-src-detail").hidden, true);
+      section.querySelector(".ai-src-row").click();
+      assert.equal(section.querySelector(".ai-src-detail").hidden, false);
+    }
+    const kbForm = env.document.getElementById("ai-kb-create-form");
+    assert.equal(kbForm.hidden, true);
+    const addCategory = env.document.getElementById("ai-kb-add");
+    addCategory.click();
+    assert.equal(kbForm.hidden, false);
+    assert.equal(env.document.activeElement, env.document.getElementById("ai-kb-cat-label"));
+    const kbCard = root.querySelector(".ai-kb-cat-card");
+    assert.equal(kbCard.querySelector(".ai-src-detail").hidden, true);
+    kbCard.querySelector(".ai-src-row").click();
+    assert.equal(kbCard.querySelector(".ai-src-detail").hidden, false);
+
     // 3. Hàng nguoi_la chỉ hiển thị danh mục cong_khai (không có Nội bộ nhân viên)
     assert.ok(strangerCard.textContent.includes("Bảng giá công khai"));
     assert.equal(strangerCard.textContent.includes("Nội bộ nhân viên"), false, "nguoi_la chỉ được hiển thị phạm trù công khai");
@@ -1501,6 +1538,18 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
     assert.equal(putAr.body.nguoi_la.ai_source_id, "custom_ar_1");
     assert.equal(putAr.body.danh_ba.ai_source_id, "c2a_glm");
     assert.equal(unsavedBar.hidden, true, "Lưu thành công thì thanh chưa lưu phải ẩn");
+
+    // Mỗi khung có nút Lưu riêng ngay trong khung (người lạ, danh bạ) và bấm vào là gửi PUT lưu cấu hình
+    const strangerSave = strangerCard.querySelector(".ai-ar-card-save");
+    assert.ok(strangerSave && friendCard.querySelector(".ai-ar-card-save"), "Khung Người lạ và Danh bạ phải có nút Lưu riêng");
+    matrixEl.dispatchEvent({ type: "change", target: strangerSelect });
+    assert.equal(unsavedBar.hidden, false);
+    const putsBefore = calls.filter((c) => c.url === "/api/ai/autoreply" && c.method === "PUT").length;
+    strangerSave.click();
+    await tick();
+    await submitConfirmModal("pass-save-card");
+    assert.equal(calls.filter((c) => c.url === "/api/ai/autoreply" && c.method === "PUT").length, putsBefore + 1, "Bấm Lưu trong khung phải lưu cấu hình");
+    assert.equal(unsavedBar.hidden, true);
   });
 
   it("sau khi thêm nguồn AI đặt tên mới, chuyển sang Tự trả lời -> + Thêm người cụ thể liệt kê đúng tên nguồn và lưu nguoi_cu_the[0].ai_source_id", async () => {
@@ -1606,6 +1655,16 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
 
     const userRow = root.querySelectorAll(".ai-ar-specific-row").find((r) => r.getAttribute("data-group-kind") === "nguoi_cu_the");
     assert.ok(userRow, "Phải tạo hàng .ai-ar-specific-row[data-group-kind=\"nguoi_cu_the\"]");
+    assert.ok(userRow.querySelector(".ai-ar-card-save"), "Khung từng người phải có nút Lưu riêng");
+    const userDetail = userRow.querySelector(".ai-src-detail");
+    assert.equal(userDetail.hidden, true);
+    const userButton = userRow.querySelector(".ai-src-row");
+    assert.ok(userButton.textContent.includes("Khách VIP 99"));
+    userButton.click();
+    assert.equal(userDetail.hidden, false);
+    userButton.click();
+    assert.equal(userDetail.hidden, true);
+
 
     const sourceSel = userRow.querySelector('[data-ar-field="ai_source_id"]');
     assert.ok(sourceSel);

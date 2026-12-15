@@ -691,6 +691,7 @@ function createHarness(opts = {}) {
   sandbox.__ZALO_TEST_HOOK__ = (h) => { hook = h; };
 
   const code = fs.readFileSync(APP_JS_PATH, "utf8");
+  vm.runInNewContext(fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "errors.js"), "utf8"), sandbox, { filename: "static/zalo/errors.js" });
   vm.runInNewContext(code, sandbox, { filename: "static/zalo/app.js" });
 
   hook.S.uid = currentUid;
@@ -901,7 +902,7 @@ describe("1. Menu nhiều tài khoản, badge chưa đọc & thông báo gắn t
     env.setConfirmResult(true);
     accItems[0].click();
     await flushAsync();
-    assert.match(document.getElementById("toast").textContent, /network_down/);
+    assert.equal(document.getElementById("toast").textContent, sandbox.RaloErrors.text("Không đổi được: network_down"));
     assert.equal(sandbox.location.href, "http://127.0.0.1:8080/?account=1002");
 
     // Thành công ⇒ cập nhật URL thành ?account=1001

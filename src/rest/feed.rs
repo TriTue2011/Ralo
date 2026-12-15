@@ -17,12 +17,21 @@ use serde_json::{Value, json};
 
 use super::{App, authenticated, error};
 use crate::{
+    accounts::SessionMode,
+    mobile::{
+        login::MobileError,
+        personal::{
+            CMD_AVATAR_LIST, SUBCMD_AVATAR_LIST, build_avatar_list_params, normalize_avatar_list,
+            unwrap_socket_value,
+        },
+        session::MobileSession,
+    },
     receive::Receive,
     storage::write_private_atomic_async,
     zalo::{
         chat::Error as ChatError,
         cursor::text as json_text,
-        file_inbox::Error as FileInboxError,
+        file_inbox::{Error as FileInboxError, FileInbox},
         image_size,
     },
 };
@@ -43,6 +52,8 @@ const FEED_SNAPSHOT_RETENTION_MS: i64 = 180 * 24 * 3600 * 1000;
 const FEED_SEEN_PERSIST_INTERVAL_MS: i64 = 5 * 60 * 1000;
 
 struct CachedFeed {
+    mode: SessionMode,
+    uid: String,
     at: Instant,
     #[allow(dead_code)]
     fetched_at: u64,
@@ -526,8 +537,8 @@ impl SocialUserProfile {
     fn from_json(uid: &str, val: &Value) -> Option<Self> {
         let obj = val.as_object()?;
         let fallback_uid = crate::zalo::contacts::profile_sync::split_version_key(uid.trim()).0;
-        let resolved_uid = first_non_empty_id(obj, &["userId", "uid"]).unwrap_or(fallback_uid);
-        let display_name = first_non_empty_str(obj, &["displayName", "dpn", "dName"])
+        let resolved_uid = first_non_empty_id(obj, &["userId", "uid", "id"]).unwrap_or(fallback_uid);
+        let display_name = first_non_empty_str(obj, &["displayName", "dpn", "dName", "name"])
             .unwrap_or("")
             .to_owned();
         let zalo_name = first_non_empty_str(obj, &["zaloName"])
@@ -538,20 +549,28 @@ impl SocialUserProfile {
             })
             .to_owned();
         let username = first_non_empty_str(obj, &["username"]).unwrap_or("").to_owned();
-        let avatar_url = first_non_empty_str(obj, &["avatar", "avt", "fullAvt"])
-            .unwrap_or("")
-            .to_owned();
-        let cover_url = first_non_empty_str(obj, &["cover", "bgavatar"])
-            .or_else(|| {
-                obj.get("cover")
-                    .and_then(|c| c.as_object())
-                    .and_then(|c| first_non_empty_str(c, &["coverUrl", "url"]))
-            })
-            .unwrap_or("")
-            .to_owned();
+        let avatar_url = first_non_empty_str(
+            obj,
+            &["avatar", "avt", "fullAvt", "avatarUrl", "avatar_url"],
+        )
+        .unwrap_or("")
+        .to_owned();
+        let cover_url = first_non_empty_str(
+            obj,
+            &["cover", "bgavatar", "coverUrl", "cover_url", "bgCover"],
+        )
+        .or_else(|| {
+            obj.get("cover")
+                .and_then(|c| c.as_object())
+                .and_then(|c| first_non_empty_str(c, &["coverUrl", "url"]))
+        })
+        .unwrap_or("")
+        .to_owned();
         let gender = obj.get("gender").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let sdob = first_non_empty_str(obj, &["sdob", "dob"]).unwrap_or("").to_owned();
-        let status = first_non_empty_str(obj, &["status", "statusMsg", "bio"])
+        let sdob = first_non_empty_str(obj, &["sdob", "dob", "birthday"])
+            .unwrap_or("")
+            .to_owned();
+        let status = first_non_empty_str(obj, &["status", "statusMsg", "bio", "stt"])
             .unwrap_or("")
             .to_owned();
         let is_friend = obj
@@ -680,9 +699,12 @@ fn query_param(uri: &Uri, key: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-fn fresh_cached(cache: &FeedCache) -> Option<Value> {
+fn fresh_cached(cache: &FeedCache, mode: SessionMode, uid: &str) -> Option<Value> {
     let guard = cache.entry.lock().unwrap_or_else(|e| e.into_inner());
     let cached = guard.as_ref()?;
+    if cached.mode != mode || cached.uid != uid {
+        return None;
+    }
     let elapsed = cached.at.elapsed();
     if elapsed >= FEED_CACHE_TTL {
         return None;
@@ -694,9 +716,12 @@ fn fresh_cached(cache: &FeedCache) -> Option<Value> {
     Some(payload)
 }
 
-fn stale_cached(cache: &FeedCache) -> Option<Value> {
+fn stale_cached(cache: &FeedCache, mode: SessionMode, uid: &str) -> Option<Value> {
     let guard = cache.entry.lock().unwrap_or_else(|e| e.into_inner());
     let cached = guard.as_ref()?;
+    if cached.mode != mode || cached.uid != uid {
+        return None;
+    }
     let mut payload = cached.payload.clone();
     payload["cached"] = json!(true);
     payload["stale"] = json!(true);
@@ -849,7 +874,9 @@ fn parse_profiles_response(val: &Value, seen_uids: &mut HashSet<String>, out: &m
     } else {
         let container = val
             .get("profiles")
+            .or_else(|| val.get("rows"))
             .or_else(|| val.get("data").and_then(|d| d.get("profiles")))
+            .or_else(|| val.get("data").and_then(|d| d.get("rows")))
             .or_else(|| val.get("data"))
             .filter(|v| v.is_object() || v.is_array())
             .unwrap_or(val);
@@ -976,6 +1003,25 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
         return Err(FeedFetchError::Upstream);
     }
 
+    Ok(build_feed_payload(
+        my_uid,
+        my_profile,
+        my_avatars,
+        profiles,
+        history,
+        "Tổng hợp hoạt động hồ sơ mạng xã hội bạn bè và kho ảnh đại diện (Zalo Web/PC không cung cấp API dòng thời gian đầy đủ như di động).",
+    )
+    .await)
+}
+
+async fn build_feed_payload(
+    my_uid: String,
+    my_profile: Option<SocialUserProfile>,
+    my_avatars: Vec<FeedMedia>,
+    mut profiles: Vec<SocialUserProfile>,
+    history: &FeedHistory,
+    note: &str,
+) -> (u64, Value) {
     let now_f = crate::auth::now();
     let fetched_at = now_f as u64;
     let now_ms = (now_f * 1000.0) as i64;
@@ -1222,7 +1268,7 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
         "fetched_at": fetched_at,
         "age_seconds": 0,
         "cache_ttl_seconds": FEED_CACHE_TTL.as_secs(),
-        "note": "Tổng hợp hoạt động hồ sơ mạng xã hội bạn bè và kho ảnh đại diện (Zalo Web/PC không cung cấp API dòng thời gian đầy đủ như di động).",
+        "note": note,
         "my_uid": my_uid,
         "my_avatars": my_avatars,
         "items": items,
@@ -1231,7 +1277,222 @@ async fn fetch_feed(receive: &Receive, history: &FeedHistory) -> Result<(u64, Va
         "history_max_events": FEED_HISTORY_MAX_EVENTS,
         "profiles_count": profiles.len(),
     });
-    Ok((fetched_at, payload))
+    (fetched_at, payload)
+}
+
+async fn fetch_feed_mobile(
+    app: &App,
+    session_gen: u64,
+    session: &MobileSession,
+    history: &FeedHistory,
+) -> Result<(u64, Value), FeedFetchError> {
+    let my_uid = session.uid.to_string();
+
+    let mut attempt_count = 0usize;
+    let mut logged_out_count = 0usize;
+    let mut any_success = false;
+
+    attempt_count += 1;
+    let mut my_profile = match app.zalo.mobile.get_user_info(session.uid).await {
+        Ok(data) => {
+            any_success = true;
+            let target_obj = data
+                .get(&my_uid)
+                .or_else(|| data.get("profile"))
+                .or_else(|| data.get("changed_profiles").and_then(|c| c.get(&my_uid)))
+                .unwrap_or(&data);
+            SocialUserProfile::from_json(&my_uid, target_obj)
+        }
+        Err(MobileError::SessionExpired { .. }) => {
+            logged_out_count += 1;
+            None
+        }
+        Err(_) => None,
+    };
+
+    let zcid = (!session.zcid.is_empty()).then_some(session.zcid.as_str());
+    let my_avatars = if let Ok(own_uid_i32) = u32::try_from(session.uid).map(|u| u as i32) {
+        attempt_count += 1;
+        let params = build_avatar_list_params(own_uid_i32, 1, 20);
+        match app
+            .zalo
+            .mobile
+            .send_socket_command(CMD_AVATAR_LIST, SUBCMD_AVATAR_LIST, params)
+            .await
+        {
+            Ok(val) => {
+                match unwrap_socket_value(val, zcid) {
+                    Ok(unwrapped) => {
+                        any_success = true;
+                        let normalized = normalize_avatar_list(&unwrapped);
+                        let parsed = parse_avatar_list(&normalized);
+                        if parsed.is_empty() {
+                            parse_avatar_list(&unwrapped)
+                        } else {
+                            parsed
+                        }
+                    }
+                    Err(MobileError::SessionExpired { code, message }) => {
+                        app.zalo
+                            .mobile
+                            .mark_session_expired_for_gen(session_gen, code, &message)
+                            .await;
+                        logged_out_count += 1;
+                        Vec::new()
+                    }
+                    Err(_) => Vec::new(),
+                }
+            }
+            Err(MobileError::SessionExpired { code, message }) => {
+                app.zalo
+                    .mobile
+                    .mark_session_expired_for_gen(session_gen, code, &message)
+                    .await;
+                logged_out_count += 1;
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut friend_set = app.zalo.mobile.contact_book().friend_ids();
+    if friend_set.is_none() {
+        match app.zalo.mobile.get_contacts(false).await {
+            Ok(contacts_val) => {
+                friend_set = app.zalo.mobile.contact_book().friend_ids().or_else(|| {
+                    contacts_val["friends"]["rows"].as_array().map(|rows| {
+                        rows.iter()
+                            .filter_map(|r| {
+                                let id = json_text(&r["id"]).trim().to_owned();
+                                (!id.is_empty()).then_some(id)
+                            })
+                            .collect()
+                    })
+                });
+            }
+            Err(MobileError::SessionExpired { .. }) => {
+                attempt_count += 1;
+                logged_out_count += 1;
+            }
+            Err(_) => {}
+        }
+    }
+
+    let send2me_uid = if session.send_to_me_id > 0 {
+        session.send_to_me_id.to_string()
+    } else {
+        app.zalo.mobile.contact_book().send2me_id()
+    };
+    let mut friend_uids: Vec<String> = friend_set
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| u.trim().to_owned())
+        .filter(|u| {
+            !u.is_empty()
+                && u != &my_uid
+                && (send2me_uid.is_empty() || u != &send2me_uid)
+        })
+        .collect();
+    friend_uids.sort();
+    friend_uids.dedup();
+    friend_uids.truncate(MAX_FEED_FRIENDS);
+
+    let numeric_friend_uids: Vec<i32> = friend_uids
+        .iter()
+        .filter_map(|u| {
+            u.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n > 0_u32)
+                .map(|n| n as i32)
+        })
+        .collect();
+    let mut profiles = Vec::new();
+    let mut seen_uids = HashSet::new();
+    for uid_chunk in numeric_friend_uids.chunks(200) {
+        attempt_count += 1;
+        let params = crate::mobile::contacts::build_batch_profiles_socket_params(
+            crate::mobile::constants::CLIENT_TYPE_IOS,
+            crate::mobile::constants::CLIENT_VERSION_IOS,
+            uid_chunk,
+        );
+        match app
+            .zalo
+            .mobile
+            .send_socket_command(
+                crate::mobile::contacts::CMD_BATCH_PROFILES,
+                crate::mobile::contacts::SUBCMD_BATCH_PROFILES,
+                params,
+            )
+            .await
+        {
+            Ok(val) => match unwrap_socket_value(val, zcid) {
+                Ok(unwrapped) => {
+                    any_success = true;
+                    parse_profiles_response(&unwrapped, &mut seen_uids, &mut profiles);
+                }
+                Err(MobileError::SessionExpired { code, message }) => {
+                    app.zalo
+                        .mobile
+                        .mark_session_expired_for_gen(session_gen, code, &message)
+                        .await;
+                    logged_out_count += 1;
+                }
+                Err(_) => {}
+            },
+            Err(MobileError::SessionExpired { code, message }) => {
+                app.zalo
+                    .mobile
+                    .mark_session_expired_for_gen(session_gen, code, &message)
+                    .await;
+                logged_out_count += 1;
+            }
+            Err(_) => {}
+        }
+    }
+
+    if !any_success {
+        if attempt_count > 0 && logged_out_count == attempt_count {
+            return Err(FeedFetchError::LoggedOut);
+        }
+        return Err(FeedFetchError::Upstream);
+    }
+
+    if my_profile.is_none()
+        && (!session.display_name.trim().is_empty() || !session.avatar_url.trim().is_empty())
+    {
+        let dn = session.display_name.trim().to_owned();
+        let zalo_name = if dn.is_empty() {
+            my_uid.clone()
+        } else {
+            dn.clone()
+        };
+        my_profile = Some(SocialUserProfile {
+            uid: my_uid.clone(),
+            username: String::new(),
+            display_name: dn,
+            zalo_name,
+            avatar_url: session.avatar_url.trim().to_owned(),
+            cover_url: String::new(),
+            gender: 0,
+            sdob: String::new(),
+            status: String::new(),
+            is_friend: true,
+            last_action_time: None,
+        });
+    }
+
+    Ok(build_feed_payload(
+        my_uid,
+        my_profile,
+        my_avatars,
+        profiles,
+        history,
+        "Tổng hợp hoạt động hồ sơ mạng xã hội bạn bè và kho ảnh đại diện qua giao thức Điện thoại.",
+    )
+    .await)
 }
 
 fn require_receive(app: &App, headers: &HeaderMap) -> Result<Arc<Receive>, Response> {
@@ -1246,31 +1507,65 @@ fn require_receive(app: &App, headers: &HeaderMap) -> Result<Arc<Receive>, Respo
         .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "kho_nhan_tin_chua_san_sang"))
 }
 
+enum FeedSource {
+    Pc(Arc<Receive>),
+    Mobile(u64, MobileSession),
+}
+
 pub(super) async fn get_feed(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
-    let receive = match require_receive(&app, &headers) {
-        Ok(value) => value,
-        Err(resp) => return resp,
+    let mode = app.zalo.mode();
+    let (source, cache_uid) = if mode == SessionMode::Mobile {
+        if !authenticated(&app, &headers) {
+            return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+        }
+        let Some((session_gen, session)) = app
+            .zalo
+            .mobile
+            .session_with_gen()
+            .filter(|(_, s)| !s.is_expired())
+        else {
+            return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap");
+        };
+        let uid = session.uid.to_string();
+        (FeedSource::Mobile(session_gen, session), uid)
+    } else {
+        match require_receive(&app, &headers) {
+            Ok(value) => {
+                let uid = value.chat.own().to_owned();
+                (FeedSource::Pc(value), uid)
+            }
+            Err(resp) => return resp,
+        }
     };
 
     let force = query_param(&uri, "force").is_some_and(|v| v == "1");
     if !force {
-        if let Some(cached) = fresh_cached(&app.zalo.feed_cache) {
+        if let Some(cached) = fresh_cached(&app.zalo.feed_cache, mode, &cache_uid) {
             return Json(cached).into_response();
         }
     }
 
     let _guard = app.zalo.feed_cache.fetch_lock.lock().await;
     if !force {
-        if let Some(cached) = fresh_cached(&app.zalo.feed_cache) {
+        if let Some(cached) = fresh_cached(&app.zalo.feed_cache, mode, &cache_uid) {
             return Json(cached).into_response();
         }
     }
 
-    match fetch_feed(&receive, &app.zalo.feed_history).await {
+    let result = match source {
+        FeedSource::Pc(receive) => fetch_feed(&receive, &app.zalo.feed_history).await,
+        FeedSource::Mobile(session_gen, session) => {
+            fetch_feed_mobile(&app, session_gen, &session, &app.zalo.feed_history).await
+        }
+    };
+
+    match result {
         Ok((fetched_at, payload)) => {
             {
                 let mut entry = app.zalo.feed_cache.entry.lock().unwrap_or_else(|e| e.into_inner());
                 *entry = Some(CachedFeed {
+                    mode,
+                    uid: cache_uid,
                     at: Instant::now(),
                     fetched_at,
                     payload: payload.clone(),
@@ -1280,7 +1575,7 @@ pub(super) async fn get_feed(State(app): State<Arc<App>>, headers: HeaderMap, ur
         }
         Err(FeedFetchError::LoggedOut) => error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"),
         Err(FeedFetchError::Upstream) => {
-            if let Some(stale) = stale_cached(&app.zalo.feed_cache) {
+            if let Some(stale) = stale_cached(&app.zalo.feed_cache, mode, &cache_uid) {
                 return Json(stale).into_response();
             }
             error(StatusCode::BAD_GATEWAY, "khong_tai_duoc_nhat_ky")
@@ -1289,9 +1584,22 @@ pub(super) async fn get_feed(State(app): State<Arc<App>>, headers: HeaderMap, ur
 }
 
 pub(super) async fn image(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
-    let receive = match require_receive(&app, &headers) {
-        Ok(value) => value,
-        Err(resp) => return resp,
+    let inbox: Arc<FileInbox> = if app.zalo.mode() == SessionMode::Mobile {
+        if !authenticated(&app, &headers) {
+            return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+        }
+        if !app.zalo.is_logged_in() {
+            return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap");
+        }
+        let Some(inbox) = app.zalo.local_file_inbox() else {
+            return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap");
+        };
+        inbox
+    } else {
+        match require_receive(&app, &headers) {
+            Ok(receive) => Arc::clone(&receive.file_inbox),
+            Err(resp) => return resp,
+        }
     };
 
     let target = query_param(&uri, "url").unwrap_or_default();
@@ -1300,7 +1608,7 @@ pub(super) async fn image(State(app): State<Arc<App>>, headers: HeaderMap, uri: 
         return error(StatusCode::BAD_REQUEST, "thieu_url");
     }
 
-    let fetched = match receive.file_inbox.fetch(target, None, Duration::from_secs(20)).await {
+    let fetched = match inbox.fetch(target, None, Duration::from_secs(20)).await {
         Ok(value) => value,
         Err(err) => {
             let status = match err {
@@ -1367,7 +1675,10 @@ pub(super) async fn image(State(app): State<Arc<App>>, headers: HeaderMap, uri: 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use axum::{
         Router,
@@ -1380,7 +1691,15 @@ mod tests {
 
     use super::*;
     use crate::{
+        mobile::contacts::{
+            CMD_BATCH_PROFILES, CMD_SINGLE_PROFILE, SUBCMD_BATCH_PROFILES, SUBCMD_SINGLE_PROFILE,
+        },
         rest::{
+            mobile_test_harness::{
+                FakeSocketReply, seed_mobile_account, session_with_fake_socket_and_http,
+                spawn_fake_mobile_http, spawn_fake_mobile_socket,
+            },
+            mobile_timeline_tests::sample_mobile_session,
             router, router_with_endpoints,
             tests::{login_ok, send},
         },
@@ -1884,8 +2203,8 @@ mod tests {
         assert!(poisoned.is_err());
         // clear() không được panic theo, và cache vẫn dùng được sau đó.
         cache.clear();
-        assert!(fresh_cached(&cache).is_none());
-        assert!(stale_cached(&cache).is_none());
+        assert!(fresh_cached(&cache, SessionMode::Pc, "100").is_none());
+        assert!(stale_cached(&cache, SessionMode::Pc, "100").is_none());
         cache.clear();
     }
 
@@ -2807,5 +3126,401 @@ mod tests {
         assert_eq!(fresh2[0].kind, "display_name");
         assert_eq!(fresh2[0].old_value, "Bình");
         assert_eq!(fresh2[0].new_value, "Bình Mới");
+    }
+
+    #[tokio::test]
+    async fn mobile_feed_fetches_profile_avatars_and_friends_and_caches() {
+        let profile_hits = Arc::new(AtomicUsize::new(0));
+        let contacts_hits = Arc::new(AtomicUsize::new(0));
+
+        let (sock_port, fake_sock) = spawn_fake_mobile_socket(
+            100,
+            vec![
+                FakeSocketReply::Json(json!({
+                    "error_code": 0,
+                    "data": {
+                        "header": { "hasMore": 0, "lastPhotoId": 888 },
+                        "layoutList": [{
+                            "content": [
+                                {
+                                    "photoId": "888",
+                                    "thumbUrl": "https://s120.ava.talk.zdn.vn/m_thumb.jxl",
+                                    "srcUrl": "https://s120.ava.talk.zdn.vn/m_full.jxl",
+                                    "width": 640,
+                                    "height": 640
+                                }
+                            ]
+                        }]
+                    }
+                })),
+                FakeSocketReply::Json(json!({
+                    "error_code": 0,
+                    "data": {
+                        "201": {
+                            "userId": "201",
+                            "displayName": "Bạn Di Động",
+                            "avatar": "https://s120.ava.talk.zdn.vn/f201.jpg",
+                            "cover": "https://s120.ava.talk.zdn.vn/c201.jpg",
+                            "status": "Cà phê sáng",
+                            "lastActionTime": 1_762_958_500_000_u64
+                        }
+                    }
+                })),
+                FakeSocketReply::Json(json!({
+                    "error_code": 0,
+                    "data": {
+                        "header": { "hasMore": 0, "lastPhotoId": 888 },
+                        "layoutList": [{
+                            "content": [
+                                {
+                                    "photoId": "888",
+                                    "thumbUrl": "https://s120.ava.talk.zdn.vn/m_thumb.jxl",
+                                    "srcUrl": "https://s120.ava.talk.zdn.vn/m_full.jxl",
+                                    "width": 640,
+                                    "height": 640
+                                }
+                            ]
+                        }]
+                    }
+                })),
+                FakeSocketReply::Json(json!({
+                    "error_code": 0,
+                    "data": {
+                        "201": {
+                            "userId": "201",
+                            "displayName": "Bạn Di Động",
+                            "avatar": "https://s120.ava.talk.zdn.vn/f201.jpg",
+                            "cover": "https://s120.ava.talk.zdn.vn/c201.jpg",
+                            "status": "Cà phê sáng",
+                            "lastActionTime": 1_762_958_500_000_u64
+                        }
+                    }
+                })),
+            ],
+        )
+        .await;
+
+        let base_session = session_with_fake_socket_and_http(100, sock_port, None, &[]);
+        let (fake_http, _http_calls) = spawn_fake_mobile_http(&base_session.zcid, {
+            let profile_hits = profile_hits.clone();
+            let contacts_hits = contacts_hits.clone();
+            move |path: &str, _query: &BTreeMap<String, String>, _post: &Value| match path {
+                "/api/contact/getProfile" => {
+                    profile_hits.fetch_add(1, Ordering::Relaxed);
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "error_code": 0,
+                            "data": {
+                                "profile": {
+                                    "userId": "100",
+                                    "displayName": "Tôi Mobile",
+                                    "avatar": "https://s120.ava.talk.zdn.vn/me_mob.jxl",
+                                    "status": "Đang dùng điện thoại",
+                                    "lastActionTime": 1_762_958_400_000_u64
+                                }
+                            }
+                        }),
+                    )
+                }
+                "/api/friend/loginfriend" => {
+                    contacts_hits.fetch_add(1, Ordering::Relaxed);
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "error_code": 0,
+                            "data": {
+                                "friends": [
+                                    { "userId": "201", "displayName": "" }
+                                ]
+                            }
+                        }),
+                    )
+                }
+                "/group/list" => (
+                    StatusCode::OK,
+                    json!({
+                        "error_code": 0,
+                        "data": {
+                            "groups": [],
+                            "hasMoreList": false
+                        }
+                    }),
+                ),
+                other => panic!("unexpected mobile HTTP path: {other}"),
+            }
+        })
+        .await;
+
+        let http_base = format!("http://{}", fake_http.addr);
+        let session = session_with_fake_socket_and_http(100, sock_port, Some(&http_base), &["friend"]);
+
+        let root = Fixture::new();
+        seed_mobile_account(&root, session);
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        let (code, _, body) = send(&app, "GET", "/api/feed", &cookie, "").await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["cached"], false);
+        assert_eq!(body["stale"], false);
+        assert_eq!(body["my_uid"], "100");
+        assert_eq!(body["profiles_count"], 2);
+        assert_eq!(
+            body["note"],
+            "Tổng hợp hoạt động hồ sơ mạng xã hội bạn bè và kho ảnh đại diện qua giao thức Điện thoại."
+        );
+
+        let my_avatars = body["my_avatars"].as_array().unwrap();
+        assert_eq!(my_avatars.len(), 1);
+        assert_eq!(
+            my_avatars[0]["url"],
+            proxy_image_url("https://s120.ava.talk.zdn.vn/m_full.jpg")
+        );
+        assert_eq!(
+            my_avatars[0]["thumbnail"],
+            proxy_image_url("https://s120.ava.talk.zdn.vn/m_thumb.jpg")
+        );
+
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["feed_id"], "profile_activity_201");
+        assert_eq!(items[0]["kind"], "profile_activity");
+        assert_eq!(items[0]["is_self"], false);
+        assert_eq!(items[0]["author"]["display_name"], "Bạn Di Động");
+        assert_eq!(items[0]["content"], "Cà phê sáng");
+        assert_eq!(items[0]["status_badge"], "Tiểu sử & Ảnh bìa");
+        assert_eq!(
+            items[0]["media_list"][0]["url"],
+            proxy_image_url("https://s120.ava.talk.zdn.vn/c201.jpg")
+        );
+        assert_eq!(items[1]["feed_id"], "my_album_100");
+        assert_eq!(items[1]["kind"], "my_album");
+        assert_eq!(items[1]["is_self"], true);
+        assert_eq!(items[1]["author"]["display_name"], "Tôi Mobile");
+        assert_eq!(
+            items[1]["author"]["avatar_url"],
+            proxy_image_url("https://s120.ava.talk.zdn.vn/me_mob.jpg")
+        );
+        assert_eq!(items[1]["content"], "Đang dùng điện thoại");
+
+        assert_eq!(profile_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(contacts_hits.load(Ordering::Relaxed), 1);
+
+        let (code2, _, body2) = send(&app, "GET", "/api/feed", &cookie, "").await;
+        assert_eq!(code2, 200);
+        assert_eq!(body2["cached"], true);
+        assert_eq!(body2["stale"], false);
+        assert_eq!(profile_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(contacts_hits.load(Ordering::Relaxed), 1);
+
+        let (code3, _, body3) = send(&app, "GET", "/api/feed?force=1", &cookie, "").await;
+        assert_eq!(code3, 200, "{body3}");
+        assert_eq!(body3["cached"], false);
+        assert_eq!(body3["stale"], false);
+        assert_eq!(body3["items"].as_array().unwrap().len(), 2);
+        assert_eq!(body3["items"][0]["feed_id"], "profile_activity_201");
+        assert_eq!(body3["items"][0]["content"], "Cà phê sáng");
+        assert_eq!(profile_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(contacts_hits.load(Ordering::Relaxed), 1);
+
+        let (logout_code, _, logout_body) =
+            send(&app, "POST", "/api/mobile/logout", &cookie, "{}").await;
+        assert_eq!(logout_code, 200, "{logout_body}");
+        tokio::time::timeout(Duration::from_secs(5), fake_sock.peer)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].cmd, CMD_AVATAR_LIST);
+        assert_eq!(recorded[0].sub_cmd, SUBCMD_AVATAR_LIST);
+        assert_eq!(recorded[1].cmd, CMD_BATCH_PROFILES);
+        assert_eq!(recorded[1].sub_cmd, SUBCMD_BATCH_PROFILES);
+        assert_eq!(recorded[2].cmd, CMD_AVATAR_LIST);
+        assert_eq!(recorded[2].sub_cmd, SUBCMD_AVATAR_LIST);
+        assert_eq!(recorded[3].cmd, CMD_BATCH_PROFILES);
+        assert_eq!(recorded[3].sub_cmd, SUBCMD_BATCH_PROFILES);
+    }
+
+    #[tokio::test]
+    async fn mobile_feed_auth_gates_and_image_proxy() {
+        const JPG_BYTES: &[u8] = b"\xff\xd8\xff\xe0mobile-jpg";
+        const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01";
+
+        let img_uri = "/api/feed/image?url=https%3A%2F%2Fs120.ava.talk.zdn.vn%2Fa.jpg";
+        let root_expired = Fixture::new();
+        let mut expired = sample_mobile_session(100);
+        expired.expired_code = Some(102);
+        expired.expired_reason = Some("expired".into());
+        seed_mobile_account(&root_expired, expired);
+
+        let app_expired = router(root_expired.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let (c, _, b) = send(&app_expired, "GET", "/api/feed", "", "").await;
+        assert_eq!((c, b), (401, json!({"error": "chua_dang_nhap_app"})));
+        let (c, _, b) = send(&app_expired, "GET", img_uri, "", "").await;
+        assert_eq!((c, b), (401, json!({"error": "chua_dang_nhap_app"})));
+
+        let cookie_expired = login_ok(&app_expired).await;
+        let (c, _, b) = send(&app_expired, "GET", "/api/feed", &cookie_expired, "").await;
+        assert_eq!((c, b), (401, json!({"error": "chua_dang_nhap"})));
+        let (c, _, b) = send(&app_expired, "GET", img_uri, &cookie_expired, "").await;
+        assert_eq!((c, b), (401, json!({"error": "chua_dang_nhap"})));
+
+        let fake = FakeZalo::spawn(
+            Router::new()
+                .route(
+                    "/a.jpg",
+                    get(|headers: HeaderMap| async move {
+                        assert_eq!(headers[header::COOKIE], "session_key=sk_isolated_secret");
+                        ([(header::CONTENT_TYPE, "image/jpeg")], JPG_BYTES).into_response()
+                    }),
+                )
+                .route(
+                    "/octet.png",
+                    get(|| async {
+                        ([(header::CONTENT_TYPE, "application/octet-stream")], PNG_BYTES)
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/bad.svg",
+                    get(|| async {
+                        ([(header::CONTENT_TYPE, "image/svg+xml")], "<svg></svg>").into_response()
+                    }),
+                ),
+        )
+        .await;
+
+        let root = Fixture::new();
+        seed_mobile_account(&root, sample_mobile_session(100));
+        let app = router_with_endpoints(
+            root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+            ZaloEndpoints::loopback(fake.addr),
+        );
+        let cookie = login_ok(&app).await;
+
+        let jpg_uri = proxy_image_url(&format!("http://{}/a.jpg", fake.addr));
+        assert_eq!(get_bytes(&app, &jpg_uri, "").await.0, StatusCode::UNAUTHORIZED);
+
+        let (code, _, body) = send(&app, "GET", "/api/feed/image?url=", &cookie, "").await;
+        assert_eq!((code, body), (400, json!({"error": "thieu_url"})));
+
+        let foreign_uri = proxy_image_url("https://example.invalid/a.jpg");
+        assert_eq!(send(&app, "GET", &foreign_uri, &cookie, "").await.0, 403);
+
+        let svg_uri = proxy_image_url(&format!("http://{}/bad.svg", fake.addr));
+        let (code, _, body) = send(&app, "GET", &svg_uri, &cookie, "").await;
+        assert_eq!((code, body), (415, json!({"error": "khong_phai_anh"})));
+
+        let (status, headers, data) = get_bytes(&app, &jpg_uri, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(headers[header::CONTENT_DISPOSITION], "inline");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=3600");
+        assert_eq!(data.as_ref(), JPG_BYTES);
+
+        let png_uri = proxy_image_url(&format!("http://{}/octet.png", fake.addr));
+        let (status, headers, data) = get_bytes(&app, &png_uri, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(data.as_ref(), PNG_BYTES);
+    }
+
+    #[tokio::test]
+    async fn mobile_feed_falls_back_to_session_profile_when_user_info_fails() {
+        let (sock_port, fake_sock) = spawn_fake_mobile_socket(
+            100,
+            vec![
+                FakeSocketReply::Json(json!({
+                    "error_code": -1,
+                    "error_message": "fail"
+                })),
+                FakeSocketReply::Json(json!({
+                    "error_code": 0,
+                    "data": {
+                        "photos": [
+                            {
+                                "photoId": "p1",
+                                "url": "https://s120.ava.talk.zdn.vn/m1.jpg",
+                                "thumbnail": "https://s120.ava.talk.zdn.vn/m1_t.jpg",
+                                "width": 320,
+                                "height": 320
+                            }
+                        ]
+                    }
+                })),
+            ],
+        )
+        .await;
+
+        let base_session = session_with_fake_socket_and_http(100, sock_port, None, &[]);
+        let (fake_http, _calls) = spawn_fake_mobile_http(
+            &base_session.zcid,
+            |path: &str, _query: &BTreeMap<String, String>, _post: &Value| match path {
+                "/api/contact/getProfile" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error_code": 500, "error_message": "upstream error"}),
+                ),
+                "/api/friend/loginfriend" => (
+                    StatusCode::OK,
+                    json!({"error_code": 0, "data": {"friends": []}}),
+                ),
+                "/group/list" => (
+                    StatusCode::OK,
+                    json!({"error_code": 0, "data": {"groups": [], "hasMoreList": false}}),
+                ),
+                other => panic!("unexpected mobile HTTP path: {other}"),
+            },
+        )
+        .await;
+
+        let http_base = format!("http://{}", fake_http.addr);
+        let session = session_with_fake_socket_and_http(100, sock_port, Some(&http_base), &["friend"]);
+
+        let root = Fixture::new();
+        seed_mobile_account(&root, session);
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = send(&app, "GET", "/api/mobile/status?account=100", &cookie, "")
+                    .await
+                    .2;
+                if st["connected"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (code, _, body) = send(&app, "GET", "/api/feed", &cookie, "").await;
+        assert_eq!(code, 200, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["feed_id"], "my_album_100");
+        assert_eq!(items[0]["author"]["display_name"], "Account Two");
+
+        let (logout_code, _, logout_body) =
+            send(&app, "POST", "/api/mobile/logout", &cookie, "{}").await;
+        assert_eq!(logout_code, 200, "{logout_body}");
+        tokio::time::timeout(Duration::from_secs(5), fake_sock.peer)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].cmd, CMD_SINGLE_PROFILE);
+        assert_eq!(recorded[0].sub_cmd, SUBCMD_SINGLE_PROFILE);
+        assert_eq!(recorded[1].cmd, CMD_AVATAR_LIST);
+        assert_eq!(recorded[1].sub_cmd, SUBCMD_AVATAR_LIST);
     }
 }

@@ -38,10 +38,30 @@
     return "url(\"data:image/svg+xml;utf8," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='72' height='72'><text x='6' y='28' " + t + ">" + em + "</text><text x='40' y='62' " + t + " transform='rotate(-14 54 52)'>" + em + "</text></svg>") + "\")";
   }
   var PACKRE = /^[A-Za-z0-9_-]{1,40}\.(png|jpe?g|webp)$/, packUrlFn = function (f) { return f; }, teleUrlFn = function (f) { return f; };
+  var ZALO_ID = /^[A-Za-z0-9_-]{1,64}$/, zaloUrlFn = function (u) { return u; };
+  var ZALO_HOSTS = ["zadn.vn", "zdn.vn", "zalo.me", "zaloapp.com", "zalocdn.com"];
+  function zaloUrlOk(raw) {
+    if (typeof raw !== "string" || !raw || raw.length > 1024 || /[\u0000-\u001f\u007f\s"']/.test(raw)) return false;
+    var parsed;
+    try { parsed = new URL(raw); } catch (e) { return false; }
+    if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "" || parsed.port !== "") return false;
+    var host = (parsed.hostname || "").toLowerCase();
+    return ZALO_HOSTS.some(function (suf) { return host === suf || host.slice(-suf.length - 1) === "." + suf; });
+  }
   function normalize(e) {
     if (!e || typeof e !== "object") return null;
     if (e.kind === "tile" && PACKRE.test(e.file || "")) return { kind: "tile", file: e.file };
     if (e.kind === "tele" && PACKRE.test(e.file || "")) return { kind: "tele", file: e.file };
+    if (e.kind === "zalo") {
+      var zid = typeof e.id === "string" ? e.id.trim() : "";
+      var rawBg = typeof e.background_url === "string" ? e.background_url.trim() : (typeof e.url === "string" ? e.url.trim() : "");
+      if (!ZALO_ID.test(zid) || zid === "0" || !zaloUrlOk(rawBg)) return null;
+      var rawThumb = typeof e.thumb_url === "string" ? e.thumb_url.trim() : (typeof e.thumb === "string" ? e.thumb.trim() : "");
+      var zthumb = (rawThumb && zaloUrlOk(rawThumb)) ? rawThumb : rawBg;
+      var ztitle = typeof e.title === "string" ? e.title.trim().slice(0, 128) : "";
+      var zcol = Number.isInteger(e.action_bar_color) && e.action_bar_color >= -2147483648 && e.action_bar_color <= 2147483647 ? e.action_bar_color : 1073741824;
+      return { kind: "zalo", id: zid, title: ztitle, background_url: rawBg, thumb_url: zthumb, action_bar_color: zcol };
+    }
     if (e.kind === "emoji" && emojiOk(e.emoji) && HEX.test(e.color || "")) return { kind: "emoji", emoji: e.emoji, color: e.color.toLowerCase() };
     if (e.kind === "color" && HEX.test(e.color || "")) return { kind: "color", color: e.color.toLowerCase() };
     if (e.kind === "gradient" && HEX.test(e.from || "") && HEX.test(e.to || "")) { var a = Number(e.angle); return { kind: "gradient", from: e.from.toLowerCase(), to: e.to.toLowerCase(), angle: a >= 0 && a <= 360 ? Math.round(a) : 160 }; }
@@ -65,6 +85,10 @@
       return { background: bg, filter: "", transform: "", dim: 0 };
     }
     if (e.kind === "tele") return { background: "center/cover no-repeat url(" + JSON.stringify(teleUrlFn(e.file)) + ")", filter: "", transform: "", dim: 0 };
+    if (e.kind === "zalo") {
+      var zu = zaloUrlFn(e.background_url);
+      return { background: zu ? "center/cover no-repeat url(" + JSON.stringify(zu) + ")" : "", filter: "", transform: "", dim: 0 };
+    }
     if (e.kind === "emoji") return { background: emojiTile(e.emoji) + " 0 0 / 72px 72px repeat, " + e.color, filter: "", transform: "", dim: 0 };
     if (e.kind === "color") return { background: e.color, filter: "", transform: "", dim: 0 };
     if (e.kind === "gradient") return { background: "linear-gradient(" + e.angle + "deg," + e.from + "," + e.to + ")", filter: "", transform: "", dim: 0 };
@@ -109,6 +133,217 @@
     });
   }
 
+  function drawLinearGrad(ctx, w, h, angleDeg, stops) {
+    var rad = (angleDeg * Math.PI) / 180;
+    var dx = Math.sin(rad), dy = -Math.cos(rad);
+    var half = (Math.abs(dx) * w + Math.abs(dy) * h) / 2;
+    var g = ctx.createLinearGradient(w / 2 - dx * half, h / 2 - dy * half, w / 2 + dx * half, h / 2 + dy * half);
+    for (var i = 0; i < stops.length; i++) g.addColorStop(stops[i][0], stops[i][1]);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+  }
+  function drawDiagonalStripes(ctx, w, h, color, stripeW, period) {
+    var diag = w + h;
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.rotate(-Math.PI / 4);
+    ctx.fillStyle = color;
+    for (var x = -diag; x < diag; x += period) ctx.fillRect(x, -diag, stripeW, diag * 2);
+    ctx.restore();
+  }
+  function canvasToJpegBlob(canvas) {
+    return new Promise(function (resolve, reject) {
+      canvas.toBlob(function (blob) {
+        if (blob) resolve(blob);
+        else reject(new Error("Không xuất được ảnh hình nền."));
+      }, "image/jpeg", 0.88);
+    });
+  }
+  function loadCanvasImage(src) {
+    return new Promise(function (resolve, reject) {
+      if (!src) return reject(new Error("Thiếu địa chỉ ảnh hình nền."));
+      var img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = function () { resolve(img); };
+      img.onerror = function () { reject(new Error("Không tải được ảnh hình nền.")); };
+      img.src = src;
+    });
+  }
+  function drawCover(ctx, img, w, h, scaleExtra) {
+    var iw = img.naturalWidth || img.width || w;
+    var ih = img.naturalHeight || img.height || h;
+    var scale = Math.max(w / iw, h / ih) * (scaleExtra || 1);
+    var dw = iw * scale, dh = ih * scale;
+    ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  }
+  function renderEntryToBlob(entry, imageUrl) {
+    var e = normalize(entry);
+    if (!e || (e.kind !== "color" && e.kind !== "gradient" && e.kind !== "emoji" && e.kind !== "preset" && e.kind !== "image" && e.kind !== "tile")) {
+      return Promise.reject(new Error("Chỉ hỗ trợ xuất hình nền màu, chuyển màu, biểu tượng, ảnh hoặc mẫu có sẵn."));
+    }
+    var W = 720, H = 1280;
+    var c = document.createElement("canvas");
+    c.width = W; c.height = H;
+    var ctx = c.getContext("2d");
+    if (!ctx) return Promise.reject(new Error("Không khởi tạo được canvas hình nền."));
+    if (e.kind === "image") {
+      var imgSrc = typeof imageUrl === "function" ? imageUrl(e.file) : e.file;
+      return loadCanvasImage(imgSrc).then(function (img) {
+        if (e.blur > 0) {
+          ctx.save();
+          ctx.filter = "blur(" + (e.blur * 2) + "px)";
+          drawCover(ctx, img, W, H, 1.08);
+          ctx.restore();
+        } else {
+          drawCover(ctx, img, W, H, 1);
+        }
+        if (e.dim > 0) {
+          ctx.fillStyle = "rgba(0,0,0," + (e.dim / 100) + ")";
+          ctx.fillRect(0, 0, W, H);
+        }
+        return canvasToJpegBlob(c);
+      });
+    }
+    if (e.kind === "tile") {
+      var isTg = e.file.slice(0, 3) === "tg_";
+      var tileSrc = isTg ? teleUrlFn(e.file) : packUrlFn(e.file);
+      return loadCanvasImage(tileSrc).then(function (img) {
+        if (isTg) {
+          drawCover(ctx, img, W, H, 1);
+        } else {
+          ctx.fillStyle = "#f3f4f6";
+          ctx.fillRect(0, 0, W, H);
+          var pat = ctx.createPattern(img, "repeat");
+          if (pat) {
+            ctx.fillStyle = pat;
+            ctx.fillRect(0, 0, W, H);
+          } else {
+            drawCover(ctx, img, W, H, 1);
+          }
+        }
+        return canvasToJpegBlob(c);
+      });
+    }
+    if (e.kind === "color") {
+      ctx.fillStyle = e.color;
+      ctx.fillRect(0, 0, W, H);
+      return canvasToJpegBlob(c);
+    }
+    if (e.kind === "gradient") {
+      drawLinearGrad(ctx, W, H, e.angle, [[0, e.from], [1, e.to]]);
+      return canvasToJpegBlob(c);
+    }
+    if (e.kind === "emoji") {
+      ctx.fillStyle = e.color;
+      ctx.fillRect(0, 0, W, H);
+      var et = document.createElement("canvas");
+      et.width = 144; et.height = 144;
+      var ec = et.getContext("2d");
+      ec.scale(2, 2);
+      ec.globalAlpha = 0.22;
+      ec.font = "26px sans-serif";
+      ec.fillText(e.emoji, 6, 28);
+      ec.save();
+      ec.translate(54, 52);
+      ec.rotate((-14 * Math.PI) / 180);
+      ec.translate(-54, -52);
+      ec.fillText(e.emoji, 40, 62);
+      ec.restore();
+      var ep = ctx.createPattern(et, "repeat");
+      if (ep) { ctx.fillStyle = ep; ctx.fillRect(0, 0, W, H); }
+      return canvasToJpegBlob(c);
+    }
+    var GRAD_PRESETS = {
+      sunrise: [[0, "#ffe29f"], [0.55, "#ffa99f"], [1, "#ff719a"]],
+      ocean: [[0, "#a1c4fd"], [1, "#c2e9fb"]],
+      forest: [[0, "#d4fc79"], [1, "#96e6a1"]],
+      dusk: [[0, "#a18cd1"], [1, "#fbc2eb"]],
+      peach: [[0, "#ffecd2"], [1, "#fcb69f"]],
+      mint: [[0, "#c1f0e8"], [1, "#e0f7fa"]],
+      night: [[0, "#0f2027"], [0.55, "#203a43"], [1, "#2c5364"]],
+      aurora: [[0, "#00c9ff"], [1, "#92fe9d"]]
+    };
+    if (GRAD_PRESETS[e.id]) {
+      drawLinearGrad(ctx, W, H, 160, GRAD_PRESETS[e.id]);
+      return canvasToJpegBlob(c);
+    }
+    var pt, pc;
+    if (e.id === "dots") {
+      ctx.fillStyle = "#eef2f7"; ctx.fillRect(0, 0, W, H);
+      pt = document.createElement("canvas"); pt.width = 32; pt.height = 32; pc = pt.getContext("2d");
+      pc.scale(2, 2); pc.fillStyle = "rgba(60,80,120,.22)";
+      pc.beginPath(); pc.arc(8, 8, 1.4, 0, Math.PI * 2); pc.fill();
+      ctx.fillStyle = ctx.createPattern(pt, "repeat"); ctx.fillRect(0, 0, W, H);
+      return canvasToJpegBlob(c);
+    }
+    if (e.id === "grid") {
+      ctx.fillStyle = "#f4f7fb"; ctx.fillRect(0, 0, W, H);
+      pt = document.createElement("canvas"); pt.width = 48; pt.height = 48; pc = pt.getContext("2d");
+      pc.scale(2, 2); pc.fillStyle = "rgba(60,80,120,.12)";
+      pc.fillRect(0, 0, 24, 1); pc.fillRect(0, 0, 1, 24);
+      ctx.fillStyle = ctx.createPattern(pt, "repeat"); ctx.fillRect(0, 0, W, H);
+      return canvasToJpegBlob(c);
+    }
+    if (e.id === "waves") {
+      ctx.fillStyle = "#e6f2fb"; ctx.fillRect(0, 0, W, H);
+      pt = document.createElement("canvas"); pt.width = 120; pt.height = 80; pc = pt.getContext("2d");
+      pc.scale(2, 2); pc.strokeStyle = "rgba(40,110,180,.25)"; pc.lineWidth = 2;
+      pc.beginPath(); pc.moveTo(0, 20); pc.quadraticCurveTo(15, 5, 30, 20); pc.quadraticCurveTo(45, 35, 60, 20); pc.stroke();
+      ctx.fillStyle = ctx.createPattern(pt, "repeat"); ctx.fillRect(0, 0, W, H);
+      return canvasToJpegBlob(c);
+    }
+    if (e.id === "diagonal") {
+      ctx.fillStyle = "#f1f4f9"; ctx.fillRect(0, 0, W, H);
+      drawDiagonalStripes(ctx, W, H, "rgba(90,110,150,.12)", 12, 32);
+      return canvasToJpegBlob(c);
+    }
+    if (e.id === "stars") {
+      drawLinearGrad(ctx, W, H, 160, [[0, "#1b2440"], [1, "#2a1f4d"]]);
+      pt = document.createElement("canvas"); pt.width = 140; pt.height = 140; pc = pt.getContext("2d");
+      pc.scale(2, 2); pc.fillStyle = "rgba(255,255,255,.55)";
+      [[10, 12, 1.4], [48, 30, 1], [30, 52, 1.6], [64, 8, 1]].forEach(function (s) {
+        pc.beginPath(); pc.arc(s[0], s[1], s[2], 0, Math.PI * 2); pc.fill();
+      });
+      ctx.fillStyle = ctx.createPattern(pt, "repeat"); ctx.fillRect(0, 0, W, H);
+      return canvasToJpegBlob(c);
+    }
+    if (e.id === "bubbles") {
+      ctx.fillStyle = "#e8f5ff"; ctx.fillRect(0, 0, W, H);
+      pt = document.createElement("canvas"); pt.width = 160; pt.height = 160; pc = pt.getContext("2d");
+      pc.scale(2, 2); pc.strokeStyle = "rgba(60,140,200,.28)"; pc.lineWidth = 1.5;
+      [[14, 16, 8], [52, 42, 12], [26, 58, 5]].forEach(function (b) {
+        pc.beginPath(); pc.arc(b[0], b[1], b[2], 0, Math.PI * 2); pc.stroke();
+      });
+      ctx.fillStyle = ctx.createPattern(pt, "repeat"); ctx.fillRect(0, 0, W, H);
+      return canvasToJpegBlob(c);
+    }
+    if (e.id === "paper") {
+      ctx.fillStyle = "#f6f1e7"; ctx.fillRect(0, 0, W, H);
+      pt = document.createElement("canvas"); pt.width = 12; pt.height = 12; pc = pt.getContext("2d");
+      pc.scale(2, 2); pc.fillStyle = "rgba(120,100,60,.08)";
+      pc.beginPath(); pc.arc(3, 3, 1.1, 0, Math.PI * 2); pc.fill();
+      ctx.fillStyle = ctx.createPattern(pt, "repeat"); ctx.fillRect(0, 0, W, H);
+      return canvasToJpegBlob(c);
+    }
+    if (e.id === "carbon") {
+      drawLinearGrad(ctx, W, H, 180, [[0, "#1d1f23"], [1, "#17191c"]]);
+      drawDiagonalStripes(ctx, W, H, "rgba(255,255,255,.05)", 4, 12);
+      return canvasToJpegBlob(c);
+    }
+    var sample = art().filter(function (a) { return a.id === e.id; })[0];
+    if (!sample || !sample.svg) return Promise.reject(new Error("Không tìm thấy mẫu hình nền."));
+    var svgSrc = sample.svg.replace(/^<svg\s+/, '<svg width="' + W + '" height="' + H + '" ');
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      img.onload = function () {
+        ctx.drawImage(img, 0, 0, W, H);
+        canvasToJpegBlob(c).then(resolve, reject);
+      };
+      img.onerror = function () { reject(new Error("Không vẽ được mẫu hình nền.")); };
+      img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgSrc);
+    });
+  }
+
   // ---- hộp chọn hình nền (bố cục như Ralo «Đổi hình nền» / Telegram «Chọn chủ đề»: lưới ảnh mẫu, ô chọn ảnh, ô «không có», xem trước ngày/đêm) ----
   function el(tag, attrs) {
     var n = document.createElement(tag), kids = Array.prototype.slice.call(arguments, 2);
@@ -120,8 +355,35 @@
         save(entry|null,{both})->Promise<{ok}|{error}>, both:{label,checked}|undefined (đổi cho cả hai bên — chỉ hiện khi bên kia hỗ trợ), onClose()} */
   function openPicker(opts) {
     var old = document.getElementById("wp-dlg"); if (old) { if (old.__close) old.__close(); else old.remove(); }
-    var draft = normalize(opts.current) || null, busy = false, night = false, both = !!(opts.both && opts.both.checked);
-    var tab = draft ? ({ color: "color", gradient: "gradient", preset: "gallery", image: "image", emoji: "emoji", tile: "pack" })[draft.kind] : "gallery";
+    var bothDisabled = !!(opts.both && opts.both.disabled);
+    var bothReason = (opts.both && opts.both.reason) || "";
+    var draft = normalize(opts.current) || null, busy = false, night = false, both = bothDisabled ? false : !!(opts.both && opts.both.checked);
+    var hadInitial = !!draft, pickedNone = false, zaloLoading = false, zaloError = opts.zaloError || "";
+    var tab = draft ? (({ color: "color", gradient: "gradient", preset: "gallery", image: "image", emoji: "emoji", tile: "pack", tele: "gallery", zalo: "gallery" })[draft.kind] || "gallery") : "gallery";
+    function parseZaloItems(arr) {
+      var out = [], seen = {};
+      if (!Array.isArray(arr)) return out;
+      for (var i = 0; i < arr.length; i++) {
+        var it = arr[i];
+        if (!it || typeof it !== "object") continue;
+        var n = normalize({
+          kind: "zalo",
+          id: it.id,
+          title: it.title,
+          background_url: it.background_url,
+          url: it.url,
+          thumb_url: it.thumb_url,
+          thumb: it.thumb,
+          action_bar_color: it.action_bar_color
+        });
+        if (n && !seen[n.id]) {
+          seen[n.id] = true;
+          out.push(n);
+        }
+      }
+      return out;
+    }
+    var zaloList = parseZaloItems(opts.zaloThemes);
     var msg = el("p", { class: "wp-msg", role: "status" });
     var nightBtn = el("button", { type: "button", class: "wp-night", id: "wp-night", "aria-pressed": "false", title: "Xem trước ban ngày / ban đêm", "aria-label": "Xem trước ban đêm", onclick: function () {
       night = !night; preview.dataset.night = night ? "1" : ""; nightBtn.setAttribute("aria-pressed", String(night)); nightBtn.textContent = night ? "🌙" : "☀️"; } }, "☀️");
@@ -130,7 +392,7 @@
     var body = el("div", { class: "wp-body" });
     function paint() { show(preview, draft, opts.imageUrl); }
     function say(t, bad) { msg.textContent = t || ""; msg.className = "wp-msg" + (bad ? " bad" : ""); }
-    function pickColor(c) { draft = { kind: "color", color: c }; tab = "color"; paint(); drawBody(); }
+    function pickColor(c) { draft = { kind: "color", color: c }; pickedNone = false; tab = "color"; paint(); drawBody(); }
     var tabs = [["gallery", "Bộ sưu tập"], ["color", "Màu"], ["gradient", "Chuyển màu"], ["image", "Ảnh của tôi"], ["emoji", "Biểu tượng"], ["pack", "Từ APK"]];
     var tablist = el("div", { class: "wp-tabs", role: "tablist", "aria-label": "Loại hình nền" });
     function drawTabs() {
@@ -139,21 +401,95 @@
       }));
     }
     var fileInput = el("input", { type: "file", accept: "image/jpeg,image/png,image/webp", hidden: true, "aria-label": "Chọn ảnh làm hình nền", onchange: function (e) { upload(e.target.files && e.target.files[0]); e.target.value = ""; } });
-    function isOn(kind, id) { return !!(draft && (draft.kind === kind || (kind === "tile" && draft.kind === "tele") || (kind === "tele" && draft.kind === "tile")) && (id === undefined || draft.id === id || draft.file === id)); }
+    function isOn(kind, id) {
+      if (kind === "zalo") return !!(draft && draft.kind === "zalo" && (id === undefined || draft.id === id));
+      return !!(draft && (draft.kind === kind || (kind === "tile" && draft.kind === "tele") || (kind === "tele" && draft.kind === "tile")) && (id === undefined || draft.id === id || draft.file === id));
+    }
     function tile(cls, label, css, on, click, content) {
       return el("button", { type: "button", class: "wp-pr " + cls + (on ? " on" : ""), "aria-label": label, title: label, "aria-pressed": String(!!on), style: css ? "background:" + css : null, onclick: click }, content || el("span", {}, label));
+    }
+    function refreshZalo() {
+      if (zaloLoading || typeof opts.onRefreshZalo !== "function") return;
+      zaloLoading = true;
+      zaloError = "";
+      drawBody();
+      Promise.resolve(opts.onRefreshZalo()).then(function (res) {
+        zaloLoading = false;
+        if (Array.isArray(res)) {
+          zaloList = parseZaloItems(res);
+          zaloError = "";
+        } else if (res && Array.isArray(res.items)) {
+          zaloList = parseZaloItems(res.items);
+          zaloError = res.error ? (res.detail || (typeof opts.formatError === "function" ? opts.formatError(res.error) : res.error)) : "";
+        } else if (res && res.error) {
+          zaloError = res.detail || (typeof opts.formatError === "function" ? opts.formatError(res.error) : res.error);
+        }
+        if (dlg.isConnected && tab === "gallery") drawBody();
+      }).catch(function (e) {
+        zaloLoading = false;
+        var rawErr = (e && e.message) ? e.message : String(e || "khong_tai_duoc_hinh_nen_zalo");
+        zaloError = typeof opts.formatError === "function" ? opts.formatError(rawErr) : rawErr;
+        if (dlg.isConnected && tab === "gallery") drawBody();
+      });
     }
     function drawBody() {
       var kids = [fileInput];
       if (tab === "gallery") {
-        kids.push(el("div", { class: "wp-presets" },
-          tile("cam", "Chọn ảnh của tôi", "", false, function () { fileInput.click(); }, el("b", { "aria-hidden": "true" }, "📷")),
-          tile("none", opts.inheritLabel || "Không có", "", !draft, function () { draft = null; paint(); drawBody(); }, el("b", { "aria-hidden": "true" }, "∅"), null),
-          art().map(function (a) { return tile("art", a.label, global.WallpaperArt.css(a.id), isOn("preset", a.id), function () { draft = { kind: "preset", id: a.id }; paint(); drawBody(); }); })));
         var teleItems = (opts.tele || []).filter(function (it) {
           var f = typeof it === "string" ? it : (it && it.file);
           return PACKRE.test(f || "");
         });
+        if (zaloList.length > 0) {
+          var headerKids = [el("span", {}, "Hình nền có sẵn Zalo (" + zaloList.length + ")")];
+          if (typeof opts.onRefreshZalo === "function") {
+            headerKids.push(el("button", { type: "button", class: "wp-zalo-refresh", disabled: zaloLoading ? "" : null, onclick: refreshZalo }, zaloLoading ? "Đang tải…" : "Làm mới"));
+          }
+          kids.push(el("div", { class: "wp-h wp-h-row" }, headerKids));
+          if (zaloError) {
+            kids.push(el("div", { class: "wp-zalo-err" },
+              el("span", {}, zaloError),
+              typeof opts.onRefreshZalo === "function" ? el("button", { type: "button", class: "wp-zalo-refresh", disabled: zaloLoading ? "" : null, onclick: refreshZalo }, "Thử lại") : null));
+          }
+          kids.push(el("div", { class: "wp-presets wp-zalo-grid" },
+            tile("cam", "Chọn ảnh của tôi", "", false, function () { fileInput.click(); }, el("b", { "aria-hidden": "true" }, "📷")),
+            tile("none", opts.inheritLabel || "Không có", "", !draft, function () { draft = null; pickedNone = true; paint(); drawBody(); }, el("b", { "aria-hidden": "true" }, "∅")),
+            zaloList.map(function (z) {
+              var zLabel = z.title || ("Chủ đề " + z.id);
+              var on = isOn("zalo", z.id);
+              return el("button", {
+                type: "button",
+                class: "wp-pr zalo" + (on ? " on" : ""),
+                "data-theme-id": z.id,
+                "aria-label": zLabel,
+                title: zLabel,
+                "aria-pressed": String(on),
+                onclick: function () { draft = z; pickedNone = false; paint(); drawBody(); }
+              }, el("img", {
+                class: "wp-zalo-img",
+                src: zaloUrlFn(z.thumb_url || z.background_url),
+                alt: "",
+                loading: "lazy",
+                decoding: "async",
+                referrerpolicy: "no-referrer"
+              }));
+            })));
+          kids.push(el("h4", { class: "wp-h" }, "Minh hoạ có sẵn"),
+            el("div", { class: "wp-presets" }, art().map(function (a) {
+              return tile("art", a.label, global.WallpaperArt.css(a.id), isOn("preset", a.id), function () { draft = { kind: "preset", id: a.id }; pickedNone = false; paint(); drawBody(); });
+            })));
+        } else {
+          if (zaloError) {
+            kids.push(el("div", { class: "wp-zalo-err" },
+              el("span", {}, zaloError),
+              typeof opts.onRefreshZalo === "function" ? el("button", { type: "button", class: "wp-zalo-refresh", disabled: zaloLoading ? "" : null, onclick: refreshZalo }, zaloLoading ? "Đang tải…" : "Thử lại") : null));
+          } else if (zaloLoading) {
+            kids.push(el("p", { class: "wp-msg" }, "Đang tải bộ hình nền có sẵn Zalo…"));
+          }
+          kids.push(el("div", { class: "wp-presets" },
+            tile("cam", "Chọn ảnh của tôi", "", false, function () { fileInput.click(); }, el("b", { "aria-hidden": "true" }, "📷")),
+            tile("none", opts.inheritLabel || "Không có", "", !draft, function () { draft = null; pickedNone = true; paint(); drawBody(); }, el("b", { "aria-hidden": "true" }, "∅")),
+            art().map(function (a) { return tile("art", a.label, global.WallpaperArt.css(a.id), isOn("preset", a.id), function () { draft = { kind: "preset", id: a.id }; pickedNone = false; paint(); drawBody(); }); })));
+        }
         if (teleItems.length) {
           kids.push(el("h4", { class: "wp-h" }, "Telegram"), el("div", { class: "wp-presets" }, teleItems.map(function (it) {
             var f = typeof it === "string" ? it : it.file;
@@ -161,27 +497,27 @@
             var label = name + " (Telegram)";
             var bgCss = "center/cover no-repeat url(" + JSON.stringify(teleUrlFn(f)) + ")";
             return tile("tele", label, bgCss, isOn("tile", f), function () {
-              draft = { kind: "tile", file: f }; paint(); drawBody();
+              draft = { kind: "tile", file: f }; pickedNone = false; paint(); drawBody();
             }, el("span", {}, name));
           })));
         }
         kids.push(el("h4", { class: "wp-h" }, "Màu và hoạ tiết"), el("div", { class: "wp-presets" }, PRESETS.map(function (p) {
-          return tile("pat", p.label, p.bg, isOn("preset", p.id), function () { draft = { kind: "preset", id: p.id }; paint(); drawBody(); });
+          return tile("pat", p.label, p.bg, isOn("preset", p.id), function () { draft = { kind: "preset", id: p.id }; pickedNone = false; paint(); drawBody(); });
         })));
       } else if (tab === "emoji") {
         var em = draft && draft.kind === "emoji" ? draft : { kind: "emoji", emoji: EMOJI[0], color: "#e8f0fe" };
-        var setEm = function () { draft = normalize(em); paint(); drawBody(); };
+        var setEm = function () { draft = normalize(em); pickedNone = false; paint(); drawBody(); };
         kids.push(el("h4", { class: "wp-h" }, "Biểu tượng lát nền"),
           el("div", { class: "wp-presets" }, EMOJI.map(function (x) { return el("button", { type: "button", class: "wp-pr emo" + (draft && draft.kind === "emoji" && draft.emoji === x ? " on" : ""), "aria-label": "Biểu tượng " + x, "aria-pressed": String(!!(draft && draft.kind === "emoji" && draft.emoji === x)), onclick: function () { em.emoji = x; setEm(); } }, el("b", { "aria-hidden": "true" }, x)); })),
           el("h4", { class: "wp-h" }, "Màu nền"),
           el("div", { class: "wp-swatches" }, COLORS.map(function (c) { return el("button", { type: "button", class: "wp-sw" + (em.color === c ? " on" : ""), style: "background:" + c, "aria-label": "Màu nền " + c, onclick: function () { em.color = c; setEm(); } }); })));
-        if (!draft || draft.kind !== "emoji") { draft = normalize(em); paint(); }
+        if (!draft || draft.kind !== "emoji") { draft = normalize(em); pickedNone = false; paint(); }
       } else if (tab === "pack") {
         var names = (opts.pack || []).filter(function (f) { return PACKRE.test(f); });
         kids.push(el("p", { class: "wp-msg" }, "Hoạ tiết nhỏ lặp lại đóng gói sẵn trong app Ralo (không phải bộ ảnh đầy khung tải về từ máy chủ mà điện thoại hiện khi đổi chủ đề)."));
-        if (!names.length) kids.push(el("p", { class: "wp-msg" }, "Chưa có ảnh nào. Nhập ảnh nền có sẵn của APK Ralo vào thư mục tài khoản bằng: python3 scripts/nhap_hinh_nen_apk.py <Ralo.apk> <thư mục tài khoản> (ảnh là tàisản của VNG nên không đi kèm app)."));
+        if (!names.length) kids.push(el("p", { class: "wp-msg" }, "Chưa có ảnh nào. Nhập ảnh nền có sẵn của APK Zalo vào thư mục tài khoản bằng: python3 scripts/nhap_hinh_nen_apk.py <Zalo.apk> <thư mục tài khoản> (ảnh là tàisản của VNG nên không đi kèm app)."));
         else kids.push(el("div", { class: "wp-presets" }, names.map(function (f) {
-          return tile("pack", f.replace(/\.[^.]+$/, ""), "url(" + JSON.stringify(packUrlFn(f)) + ") 0 0 / 60px repeat, #f3f4f6", isOn("tile") && draft.file === f, function () { draft = { kind: "tile", file: f }; paint(); drawBody(); });
+          return tile("pack", f.replace(/\.[^.]+$/, ""), "url(" + JSON.stringify(packUrlFn(f)) + ") 0 0 / 60px repeat, #f3f4f6", isOn("tile") && draft.file === f, function () { draft = { kind: "tile", file: f }; pickedNone = false; paint(); drawBody(); });
         })));
       } else if (tab === "color") {
         var input = el("input", { type: "color", "aria-label": "Chọn màu tuỳ ý", value: draft && draft.kind === "color" ? draft.color : "#e8f0fe", oninput: function (e) { pickColor(e.target.value); } });
@@ -189,11 +525,11 @@
           el("label", { class: "wp-row" }, el("span", {}, "Màu tuỳ ý"), input));
       } else if (tab === "gradient") {
         var g = draft && draft.kind === "gradient" ? draft : { kind: "gradient", from: "#a1c4fd", to: "#c2e9fb", angle: 160 };
-        var upd = function () { draft = normalize(g); paint(); };
+        var upd = function () { draft = normalize(g); pickedNone = false; paint(); };
         kids.push(el("label", { class: "wp-row" }, el("span", {}, "Từ màu"), el("input", { type: "color", value: g.from, "aria-label": "Màu đầu", oninput: function (e) { g.from = e.target.value; upd(); } })),
           el("label", { class: "wp-row" }, el("span", {}, "Đến màu"), el("input", { type: "color", value: g.to, "aria-label": "Màu cuối", oninput: function (e) { g.to = e.target.value; upd(); } })),
           el("label", { class: "wp-row" }, el("span", {}, "Góc"), el("input", { type: "range", min: "0", max: "360", step: "5", value: String(g.angle), "aria-label": "Góc chuyển màu", oninput: function (e) { g.angle = Number(e.target.value); upd(); } })));
-        if (!draft || draft.kind !== "gradient") { draft = normalize(g); paint(); }
+        if (!draft || draft.kind !== "gradient") { draft = normalize(g); pickedNone = false; paint(); }
       } else {
         var img = draft && draft.kind === "image" ? draft : null;
         var drop = el("div", { class: "wp-drop", tabindex: "0", role: "button", "aria-label": "Chọn hoặc kéo thả ảnh vào đây", onclick: function () { fileInput.click(); },
@@ -204,11 +540,11 @@
         kids.push(drop);
         var mine = (opts.mine || []).filter(function (f, i, a) { return FILE.test(f) && a.indexOf(f) === i; });
         if (mine.length) kids.push(el("h4", { class: "wp-h" }, "Ảnh đã dùng"), el("div", { class: "wp-presets" }, mine.map(function (f) {
-          return tile("mine", "Ảnh đã dùng", "center/cover no-repeat url(" + JSON.stringify(opts.imageUrl(f)) + ")", isOn("image") && draft.file === f, function () { draft = { kind: "image", file: f, dim: draft && draft.kind === "image" ? draft.dim : 20, blur: 0 }; paint(); drawBody(); });
+          return tile("mine", "Ảnh đã dùng", "center/cover no-repeat url(" + JSON.stringify(opts.imageUrl(f)) + ")", isOn("image") && draft.file === f, function () { draft = { kind: "image", file: f, dim: draft && draft.kind === "image" ? draft.dim : 20, blur: 0 }; pickedNone = false; paint(); drawBody(); });
         })));
         if (img) {
-          kids.push(el("label", { class: "wp-row" }, el("span", {}, "Làm tối ảnh"), el("input", { type: "range", min: "0", max: "80", step: "5", value: String(img.dim), "aria-label": "Độ tối", oninput: function (e) { draft = Object.assign({}, draft, { dim: Number(e.target.value) }); paint(); } })),
-            el("label", { class: "wp-row" }, el("span", {}, "Làm mờ ảnh"), el("input", { type: "range", min: "0", max: "20", step: "1", value: String(img.blur), "aria-label": "Độ mờ", oninput: function (e) { draft = Object.assign({}, draft, { blur: Number(e.target.value) }); paint(); } })));
+          kids.push(el("label", { class: "wp-row" }, el("span", {}, "Làm tối ảnh"), el("input", { type: "range", min: "0", max: "80", step: "5", value: String(img.dim), "aria-label": "Độ tối", oninput: function (e) { draft = Object.assign({}, draft, { dim: Number(e.target.value) }); pickedNone = false; paint(); } })),
+            el("label", { class: "wp-row" }, el("span", {}, "Làm mờ ảnh"), el("input", { type: "range", min: "0", max: "20", step: "1", value: String(img.blur), "aria-label": "Độ mờ", oninput: function (e) { draft = Object.assign({}, draft, { blur: Number(e.target.value) }); pickedNone = false; paint(); } })));
         }
       }
       body.replaceChildren.apply(body, kids);
@@ -218,28 +554,72 @@
       busy = true; say("Đang xử lý ảnh…");
       shrink(f).then(function (blob) { return opts.upload(blob); }).then(function (r) {
         if (!r || r.error || !r.file) throw new Error(r && r.error ? r.error : "Không tải được ảnh.");
-        draft = { kind: "image", file: r.file, dim: draft && draft.kind === "image" ? draft.dim : 20, blur: 0 }; tab = "image"; say("Đã tải ảnh lên."); paint(); drawTabs(); drawBody();
+        draft = { kind: "image", file: r.file, dim: draft && draft.kind === "image" ? draft.dim : 20, blur: 0 }; pickedNone = false; tab = "image"; say("Đã tải ảnh lên."); paint(); drawTabs(); drawBody();
       }).catch(function (e) { say(e.message || String(e), true); }).then(function () { busy = false; });
     }
     function close() { if (!dlg.isConnected) return; dlg.remove(); document.removeEventListener("keydown", onKey, true); if (opts.onClose) opts.onClose(); }
     function onKey(e) { if (e.key === "Escape") { e.stopPropagation(); close(); } }
     function commit(entry) {
-      if (busy) return; busy = true; say("Đang lưu…");
-      Promise.resolve(opts.save(entry, { both: opts.both ? both : false })).then(function (r) { if (r && r.error) throw new Error(r.error); close(); }).catch(function (e) { busy = false; say("Không lưu được: " + (e.message || e), true); });
+      if (busy) return;
+      busy = true;
+      say(opts.both && !bothDisabled && both ? "Đang đồng bộ hình nền lên Zalo…" : "Đang lưu…");
+      Promise.resolve(opts.save(entry, { both: (opts.both && !bothDisabled) ? both : false }))
+        .then(function (r) {
+          if (r && r.error) {
+            var errMsg = r.detail || (typeof opts.formatError === "function" ? opts.formatError(r.error) : r.error);
+            throw new Error(errMsg);
+          }
+          close();
+        })
+        .catch(function (e) {
+          busy = false;
+          say("Không lưu được: " + (e && e.message ? e.message : e), true);
+        });
     }
-    var bothRow = opts.both ? el("label", { class: "wp-both" }, el("input", { type: "checkbox", id: "wp-both", checked: both ? "" : null, onchange: function (e) { both = e.target.checked; } }), el("span", {}, opts.both.label || "Đổi hình nền cho cả hai bên")) : null;
+    function submitDraft() {
+      if (draft) return commit(draft);
+      if (pickedNone && hadInitial) return commit(null);
+      say("Hãy chọn một hình nền trước.", true);
+    }
+    var head = el("div", { class: "fwd-t wp-head" },
+      el("button", { type: "button", class: "wp-head-btn wp-head-close", id: "wp-head-close", "aria-label": "Đóng", title: "Đóng", onclick: close }, "✕"),
+      el("span", { class: "wp-head-title" }, opts.title || "Đổi hình nền"),
+      el("button", { type: "button", class: "wp-head-btn wp-head-done", id: "wp-head-done", onclick: submitDraft }, "✓ Xong"));
+    var bothRow = opts.both ? el("label", {
+      class: "wp-both",
+      onclick: (bothDisabled && bothReason) ? function () { say(bothReason, true); } : null
+    }, el("input", {
+      type: "checkbox",
+      id: "wp-both",
+      disabled: bothDisabled ? "" : null,
+      checked: both ? "" : null,
+      onchange: function (e) {
+        if (bothDisabled) { e.target.checked = false; if (bothReason) say(bothReason, true); return; }
+        both = e.target.checked;
+      }
+    }), el("span", {}, opts.both.label || "Đổi hình nền cho cả hai bên")) : null;
+    var bothNote = (opts.both && bothDisabled && bothReason) ? el("p", { class: "wp-both-note", id: "wp-both-note" }, bothReason) : null;
     var dlg = el("div", { class: "fwd-dlg", id: "wp-dlg", role: "dialog", "aria-modal": "true", "aria-label": opts.title || "Hình nền" },
-      el("div", { class: "fwd-box wp-box" }, el("div", { class: "fwd-t" }, opts.title || "Hình nền cuộc trò chuyện"), preview, tablist, body, bothRow, msg,
+      el("div", { class: "fwd-box wp-box" }, head, preview, tablist, body, bothRow, bothNote, msg,
         el("div", { class: "wp-actions" },
           el("button", { type: "button", class: "btn", id: "wp-clear", onclick: function () { commit(null); } }, opts.inheritLabel || "Bỏ hình nền"),
           el("button", { type: "button", class: "btn", id: "wp-cancel", onclick: close }, "Huỷ"),
-          el("button", { type: "button", class: "btn primary", id: "wp-save", onclick: function () { if (!draft) return say("Hãy chọn một hình nền trước.", true); commit(draft); } }, "Lưu"))));
+          el("button", { type: "button", class: "btn primary", id: "wp-save", onclick: submitDraft }, "Lưu"))));
     dlg.__close = close;
     document.body.append(dlg); document.addEventListener("keydown", onKey, true);
     drawTabs(); drawBody(); paint();
     var first = dlg.querySelector(".wp-tab.on"); if (first) first.focus();
-    return { close: close, draft: function () { return draft; } };
+    return {
+      close: close,
+      draft: function () { return draft; },
+      setZaloThemes: function (items, err) {
+        zaloList = parseZaloItems(items);
+        zaloError = err || "";
+        zaloLoading = false;
+        if (dlg.isConnected && tab === "gallery") drawBody();
+      }
+    };
   }
 
-  global.Wallpaper = { setPackUrl: function (fn) { if (typeof fn === "function") packUrlFn = fn; }, setTeleUrl: function (fn) { if (typeof fn === "function") teleUrlFn = fn; }, EMOJI: EMOJI, emojiOk: emojiOk, presetIds: presetIds, PRESETS: PRESETS, COLORS: COLORS, normalize: normalize, resolve: resolve, style: style, mount: mount, show: show, shrink: shrink, openPicker: openPicker };
+  global.Wallpaper = { setPackUrl: function (fn) { if (typeof fn === "function") packUrlFn = fn; }, setTeleUrl: function (fn) { if (typeof fn === "function") teleUrlFn = fn; }, setZaloUrl: function (fn) { if (typeof fn === "function") zaloUrlFn = fn; }, EMOJI: EMOJI, emojiOk: emojiOk, presetIds: presetIds, PRESETS: PRESETS, COLORS: COLORS, normalize: normalize, resolve: resolve, style: style, mount: mount, show: show, shrink: shrink, renderEntryToBlob: renderEntryToBlob, openPicker: openPicker };
 })(typeof window !== "undefined" ? window : globalThis);

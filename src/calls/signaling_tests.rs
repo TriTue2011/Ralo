@@ -2153,7 +2153,7 @@ async fn fresh_service_immediate_incoming_answers_without_unready_bg_tasks_and_t
 }
 
 #[tokio::test]
-async fn web_session_incoming_call_sends_zero_voicecall_and_emits_sse_and_webhook_notice() {
+async fn web_session_incoming_call_signals_like_pc_and_traces_identity() {
     let root = Fixture::new();
     let wire = Wire {
         requests: Arc::new(Mutex::new(Vec::new())),
@@ -2198,108 +2198,43 @@ async fn web_session_incoming_call_sends_zero_voicecall_and_emits_sse_and_webhoo
         &json!({"call_webhook_url": format!("http://{}/hook", server.addr)}),
     );
     let media = Arc::new(FakeMedia::default());
-    let service = CallService::new(
+    let mut service = CallService::new(
         chat,
         hooks,
         Arc::new(EventHub::default()),
         Some(media.clone()),
         &root.0,
     );
+    Arc::get_mut(&mut service).unwrap().min_ring = Duration::ZERO;
+    Arc::get_mut(&mut service).unwrap().connect_wait = Duration::from_millis(100);
     let sse = service.events.subscribe(None).unwrap();
 
-    let incoming = event("request", 951);
-    service.handle_batch(&incoming);
-    service.handle_batch(&incoming);
-    let group_batch = json!({
-        "controls": [{
-            "content": {
-                "act_type": "voip",
-                "data": {"act": "group_request", "callId": 952, "hostCall": "fake-host", "groupId": "fake-group"}
-            }
-        }]
-    });
-    service.handle_batch(&group_batch);
-    service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip","data":"{\"act\":\"cancel_call\",\"callId\":951}"}}]}));
-    service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip","data":"{\"act\":\"answer\",\"callId\":951}"}}]}));
+    service.handle_batch(&event("request", 951));
     flush().await;
-
-    assert!(wire.requests.lock().unwrap().is_empty());
-    assert!(media.starts.lock().unwrap().is_empty());
-    assert!(service.store.active().is_none());
-
-    let entry = service.store.find(951).unwrap();
-    assert_eq!(entry.status, "ended");
-    assert_eq!(entry.detail, WEB_INCOMING_DETAIL);
-    assert_eq!(entry.diag["web_only"], true);
-
-    let group_entry = service.store.find(952).unwrap();
-    assert_eq!(group_entry.status, "ended");
-    assert_eq!(group_entry.detail, WEB_INCOMING_DETAIL);
-    assert_eq!(group_entry.diag["web_only"], true);
-
-    let sse_ev = tokio::time::timeout(Duration::from_secs(2), sse.next()).await.unwrap();
-    assert_eq!(sse_ev["type"], "call");
-    assert_eq!(sse_ev["call_id"], "951");
-    assert_eq!(sse_ev["web_only"], true);
-    assert_eq!(sse_ev["notice"], WEB_INCOMING_NOTICE);
-
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while wire.hooks.lock().unwrap().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(service.store.find(951).unwrap().status, "incoming");
+    assert_eq!(service.store.active().unwrap().call_id, "951");
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), sse.next()).await.unwrap()["type"], "call");
+    service.answer(Some(951)).await.unwrap();
+    service.end(Some(951)).await.unwrap();
+    flush().await;
     {
-        let hooks_guard = wire.hooks.lock().unwrap();
-        let hook_951 = hooks_guard.iter().find(|h| h["call_id"] == "951").unwrap();
-        assert_eq!(hook_951["event"], "call");
-        assert_eq!(hook_951["type"], "call.incoming");
-        assert_eq!(hook_951["call_id"], "951");
-        assert_eq!(hook_951["detail"], WEB_INCOMING_DETAIL);
-        assert_eq!(hook_951["web_only"], true);
-        assert_eq!(hook_951["notice"], WEB_INCOMING_NOTICE);
-        let serialized = hook_951.to_string();
-        for secret in ["fake-cookie", "127.0.0.1:4400"] {
-            assert!(!serialized.contains(secret), "secret `{secret}` leaked in hook: {serialized}");
+        let signals = wire.requests.lock().unwrap();
+        for path in ["requestcall", "ringring", "answer", "endcall", "logendcall"] {
+            assert!(signals.iter().any(|(p,_)| p.ends_with(&format!("/{path}"))), "missing {path}: {signals:?}");
         }
     }
-
-    assert!(matches!(
-        service.ensure_pc_session(),
-        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
-    ));
-    assert!(matches!(
-        service.request(&json!({"callee_id": "fake-peer"})).await,
-        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
-    ));
-    assert!(matches!(
-        service.answer(Some(951)).await,
-        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
-    ));
-    assert!(matches!(
-        service.reject(Some(951)).await,
-        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
-    ));
-    assert!(matches!(
-        service.end(Some(951)).await,
-        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
-    ));
-    assert!(matches!(
-        service.upgrade_video(951).await,
-        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
-    ));
-    assert!(matches!(
-        service.control_media(951, "start", "mic", json!({})).await,
-        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
-    ));
-    assert!(matches!(
-        service.send_audio(951, b"x"),
-        Err(CallServiceError::Conflict(chat::WEB_CALL_UNSUPPORTED_ERROR))
-    ));
-    assert!(service.mark_answered_api(Some(951)).is_none());
+    let trace = std::fs::read_to_string(root.0.join("calltrace/951.log")).unwrap();
+    assert!(trace.contains("web_call_identity=pc"), "{trace}");
+    service.signaling.pc_chat().unwrap().trace_web_call_kick();
+    let general = std::fs::read_to_string(root.0.join("calltrace/_chung.log")).unwrap();
+    assert!(general.contains("web_call_kick_suspect=true"));
+    assert!(general.contains("kick_at="));
+    service.handle_batch(&event("request", 953));
     flush().await;
-    assert!(wire.requests.lock().unwrap().is_empty());
+    service.reject(Some(953)).await.unwrap();
+    assert_eq!(service.store.find(953).unwrap().status, "ended");
+    service.handle_batch(&json!({"controls":[{"content":{"act_type":"voip","data":{"act":"group_request","callId":952,"hostCall":"fake-host","groupId":"fake-group"}}}]}));
+    assert_eq!(service.store.find(952).unwrap().status, "incoming");
     service.shutdown();
 }
 
@@ -2423,11 +2358,31 @@ async fn video_receive_event_records_loss_recovery_and_decode_fps() {
     media.emit(id, MediaEvent::VideoReceive {
         packets: 100, assembled: 20, frames: 18, keys: 2, dropped: 3, damaged: 1,
         bad: 1, lost: 4, reordered: 5, late: 6, pli: 2,
+        nack_tx: 0, nack_rx: 0, rtx_hit: 0,
         decoded: 16, decode_fps_milli: 15500, decode_errors: 1,
     });
     flush().await;
     let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
     assert!(log.contains("stage=video_receive video_rx=100 video_assembled_rx=20 video_frames_rx=18 video_keyframes_rx=2 video_dropped_rx=3 video_damaged_rx=1 video_bad_rx=1 video_seq_lost=4 video_reordered_rx=5 video_late_rx=6 video_pli_tx=2 video_nack_tx=0 nack_supported=unknown video_decoded=16 decode_fps_milli=15500 decode_errors=1"), "{log}");
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn video_receive_event_reports_real_nack_and_rtx_hit_counts() {
+    let (service, media, _wire, root, _server) = setup(0, 0, false, true).await;
+    let id = 975;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+    media.emit(id, MediaEvent::VideoReceive {
+        packets: 120, assembled: 25, frames: 24, keys: 3, dropped: 1, damaged: 0,
+        bad: 0, lost: 2, reordered: 1, late: 1, pli: 1,
+        nack_tx: 4, nack_rx: 2, rtx_hit: 3,
+        decoded: 23, decode_fps_milli: 24000, decode_errors: 0,
+    });
+    flush().await;
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(log.contains("video_nack_tx=4 nack_supported=yes"), "{log}");
+    assert!(log.contains("video_nack_rx=2 video_rtx_hit=3"), "{log}");
     service.shutdown();
 }
 

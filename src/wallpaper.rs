@@ -131,6 +131,18 @@ pub fn key_ok(key: &str) -> bool {
 /// Biểu tượng của nền emoji: 1–8 ký tự KHÔNG phải ASCII (emoji, kể cả chuỗi ghép ZWJ). Khớp `emojiOk` ở static/zalo/wallpaper.js.
 pub fn emoji_ok(s: &str) -> bool { let n = s.chars().count(); s.len() <= 32 && (1..=8).contains(&n) && s.chars().all(|c| !c.is_ascii()) }
 
+/// Mã chủ đề Zalo hợp lệ: khác `"0"`, 1–64 ký tự chữ/số/`_`/`-`.
+pub fn zalo_theme_id_ok(id: &str) -> bool {
+    !id.is_empty() && id != "0" && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn zalo_url_ok(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 1024
+        && !u.bytes().any(|b| b.is_ascii_control() || b == b'"' || b == b'\'' || b == b' ')
+        && crate::theme_sync::url_ok(u)
+}
+
 pub fn entry_checked(v: &Value) -> Result<Value, &'static str> {
     let kind = v["kind"].as_str().ok_or("hinh_nen_thieu_kind")?;
     match kind {
@@ -156,6 +168,55 @@ pub fn entry_checked(v: &Value) -> Result<Value, &'static str> {
             Ok(json!({"kind":"image","file":file,
                 "dim":if v["dim"].is_null(){0}else{in_range(&v["dim"],0,80).ok_or("do_toi_khong_hop_le")?},
                 "blur":if v["blur"].is_null(){0}else{in_range(&v["blur"],0,20).ok_or("do_mo_khong_hop_le")?}}))
+        }
+        "zalo" => {
+            let id = v["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| zalo_theme_id_ok(s))
+                .ok_or("ma_chu_de_khong_hop_le")?;
+            let bg_url = v
+                .get("background_url")
+                .or_else(|| v.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| zalo_url_ok(u))
+                .ok_or("dia_chi_anh_chu_de_khong_duoc_phep")?;
+            let thumb_url = match v
+                .get("thumb_url")
+                .or_else(|| v.get("thumb"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(u) if zalo_url_ok(u) => u,
+                Some(_) => return Err("dia_chi_anh_chu_de_khong_duoc_phep"),
+                None => bg_url,
+            };
+            let title: String = v
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(128)
+                .collect();
+            let action_bar_color = if v.get("action_bar_color").is_none_or(Value::is_null) {
+                0x4000_0000_u32 as i32
+            } else {
+                v["action_bar_color"]
+                    .as_i64()
+                    .and_then(|x| i32::try_from(x).ok())
+                    .ok_or("mau_thanh_tieu_de_khong_hop_le")?
+            };
+            Ok(json!({
+                "kind": "zalo",
+                "id": id,
+                "title": title,
+                "background_url": bg_url,
+                "thumb_url": thumb_url,
+                "action_bar_color": action_bar_color
+            }))
         }
         _ => Err("hinh_nen_kind_la"),
     }
@@ -197,6 +258,7 @@ pub fn set(dir: &Path, root: &Path, key: &str, entry: Option<&Value>) -> Result<
             if e["kind"] == "tile" && !pack_path(dir, root, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file())
                 && !tele_path(dir, root, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file()) { return Err("anh_goi_chua_duoc_nhap"); }
             if e["kind"] == "tele" && !tele_path(dir, root, e["file"].as_str().unwrap()).is_some_and(|p| p.is_file()) { return Err("anh_tele_chua_duoc_xuat"); }
+            // kind == "zalo": không cần tệp trên đĩa (URL đã được kiểm tra ở entry_checked).
             if key == "default" { settings["default"] = e; }
             else {
                 if settings["chats"].as_object().is_some_and(|c| c.len() >= MAX_CHATS && !c.contains_key(key)) { return Err("qua_nhieu_hoi_thoai_co_hinh_nen"); }
@@ -459,5 +521,149 @@ mod tests {
         let own = account.join(TELE); fs::create_dir_all(&own).unwrap();
         fs::write(own.join("tg_8.jpg"), [1u8; 100]).unwrap();
         assert_eq!(tele_path(&account, &root.0, "tg_8.jpg"), Some(own.join("tg_8.jpg")));
+    }
+
+    #[test]
+    fn zalo_theme_entries_are_validated_and_persisted_without_disk_file() {
+        let root = Fixture::new();
+        let dir = root.0.as_path();
+
+        let valid_legacy = json!({
+            "kind": "zalo",
+            "id": " theme_123-abc ",
+            "url": " https://res-zalo.zadn.vn/theme/bg.jpg ",
+            "title": "  Hoa đào  ",
+            "action_bar_color": 0x4000_0000_i64
+        });
+        let expected_legacy = json!({
+            "kind": "zalo",
+            "id": "theme_123-abc",
+            "title": "Hoa đào",
+            "background_url": "https://res-zalo.zadn.vn/theme/bg.jpg",
+            "thumb_url": "https://res-zalo.zadn.vn/theme/bg.jpg",
+            "action_bar_color": 0x4000_0000_i64
+        });
+        assert_eq!(entry_checked(&valid_legacy).unwrap(), expected_legacy);
+
+        let minimal_legacy = json!({
+            "kind": "zalo",
+            "id": "t_1",
+            "url": "https://zinst-stc.zadn.vn/bg.png",
+            "thumb": " https://zinst-stc.zadn.vn/thumb.png ",
+            "title": "   ",
+            "action_bar_color": null
+        });
+        assert_eq!(
+            entry_checked(&minimal_legacy).unwrap(),
+            json!({
+                "kind": "zalo",
+                "id": "t_1",
+                "title": "",
+                "background_url": "https://zinst-stc.zadn.vn/bg.png",
+                "thumb_url": "https://zinst-stc.zadn.vn/thumb.png",
+                "action_bar_color": 0x4000_0000_i64
+            })
+        );
+
+        let saved = set(dir, dir, "user|42", Some(&valid_legacy)).unwrap();
+        assert_eq!(saved["chats"]["user|42"], expected_legacy);
+        assert_eq!(load(dir)["chats"]["user|42"], expected_legacy);
+
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "0", "url": "https://res-zalo.zadn.vn/a.jpg"})),
+            Err("ma_chu_de_khong_hop_le")
+        );
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "../x", "url": "https://res-zalo.zadn.vn/a.jpg"})),
+            Err("ma_chu_de_khong_hop_le")
+        );
+        for bad_url in [
+            "https://evil.example/bg.jpg",
+            "http://res-zalo.zadn.vn/bg.jpg",
+            "https://res-zalo.zadn.vn/a b.jpg",
+            "https://res-zalo.zadn.vn/a\"b.jpg",
+            "https://res-zalo.zadn.vn/a'b.jpg",
+            "https://res-zalo.zadn.vn/a\nb.jpg",
+        ] {
+            assert_eq!(
+                entry_checked(&json!({"kind": "zalo", "id": "t1", "url": bad_url})),
+                Err("dia_chi_anh_chu_de_khong_duoc_phep"),
+                "{bad_url}"
+            );
+        }
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "t1", "url": "https://res-zalo.zadn.vn/bg.jpg", "action_bar_color": "red"})),
+            Err("mau_thanh_tieu_de_khong_hop_le")
+        );
+    }
+
+    #[test]
+    fn zalo_entries_are_validated_normalized_persisted_and_prune_orphan_images() {
+        let long_title = "a".repeat(150);
+        let normalized = entry_checked(&json!({
+            "kind": "zalo",
+            "id": " 622 ",
+            "title": format!("  {long_title}  "),
+            "background_url": " https://res.zalocdn.com/bg_622.jpg ",
+            "extra": "ignored"
+        }))
+        .unwrap();
+        assert_eq!(
+            normalized,
+            json!({
+                "kind": "zalo",
+                "id": "622",
+                "title": "a".repeat(128),
+                "background_url": "https://res.zalocdn.com/bg_622.jpg",
+                "thumb_url": "https://res.zalocdn.com/bg_622.jpg",
+                "action_bar_color": 0x4000_0000_i64,
+            })
+        );
+
+        let with_thumb_and_color = entry_checked(&json!({
+            "kind": "zalo",
+            "id": "theme_1-A",
+            "title": "Tết",
+            "background_url": "https://res-zalo.zadn.vn/bg.jpg",
+            "thumb_url": "https://res-zalo.zadn.vn/thumb.jpg",
+            "action_bar_color": -16_750_337_i64,
+        }))
+        .unwrap();
+        assert_eq!(with_thumb_and_color["thumb_url"], "https://res-zalo.zadn.vn/thumb.jpg");
+        assert_eq!(with_thumb_and_color["action_bar_color"], -16_750_337_i64);
+
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "0", "background_url": "https://res.zalocdn.com/a.jpg"})),
+            Err("ma_chu_de_khong_hop_le")
+        );
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "bad id", "background_url": "https://res.zalocdn.com/a.jpg"})),
+            Err("ma_chu_de_khong_hop_le")
+        );
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "622", "background_url": "http://res.zalocdn.com/a.jpg"})),
+            Err("dia_chi_anh_chu_de_khong_duoc_phep")
+        );
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "622", "background_url": "https://evil.com/a.jpg"})),
+            Err("dia_chi_anh_chu_de_khong_duoc_phep")
+        );
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "622", "background_url": "https://res.zalocdn.com/a.jpg", "thumb_url": "https://evil.com/t.jpg"})),
+            Err("dia_chi_anh_chu_de_khong_duoc_phep")
+        );
+        assert_eq!(
+            entry_checked(&json!({"kind": "zalo", "id": "622", "background_url": "https://res.zalocdn.com/a.jpg", "action_bar_color": i64::from(i32::MAX) + 1})),
+            Err("mau_thanh_tieu_de_khong_hop_le")
+        );
+
+        let root = Fixture::new();
+        let dir = root.0.as_path();
+        let img = save_image(dir, &jpeg(320, 240)).unwrap();
+        set(dir, dir, "group|99", Some(&json!({"kind": "image", "file": img}))).unwrap();
+        assert!(image_path(dir, &img).unwrap().is_file());
+        set(dir, dir, "group|99", Some(&with_thumb_and_color)).unwrap();
+        assert!(!image_path(dir, &img).unwrap().exists(), "đổi từ image sang zalo phải dọn ảnh cũ");
+        assert_eq!(load(dir)["chats"]["group|99"], with_thumb_and_color);
     }
 }

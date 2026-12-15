@@ -446,6 +446,11 @@ test("4. Video MAU.view_404: preload=metadata + poster=?thumb=1; không thumb kh
     const vid = dom.querySelector("video");
     assert.ok(vid, `tin ${row.msg_id} phải vẽ <video>`);
     assert.equal(vid.getAttribute("preload"), "metadata");
+    // Như app Zalo (13/12): chưa phát thì ảnh bìa + nút ▶, chưa hiện thanh điều khiển; bấm ▶ thì phát và hiện điều khiển.
+    assert.notEqual(vid.controls, true);
+    const vplay = dom.querySelector(".vid-play");
+    assert.ok(vplay, "phải có nút ▶ phát video");
+    vplay.dispatchEvent({ type: "click" });
     assert.equal(vid.controls, true);
     assert.match(vid.getAttribute("src"), new RegExp(`/api/file/view\\?.*msg_id=${row.msg_id}.*account=9100000000000002936`));
     assert.match(vid.getAttribute("poster"), new RegExp(`/api/file/view\\?.*msg_id=${row.msg_id}.*thumb=1.*account=9100000000000002936`));

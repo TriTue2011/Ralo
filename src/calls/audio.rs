@@ -126,6 +126,80 @@ pub fn output_frame(rx:&mut tokio::sync::broadcast::Receiver<Vec<u8>>)->Option<V
         Err(TryRecvError::Lagged(_))=>continue,
     }}Some(vec![0;FRAME_BYTES])
 }
+/// Playout buffer with bounded jitter backlog and smooth packet-loss concealment / crossfade.
+pub struct AudioPlayout {
+    last_pcm: Vec<i16>,
+    has_voice: bool,
+    conceal_streak: u8,
+    max_backlog: usize,
+}
+impl Default for AudioPlayout {
+    fn default() -> Self { Self::new() }
+}
+impl AudioPlayout {
+    pub fn new() -> Self {
+        Self { last_pcm: vec![0; SAMPLES], has_voice: false, conceal_streak: 0, max_backlog: 10 }
+    }
+    pub fn next_frame(&mut self, rx: &mut tokio::sync::broadcast::Receiver<Vec<u8>>) -> Option<Vec<u8>> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        for _ in 0..16 {
+            if rx.len() <= self.max_backlog { break; }
+            let _ = rx.try_recv();
+        }
+        for _ in 0..5 {
+            match rx.try_recv() {
+                Ok(mut frame) => {
+                    if self.conceal_streak > 0 && frame.len() == FRAME_BYTES && self.last_pcm.len() == SAMPLES {
+                        let fade = 80usize.min(SAMPLES);
+                        let tail_att = 0.5_f64.powi(i32::from(self.conceal_streak));
+                        let reverse = self.conceal_streak % 2 == 0;
+                        for i in 0..fade {
+                            let off = i * 2;
+                            let s = i16::from_le_bytes([frame[off], frame[off + 1]]);
+                            let prev_idx = if reverse { SAMPLES - 1 - i } else { i };
+                            let prev = f64::from(self.last_pcm[prev_idx]) * tail_att;
+                            let alpha = (i + 1) as f64 / fade as f64;
+                            let blended = (prev * (1.0 - alpha) + f64::from(s) * alpha)
+                                .round_ties_even()
+                                .clamp(-32768.0, 32767.0) as i16;
+                            frame[off..off + 2].copy_from_slice(&blended.to_le_bytes());
+                        }
+                    }
+                    if frame.len() == FRAME_BYTES {
+                        for (dst, pair) in self.last_pcm.iter_mut().zip(frame.chunks_exact(2)) {
+                            *dst = i16::from_le_bytes([pair[0], pair[1]]);
+                        }
+                    }
+                    self.has_voice = self.last_pcm.iter().any(|&s| s.unsigned_abs() > 16);
+                    self.conceal_streak = 0;
+                    return Some(frame);
+                }
+                Err(TryRecvError::Closed) => return None,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Lagged(_)) => continue,
+            }
+        }
+        if self.has_voice && self.conceal_streak < 5 && self.last_pcm.len() == SAMPLES {
+            let att0 = 0.5_f64.powi(i32::from(self.conceal_streak));
+            let att1 = att0 * 0.5;
+            let reverse = self.conceal_streak % 2 == 0;
+            let mut bytes = Vec::with_capacity(FRAME_BYTES);
+            for i in 0..SAMPLES {
+                let att = att0 + (att1 - att0) * (i as f64 / SAMPLES as f64);
+                let idx = if reverse { SAMPLES - 1 - i } else { i };
+                let sample = (f64::from(self.last_pcm[idx]) * att)
+                    .round_ties_even()
+                    .clamp(-32768.0, 32767.0) as i16;
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            self.conceal_streak += 1;
+            return Some(bytes);
+        }
+        self.has_voice = false;
+        self.last_pcm.fill(0);
+        Some(vec![0; FRAME_BYTES])
+    }
+}
 pub fn is_duplex(url:&str)->bool { url.contains("/api/r1_speaker/duplex/") }
 
 pub async fn speaker(url:String,allow_loopback:bool,rx:tokio::sync::broadcast::Receiver<Vec<u8>>,prepare:impl FnMut(&mut [u8])+Send+'static)->Result<(),()> {
@@ -137,13 +211,14 @@ pub async fn speaker(url:String,allow_loopback:bool,rx:tokio::sync::broadcast::R
     let (finished, completion)=tokio::sync::oneshot::channel::<()>();
     let mut tick=tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let stream=futures_util::stream::unfold((rx,tick,finished,cancel,prepare),move |(mut rx,mut tick,finished,mut cancel,mut prepare)|async move {
+    let playout=AudioPlayout::new();
+    let stream=futures_util::stream::unfold((rx,tick,finished,cancel,prepare,playout),move |(mut rx,mut tick,finished,mut cancel,mut prepare,mut playout)|async move {
         tick.tick().await;
         if !matches!(cancel.try_recv(),Err(tokio::sync::oneshot::error::TryRecvError::Empty)){return None;}
-        let mut frame=output_frame(&mut rx)?;
+        let mut frame=playout.next_frame(&mut rx)?;
         prepare(&mut frame);
         if !duplex {frame=frame.chunks_exact(4).map(|p|{let a=i32::from(i16::from_le_bytes([p[0],p[1]]));let b=i32::from(i16::from_le_bytes([p[2],p[3]]));alaw(((a+b)/2) as i16)}).collect();}
-        Some((Ok::<_,std::io::Error>(frame),(rx,tick,finished,cancel,prepare)))
+        Some((Ok::<_,std::io::Error>(frame),(rx,tick,finished,cancel,prepare,playout)))
     });
     let response=source::http_post(url,allow_loopback,"application/octet-stream",reqwest::Body::wrap_stream(stream)).await?;
     let _=completion.await;drop(response);drop(lifetime);Ok(())
@@ -264,6 +339,59 @@ mod tests {
         for n in 1..=20 {tx.send(vec![n;FRAME_BYTES]).unwrap();}
         for n in 16..=20 {assert_eq!(output_frame(&mut out),Some(vec![n;FRAME_BYTES]));}
         drop(tx);assert!(output_frame(&mut out).is_none());
+    }
+    #[test]
+    fn audio_playout_conceals_empty_buffer_without_hard_zero_cliff_and_fades_smoothly() {
+        let pcm_frame = |phase_offset: usize, amp: f64| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(FRAME_BYTES);
+            for i in 0..SAMPLES {
+                let sample = (((phase_offset + i) as f64) * 440.0 * std::f64::consts::TAU / 16000.0).sin() * amp;
+                bytes.extend_from_slice(&(sample as i16).to_le_bytes());
+            }
+            bytes
+        };
+        let peak_amp = |bytes: &[u8]| -> u16 {
+            bytes
+                .chunks_exact(2)
+                .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let mut playout = AudioPlayout::new();
+
+        let first = pcm_frame(0, 20000.0);
+        let first_peak = peak_amp(&first);
+        tx.send(first.clone()).unwrap();
+        assert_eq!(playout.next_frame(&mut rx), Some(first));
+
+        let concealed1 = playout.next_frame(&mut rx).unwrap();
+        assert_eq!(concealed1.len(), FRAME_BYTES);
+        assert!(concealed1.iter().any(|&b| b != 0));
+        let mut prev_peak = peak_amp(&concealed1);
+        assert!(prev_peak < first_peak, "expected {prev_peak} < {first_peak}");
+
+        for step in 2..=5 {
+            let concealed = playout.next_frame(&mut rx).unwrap();
+            assert_eq!(concealed.len(), FRAME_BYTES);
+            let peak = peak_amp(&concealed);
+            assert!(peak > 0, "step {step} should still be non-zero");
+            assert!(peak < prev_peak, "step {step}: expected {peak} < {prev_peak}");
+            prev_peak = peak;
+        }
+
+        assert_eq!(playout.next_frame(&mut rx), Some(vec![0; FRAME_BYTES]));
+
+        let next = pcm_frame(SAMPLES, 20000.0);
+        tx.send(next.clone()).unwrap();
+        let resumed = playout.next_frame(&mut rx).unwrap();
+        assert_eq!(resumed.len(), FRAME_BYTES);
+        assert_ne!(resumed[..160], next[..160]);
+        assert_eq!(resumed[160..], next[160..]);
+
+        drop(tx);
+        assert!(playout.next_frame(&mut rx).is_none());
     }
     #[test]
     fn gains_clip_and_round_like_python_and_arguments_are_pipe_only(){

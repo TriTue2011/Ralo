@@ -1,4 +1,4 @@
-//! Native iOS 261002 timeline photo upload (`upload-config` + raw POST < 2 MiB + 2 MiB chunked multipart).
+//! Native iOS 261002 timeline (photo/video) & chat media upload (`upload-config` + raw POST < 2 MiB + 2 MiB chunked multipart).
 
 use std::collections::BTreeMap;
 
@@ -13,10 +13,12 @@ use crate::mobile::{
         encrypt_zcid_params, gunzip_or_inflate, make_signature, md5_hex, param_key_from_zcid,
     },
     login::MobileError,
+    service_map,
     session::{MobileSession, SessionBoxToken},
 };
 
 pub const MAX_TIMELINE_PHOTO_BYTES: usize = 15 * 1024 * 1024;
+pub const MAX_TIMELINE_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 pub const RAW_UPLOAD_THRESHOLD_BYTES: usize = 2 * 1024 * 1024 - 1; // 2_097_151
 pub const DEFAULT_UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024; // 2_097_152
 const FORM_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_');
@@ -265,6 +267,38 @@ fn extract_uploaded_photo_id(env: &Value) -> Option<i64> {
     None
 }
 
+/// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/c3a.java:63-64, prr.java:117-121
+pub fn extract_uploaded_video_id(env: &Value) -> Option<String> {
+    let data = env.get("data").unwrap_or(env);
+    let nested = data.get("data");
+    for source in [Some(data), nested, Some(env)].into_iter().flatten() {
+        for key in ["media_id", "videoId", "video_id", "sFileId"] {
+            if let Some(val) = source.get(key) {
+                match val {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if !t.is_empty() && t != "0" {
+                            return Some(t.to_owned());
+                        }
+                    }
+                    Value::Number(n) => {
+                        if let Some(id) = n
+                            .as_i64()
+                            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+                        {
+                            if id > 0 {
+                                return Some(id.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_chunk_size(pre_upload: &Value) -> usize {
     let sources = [Some(pre_upload), pre_upload.get("data")];
     for src in sources.into_iter().flatten() {
@@ -278,127 +312,413 @@ fn resolve_chunk_size(pre_upload: &Value) -> usize {
     DEFAULT_UPLOAD_CHUNK_BYTES
 }
 
-pub async fn upload_timeline_photo(
-    client: &reqwest::Client,
-    session: &MobileSession,
-    photo_bytes: &[u8],
-    width: u32,
-    height: u32,
-    upload_config_override: Option<&str>,
-) -> Result<i64, MobileError> {
-    if photo_bytes.is_empty() {
-        return Err(MobileError::InvalidArgument("Ảnh tải lên đang trống".into()));
+/// Loại tệp media khi tải lên cuộc trò chuyện Mobile (`tham-khao/zolakit/Sources/ZolaKit/ZolaClient.swift:3015-3025`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatUploadKind {
+    Photo,
+    File,
+    Voice,
+    Video,
+}
+
+/// Kết quả tải tệp media chat lên máy chủ Zalo
+/// (`tham-khao/zolakit/Sources/ZolaKit/ZolaZCA.swift:1594-1686`,
+/// `tham-khao/zolakit/Sources/ZolaKit/ZolaNativeMediaUpload.swift:5-112`).
+#[derive(Debug, Clone)]
+pub struct UploadedChatMedia {
+    pub url: String,
+    pub thumb_url: String,
+    pub m4a_url: String,
+    pub raw: Value,
+}
+
+fn has_path_extension(segment: &str) -> bool {
+    segment
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+}
+
+/// Bổ sung `/{file_name}` cho URL voice trên CDN `*.dlmd.me` hoặc `voice-*.zadn.vn`
+/// khi đoạn đường dẫn cuối chưa có phần mở rộng
+/// (`tham-khao/zolakit/Sources/ZolaKit/ZolaClient.swift:2766-2799`).
+pub fn normalize_voice_url(url: &str, file_name: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    if photo_bytes.len() > MAX_TIMELINE_PHOTO_BYTES {
-        return Err(MobileError::InvalidArgument(
-            "Ảnh vượt quá giới hạn 15 MiB".into(),
-        ));
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let is_voice_cdn = host == "dlmd.me"
+        || host.ends_with(".dlmd.me")
+        || (host.starts_with("voice-") && (host == "zadn.vn" || host.ends_with(".zadn.vn")));
+    if !is_voice_cdn {
+        return trimmed.to_owned();
     }
-    match crate::zalo::image_size::format(photo_bytes) {
-        Some("jpg" | "png" | "webp") => {}
-        _ => {
-            return Err(MobileError::InvalidArgument(
-                "Định dạng ảnh không hợp lệ (chỉ hỗ trợ JPG, PNG, WebP)".into(),
-            ));
+    let current_path = parsed.path().to_owned();
+    let base_path = current_path.trim_end_matches('/');
+    let last_segment = base_path.rsplit('/').next().unwrap_or("");
+    if has_path_extension(last_segment) {
+        return trimmed.to_owned();
+    }
+    let raw_leaf = file_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    let sanitized_leaf: String = raw_leaf
+        .chars()
+        .filter(|&c| c != '/' && c != '?' && c != '#')
+        .collect();
+    let final_leaf = if sanitized_leaf.is_empty() {
+        "voice.aac".to_owned()
+    } else if !has_path_extension(&sanitized_leaf) {
+        format!("{sanitized_leaf}.aac")
+    } else {
+        sanitized_leaf
+    };
+    let new_path = format!("{base_path}/{final_leaf}");
+    parsed.set_path(&new_path);
+    parsed.to_string()
+}
+
+fn is_video_asset_url(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".3gp"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
+fn pick_upload_url_where<F>(
+    env: &Value,
+    keys: &[&str],
+    allow_local_http: bool,
+    pred: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let data = env.get("data").unwrap_or(env);
+    let nested = data.get("data");
+    for key in keys {
+        for source in [Some(data), nested, Some(env)].into_iter().flatten() {
+            if let Some(raw) = source.get(*key).and_then(Value::as_str) {
+                let normalized = normalize_upload_url(raw);
+                if is_allowed_upload_url(&normalized, allow_local_http) && pred(&normalized) {
+                    return Some(normalized);
+                }
+            }
         }
     }
+    None
+}
+
+fn pick_upload_url(env: &Value, keys: &[&str], allow_local_http: bool) -> Option<String> {
+    pick_upload_url_where(env, keys, allow_local_http, |_| true)
+}
+
+fn extract_uploaded_chat_media(
+    env: &Value,
+    kind: ChatUploadKind,
+    allow_local_http: bool,
+) -> Option<UploadedChatMedia> {
+    match kind {
+        // `tham-khao/zolakit/Sources/ZolaKit/ZolaZCA.swift:1594-1612`
+        ChatUploadKind::Photo => {
+            let url = pick_upload_url(
+                env,
+                &["hdUrl", "org", "normalUrl", "fileUrl", "url", "hd", "href"],
+                allow_local_http,
+            )?;
+            let thumb_url = pick_upload_url(
+                env,
+                &["thumbUrl", "thumb", "smallUrl"],
+                allow_local_http,
+            )
+            .unwrap_or_else(|| url.clone());
+            Some(UploadedChatMedia {
+                url,
+                thumb_url,
+                m4a_url: String::new(),
+                raw: env.clone(),
+            })
+        }
+        // `tham-khao/zolakit/Sources/ZolaKit/ZolaZCA.swift:1680-1686`
+        ChatUploadKind::File => {
+            let url = pick_upload_url(
+                env,
+                &["fileUrl", "normalUrl", "url", "org", "hdUrl", "hd", "href"],
+                allow_local_http,
+            )?;
+            Some(UploadedChatMedia {
+                url,
+                thumb_url: String::new(),
+                m4a_url: String::new(),
+                raw: env.clone(),
+            })
+        }
+        // `tham-khao/zolakit/Sources/ZolaKit/ZolaNativeMediaUpload.swift:89-112`
+        ChatUploadKind::Voice => {
+            let raw_url = pick_upload_url(
+                env,
+                &["normalUrl", "aac", "org", "fileUrl", "url", "m4aUrl", "m4a"],
+                allow_local_http,
+            )?;
+            let url = normalize_voice_url(&raw_url, "voice.aac");
+            let m4a_url = pick_upload_url(
+                env,
+                &["m4aUrl", "m4a", "aac", "normalUrl", "fileUrl", "url"],
+                allow_local_http,
+            )
+            .map(|u| normalize_voice_url(&u, "voice.aac"))
+            .unwrap_or_else(|| url.clone());
+            Some(UploadedChatMedia {
+                url,
+                thumb_url: String::new(),
+                m4a_url,
+                raw: env.clone(),
+            })
+        }
+        ChatUploadKind::Video => {
+            let url = pick_upload_url(
+                env,
+                &["normalUrl", "fileUrl", "url", "hdUrl", "org", "hd", "href"],
+                allow_local_http,
+            )?;
+            let thumb_url = pick_upload_url_where(
+                env,
+                &["thumbUrl", "thumb", "smallUrl"],
+                allow_local_http,
+                |u| !is_video_asset_url(u) && u != url.as_str(),
+            )
+            .unwrap_or_default();
+            Some(UploadedChatMedia {
+                url,
+                thumb_url,
+                m4a_url: String::new(),
+                raw: env.clone(),
+            })
+        }
+    }
+}
+
+fn ensure_session_not_expired(session: &MobileSession) -> Result<(), MobileError> {
     if session.is_expired() {
         return Err(MobileError::SessionExpired {
             code: session.expired_code.unwrap_or(ERR_SESSION_EXPIRED),
             message: session
                 .expired_reason
                 .clone()
-                .unwrap_or_else(|| "Phiên Zalo đã hết hạn".into()),
+                .unwrap_or_else(|| "Phiên Điện thoại đã hết hạn".into()),
         });
     }
+    Ok(())
+}
+
+struct NativeUploadParams<'a> {
+    data: &'a [u8],
+    file_name: &'a str,
+    upload_feature: u8,
+    dest_id: i32,
+    dest_type: u8,
+    width: u32,
+    height: u32,
+    upload_config_override: Option<&'a str>,
+    missing_urls_msg: &'a str,
+    missing_result_msg: &'a str,
+    exhausted_msg: &'a str,
+}
+
+/// Quy trình tải tệp lên Pure-HTTP Native iOS (`tham-khao/zolakit/Sources/ZolaKit/ZolaClient.swift:2992-3451`):
+/// `upload-config` -> raw POST (< 2 MiB) hoặc multipart chia đoạn 2 MiB (`ZiNgMeMoBiLe`).
+async fn native_http_upload<T, F>(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    params: NativeUploadParams<'_>,
+    extract: F,
+) -> Result<T, MobileError>
+where
+    F: Fn(&Value, bool) -> Option<T>,
+{
+    #[cfg(test)]
+    let default_upload_configs: &[&str] = &[];
+    #[cfg(not(test))]
+    let default_upload_configs: &[&str] =
+        &[DEFAULT_PHOTO_TALK_UPLOAD_CONFIG_URL, DEFAULT_UPLOAD_CONFIG_URL];
+    native_http_upload_with_defaults(
+        client,
+        session,
+        params,
+        default_upload_configs,
+        extract,
+    )
+    .await
+}
+
+async fn native_http_upload_with_defaults<T, F>(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    params: NativeUploadParams<'_>,
+    default_upload_configs: &[&str],
+    extract: F,
+) -> Result<T, MobileError>
+where
+    F: Fn(&Value, bool) -> Option<T>,
+{
+    ensure_session_not_expired(session)?;
 
     let now_ms = (crate::auth::now() * 1000.0) as i64;
     let raw_id = (now_ms & 0x7FFF_FFFF) as i32;
     let cli_file_id = if raw_id > 0 { raw_id } else { 1_000_001 };
-    let file_name = format!("{}.jpg", md5_hex(photo_bytes));
 
-    let allow_local_http = upload_config_override.is_some();
-    let config_base = upload_config_override
+    let trimmed_override = params
+        .upload_config_override
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| session.resolved_service_host("upload_config", DEFAULT_UPLOAD_CONFIG_URL));
-    if is_forbidden_web_host(&config_base) {
-        return Err(MobileError::SafetyGate(
-            "Chặn host Zalo Web cho upload_config".into(),
-        ));
-    }
-    if !is_allowed_upload_url(&config_base, allow_local_http) {
-        return Err(MobileError::SafetyGate(
-            "URL upload_config không hợp lệ hoặc bị chặn".into(),
-        ));
-    }
-
-    let sep = if config_base.contains('?') { '&' } else { '?' };
-    let config_url = format!(
-        "{config_base}{sep}clientType={}&clientVersion={}&uploadFeature=1&numOfFiles=0&subCmd=10&key={cli_file_id}&httpVer=1&destId=0&destType=0&fileSize={}&cliFileId={cli_file_id}&fileName={}&width={width}&height={height}",
-        CLIENT_TYPE_IOS,
-        CLIENT_VERSION_IOS,
-        photo_bytes.len(),
-        form_encode(&file_name),
-    );
-
-    let req_cfg = apply_session_box_headers(
-        client
-            .get(&config_url)
-            .header("Accept", "*/*")
-            .header("User-Agent", UA_UX_HTTP)
-            .header("session_key", &session.session_key),
-        session,
-        &config_url,
-    );
-    let cfg_resp = req_cfg.send().await.map_err(|e| {
-        if e.is_timeout() {
-            MobileError::Timeout(format!("upload-config timeout: {e}"))
-        } else {
-            MobileError::Transport(format!("upload-config request failed: {e}"))
+        .filter(|s| !s.is_empty());
+    let (config_candidates, allow_local_http) = if let Some(u) = trimmed_override {
+        if is_forbidden_web_host(u) {
+            return Err(MobileError::SafetyGate(
+                "Chặn host Zalo Web cho upload_config".into(),
+            ));
         }
-    })?;
-    let cfg_status = cfg_resp.status().as_u16();
-    let cfg_raw = cfg_resp
-        .bytes()
-        .await
-        .map_err(|e| MobileError::Transport(format!("upload-config read failed: {e}")))?;
-    let cfg_env = unwrap_upload_envelope(&cfg_raw, &session.zcid);
-    check_session_expired(&cfg_env, "upload-config")?;
-
-    let cfg_code = if let Some(ec) = cfg_env.get("error_code") {
-        json_i64(Some(ec)) as i32
-    } else if (200..300).contains(&cfg_status) {
-        0
+        if !is_allowed_upload_url(u, true) {
+            return Err(MobileError::SafetyGate(
+                "URL upload_config không hợp lệ hoặc bị chặn".into(),
+            ));
+        }
+        (vec![u.to_owned()], true)
     } else {
-        cfg_status as i32
+        let raw_candidates = service_map::resolve_upload_config_candidates_with_defaults(
+            session,
+            default_upload_configs,
+        );
+        let allow_local_http =
+            cfg!(test) && raw_candidates.iter().any(|u| u.starts_with("http://"));
+        let mut config_candidates: Vec<String> = raw_candidates
+            .into_iter()
+            .filter(|u| !is_forbidden_web_host(u) && is_allowed_upload_url(u, allow_local_http))
+            .collect();
+        if cfg!(test)
+            && allow_local_http
+            && config_candidates
+                .iter()
+                .any(|u| service_map::is_loopback_http_url(u))
+        {
+            config_candidates
+                .retain(|u| !u.starts_with("https://") || service_map::is_loopback_http_url(u));
+        }
+        if config_candidates.is_empty() {
+            return Err(MobileError::SafetyGate(
+                "URL upload_config không hợp lệ hoặc bị chặn".into(),
+            ));
+        }
+        (config_candidates, allow_local_http)
     };
-    if cfg_code != 0 {
-        let msg = cfg_env
-            .get("error_message")
-            .or_else(|| cfg_env.get("errMessage"))
-            .and_then(Value::as_str)
-            .unwrap_or("upload-config failed");
-        return Err(MobileError::Server {
-            code: cfg_code,
-            message: msg.to_owned(),
-        });
+
+    let mut last_cfg_err: Option<MobileError> = None;
+    let mut resolved_cfg: Option<(Value, Vec<String>)> = None;
+
+    for config_base in config_candidates {
+        let sep = if config_base.contains('?') { '&' } else { '?' };
+        let config_url = format!(
+            "{config_base}{sep}clientType={}&clientVersion={}&uploadFeature={}&numOfFiles=0&subCmd=10&key={cli_file_id}&httpVer=1&destId={}&destType={}&fileSize={}&cliFileId={cli_file_id}&fileName={}&width={}&height={}",
+            CLIENT_TYPE_IOS,
+            CLIENT_VERSION_IOS,
+            params.upload_feature,
+            params.dest_id,
+            params.dest_type,
+            params.data.len(),
+            form_encode(params.file_name),
+            params.width,
+            params.height,
+        );
+
+        let req_cfg = apply_session_box_headers(
+            client
+                .get(&config_url)
+                .header("Accept", "*/*")
+                .header("User-Agent", UA_UX_HTTP)
+                .header("session_key", &session.session_key),
+            session,
+            &config_url,
+        );
+        let cfg_resp = match req_cfg.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let is_timeout = e.is_timeout();
+                let clean = e.without_url();
+                last_cfg_err = Some(if is_timeout {
+                    MobileError::Timeout(format!("upload-config timeout: {clean}"))
+                } else {
+                    MobileError::Transport(format!("upload-config request failed: {clean}"))
+                });
+                continue;
+            }
+        };
+        let cfg_status = cfg_resp.status().as_u16();
+        let cfg_raw = match cfg_resp.bytes().await {
+            Ok(raw) => raw,
+            Err(e) => {
+                last_cfg_err = Some(MobileError::Transport(format!(
+                    "upload-config read failed: {}",
+                    e.without_url()
+                )));
+                continue;
+            }
+        };
+        let cfg_env = unwrap_upload_envelope(&cfg_raw, &session.zcid);
+        check_session_expired(&cfg_env, "upload-config")?;
+
+        let cfg_code = if let Some(ec) = cfg_env.get("error_code") {
+            json_i64(Some(ec)) as i32
+        } else if (200..300).contains(&cfg_status) {
+            0
+        } else {
+            cfg_status as i32
+        };
+        if cfg_code != 0 {
+            if cfg_env.get("error_code").is_some() {
+                let msg = cfg_env
+                    .get("error_message")
+                    .or_else(|| cfg_env.get("errMessage"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("upload-config failed");
+                return Err(MobileError::Server {
+                    code: cfg_code,
+                    message: msg.to_owned(),
+                });
+            }
+            last_cfg_err = Some(MobileError::Transport(format!(
+                "upload-config HTTP {cfg_status}"
+            )));
+            continue;
+        }
+
+        let list_urls = extract_pre_upload_urls(&cfg_env, allow_local_http);
+        if list_urls.is_empty() {
+            last_cfg_err = Some(MobileError::Transport(params.missing_urls_msg.into()));
+            continue;
+        }
+        resolved_cfg = Some((cfg_env, list_urls));
+        break;
     }
 
-    let list_urls = extract_pre_upload_urls(&cfg_env, allow_local_http);
-    if list_urls.is_empty() {
-        return Err(MobileError::Transport(
-            "Máy chủ Zalo không trả về danh sách URL tải ảnh (listUrls rỗng)".into(),
-        ));
-    }
+    let Some((cfg_env, list_urls)) = resolved_cfg else {
+        return Err(last_cfg_err.unwrap_or_else(|| MobileError::Transport(params.missing_urls_msg.into())));
+    };
 
-    let file_crc = crc32_ieee(photo_bytes);
+    let file_crc = crc32_ieee(params.data);
     let stripped_zcid = session.zcid.strip_prefix("1_").unwrap_or(&session.zcid);
     let mut last_err: Option<MobileError> = None;
 
     for host in list_urls {
-        if photo_bytes.len() < RAW_UPLOAD_THRESHOLD_BYTES {
+        if params.data.len() < RAW_UPLOAD_THRESHOLD_BYTES {
             let mut req = client
                 .post(&host)
                 .header("Content-Type", "raw")
@@ -411,7 +731,7 @@ pub async fn upload_timeline_photo(
                 req = req.header("zcid", stripped_zcid);
             }
             req = apply_session_box_headers(req, session, &host);
-            match req.body(photo_bytes.to_vec()).send().await {
+            match req.body(params.data.to_vec()).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     match resp.bytes().await {
@@ -424,30 +744,35 @@ pub async fn upload_timeline_photo(
                                 .map(|v| json_i64(Some(v)) as i32)
                                 .unwrap_or(if (200..300).contains(&status) { 0 } else { status as i32 });
                             if ec == 0 && (200..300).contains(&status) {
-                                if let Some(pid) = extract_uploaded_photo_id(&env) {
-                                    return Ok(pid);
+                                if let Some(result) = extract(&env, allow_local_http) {
+                                    return Ok(result);
                                 }
                             }
                             let msg = env
                                 .get("error_message")
                                 .or_else(|| env.get("errMessage"))
                                 .and_then(Value::as_str)
-                                .unwrap_or("Zalo chưa trả mã ảnh sau khi tải lên");
+                                .unwrap_or(params.missing_result_msg);
                             last_err = Some(MobileError::Server {
                                 code: if ec != 0 { ec } else { -1 },
                                 message: msg.to_owned(),
                             });
                         }
                         Err(e) => {
-                            last_err = Some(MobileError::Transport(format!("upload/raw read failed: {e}")));
+                            last_err = Some(MobileError::Transport(format!(
+                                "upload/raw read failed: {}",
+                                e.without_url()
+                            )));
                         }
                     }
                 }
                 Err(e) => {
-                    last_err = Some(if e.is_timeout() {
-                        MobileError::Timeout(format!("upload/raw timeout: {e}"))
+                    let is_timeout = e.is_timeout();
+                    let clean = e.without_url();
+                    last_err = Some(if is_timeout {
+                        MobileError::Timeout(format!("upload/raw timeout: {clean}"))
                     } else {
-                        MobileError::Transport(format!("upload/raw request failed: {e}"))
+                        MobileError::Transport(format!("upload/raw request failed: {clean}"))
                     });
                 }
             }
@@ -456,11 +781,11 @@ pub async fn upload_timeline_photo(
 
         // Chunked 2 MiB multipart upload (for files >= 2_097_152 bytes)
         let chunk_size = resolve_chunk_size(&cfg_env);
-        let total_chunks = photo_bytes.chunks(chunk_size).len();
-        let mut finished_id: Option<i64> = None;
+        let total_chunks = params.data.chunks(chunk_size).len();
+        let mut finished: Option<T> = None;
         let mut chunk_err: Option<MobileError> = None;
 
-        for (idx, chunk) in photo_bytes.chunks(chunk_size).enumerate() {
+        for (idx, chunk) in params.data.chunks(chunk_size).enumerate() {
             let chunk_id = idx + 1;
             let chunk_crc = crc32_ieee(chunk);
             let inner = json!({
@@ -486,9 +811,21 @@ pub async fn upload_timeline_photo(
 
             let mut mp_body = Vec::with_capacity(chunk.len() + 256);
             mp_body.extend_from_slice(format!("--{CHUNK_BOUNDARY}\r\n").as_bytes());
+            let safe_name: String = params
+                .file_name
+                .chars()
+                .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n') && !c.is_control())
+                .collect();
+            let safe_name = if safe_name.trim().is_empty() {
+                "file"
+            } else {
+                safe_name.trim()
+            };
             mp_body.extend_from_slice(
-                format!("Content-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n")
-                    .as_bytes(),
+                format!(
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n"
+                )
+                .as_bytes(),
             );
             mp_body.extend_from_slice(b"Content-Type: application/octet-stream\r\n");
             mp_body.extend_from_slice(format!("Content-Length: {}\r\n\r\n", chunk.len()).as_bytes());
@@ -518,7 +855,8 @@ pub async fn upload_timeline_photo(
                         Ok(b) => b,
                         Err(e) => {
                             chunk_err = Some(MobileError::Transport(format!(
-                                "upload/chunk read failed: {e}"
+                                "upload/chunk read failed: {}",
+                                e.without_url()
                             )));
                             break;
                         }
@@ -542,31 +880,200 @@ pub async fn upload_timeline_photo(
                         });
                         break;
                     }
-                    if let Some(pid) = extract_uploaded_photo_id(&env) {
-                        finished_id = Some(pid);
+                    if let Some(result) = extract(&env, allow_local_http) {
+                        finished = Some(result);
                         break;
                     }
                 }
                 Err(e) => {
-                    chunk_err = Some(if e.is_timeout() {
-                        MobileError::Timeout(format!("upload/chunk timeout: {e}"))
+                    let is_timeout = e.is_timeout();
+                    let clean = e.without_url();
+                    chunk_err = Some(if is_timeout {
+                        MobileError::Timeout(format!("upload/chunk timeout: {clean}"))
                     } else {
-                        MobileError::Transport(format!("upload/chunk request failed: {e}"))
+                        MobileError::Transport(format!("upload/chunk request failed: {clean}"))
                     });
                     break;
                 }
             }
         }
 
-        if let Some(pid) = finished_id {
-            return Ok(pid);
+        if let Some(result) = finished {
+            return Ok(result);
         }
         if let Some(err) = chunk_err {
             last_err = Some(err);
         }
     }
 
-    Err(last_err.unwrap_or_else(|| MobileError::Transport("Không tải được ảnh lên máy chủ Zalo".into())))
+    Err(last_err.unwrap_or_else(|| MobileError::Transport(params.exhausted_msg.into())))
+}
+
+pub async fn upload_timeline_photo(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    photo_bytes: &[u8],
+    width: u32,
+    height: u32,
+    upload_config_override: Option<&str>,
+) -> Result<i64, MobileError> {
+    if photo_bytes.is_empty() {
+        return Err(MobileError::InvalidArgument("Ảnh tải lên đang trống".into()));
+    }
+    if photo_bytes.len() > MAX_TIMELINE_PHOTO_BYTES {
+        return Err(MobileError::InvalidArgument(
+            "Ảnh vượt quá giới hạn 15 MiB".into(),
+        ));
+    }
+    match crate::zalo::image_size::format(photo_bytes) {
+        Some("jpg" | "png" | "webp") => {}
+        _ => {
+            return Err(MobileError::InvalidArgument(
+                "Định dạng ảnh không hợp lệ (chỉ hỗ trợ JPG, PNG, WebP)".into(),
+            ));
+        }
+    }
+    ensure_session_not_expired(session)?;
+
+    let file_name = format!("{}.jpg", md5_hex(photo_bytes));
+    native_http_upload(
+        client,
+        session,
+        NativeUploadParams {
+            data: photo_bytes,
+            file_name: &file_name,
+            upload_feature: 1,
+            dest_id: 0,
+            dest_type: 0,
+            width,
+            height,
+            upload_config_override,
+            missing_urls_msg: "Máy chủ Zalo không trả về danh sách URL tải ảnh (listUrls rỗng)",
+            missing_result_msg: "Zalo chưa trả mã ảnh sau khi tải lên",
+            exhausted_msg: "Không tải được ảnh lên máy chủ Zalo",
+        },
+        |env, _| extract_uploaded_photo_id(env),
+    )
+    .await
+}
+
+/// Tải video Nhật ký lên qua Pure-HTTP Native iOS (`uploadFeature = 3`, trả `media_id` / `videoId`)
+/// (`tham-khao/zolakit/Sources/ZolaKit/ZolaClient.swift:3021-3024`,
+/// `tham-khao/apk-26-11-02/java-dex4/sources/defpackage/c3a.java:63-64`).
+pub async fn upload_timeline_video(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    video_bytes: &[u8],
+    ext: &str,
+    width: u32,
+    height: u32,
+    upload_config_override: Option<&str>,
+) -> Result<String, MobileError> {
+    if video_bytes.is_empty() {
+        return Err(MobileError::InvalidArgument("Video tải lên đang trống".into()));
+    }
+    if video_bytes.len() > MAX_TIMELINE_VIDEO_BYTES {
+        return Err(MobileError::InvalidArgument(
+            "Video vượt quá giới hạn 100 MiB".into(),
+        ));
+    }
+    let clean_ext = match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "" | "mp4" => "mp4",
+        "mov" => "mov",
+        "webm" => "webm",
+        _ => {
+            return Err(MobileError::InvalidArgument(
+                "Định dạng video không hợp lệ (chỉ hỗ trợ mp4, mov, webm)".into(),
+            ));
+        }
+    };
+    ensure_session_not_expired(session)?;
+
+    let file_name = format!("{}.{}", md5_hex(video_bytes), clean_ext);
+    native_http_upload(
+        client,
+        session,
+        NativeUploadParams {
+            data: video_bytes,
+            file_name: &file_name,
+            upload_feature: 3,
+            dest_id: 0,
+            dest_type: 0,
+            width,
+            height,
+            upload_config_override,
+            missing_urls_msg: "Máy chủ Zalo không trả về danh sách URL tải lên (listUrls rỗng)",
+            missing_result_msg: "Zalo chưa trả mã video sau khi tải lên",
+            exhausted_msg: "Không tải được tệp lên máy chủ Zalo",
+        },
+        |env, _| extract_uploaded_video_id(env),
+    )
+    .await
+}
+
+/// Tải ảnh, tệp hoặc thoại chat lên qua Pure-HTTP Native iOS
+/// (`tham-khao/zolakit/Sources/ZolaKit/ZolaClient.swift:2992-3451`).
+pub async fn upload_chat_media(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    data: &[u8],
+    file_name: &str,
+    dest_id: i64,
+    is_group: bool,
+    kind: ChatUploadKind,
+    width: u32,
+    height: u32,
+    upload_config_override: Option<&str>,
+) -> Result<UploadedChatMedia, MobileError> {
+    if data.is_empty() {
+        return Err(MobileError::InvalidArgument("Tệp tải lên đang trống".into()));
+    }
+    ensure_session_not_expired(session)?;
+    if session.session_key.trim().is_empty() {
+        return Err(MobileError::InvalidArgument("session_key đang trống".into()));
+    }
+
+    // `tham-khao/zolakit/Sources/ZolaKit/ZolaClient.swift:3013-3025`
+    let upload_feature: u8 = match kind {
+        ChatUploadKind::Photo if is_group => 4,
+        ChatUploadKind::Photo => 0,
+        ChatUploadKind::File | ChatUploadKind::Voice | ChatUploadKind::Video => 2,
+    };
+    let dest_type: u8 = if is_group { 6 } else { 3 };
+    let dest_id32 = dest_id as i32;
+
+    let trimmed_name = file_name.trim();
+    let canonical_name = if trimmed_name.is_empty() {
+        let default_ext = match kind {
+            ChatUploadKind::Photo => crate::zalo::image_size::format(data).unwrap_or("jpg"),
+            ChatUploadKind::Voice => "aac",
+            ChatUploadKind::File => "dat",
+            ChatUploadKind::Video => "mp4",
+        };
+        format!("{}.{default_ext}", md5_hex(data))
+    } else {
+        trimmed_name.to_owned()
+    };
+
+    native_http_upload(
+        client,
+        session,
+        NativeUploadParams {
+            data,
+            file_name: &canonical_name,
+            upload_feature,
+            dest_id: dest_id32,
+            dest_type,
+            width,
+            height,
+            upload_config_override,
+            missing_urls_msg: "Máy chủ Zalo không trả về đường dẫn tải lên (listUrls rỗng)",
+            missing_result_msg: "Zalo chưa trả URL tệp sau khi tải lên",
+            exhausted_msg: "Không tải được tệp lên máy chủ Zalo iOS Native",
+        },
+        |env, allow_local_http| extract_uploaded_chat_media(env, kind, allow_local_http),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -589,6 +1096,9 @@ mod tests {
         config_query: BTreeMap<String, String>,
         raw_headers: BTreeMap<String, String>,
         raw_len: usize,
+        config_hits: usize,
+        upload_hits: usize,
+        custom_list_urls: Option<Vec<String>>,
     }
 
     async fn spawn_mock_upload_server(
@@ -612,18 +1122,20 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            let (mode, base_url) = {
+            let (mode, base_url, custom_list_urls) = {
                 let mut g = st.lock().unwrap();
+                g.config_hits += 1;
                 g.config_query = q;
-                (g.mode.clone(), g.base_url.clone())
+                (g.mode.clone(), g.base_url.clone(), g.custom_list_urls.clone())
             };
             if mode == "expired_102" {
                 return Json(json!({ "error_code": 102, "error_message": "Session expired" }));
             }
+            let list_urls = custom_list_urls.unwrap_or_else(|| vec![format!("{base_url}/upload")]);
             Json(json!({
                 "error_code": 0,
                 "data": {
-                    "listUrls": [format!("{base_url}/upload")]
+                    "listUrls": list_urls
                 }
             }))
         }
@@ -635,6 +1147,7 @@ mod tests {
         ) -> Json<Value> {
             let mode = {
                 let mut g = st.lock().unwrap();
+                g.upload_hits += 1;
                 g.raw_len = body.len();
                 for (k, v) in &headers {
                     if let Ok(vs) = v.to_str() {
@@ -645,6 +1158,8 @@ mod tests {
             };
             if mode == "photo_id_fallback" {
                 Json(json!({ "error_code": 0, "data": { "photo_id": 42_000_007_i64 } }))
+            } else if mode == "video_media_id" {
+                Json(json!({ "error_code": 0, "data": { "media_id": "vid_media_9876" } }))
             } else {
                 Json(json!({ "error_code": 0, "data": { "sFileId": "50000000001", "photo_id": 7 } }))
             }
@@ -686,6 +1201,8 @@ mod tests {
             group_ids: vec![],
             session_box_tokens: BTreeMap::new(),
             service_hosts: BTreeMap::new(),
+            service_host_lists: BTreeMap::new(),
+            service_map_synced_at_ms: 0,
             socket_servers: vec![],
             key_set_id: None,
             key_set_value: None,
@@ -695,6 +1212,7 @@ mod tests {
             login_phone: None,
             expired_code: None,
             expired_reason: None,
+            feed_reactions_json: None,
         };
         session.session_box_tokens.insert(
             "*".into(),
@@ -763,5 +1281,587 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, MobileError::SessionExpired { code: 102, .. }));
         server2.abort();
+    }
+
+    #[derive(Default)]
+    struct ChatMockState {
+        base_url: String,
+        config_queries: Vec<BTreeMap<String, String>>,
+        raw_headers: Vec<BTreeMap<String, String>>,
+        raw_lens: Vec<usize>,
+        next_response: Option<Value>,
+    }
+
+    async fn spawn_fake_zalo_chat_upload(
+        response_payload: Value,
+    ) -> (
+        crate::test_support::FakeZalo,
+        Arc<Mutex<ChatMockState>>,
+        String,
+    ) {
+        let state = Arc::new(Mutex::new(ChatMockState {
+            next_response: Some(response_payload),
+            ..Default::default()
+        }));
+
+        async fn handle_config(
+            State(st): State<Arc<Mutex<ChatMockState>>>,
+            uri: Uri,
+        ) -> Json<Value> {
+            let q: BTreeMap<String, String> = uri
+                .query()
+                .and_then(|qs| reqwest::Url::parse(&format!("http://local.invalid/?{qs}")).ok())
+                .map(|u| {
+                    u.query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let base_url = {
+                let mut g = st.lock().unwrap();
+                g.config_queries.push(q);
+                g.base_url.clone()
+            };
+            Json(json!({
+                "error_code": 0,
+                "data": {
+                    "listUrls": [format!("{base_url}/upload")]
+                }
+            }))
+        }
+
+        async fn handle_upload(
+            State(st): State<Arc<Mutex<ChatMockState>>>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Json<Value> {
+            let payload = {
+                let mut g = st.lock().unwrap();
+                g.raw_lens.push(body.len());
+                let mut hmap = BTreeMap::new();
+                for (k, v) in &headers {
+                    if let Ok(vs) = v.to_str() {
+                        hmap.insert(k.as_str().to_ascii_lowercase(), vs.to_owned());
+                    }
+                }
+                g.raw_headers.push(hmap);
+                g.next_response.clone().unwrap_or_else(|| json!({}))
+            };
+            Json(payload)
+        }
+
+        let app = Router::new()
+            .route("/upload-config", get(handle_config))
+            .route("/upload", post(handle_upload))
+            .with_state(Arc::clone(&state));
+        let fake = crate::test_support::FakeZalo::spawn(app).await;
+        let base_url = format!("http://{}", fake.addr);
+        state.lock().unwrap().base_url = base_url.clone();
+        let cfg_url = format!("{base_url}/upload-config");
+        (fake, state, cfg_url)
+    }
+
+    #[tokio::test]
+    async fn chat_media_photo_1to1_and_group_features_and_urls() {
+        let (_fake1, st1, cfg_url1) = spawn_fake_zalo_chat_upload(json!({
+            "error_code": 0,
+            "data": {
+                "hdUrl": "https://photo-1.zdn.vn/hd.jpg",
+                "normalUrl": "https://photo-1.zdn.vn/normal.jpg",
+                "thumbUrl": "https://photo-1.zdn.vn/thumb.jpg"
+            }
+        }))
+        .await;
+        let client = reqwest::Client::new();
+        let session = test_session();
+        let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+
+        let up1 = upload_chat_media(
+            &client,
+            &session,
+            jpeg,
+            "photo.jpg",
+            123_456,
+            false,
+            ChatUploadKind::Photo,
+            800,
+            600,
+            Some(&cfg_url1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(up1.url, "https://photo-1.zdn.vn/hd.jpg");
+        assert_eq!(up1.thumb_url, "https://photo-1.zdn.vn/thumb.jpg");
+        assert_eq!(up1.m4a_url, "");
+        {
+            let g = st1.lock().unwrap();
+            let q = &g.config_queries[0];
+            assert_eq!(q.get("uploadFeature").map(String::as_str), Some("0"));
+            assert_eq!(q.get("destType").map(String::as_str), Some("3"));
+            assert_eq!(q.get("destId").map(String::as_str), Some("123456"));
+            assert_eq!(q.get("width").map(String::as_str), Some("800"));
+            assert_eq!(q.get("height").map(String::as_str), Some("600"));
+            assert_eq!(q.get("fileName").map(String::as_str), Some("photo.jpg"));
+            assert_eq!(g.raw_lens[0], jpeg.len());
+            assert_eq!(
+                g.raw_headers[0].get("content-type").map(String::as_str),
+                Some("raw")
+            );
+        }
+
+        let (_fake2, st2, cfg_url2) = spawn_fake_zalo_chat_upload(json!({
+            "error_code": 0,
+            "data": {
+                "org": "https://photo-2.zdn.vn/org.png",
+                "smallUrl": "https://photo-2.zdn.vn/small.png"
+            }
+        }))
+        .await;
+        let up2 = upload_chat_media(
+            &client,
+            &session,
+            jpeg,
+            "group.png",
+            987_654,
+            true,
+            ChatUploadKind::Photo,
+            1024,
+            768,
+            Some(&cfg_url2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(up2.url, "https://photo-2.zdn.vn/org.png");
+        assert_eq!(up2.thumb_url, "https://photo-2.zdn.vn/small.png");
+        {
+            let g = st2.lock().unwrap();
+            let q = &g.config_queries[0];
+            assert_eq!(q.get("uploadFeature").map(String::as_str), Some("4"));
+            assert_eq!(q.get("destType").map(String::as_str), Some("6"));
+            assert_eq!(q.get("destId").map(String::as_str), Some("987654"));
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_media_file_and_voice_features_and_url_extraction() {
+        let (_fake1, st1, cfg_url1) = spawn_fake_zalo_chat_upload(json!({
+            "error_code": 0,
+            "data": {
+                "fileUrl": "https://f24-zpc.zdn.vn/doc/report.pdf",
+                "normalUrl": "https://f24-zpc.zdn.vn/doc/fallback.pdf"
+            }
+        }))
+        .await;
+        let client = reqwest::Client::new();
+        let session = test_session();
+        let doc = b"%PDF-1.4 mock document bytes";
+
+        let file_up = upload_chat_media(
+            &client,
+            &session,
+            doc,
+            "report.pdf",
+            555_001,
+            false,
+            ChatUploadKind::File,
+            0,
+            0,
+            Some(&cfg_url1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(file_up.url, "https://f24-zpc.zdn.vn/doc/report.pdf");
+        assert_eq!(file_up.thumb_url, "");
+        assert_eq!(file_up.m4a_url, "");
+        {
+            let g = st1.lock().unwrap();
+            let q = &g.config_queries[0];
+            assert_eq!(q.get("uploadFeature").map(String::as_str), Some("2"));
+            assert_eq!(q.get("destType").map(String::as_str), Some("3"));
+            assert_eq!(q.get("destId").map(String::as_str), Some("555001"));
+            assert_eq!(g.raw_lens[0], doc.len());
+        }
+
+        let (_fake2, st2, cfg_url2) = spawn_fake_zalo_chat_upload(json!({
+            "error_code": 0,
+            "data": {
+                "normalUrl": "https://voice-1.zadn.vn/abc123?t=1",
+                "m4aUrl": "https://f1.dlmd.me/xyz789"
+            }
+        }))
+        .await;
+        let aac = b"\xff\xf1\x50\x80\x02\x00\xfc\x01\x02\x03";
+        let voice_up = upload_chat_media(
+            &client,
+            &session,
+            aac,
+            "note.aac",
+            777_002,
+            true,
+            ChatUploadKind::Voice,
+            0,
+            0,
+            Some(&cfg_url2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(voice_up.url, "https://voice-1.zadn.vn/abc123/voice.aac?t=1");
+        assert_eq!(voice_up.m4a_url, "https://f1.dlmd.me/xyz789/voice.aac");
+        assert_eq!(voice_up.thumb_url, "");
+        {
+            let g = st2.lock().unwrap();
+            let q = &g.config_queries[0];
+            assert_eq!(q.get("uploadFeature").map(String::as_str), Some("2"));
+            assert_eq!(q.get("destType").map(String::as_str), Some("6"));
+            assert_eq!(q.get("destId").map(String::as_str), Some("777002"));
+            assert_eq!(g.raw_lens[0], aac.len());
+            let expected_crc = format!("f=1; v={}", crc32_ieee(aac));
+            assert_eq!(g.raw_headers[0].get("x-md-hv"), Some(&expected_crc));
+        }
+    }
+
+    #[test]
+    fn normalize_voice_url_handles_cdn_hosts_and_existing_extensions() {
+        assert_eq!(
+            normalize_voice_url("https://voice-1.zadn.vn/abc123", "voice.aac"),
+            "https://voice-1.zadn.vn/abc123/voice.aac"
+        );
+        assert_eq!(
+            normalize_voice_url("https://voice-99.zadn.vn/path/item?sig=1#frag", "voice.aac"),
+            "https://voice-99.zadn.vn/path/item/voice.aac?sig=1#frag"
+        );
+        assert_eq!(
+            normalize_voice_url("https://f1.dlmd.me/abc123", "voice.aac"),
+            "https://f1.dlmd.me/abc123/voice.aac"
+        );
+        assert_eq!(
+            normalize_voice_url("https://f1.dlmd.me/abc123/already.aac", "voice.aac"),
+            "https://f1.dlmd.me/abc123/already.aac"
+        );
+        assert_eq!(
+            normalize_voice_url("https://voice-1.zadn.vn/abc123/already.m4a?k=v", "voice.aac"),
+            "https://voice-1.zadn.vn/abc123/already.m4a?k=v"
+        );
+        assert_eq!(
+            normalize_voice_url("https://voice.talk.zing.vn/abc123", "voice.aac"),
+            "https://voice.talk.zing.vn/abc123"
+        );
+    }
+
+    #[tokio::test]
+    async fn video_upload_sends_feature_3_and_parses_media_id() {
+        let (base_url, st, server) = spawn_mock_upload_server("video_media_id").await;
+        let client = reqwest::Client::new();
+        let session = test_session();
+        let fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        let cfg_url = format!("{base_url}/upload-config");
+
+        let media_id = upload_timeline_video(&client, &session, fake_mp4, "mp4", 720, 1280, Some(&cfg_url))
+            .await
+            .unwrap();
+        assert_eq!(media_id, "vid_media_9876");
+
+        let g = st.lock().unwrap();
+        assert_eq!(g.config_query.get("uploadFeature").map(String::as_str), Some("3"));
+        assert_eq!(g.config_query.get("subCmd").map(String::as_str), Some("10"));
+        assert_eq!(g.config_query.get("destId").map(String::as_str), Some("0"));
+        assert_eq!(g.config_query.get("destType").map(String::as_str), Some("0"));
+        assert!(g.config_query.get("fileName").is_some_and(|n| n.ends_with(".mp4")));
+        assert_eq!(g.raw_len, fake_mp4.len());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn chat_media_video_feature_2_dest_types_and_thumb_filtering() {
+        let (_fake1, st1, cfg_url1) = spawn_fake_zalo_chat_upload(json!({
+            "error_code": 0,
+            "data": {
+                "normalUrl": "https://video-1.zdn.vn/clip.mp4",
+                "thumbUrl": "https://video-1.zdn.vn/clip.mp4?token=1#frag"
+            }
+        }))
+        .await;
+        let client = reqwest::Client::new();
+        let session = test_session();
+        let fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+
+        let vid1 = upload_chat_media(
+            &client,
+            &session,
+            fake_mp4,
+            "",
+            111_222,
+            false,
+            ChatUploadKind::Video,
+            720,
+            1280,
+            Some(&cfg_url1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(vid1.url, "https://video-1.zdn.vn/clip.mp4");
+        assert_eq!(vid1.thumb_url, "");
+        assert_eq!(vid1.m4a_url, "");
+        {
+            let g = st1.lock().unwrap();
+            let q = &g.config_queries[0];
+            assert_eq!(q.get("uploadFeature").map(String::as_str), Some("2"));
+            assert_eq!(q.get("destType").map(String::as_str), Some("3"));
+            assert_eq!(q.get("destId").map(String::as_str), Some("111222"));
+            assert!(q.get("fileName").is_some_and(|n| n.ends_with(".mp4")));
+        }
+
+        let (_fake2, st2, cfg_url2) = spawn_fake_zalo_chat_upload(json!({
+            "error_code": 0,
+            "data": {
+                "fileUrl": "https://video-2.zdn.vn/group.mp4",
+                "thumbUrl": "https://video-2.zdn.vn/poster.jpg"
+            }
+        }))
+        .await;
+        let vid2 = upload_chat_media(
+            &client,
+            &session,
+            fake_mp4,
+            "clip.mp4",
+            333_444,
+            true,
+            ChatUploadKind::Video,
+            1280,
+            720,
+            Some(&cfg_url2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(vid2.url, "https://video-2.zdn.vn/group.mp4");
+        assert_eq!(vid2.thumb_url, "https://video-2.zdn.vn/poster.jpg");
+        {
+            let g = st2.lock().unwrap();
+            let q = &g.config_queries[0];
+            assert_eq!(q.get("uploadFeature").map(String::as_str), Some("2"));
+            assert_eq!(q.get("destType").map(String::as_str), Some("6"));
+            assert_eq!(q.get("destId").map(String::as_str), Some("333444"));
+            assert_eq!(q.get("fileName").map(String::as_str), Some("clip.mp4"));
+        }
+
+        let same_url = extract_uploaded_chat_media(
+            &json!({
+                "error_code": 0,
+                "data": {
+                    "normalUrl": "https://video-3.zdn.vn/stream/abc",
+                    "thumbUrl": "https://video-3.zdn.vn/stream/abc"
+                }
+            }),
+            ChatUploadKind::Video,
+            false,
+        )
+        .unwrap();
+        assert_eq!(same_url.url, "https://video-3.zdn.vn/stream/abc");
+        assert_eq!(same_url.thumb_url, "");
+    }
+
+    #[tokio::test]
+    async fn upload_uses_service_map_table_before_default() {
+        let (table_base, table_st, table_srv) = spawn_mock_upload_server("sfileid").await;
+        let (default_base, default_st, default_srv) =
+            spawn_mock_upload_server("photo_id_fallback").await;
+        let table_cfg_url = format!("{table_base}/upload-config");
+        let default_cfg_url = format!("{default_base}/upload-config");
+
+        let mut session = test_session();
+        session
+            .service_host_lists
+            .insert("upload_config".into(), vec![table_cfg_url]);
+
+        let client = reqwest::Client::new();
+        let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        let pid = native_http_upload_with_defaults(
+            &client,
+            &session,
+            NativeUploadParams {
+                data: jpeg,
+                file_name: "table.jpg",
+                upload_feature: 1,
+                dest_id: 0,
+                dest_type: 0,
+                width: 720,
+                height: 720,
+                upload_config_override: None,
+                missing_urls_msg: "missing urls",
+                missing_result_msg: "missing result",
+                exhausted_msg: "exhausted",
+            },
+            &[&default_cfg_url],
+            |env, _| extract_uploaded_photo_id(env),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pid, 50_000_000_001);
+        assert_eq!(table_st.lock().unwrap().config_hits, 1);
+        assert_eq!(default_st.lock().unwrap().config_hits, 0);
+        table_srv.abort();
+        default_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_failover_when_first_host_resolves_to_sinkhole() {
+        use std::{
+            collections::HashMap,
+            net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+        };
+        use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+        struct TestSinkholeDns {
+            records: HashMap<String, Vec<SocketAddr>>,
+        }
+
+        impl Resolve for TestSinkholeDns {
+            fn resolve(&self, name: Name) -> Resolving {
+                let host = name.as_str().to_ascii_lowercase();
+                let addrs = self.records.get(&host).cloned().unwrap_or_default();
+                Box::pin(async move {
+                    let valid = service_map::filter_non_sinkhole_addrs(&host, addrs)?;
+                    Ok(Box::new(valid.into_iter()) as Addrs)
+                })
+            }
+        }
+
+        let (base_url, st, server) = spawn_mock_upload_server("sfileid").await;
+        let port = reqwest::Url::parse(&base_url).unwrap().port().unwrap();
+
+        let mut records = HashMap::new();
+        records.insert(
+            "blocked.zing.vn".to_owned(),
+            vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
+            ],
+        );
+        records.insert(
+            "a-photo-stal-30.zdn.vn".to_owned(),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
+        );
+
+        let client = reqwest::Client::builder()
+            .dns_resolver(Arc::new(TestSinkholeDns { records }))
+            .build()
+            .unwrap();
+        let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+
+        // (a) Failover across upload_config host candidates when first host resolves to sinkhole
+        let mut session_a = test_session();
+        session_a.service_host_lists.insert(
+            "upload_config".into(),
+            vec![
+                format!("http://blocked.zing.vn:{port}/upload-config"),
+                format!("http://a-photo-stal-30.zdn.vn:{port}/upload-config"),
+            ],
+        );
+        let pid_a = native_http_upload_with_defaults(
+            &client,
+            &session_a,
+            NativeUploadParams {
+                data: jpeg,
+                file_name: "a.jpg",
+                upload_feature: 1,
+                dest_id: 0,
+                dest_type: 0,
+                width: 720,
+                height: 720,
+                upload_config_override: None,
+                missing_urls_msg: "missing urls",
+                missing_result_msg: "missing result",
+                exhausted_msg: "exhausted",
+            },
+            &["http://127.0.0.1:1/unreachable-default"],
+            |env, _| extract_uploaded_photo_id(env),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pid_a, 50_000_000_001);
+        assert_eq!(st.lock().unwrap().config_hits, 1);
+        assert_eq!(st.lock().unwrap().upload_hits, 1);
+
+        // (b) Failover across listUrls returned by upload-config when first upload host is sinkholed
+        st.lock().unwrap().custom_list_urls = Some(vec![
+            format!("http://blocked.zing.vn:{port}/upload"),
+            format!("http://a-photo-stal-30.zdn.vn:{port}/upload"),
+        ]);
+        let mut session_b = test_session();
+        session_b.service_host_lists.insert(
+            "upload_config".into(),
+            vec![format!("http://a-photo-stal-30.zdn.vn:{port}/upload-config")],
+        );
+        let pid_b = native_http_upload_with_defaults(
+            &client,
+            &session_b,
+            NativeUploadParams {
+                data: jpeg,
+                file_name: "b.jpg",
+                upload_feature: 1,
+                dest_id: 0,
+                dest_type: 0,
+                width: 720,
+                height: 720,
+                upload_config_override: None,
+                missing_urls_msg: "missing urls",
+                missing_result_msg: "missing result",
+                exhausted_msg: "exhausted",
+            },
+            &["http://127.0.0.1:1/unreachable-default"],
+            |env, _| extract_uploaded_photo_id(env),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pid_b, 50_000_000_001);
+        assert_eq!(st.lock().unwrap().config_hits, 2);
+        assert_eq!(st.lock().unwrap().upload_hits, 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_falls_back_to_default_when_service_table_empty() {
+        let empty_session = test_session();
+        assert_eq!(
+            service_map::resolve_upload_config_candidates(&empty_session),
+            vec![
+                DEFAULT_PHOTO_TALK_UPLOAD_CONFIG_URL.to_owned(),
+                DEFAULT_UPLOAD_CONFIG_URL.to_owned(),
+            ]
+        );
+
+        let (default_base, default_st, default_srv) =
+            spawn_mock_upload_server("photo_id_fallback").await;
+        let default_cfg_url = format!("{default_base}/upload-config");
+        let client = reqwest::Client::new();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+        let pid = native_http_upload_with_defaults(
+            &client,
+            &empty_session,
+            NativeUploadParams {
+                data: png,
+                file_name: "fallback.png",
+                upload_feature: 1,
+                dest_id: 0,
+                dest_type: 0,
+                width: 100,
+                height: 100,
+                upload_config_override: None,
+                missing_urls_msg: "missing urls",
+                missing_result_msg: "missing result",
+                exhausted_msg: "exhausted",
+            },
+            &[&default_cfg_url],
+            |env, _| extract_uploaded_photo_id(env),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pid, 42_000_007);
+        assert_eq!(default_st.lock().unwrap().config_hits, 1);
+        assert_eq!(default_st.lock().unwrap().upload_hits, 1);
+        default_srv.abort();
     }
 }

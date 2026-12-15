@@ -1018,7 +1018,7 @@ describe("zalo audit fixes", () => {
         return undefined;
       },
     });
-    await flushMicrotasks();
+    await flushMicrotasks(600); // boot chờ thêm loadHiddenState (ẩn trò chuyện) trước khi mở SSE
     assert.equal(env.eventSources.length, 1);
 
     // Transient 502 error on /api/status (no boolean login) must NOT trigger kickout

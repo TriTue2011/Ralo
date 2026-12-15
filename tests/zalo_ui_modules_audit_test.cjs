@@ -202,7 +202,7 @@ test("app.css: token hợp lệ (--surface, --bad), 100vh fallback, mid drawer #
 });
 
 test("call.html & call.css: nạp look.js trước call.js, overscroll-behavior, --accent-fg, --bad/--ok, .ops-wait span full grid", () => {
-  assert.match(callHtml, /<script\s+src="\/ui\/look\.js"><\/script>\s*<script\s+src="\/ui\/call\.js"><\/script>/);
+  assert.match(callHtml, /<script\s+src="\/ui\/look\.js"><\/script>\s*(?:<script\s+src="\/ui\/video-ws\.js"><\/script>\s*)?<script\s+src="\/ui\/call\.js"><\/script>/);
 
   assert.match(callCss, /html,\s*body\.callpage\s*\{[^}]*overscroll-behavior:\s*none;/);
   assert.match(callCss, /\.cw-tg\.on\s*\{[^}]*color:\s*var\(--accent-fg,\s*var\(--accent\)\);/);

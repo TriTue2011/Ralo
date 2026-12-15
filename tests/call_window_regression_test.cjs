@@ -164,6 +164,7 @@ function makeCallSandbox(opts = {}) {
   sandbox.__CALL_TEST_HOOK__ = (h) => { hook = h; };
   vm.createContext(sandbox);
   const src = fs.readFileSync(CALL_JS_PATH, "utf8");
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/zalo/errors.js"), "utf8"), sandbox);
   vm.runInContext(src, sandbox);
   assert.ok(hook, "expected __CALL_TEST_HOOK__ to be registered");
 

@@ -94,7 +94,7 @@ function createMockServer(opts = {}) {
     state.fetchCalls.push({ method, url: urlStr, body: parsedBody, keepalive: Boolean(init.keepalive) });
     state.inFlight++;
     try {
-      const urlObj = new URL(urlStr, "https://172.16.10.200:8095");
+      const urlObj = new URL(urlStr, "https://192.0.2.10:8095");
       const pathname = urlObj.pathname;
       if (pathname === "/api/app/status") return jsonRes(200, { logged_in: true, desktop: "" });
       if (pathname === "/api/privacy/status") return jsonRes(200, { enabled: false, unlocked: true });
@@ -395,10 +395,10 @@ function createPageVm({ storage = {}, server, location = {}, isSecureContext = t
   };
 
   const loc = Object.assign({
-    origin: "https://172.16.10.200:8095",
-    host: "172.16.10.200:8095",
+    origin: "https://192.0.2.10:8095",
+    host: "192.0.2.10:8095",
     pathname: "/",
-    href: "https://172.16.10.200:8095/",
+    href: "https://192.0.2.10:8095/",
     search: "",
     hash: "",
   }, location);
@@ -475,7 +475,7 @@ test("1. normalizePublicDomain chấp nhận miền hợp lệ, chuẩn hoá ch�
   await page.ready();
   const { normalizePublicDomain } = page.hooks;
 
-  assert.equal(normalizePublicDomain("  Ralo.Home-Labs.IO.VN "), "ralo.home-labs.io.vn");
+  assert.equal(normalizePublicDomain("  Ralo.Example.NET "), "ralo.example.net");
   assert.equal(normalizePublicDomain("sub.domain.co.uk"), "sub.domain.co.uk");
   assert.equal(normalizePublicDomain("xn--bcher-kva.example"), "xn--bcher-kva.example");
   assert.equal(normalizePublicDomain("a1-b2.my-host.vn"), "a1-b2.my-host.vn");
@@ -483,15 +483,15 @@ test("1. normalizePublicDomain chấp nhận miền hợp lệ, chuẩn hoá ch�
   assert.equal(normalizePublicDomain("   "), "");
 
   const badInputs = [
-    "http://ralo.home-labs.io.vn",
-    "https://ralo.home-labs.io.vn",
+    "http://ralo.example.net",
+    "https://ralo.example.net",
     "javascript:alert(1)",
-    "ralo.home-labs.io.vn/call",
-    "ralo.home-labs.io.vn:8095",
-    "ralo.home-labs.io.vn?a=1",
-    "ralo.home-labs.io.vn#frag",
-    "user@ralo.home-labs.io.vn",
-    "172.16.10.200",
+    "ralo.example.net/call",
+    "ralo.example.net:8095",
+    "ralo.example.net?a=1",
+    "ralo.example.net#frag",
+    "user@ralo.example.net",
+    "192.0.2.10",
     "127.0.0.1",
     "localhost",
     "-bad.example.com",
@@ -512,24 +512,24 @@ test("1. normalizePublicDomain chấp nhận miền hợp lệ, chuẩn hoá ch�
 
 test("2. openCallWindow & buildCallWindowUrl: có ten_mien_cong_khai dùng https://<miền>/call; rỗng giữ đường tương đối; giữ nguyên Ingress & macOS", async () => {
   const server = createMockServer({
-    appearanceByAccount: { "root-111": { ten_mien_cong_khai: "ralo.home-labs.io.vn" } },
+    appearanceByAccount: { "root-111": { ten_mien_cong_khai: "ralo.example.net" } },
   });
   const page = createPageVm({ server });
   await page.ready();
 
-  assert.equal(page.hooks.getPublicDomain(), "ralo.home-labs.io.vn");
-  assert.equal(page.hooks.publicOrigin(), "https://ralo.home-labs.io.vn");
+  assert.equal(page.hooks.getPublicDomain(), "ralo.example.net");
+  assert.equal(page.hooks.publicOrigin(), "https://ralo.example.net");
 
   const win1 = page.hooks.openCallWindow("root-111");
   assert.equal(page.openCalls.length, 1);
-  assert.equal(page.openCalls[0].url, "https://ralo.home-labs.io.vn/call?account=root-111");
+  assert.equal(page.openCalls[0].url, "https://ralo.example.net/call?account=root-111");
 
   // Đóng cửa sổ gọi: gửi postMessage tới cả callWinOrigin() và publicOrigin(), không dùng "*"
   page.hooks.closeCallWindow();
   assert.equal(win1.sent.length, 2);
   assert.deepEqual(
     win1.sent.map((m) => m.targetOrigin),
-    ["https://172.16.10.200:8095", "https://ralo.home-labs.io.vn"],
+    ["https://192.0.2.10:8095", "https://ralo.example.net"],
   );
   for (const m of win1.sent) assert.notEqual(m.targetOrigin, "*");
 
@@ -538,14 +538,14 @@ test("2. openCallWindow & buildCallWindowUrl: có ten_mien_cong_khai dùng https
   assert.ok(page.hooks.callWinOpen());
   page.ctx.dispatchEvent({ type: "message", origin: "https://evil.example", data: { type: "ralo_callwin_closed", account: "root-111" } });
   assert.equal(page.hooks.callWinOpen(), true, "origin lạ không được đóng trạng thái callWin");
-  page.ctx.dispatchEvent({ type: "message", origin: "https://ralo.home-labs.io.vn", data: { type: "ralo_callwin_closed", account: "root-111" } });
+  page.ctx.dispatchEvent({ type: "message", origin: "https://ralo.example.net", data: { type: "ralo_callwin_closed", account: "root-111" } });
   assert.equal(page.hooks.callWinOpen(), false, "origin công khai hợp lệ phải đồng bộ đóng callWin");
   assert.ok(win2);
 
   // Không có account => không gắn ?account=
   page.hooks.S.uid = "";
   page.hooks.S.calls.active = null;
-  assert.equal(page.hooks.buildCallWindowUrl(), "https://ralo.home-labs.io.vn/call");
+  assert.equal(page.hooks.buildCallWindowUrl(), "https://ralo.example.net/call");
   page.hooks.S.uid = "root-111";
 
   // HA Ingress: luôn giữ prefix ingress, không chèn domain công khai
@@ -567,43 +567,43 @@ test("2. openCallWindow & buildCallWindowUrl: có ten_mien_cong_khai dùng https
 
 test("3. buildExportUrl & setNotifyPref ưu tiên https://<ten_mien_cong_khai> và fallback về origin/host đang mở khi rỗng", async () => {
   const server = createMockServer({
-    appearanceByAccount: { "root-111": { ten_mien_cong_khai: "ralo.home-labs.io.vn" } },
+    appearanceByAccount: { "root-111": { ten_mien_cong_khai: "ralo.example.net" } },
   });
   const page = createPageVm({
     server,
     isSecureContext: false,
     location: {
-      origin: "http://172.16.10.200:8095",
-      host: "172.16.10.200:8095",
+      origin: "http://192.0.2.10:8095",
+      host: "192.0.2.10:8095",
       pathname: "/",
       search: "?account=root-111",
       hash: "#/user/peer1",
-      href: "http://172.16.10.200:8095/?account=root-111#/user/peer1",
+      href: "http://192.0.2.10:8095/?account=root-111#/user/peer1",
     },
   });
   await page.ready();
 
   // buildExportUrl khi có tên miền công khai
   const exportWithPub = page.hooks.buildExportUrl({ type: "user", id: "peer1" }, { format: "html" });
-  const parsedPub = new URL(exportWithPub, "http://172.16.10.200:8095");
-  assert.equal(parsedPub.searchParams.get("origin"), "https://ralo.home-labs.io.vn");
+  const parsedPub = new URL(exportWithPub, "http://192.0.2.10:8095");
+  assert.equal(parsedPub.searchParams.get("origin"), "https://ralo.example.net");
 
   // setNotifyPref khi isSecureContext=false và có tên miền công khai
   const okWithPub = await page.hooks.setNotifyPref(true);
   assert.equal(okWithPub, false);
   const toastWithPub = page.byId.get("toast").textContent;
-  assert.ok(toastWithPub.includes("https://ralo.home-labs.io.vn/?account=root-111#/user/peer1"), toastWithPub);
-  assert.ok(!toastWithPub.includes("172.16.10.200"), toastWithPub);
+  assert.ok(toastWithPub.includes("https://ralo.example.net/?account=root-111#/user/peer1"), toastWithPub);
+  assert.ok(!toastWithPub.includes("192.0.2.10"), toastWithPub);
 
   // Xoá tên miền công khai => giữ origin/host đang mở như cũ
   page.hooks.S.publicDomain = "";
   const exportFallback = page.hooks.buildExportUrl({ type: "user", id: "peer1" }, { format: "html" });
-  const parsedFallback = new URL(exportFallback, "http://172.16.10.200:8095");
-  assert.equal(parsedFallback.searchParams.get("origin"), "http://172.16.10.200:8095");
+  const parsedFallback = new URL(exportFallback, "http://192.0.2.10:8095");
+  assert.equal(parsedFallback.searchParams.get("origin"), "http://192.0.2.10:8095");
 
   await page.hooks.setNotifyPref(true);
   const toastFallback = page.byId.get("toast").textContent;
-  assert.ok(toastFallback.includes("https://172.16.10.200:8095/?account=root-111#/user/peer1"), toastFallback);
+  assert.ok(toastFallback.includes("https://192.0.2.10:8095/?account=root-111#/user/peer1"), toastFallback);
 });
 
 test("4. Giao diện setUi(), validate, lưu bền qua tải lại trang, giữ qua Look.set(), xoá rỗng, chặn non-admin và đổi tài khoản", async () => {
@@ -617,12 +617,12 @@ test("4. Giao diện setUi(), validate, lưu bền qua tải lại trang, giữ 
   const domSave = uiSec.querySelector("#set-public-domain-save");
   const domErr = uiSec.querySelector("#set-public-domain-err");
   assert.ok(domIn && domSave && domErr, "setUi() phải hiển thị đủ input, nút Lưu và vùng lỗi");
-  assert.equal(domIn.getAttribute("placeholder"), "ralo.home-labs.io.vn");
+  assert.equal(domIn.getAttribute("placeholder"), "ralo.example.net");
   assert.ok(uiSec.textContent.includes("dùng khi truy cập qua tên miền/Tunnel; để trống = dùng địa chỉ đang mở") || uiSec.textContent.includes("Dùng khi truy cập qua tên miền/Tunnel; để trống = dùng địa chỉ đang mở"));
 
   // Nhập sai định dạng => hiện lỗi ngay, không gửi POST
   server.state.fetchCalls.length = 0;
-  domIn.value = "https://ralo.home-labs.io.vn/bad";
+  domIn.value = "https://ralo.example.net/bad";
   domSave.click();
   await sleep(20);
   assert.equal(domErr.hidden, false);
@@ -630,34 +630,34 @@ test("4. Giao diện setUi(), validate, lưu bền qua tải lại trang, giữ 
   assert.equal(server.state.fetchCalls.filter((c) => c.method === "POST").length, 0);
 
   // Nhập hợp lệ (kèm khoảng trắng + chữ hoa) => POST và chuẩn hoá
-  domIn.value = "  Ralo.Home-Labs.IO.VN ";
+  domIn.value = "  Ralo.Example.NET ";
   domSave.click();
   await vm1.ready();
   assert.equal(domErr.hidden, true);
-  assert.equal(domIn.value, "ralo.home-labs.io.vn");
-  assert.equal(vm1.hooks.getPublicDomain(), "ralo.home-labs.io.vn");
-  assert.equal(server.state.appearanceByAccount["root-111"].ten_mien_cong_khai, "ralo.home-labs.io.vn");
+  assert.equal(domIn.value, "ralo.example.net");
+  assert.equal(vm1.hooks.getPublicDomain(), "ralo.example.net");
+  assert.equal(server.state.appearanceByAccount["root-111"].ten_mien_cong_khai, "ralo.example.net");
 
   // Đổi theme qua Look.set() => ten_mien_cong_khai vẫn được giữ
   vm1.Look.set({ theme: "dark" });
   await sleep(250);
   await vm1.ready();
   assert.equal(server.state.appearanceByAccount["root-111"].theme, "dark");
-  assert.equal(server.state.appearanceByAccount["root-111"].ten_mien_cong_khai, "ralo.home-labs.io.vn");
+  assert.equal(server.state.appearanceByAccount["root-111"].ten_mien_cong_khai, "ralo.example.net");
 
   // Tải lại trang (VM mới) => nạp lại ten_mien_cong_khai từ /api/settings/appearance
   const vm2 = createPageVm({ storage, server });
   await vm2.ready();
-  assert.equal(vm2.hooks.getPublicDomain(), "ralo.home-labs.io.vn");
+  assert.equal(vm2.hooks.getPublicDomain(), "ralo.example.net");
   const uiSec2 = await vm2.hooks.setUi();
-  assert.equal(uiSec2.querySelector("#set-public-domain").value, "ralo.home-labs.io.vn");
+  assert.equal(uiSec2.querySelector("#set-public-domain").value, "ralo.example.net");
 
   // Non-admin bị server trả 403 chi_quan_tri => không làm đổi S.publicDomain hiện tại
   server.state.isAdmin = false;
   const uiErrRes = await vm2.hooks.savePublicDomain("other.example.com");
   assert.equal(uiErrRes.ok, false);
   assert.equal(uiErrRes.error, "chi_quan_tri");
-  assert.equal(vm2.hooks.getPublicDomain(), "ralo.home-labs.io.vn");
+  assert.equal(vm2.hooks.getPublicDomain(), "ralo.example.net");
   server.state.isAdmin = true;
 
   // Xoá rỗng => lưu "" và trả openCallWindow về URL tương đối
@@ -673,8 +673,8 @@ test("4. Giao diện setUi(), validate, lưu bền qua tải lại trang, giữ 
   assert.equal(vm2.hooks.buildCallWindowUrl("root-111"), "/call?account=root-111");
 
   // Đổi tài khoản sang tài khoản phụ chưa cấu hình => reset S.publicDomain về ""
-  await vm2.hooks.savePublicDomain("ralo.home-labs.io.vn");
-  assert.equal(vm2.hooks.getPublicDomain(), "ralo.home-labs.io.vn");
+  await vm2.hooks.savePublicDomain("ralo.example.net");
+  assert.equal(vm2.hooks.getPublicDomain(), "ralo.example.net");
   server.state.defaultUid = "9100000000000002936";
   vm2.hooks.S.uid = "";
   await vm2.hooks.boot();

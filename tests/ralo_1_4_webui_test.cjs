@@ -633,7 +633,7 @@ describe("ralo 1-4 webui (P1-5/P1-6)", () => {
     assert.ok(findNode(el, (n) => n.textContent.includes("Danh thiếp Zalo")));
   });
 
-  // P1-6: nút "Thu hồi" chỉ gửi tin thỏa canUndo, bỏ tin nhận; xong thoát chế độ chọn
+  // P1-6: nút "Thu hồi" mở hộp thoại thống nhất ở tab "Thu hồi ngay", chỉ gửi tin thỏa canUndo, bỏ tin nhận; xong thoát chế độ chọn
   it("undoMulti sends only undoable selected messages and exits selection", async () => {
     const env = loadApp({ appStatus: { logged_in: true } });
     await flushMicrotasks();
@@ -649,6 +649,15 @@ describe("ralo 1-4 webui (P1-5/P1-6)", () => {
     assert.ok(btn, "sel bar must have a Thu hồi button");
     assert.equal(btn.disabled, false);
     btn.click();
+    await flushMicrotasks();
+    const dlg = findNode(env.document.body, (n) => n.id === "ad-dlg");
+    assert.ok(dlg, "clicking Thu hồi must open #ad-dlg");
+    const tabNow = findNode(dlg, (n) => n.id === "ad-tab-now");
+    assert.ok(tabNow && tabNow.textContent === "Thu hồi ngay");
+    assert.ok(tabNow.className.split(/\s+/).includes("on"), "ad-tab-now must be active");
+    const submitBtn = findNode(dlg, (n) => n.id === "ad-sched-submit");
+    assert.ok(submitBtn);
+    submitBtn.click();
     await flushMicrotasks();
     const call = lastCall(env, "/api/svc/undo_multi_message");
     assert.ok(call, "must POST /api/svc/undo_multi_message");

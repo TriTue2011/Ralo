@@ -14,19 +14,52 @@ pub const SUBCMD_FEED_DETAIL: i8 = 0;
 pub const CMD_FEED_COMMENT_LIST: i16 = 191;
 pub const SUBCMD_FEED_COMMENT_LIST: i8 = 4;
 pub const CMD_FEED_REACTIONS_LIST: i16 = 614;
-pub const SUBCMD_FEED_REACTIONS_LIST: i8 = 0;
+// Android 26.11.02 LikeDetailBusiness (p4e.java): `s1((short) 614, …, (byte) 5)`. subcmd 0 ⇒ máy chủ trả 1001.
+pub const SUBCMD_FEED_REACTIONS_LIST: i8 = 5;
+// Danh mục nền bài Nhật ký: Android tar.d() → g1v.W0(12) (BackgroundPickerView đọc danh sách nhóm 12);
+// cmd 1413/0, tham số int32 LE số nhóm. Nhóm 15 là hiệu ứng động (đo 13/12: 4 mục, không phải nền).
+pub const CMD_TYPO_CATALOG: i16 = 1413;
+pub const SUBCMD_TYPO_CATALOG: i8 = 0;
+pub const TYPO_CATALOG_GROUP_FEED: i32 = 12;
 pub const CMD_FEED_REACTION: i16 = 189;
 pub const SUBCMD_FEED_REACTION: i8 = 5;
+// tham-khao/apk-26-11-02/java-dex2/sources/defpackage/co20.java:141-177
+pub const CMD_FEED_UNREACT: i16 = 190;
+pub const SUBCMD_FEED_UNREACT: i8 = 3;
 pub const CMD_FEED_COMMENT: i16 = 188;
 pub const SUBCMD_FEED_COMMENT: i8 = 5;
 pub const CMD_FEED_POST_TEXT: i16 = 1233;
 pub const SUBCMD_FEED_POST_TEXT: i8 = 4;
 pub const CMD_FEED_POST_PHOTO: i16 = 1796;
 pub const SUBCMD_FEED_POST_PHOTO: i8 = 1;
+// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/ggj.java:7-62
+pub const CMD_FEED_POST_ALBUM: i16 = 1245;
+pub const SUBCMD_FEED_POST_ALBUM: i8 = 11;
+// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/ggj.java:166-216
+pub const CMD_FEED_POST_VIDEO: i16 = 1606;
+pub const SUBCMD_FEED_POST_VIDEO: i8 = 3;
 pub const CMD_FEED_DELETE: i16 = 296;
 pub const SUBCMD_FEED_DELETE: i8 = 0;
 pub const CMD_NOTIFICATION_ACK: i16 = 601;
 pub const SUBCMD_NOTIFICATION_ACK: i8 = 0;
+// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:4297-4329
+pub const CMD_LINK_PREVIEW: i16 = 194;
+pub const SUBCMD_LINK_PREVIEW: i8 = 1;
+// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:3461-3483
+pub const CMD_STICKER_CATES: i16 = 177;
+pub const SUBCMD_STICKER_CATES: i8 = 0;
+// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:623-657, kx7.java:40,47,63
+pub const CMD_STICKER_ITEMS: i16 = 172;
+pub const SUBCMD_STICKER_ITEMS: i8 = 4;
+// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:5619-5656
+pub const CMD_MUSIC_CATALOG: i16 = 1877;
+pub const SUBCMD_MUSIC_CATALOG: i8 = 0;
+// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:8152-8188
+pub const CMD_MUSIC_SEARCH: i16 = 1875;
+pub const SUBCMD_MUSIC_SEARCH: i8 = 0;
+// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:8022-8056
+pub const CMD_MUSIC_INFO: i16 = 1876;
+pub const SUBCMD_MUSIC_INFO: i8 = 0;
 
 pub const DEFAULT_TIMELINE_RECORD: i32 = 20;
 pub const FEED_SOURCE_TIMELINE: i16 = 101;
@@ -92,8 +125,11 @@ pub struct TypofeedInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelinePhoto {
+    #[serde(default)]
+    pub layout: Option<Value>,
     pub photo_id: i64,
     pub thumb: String,
+    #[serde(default)]
     pub origin: String,
     pub width: i32,
     pub height: i32,
@@ -101,6 +137,10 @@ pub struct TimelinePhoto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineVideo {
+    #[serde(default)]
+    pub hls: String,
+    #[serde(default)]
+    pub origin: String,
     pub video_id: String,
     pub media_id: String,
     pub thumb: String,
@@ -135,6 +175,18 @@ pub struct TimelineComment {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelinePost {
+    #[serde(default)]
+    pub album: Option<Value>,
+    #[serde(default)]
+    pub items: Vec<Value>,
+    #[serde(default)]
+    pub photo_coordinates: Option<Value>,
+    #[serde(default)]
+    pub song: Option<Value>,
+    #[serde(default)]
+    pub location: Option<Value>,
+    #[serde(default)]
+    pub tags: Vec<Value>,
     pub fid: i64,
     pub ftype: i32,
     pub author_uid: i64,
@@ -157,6 +209,10 @@ pub struct TimelinePost {
     pub top_reactions: Vec<TimelineReactionCount>,
     pub group_title: String,
     pub latest_comment: Option<TimelineComment>,
+    #[serde(default)]
+    pub sticker_id: i32,
+    #[serde(default)]
+    pub sticker_cate_id: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,14 +322,25 @@ pub fn build_comments_list_params(
     out
 }
 
-pub fn build_reactions_list_params(feed_id: i64, count: i32, last_uid: i64) -> Vec<u8> {
-    let limit = if count > 0 { count } else { 100 };
-    let mut out = Vec::with_capacity(26);
-    out.extend_from_slice(&[0_u8, 0_u8]);
+/// Bố cục theo Android p4e.java + g620.a/b/c: đầu gói 9 byte (i16 0, loại máy, phiên bản i32,
+/// i16 số lần thử lại = 0), feed_id i64, 100 i32 (Android ghi cứng), loại thiết bị i32,
+/// lastUidLoaded dạng chuỗi (i16 độ dài + UTF-8, rỗng ở trang đầu), TrackingSource rỗng
+/// (i16 0 + i32 0), sourceFeedMemoryId i64 = 0.
+pub fn build_reactions_list_params(feed_id: i64, last_uid: i64, device_type: i32) -> Vec<u8> {
+    let cursor = if last_uid > 0 { last_uid.to_string() } else { String::new() };
+    let mut out = Vec::with_capacity(41 + cursor.len());
+    out.extend_from_slice(&0_i16.to_le_bytes());
+    out.push(CLIENT_TYPE_IOS);
+    out.extend_from_slice(&CLIENT_VERSION_IOS.to_le_bytes());
+    out.extend_from_slice(&0_i16.to_le_bytes());
     out.extend_from_slice(&feed_id.to_le_bytes());
-    out.extend_from_slice(&limit.to_le_bytes());
-    out.extend_from_slice(&6_i32.to_le_bytes());
-    out.extend_from_slice(&last_uid.max(0).to_le_bytes());
+    out.extend_from_slice(&100_i32.to_le_bytes());
+    out.extend_from_slice(&device_type.to_le_bytes());
+    out.extend_from_slice(&(cursor.len() as u16).to_le_bytes());
+    out.extend_from_slice(cursor.as_bytes());
+    out.extend_from_slice(&0_i16.to_le_bytes());
+    out.extend_from_slice(&0_i32.to_le_bytes());
+    out.extend_from_slice(&0_i64.to_le_bytes());
     out
 }
 
@@ -283,10 +350,22 @@ pub fn build_react_params(
     current_reaction_id: i32,
     source: i16,
 ) -> Vec<u8> {
+    build_react_params_with_context(feed_id, new_reaction_id, current_reaction_id, source, 0)
+}
+
+/// tham-khao/apk-26-11-02/java-dex2/sources/defpackage/co20.java:17-22
+pub fn build_react_params_with_context(
+    feed_id: i64,
+    new_reaction_id: i32,
+    current_reaction_id: i32,
+    source: i16,
+    react_context: i32,
+) -> Vec<u8> {
     let json_str = format!(
-        r#"{{"new_reaction_id":{new_reaction_id},"current_reaction_id":{current_reaction_id},"enable_reactions":true,"react_context":0}}"#
+        r##"{{"new_reaction_id":{new_reaction_id},"current_reaction_id":{current_reaction_id},"enable_reactions":true,"react_context":{react_context}}}"##
     );
     let json_bytes = json_str.as_bytes();
+    let reaction_field = if new_reaction_id > 0 { new_reaction_id } else { 1 };
     let mut out = Vec::with_capacity(37 + json_bytes.len());
     out.extend_from_slice(&0_i16.to_le_bytes());
     out.push(CLIENT_TYPE_IOS);
@@ -297,7 +376,31 @@ pub fn build_react_params(
     out.extend_from_slice(&(json_bytes.len() as i32).to_le_bytes());
     out.extend_from_slice(json_bytes);
     out.extend_from_slice(&0_i16.to_le_bytes());
-    out.extend_from_slice(&1_i32.to_le_bytes());
+    out.extend_from_slice(&reaction_field.to_le_bytes());
+    out.extend_from_slice(&0_i64.to_le_bytes());
+    out
+}
+
+/// tham-khao/apk-26-11-02/java-dex2/sources/defpackage/co20.java:141-177
+pub fn build_unreact_params(
+    feed_id: i64,
+    current_reaction_id: i32,
+    source: i16,
+) -> Vec<u8> {
+    let json_str = format!(
+        r##"{{"new_reaction_id":0,"current_reaction_id":{current_reaction_id},"enable_reactions":true,"react_context":0}}"##
+    );
+    let json_bytes = json_str.as_bytes();
+    let mut out = Vec::with_capacity(33 + json_bytes.len());
+    out.extend_from_slice(&0_i16.to_le_bytes());
+    out.push(CLIENT_TYPE_IOS);
+    out.extend_from_slice(&CLIENT_VERSION_IOS.to_le_bytes());
+    out.extend_from_slice(&0_i16.to_le_bytes());
+    out.extend_from_slice(&feed_id.to_le_bytes());
+    out.extend_from_slice(&source.to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(json_bytes);
+    out.extend_from_slice(&0_i16.to_le_bytes());
     out.extend_from_slice(&0_i64.to_le_bytes());
     out
 }
@@ -345,6 +448,100 @@ pub fn build_post_comment_params(
     Ok(out)
 }
 
+/// Wire layouts: ZolaFeedComposer.swift:7-11 (text), :18-20 (photo).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostExtras {
+    #[serde(default)]
+    pub typofeed_id: i32,
+    #[serde(default)]
+    pub tags: Vec<i32>,
+    pub location: Option<PostLocation>,
+    #[serde(default)]
+    pub checkin: bool,
+    #[serde(default)]
+    pub sticker_id: i32,
+    #[serde(default)]
+    pub song: Option<PostSong>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostSong {
+    pub id: String,
+    #[serde(default)]
+    pub enable_lyric: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostLocation {
+    pub longitude: f64,
+    pub latitude: f64,
+    pub name: String,
+}
+
+impl PostExtras {
+    pub fn validate(&self) -> Result<(), MobileError> {
+        if self.typofeed_id < 0 {
+            return Err(MobileError::InvalidArgument("typofeed_id_khong_hop_le".into()));
+        }
+        if self.sticker_id < 0 {
+            return Err(MobileError::InvalidArgument("sticker_id_khong_hop_le".into()));
+        }
+        if let Some(s) = &self.song {
+            if s.id.trim().is_empty() || s.id.len() > i16::MAX as usize {
+                return Err(MobileError::InvalidArgument("song_khong_hop_le".into()));
+            }
+        }
+        if self.tags.len() > 255 || self.tags.iter().any(|id| *id <= 0) {
+            return Err(MobileError::InvalidArgument("tags_khong_hop_le".into()));
+        }
+        if let Some(l) = &self.location {
+            if !l.longitude.is_finite() || !l.latitude.is_finite()
+                || !(-180.0..=180.0).contains(&l.longitude)
+                || !(-90.0..=90.0).contains(&l.latitude) || l.name.len() > i16::MAX as usize {
+                return Err(MobileError::InvalidArgument("location_khong_hop_le".into()));
+            }
+        } else if self.checkin {
+            return Err(MobileError::InvalidArgument("checkin_thieu_location".into()));
+        }
+        Ok(())
+    }
+
+    fn append_location(&self, out: &mut Vec<u8>, wide: bool) {
+        let (lon, lat, name) = self.location.as_ref()
+            .map(|l| (l.longitude, l.latitude, l.name.as_str())).unwrap_or((-1.0, -1.0, ""));
+        out.extend_from_slice(&lon.to_le_bytes());
+        out.extend_from_slice(&lat.to_le_bytes());
+        if wide { out.extend_from_slice(&(name.len() as i32).to_le_bytes()); }
+        else { out.extend_from_slice(&(name.len() as i16).to_le_bytes()); }
+        out.extend_from_slice(name.as_bytes());
+    }
+}
+
+fn append_client_header_9b(out: &mut Vec<u8>) {
+    out.extend_from_slice(&0_i16.to_le_bytes());
+    out.push(CLIENT_TYPE_IOS);
+    out.extend_from_slice(&CLIENT_VERSION_IOS.to_le_bytes());
+    out.extend_from_slice(&0_i16.to_le_bytes());
+}
+
+fn append_song_info(out: &mut Vec<u8>, song: Option<&PostSong>) {
+    match song {
+        None => {
+            out.extend_from_slice(&0_i16.to_le_bytes());
+            out.push(0_u8);
+        }
+        Some(s) => {
+            let id_bytes = s.id.trim().as_bytes();
+            out.extend_from_slice(&(id_bytes.len() as i16).to_le_bytes());
+            out.extend_from_slice(id_bytes);
+            out.push(u8::from(s.enable_lyric));
+        }
+    }
+}
+
 pub fn build_create_text_post_params(
     text: &str,
     privacy: PostPrivacy,
@@ -352,7 +549,27 @@ pub fn build_create_text_post_params(
     timestamp_ms: i64,
     device_type: i32,
 ) -> Result<Vec<u8>, MobileError> {
-    if text.trim().is_empty() {
+    build_create_text_post_with_extras(text, privacy, typofeed, timestamp_ms, device_type, &PostExtras::default())
+}
+
+pub fn build_create_text_post_with_extras(
+    text: &str, privacy: PostPrivacy, typofeed: Option<&TypofeedInfo>,
+    timestamp_ms: i64, device_type: i32, extras: &PostExtras,
+) -> Result<Vec<u8>, MobileError> {
+    extras.validate()?;
+    if extras.sticker_id > 0 && (typofeed.is_some() || extras.typofeed_id > 0) {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:sticker.typofeed".into()));
+    }
+    if extras.song.is_some() {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:text.song".into()));
+    }
+    if typofeed.is_some() && extras.typofeed_id == 0 {
+        return Err(MobileError::InvalidArgument("typofeed_thieu_id".into()));
+    }
+    if typofeed.is_some_and(|tf| !tf.ratio.is_finite() || tf.ratio <= 0.0) {
+        return Err(MobileError::InvalidArgument("typofeed_ratio_khong_hop_le".into()));
+    }
+    if extras.sticker_id == 0 && text.trim().is_empty() {
         return Err(MobileError::InvalidArgument("Bài viết đang trống".into()));
     }
     let text_bytes = text.as_bytes();
@@ -368,32 +585,27 @@ pub fn build_create_text_post_params(
     }
 
     let mut out = Vec::with_capacity(89 + text_bytes.len());
-    out.extend_from_slice(&0_i16.to_le_bytes());
-    out.push(CLIENT_TYPE_IOS);
-    out.extend_from_slice(&CLIENT_VERSION_IOS.to_le_bytes());
-    out.extend_from_slice(&0_i16.to_le_bytes());
-    out.extend_from_slice(&0_i32.to_le_bytes());
+    append_client_header_9b(&mut out);
+    out.extend_from_slice(&extras.sticker_id.to_le_bytes());
     out.extend_from_slice(&device_type.to_le_bytes());
     out.extend_from_slice(&timestamp_ms.to_le_bytes());
     out.extend_from_slice(&(text_bytes.len() as i32).to_le_bytes());
     out.extend_from_slice(text_bytes);
-    out.push(0_u8); // no tagged friends
-    out.extend_from_slice(&(-1.0_f64).to_le_bytes());
-    out.extend_from_slice(&(-1.0_f64).to_le_bytes());
-    out.extend_from_slice(&0_i16.to_le_bytes()); // empty location name
+    out.push(extras.tags.len() as u8);
+    for id in &extras.tags { out.extend_from_slice(&id.to_le_bytes()); }
+    extras.append_location(&mut out, false);
     out.extend_from_slice(&privacy.as_i16().to_le_bytes());
     out.extend_from_slice(&0_i16.to_le_bytes()); // no custom friend list
     out.push(0_u8); // addMutualTimeline
 
+    out.extend_from_slice(&extras.typofeed_id.to_le_bytes());
     if let Some(tf) = typofeed {
-        out.extend_from_slice(&tf.typo_type.to_le_bytes());
         out.extend_from_slice(&tf.text_color.to_le_bytes());
         out.extend_from_slice(&tf.bg_color.to_le_bytes());
         out.extend_from_slice(&tf.ratio.to_le_bytes());
         out.extend_from_slice(&tf.align.to_le_bytes());
         out.extend_from_slice(&tf.type_bg_render.to_le_bytes());
     } else {
-        out.extend_from_slice(&0_i32.to_le_bytes());
         out.extend_from_slice(&(-1_i32).to_le_bytes());
         out.extend_from_slice(&(-1_i32).to_le_bytes());
         out.extend_from_slice(&(-1.0_f64).to_le_bytes());
@@ -401,7 +613,7 @@ pub fn build_create_text_post_params(
         out.extend_from_slice(&(-1_i32).to_le_bytes());
     }
 
-    out.push(0_u8); // checkin
+    out.push(u8::from(extras.checkin)); // checkin
     out.extend_from_slice(&1_i16.to_le_bytes()); // tracking source
     out.extend_from_slice(&1_i32.to_le_bytes()); // tracking params len = 1
     out.push(0_u8); // empty C string
@@ -417,6 +629,20 @@ pub fn build_create_photo_post_params(
     timestamp_ms: i64,
     device_type: i32,
 ) -> Result<Vec<u8>, MobileError> {
+    build_create_photo_post_with_extras(photo_id, caption, privacy, width, height, timestamp_ms, device_type, &PostExtras::default())
+}
+
+pub fn build_create_photo_post_with_extras(
+    photo_id: i64, caption: &str, privacy: PostPrivacy, width: i32, height: i32,
+    timestamp_ms: i64, device_type: i32, extras: &PostExtras,
+) -> Result<Vec<u8>, MobileError> {
+    extras.validate()?;
+    if extras.checkin {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:photo.checkin".into()));
+    }
+    if extras.sticker_id > 0 {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:photo.sticker_id".into()));
+    }
     if photo_id <= 0 {
         return Err(MobileError::InvalidArgument("Mã ảnh không hợp lệ".into()));
     }
@@ -439,38 +665,281 @@ pub fn build_create_photo_post_params(
     let params_bytes = PHOTO_POST_TRACKING_PARAMS.as_bytes();
 
     let mut out = Vec::with_capacity(101 + caption_bytes.len() + params_bytes.len());
-    out.extend_from_slice(&0_i16.to_le_bytes());
-    out.push(CLIENT_TYPE_IOS);
-    out.extend_from_slice(&CLIENT_VERSION_IOS.to_le_bytes());
-    out.extend_from_slice(&0_i16.to_le_bytes());
+    append_client_header_9b(&mut out);
     out.extend_from_slice(&photo_id.to_le_bytes());
     out.extend_from_slice(&timestamp_ms.to_le_bytes());
     out.extend_from_slice(&(caption_bytes.len() as i32).to_le_bytes());
     out.extend_from_slice(caption_bytes);
-    out.extend_from_slice(&0_i32.to_le_bytes()); // no tagged friends
+    out.extend_from_slice(&(extras.tags.len() as i32).to_le_bytes());
+    for id in &extras.tags { out.extend_from_slice(&id.to_le_bytes()); }
     out.extend_from_slice(&device_type.to_le_bytes());
-    out.extend_from_slice(&(-1.0_f64).to_le_bytes());
-    out.extend_from_slice(&(-1.0_f64).to_le_bytes());
-    out.extend_from_slice(&0_i32.to_le_bytes()); // empty location name
+    extras.append_location(&mut out, true);
     out.extend_from_slice(&(privacy.as_i16() as i32).to_le_bytes());
     out.extend_from_slice(&0_i32.to_le_bytes()); // no custom friend list
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
     out.push(0_u8);
     out.extend_from_slice(&0_i32.to_le_bytes());
-    out.extend_from_slice(&0_i32.to_le_bytes()); // typofeed = 0
+    out.extend_from_slice(&extras.typofeed_id.to_le_bytes()); // server template ID
     out.extend_from_slice(&PHOTO_POST_TRACKING_SOURCE.to_le_bytes());
     out.extend_from_slice(&(params_bytes.len() as i32).to_le_bytes());
     out.extend_from_slice(params_bytes);
     out.extend_from_slice(&0_i64.to_le_bytes());
+    append_song_info(&mut out, extras.song.as_ref());
     out.extend_from_slice(&0_i16.to_le_bytes());
-    out.push(0_u8);
+    Ok(out)
+}
+
+/// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/ggj.java:7-62, rt9.java:167-202
+pub fn build_create_album_post_params(
+    photos: &[(i64, i32, i32)],
+    caption: &str,
+    privacy: PostPrivacy,
+    timestamp_ms: i64,
+    device_type: i32,
+    extras: &PostExtras,
+) -> Result<Vec<u8>, MobileError> {
+    extras.validate()?;
+    if extras.checkin {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:album.checkin".into()));
+    }
+    if extras.sticker_id > 0 {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:album.sticker_id".into()));
+    }
+    if !(2..=20).contains(&photos.len()) {
+        return Err(MobileError::InvalidArgument(
+            "Số lượng ảnh album phải từ 2 đến 20".into(),
+        ));
+    }
+    if photos.iter().any(|&(pid, w, h)| pid <= 0 || w <= 0 || h <= 0) {
+        return Err(MobileError::InvalidArgument(
+            "Thông tin ảnh album không hợp lệ".into(),
+        ));
+    }
+    let caption_bytes = caption.as_bytes();
+    if caption_bytes.len() > MAX_POST_UTF8_BYTES {
+        return Err(MobileError::InvalidArgument(
+            "Chú thích vượt quá 10000 byte".into(),
+        ));
+    }
+    if timestamp_ms <= 0 {
+        return Err(MobileError::InvalidArgument(
+            "Thời điểm đăng bài không hợp lệ".into(),
+        ));
+    }
+    let params_bytes = PHOTO_POST_TRACKING_PARAMS.as_bytes();
+
+    let mut out = Vec::with_capacity(140 + photos.len() * 16 + caption_bytes.len() + params_bytes.len());
+    out.extend_from_slice(&(photos.len() as i32).to_le_bytes());
+    for &(pid, _, _) in photos {
+        out.extend_from_slice(&pid.to_le_bytes());
+    }
+    out.extend_from_slice(&device_type.to_le_bytes());
+    out.extend_from_slice(&(caption_bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(caption_bytes);
+    out.extend_from_slice(&(extras.tags.len() as i32).to_le_bytes());
+    for id in &extras.tags {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out.extend_from_slice(&timestamp_ms.to_le_bytes());
+    extras.append_location(&mut out, true);
+    out.extend_from_slice(&(privacy.as_i16() as i32).to_le_bytes());
+    out.extend_from_slice(&0_i32.to_le_bytes());
+    for &(_, w, h) in photos {
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+    }
+    out.push(0_u8); // addMutualTimeline
+    out.extend_from_slice(&extras.typofeed_id.to_le_bytes());
+    append_client_header_9b(&mut out);
+    out.extend_from_slice(&PHOTO_POST_TRACKING_SOURCE.to_le_bytes());
+    out.extend_from_slice(&(params_bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(params_bytes);
+    out.extend_from_slice(&0_i64.to_le_bytes()); // profileAlbumId
+    append_song_info(&mut out, extras.song.as_ref());
+    for _ in 0..6 {
+        out.extend_from_slice(&0_i32.to_le_bytes()); // layoutType + 5 gradient/color fields
+    }
+    out.extend_from_slice(&1_i16.to_le_bytes()); // layoutSubType = 1
+    out.extend_from_slice(&0_i16.to_le_bytes()); // hasGroupChatInfo = 0
+    Ok(out)
+}
+
+/// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:4297-4329
+pub fn build_link_preview_params(url: &str) -> Result<Vec<u8>, MobileError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > i16::MAX as usize {
+        return Err(MobileError::InvalidArgument("URL xem trước không hợp lệ".into()));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(7 + bytes.len());
+    out.push(CLIENT_TYPE_IOS);
+    out.extend_from_slice(&CLIENT_VERSION_IOS.to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as i16).to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+/// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:3461-3483
+pub fn build_sticker_cates_params() -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    out.extend_from_slice(&1_i16.to_le_bytes());
     out.extend_from_slice(&0_i16.to_le_bytes());
+    out.extend_from_slice(&0_i16.to_le_bytes());
+    out.extend_from_slice(&0_i16.to_le_bytes());
+    out.extend_from_slice(&0_i16.to_le_bytes());
+    out
+}
+
+/// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:623-657, kx7.java:40,47,63
+pub fn build_sticker_items_params(
+    cate_id: i32,
+    source: i32,
+    order: i32,
+) -> Result<Vec<u8>, MobileError> {
+    if cate_id <= 0 {
+        return Err(MobileError::InvalidArgument("Mã bộ sticker không hợp lệ".into()));
+    }
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(&cate_id.to_le_bytes());
+    out.extend_from_slice(&source.to_le_bytes());
+    out.extend_from_slice(&order.to_le_bytes());
+    Ok(out)
+}
+
+/// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:5619-5656
+pub fn build_music_catalog_params(cate_id: i16, page_size: i16, page: i16, lang: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    append_client_header_9b(&mut out);
+    out.extend_from_slice(&cate_id.to_le_bytes());
+    out.extend_from_slice(&page_size.to_le_bytes());
+    out.extend_from_slice(&page.to_le_bytes());
+    out.push(lang);
+    out
+}
+
+/// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:8152-8188
+pub fn build_music_search_params(
+    query: &str,
+    count: i16,
+    country_code: i16,
+) -> Result<Vec<u8>, MobileError> {
+    let q = query.trim();
+    if q.is_empty() || q.len() > 1024 {
+        return Err(MobileError::InvalidArgument("Từ khoá tìm nhạc không hợp lệ".into()));
+    }
+    let bytes = q.as_bytes();
+    let mut out = Vec::with_capacity(17 + bytes.len());
+    append_client_header_9b(&mut out);
+    out.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&country_code.to_le_bytes());
+    Ok(out)
+}
+
+/// tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:8022-8056
+pub fn build_music_info_params(song_id: &str) -> Result<Vec<u8>, MobileError> {
+    let id = song_id.trim();
+    if id.is_empty() || id.len() > 1024 {
+        return Err(MobileError::InvalidArgument("Mã bài hát không hợp lệ".into()));
+    }
+    let bytes = id.as_bytes();
+    let mut out = Vec::with_capacity(13 + bytes.len());
+    append_client_header_9b(&mut out);
+    out.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(bytes);
     Ok(out)
 }
 
 pub fn build_delete_post_params(feed_id: i64) -> Vec<u8> {
     feed_id.to_le_bytes().to_vec()
+}
+
+/// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/ggj.java:166-216, jco.java:968-976
+pub fn build_create_video_post_params(
+    video_id: &str,
+    caption: &str,
+    privacy: PostPrivacy,
+    width: i32,
+    height: i32,
+    timestamp_ms: i64,
+    extras: &PostExtras,
+) -> Result<Vec<u8>, MobileError> {
+    extras.validate()?;
+    if extras.checkin {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:video.checkin".into()));
+    }
+    if extras.sticker_id > 0 {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:video.sticker_id".into()));
+    }
+    if extras.song.is_some() {
+        return Err(MobileError::InvalidArgument("chua_ho_tro:video.song".into()));
+    }
+    let vid_trimmed = video_id.trim();
+    if vid_trimmed.is_empty() || vid_trimmed.len() > 1024 {
+        return Err(MobileError::InvalidArgument("Mã video không hợp lệ".into()));
+    }
+    if width <= 0 || height <= 0 {
+        return Err(MobileError::InvalidArgument(
+            "Kích thước video không hợp lệ".into(),
+        ));
+    }
+    let caption_bytes = caption.as_bytes();
+    if caption_bytes.len() > MAX_POST_UTF8_BYTES {
+        return Err(MobileError::InvalidArgument(
+            "Chú thích vượt quá 10000 byte".into(),
+        ));
+    }
+    if timestamp_ms <= 0 {
+        return Err(MobileError::InvalidArgument(
+            "Thời điểm đăng bài không hợp lệ".into(),
+        ));
+    }
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    {
+        use std::io::Write as _;
+        encoder
+            .write_all(b"")
+            .map_err(|e| MobileError::Crypto(format!("gzip cameraLog failed: {e}")))?;
+    }
+    let gzip_camera_log = encoder
+        .finish()
+        .map_err(|e| MobileError::Crypto(format!("gzip cameraLog finish failed: {e}")))?;
+
+    let vid_bytes = vid_trimmed.as_bytes();
+    let params_bytes = PHOTO_POST_TRACKING_PARAMS.as_bytes();
+    let mut out = Vec::with_capacity(
+        110 + vid_bytes.len() + caption_bytes.len() + gzip_camera_log.len() + params_bytes.len(),
+    );
+    out.push(CLIENT_TYPE_IOS);
+    out.extend_from_slice(&CLIENT_VERSION_IOS.to_le_bytes());
+    out.extend_from_slice(&1_i32.to_le_bytes());
+    out.extend_from_slice(&(vid_bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(vid_bytes);
+    out.extend_from_slice(&(caption_bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(caption_bytes);
+    out.extend_from_slice(&(extras.tags.len() as i32).to_le_bytes());
+    for id in &extras.tags {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out.extend_from_slice(&timestamp_ms.to_le_bytes());
+    extras.append_location(&mut out, true);
+    out.extend_from_slice(&(privacy.as_i16() as i32).to_le_bytes());
+    out.extend_from_slice(&0_i32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.push(0_u8); // addMutualTimeline
+    out.extend_from_slice(&0_i32.to_le_bytes());
+    out.extend_from_slice(&(gzip_camera_log.len() as i32).to_le_bytes());
+    out.extend_from_slice(&gzip_camera_log);
+    out.extend_from_slice(&extras.typofeed_id.to_le_bytes());
+    out.extend_from_slice(&PHOTO_POST_TRACKING_SOURCE.to_le_bytes());
+    out.extend_from_slice(&(params_bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(params_bytes);
+    out.extend_from_slice(&0_i64.to_le_bytes()); // profileAlbumId
+    Ok(out)
 }
 
 pub fn build_notification_ack_params(ids: &[i64]) -> Vec<u8> {
@@ -600,16 +1069,17 @@ fn parse_photo(raw: &Value, dimension: Option<&Value>) -> Option<TimelinePhoto> 
     }
     let dim = dimension.and_then(Value::as_object);
     let width = dim
-        .map(|d| val_i32(d.get("width")))
+        .map(|d| val_i32(d.get("w").or_else(|| d.get("width"))))
         .filter(|&w| w > 0)
         .unwrap_or_else(|| val_i32(obj.get("width")));
     let height = dim
-        .map(|d| val_i32(d.get("height")))
+        .map(|d| val_i32(d.get("h").or_else(|| d.get("height"))))
         .filter(|&h| h > 0)
         .unwrap_or_else(|| val_i32(obj.get("height")));
     let resolved_thumb = if thumb.is_empty() { origin.clone() } else { thumb };
     let resolved_origin = if origin.is_empty() { resolved_thumb.clone() } else { origin };
     Some(TimelinePhoto {
+        layout: obj.get("layout").cloned(),
         photo_id: val_i64(obj.get("photoid").or_else(|| obj.get("photo_id"))),
         thumb: resolved_thumb,
         origin: resolved_origin,
@@ -623,13 +1093,16 @@ fn parse_video(content: &serde_json::Map<String, Value>) -> Option<TimelineVideo
     let video_id = first_non_empty_str(vid, &["videoid", "video_id", "id"]);
     let media_id = first_non_empty_str(vid, &["media_id", "mediaId"]);
     let thumb = first_non_empty_str(vid, &["thumb", "thumbUrl", "poster"]);
-    if video_id.is_empty() && media_id.is_empty() && thumb.is_empty() {
+    if video_id.is_empty() && media_id.is_empty() && thumb.is_empty()
+        && val_str(vid.get("origin")).is_empty() && val_str(vid.get("hls")).is_empty() {
         return None;
     }
     let dim = content.get("video_dimension").and_then(Value::as_object);
-    let width = dim.map_or(0, |d| val_i32(d.get("width")));
-    let height = dim.map_or(0, |d| val_i32(d.get("height")));
+    let width = dim.map_or(0, |d| val_i32(d.get("w").or_else(|| d.get("width"))));
+    let height = dim.map_or(0, |d| val_i32(d.get("h").or_else(|| d.get("height"))));
     Some(TimelineVideo {
+        hls: val_str(vid.get("hls")),
+        origin: val_str(vid.get("origin")),
         video_id,
         media_id,
         thumb,
@@ -641,7 +1114,7 @@ fn parse_video(content: &serde_json::Map<String, Value>) -> Option<TimelineVideo
 fn parse_link(content: &serde_json::Map<String, Value>) -> Option<TimelineLink> {
     let title = val_str(content.get("link_title"));
     let href = val_str(content.get("link_href"));
-    let image = val_str(content.get("link_image"));
+    let image = first_non_empty_str(content, &["link_image_original", "link_image"]);
     let source = val_str(content.get("link_source"));
     if title.is_empty() && href.is_empty() && image.is_empty() {
         return None;
@@ -655,15 +1128,8 @@ fn parse_link(content: &serde_json::Map<String, Value>) -> Option<TimelineLink> 
 }
 
 fn parse_typofeed_info(content: &serde_json::Map<String, Value>) -> Option<TypofeedInfo> {
-    let info = content.get("typofeed_info")?.as_object()?;
-    Some(TypofeedInfo {
-        typo_type: val_i32(info.get("typo_type")),
-        bg_color: val_i32(info.get("bg_color")),
-        text_color: val_i32(info.get("text_color")),
-        align: val_i32(info.get("align")),
-        ratio: val_f64(info.get("ratio")).unwrap_or(0.0),
-        type_bg_render: val_i32(info.get("type_bg_render")),
-    })
+    let info: TypofeedInfo = serde_json::from_value(content.get("typofeed_info")?.clone()).ok()?;
+    (info.ratio.is_finite() && info.ratio > 0.0).then_some(info)
 }
 
 pub fn parse_comment(raw: &Value) -> Option<TimelineComment> {
@@ -793,7 +1259,20 @@ fn parse_post_from_item(item: &Value, group_title: &str) -> Option<TimelinePost>
         }
     });
 
+    let sticker_id = content
+        .map_or(0, |c| val_i32(c.get("stickerId").or_else(|| c.get("sticker_id"))))
+        .max(0);
+    let sticker_cate_id = content
+        .map_or(0, |c| val_i32(c.get("cateId").or_else(|| c.get("cate_id"))))
+        .max(0);
+
     Some(TimelinePost {
+        album: content.and_then(|c| c.get("album")).cloned(),
+        items: content.and_then(|c| c.get("items")).and_then(Value::as_array).cloned().unwrap_or_default(),
+        photo_coordinates: content.and_then(|c| c.get("photo_coordinates")).cloned(),
+        song: content.and_then(|c| c.get("song")).cloned(),
+        location: content.and_then(|c| c.get("location")).cloned(),
+        tags: content.and_then(|c| c.get("tags")).or_else(|| obj.get("tags")).and_then(Value::as_array).cloned().unwrap_or_default(),
         fid,
         ftype,
         author_uid,
@@ -816,6 +1295,8 @@ fn parse_post_from_item(item: &Value, group_title: &str) -> Option<TimelinePost>
         top_reactions,
         group_title: group_title.to_owned(),
         latest_comment: obj.get("comment").and_then(parse_comment),
+        sticker_id,
+        sticker_cate_id,
     })
 }
 
@@ -1247,6 +1728,413 @@ pub fn parse_push_notifications(body: &[u8]) -> (Vec<TimelineNotification>, Vec<
     (notifs, ack_ids)
 }
 
+/// tham-khao/apk-26-11-02/java-dex4/sources/com/zing/zalo/control/LinkAttachment.java:19-65
+pub fn parse_link_preview(data: &Value) -> Value {
+    let empty = serde_json::Map::new();
+    let obj = data.as_object().unwrap_or(&empty);
+    let url = val_str(obj.get("url"));
+    let title = val_str(obj.get("title"));
+    let desc = first_non_empty_str(obj, &["link_desc", "desc"]);
+    let source = first_non_empty_str(obj, &["src", "source"]);
+    let thumb = obj
+        .get("thumbs")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .map(|v| val_str(Some(v)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| val_str(obj.get("thumb")));
+    let width = val_i32(obj.get("tWidth").or_else(|| obj.get("width")));
+    let height = val_i32(obj.get("tHeight").or_else(|| obj.get("height")));
+    let icon = first_non_empty_str(obj, &["icon", "logo"]);
+    serde_json::json!({
+        "url": url,
+        "title": title,
+        "desc": desc,
+        "source": source,
+        "thumb": thumb,
+        "width": width,
+        "height": height,
+        "icon": icon,
+    })
+}
+
+/// tham-khao/apk-26-11-02/java-dex5/sources/defpackage/coo.java:31-150
+pub fn parse_sticker_cates(data: &Value) -> Vec<Value> {
+    let Some(arr) = data
+        .get("cates")
+        .and_then(Value::as_array)
+        .or_else(|| data.get("data").and_then(|d| d.get("cates")).and_then(Value::as_array))
+        .or_else(|| data.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let id_i64 = first_pos_i64(obj, &["id", "cateId", "cate_id"]);
+        let Ok(id) = i32::try_from(id_i64) else {
+            continue;
+        };
+        if id <= 0 {
+            continue;
+        }
+        let name = val_str(obj.get("name"));
+        let desc = val_str(obj.get("desc"));
+        let icon = first_non_empty_str(obj, &["iconPreview", "iconUrl", "icon"]);
+        let thumb = first_non_empty_str(obj, &["thumbImg", "thumbUrl", "thumb"]);
+        let total_image = val_i32(obj.get("totalImage").or_else(|| obj.get("total_image")));
+        let source = val_str(obj.get("source"));
+        out.push(serde_json::json!({
+            "id": id,
+            "name": name,
+            "desc": desc,
+            "icon": icon,
+            "thumb": thumb,
+            "total_image": total_image,
+            "source": source,
+        }));
+    }
+    out
+}
+
+/// tham-khao/apk-26-11-02/java-dex3/sources/defpackage/jx7.java:118-210, soo.java:14-60, d17.java:55
+pub fn parse_sticker_items(data: &Value, fallback_cate_id: i32) -> Vec<Value> {
+    let Some(arr) = data
+        .get("list")
+        .and_then(Value::as_array)
+        .or_else(|| data.get("data").and_then(|d| d.get("list")).and_then(Value::as_array))
+        .or_else(|| data.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let id_i64 = first_pos_i64(obj, &["id", "stickerId", "sticker_id"]);
+        let Ok(id) = i32::try_from(id_i64) else {
+            continue;
+        };
+        if id <= 0 {
+            continue;
+        }
+        let raw_cate = val_i32(obj.get("cateId").or_else(|| obj.get("cate_id")));
+        let cate_id = if raw_cate > 0 { raw_cate } else { fallback_cate_id };
+        let text = val_str(obj.get("text"));
+        let st_type = val_i32(obj.get("type"));
+        let thumb = first_non_empty_str(obj, &["thumbUrl", "uri", "url", "thumb"]);
+        let url = if thumb.starts_with("https://") || thumb.starts_with("http://") {
+            thumb.clone()
+        } else {
+            format!(
+                "{}/api/emoticon/sticker?&eid={id}&size=130",
+                crate::mobile::constants::DEFAULT_STICKERS_DOWNLOAD_HOST.trim_end_matches('/')
+            )
+        };
+        let resolved_thumb = if thumb.is_empty() { url.clone() } else { thumb };
+        out.push(serde_json::json!({
+            "id": id,
+            "cate_id": cate_id,
+            "text": text,
+            "type": st_type,
+            "url": url,
+            "thumb": resolved_thumb,
+        }));
+    }
+    out
+}
+
+/// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/rco.java:20-54, rf0.java:766-801, p3h.java:121-134
+pub fn parse_music_songs(data: &Value) -> Vec<Value> {
+    let entries: Vec<&Value> = if let Some(arr) = data
+        .get("songs")
+        .and_then(Value::as_array)
+        .or_else(|| data.get("data").and_then(|d| d.get("songs")).and_then(Value::as_array))
+        .or_else(|| data.as_array())
+        .or_else(|| data.get("data").and_then(Value::as_array))
+    {
+        arr.iter().collect()
+    } else if data
+        .as_object()
+        .is_some_and(|o| o.contains_key("id") || o.contains_key("song_id"))
+    {
+        vec![data]
+    } else if let Some(inner) = data.get("data").filter(|d| {
+        d.as_object()
+            .is_some_and(|o| o.contains_key("id") || o.contains_key("song_id"))
+    }) {
+        vec![inner]
+    } else {
+        Vec::new()
+    };
+
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let id = first_non_empty_str(obj, &["id", "song_id"]);
+        if id.is_empty() {
+            continue;
+        }
+        out.push(serde_json::json!({
+            "id": id,
+            "name": first_non_empty_str(obj, &["name", "title"]),
+            "artist": first_non_empty_str(obj, &["artist", "singer"]),
+            "thumb": first_non_empty_str(obj, &["thumb", "thumbRec", "cover"]),
+            "url": first_non_empty_str(obj, &["url", "redirectUrl"]),
+            "lyric": val_str(obj.get("lyric")),
+            "cate": val_i32(obj.get("cate")),
+        }));
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedReactionItem {
+    pub id: i32,
+    pub name_vi: String,
+    pub name_en: String,
+    pub effect_id: String,
+    pub effect_text: String,
+    pub enable_post: bool,
+    pub text_color_light: i32,
+    pub text_color_dark: i32,
+    pub bg_color_light: i32,
+    pub bg_color_dark: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedReactionsConfig {
+    pub enabled: bool,
+    pub items: Vec<FeedReactionItem>,
+}
+
+/// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/ew9.java:15-36
+pub fn default_android_feed_reactions() -> FeedReactionsConfig {
+    FeedReactionsConfig {
+        enabled: true,
+        items: vec![
+            FeedReactionItem {
+                id: 1,
+                name_vi: "Thích".to_owned(),
+                name_en: "Like".to_owned(),
+                effect_id: "16691".to_owned(),
+                effect_text: "/-heart".to_owned(),
+                enable_post: true,
+                text_color_light: -9_764_864,
+                text_color_dark: -14_393,
+                bg_color_light: -9_253,
+                bg_color_dark: -11_403_264,
+            },
+            FeedReactionItem {
+                id: 2,
+                name_vi: "Yêu".to_owned(),
+                name_en: "Love".to_owned(),
+                effect_id: "16719".to_owned(),
+                effect_text: ":b".to_owned(),
+                enable_post: true,
+                text_color_light: -2_053_120,
+                text_color_dark: -344_064,
+                bg_color_light: -3_385,
+                bg_color_dark: -11_387_136,
+            },
+            FeedReactionItem {
+                id: 3,
+                name_vi: "Haha".to_owned(),
+                name_en: "Haha".to_owned(),
+                effect_id: "16710".to_owned(),
+                effect_text: ":>".to_owned(),
+                enable_post: true,
+                text_color_light: -2_053_120,
+                text_color_dark: -344_064,
+                bg_color_light: -3_385,
+                bg_color_dark: -11_387_136,
+            },
+            FeedReactionItem {
+                id: 4,
+                name_vi: "Wow".to_owned(),
+                name_en: "Wow".to_owned(),
+                effect_id: "16550".to_owned(),
+                effect_text: ":o".to_owned(),
+                enable_post: true,
+                text_color_light: -2_053_120,
+                text_color_dark: -344_064,
+                bg_color_light: -3_385,
+                bg_color_dark: -11_387_136,
+            },
+            FeedReactionItem {
+                id: 5,
+                name_vi: "Huhu".to_owned(),
+                name_en: "Huhu".to_owned(),
+                effect_id: "16543".to_owned(),
+                effect_text: ":-((".to_owned(),
+                enable_post: true,
+                text_color_light: -14_732_211,
+                text_color_dark: -3_680_795,
+                bg_color_light: -1_577_484,
+                bg_color_dark: -14_732_211,
+            },
+            FeedReactionItem {
+                id: 6,
+                name_vi: "Giận".to_owned(),
+                name_en: "Angry".to_owned(),
+                effect_id: "16544".to_owned(),
+                effect_text: ":-h".to_owned(),
+                enable_post: true,
+                text_color_light: -9_753_856,
+                text_color_dark: -12_627,
+                bg_color_light: -5_413,
+                bg_color_dark: -11_394_816,
+            },
+        ],
+    }
+}
+
+fn extract_feed_reactions_parts(raw: &Value) -> Option<(bool, Value, Value)> {
+    let nested_candidates = [
+        if raw.get("reaction_ids").is_some() && raw.get("reaction_info").is_some() {
+            Some(raw)
+        } else {
+            None
+        },
+        raw.get("social").and_then(|s| s.get("feed_reactions")),
+        raw.get("settings")
+            .and_then(|s| s.get("social"))
+            .and_then(|s| s.get("feed_reactions")),
+        raw.get("data")
+            .and_then(|d| d.get("settings"))
+            .and_then(|s| s.get("social"))
+            .and_then(|s| s.get("feed_reactions")),
+        raw.get("data")
+            .and_then(|d| d.get("social"))
+            .and_then(|s| s.get("feed_reactions")),
+        raw.get("social@feed_reactions"),
+        raw.get("settings")
+            .and_then(|s| s.get("social@feed_reactions")),
+        raw.get("data")
+            .and_then(|d| d.get("settings"))
+            .and_then(|s| s.get("social@feed_reactions")),
+        raw.get("data")
+            .and_then(|d| d.get("social@feed_reactions")),
+    ];
+    for cand in nested_candidates.into_iter().flatten() {
+        if let Some(fr) = cand.as_object() {
+            if let (Some(ids), Some(info)) = (fr.get("reaction_ids"), fr.get("reaction_info")) {
+                let enabled = fr
+                    .get("enable")
+                    .map(|v| v.as_bool().unwrap_or_else(|| val_i32(Some(v)) != 0))
+                    .unwrap_or(true);
+                return Some((enabled, ids.clone(), info.clone()));
+            }
+        }
+    }
+
+    let flat_candidates = [
+        Some(raw),
+        raw.get("settings"),
+        raw.get("data").and_then(|d| d.get("settings")),
+        raw.get("data"),
+    ];
+    for cand in flat_candidates.into_iter().flatten() {
+        if let Some(obj) = cand.as_object() {
+            if let (Some(ids), Some(info)) = (
+                obj.get("social@feed_reactions@reaction_ids"),
+                obj.get("social@feed_reactions@reaction_info"),
+            ) {
+                let enabled = obj
+                    .get("social@feed_reactions@enable")
+                    .map(|v| v.as_bool().unwrap_or_else(|| val_i32(Some(v)) != 0))
+                    .unwrap_or(true);
+                return Some((enabled, ids.clone(), info.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// tham-khao/apk-26-11-02/java-dex3/sources/defpackage/kw7.java:271-341
+pub fn parse_feed_reactions_config(raw: &Value) -> Option<FeedReactionsConfig> {
+    let (enabled, ids_val, info_val) = extract_feed_reactions_parts(raw)?;
+    let decoded_ids = decode_maybe_json(&ids_val);
+    let ids_arr = decoded_ids.as_array()?;
+    let decoded_info = decode_maybe_json(&info_val);
+    let info_obj = decoded_info.as_object()?;
+    let defaults = default_android_feed_reactions();
+
+    let mut items = Vec::new();
+    for id_val in ids_arr {
+        let id = val_i32(Some(id_val));
+        if id <= 0 {
+            continue;
+        }
+        let Some(entry) = info_obj.get(&id.to_string()).and_then(Value::as_object) else {
+            continue;
+        };
+        let fb = defaults.items.iter().find(|d| d.id == id);
+        let rt = entry.get("reaction_text").and_then(Value::as_object);
+        let tc = entry.get("text_color").and_then(Value::as_object);
+        let bc = entry.get("background_color").and_then(Value::as_object);
+
+        let name_vi = rt
+            .map(|m| val_str(m.get("vi")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fb.map_or_else(String::new, |d| d.name_vi.clone()));
+        let name_en = rt
+            .map(|m| val_str(m.get("en")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fb.map_or_else(String::new, |d| d.name_en.clone()));
+        let effect_id = Some(val_str(entry.get("effect_id")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fb.map_or_else(String::new, |d| d.effect_id.clone()));
+        let effect_text = Some(val_str(entry.get("effect_text")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fb.map_or_else(String::new, |d| d.effect_text.clone()));
+        let enable_post = entry
+            .get("enable_post")
+            .map(|v| v.as_bool().unwrap_or_else(|| val_i32(Some(v)) != 0))
+            .unwrap_or(false);
+        let text_color_light = tc
+            .and_then(|m| m.get("l"))
+            .map(|v| val_i32(Some(v)))
+            .unwrap_or_else(|| fb.map_or(0, |d| d.text_color_light));
+        let text_color_dark = tc
+            .and_then(|m| m.get("d"))
+            .map(|v| val_i32(Some(v)))
+            .unwrap_or_else(|| fb.map_or(0, |d| d.text_color_dark));
+        let bg_color_light = bc
+            .and_then(|m| m.get("l"))
+            .map(|v| val_i32(Some(v)))
+            .unwrap_or_else(|| fb.map_or(0, |d| d.bg_color_light));
+        let bg_color_dark = bc
+            .and_then(|m| m.get("d"))
+            .map(|v| val_i32(Some(v)))
+            .unwrap_or_else(|| fb.map_or(0, |d| d.bg_color_dark));
+
+        items.push(FeedReactionItem {
+            id,
+            name_vi,
+            name_en,
+            effect_id,
+            effect_text,
+            enable_post,
+            text_color_light,
+            text_color_dark,
+            bg_color_light,
+            bg_color_dark,
+        });
+    }
+
+    if items.is_empty() {
+        None
+    } else {
+        Some(FeedReactionsConfig { enabled, items })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,13 +2267,73 @@ mod tests {
         let json_len = u16::from_le_bytes([d[16], d[17]]) as usize;
         assert_eq!(&d[18..18 + json_len], br#"{"actID":103,"feedSrcNotification":0,"appID":"1"}"#);
 
-        let r = build_reactions_list_params(20_964_017_079, 100, 555);
-        assert_eq!(r.len(), 26);
+        // Android p4e.java: g620.a đầu gói, feed i64, 100, loại thiết bị, chuỗi lastUid, tracking, memoryId.
+        let r = build_reactions_list_params(20_964_017_079, 0, 2);
+        assert_eq!(r.len(), 41);
         assert_eq!(&r[0..2], &[0, 0]);
-        assert_eq!(&r[2..10], &20_964_017_079_i64.to_le_bytes());
-        assert_eq!(&r[10..14], &100_i32.to_le_bytes());
-        assert_eq!(&r[14..18], &6_i32.to_le_bytes());
-        assert_eq!(&r[18..26], &555_i64.to_le_bytes());
+        assert_eq!(r[2], CLIENT_TYPE_IOS);
+        assert_eq!(&r[3..7], &CLIENT_VERSION_IOS.to_le_bytes());
+        assert_eq!(&r[7..9], &[0, 0]);
+        assert_eq!(&r[9..17], &20_964_017_079_i64.to_le_bytes());
+        assert_eq!(&r[17..21], &100_i32.to_le_bytes());
+        assert_eq!(&r[21..25], &2_i32.to_le_bytes());
+        assert_eq!(&r[25..27], &[0, 0]);
+        assert_eq!(&r[27..41], &[0u8; 14]);
+        let r = build_reactions_list_params(20_964_017_079, 555, 2);
+        assert_eq!(r.len(), 44);
+        assert_eq!(&r[25..27], &3_u16.to_le_bytes());
+        assert_eq!(&r[27..30], b"555");
+    }
+
+    #[test]
+    fn text_extras_wire_layout_and_typo() {
+        // Layout from ZolaFeedComposer.swift:7-12; non-default values are synthetic,
+        // not claimed to be a captured packet. UTF-8 byte length differs from chars.
+        let extras = PostExtras { typofeed_id: 15714, tags: vec![0x01020304], location: Some(PostLocation {
+            longitude: 106.0, latitude: 10.0, name: "Huế".into(),
+        }), checkin: true, ..Default::default() };
+        let tf = TypofeedInfo { typo_type: 12, text_color: -1, bg_color: -132877,
+            ratio: 0.85, align: 1, type_bg_render: 0 };
+        let bytes = build_create_text_post_with_extras("x", PostPrivacy::OnlyMe, Some(&tf), 1, 4, &extras).unwrap();
+        assert_eq!(&bytes[30..35], &[1,4,3,2,1]);
+        assert_eq!(&bytes[35..43], &106.0_f64.to_le_bytes());
+        assert_eq!(&bytes[43..51], &10.0_f64.to_le_bytes());
+        assert_eq!(&bytes[51..53], &5_i16.to_le_bytes()); // độ dài BYTE UTF-8 («ế» = 3 byte), theo ZolaFeedComposer.swift:8
+        assert_eq!(&bytes[53..58], "Huế".as_bytes());
+        assert_eq!(&bytes[58..63], &[1,0,0,0,0]); // privacy, empty list, mutual
+        assert_eq!(&bytes[63..67], &15714_i32.to_le_bytes());
+        assert_eq!(&bytes[75..83], &0.85_f64.to_le_bytes());
+        assert_eq!(&bytes[83..91], &[1,0,0,0,0,0,0,0]);
+        assert_eq!(bytes[91], 1); // checkin
+    }
+
+    #[test]
+    fn photo_extras_wire_layout_and_reject_invalid_options() {
+        let extras = PostExtras { typofeed_id: 204737, tags: vec![7,8], location: Some(PostLocation {
+            longitude: 1.0, latitude: 2.0, name: "A".into(),
+        }), checkin: false, ..Default::default() };
+        let bytes = build_create_photo_post_with_extras(9, "", PostPrivacy::Friends, 10, 20, 1, 4, &extras).unwrap();
+        assert_eq!(&bytes[29..45], &[2,0,0,0,7,0,0,0,8,0,0,0,4,0,0,0]);
+        assert_eq!(&bytes[45..53], &1.0_f64.to_le_bytes());
+        assert_eq!(&bytes[61..70], &[1,0,0,0,b'A',0,0,0,0]);
+        assert_eq!(&bytes[74..82], &[10,0,0,0,20,0,0,0]);
+        assert_eq!(&bytes[87..91], &204737_i32.to_le_bytes());
+        let invalid = PostExtras { tags: vec![1;256], ..Default::default() };
+        assert!(build_create_text_post_with_extras("x", PostPrivacy::OnlyMe, None, 1, 4, &invalid).is_err());
+        let invalid = PostExtras { checkin: true, ..extras };
+        assert!(build_create_photo_post_with_extras(9, "", PostPrivacy::OnlyMe, 10, 20, 1, 4, &invalid).is_err());
+        let tf = TypofeedInfo { typo_type:12, text_color:0, bg_color:1, ratio:f64::NAN, align:0, type_bg_render:0 };
+        assert!(build_create_text_post_params("x", PostPrivacy::OnlyMe, Some(&tf), 1, 4).is_err());
+    }
+
+    #[test]
+    fn typofeed_id_without_info_uses_sentinels() {
+        let extras = PostExtras { typofeed_id: 204737, ..Default::default() };
+        let bytes = build_create_text_post_with_extras("x", PostPrivacy::OnlyMe, None, 1, 4, &extras).unwrap();
+        assert_eq!(&bytes[54..58], &204737_i32.to_le_bytes());
+        assert_eq!(&bytes[58..66], &[255; 8]); // color sentinels, no invented metadata
+        let invalid = PostExtras { typofeed_id: -1, ..Default::default() };
+        assert!(build_create_photo_post_with_extras(9, "", PostPrivacy::OnlyMe, 10, 20, 1, 4, &invalid).is_err());
     }
 
     #[test]
@@ -1590,5 +2538,341 @@ mod tests {
         assert_eq!(reacts.list.len(), 1);
         assert_eq!(reacts.list[0].uid, 88);
         assert_eq!(reacts.list[0].reaction_id, 3);
+    }
+
+    #[test]
+    fn album_1245_11_and_video_1606_3_wire_layouts() {
+        let extras = PostExtras {
+            typofeed_id: 111,
+            tags: vec![9001],
+            location: Some(PostLocation {
+                longitude: 106.7,
+                latitude: 10.8,
+                name: "SG".into(),
+            }),
+            song: Some(PostSong {
+                id: "ZSong1".into(),
+                enable_lyric: true,
+            }),
+            ..Default::default()
+        };
+        let album = build_create_album_post_params(
+            &[(101, 800, 600), (102, 1080, 1350)],
+            "Album cap",
+            PostPrivacy::Friends,
+            1_793_942_215_537,
+            4,
+            &extras,
+        )
+        .unwrap();
+        assert_eq!(&album[0..4], &2_i32.to_le_bytes());
+        assert_eq!(&album[4..12], &101_i64.to_le_bytes());
+        assert_eq!(&album[12..20], &102_i64.to_le_bytes());
+        assert_eq!(&album[20..24], &4_i32.to_le_bytes());
+        // Tail: 6 * 0_i32 (24B) + 1_i16 + 0_i16 (28B total)
+        let tail_start = album.len() - 28;
+        assert_eq!(&album[tail_start..tail_start + 24], &[0_u8; 24]);
+        assert_eq!(&album[tail_start + 24..tail_start + 26], &1_i16.to_le_bytes());
+        assert_eq!(&album[tail_start + 26..tail_start + 28], &0_i16.to_le_bytes());
+        assert!(album.windows(6).any(|w| w == b"ZSong1"));
+        assert!(build_create_album_post_params(&[(1, 10, 10)], "", PostPrivacy::OnlyMe, 1, 4, &PostExtras::default()).is_err());
+
+        let video = build_create_video_post_params(
+            "vid_999",
+            "Clip",
+            PostPrivacy::OnlyMe,
+            720,
+            1280,
+            1_793_942_215_537,
+            &PostExtras::default(),
+        )
+        .unwrap();
+        assert_eq!(video[0], CLIENT_TYPE_IOS);
+        assert_eq!(&video[1..5], &CLIENT_VERSION_IOS.to_le_bytes());
+        assert_eq!(&video[5..9], &1_i32.to_le_bytes());
+        assert_eq!(&video[9..13], &7_i32.to_le_bytes());
+        assert_eq!(&video[13..20], b"vid_999");
+        // Verify GZIP magic header 0x1f, 0x8b in cameraLog
+        assert!(video.windows(2).any(|w| w == [0x1f, 0x8b]));
+        assert!(build_create_video_post_params(
+            "vid_999",
+            "Clip",
+            PostPrivacy::OnlyMe,
+            720,
+            1280,
+            1,
+            &PostExtras {
+                song: Some(PostSong { id: "s1".into(), enable_lyric: false }),
+                ..Default::default()
+            }
+        ).is_err());
+    }
+
+    #[test]
+    fn sticker_song_react_unreact_and_catalog_builders() {
+        let sticker_extras = PostExtras {
+            sticker_id: 55_123,
+            ..Default::default()
+        };
+        let st_bytes = build_create_text_post_with_extras(
+            "",
+            PostPrivacy::OnlyMe,
+            None,
+            1_793_942_215_537,
+            4,
+            &sticker_extras,
+        )
+        .unwrap();
+        assert_eq!(&st_bytes[9..13], &55_123_i32.to_le_bytes());
+        assert!(build_create_text_post_with_extras(
+            "hi",
+            PostPrivacy::OnlyMe,
+            None,
+            1,
+            4,
+            &PostExtras {
+                sticker_id: 1,
+                typofeed_id: 10,
+                ..Default::default()
+            },
+        ).is_err());
+
+        let photo_with_song = build_create_photo_post_with_extras(
+            50_000_000_001,
+            "with music",
+            PostPrivacy::OnlyMe,
+            1080,
+            1080,
+            1_793_942_215_537,
+            4,
+            &PostExtras {
+                song: Some(PostSong {
+                    id: "SONG123".into(),
+                    enable_lyric: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let n = photo_with_song.len();
+        assert_eq!(&photo_with_song[n - 12..n - 10], &7_i16.to_le_bytes());
+        assert_eq!(&photo_with_song[n - 10..n - 3], b"SONG123");
+        assert_eq!(photo_with_song[n - 3], 1_u8);
+        assert_eq!(&photo_with_song[n - 2..n], &0_i16.to_le_bytes());
+
+        let react3 = build_react_params(20_964_017_079, 3, 1, FEED_SOURCE_TIMELINE);
+        let rn = react3.len();
+        assert_eq!(&react3[rn - 12..rn - 8], &3_i32.to_le_bytes());
+        assert_eq!(&react3[rn - 8..rn], &0_i64.to_le_bytes());
+
+        let unreact = build_unreact_params(20_964_017_079, 3, FEED_SOURCE_TIMELINE);
+        assert_eq!(unreact.len() + 4, react3.len());
+        assert_eq!(&unreact[unreact.len() - 10..unreact.len() - 8], &0_i16.to_le_bytes());
+        assert_eq!(&unreact[unreact.len() - 8..], &0_i64.to_le_bytes());
+
+        let lp = build_link_preview_params("https://example.com").unwrap();
+        assert_eq!(lp[0], CLIENT_TYPE_IOS);
+        assert_eq!(&lp[1..5], &CLIENT_VERSION_IOS.to_le_bytes());
+        assert_eq!(&lp[5..7], &19_i16.to_le_bytes());
+        assert_eq!(&lp[7..], b"https://example.com");
+
+        let parsed_lp = parse_link_preview(&json!({
+            "url": "https://example.com",
+            "title": "Ex",
+            "link_desc": "Desc",
+            "src": "example.com",
+            "thumbs": ["https://t.zadn.vn/1.jpg"],
+            "tWidth": 600,
+            "tHeight": 315,
+            "icon": "https://example.com/ico.png"
+        }));
+        assert_eq!(parsed_lp["desc"], "Desc");
+        assert_eq!(parsed_lp["thumb"], "https://t.zadn.vn/1.jpg");
+        assert_eq!(parsed_lp["width"], 600);
+
+        let sc = build_sticker_cates_params();
+        assert_eq!(sc, vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let mc = build_music_catalog_params(1, 20, 2, 1);
+        assert_eq!(mc.len(), 16);
+        assert_eq!(&mc[9..11], &1_i16.to_le_bytes());
+        assert_eq!(&mc[11..13], &20_i16.to_le_bytes());
+        assert_eq!(&mc[13..15], &2_i16.to_le_bytes());
+        assert_eq!(mc[15], 1);
+
+        let ms = build_music_search_params("son tung", 20, 84).unwrap();
+        assert_eq!(ms.len(), 17 + 8);
+        assert_eq!(&ms[9..13], &8_i32.to_le_bytes());
+        assert_eq!(&ms[13..21], b"son tung");
+        assert_eq!(&ms[21..23], &20_i16.to_le_bytes());
+        assert_eq!(&ms[23..25], &84_i16.to_le_bytes());
+
+        let mi = build_music_info_params("ZW1234").unwrap();
+        assert_eq!(mi.len(), 13 + 6);
+        assert_eq!(&mi[9..13], &6_i32.to_le_bytes());
+        assert_eq!(&mi[13..19], b"ZW1234");
+    }
+
+    #[test]
+    fn parses_feed_reactions_config_nested_flat_and_fallback() {
+        let nested = json!({
+            "data": {
+                "settings": {
+                    "social": {
+                        "feed_reactions": {
+                            "enable": 1,
+                            "reaction_ids": "[1, 3, 99]",
+                            "reaction_info": r##"{"1":{"enable_post":1,"reaction_text":{"vi":"Thích","en":"Like"}},"3":{"enable_post":1,"effect_id":"16710","effect_text":":>","reaction_text":{"vi":"Haha","en":"Haha"},"text_color":{"l":-1,"d":-2},"background_color":{"l":-3,"d":-4}}}"##
+                        }
+                    }
+                }
+            }
+        });
+        let cfg = parse_feed_reactions_config(&nested).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.items.len(), 2);
+        assert_eq!(cfg.items[0].id, 1);
+        assert_eq!(cfg.items[0].effect_id, "16691"); // filled from default fallback
+        assert_eq!(cfg.items[0].effect_text, "/-heart");
+        assert_eq!(cfg.items[1].id, 3);
+        assert_eq!(cfg.items[1].text_color_light, -1);
+        assert_eq!(cfg.items[1].bg_color_dark, -4);
+
+        let flat = json!({
+            "social@feed_reactions@enable": 0,
+            "social@feed_reactions@reaction_ids": [2],
+            "social@feed_reactions@reaction_info": {
+                "2": {
+                    "enable_post": 1,
+                    "reaction_text": {"vi": "Yêu", "en": "Love"}
+                }
+            }
+        });
+        let cfg2 = parse_feed_reactions_config(&flat).unwrap();
+        assert!(!cfg2.enabled);
+        assert_eq!(cfg2.items.len(), 1);
+        assert_eq!(cfg2.items[0].effect_id, "16719");
+
+        let defaults = default_android_feed_reactions();
+        assert_eq!(defaults.items.len(), 6);
+        assert_eq!(defaults.items[4].effect_text, ":-((");
+        assert_eq!(defaults.items[5].effect_text, ":-h");
+
+        let sticker_post = parse_post_from_item(&json!({
+            "fid": 900,
+            "ftype": 1,
+            "cts": 1_793_886_000_000_i64,
+            "header": {"uid": 11, "dpn": "U", "avt": ""},
+            "content": {"caption": "", "stickerId": 4242, "cateId": 77},
+            "footer": {}
+        }), "").unwrap();
+        assert_eq!(sticker_post.sticker_id, 4242);
+        assert_eq!(sticker_post.sticker_cate_id, 77);
+    }
+
+    #[test]
+    fn sticker_items_and_music_parsers_and_one_level_at_reactions() {
+        let si = build_sticker_items_params(42, 9, -1).unwrap();
+        assert_eq!(si.len(), 12);
+        assert_eq!(&si[0..4], &42_i32.to_le_bytes());
+        assert_eq!(&si[4..8], &9_i32.to_le_bytes());
+        assert_eq!(&si[8..12], &(-1_i32).to_le_bytes());
+        assert!(build_sticker_items_params(0, 9, -1).is_err());
+        assert!(build_sticker_items_params(-5, 9, -1).is_err());
+
+        let cates = parse_sticker_cates(&json!({
+            "data": {
+                "cates": [
+                    {"id": 0, "name": "invalid"},
+                    {
+                        "cateId": 42,
+                        "name": "Ami",
+                        "desc": "Cute",
+                        "iconPreview": "https://cdn.zalo/icon_p.png",
+                        "thumbImg": "https://cdn.zalo/thumb_i.png",
+                        "totalImage": 24,
+                        "source": "zalo"
+                    }
+                ]
+            }
+        }));
+        assert_eq!(cates.len(), 1);
+        assert_eq!(cates[0]["id"], 42);
+        assert_eq!(cates[0]["icon"], "https://cdn.zalo/icon_p.png");
+        assert_eq!(cates[0]["thumb"], "https://cdn.zalo/thumb_i.png");
+        assert_eq!(cates[0]["total_image"], 24);
+        assert_eq!(cates[0]["source"], "zalo");
+
+        let items = parse_sticker_items(
+            &json!({
+                "data": {
+                    "list": [
+                        {"id": 0, "text": "skip"},
+                        {"id": 100, "cateId": 10, "text": "hi", "type": 1, "thumbUrl": "https://cdn.zalo/100.png"},
+                        {"stickerId": 123, "text": "fb", "type": 2}
+                    ]
+                }
+            }),
+            42,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], 100);
+        assert_eq!(items[0]["cate_id"], 10);
+        assert_eq!(items[0]["url"], "https://cdn.zalo/100.png");
+        assert_eq!(items[0]["thumb"], "https://cdn.zalo/100.png");
+        assert_eq!(items[1]["id"], 123);
+        assert_eq!(items[1]["cate_id"], 42);
+        assert_eq!(
+            items[1]["url"],
+            "https://zalo-api.zadn.vn/api/emoticon/sticker?&eid=123&size=130"
+        );
+        assert_eq!(items[1]["thumb"], items[1]["url"]);
+
+        let songs_wrapped = parse_music_songs(&json!({
+            "data": {
+                "songs": [
+                    {"id": "", "name": "empty"},
+                    {"id": "S1", "name": "Bai 1", "artist": "Ca si", "thumbRec": "https://t/1.jpg", "redirectUrl": "https://m/1.mp3", "lyric": "la la", "cate": 3}
+                ]
+            }
+        }));
+        assert_eq!(songs_wrapped.len(), 1);
+        assert_eq!(songs_wrapped[0]["id"], "S1");
+        assert_eq!(songs_wrapped[0]["thumb"], "https://t/1.jpg");
+        assert_eq!(songs_wrapped[0]["url"], "https://m/1.mp3");
+        assert_eq!(songs_wrapped[0]["cate"], 3);
+
+        let songs_arr = parse_music_songs(&json!([
+            {"song_id": "S2", "title": "Bai 2", "singer": "A", "cover": "https://t/2.jpg", "url": "https://m/2.mp3"}
+        ]));
+        assert_eq!(songs_arr.len(), 1);
+        assert_eq!(songs_arr[0]["id"], "S2");
+        assert_eq!(songs_arr[0]["name"], "Bai 2");
+
+        let song_obj = parse_music_songs(&json!({
+            "data": {"id": "S3", "name": "Single", "artist": "B"}
+        }));
+        assert_eq!(song_obj.len(), 1);
+        assert_eq!(song_obj[0]["id"], "S3");
+
+        let one_level_at = json!({
+            "data": {
+                "settings": {
+                    "social@feed_reactions": {
+                        "enable": true,
+                        "reaction_ids": "[1, 2]",
+                        "reaction_info": {
+                            "1": {"enable_post": 1, "reaction_text": {"vi": "Thích", "en": "Like"}},
+                            "2": {"enable_post": 1, "reaction_text": {"vi": "Yêu", "en": "Love"}}
+                        }
+                    }
+                }
+            }
+        });
+        let cfg_at = parse_feed_reactions_config(&one_level_at).unwrap();
+        assert!(cfg_at.enabled);
+        assert_eq!(cfg_at.items.len(), 2);
+        assert_eq!(cfg_at.items[0].id, 1);
+        assert_eq!(cfg_at.items[1].id, 2);
     }
 }

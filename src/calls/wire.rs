@@ -1,6 +1,7 @@
 //! Relay wire format, written against the patched Python transport.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 #[cfg(test)] use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use super::CallRole;
 
@@ -346,6 +347,46 @@ pub fn video_pli(own:u32,peer:u32,session:[u8;4])->Vec<u8> {
     let mut p=vec![15];p.extend(session);p.extend([0x80,201,0,1]);p.extend(own.to_be_bytes());
     p.extend([0x81,206,0,2]);p.extend(own.to_be_bytes());p.extend(peer.to_be_bytes());p
 }
+/// Build an RTCP Generic NACK (RFC 4585 PT=205, FMT=1) compound packet for up to 50 lost sequence numbers.
+pub fn video_nack(own: u32, peer: u32, session: [u8; 4], seqs: &[u16]) -> Option<Vec<u8>> {
+    let mut current: Option<(u16, u16)> = None;
+    let mut fcis: Vec<(u16, u16)> = Vec::new();
+    for seq in seqs.iter().copied().take(50) {
+        match &mut current {
+            None => current = Some((seq, 0u16)),
+            Some((pid, blp)) => {
+                let diff = seq.wrapping_sub(*pid);
+                if diff == 0 {
+                    continue;
+                } else if (1u16..=16u16).contains(&diff) {
+                    *blp |= 1u16 << (diff - 1u16);
+                } else {
+                    fcis.push((*pid, *blp));
+                    current = Some((seq, 0u16));
+                }
+            }
+        }
+    }
+    if let Some(entry) = current {
+        fcis.push(entry);
+    }
+    if fcis.is_empty() {
+        return None;
+    }
+    let mut p = vec![15];
+    p.extend(session);
+    p.extend([0x80, 201, 0, 1]);
+    p.extend(own.to_be_bytes());
+    p.extend([0x81, 205]);
+    p.extend(((2usize + fcis.len()) as u16).to_be_bytes());
+    p.extend(own.to_be_bytes());
+    p.extend(peer.to_be_bytes());
+    for (pid, blp) in fcis {
+        p.extend(pid.to_be_bytes());
+        p.extend(blp.to_be_bytes());
+    }
+    Some(p)
+}
 pub fn video_rr(own:u32,peer:u32,session:[u8;4],highest:u32,lost:u32)->Vec<u8> {
     let mut p=vec![15];p.extend(session);p.extend([0x81,201,0,7]);p.extend(own.to_be_bytes());p.extend(peer.to_be_bytes());
     p.extend(lost.min(0x7fffff).to_be_bytes());p.extend(highest.to_be_bytes());p.extend([0;12]);
@@ -444,6 +485,19 @@ impl RxStats {
             lsr_at: None,
             seen: VecDeque::with_capacity(512),
             seen_set: HashSet::with_capacity(512),
+        }
+    }
+
+    pub fn clock_hz(&self) -> u32 {
+        self.clock_hz
+    }
+
+    pub fn set_clock_hz(&mut self, clock_hz: u32) {
+        let hz = clock_hz.max(1);
+        if self.clock_hz != hz {
+            self.clock_hz = hz;
+            self.transit = None;
+            self.jitter = 0.0;
         }
     }
 
@@ -578,6 +632,197 @@ impl<T> JitterBuffer<T> {
             }
         }
         ready
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JitterAction {
+    Decode(Vec<u8>),
+    DecodeFec(Vec<u8>),
+    Plc,
+}
+
+/// Adaptive audio jitter buffer using WebRTC-style quantile delay estimation and Opus FEC/PLC recovery.
+pub struct AdaptiveJitterBuffer {
+    clock_hz: u32,
+    min_delay_ms: u32,
+    max_delay_ms: u32,
+    max_packets: usize,
+    forget_factor: f64,
+    quantile: f64,
+    buckets: [f64; 16],
+    add_count: u64,
+    prev_arrival: Option<(Instant, u32)>,
+    expected: Option<u16>,
+    buf: HashMap<u16, (Vec<u8>, Instant)>,
+    gap_since: Option<Instant>,
+    pub target_delay_ms: u32,
+    pub dropped_late: u32,
+    pub reordered: u32,
+}
+
+impl AdaptiveJitterBuffer {
+    pub fn new(clock_hz: u32, min_delay_ms: u32, max_delay_ms: u32) -> Self {
+        let min_ms = min_delay_ms.max(20);
+        let max_ms = max_delay_ms.max(min_ms);
+        let mut buckets = [0.0f64; 16];
+        buckets[0] = 1.0;
+        Self {
+            clock_hz: clock_hz.max(1),
+            min_delay_ms: min_ms,
+            max_delay_ms: max_ms,
+            max_packets: ((max_ms as usize) / 20).max(8),
+            forget_factor: 0.983,
+            quantile: 0.95,
+            buckets,
+            add_count: 0,
+            prev_arrival: None,
+            expected: None,
+            buf: HashMap::new(),
+            gap_since: None,
+            target_delay_ms: min_ms,
+            dropped_late: 0,
+            reordered: 0,
+        }
+    }
+
+    pub fn clock_hz(&self) -> u32 {
+        self.clock_hz
+    }
+
+    pub fn set_clock_hz(&mut self, clock_hz: u32) {
+        let hz = clock_hz.max(1);
+        if self.clock_hz != hz {
+            self.clock_hz = hz;
+            self.prev_arrival = None;
+        }
+    }
+
+    pub fn seed_first(&mut self, seq: u16, ts: u32, now: Instant) {
+        if self.expected.is_none() {
+            self.expected = Some(seq.wrapping_add(1));
+            self.prev_arrival = Some((now, ts));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn observe_arrival(&mut self, ts: u32, now: Instant) {
+        let Some((prev_at, prev_ts)) = self.prev_arrival else {
+            self.prev_arrival = Some((now, ts));
+            return;
+        };
+        let ts_diff = ts.wrapping_sub(prev_ts) as i32;
+        if (1..=(self.clock_hz as i32)).contains(&ts_diff) {
+            let dt_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
+            let expected_ms = f64::from(ts_diff) * 1000.0 / f64::from(self.clock_hz.max(1));
+            let rel_delay_ms = (dt_ms - expected_ms).max(0.0);
+            let idx = ((rel_delay_ms / 20.0).ceil() as usize).min(self.buckets.len() - 1);
+            self.add_count = self.add_count.saturating_add(1);
+            let forget = self.forget_factor.min(1.0 - (2.0 / (self.add_count as f64 + 1.0)));
+            for b in &mut self.buckets {
+                *b *= forget;
+            }
+            self.buckets[idx] += 1.0 - forget;
+            let sum: f64 = self.buckets.iter().sum();
+            if sum > 0.0 {
+                for b in &mut self.buckets {
+                    *b /= sum;
+                }
+            }
+            let mut cdf = 0.0f64;
+            for (i, &b) in self.buckets.iter().enumerate() {
+                cdf += b;
+                if cdf >= self.quantile {
+                    self.target_delay_ms =
+                        ((i as u32) * 20).clamp(self.min_delay_ms, self.max_delay_ms);
+                    break;
+                }
+            }
+            self.prev_arrival = Some((now, ts));
+        } else if ts_diff > 0 {
+            self.prev_arrival = Some((now, ts));
+        }
+    }
+
+    pub fn push(&mut self, seq: u16, ts: u32, payload: Vec<u8>, now: Instant) -> Vec<JitterAction> {
+        let exp = *self.expected.get_or_insert(seq);
+        let diff = seq_diff(seq, exp);
+        if diff < 0 {
+            self.dropped_late = self.dropped_late.saturating_add(1);
+            return self.drain(now);
+        }
+        if self.buf.contains_key(&seq) {
+            return self.drain(now);
+        }
+        if diff > (self.max_packets as i32) * 4 {
+            // Quá xa cửa sổ đệm (đổi luồng / nhảy seq lớn): xả đệm cũ và đồng bộ lại từ gói mới.
+            self.buf.clear();
+            self.expected = Some(seq.wrapping_add(1));
+            self.gap_since = None;
+            self.observe_arrival(ts, now);
+            return vec![JitterAction::Decode(payload)];
+        }
+        if seq != exp {
+            self.reordered = self.reordered.saturating_add(1);
+        }
+        self.observe_arrival(ts, now);
+        self.buf.insert(seq, (payload, now));
+        self.gap_since = self.buf.values().map(|(_, at)| *at).min();
+        self.drain(now)
+    }
+
+    pub fn poll(&mut self, now: Instant) -> Vec<JitterAction> {
+        self.drain(now)
+    }
+
+    fn drain(&mut self, now: Instant) -> Vec<JitterAction> {
+        let mut actions = Vec::new();
+        let mut concealed_in_burst = 0usize;
+        while let Some(cur) = self.expected {
+            if let Some((pl, _)) = self.buf.remove(&cur) {
+                actions.push(JitterAction::Decode(pl));
+                self.expected = Some(cur.wrapping_add(1));
+                self.gap_since = self.buf.values().map(|(_, at)| *at).min();
+                continue;
+            }
+            if self.buf.is_empty() {
+                self.gap_since = None;
+                break;
+            }
+            let wait_expired = self.gap_since.is_some_and(|s| {
+                now.saturating_duration_since(s) >= Duration::from_millis(u64::from(self.target_delay_ms))
+            });
+            let overflow = self.buf.len() > self.max_packets;
+            if !wait_expired && !overflow {
+                break;
+            }
+            // Chặn bùng nổ PLC khi khoảng trống seq lớn: sau tối đa 8 khung ẩn liên tiếp nhảy thẳng tới gói nhỏ nhất đang đợi.
+            if concealed_in_burst >= 8 {
+                if let Some(lowest) = self.buf.keys().copied().min_by_key(|&s| seq_diff(s, cur)) {
+                    self.expected = Some(lowest);
+                    self.gap_since = self.buf.values().map(|(_, at)| *at).min();
+                    continue;
+                }
+                break;
+            }
+            let next_seq = cur.wrapping_add(1);
+            if let Some((next_pl, _)) = self
+                .buf
+                .get(&next_seq)
+                .filter(|(next_pl, _)| opus_packet_has_fec(next_pl))
+            {
+                actions.push(JitterAction::DecodeFec(next_pl.clone()));
+            } else {
+                actions.push(JitterAction::Plc);
+            }
+            concealed_in_burst += 1;
+            self.expected = Some(next_seq);
+            self.gap_since = self.buf.values().map(|(_, at)| *at).min();
+        }
+        actions
     }
 }
 
@@ -768,6 +1013,141 @@ pub fn note_video_feedback(mut packets:&[u8],peer:u32,own:u32,feedback:&mut supe
         }
         packets=&packets[len..];
     }
+}
+
+/// Extract RTCP report block `fraction_lost` (0..=255) addressed to `own` from SR/RR compound packets.
+pub fn parse_rtcp_fraction_lost(mut packets: &[u8], own: u32) -> Option<u8> {
+    while packets.len() >= 4 {
+        if (packets[0] >> 6) != 2 {
+            break;
+        }
+        let len = (usize::from(u16::from_be_bytes([packets[2], packets[3]])) + 1) * 4;
+        let Some(packet) = packets.get(..len) else {
+            break;
+        };
+        let base = match packet[1] {
+            200 => 28usize,
+            201 => 8usize,
+            _ => {
+                packets = &packets[len..];
+                continue;
+            }
+        };
+        let count = usize::from(packet[0] & 31);
+        for i in 0..count {
+            let Some(block) = packet.get(base + i * 24..base + (i + 1) * 24) else {
+                break;
+            };
+            if block[0..4] == own.to_be_bytes() {
+                return Some(block[4]);
+            }
+        }
+        packets = &packets[len..];
+    }
+    None
+}
+
+/// Convert RTCP `fraction_lost` (0..=255) into Opus expected packet loss percentage clamped to `[0, 40]`.
+pub fn loss_fraction_to_opus_perc(fraction: u8) -> i32 {
+    ((i32::from(fraction) * 100 + 127) / 255).clamp(0, 40)
+}
+
+/// Detect whether an Opus RTP payload contains in-band SILK LBRR (FEC) data per RFC 6716 §3.1 and §4.2.7.2.
+pub fn opus_packet_has_fec(payload: &[u8]) -> bool {
+    if payload.len() < 2 || (payload[0] & 0x80) != 0 {
+        return false;
+    }
+    let config = payload[0] >> 3;
+    let silk_frames: u8 = if config >= 12 {
+        1
+    } else {
+        match config & 3 {
+            0 | 1 => 1,
+            2 => 2,
+            _ => 3,
+        }
+    };
+    let stereo = (payload[0] & 0x04) != 0;
+    let code = payload[0] & 0x03;
+    let first_frame_byte = match code {
+        0 => payload[1],
+        1 => {
+            if payload.len() < 3 {
+                return false;
+            }
+            payload[1]
+        }
+        2 => {
+            if payload.len() < 3 || payload[1] == 0 {
+                return false;
+            }
+            if payload[1] < 252 {
+                payload[2]
+            } else if payload.len() >= 4 {
+                payload[3]
+            } else {
+                return false;
+            }
+        }
+        _ => {
+            if payload.len() < 3 {
+                return false;
+            }
+            let count_byte = payload[1];
+            let count = usize::from(count_byte & 0x3f);
+            if count == 0 {
+                return false;
+            }
+            let mut pos = 2usize;
+            if (count_byte & 0x40) != 0 {
+                loop {
+                    let Some(&pad) = payload.get(pos) else {
+                        return false;
+                    };
+                    pos += 1;
+                    if pad < 255 {
+                        break;
+                    }
+                }
+            }
+            if (count_byte & 0x80) != 0 {
+                let mut first_len_zero = false;
+                for i in 0..(count - 1) {
+                    let Some(&l0) = payload.get(pos) else {
+                        return false;
+                    };
+                    pos += 1;
+                    if i == 0 && l0 == 0 {
+                        first_len_zero = true;
+                    }
+                    if l0 >= 252 {
+                        if payload.get(pos).is_none() {
+                            return false;
+                        }
+                        pos += 1;
+                    }
+                }
+                if first_len_zero {
+                    return false;
+                }
+            }
+            let Some(&b0) = payload.get(pos) else {
+                return false;
+            };
+            b0
+        }
+    };
+    let ch0_bit = 1u8 << (7u8 - silk_frames);
+    if (first_frame_byte & ch0_bit) != 0 {
+        return true;
+    }
+    if stereo {
+        let ch1_shift = 7u8 - (2u8 * silk_frames + 1u8);
+        if (first_frame_byte & (1u8 << ch1_shift)) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1255,5 +1635,239 @@ mod tests {
                 json: Some(VIDEO_UPGRADE_REQUEST_JSON.to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn video_nack_builds_rfc4585_rtpfb_roundtrips_wraparound_and_caps_50() {
+        let own = 0x11111111u32;
+        let peer = 0x22222222u32;
+        let session = [0xaa, 0xbb, 0xcc, 0xdd];
+
+        assert!(video_nack(own, peer, session, &[]).is_none());
+
+        let pkt = video_nack(own, peer, session, &[65535, 65535, 0, 1, 2, 16, 17, 17])
+            .expect("non-empty nack");
+        assert_eq!(pkt[0], 15);
+        assert_eq!(&pkt[1..5], &session);
+        assert_eq!(&pkt[5..9], &[0x80, 201, 0, 1]);
+        assert_eq!(&pkt[9..13], &own.to_be_bytes());
+        assert_eq!(&pkt[13..15], &[0x81, 205]);
+        assert_eq!(u16::from_be_bytes([pkt[15], pkt[16]]), 4);
+        assert_eq!(&pkt[17..21], &own.to_be_bytes());
+        assert_eq!(&pkt[21..25], &peer.to_be_bytes());
+        assert_eq!(&pkt[25..29], &[0xff, 0xff, 0x00, 0x07]);
+        assert_eq!(&pkt[29..33], &[0x00, 0x10, 0x00, 0x01]);
+        assert_eq!(
+            video_nack_seqs(&pkt[5..], own, peer),
+            vec![65535u16, 0u16, 1u16, 2u16, 16u16, 17u16]
+        );
+        assert_eq!(parse_rtcp(&pkt[5..], peer), Some((own, false)));
+
+        let mut fb = super::super::video::Feedback::default();
+        note_video_feedback(&pkt[5..], own, peer, &mut fb);
+        assert_eq!(fb.nack, 1);
+
+        let over_cap: Vec<u16> = (0u16..60u16).map(|i| i * 20u16).collect();
+        let capped_pkt = video_nack(own, peer, session, &over_cap).expect("capped nack");
+        let parsed = video_nack_seqs(&capped_pkt[5..], own, peer);
+        assert_eq!(parsed.len(), 50);
+        assert_eq!(parsed, (0u16..50u16).map(|i| i * 20u16).collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn parse_rtcp_fraction_lost_and_opus_perc_clamp() {
+        let own = 0x11111111u32;
+        let peer = 0x22222222u32;
+        let other = 0x33333333u32;
+
+        let mut compound = vec![0x80, 201, 0, 1];
+        compound.extend(peer.to_be_bytes());
+        compound.extend([0x82, 201, 0, 13]);
+        compound.extend(peer.to_be_bytes());
+        compound.extend(other.to_be_bytes());
+        compound.push(200);
+        compound.extend([0; 19]);
+        compound.extend(own.to_be_bytes());
+        compound.push(64);
+        compound.extend([0; 19]);
+
+        assert_eq!(parse_rtcp_fraction_lost(&compound, own), Some(64));
+        assert_eq!(parse_rtcp_fraction_lost(&compound, other), Some(200));
+        assert_eq!(parse_rtcp_fraction_lost(&compound, own ^ 1), None);
+        assert_eq!(parse_rtcp_fraction_lost(&compound[..12], own), None);
+
+        let blk = ReportBlock {
+            ssrc: own,
+            fraction: 102,
+            cum_lost: 3,
+            ext_high: 500,
+            jitter: 12,
+            lsr: 0,
+            dlsr: 0,
+        };
+        let sr = rtcp_with_report(
+            peer,
+            320,
+            10,
+            400,
+            [0; 4],
+            1700000000.25,
+            false,
+            Some(blk),
+            None,
+            500,
+            0,
+            0,
+        );
+        assert_eq!(parse_rtcp_fraction_lost(&sr[5..], own), Some(102));
+
+        assert_eq!(loss_fraction_to_opus_perc(0), 0);
+        assert_eq!(loss_fraction_to_opus_perc(1), 0);
+        assert_eq!(loss_fraction_to_opus_perc(2), 1);
+        assert_eq!(loss_fraction_to_opus_perc(64), 25);
+        assert_eq!(loss_fraction_to_opus_perc(102), 40);
+        assert_eq!(loss_fraction_to_opus_perc(255), 40);
+    }
+
+    #[test]
+    fn opus_packet_has_fec_detects_silk_lbrr_and_rejects_celt_silence() {
+        assert!(!opus_packet_has_fec(&[]));
+        assert!(!opus_packet_has_fec(&[0x08]));
+        assert!(!opus_packet_has_fec(&[0x80, 0xff]));
+        assert!(!opus_packet_has_fec(&[0xf8, 0xff, 0xff]));
+
+        // SILK 20ms mono (config 1, code 0): LBRR is bit 6 (0x40)
+        assert!(opus_packet_has_fec(&[0x08, 0x40]));
+        assert!(!opus_packet_has_fec(&[0x08, 0x80]));
+
+        // SILK 40ms mono (config 2, code 0): LBRR is bit 5 (0x20)
+        assert!(opus_packet_has_fec(&[0x10, 0x20]));
+        assert!(!opus_packet_has_fec(&[0x10, 0x40]));
+
+        // SILK 60ms stereo (config 3, stereo=1, code 0): ch0 LBRR=0x10, ch1 LBRR=0x01
+        assert!(opus_packet_has_fec(&[0x1c, 0x10]));
+        assert!(opus_packet_has_fec(&[0x1c, 0x01]));
+        assert!(!opus_packet_has_fec(&[0x1c, 0xee]));
+
+        // Hybrid 20ms mono (config 13, code 0): LBRR=0x40
+        assert!(opus_packet_has_fec(&[0x68, 0x40]));
+
+        // Code 1 (2 equal frames)
+        assert!(opus_packet_has_fec(&[0x09, 0x40, 0x00]));
+        assert!(!opus_packet_has_fec(&[0x09, 0x40]));
+
+        // Code 2 (2 different-size frames)
+        assert!(opus_packet_has_fec(&[0x0a, 2, 0x40, 0x00, 0x00]));
+        assert!(!opus_packet_has_fec(&[0x0a, 0, 0x40]));
+        assert!(opus_packet_has_fec(&[0x0a, 252, 1, 0x40]));
+        assert!(!opus_packet_has_fec(&[0x0a, 252, 1]));
+
+        // Code 3 (padding + VBR)
+        assert!(opus_packet_has_fec(&[0x0b, 0x42, 255, 1, 0x40, 0x00]));
+        assert!(opus_packet_has_fec(&[0x0b, 0x82, 5, 0x40, 0x00]));
+        assert!(opus_packet_has_fec(&[0x0b, 0x82, 252, 1, 0x40]));
+        assert!(!opus_packet_has_fec(&[0x0b, 0x00, 0x40]));
+    }
+
+    #[test]
+    fn adaptive_jitter_buffer_adjusts_target_delay_for_jitter_recovers_fec_plc_and_drops_late() {
+        let mut jb = AdaptiveJitterBuffer::new(48000, 20, 200);
+        let t0 = Instant::now();
+        jb.seed_first(10, 960, t0);
+        assert!(jb.is_empty());
+        assert_eq!(jb.target_delay_ms, 20);
+
+        for i in 1u16..=5u16 {
+            let now = t0 + Duration::from_millis(u64::from(i) * 20);
+            let ts = 960u32 + u32::from(i) * 960u32;
+            let pl = vec![0x08, 0x00, i as u8];
+            assert_eq!(jb.push(10 + i, ts, pl.clone(), now), vec![JitterAction::Decode(pl)]);
+        }
+        assert_eq!(jb.target_delay_ms, 20);
+
+        // Spike arrival by +80ms relative delay on packet 16 -> raises 95th percentile target_delay_ms.
+        let t_spike = t0 + Duration::from_millis(5 * 20 + 100);
+        let pl16 = vec![0x08, 0x00, 16];
+        assert_eq!(jb.push(16, 960 * 7, pl16.clone(), t_spike), vec![JitterAction::Decode(pl16)]);
+        assert!(jb.target_delay_ms >= 80, "target_delay_ms={}", jb.target_delay_ms);
+
+        // Drop packet 17, push packet 18 with SILK LBRR FEC.
+        let t_gap = t_spike + Duration::from_millis(40);
+        let pl18_fec = vec![0x08, 0x40, 18];
+        assert!(jb.push(18, 960 * 9, pl18_fec.clone(), t_gap).is_empty());
+        assert!(!jb.is_empty());
+        assert_eq!(jb.reordered, 1);
+        assert!(jb.poll(t_gap + Duration::from_millis(10)).is_empty());
+
+        let wait = Duration::from_millis(u64::from(jb.target_delay_ms));
+        assert_eq!(
+            jb.poll(t_gap + wait),
+            vec![JitterAction::DecodeFec(pl18_fec.clone()), JitterAction::Decode(pl18_fec)]
+        );
+        assert!(jb.is_empty());
+
+        // Late packet 17 arrives after recovery -> dropped_late increments.
+        assert!(jb.push(17, 960 * 8, vec![0x08, 0x00, 17], t_gap + wait + Duration::from_millis(5)).is_empty());
+        assert_eq!(jb.dropped_late, 1);
+
+        // Drop packet 19, push packet 20 without FEC -> PLC recovery.
+        let t_plc = t_gap + wait + Duration::from_millis(20);
+        let pl20 = vec![0x08, 0x00, 20];
+        assert!(jb.push(20, 960 * 11, pl20.clone(), t_plc).is_empty());
+        let wait_plc = Duration::from_millis(u64::from(jb.target_delay_ms));
+        assert_eq!(
+            jb.poll(t_plc + wait_plc),
+            vec![JitterAction::Plc, JitterAction::Decode(pl20)]
+        );
+
+        // Steady arrivals after the spike must decay target_delay_ms back down to min_delay_ms (20 ms).
+        let elevated_target = jb.target_delay_ms;
+        assert!(elevated_target >= 80);
+        let t_calm = t_plc + wait_plc;
+        for k in 1u16..=150u16 {
+            let now = t_calm + Duration::from_millis(u64::from(k) * 20);
+            let seq = 20u16.wrapping_add(k);
+            let ts = 960u32 * (11u32 + u32::from(k));
+            let pl = vec![0x08, 0x00, k as u8];
+            assert_eq!(jb.push(seq, ts, pl.clone(), now), vec![JitterAction::Decode(pl)]);
+        }
+        assert!(jb.target_delay_ms < elevated_target, "target_delay_ms={}", jb.target_delay_ms);
+        assert_eq!(jb.target_delay_ms, 20);
+    }
+
+    #[test]
+    fn rx_stats_and_jitter_buffer_set_clock_hz_tracks_48khz_step_960() {
+        let mut stats48 = RxStats::new(16_000);
+        stats48.set_clock_hz(48_000);
+        assert_eq!(stats48.clock_hz(), 48_000);
+        let mut stats16 = RxStats::new(16_000);
+        for seq in 1..=10u16 {
+            let ts = u32::from(seq) * 960;
+            let now_ms = f64::from(seq) * 20.0;
+            stats48.on_packet(seq, ts, 0x2222_2222, now_ms);
+            stats16.on_packet(seq, ts, 0x2222_2222, now_ms);
+        }
+        assert_eq!(stats48.block(200.0).unwrap().jitter, 0);
+        assert!(stats16.block(200.0).unwrap().jitter > 250);
+
+        let t0 = Instant::now();
+        let mut jb48 = AdaptiveJitterBuffer::new(16_000, 20, 200);
+        jb48.set_clock_hz(48_000);
+        assert_eq!(jb48.clock_hz(), 48_000);
+        jb48.seed_first(1, 960, t0);
+        let _ = jb48.push(2, 1920, vec![0x08, 0x00, 2], t0 + Duration::from_millis(60));
+        assert!(jb48.target_delay_ms >= 40);
+
+        let mut jb16 = AdaptiveJitterBuffer::new(16_000, 20, 200);
+        jb16.seed_first(1, 960, t0);
+        let _ = jb16.push(2, 1920, vec![0x08, 0x00, 2], t0 + Duration::from_millis(60));
+        assert_eq!(jb16.target_delay_ms, 20);
+
+        stats48.set_clock_hz(16_000);
+        assert_eq!(stats48.clock_hz(), 16_000);
+        assert_eq!(stats48.jitter, 0.0);
+        stats48.on_packet(11, 11 * 320, 0x2222_2222, 220.0);
+        stats48.on_packet(12, 12 * 320, 0x2222_2222, 240.0);
+        assert_eq!(stats48.block(240.0).unwrap().jitter, 0);
     }
 }

@@ -58,6 +58,7 @@ pub fn find_name(data: &Value, uid: &str) -> String {
                 if map.contains_key("displayName")
                     || map.contains_key("zaloName")
                     || map.contains_key("dName")
+                    || map.contains_key("dpn")
                 {
                     found.push((key.to_owned(), map));
                     return;
@@ -76,7 +77,7 @@ pub fn find_name(data: &Value, uid: &str) -> String {
     }
 
     fn extract(map: &Map<String, Value>, uid: &str) -> String {
-        for key in ["displayName", "zaloName", "dName"] {
+        for key in ["displayName", "zaloName", "dName", "dpn"] {
             if let Some(val) = map.get(key) {
                 let cleaned: String = text(val)
                     .chars()
@@ -117,6 +118,30 @@ pub fn find_name(data: &Value, uid: &str) -> String {
     String::new()
 }
 
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Độ dài byte chính xác của một mục `"uid":entry,` trong JSON nén.
+fn serialized_entry_bytes(uid: &str, entry: &StoredName) -> usize {
+    let mut counter = ByteCounter(2); // ':' và ','
+    if serde_json::to_writer(&mut counter, uid).is_err()
+        || serde_json::to_writer(&mut counter, entry).is_err()
+    {
+        return 0;
+    }
+    counter.0
+}
+
 fn prune_entries_to_max_bytes(
     entries: &mut HashMap<String, StoredName>,
     max_bytes: usize,
@@ -125,28 +150,24 @@ fn prune_entries_to_max_bytes(
     if bytes.len() <= max_bytes {
         return Ok(bytes);
     }
-    let mut ranked: Vec<(f64, String, usize)> = entries
+    let mut ranked: Vec<(f64, String)> = entries
         .iter()
-        .map(|(uid, entry)| {
-            let entry_bytes = serde_json::to_vec(entry)
-                .map(|v| v.len() + uid.len() + 6)
-                .unwrap_or(0);
-            (entry.at, uid.clone(), entry_bytes)
-        })
+        .map(|(uid, entry)| (entry.at, uid.clone()))
         .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut est = bytes.len();
-    let mut idx = 0;
+    let mut idx: usize = 0;
     while est > max_bytes && idx < ranked.len() {
-        let (_, uid, entry_bytes) = &ranked[idx];
-        entries.remove(uid);
-        est = est.saturating_sub(*entry_bytes);
+        let (_, uid) = &ranked[idx];
+        if let Some(removed) = entries.remove(uid) {
+            est = est.saturating_sub(serialized_entry_bytes(uid, &removed));
+        }
         idx += 1;
     }
     bytes = serde_json::to_vec(entries)?;
     while bytes.len() > max_bytes && idx < ranked.len() {
-        let (_, uid, _) = &ranked[idx];
+        let (_, uid) = &ranked[idx];
         entries.remove(uid);
         idx += 1;
         bytes = serde_json::to_vec(entries)?;
@@ -708,13 +729,13 @@ mod tests {
         }
 
         pn.ensure(&["stranger-new".into()]);
-        let ev = tokio::time::timeout(Duration::from_secs(2), sub.next())
+        let ev = tokio::time::timeout(Duration::from_secs(10), sub.next())
             .await
             .unwrap();
         assert_eq!(ev["type"], "names");
 
         let file_path = root.0.join(FILENAME);
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while !file_path.exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

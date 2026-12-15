@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use axum::{Json, body::Bytes, extract::{Request, State}, http::{StatusCode, header::{self, HeaderMap, HeaderValue}}, response::{IntoResponse, Response}};
 use serde_json::json;
 
-use crate::{receive::Receive, zalo::{cursor::text, file_inbox::{Attachment, Error}, image_size}};
+use crate::zalo::{cursor::text, file_inbox::{Attachment, Error}, image_size};
 use super::{App, error, m7_account, send};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,8 +29,28 @@ fn query(request: &Request) -> HashMap<String, String> {
 
 fn get<'a>(query: &'a HashMap<String, String>, key: &str) -> &'a str { query.get(key).map(String::as_str).unwrap_or("") }
 
-async fn lookup(receive: &Receive, thread: Thread, id: &str) -> Result<Option<Attachment>, Response> {
-    let store = receive.ingress.store.clone();
+fn resolve_thread_aliases(app: &App, kind: &str, id: &str) -> (String, Vec<String>) {
+    if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        let id_kind = if kind == "group" {
+            crate::mobile::id_map::IdKind::Group
+        } else {
+            crate::mobile::id_map::IdKind::User
+        };
+        let id_map = app.zalo.mobile.id_map();
+        let canonical = id_map.canonical_id(id_kind, id);
+        let mut aliases = id_map.alias_ids(id_kind, id);
+        if aliases.is_empty() {
+            aliases.push(id.to_owned());
+        }
+        let canonical = if canonical.is_empty() { id.to_owned() } else { canonical };
+        (canonical, aliases)
+    } else {
+        (id.to_owned(), vec![id.to_owned()])
+    }
+}
+
+async fn lookup(store: &Arc<crate::store::Store>, thread: Thread, id: &str) -> Result<Option<Attachment>, Response> {
+    let store = store.clone();
     let id = id.to_owned();
     tokio::task::spawn_blocking(move || store.m7_attachment(&thread.kind, &thread.id, &id).map(|row|
         row.and_then(|message| {
@@ -40,23 +60,44 @@ async fn lookup(receive: &Receive, thread: Thread, id: &str) -> Result<Option<At
         .await.unwrap().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))
 }
 
+async fn lookup_many(store: &Arc<crate::store::Store>, kind: &str, aliases: Vec<String>, id: &str) -> Result<Option<Attachment>, Response> {
+    let store = store.clone();
+    let kind = kind.to_owned();
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || store.m7_attachment_many(&kind, &aliases, &id).map(|row|
+        row.and_then(|(actual_thread, message)| {
+            let canonical_id = crate::store::first(&message, &["id", "client_id"]);
+            Attachment::from_message(&kind, &actual_thread, &canonical_id, message)
+        })))
+        .await.unwrap().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))
+}
+
 fn missing_keys() -> Response { send::bad("thieu thread_type/thread_id/msg_id") }
 
 pub(super) async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
-    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let (ingress, inbox) = match super::receive::local_store_and_inbox(&app, request.headers()) { Ok(value) => value, Err(error) => return error };
     let query = query(&request);
     let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")) else { return send::bad("thieu thread_type/thread_id"); };
+    let include_expired = super::receive::include_expired_param(&query);
+    let (canonical, aliases) = resolve_thread_aliases(&app, &thread.kind, &thread.id);
     let response = tokio::task::spawn_blocking(move || {
-        let rows = receive.ingress.store.m7_attachments(&thread.kind, &thread.id)?;
+        let rows = ingress.store.m7_attachments_many_with_options(&thread.kind, &aliases, include_expired)?;
         let mut files = Vec::new();
-        for (id, row) in rows {
-            if let Some(file) = Attachment::from_message(&thread.kind, &thread.id, &id, row) {
-                let info = receive.file_inbox.describe(&file);
-                if info["status"] == "downloaded" || info["status"] == "failed" { files.push(info); }
+        for (actual_thread, id, row) in rows {
+            let expired = row["expired"] == true;
+            if let Some(file) = Attachment::from_message(&thread.kind, &actual_thread, &id, row) {
+                let mut info = inbox.describe(&file);
+                if info["status"] == "downloaded" || info["status"] == "failed" {
+                    info["thread_id"] = json!(canonical);
+                    if expired {
+                        info["expired"] = json!(true);
+                    }
+                    files.push(info);
+                }
             }
         }
         files.sort_by(|a,b| b["downloaded_at"].as_f64().unwrap_or(0.0).total_cmp(&a["downloaded_at"].as_f64().unwrap_or(0.0)));
-        Ok::<_,crate::store::Error>(json!({"files":files,"thread_id":thread.id,"type":thread.kind}))
+        Ok::<_,crate::store::Error>(json!({"files":files,"thread_id":canonical,"type":thread.kind}))
     }).await.unwrap();
     match response {
         Ok(body) => Json(body).into_response(),
@@ -166,17 +207,18 @@ fn view_upstream_error(err: Error) -> Response {
 }
 
 pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Response {
-    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let (ingress, inbox) = match super::receive::local_store_and_inbox(&app, request.headers()) { Ok(value) => value, Err(error) => return error };
     let query = query(&request);
     let id = get(&query,"msg_id");
     let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")).filter(|_| !id.is_empty()) else { return missing_keys(); };
-    let file = match lookup(&receive, thread, id).await { Ok(file) => file, Err(error) => return error };
+    let (_, aliases) = resolve_thread_aliases(&app, &thread.kind, &thread.id);
+    let file = match lookup_many(&ingress.store, &thread.kind, aliases, id).await { Ok(file) => file, Err(error) => return error };
     let Some(file) = file else { return error(StatusCode::NOT_FOUND, "tin khong co anh/video de xem"); };
     let want_thumb = get(&query,"thumb") == "1";
     let use_local = !(want_thumb && file.message["kind"].as_str() == Some("video") && file.has_thumb());
     if use_local {
         // Đọc ĐÚNG khoảng Range từ đĩa (không nạp cả tệp ≤150 MiB vào RAM cho mỗi yêu cầu tua video).
-        if let Some(local) = local_window(&receive, file.clone(), request.headers().get(header::RANGE).cloned()).await {
+        if let Some(local) = local_window(&inbox, file.clone(), request.headers().get(header::RANGE).cloned()).await {
             let mime = mime_for_name(&file.name).unwrap_or(match file.message["kind"].as_str() { Some("photo") => "image/jpeg", Some("video") => "video/mp4", _ => "" });
             let mime = canonical_media_mime(mime, &local.head);
             if !["image/","audio/","video/"].iter().any(|prefix| mime.starts_with(prefix)) || mime == "image/svg+xml" {
@@ -204,7 +246,7 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
         .unwrap_or((LOCAL_TIMEOUT, crate::calls::source::ZaloFileHttpPolicy::default()));
     #[cfg(not(test))]
     let (view_timeout, view_policy) = (LOCAL_TIMEOUT, crate::calls::source::ZaloFileHttpPolicy::default());
-    let fetched = match receive.file_inbox.fetch_with_policy(source, request.headers().get(header::RANGE).cloned(), view_timeout, view_policy).await {
+    let fetched = match inbox.fetch_with_policy(source, request.headers().get(header::RANGE).cloned(), view_timeout, view_policy).await {
         Ok(value) => value,
         Err(err) => {
             eprintln!("[file_view] thread={}:{} msg_id={} loi={}", file.kind, file.thread, id, err.message());
@@ -234,8 +276,9 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
     (fetched.status, headers, Bytes::from(fetched.data)).into_response()
 }
 
-async fn local(receive: &Receive, file: Attachment) -> Option<Vec<u8>> {
-    let inbox = receive.file_inbox.clone();
+async fn local(inbox: &Arc<crate::zalo::file_inbox::FileInbox>, file: Attachment) -> Option<Vec<u8>> {
+    inbox.hydrate_drive(&file).await;
+    let inbox = inbox.clone();
     tokio::time::timeout(LOCAL_TIMEOUT, tokio::task::spawn_blocking(move || inbox.read(&file)))
         .await.ok()?.ok()?.ok()
 }
@@ -247,8 +290,9 @@ struct LocalWindow { size: usize, head: Vec<u8>, window: Result<Option<(usize,us
 /// Cỡ một khối đọc khi phát tệp cục bộ: đỉnh RAM mỗi yêu cầu chỉ cỡ này, không phụ thuộc cỡ tệp hay khoảng Range.
 const LOCAL_CHUNK: usize = 256 * 1024;
 
-async fn local_window(receive: &Receive, file: Attachment, range_header: Option<HeaderValue>) -> Option<LocalWindow> {
-    let inbox = receive.file_inbox.clone();
+async fn local_window(inbox: &Arc<crate::zalo::file_inbox::FileInbox>, file: Attachment, range_header: Option<HeaderValue>) -> Option<LocalWindow> {
+    inbox.hydrate_drive(&file).await;
+    let inbox = inbox.clone();
     tokio::time::timeout(LOCAL_TIMEOUT, tokio::task::spawn_blocking(move || -> Option<LocalWindow> {
         use std::io::{Read, Seek, SeekFrom};
         let (mut opened, len) = inbox.open_local(&file).ok()?;
@@ -300,14 +344,14 @@ fn absent_download(status: &str, id: &str, reason: &str) -> Response {
 }
 
 pub(super) async fn download(State(app): State<Arc<App>>, request: Request) -> Response {
-    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let (ingress, inbox) = match super::receive::local_store_and_inbox(&app, request.headers()) { Ok(value) => value, Err(error) => return error };
     let query = query(&request);
     let id = get(&query,"msg_id");
     let Some(thread) = Thread::parse(get(&query,"thread_type"), get(&query,"thread_id")).filter(|_| !id.is_empty()) else { return missing_keys(); };
-    let file = match lookup(&receive, thread, id).await { Ok(file) => file, Err(error) => return error };
+    let (_, aliases) = resolve_thread_aliases(&app, &thread.kind, &thread.id);
+    let file = match lookup_many(&ingress.store, &thread.kind, aliases, id).await { Ok(file) => file, Err(error) => return error };
     let Some(file) = file else { return absent_download("pending", id, ""); };
-    let Some(local) = local_window(&receive, file.clone(), request.headers().get(header::RANGE).cloned()).await else {
-        let inbox = receive.file_inbox.clone();
+    let Some(local) = local_window(&inbox, file.clone(), request.headers().get(header::RANGE).cloned()).await else {
         let info = tokio::task::spawn_blocking(move || inbox.describe(&file)).await.unwrap();
         return absent_download(info["status"].as_str().unwrap(), id, info["error"].as_str().unwrap());
     };
@@ -328,14 +372,15 @@ pub(super) async fn download(State(app): State<Arc<App>>, request: Request) -> R
 }
 
 pub(super) async fn redownload(State(app): State<Arc<App>>, request: Request) -> Response {
-    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let (ingress, inbox) = match super::receive::local_store_and_inbox(&app, request.headers()) { Ok(value) => value, Err(error) => return error };
     let body = match send::body(request).await { Ok(body) => body, Err(error) => return error };
     let id = text(&body["msg_id"]);
     let Some(thread) = Thread::parse(&text(&body["thread_type"]), &text(&body["thread_id"])).filter(|_| !id.is_empty()) else { return missing_keys(); };
-    let file = match lookup(&receive, thread, &id).await { Ok(file) => file, Err(error) => return error };
+    let (_, aliases) = resolve_thread_aliases(&app, &thread.kind, &thread.id);
+    let file = match lookup_many(&ingress.store, &thread.kind, aliases, &id).await { Ok(file) => file, Err(error) => return error };
     let Some(file) = file.filter(|file| !file.url.is_empty()) else { return error(StatusCode::NOT_FOUND, &format!("khong co URL goc de tai lai (msg {id})")); };
     let name = file.name.clone();
-    match receive.file_inbox.download(file).await {
+    match inbox.download(file).await {
         Ok(size) => Json(json!({"ok":true,"file_name":name,"size_bytes":size,"status":"downloaded"})).into_response(),
         Err(Error::Upstream(202)) => media_processing_response(),
         Err(err @ Error::Timeout) => error(StatusCode::GATEWAY_TIMEOUT, &err.message()),
@@ -350,9 +395,10 @@ pub(super) async fn forward(State(app): State<Arc<App>>, request: Request) -> Re
     let src = Thread::parse(&text(&body["thread_type"]), &text(&body["thread_id"]));
     let dest = Thread::parse(&text(&body["to_thread_type"]), &text(&body["to_thread_id"]));
     let Some((src,dest)) = src.zip(dest).filter(|_| !id.is_empty()) else { return send::bad("thieu thread_id/msg_id/to_thread_id"); };
+    let (explicit, had_explicit_ttl) = match send::explicit_ttl(&body) { Ok(v) => v, Err(err) => return err };
     let absent = || error(StatusCode::NOT_FOUND, &format!("tin khong co tep de chuyen tiep (msg {id})"));
-    let file = match lookup(&receive, src, &id).await { Ok(Some(file)) => file, Ok(None) => return absent(), Err(error) => return error };
-    let data = match local(&receive, file.clone()).await {
+    let file = match lookup(&receive.ingress.store, src, &id).await { Ok(Some(file)) => file, Ok(None) => return absent(), Err(error) => return error };
+    let data = match local(&receive.file_inbox, file.clone()).await {
         Some(data) => data,
         None if file.view_url(false).is_empty() => return absent(),
         None => match receive.file_inbox.fetch_full(&file).await {
@@ -363,7 +409,7 @@ pub(super) async fn forward(State(app): State<Arc<App>>, request: Request) -> Re
         },
     };
     let name = &file.name;
-    let ttl = receive.chat.conversation_ttl(&dest.id).await;
+    let ttl = if explicit > 0 { explicit } else { receive.chat.conversation_ttl(&dest.id).await };
     let sent = tokio::time::timeout(Duration::from_secs(120), async {
         let chat = &receive.chat;
         if matches!(mime_for_name(name), Some("image/jpeg" | "image/png" | "image/webp"))
@@ -382,11 +428,11 @@ pub(super) async fn forward(State(app): State<Arc<App>>, request: Request) -> Re
         chat.send_file(&dest.kind, &dest.id, name, &data, ttl).await.map(|sent| (sent,"file"))
     }).await;
     let (sent, kind) = match sent {
-        Ok(Ok(value)) => value, Ok(Err(err)) => return send::upstream(err),
+        Ok(Ok(value)) => value, Ok(Err(err)) => return send::upstream_for_ttl(err, had_explicit_ttl),
         Err(_) => return error(StatusCode::BAD_GATEWAY,"het_thoi_gian_gui_tep"),
     };
     let client_id = sent.client_id;
-    if let Err(error) = send::record(&receive, &dest.kind, &dest.id, sent, kind, name, name).await { return error; }
+    if let Err(error) = send::record_with_ttl(&receive, &dest.kind, &dest.id, sent, kind, name, name, ttl).await { return error; }
     Json(json!({"ok":true,"file_name":name,"size_bytes":data.len(),"client_id":client_id,
         "to_thread_id":dest.id,"to_thread_type":dest.kind})).into_response()
 }

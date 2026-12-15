@@ -23,6 +23,7 @@ Add-on chạy gateway **zalo-rs** (viết bằng Rust) để cung cấp API HTTP
 - Quản lý phiên Ralo (đăng nhập QR, đa tài khoản trong cùng tiến trình).
 - **Tường nhà (Nhật ký điện thoại):** Tab **Tường nhà** riêng trong WebUI hỗ trợ đăng nhập kiểu điện thoại (`/api/mobile/*`), xem/đăng bài (mặc định **Chỉ mình tôi**), thả tim, bình luận, xoá bài và nhận thông báo trực tiếp qua SSE (`mobile_notification`).
   - *Cảnh báo:* Đăng nhập kiểu điện thoại có thể đăng xuất Zalo trên điện thoại đang dùng tài khoản này; có rủi ro bị Zalo khoá — hãy thử trên tài khoản phụ/tài khoản thử trước.
+- **Tự xoá tin nhắn (Auto-Delete):** Hỗ trợ hẹn xoá từng tin, đặt quy tắc tự xoá theo hội thoại, bật tự xoá hội thoại phía Zalo (`0/1/7/14` ngày) và đặt `ttl` khi gửi tin qua `/api/auto-delete/*`. Lịch và quy tắc được lưu bền vững vào `auto_delete.json` trong `/data/state` mà không cần thêm tuỳ chọn `config.yaml` mới.
 - Nhận tin nhắn thời gian thực qua WebSocket và long-poll, lưu SQLite cục bộ, phát SSE và đẩy webhook về Home Assistant.
 - Hỗ trợ gửi tin nhắn, tệp, tin thoại (chuyển mã AAC bằng FFmpeg) và gọi thoại/video 1-1 (Opus, SRTP).
 - Hỗ trợ cả hai chế độ **có giao diện web** (`ui: true`) và **không giao diện web** (`ui: false`, tương đương `ZALO_PC_UI=0`) trong một add-on duy nhất.

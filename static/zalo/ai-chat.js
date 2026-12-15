@@ -46,7 +46,7 @@
       return "Thao tác quá nhanh, thử lại sau ít phút";
     }
     if (code === "chua_dang_nhap") {
-      return "Chưa đăng nhập Zalo.";
+      return "Phiên PC/Web chưa đăng nhập.";
     }
     if (code === "khong_co_tin_nhan") {
       return "Chưa có tin nhắn để tạo gợi ý.";

@@ -62,7 +62,8 @@ pub(super) async fn middleware(State(app): State<Arc<App>>, request: Request, ne
     // Các nhánh public của Python rẽ trước _require_app_login.
     let public = matches!(path, "/style.css" | "/ui/app.css" | "/ui/call.css" | "/ui/call-video.css" | "/favicon.ico" | "/api/app/autologin")
         || path.starts_with("/fonts/") || path.starts_with("/api/call/audio/out/") || path.starts_with("/api/call/audio/tap/")
-        || (path == "/api/call/video/view" && has_query_token(request.uri()));
+        || (path == "/api/call/video/view" && has_query_token(request.uri()))
+        || (path == "/api/call/video/ws" && has_query_token(request.uri()));
     let ingress_active = request.extensions().get::<IngressPrefix>().is_some_and(|p| p.0.is_some());
     let tok = auth_token_with_ingress(request.headers(), ingress_active);
     let blocked = !public && app.config.pin.is_some() && !Gate::allowed(path)

@@ -17,6 +17,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread_gmsgid ON messages (thread_type, 
 CREATE TABLE IF NOT EXISTS reads (thread_type TEXT NOT NULL, thread_id TEXT NOT NULL, ts REAL NOT NULL DEFAULT 0,
  PRIMARY KEY (thread_type, thread_id));
 CREATE TABLE IF NOT EXISTS left_groups (thread_id TEXT PRIMARY KEY, left_at REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS conversation_ttl(thread_type TEXT NOT NULL, thread_id TEXT NOT NULL, ttl_ms INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(thread_type, thread_id));
 CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', thread_type TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', msg_id TEXT NOT NULL DEFAULT '', ts REAL NOT NULL DEFAULT 0, read_at REAL NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_notifications_ts ON notifications (ts DESC);";
 
@@ -33,6 +34,50 @@ const MAX_MESSAGE: usize = 256 * 1024;
 /// Số dòng mỗi lô khi quét tìm lịch sử (pha 1: chỉ đọc `content`) và khi nạp `raw_json` của tin khớp (pha 2).
 const SEARCH_SCAN_BATCH: usize = 1000;
 const SEARCH_FETCH_BATCH: usize = 100;
+const TTL_CANDIDATE_SQL: &str = "(instr(raw_json, '\"ttl\"') > 0 OR instr(raw_json, '\"msgTtl\"') > 0)";
+const TTL_CANDIDATE_M_SQL: &str = "(instr(m.raw_json, '\"ttl\"') > 0 OR instr(m.raw_json, '\"msgTtl\"') > 0)";
+
+fn parse_positive_f64(v: Option<&Value>) -> Option<f64> {
+    let n = match v? {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (n.is_finite() && n > 0.0).then_some(n)
+}
+
+pub fn zalo_ttl_ms(msg: &Value) -> Option<f64> {
+    parse_positive_f64(msg.get("ttl"))
+        .or_else(|| parse_positive_f64(msg.get("raw").and_then(|r| r.get("ttl"))))
+        .or_else(|| parse_positive_f64(msg.get("raw").and_then(|r| r.get("msgTtl"))))
+}
+
+fn msg_time_secs(msg: &Value) -> Option<f64> {
+    let raw = msg.get("raw");
+    let n = parse_positive_f64(msg.get("time"))
+        .or_else(|| parse_positive_f64(raw.and_then(|r| r.get("ts"))))
+        .or_else(|| parse_positive_f64(raw.and_then(|r| r.get("timestamp"))))
+        .or_else(|| parse_positive_f64(raw.and_then(|r| r.get("createdAt"))))
+        .or_else(|| parse_positive_f64(raw.and_then(|r| r.get("sentAt"))))
+        .or_else(|| parse_positive_f64(raw.and_then(|r| r.get("time"))))?;
+    Some(if n > 1e12 { n / 1000.0 } else { n })
+}
+
+pub fn is_zalo_ttl_expired(msg: &Value, now: f64) -> bool {
+    if !now.is_finite() || now <= 0.0 {
+        return false;
+    }
+    if crate::system_events::is_ttl_setting_notice(msg) || msg["recalled"].as_bool() == Some(true) {
+        return false;
+    }
+    let Some(ttl_ms) = zalo_ttl_ms(msg) else {
+        return false;
+    };
+    let Some(sent_sec) = msg_time_secs(msg) else {
+        return false;
+    };
+    sent_sec + (ttl_ms / 1000.0) <= now
+}
 
 pub fn first(value: &Value, keys: &[&str]) -> String {
     keys.iter().map(|key| text(&value[key])).find(|v| !v.is_empty() && v != "0").unwrap_or_default()
@@ -83,7 +128,7 @@ fn utc_date_ymd(unix_secs: u64) -> String {
 }
 
 fn is_placeholder_sender_name(s: &str) -> bool {
-    matches!(s.trim(), "" | "Thành viên nhóm" | "Người lạ")
+    is_placeholder_name(s)
 }
 
 pub(crate) fn is_phone_local_media_ref(s: &str) -> bool {
@@ -162,6 +207,13 @@ fn merge_missing_keys(
     changed
 }
 
+fn is_empty_collection_replaceable(old_val: &Value, new_val: &Value) -> bool {
+    (old_val.as_array().is_some_and(Vec::is_empty)
+        && new_val.as_array().is_some_and(|a| !a.is_empty()))
+        || (old_val.as_object().is_some_and(|o| o.is_empty())
+            && new_val.as_object().is_some_and(|o| !o.is_empty()))
+}
+
 fn message_richness(v: &Value, sender_id: &str, own_uid: &str, own_uin: Option<&str>, raw_len: usize) -> (u32, usize) {
     let mut score: u32 = 0;
     if v["recalled"] == true {
@@ -212,6 +264,9 @@ fn message_richness(v: &Value, sender_id: &str, own_uid: &str, own_uin: Option<&
     if own_uin.is_none_or(|u| sender_id != u) {
         score += 10;
     }
+    if v.get("items").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        score += 3;
+    }
     let txt = v["text"].as_str().unwrap_or("").trim();
     if !txt.is_empty()
         && !matches!(
@@ -239,6 +294,7 @@ fn has_enrichable_fields(message: &Value) -> bool {
         || has_str("thumb_url")
         || message["e2ee"] == true
         || has_obj("sticker")
+        || message.get("items").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
         || message.get("mentions").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
         || has_obj("reply_to")
         || raw.and_then(|r| r.get("quote")).is_some_and(Value::is_object)
@@ -253,6 +309,9 @@ fn has_enrichable_fields(message: &Value) -> bool {
         || has_obj("call_record")
         || has_str("poll_id")
         || has_obj("theme")
+        || message["kind"].as_str() == Some("system")
+        || has_obj("system_event")
+        || raw.and_then(|r| r.get("layoutType")).is_some_and(|v| !v.is_null())
         || message.get("ttl").and_then(Value::as_i64).is_some_and(|t| t > 0)
         || (message["kind"].as_str().is_some_and(|k| k != "text")
             && message
@@ -269,8 +328,6 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
     let has_thumb_url = message.get("thumb_url").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
     let has_sticker = message.get("sticker").is_some_and(Value::is_object);
     let new_content = message.get("raw").and_then(|r| r.get("content")).filter(|v| !v.is_null());
-    let new_extra = message.get("raw").and_then(|r| r.get("extraData")).filter(|v| !v.is_null() && v.as_str() != Some(""));
-    let new_prop = message.get("raw").and_then(|r| r.get("propertyExt")).filter(|v| !v.is_null() && v.as_str() != Some(""));
     let mut changed = false;
     let old_has_media_url = !text(&old_json["file_url"]).is_empty() || !text(&old_json["thumb_url"]).is_empty();
     let mut got_media_url = false;
@@ -437,9 +494,55 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                         "backgroundUrl",
                         "actionBarColor",
                         "msg",
+                        "groupId",
+                        "senderId",
+                        "sourceId",
+                        "actorId",
+                        "senderName",
+                        "sourceName",
+                        "actorName",
+                        "creatorId",
+                        "newOwnerId",
+                        "ownerId",
+                        "name",
+                        "groupName",
+                        "newName",
+                        "desc",
+                        "avt",
+                        "fullAvt",
+                        "visibility",
+                        "totalMembers",
+                        "subType",
+                        "updateType",
+                        "block",
+                        "isBlock",
+                        "setting",
+                        "extraInfo",
+                        "updateMems",
+                        "updateMembers",
+                        "currentMems",
+                        "members",
+                        "hideMsgInfo",
+                        "ttl",
+                        "ts",
+                        "ttl_section",
+                        "iconType",
+                        "highLightsV2",
+                        "actions",
+                        "simpleInfos",
                     ];
                     if merge_missing_keys(old_c_obj, new_c_obj, Some(CONTENT_KEYS)) {
                         changed = true;
+                    }
+                    for &k in CONTENT_KEYS {
+                        if let Some(nv) = new_c_obj.get(k)
+                            && old_c_obj
+                                .get(k)
+                                .is_some_and(|ov| is_empty_collection_replaceable(ov, nv))
+                        {
+                            old_c_obj.insert(k.to_string(), nv.clone());
+                            changed = true;
+                        }
                     }
                     for k in ["title", "description", "msg"] {
                         if old_c_obj
@@ -477,17 +580,19 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                 }
             }
         }
-        if let Some(extra) = new_extra
-            && is_missing_or_empty(raw_obj.get("extraData"))
-        {
-            raw_obj.insert("extraData".to_string(), extra.clone());
-            changed = true;
-        }
-        if let Some(prop) = new_prop
-            && is_missing_or_empty(raw_obj.get("propertyExt"))
-        {
-            raw_obj.insert("propertyExt".to_string(), prop.clone());
-            changed = true;
+        for k in ["extraData", "propertyExt", "paramsExt", "params", "data", "extraInfo"] {
+            if let Some(val) = message
+                .get("raw")
+                .and_then(|r| r.get(k))
+                .filter(|v| !is_missing_or_empty(Some(v)))
+                && (is_missing_or_empty(raw_obj.get(k))
+                    || raw_obj
+                        .get(k)
+                        .is_some_and(|ov| is_empty_collection_replaceable(ov, val)))
+            {
+                raw_obj.insert(k.to_string(), val.clone());
+                changed = true;
+            }
         }
         let new_dname = text(&message["raw"]["dName"]);
         if !new_dname.is_empty() && is_missing_or_empty(raw_obj.get("dName")) {
@@ -520,6 +625,15 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
             raw_obj.insert("cliMsgId".to_string(), val);
             changed = true;
         }
+        if is_missing_or_empty(raw_obj.get("layoutType"))
+            && let Some(val) = message
+                .get("raw")
+                .and_then(|r| r.get("layoutType"))
+                .filter(|v| !is_missing_or_empty(Some(v)))
+        {
+            raw_obj.insert("layoutType".to_string(), val.clone());
+            changed = true;
+        }
     }
 
     let old_sender_name = text(&old_json["sender_name"]);
@@ -543,24 +657,136 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
         changed = true;
     }
 
-    let old_kind = old_json["kind"].as_str().unwrap_or("");
+    let old_kind = old_json["kind"].as_str().unwrap_or("").to_owned();
     let new_kind = message["kind"].as_str().unwrap_or("");
     if !new_kind.is_empty()
         && new_kind != "text"
+        && new_kind != "unknown"
         && (old_kind.is_empty()
             || old_kind == "text"
+            || old_kind == "unknown"
             || (old_kind == "file" && matches!(new_kind, "photo" | "video" | "voice" | "sticker")))
     {
         old_json["kind"] = json!(new_kind);
         changed = true;
     }
+    let old_targets_empty = old_json["system_event"]["target_ids"]
+        .as_array()
+        .is_none_or(Vec::is_empty);
+    let new_targets_non_empty = message["system_event"]["target_ids"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+    let old_actor_missing = text(&old_json["system_event"]["actor_id"]).is_empty();
+    let new_actor_present = !text(&message["system_event"]["actor_id"]).is_empty();
+    let incoming_drops_actor = !old_actor_missing && !new_actor_present;
+    if message["system_event"].is_object()
+        && (old_json["system_event"].is_null()
+            || old_kind != "system"
+            || (old_targets_empty && new_targets_non_empty)
+            || (old_actor_missing && new_actor_present))
+    {
+        if incoming_drops_actor && old_kind == "system" && old_json["system_event"].is_object() {
+            if old_targets_empty
+                && new_targets_non_empty
+                && let Some(old_sys_obj) = old_json["system_event"].as_object_mut()
+            {
+                old_sys_obj.insert(
+                    "target_ids".to_string(),
+                    message["system_event"]["target_ids"].clone(),
+                );
+                changed = true;
+            }
+        } else {
+            let mut merged_sys = message["system_event"].clone();
+            if let Some(merged_obj) = merged_sys.as_object_mut() {
+                if !old_actor_missing
+                    && merged_obj
+                        .get("actor_id")
+                        .map(text)
+                        .is_none_or(|s| s.is_empty())
+                {
+                    merged_obj.insert(
+                        "actor_id".to_string(),
+                        old_json["system_event"]["actor_id"].clone(),
+                    );
+                }
+                if !old_targets_empty
+                    && merged_obj
+                        .get("target_ids")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+                {
+                    merged_obj.insert(
+                        "target_ids".to_string(),
+                        old_json["system_event"]["target_ids"].clone(),
+                    );
+                }
+            }
+            old_json["system_event"] = merged_sys;
+            changed = true;
+        }
+    }
+    if message
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        && old_json
+            .get("items")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        old_json["items"] = message["items"].clone();
+        changed = true;
+    }
+    if message["is_oa"] == true && old_json["is_oa"] != true {
+        for k in ["account_kind", "is_oa", "verified"] {
+            if !message[k].is_null() {
+                old_json[k] = message[k].clone();
+                changed = true;
+            }
+        }
+    }
 
     let old_t = text(&old_json["text"]);
+    let old_t_trim = old_t.trim_start();
     let new_t = text(&message["text"]);
-    if !new_t.is_empty()
+    if message["auto_delete_notice"].is_object() && !old_json["auto_delete_notice"].is_object() {
+        old_json["auto_delete_notice"] = message["auto_delete_notice"].clone();
+        changed = true;
+    }
+    if old_json["kind"].as_str() == Some("system") {
+        if !new_t.is_empty()
+            && (old_kind != "system"
+                || old_t.is_empty()
+                || old_t == "sendBubbleMessage"
+                || old_t == "Thông báo hệ thống"
+                || old_t.starts_with("[Loại tin chưa hỗ trợ")
+                || (!incoming_drops_actor
+                    && ((old_targets_empty && new_targets_non_empty)
+                        || (old_actor_missing && new_actor_present))))
+        {
+            old_json["text"] = json!(new_t);
+            changed = true;
+        }
+        let is_ttl_notice = crate::system_events::is_ttl_setting_notice(old_json);
+        if is_ttl_notice
+            && old_json
+                .as_object_mut()
+                .and_then(|o| o.remove("ttl"))
+                .is_some()
+        {
+            changed = true;
+        }
+        if old_kind != "system" && message["sender_name"].as_str() == Some("") {
+            old_json["sender_name"] = json!("");
+            changed = true;
+        }
+    } else if !new_t.is_empty()
         && !(old_has_media_url && message["e2ee"] == true && !has_file_url && !has_thumb_url)
         && (is_placeholder_media_text(&old_t)
-            || (old_json["kind"] == "sticker" && old_t.trim_start().starts_with('{')))
+            || (old_json["kind"] == "sticker" && old_t_trim.starts_with('{'))
+            || (old_json["kind"] == "link_list"
+                && (old_t_trim.starts_with('[') || old_t_trim.starts_with('{'))))
         && (!is_placeholder_media_text(&new_t) || old_t.is_empty())
     {
         old_json["text"] = json!(new_t);
@@ -597,7 +823,8 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
         old_json["theme"] = message["theme"].clone();
         changed = true;
     }
-    if let Some(new_ttl) = message.get("ttl").and_then(Value::as_i64).filter(|t| *t > 0)
+    if !crate::system_events::is_ttl_setting_notice(old_json)
+        && let Some(new_ttl) = message.get("ttl").and_then(Value::as_i64).filter(|t| *t > 0)
         && old_json.get("ttl").and_then(Value::as_i64).is_none_or(|t| t <= 0)
     {
         old_json["ttl"] = json!(new_ttl);
@@ -740,6 +967,468 @@ pub struct PoorMessageRef {
     pub kind: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeletionCandidateCounts {
+    pub total: u64,
+    pub own_within_24h: u64,
+    pub own_over_24h: u64,
+    pub other: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RawPcSenderHint {
+    pub sender_id: String,
+    pub names: Vec<String>,
+    pub avatars: Vec<String>,
+    pub global_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RawPcThreadEvidence {
+    pub kind: String,
+    pub thread_id: String,
+    pub is_cloud: bool,
+    pub names: Vec<String>,
+    pub avatars: Vec<String>,
+    pub phones: Vec<String>,
+    pub global_ids: Vec<String>,
+    pub msg_ids: Vec<String>,
+    pub sender_ids: Vec<String>,
+    pub sender_hints: Vec<RawPcSenderHint>,
+}
+
+fn normalize_global_msg_id(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) && t.parse::<u64>().is_ok_and(|n| n > 0))
+        .then(|| t.to_owned())
+}
+
+fn extract_msg_ids_from_row(
+    msg_id_col: &str,
+    global_id_col: &str,
+    raw_str: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    cap: usize,
+) {
+    if out.len() >= cap {
+        return;
+    }
+    let val = serde_json::from_str::<Value>(raw_str)
+        .ok()
+        .filter(Value::is_object);
+    let raw = val.as_ref().and_then(|v| parse_json_obj_or_str(&v["raw"]));
+
+    let mut try_push = |candidate: &str| {
+        if out.len() >= cap {
+            return;
+        }
+        if let Some(id) = normalize_global_msg_id(candidate)
+            && seen.insert(id.clone())
+        {
+            out.push(id);
+        }
+    };
+
+    try_push(global_id_col);
+    if let Some(ref r) = raw {
+        try_push(&text(&r["globalMsgId"]));
+    }
+    if let Some(ref v) = val {
+        try_push(&text(&v["global_msg_id"]));
+    }
+
+    let client_ids: [String; 3] = [
+        val.as_ref().map(|v| text(&v["client_id"])).unwrap_or_default(),
+        raw.as_ref().map(|r| text(&r["cliMsgId"])).unwrap_or_default(),
+        raw.as_ref().map(|r| text(&r["cliMsgID"])).unwrap_or_default(),
+    ];
+    let is_client_id = |id: &str| {
+        let t = id.trim();
+        !t.is_empty() && client_ids.iter().any(|c| c.trim() == t)
+    };
+
+    if !is_client_id(msg_id_col) {
+        try_push(msg_id_col);
+    }
+    if let Some(ref r) = raw {
+        for key in ["msgId", "msgID"] {
+            let candidate = text(&r[key]);
+            if !is_client_id(&candidate) {
+                try_push(&candidate);
+            }
+        }
+    }
+}
+
+fn push_unique_non_empty(dst: &mut Vec<String>, raw: &str) {
+    let s = raw.trim();
+    if !s.is_empty() && s != "0" && !dst.iter().any(|x| x == s) {
+        dst.push(s.to_owned());
+    }
+}
+
+fn dedup_threads(threads: &[String], cap: Option<usize>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in threads {
+        let s = t.trim();
+        if s.is_empty() || out.iter().any(|x| x == s) {
+            continue;
+        }
+        out.push(s.to_owned());
+        if cap.is_some_and(|max| out.len() >= max) {
+            break;
+        }
+    }
+    out
+}
+
+fn message_dedup_ids(msg: &Value) -> (String, String) {
+    let mid = first(msg, &["id"]);
+    let gmid = {
+        let g = first(msg, &["global_msg_id"]);
+        if g.is_empty() {
+            first(&msg["raw"], &["globalMsgId"])
+        } else {
+            g
+        }
+    };
+    (mid, gmid)
+}
+
+fn collect_user_evidence_from_row(val: &Value, ev: &mut RawPcThreadEvidence, is_peer_row: bool) {
+    let is_cloud = classify_contact_meta(val, false, false).is_cloud;
+    if is_cloud {
+        ev.is_cloud = true;
+    }
+    if is_peer_row || is_cloud {
+        for candidate in [
+            text(&val["sender_name"]),
+            text(&val["raw"]["dName"]),
+            text(&val["raw"]["displayName"]),
+            text(&val["raw"]["zaloName"]),
+            text(&val["raw"]["name"]),
+        ] {
+            push_unique_non_empty(&mut ev.names, &candidate);
+        }
+    }
+    if is_peer_row {
+        for candidate in [
+            text(&val["raw"]["avatar"]),
+            text(&val["raw"]["avt"]),
+            text(&val["raw"]["fullAvt"]),
+            text(&val["avatar"]),
+        ] {
+            push_unique_non_empty(&mut ev.avatars, &candidate);
+        }
+        for candidate in [text(&val["raw"]["phoneNumber"]), text(&val["raw"]["phone"])] {
+            push_unique_non_empty(&mut ev.phones, &candidate);
+        }
+        push_unique_non_empty(&mut ev.global_ids, &text(&val["raw"]["globalId"]));
+    }
+    push_unique_non_empty(&mut ev.global_ids, &text(&val["raw"]["gOwnerId"]));
+}
+
+fn parse_json_obj_or_str(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(_) => Some(v.clone()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed).ok().filter(Value::is_object)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_group_evidence_from_row(val: &Value, ev: &mut RawPcThreadEvidence) {
+    let raw = parse_json_obj_or_str(&val["raw"]);
+    let content = raw.as_ref().and_then(|r| r.get("content")).and_then(parse_json_obj_or_str);
+    let content_params = content
+        .as_ref()
+        .and_then(|c| c.get("params"))
+        .and_then(parse_json_obj_or_str);
+    let raw_params = raw.as_ref().and_then(|r| r.get("params")).and_then(parse_json_obj_or_str);
+    let raw_data = raw.as_ref().and_then(|r| r.get("data")).and_then(parse_json_obj_or_str);
+    let extra_info = raw
+        .as_ref()
+        .and_then(|r| r.get("extraInfo"))
+        .and_then(parse_json_obj_or_str);
+
+    // Tên nhóm: top-level
+    push_unique_non_empty(&mut ev.names, &text(&val["group_name"]));
+    if let Some(ref r) = raw {
+        for key in ["groupName", "gName", "name", "title", "group_name"] {
+            push_unique_non_empty(&mut ev.names, &text(&r[key]));
+        }
+    }
+    // Tên nhóm: khóa tường minh trong object lồng nhau
+    let nested_objs = [
+        content.as_ref(),
+        content_params.as_ref(),
+        raw_params.as_ref(),
+        raw_data.as_ref(),
+        extra_info.as_ref(),
+    ];
+    for obj in nested_objs.iter().flatten() {
+        for key in ["groupName", "gName", "newGroupName", "group_name"] {
+            push_unique_non_empty(&mut ev.names, &text(&obj[key]));
+        }
+    }
+    // params["title"]/params["name"] chỉ trích cho sự kiện group.* không phải poll/note/reminder/pin
+    let msg_types: Vec<String> = [
+        first(val, &["msg_type"]),
+        raw.as_ref().map(|r| first(r, &["msgType"])).unwrap_or_default(),
+        first(val, &["kind"]),
+    ]
+    .into_iter()
+    .map(|s| s.trim().to_ascii_lowercase())
+    .filter(|s| !s.is_empty())
+    .collect();
+    let is_group_event = msg_types.iter().any(|mt| mt.starts_with("group."));
+    let allow_params_title = is_group_event
+        && !msg_types.iter().any(|mt| {
+            mt.contains("poll") || mt.contains("note") || mt.contains("reminder") || mt.contains("pin")
+        });
+    if allow_params_title {
+        for params in [content_params.as_ref(), raw_params.as_ref()].into_iter().flatten() {
+            if params.get("question").is_none() {
+                push_unique_non_empty(&mut ev.names, &text(&params["title"]));
+                push_unique_non_empty(&mut ev.names, &text(&params["name"]));
+            }
+        }
+    }
+
+    // Ảnh nhóm: top-level + object lồng nhau (không lấy "avatar" trong mảng thành viên)
+    push_unique_non_empty(&mut ev.avatars, &text(&val["group_avatar"]));
+    if let Some(ref r) = raw {
+        for key in ["groupAvt", "group_avatar", "avt", "avatar", "fullAvt"] {
+            push_unique_non_empty(&mut ev.avatars, &text(&r[key]));
+        }
+    }
+    for obj in nested_objs.iter().flatten() {
+        for key in ["groupAvt", "group_avatar", "newAvt"] {
+            push_unique_non_empty(&mut ev.avatars, &text(&obj[key]));
+        }
+        if is_group_event {
+            for key in ["avt", "fullAvt"] {
+                push_unique_non_empty(&mut ev.avatars, &text(&obj[key]));
+            }
+        }
+    }
+
+    // GlobalId nhóm
+    if let Some(ref r) = raw {
+        push_unique_non_empty(&mut ev.global_ids, &text(&r["globalId"]));
+        push_unique_non_empty(&mut ev.global_ids, &text(&r["grpGlobalId"]));
+    }
+    for obj in nested_objs.iter().flatten() {
+        push_unique_non_empty(&mut ev.global_ids, &text(&obj["grpGlobalId"]));
+    }
+}
+
+fn push_group_sender_hint(
+    ev: &mut RawPcThreadEvidence,
+    raw_id: &str,
+    self_uid: &str,
+    is_pc_id: fn(&str) -> bool,
+    names: &[&str],
+    avatars: &[&str],
+    global_ids: &[&str],
+) {
+    let sid = raw_id.trim();
+    if sid.is_empty()
+        || sid == "0"
+        || sid == "-1"
+        || sid == "me"
+        || sid == self_uid
+        || sid == ev.thread_id.trim()
+        || !is_pc_id(sid)
+    {
+        return;
+    }
+    push_unique_non_empty(&mut ev.sender_ids, sid);
+    let hint = if let Some(h) = ev.sender_hints.iter_mut().find(|h| h.sender_id == sid) {
+        h
+    } else {
+        ev.sender_hints.push(RawPcSenderHint {
+            sender_id: sid.to_owned(),
+            ..Default::default()
+        });
+        ev.sender_hints.last_mut().unwrap()
+    };
+    for &n in names {
+        push_unique_non_empty(&mut hint.names, n);
+    }
+    for &a in avatars {
+        push_unique_non_empty(&mut hint.avatars, a);
+    }
+    for &g in global_ids {
+        push_unique_non_empty(&mut hint.global_ids, g);
+    }
+}
+
+fn collect_group_sender_hints_from_row(
+    val: &Value,
+    row_sender_id: &str,
+    self_uid: &str,
+    is_pc_id: fn(&str) -> bool,
+    ev: &mut RawPcThreadEvidence,
+) {
+    let raw = parse_json_obj_or_str(&val["raw"]);
+
+    // 1. Người gửi chính (bỏ qua nếu là tin tự gửi để tránh tự nhận nhầm PC self UID cũ là thành viên nhóm)
+    if !(val["is_self"] == true || val["direction"].as_str() == Some("out")) {
+        let main_sid = {
+            let r = row_sender_id.trim();
+            if !r.is_empty() {
+                r.to_owned()
+            } else {
+                let s = text(&val["sender_id"]);
+                let s = s.trim();
+                if !s.is_empty() {
+                    s.to_owned()
+                } else {
+                    raw.as_ref().map(|rv| text(&rv["uidFrom"])).unwrap_or_default()
+                }
+            }
+        };
+        let s_name = text(&val["sender_name"]);
+        let raw_dname = raw.as_ref().map(|r| text(&r["dName"])).unwrap_or_default();
+        let raw_disp = raw.as_ref().map(|r| text(&r["displayName"])).unwrap_or_default();
+        let raw_zname = raw.as_ref().map(|r| text(&r["zaloName"])).unwrap_or_default();
+        push_group_sender_hint(
+            ev,
+            &main_sid,
+            self_uid,
+            is_pc_id,
+            &[&s_name, &raw_dname, &raw_disp, &raw_zname],
+            &[],
+            &[],
+        );
+    }
+
+    // 2. Trích dẫn (reply_to / raw["quote"])
+    for q_opt in [
+        val.get("reply_to").and_then(parse_json_obj_or_str),
+        raw.as_ref().and_then(|r| r.get("quote")).and_then(parse_json_obj_or_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let qid = first(&q_opt, &["ownerId", "owner", "uid", "userId"]);
+        let qname1 = first(&q_opt, &["owner_name", "fromD", "dName", "ownerName"]);
+        let qname2 = first(&q_opt, &["displayName", "zaloName", "name"]);
+        let qavt = first(&q_opt, &["avatar", "avt", "fullAvt", "ownerAvt"]);
+        let qgid = first(&q_opt, &["globalId", "global_id"]);
+        push_group_sender_hint(
+            ev,
+            &qid,
+            self_uid,
+            is_pc_id,
+            &[&qname1, &qname2],
+            &[&qavt],
+            &[&qgid],
+        );
+    }
+
+    // 3. Mentions (mentions / raw["mentions"])
+    for m_arr in [
+        val.get("mentions").and_then(Value::as_array),
+        raw.as_ref().and_then(|r| r.get("mentions")).and_then(Value::as_array),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for m in m_arr {
+            if m.is_object() {
+                let mid = first(m, &["uid", "userId", "id"]);
+                let mname = first(m, &["dName", "displayName", "zaloName", "name"]);
+                let mavt = first(m, &["avatar", "avt", "fullAvt"]);
+                let mgid = first(m, &["globalId", "global_id"]);
+                push_group_sender_hint(
+                    ev,
+                    &mid,
+                    self_uid,
+                    is_pc_id,
+                    &[&mname],
+                    &[&mavt],
+                    &[&mgid],
+                );
+            } else {
+                let mid = text(m);
+                push_group_sender_hint(ev, &mid, self_uid, is_pc_id, &[], &[], &[]);
+            }
+        }
+    }
+
+    // 4. Thành viên trong sự kiện bên trong content / params / data
+    let content = raw.as_ref().and_then(|r| r.get("content")).and_then(parse_json_obj_or_str);
+    let content_params = content
+        .as_ref()
+        .and_then(|c| c.get("params"))
+        .and_then(parse_json_obj_or_str);
+    let raw_params = raw.as_ref().and_then(|r| r.get("params")).and_then(parse_json_obj_or_str);
+    let raw_data = raw.as_ref().and_then(|r| r.get("data")).and_then(parse_json_obj_or_str);
+    for obj in [
+        content.as_ref(),
+        content_params.as_ref(),
+        raw_params.as_ref(),
+        raw_data.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for key in ["sourceId", "actorId", "creatorId"] {
+            if let Some(v) = obj.get(key) {
+                if v.is_object() {
+                    let mid = first(v, &["id", "uid", "userId"]);
+                    let mname = first(v, &["dName", "displayName", "zaloName", "name", "dpn"]);
+                    let mavt = first(v, &["avatar", "avt", "fullAvt"]);
+                    let mgid = first(v, &["globalId", "global_id"]);
+                    push_group_sender_hint(
+                        ev,
+                        &mid,
+                        self_uid,
+                        is_pc_id,
+                        &[&mname],
+                        &[&mavt],
+                        &[&mgid],
+                    );
+                } else {
+                    let mid = text(v);
+                    push_group_sender_hint(ev, &mid, self_uid, is_pc_id, &[], &[], &[]);
+                }
+            }
+        }
+        for key in ["updateMembers", "members", "memberIds", "uids"] {
+            for m in obj.get(key).and_then(Value::as_array).into_iter().flatten() {
+                if m.is_object() {
+                    let mid = first(m, &["id", "uid", "userId"]);
+                    let mname = first(m, &["dName", "displayName", "zaloName", "name", "dpn"]);
+                    let mavt = first(m, &["avatar", "avt", "fullAvt"]);
+                    let mgid = first(m, &["globalId", "global_id"]);
+                    push_group_sender_hint(
+                        ev,
+                        &mid,
+                        self_uid,
+                        is_pc_id,
+                        &[&mname],
+                        &[&mavt],
+                        &[&mgid],
+                    );
+                } else {
+                    let mid = text(m);
+                    push_group_sender_hint(ev, &mid, self_uid, is_pc_id, &[], &[], &[]);
+                }
+            }
+        }
+    }
+}
+
 impl Store {
     pub fn set_contacts(&self, book: Arc<ContactBook>) { *self.contacts.lock().unwrap() = Some(book); }
     pub fn dir(&self) -> &Path { &self.dir }
@@ -775,6 +1464,28 @@ impl Store {
         let page_size: u64 = conn.query_row("PRAGMA page_size",[],|r|r.get(0))?;
         conn.pragma_update(None,"max_page_count",(1024 * 1024 * 1024u64) / page_size)?;
         conn.execute_batch(SCHEMA)?;
+        // Stable sequence independent of message timestamp, deletion, VACUUM and rowid reuse.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS drive_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_type TEXT, thread_id TEXT, dedup_key TEXT);
+CREATE TRIGGER IF NOT EXISTS drive_insert AFTER INSERT ON messages BEGIN INSERT INTO drive_changes(thread_type,thread_id,dedup_key) VALUES(NEW.thread_type,NEW.thread_id,NEW.dedup_key); END;
+CREATE TRIGGER IF NOT EXISTS drive_update AFTER UPDATE ON messages BEGIN INSERT INTO drive_changes(thread_type,thread_id,dedup_key) VALUES(NEW.thread_type,NEW.thread_id,NEW.dedup_key); END;
+CREATE TRIGGER IF NOT EXISTS drive_delete AFTER DELETE ON messages BEGIN INSERT INTO drive_changes(thread_type,thread_id,dedup_key) VALUES(OLD.thread_type,OLD.thread_id,OLD.dedup_key); END;")?;
+
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS drive_versions(thread_type TEXT,thread_id TEXT,dedup_key TEXT,stamp REAL,PRIMARY KEY(thread_type,thread_id,dedup_key));
+INSERT INTO drive_changes(thread_type,thread_id,dedup_key) SELECT m.thread_type,m.thread_id,m.dedup_key FROM messages m WHERE NOT EXISTS(SELECT 1 FROM drive_changes c WHERE c.thread_type=m.thread_type AND c.thread_id=m.thread_id AND c.dedup_key=m.dedup_key);
+CREATE TRIGGER IF NOT EXISTS drive_version_insert AFTER INSERT ON messages BEGIN INSERT OR REPLACE INTO drive_versions VALUES(NEW.thread_type,NEW.thread_id,NEW.dedup_key,(julianday('now')-2440587.5)*86400.0); END;
+CREATE TRIGGER IF NOT EXISTS drive_version_update AFTER UPDATE ON messages BEGIN INSERT OR REPLACE INTO drive_versions VALUES(NEW.thread_type,NEW.thread_id,NEW.dedup_key,(julianday('now')-2440587.5)*86400.0); END;
+CREATE TRIGGER IF NOT EXISTS drive_version_delete AFTER DELETE ON messages BEGIN INSERT OR REPLACE INTO drive_versions VALUES(OLD.thread_type,OLD.thread_id,OLD.dedup_key,(julianday('now')-2440587.5)*86400.0); END;")?;
+
+        // Identity metadata survives deletion and travels with tombstones.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS drive_identities(thread_type TEXT,thread_id TEXT,dedup_key TEXT,msg_id TEXT,global_msg_id TEXT,client_id TEXT,PRIMARY KEY(thread_type,thread_id,dedup_key));
+CREATE TRIGGER IF NOT EXISTS drive_identity_insert AFTER INSERT ON messages BEGIN INSERT OR REPLACE INTO drive_identities VALUES(NEW.thread_type,NEW.thread_id,NEW.dedup_key,NEW.msg_id,NEW.global_msg_id,COALESCE(CAST(json_extract(NEW.raw_json,'$.raw.cliMsgId') AS TEXT),CAST(json_extract(NEW.raw_json,'$.raw.cliMsgID') AS TEXT),'')); END;
+CREATE TRIGGER IF NOT EXISTS drive_identity_update AFTER UPDATE ON messages BEGIN INSERT OR REPLACE INTO drive_identities VALUES(NEW.thread_type,NEW.thread_id,NEW.dedup_key,NEW.msg_id,NEW.global_msg_id,COALESCE(CAST(json_extract(NEW.raw_json,'$.raw.cliMsgId') AS TEXT),CAST(json_extract(NEW.raw_json,'$.raw.cliMsgID') AS TEXT),'')); END;
+CREATE TRIGGER IF NOT EXISTS drive_identity_delete AFTER DELETE ON messages BEGIN INSERT OR IGNORE INTO drive_identities VALUES(OLD.thread_type,OLD.thread_id,OLD.dedup_key,OLD.msg_id,OLD.global_msg_id,COALESCE(CAST(json_extract(OLD.raw_json,'$.raw.cliMsgId') AS TEXT),CAST(json_extract(OLD.raw_json,'$.raw.cliMsgID') AS TEXT),'')); END;
+INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,msg_id,global_msg_id,COALESCE(CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT),CAST(json_extract(raw_json,'$.raw.cliMsgID') AS TEXT),'') FROM messages;")?;
+
+        // Append-only aliases retain every ID learned from accepted or stale segments.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS drive_aliases(thread_type TEXT,thread_id TEXT,alias TEXT,dedup_key TEXT,PRIMARY KEY(thread_type,thread_id,alias,dedup_key));")?;
+
         // Tệp tạm `.zrs-*.tmp` của lần ghi nguyên tử bị ngắt giữa chừng (mất điện/kill) không nằm lại vô hạn trong thư mục tài khoản.
         let _ = crate::storage::remove_stale_tmp(dir, crate::storage::STALE_TMP);
         if !had_reads { conn.execute("INSERT OR REPLACE INTO reads SELECT thread_type,thread_id,MAX(ts) FROM messages GROUP BY thread_type,thread_id",[])?; }
@@ -1163,13 +1874,150 @@ impl Store {
     }
 
     pub fn history(&self, kind: &str, thread: &str, count: usize, offset: usize, after: Option<f64>) -> Result<(Vec<Value>,bool), Error> {
+        self.history_with_options(kind, thread, count, offset, after, false)
+    }
+
+    pub fn history_with_options(&self, kind: &str, thread: &str, count: usize, offset: usize, after: Option<f64>, include_expired: bool) -> Result<(Vec<Value>,bool), Error> {
+        let book = self.contacts.lock().unwrap().clone();
+        let now = auth::now();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (? IS NULL OR ts>?) ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?")?;
-        let raw = stmt.query_map(params![kind,thread,after,after,count + 1,offset], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-        let more = raw.len() > count;
-        let mut out: Vec<Value> = raw.into_iter().take(count).filter_map(|s| serde_json::from_str(&s).ok()).filter(Value::is_object).map(|m| crate::ingress::heal(&m, &self.uid)).collect();
+        if include_expired {
+            let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (? IS NULL OR ts>?) ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?")?;
+            let fetch_limit = i64::try_from(count.saturating_add(1)).unwrap_or(i64::MAX);
+            let fetch_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+            let raw = stmt.query_map(params![kind,thread,after,after,fetch_limit,fetch_offset], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+            let more = raw.len() > count;
+            let mut out: Vec<Value> = raw
+                .into_iter()
+                .take(count)
+                .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+                .filter(Value::is_object)
+                .map(|m| {
+                    let mut healed = crate::ingress::heal(&m, &self.uid);
+                    if healed["kind"].as_str() == Some("system") && book.is_some() {
+                        crate::system_events::resolve_system_event_names(&mut healed, &self.uid, book.as_deref());
+                    }
+                    if is_zalo_ttl_expired(&healed, now) {
+                        healed["expired"] = json!(true);
+                    }
+                    healed
+                })
+                .collect();
+            out.reverse();
+            return Ok((out,more));
+        }
+        let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (? IS NULL OR ts>?) ORDER BY ts DESC,rowid DESC")?;
+        let mut rows = stmt.query(params![kind,thread,after,after])?;
+        let mut out: Vec<Value> = Vec::with_capacity(count.min(64));
+        let mut skipped = 0_usize;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            let s: String = row.get(0)?;
+            let Some(v) = serde_json::from_str::<Value>(&s).ok().filter(Value::is_object) else {
+                continue;
+            };
+            let mut m = crate::ingress::heal(&v, &self.uid);
+            if m["kind"].as_str() == Some("system") && book.is_some() {
+                crate::system_events::resolve_system_event_names(&mut m, &self.uid, book.as_deref());
+            }
+            if is_zalo_ttl_expired(&m, now) {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if out.len() < count {
+                out.push(m);
+            } else {
+                more = true;
+                break;
+            }
+        }
         out.reverse();
         Ok((out,more))
+    }
+
+    pub fn history_many(&self, kind: &str, threads: &[String], count: usize, offset: usize, after: Option<f64>) -> Result<(Vec<Value>, bool), Error> {
+        self.history_many_with_options(kind, threads, count, offset, after, false)
+    }
+
+    pub fn history_many_with_options(&self, kind: &str, threads: &[String], count: usize, offset: usize, after: Option<f64>, include_expired: bool) -> Result<(Vec<Value>, bool), Error> {
+        let uniq = dedup_threads(threads, Some(16));
+        if uniq.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        if uniq.len() == 1 {
+            return self.history_with_options(kind, &uniq[0], count, offset, after, include_expired);
+        }
+        let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(uniq.len() + 2);
+        args.push(rusqlite::types::Value::Text(kind.to_owned()));
+        let placeholders: Vec<String> = uniq
+            .iter()
+            .map(|t| {
+                args.push(rusqlite::types::Value::Text(t.clone()));
+                format!("?{}", args.len())
+            })
+            .collect();
+        args.push(match after {
+            Some(v) => rusqlite::types::Value::Real(v),
+            None => rusqlite::types::Value::Null,
+        });
+        let after_idx = args.len();
+        let sql = format!(
+            "SELECT raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({}) AND (?{after_idx} IS NULL OR ts>?{after_idx}) ORDER BY ts DESC, rowid DESC",
+            placeholders.join(",")
+        );
+        let book = self.contacts.lock().unwrap().clone();
+        let now = auth::now();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut out: Vec<Value> = Vec::with_capacity(count.min(64));
+        let mut skipped = 0_usize;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            let s: String = row.get(0)?;
+            let Some(v) = serde_json::from_str::<Value>(&s).ok().filter(Value::is_object) else {
+                continue;
+            };
+            let mut m = crate::ingress::heal(&v, &self.uid);
+            if m["kind"].as_str() == Some("system") && book.is_some() {
+                crate::system_events::resolve_system_event_names(&mut m, &self.uid, book.as_deref());
+            }
+            let expired = is_zalo_ttl_expired(&m, now);
+            if !include_expired && expired {
+                continue;
+            }
+            let (mid, gmid) = message_dedup_ids(&m);
+            let already_seen = (!mid.is_empty() && seen_ids.contains(&mid))
+                || (!gmid.is_empty() && seen_ids.contains(&gmid));
+            if already_seen {
+                continue;
+            }
+            if !mid.is_empty() {
+                seen_ids.insert(mid);
+            }
+            if !gmid.is_empty() {
+                seen_ids.insert(gmid);
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if out.len() < count {
+                if include_expired && expired {
+                    m["expired"] = json!(true);
+                }
+                out.push(m);
+            } else {
+                more = true;
+                break;
+            }
+        }
+        out.reverse();
+        Ok((out, more))
     }
 
     /// Tìm trong lịch sử đã lưu trên máy này (cột `content` = text/file_name).
@@ -1178,18 +2026,46 @@ impl Store {
     /// Trả `(tin đã heal, mới nhất trước, tổng số khớp, số dòng đã quét)`.
     /// Không bao giờ tìm trên server: chỉ dữ liệu local của tài khoản này.
     pub fn search_history(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize) -> Result<(Vec<Value>, usize, usize), Error> {
-        self.search_history_batched(query, kind, thread, count, offset, SEARCH_SCAN_BATCH)
+        self.search_history_with_options(query, kind, thread, count, offset, false)
+    }
+
+    pub fn search_history_with_options(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize, include_expired: bool) -> Result<(Vec<Value>, usize, usize), Error> {
+        let single = thread.map(str::to_owned);
+        self.search_history_threads_with_options(query, kind, single.as_ref().map(std::slice::from_ref), count, offset, include_expired)
+    }
+
+    pub fn search_history_threads(&self, query: &str, kind: Option<&str>, threads: Option<&[String]>, count: usize, offset: usize) -> Result<(Vec<Value>, usize, usize), Error> {
+        self.search_history_threads_with_options(query, kind, threads, count, offset, false)
+    }
+
+    pub fn search_history_threads_with_options(&self, query: &str, kind: Option<&str>, threads: Option<&[String]>, count: usize, offset: usize, include_expired: bool) -> Result<(Vec<Value>, usize, usize), Error> {
+        self.search_history_threads_batched(query, kind, threads, count, offset, SEARCH_SCAN_BATCH, include_expired)
+    }
+
+    fn search_history_batched(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize, batch: usize) -> Result<(Vec<Value>, usize, usize), Error> {
+        let single = thread.map(str::to_owned);
+        self.search_history_threads_batched(query, kind, single.as_ref().map(std::slice::from_ref), count, offset, batch, false)
     }
 
     /// Cách quét: KHÔNG nạp cả bảng vào RAM và KHÔNG giữ khoá `conn` suốt lúc quét.
     /// Pha 1 quét theo lô `rowid` (mỗi lô một lần khoá), chỉ đọc `content`, giữ lại `(ts, rowid)` của tin khớp.
     /// Pha 2 sắp các tin khớp theo `ts` giảm dần rồi `rowid` giảm dần (đúng thứ tự `ORDER BY ts DESC, rowid DESC` cũ), đọc `raw_json`
     /// theo lô nhỏ (lại nhả khoá giữa các lô), lọc tin thu hồi/hệ thống, đếm `total` và chỉ dựng đủ `[offset, offset+count)`.
-    fn search_history_batched(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize, batch: usize) -> Result<(Vec<Value>, usize, usize), Error> {
+    fn search_history_threads_batched(&self, query: &str, kind: Option<&str>, threads: Option<&[String]>, count: usize, offset: usize, batch: usize, include_expired: bool) -> Result<(Vec<Value>, usize, usize), Error> {
         let needle = fold_search_text(query.trim());
         if needle.is_empty() || count == 0 {
             return Ok((Vec::new(), 0, 0));
         }
+        let thread_filter = match threads {
+            Some(ts) if !ts.is_empty() => {
+                let uniq = dedup_threads(ts, None);
+                if uniq.is_empty() {
+                    return Ok((Vec::new(), 0, 0));
+                }
+                Some(uniq)
+            }
+            _ => None,
+        };
         let batch = batch.max(1);
         // NOT INDEXED: ép quét theo khoá chính rowid, không để SQLite chọn chỉ mục (thread_type, thread_id, ts) rồi phải sắp lại cả hội thoại ở MỖI lô.
         let mut scan_sql = String::from("SELECT rowid, ts, content FROM messages NOT INDEXED WHERE rowid > ?1 AND msg_type <> 'system'");
@@ -1198,9 +2074,18 @@ impl Store {
             args.push(k.to_owned());
             scan_sql.push_str(&format!(" AND thread_type = ?{}", args.len() + 1));
         }
-        if let Some(t) = thread {
-            args.push(t.to_owned());
-            scan_sql.push_str(&format!(" AND thread_id = ?{}", args.len() + 1));
+        if let Some(ts) = thread_filter.as_ref() {
+            if ts.len() == 1 {
+                args.push(ts[0].clone());
+                scan_sql.push_str(&format!(" AND thread_id = ?{}", args.len() + 1));
+            } else {
+                let mut placeholders = Vec::with_capacity(ts.len());
+                for t in ts {
+                    args.push(t.clone());
+                    placeholders.push(format!("?{}", args.len() + 1));
+                }
+                scan_sql.push_str(&format!(" AND thread_id IN ({})", placeholders.join(",")));
+            }
         }
         scan_sql.push_str(&format!(" ORDER BY rowid LIMIT {batch}"));
 
@@ -1229,8 +2114,11 @@ impl Store {
         }
         matched.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
 
+        let dedup_multi = thread_filter.as_ref().is_some_and(|ts| ts.len() > 1);
+        let now = auth::now();
         let mut out: Vec<Value> = Vec::new();
         let mut total = 0usize;
+        let mut seen_ids: HashSet<String> = HashSet::new();
         for chunk in matched.chunks(SEARCH_FETCH_BATCH) {
             let fetched: Vec<Option<(String, String, String)>> = {
                 let conn = self.conn.lock().unwrap();
@@ -1252,6 +2140,27 @@ impl Store {
                 if m["recalled"] == true || m["kind"].as_str() == Some("system") {
                     continue;
                 }
+                let expired = is_zalo_ttl_expired(&m, now);
+                if !include_expired && expired {
+                    continue;
+                }
+                if include_expired && expired {
+                    m["expired"] = json!(true);
+                }
+                if dedup_multi {
+                    let (mid, gmid) = message_dedup_ids(&m);
+                    let already_seen = (!mid.is_empty() && seen_ids.contains(&mid))
+                        || (!gmid.is_empty() && seen_ids.contains(&gmid));
+                    if already_seen {
+                        continue;
+                    }
+                    if !mid.is_empty() {
+                        seen_ids.insert(mid);
+                    }
+                    if !gmid.is_empty() {
+                        seen_ids.insert(gmid);
+                    }
+                }
                 if total >= offset && out.len() < count {
                     m["thread_type"] = json!(k);
                     m["thread_id"] = json!(t);
@@ -1263,28 +2172,140 @@ impl Store {
         Ok((out, total, scanned))
     }
 
+    fn count_expired_unread_in_thread(
+        conn: &Connection,
+        own_uid: &str,
+        kind: &str,
+        thread: &str,
+        now: f64,
+    ) -> Result<u64, rusqlite::Error> {
+        let sql = format!(
+            "SELECT raw_json FROM messages \
+             WHERE thread_type=?1 AND thread_id=?2 \
+               AND ts>COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2),0) \
+               AND ((?3='group' AND sender_id NOT IN (?4,'me','')) OR (?3='user' AND sender_id=?2)) \
+               AND {TTL_CANDIDATE_SQL}"
+        );
+        let rows: Vec<String> = {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            stmt.query_map(params![kind, thread, kind, own_uid], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut expired = 0_u64;
+        for raw_str in rows {
+            let Ok(v) = serde_json::from_str::<Value>(&raw_str) else {
+                continue;
+            };
+            if !v.is_object() {
+                continue;
+            }
+            let m = crate::ingress::heal(&v, own_uid);
+            if is_zalo_ttl_expired(&m, now) {
+                expired += 1;
+            }
+        }
+        Ok(expired)
+    }
+
+    fn count_unread_for_thread(conn: &Connection, own_uid: &str, kind: &str, thread: &str) -> Result<u64, rusqlite::Error> {
+        let sql = format!(
+            "SELECT COALESCE(SUM(ts>COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2),0)),0), \
+                    COALESCE(SUM(CASE WHEN ts>COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2),0) AND {TTL_CANDIDATE_SQL} THEN 1 ELSE 0 END), 0) \
+             FROM messages \
+             WHERE thread_type=?1 AND thread_id=?2 \
+               AND ((?3='group' AND sender_id NOT IN (?4,'me','')) OR (?3='user' AND sender_id=?2))"
+        );
+        let (count, ttl_candidates): (u64, i64) = {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            stmt.query_row(params![kind, thread, kind, own_uid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        };
+        if ttl_candidates > 0 {
+            let expired = Self::count_expired_unread_in_thread(conn, own_uid, kind, thread, auth::now())?;
+            Ok(count.saturating_sub(expired))
+        } else {
+            Ok(count)
+        }
+    }
+
     pub fn mark_read(&self, kind: &str, thread: &str) -> Result<bool, Error> {
         let conn = self.conn.lock().unwrap();
-        let had_unread: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_type=? AND thread_id=? AND ts>COALESCE((SELECT ts FROM reads WHERE thread_type=? AND thread_id=?),0) AND ((?='group' AND sender_id NOT IN (?,'me','')) OR (?='user' AND sender_id=?)))",
-            params![kind,thread,kind,thread,kind,self.uid,kind,thread],
-            |r| r.get(0),
-        )?;
+        let had_unread = Self::count_unread_for_thread(&conn, &self.uid, kind, thread)? > 0;
         conn.execute("INSERT OR REPLACE INTO reads(thread_type,thread_id,ts) VALUES(?,?,MAX(?,COALESCE((SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=?),0)))",params![kind,thread,auth::now(),kind,thread])?;
         Ok(had_unread)
+    }
+
+    pub fn mark_read_many(&self, kind: &str, threads: &[String]) -> Result<bool, Error> {
+        let mut any = false;
+        for t in dedup_threads(threads, None) {
+            if self.mark_read(kind, &t)? {
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    pub fn set_conversation_ttl(&self, kind: &str, thread: &str, ttl_ms: i64, ts: f64) -> Result<bool, Error> {
+        if kind.is_empty() || thread.is_empty() {
+            return Ok(false);
+        }
+        let normalized_ttl = if ttl_ms <= 0_i64 { 0_i64 } else { ttl_ms };
+        let norm_ts = if !ts.is_finite() || ts < 0.0 {
+            0.0
+        } else if ts > 1e12 {
+            ts / 1000.0
+        } else {
+            ts
+        };
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(i64, f64)> = conn
+            .query_row(
+                "SELECT ttl_ms, updated_at FROM conversation_ttl WHERE thread_type=?1 AND thread_id=?2",
+                params![kind, thread],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_ttl, updated_at)) = existing
+            && (norm_ts < updated_at || (existing_ttl == normalized_ttl && norm_ts == updated_at))
+        {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO conversation_ttl(thread_type, thread_id, ttl_ms, updated_at) VALUES(?1, ?2, ?3, ?4) \
+             ON CONFLICT(thread_type, thread_id) DO UPDATE SET ttl_ms=excluded.ttl_ms, updated_at=excluded.updated_at",
+            params![kind, thread, normalized_ttl, norm_ts],
+        )?;
+        Ok(true)
+    }
+
+    pub fn get_conversation_ttl(&self, kind: &str, thread: &str) -> Result<Option<i64>, Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT ttl_ms FROM conversation_ttl WHERE thread_type=?1 AND thread_id=?2",
+            params![kind, thread],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn all_conversation_ttls(&self) -> Result<HashMap<(String, String), i64>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT thread_type, thread_id, ttl_ms FROM conversation_ttl")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<HashMap<(String, String), i64>, _>>()?;
+        Ok(rows)
     }
 
     /// Cập nhật bảng `reads` theo mốc thời gian/msg_id đọc từ thiết bị khác; không bao giờ lùi mốc `reads.ts`. Trả `(đã_giảm_số_chưa_đọc, số_chưa_đọc_còn_lại)`.
     pub fn mark_read_up_to(&self, kind: &str, thread: &str, up_to_ts: Option<f64>, msg_id: Option<&str>) -> Result<(bool, u64), Error> {
         let conn = self.conn.lock().unwrap();
-        let count_unread = |conn: &Connection| -> Result<u64, rusqlite::Error> {
-            conn.query_row(
-                "SELECT COALESCE(SUM(ts>COALESCE((SELECT ts FROM reads WHERE thread_type=? AND thread_id=?),0)),0) FROM messages WHERE thread_type=? AND thread_id=? AND ((?='group' AND sender_id NOT IN (?,'me','')) OR (?='user' AND sender_id=?))",
-                params![kind, thread, kind, thread, kind, self.uid, kind, thread],
-                |r| r.get(0),
-            )
-        };
-        let before = count_unread(&conn)?;
+        let before = Self::count_unread_for_thread(&conn, &self.uid, kind, thread)?;
         let by_ts = up_to_ts
             .filter(|t| t.is_finite() && *t > 0.0)
             .map(|t| if t > 1e12 { t / 1000.0 } else { t });
@@ -1314,7 +2335,77 @@ impl Store {
             "INSERT INTO reads(thread_type,thread_id,ts) VALUES(?,?,?) ON CONFLICT(thread_type,thread_id) DO UPDATE SET ts = MAX(reads.ts, excluded.ts)",
             params![kind, thread, target_ts],
         )?;
-        let after = count_unread(&conn)?;
+        let after = Self::count_unread_for_thread(&conn, &self.uid, kind, thread)?;
+        Ok((after < before, after))
+    }
+
+    pub fn mark_read_up_to_many(&self, kind: &str, threads: &[String], up_to_ts: Option<f64>, msg_id: Option<&str>) -> Result<(bool, u64), Error> {
+        let uniq = dedup_threads(threads, None);
+        if uniq.is_empty() {
+            return Ok((false, 0));
+        }
+        if uniq.len() == 1 {
+            return self.mark_read_up_to(kind, &uniq[0], up_to_ts, msg_id);
+        }
+        let conn = self.conn.lock().unwrap();
+        let count_unread_all = |conn: &Connection| -> Result<u64, rusqlite::Error> {
+            let mut sum = 0_u64;
+            for t in &uniq {
+                sum = sum.saturating_add(Self::count_unread_for_thread(conn, &self.uid, kind, t)?);
+            }
+            Ok(sum)
+        };
+        let before = count_unread_all(&conn)?;
+        let by_ts = up_to_ts
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| if t > 1e12 { t / 1000.0 } else { t });
+        let has_msg_id = msg_id.is_some_and(|s| !s.is_empty());
+        let by_msg = if by_ts.is_none() && has_msg_id {
+            let mid = msg_id.unwrap();
+            let mut best: Option<f64> = None;
+            let mut stmt = conn.prepare_cached(
+                "SELECT MAX(ts) FROM messages WHERE thread_type=?1 AND thread_id=?2 AND (msg_id=?3 OR global_msg_id=?3 OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?3)",
+            )?;
+            for t in &uniq {
+                if let Some(ts) = stmt
+                    .query_row(params![kind, t, mid], |r| r.get::<_, Option<f64>>(0))
+                    .optional()?
+                    .flatten()
+                    .filter(|ts| ts.is_finite() && *ts > 0.0)
+                {
+                    best = Some(best.map_or(ts, |cur| cur.max(ts)));
+                }
+            }
+            best
+        } else {
+            None
+        };
+        if by_ts.is_none() && by_msg.is_none() && has_msg_id {
+            return Ok((false, before));
+        }
+        let target_ts = match by_ts.or(by_msg) {
+            Some(ts) => ts,
+            None => {
+                let mut max_msg = 0.0_f64;
+                let mut stmt = conn.prepare_cached(
+                    "SELECT COALESCE(MAX(ts),0) FROM messages WHERE thread_type=?1 AND thread_id=?2",
+                )?;
+                for t in &uniq {
+                    let ts: f64 = stmt.query_row(params![kind, t], |r| r.get(0)).unwrap_or(0.0);
+                    if ts.is_finite() && ts > max_msg {
+                        max_msg = ts;
+                    }
+                }
+                auth::now().max(max_msg)
+            }
+        };
+        let mut upsert = conn.prepare_cached(
+            "INSERT INTO reads(thread_type,thread_id,ts) VALUES(?1,?2,?3) ON CONFLICT(thread_type,thread_id) DO UPDATE SET ts = MAX(reads.ts, excluded.ts)",
+        )?;
+        for t in &uniq {
+            upsert.execute(params![kind, t, target_ts])?;
+        }
+        let after = count_unread_all(&conn)?;
         Ok((after < before, after))
     }
 
@@ -1365,6 +2456,83 @@ impl Store {
         Ok(conn.query_row("SELECT MAX(ts) FROM messages WHERE thread_type=? AND thread_id=?", params![kind, thread], |r| r.get::<_, Option<f64>>(0))?)
     }
 
+    pub fn deletion_candidates(&self, kind:&str, thread:&str, before:f64) -> Result<Vec<Value>,Error> {
+        let conn=self.conn.lock().unwrap();
+        let mut stmt=conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>0 AND ts<? AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0 ORDER BY ts LIMIT 100")?;
+        let rows=stmt.query_map(params![kind,thread,before],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+        rows.into_iter().map(|s|serde_json::from_str(&s).map_err(|_|Error::Database)).collect()
+    }
+    pub fn deletion_candidates_after(
+        &self,
+        kind: &str,
+        thread: &str,
+        before: f64,
+        after_ts: f64,
+        after_key: &str,
+    ) -> Result<Vec<(f64, String, Value)>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT ts, dedup_key, raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>0 AND ts<? AND (ts>? OR (ts=? AND dedup_key>?)) AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0 ORDER BY ts ASC, dedup_key ASC LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![kind, thread, before, after_ts, after_ts, after_key],
+                |r| {
+                    Ok((
+                        r.get::<_, f64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(ts, key, s)| {
+                let v = serde_json::from_str(&s).map_err(|_| Error::Database)?;
+                Ok((ts, key, v))
+            })
+            .collect()
+    }
+    pub fn deletion_candidate_counts(
+        &self,
+        kind: &str,
+        thread: &str,
+        before: f64,
+        own_uid: &str,
+        within_24h_since: f64,
+    ) -> Result<DeletionCandidateCounts, Error> {
+        let conn = self.conn.lock().unwrap();
+        let counts = conn.query_row(
+            "SELECT \
+                COUNT(*), \
+                COALESCE(SUM(CASE WHEN (COALESCE(json_extract(raw_json, '$.is_self'), 0) = 1 OR (?4 <> '' AND sender_id = ?4)) AND ts >= ?5 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN (COALESCE(json_extract(raw_json, '$.is_self'), 0) = 1 OR (?4 <> '' AND sender_id = ?4)) AND ts < ?5 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN NOT (COALESCE(json_extract(raw_json, '$.is_self'), 0) = 1 OR (?4 <> '' AND sender_id = ?4)) THEN 1 ELSE 0 END), 0) \
+             FROM messages \
+             WHERE thread_type=?1 AND thread_id=?2 AND ts>0 AND ts<?3 AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0",
+            params![kind, thread, before, own_uid, within_24h_since],
+            |r| {
+                Ok(DeletionCandidateCounts {
+                    total: r.get::<_, u64>(0)?,
+                    own_within_24h: r.get::<_, u64>(1)?,
+                    own_over_24h: r.get::<_, u64>(2)?,
+                    other: r.get::<_, u64>(3)?,
+                })
+            },
+        )?;
+        Ok(counts)
+    }
+    pub fn deletion_message(&self, kind:&str, thread:&str, id:&str) -> Result<Option<Value>,Error> {
+        let id = id.trim();
+        if id.is_empty() || id == "0" {
+            return Ok(None);
+        }
+        let conn=self.conn.lock().unwrap();
+        let mut stmt=conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (msg_id=? OR global_msg_id=? OR CAST(json_extract(raw_json,'$.id') AS TEXT)=? OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=? OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=? OR CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=?) LIMIT 1")?;
+        let mut rows=stmt.query(params![kind,thread,id,id,id,id,id,id])?;
+        match rows.next()? { Some(r)=>{let s:String=r.get(0)?; Ok(Some(serde_json::from_str(&s).map_err(|_|Error::Database)?))},None=>Ok(None) }
+    }
+
     pub fn change_message(&self, kind: &str, thread: &str, content: &Value, delete: bool) -> Result<Vec<String>, Error> {
         let items = content.as_array().cloned().unwrap_or_else(||vec![content.clone()]);
         let mut conn=self.conn.lock().unwrap();let tx=conn.transaction()?;let mut changed=Vec::new();
@@ -1388,6 +2556,19 @@ impl Store {
         tx.commit()?; Ok(changed)
     }
 
+    pub fn change_message_many(&self, kind: &str, threads: &[String], content: &Value, delete: bool) -> Result<Vec<String>, Error> {
+        let mut changed: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for t in dedup_threads(threads, None) {
+            for id in self.change_message(kind, &t, content, delete)? {
+                if seen.insert(id.clone()) {
+                    changed.push(id);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
     pub fn resolve_msg_id(&self, kind: &str, thread: &str, cli_msg_id: &str) -> Result<Option<String>, Error> {
         let cid = cli_msg_id.trim();
         if cid.is_empty() || cid == "0" {
@@ -1409,6 +2590,243 @@ impl Store {
         }))
     }
 
+    pub fn resolve_msg_id_many(&self, kind: &str, threads: &[String], cli_msg_id: &str) -> Result<Option<String>, Error> {
+        for t in dedup_threads(threads, None) {
+            if let Some(id) = self.resolve_msg_id(kind, &t, cli_msg_id)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn pc_thread_evidence(&self, is_pc_id: fn(&str) -> bool) -> Result<Vec<RawPcThreadEvidence>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt_threads = conn.prepare(
+            "SELECT DISTINCT thread_type, thread_id FROM messages WHERE thread_id NOT IN ('', '0') AND thread_id <> ?1 AND NOT (thread_type='group' AND thread_id IN (SELECT thread_id FROM left_groups)) ORDER BY thread_type ASC, thread_id ASC",
+        )?;
+        let candidates: Vec<(String, String)> = stmt_threads
+            .query_map(params![&self.uid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(_, thread_id)| is_pc_id(thread_id))
+            .collect();
+
+        let mut stmt_user_incoming = conn.prepare(
+            "SELECT raw_json FROM messages WHERE thread_type='user' AND thread_id=?1 AND sender_id=?1 ORDER BY ts DESC, rowid DESC LIMIT 20",
+        )?;
+        let mut stmt_user_latest = conn.prepare(
+            "SELECT sender_id, raw_json FROM messages WHERE thread_type='user' AND thread_id=?1 ORDER BY ts DESC, rowid DESC LIMIT 5",
+        )?;
+        let mut stmt_group_latest = conn.prepare(
+            "SELECT sender_id, raw_json FROM messages WHERE thread_type='group' AND thread_id=?1 ORDER BY ts DESC, rowid DESC LIMIT 40",
+        )?;
+        let mut stmt_group_oldest = conn.prepare(
+            "SELECT sender_id, raw_json FROM messages WHERE thread_type='group' AND thread_id=?1 ORDER BY ts ASC, rowid ASC LIMIT 20",
+        )?;
+        let mut stmt_group_events = conn.prepare(
+            "SELECT sender_id, raw_json FROM messages WHERE thread_type='group' AND thread_id=?1 AND (msg_type NOT IN ('', 'webchat', 'text', 'photo', 'video', 'voice', 'file', 'sticker') OR raw_json LIKE '%groupName%' OR raw_json LIKE '%group_name%' OR raw_json LIKE '%newGroupName%' OR raw_json LIKE '%updateMembers%' OR raw_json LIKE '%groupAvt%' OR raw_json LIKE '%fullAvt%') ORDER BY ts DESC, rowid DESC LIMIT 100",
+        )?;
+        let mut stmt_group_senders = conn.prepare(
+            "SELECT sender_id, raw_json, MAX(ts) AS last_ts FROM messages WHERE thread_type='group' AND thread_id=?2 AND sender_id NOT IN ('', 'me', '0', '-1', ?1, ?2) GROUP BY sender_id ORDER BY last_ts DESC LIMIT 100",
+        )?;
+        let mut stmt_group_notifs = conn.prepare(
+            "SELECT title FROM notifications WHERE thread_type='group' AND thread_id=?1 AND kind='mention' AND title LIKE '% · %' AND title NOT LIKE '%đã nhắc bạn trong%' ORDER BY ts DESC LIMIT 20",
+        )?;
+        let mut stmt_msg_ids = conn.prepare(
+            "SELECT msg_id, global_msg_id, raw_json FROM messages WHERE thread_type=?1 AND thread_id=?2 AND (msg_id <> '' OR global_msg_id <> '') ORDER BY ts DESC, rowid DESC LIMIT 1000",
+        )?;
+
+        let mut out = Vec::with_capacity(candidates.len());
+        for (kind, thread_id) in candidates {
+            let mut ev = RawPcThreadEvidence {
+                kind: kind.clone(),
+                thread_id: thread_id.clone(),
+                ..Default::default()
+            };
+            if kind == "user" || kind == "group" {
+                let mut seen_msg_ids: HashSet<String> = HashSet::new();
+                let msg_id_rows = stmt_msg_ids
+                    .query_map(params![&kind, &thread_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (msg_id_col, global_id_col, raw_str) in msg_id_rows {
+                    extract_msg_ids_from_row(
+                        &msg_id_col,
+                        &global_id_col,
+                        &raw_str,
+                        &mut ev.msg_ids,
+                        &mut seen_msg_ids,
+                        1000_usize,
+                    );
+                    if ev.msg_ids.len() >= 1000_usize {
+                        break;
+                    }
+                }
+            }
+            if kind == "user" {
+                let incoming_rows = stmt_user_incoming
+                    .query_map(params![&thread_id], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for raw_str in incoming_rows {
+                    if let Some(val) = serde_json::from_str::<Value>(&raw_str).ok().filter(Value::is_object) {
+                        collect_user_evidence_from_row(&val, &mut ev, true);
+                    }
+                }
+                let latest_rows = stmt_user_latest
+                    .query_map(params![&thread_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (sender_id, raw_str) in latest_rows {
+                    if let Some(val) = serde_json::from_str::<Value>(&raw_str).ok().filter(Value::is_object) {
+                        let is_self_row = sender_id == self.uid
+                            || sender_id == "me"
+                            || val["is_self"] == true
+                            || val["direction"].as_str() == Some("out");
+                        let is_peer_row = !is_self_row && (sender_id == thread_id || sender_id.is_empty());
+                        collect_user_evidence_from_row(&val, &mut ev, is_peer_row);
+                    }
+                }
+            } else if kind == "group" {
+                for stmt in [&mut stmt_group_latest, &mut stmt_group_oldest, &mut stmt_group_events] {
+                    let group_rows = stmt
+                        .query_map(params![&thread_id], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for (row_sid, raw_str) in group_rows {
+                        if let Some(val) = serde_json::from_str::<Value>(&raw_str).ok().filter(Value::is_object) {
+                            collect_group_evidence_from_row(&val, &mut ev);
+                            collect_group_sender_hints_from_row(
+                                &val,
+                                &row_sid,
+                                &self.uid,
+                                is_pc_id,
+                                &mut ev,
+                            );
+                        }
+                    }
+                }
+                let senders = stmt_group_senders
+                    .query_map(params![&self.uid, &thread_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (sid, raw_str) in senders {
+                    let sid_trim = sid.trim();
+                    let parsed_val = serde_json::from_str::<Value>(&raw_str)
+                        .ok()
+                        .filter(Value::is_object);
+                    let is_self_row = parsed_val.as_ref().is_some_and(|v| {
+                        v["is_self"] == true || v["direction"].as_str() == Some("out")
+                    });
+                    if !is_self_row && sid_trim != "0" && sid_trim != "-1" && sid_trim != thread_id {
+                        push_unique_non_empty(&mut ev.sender_ids, sid_trim);
+                    }
+                    if let Some(val) = parsed_val {
+                        collect_group_sender_hints_from_row(
+                            &val,
+                            sid_trim,
+                            &self.uid,
+                            is_pc_id,
+                            &mut ev,
+                        );
+                    }
+                }
+                let known_sender_names: HashSet<&str> = ev
+                    .sender_hints
+                    .iter()
+                    .flat_map(|h| h.names.iter().map(|n| n.trim()))
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                let notif_titles = stmt_group_notifs
+                    .query_map(params![&thread_id], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for title in notif_titles {
+                    let trimmed = title.trim();
+                    if known_sender_names.contains(trimmed) {
+                        continue;
+                    }
+                    let picked = match trimmed.split_once(" · ") {
+                        Some((lhs, rhs)) if known_sender_names.contains(lhs.trim()) => Some(rhs),
+                        _ => trimmed.rsplit_once(" · ").map(|(_, rhs)| rhs),
+                    };
+                    if let Some(group_name) = picked {
+                        let group_name = group_name.trim();
+                        if !group_name.is_empty() && !group_name.contains("đã nhắc bạn trong") {
+                            push_unique_non_empty(&mut ev.names, group_name);
+                        }
+                    }
+                }
+                // Dùng như tập hợp khi đối soát; SQL không ORDER BY ⇒ sắp xếp để kết quả ổn định.
+                ev.sender_ids.sort();
+                ev.sender_hints.sort_by(|a, b| a.sender_id.cmp(&b.sender_id));
+            }
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    pub fn mobile_thread_msg_ids(
+        &self,
+        is_mobile_id: fn(&str) -> bool,
+        limit_per_thread: usize,
+    ) -> Result<HashMap<(String, String), Vec<String>>, Error> {
+        if limit_per_thread == 0 {
+            return Ok(HashMap::new());
+        }
+        let cap = limit_per_thread.min(1000_usize);
+        let sql_limit = i64::try_from(cap).unwrap_or(1000_i64);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt_threads = conn.prepare(
+            "SELECT DISTINCT thread_type, thread_id FROM messages WHERE thread_id NOT IN ('', '0') AND thread_id <> ?1 AND NOT (thread_type='group' AND thread_id IN (SELECT thread_id FROM left_groups)) ORDER BY thread_type ASC, thread_id ASC",
+        )?;
+        let candidates: Vec<(String, String)> = stmt_threads
+            .query_map(params![&self.uid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(_, thread_id)| is_mobile_id(thread_id))
+            .collect();
+
+        let mut stmt_msgs = conn.prepare(
+            "SELECT msg_id, global_msg_id, raw_json FROM messages WHERE thread_type=?1 AND thread_id=?2 ORDER BY ts DESC, rowid DESC LIMIT ?3",
+        )?;
+        let mut out: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for (kind, tid) in candidates {
+            let rows = stmt_msgs
+                .query_map(params![&kind, &tid, sql_limit], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut msg_ids: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (msg_id_col, global_id_col, raw_str) in rows {
+                extract_msg_ids_from_row(
+                    &msg_id_col,
+                    &global_id_col,
+                    &raw_str,
+                    &mut msg_ids,
+                    &mut seen,
+                    cap,
+                );
+                if msg_ids.len() >= cap {
+                    break;
+                }
+            }
+            if !msg_ids.is_empty() {
+                out.insert((kind, tid), msg_ids);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn thread_message_count(&self, kind: &str, thread: &str) -> Result<u64, Error> {
         let conn = self.conn.lock().unwrap();
         let count: u64 = conn.query_row(
@@ -1417,6 +2835,82 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(count)
+    }
+
+    pub fn recent_group_senders(
+        &self,
+        thread_id: &str,
+        book: Option<&ContactBook>,
+        id_map: Option<&crate::mobile::id_map::IdMapStore>,
+        limit: usize,
+    ) -> Vec<String> {
+        let tid = thread_id.trim();
+        if limit == 0 || tid.is_empty() {
+            return Vec::new();
+        }
+        let sql_limit = i64::try_from(limit.saturating_mul(4).max(12)).unwrap_or(24);
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT sender_id, raw_json, MAX(ts) AS last_ts FROM messages WHERE thread_type='group' AND thread_id=?1 GROUP BY sender_id ORDER BY last_ts DESC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(mut rows) = stmt.query(params![tid, sql_limit]) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut saw_self = false;
+        while let Ok(Some(row)) = rows.next() {
+            let sender_id: String = row.get(0).unwrap_or_default();
+            let raw_str: String = row.get(1).unwrap_or_default();
+            let val: Value = serde_json::from_str(&raw_str).unwrap_or(Value::Null);
+            let sid = sender_id.trim();
+            if sid == self.uid
+                || sid == "me"
+                || val["is_self"] == true
+                || val["direction"].as_str() == Some("out")
+            {
+                saw_self = true;
+                continue;
+            }
+            if sid.is_empty() || sid == "0" || sid == "-1" || sid == tid {
+                continue;
+            }
+            let raw = parse_json_obj_or_str(&val["raw"]);
+            let candidates = [
+                id_map
+                    .map(|m| m.canonical_id(crate::mobile::id_map::IdKind::User, sid))
+                    .and_then(|cid| book.and_then(|b| b.name("user", &cid))),
+                id_map
+                    .and_then(|m| m.to_mobile(crate::mobile::id_map::IdKind::User, sid))
+                    .and_then(|mid| book.and_then(|b| b.name("user", &mid))),
+                book.and_then(|b| b.name("user", sid)),
+                Some(text(&val["sender_name"])),
+                raw.as_ref().map(|r| text(&r["dName"])),
+                raw.as_ref().map(|r| text(&r["displayName"])),
+                raw.as_ref().map(|r| text(&r["zaloName"])),
+            ];
+            let Some(name) = candidates
+                .into_iter()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .find(|n| is_valid_display_name(n, sid))
+            else {
+                continue;
+            };
+            let key = name.to_lowercase();
+            if seen.insert(key) {
+                out.push(name);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() && saw_self {
+            return vec!["Bạn".to_owned()];
+        }
+        out
     }
 
     pub fn oldest_global_msg_id(&self, kind: &str, thread: &str) -> Result<Option<String>, Error> {
@@ -1461,32 +2955,210 @@ impl Store {
                 if meta.is_oa || meta.is_bot {
                     return Ok(true);
                 }
+                if val["kind"].as_str() == Some("link_list")
+                    || val["raw"]["msgType"].as_str() == Some("chat.list.action")
+                {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
     }
 
     pub fn threads(&self) -> Result<Vec<Value>, Error> {
+        self.threads_with_options(false)
+    }
+
+    pub fn threads_with_options(&self, include_expired: bool) -> Result<Vec<Value>, Error> {
         let book = self.contacts.lock().unwrap().clone();
+        let now = auth::now();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts) FROM messages WHERE thread_id NOT IN ('','0') AND NOT (thread_type='group' AND thread_id IN (SELECT thread_id FROM left_groups)) GROUP BY thread_type,thread_id ORDER BY MAX(ts) DESC LIMIT 300")?;
-        let mut rows = stmt.query([])?;
+        let outer_sql = format!(
+            "SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts),SUM(CASE WHEN {TTL_CANDIDATE_SQL} THEN 1 ELSE 0 END) \
+             FROM messages \
+             WHERE thread_id NOT IN ('','0') \
+               AND NOT (thread_type='group' AND thread_id IN (SELECT thread_id FROM left_groups)) \
+             GROUP BY thread_type,thread_id \
+             ORDER BY MAX(ts) DESC \
+             LIMIT 1000"
+        );
+        let outer_rows: Vec<(String, String, u64, f64, f64, i64)> = {
+            let mut stmt = conn.prepare(&outer_sql)?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let ttls: HashMap<(String, String), i64> = {
+            let mut stmt = conn.prepare("SELECT thread_type, thread_id, ttl_ms FROM conversation_ttl")?;
+            stmt.query_map([], |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<HashMap<(String, String), i64>, _>>()?
+        };
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let kind: String = row.get(0)?; let thread: String = row.get(1)?;
+        for (kind, thread, mut total_count, mut first_ts, mut last_ts, ttl_candidates) in outer_rows {
             let is_cloud = kind == "user" && book.as_ref().is_some_and(|b| b.is_send2me(&thread));
-            let (mut incoming, mut unread): (u64,u64) = conn.query_row("SELECT COUNT(*),COALESCE(SUM(ts>COALESCE((SELECT ts FROM reads WHERE thread_type=? AND thread_id=?),0)),0) FROM messages WHERE thread_type=? AND thread_id=? AND ((?='group' AND sender_id NOT IN (?,'me','')) OR (?='user' AND sender_id=?))",params![kind,thread,kind,thread,kind,self.uid,kind,thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            let latest: String = conn.query_row("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",params![kind,thread],|r|r.get(0))?;
-            let last: Value = crate::ingress::heal(&serde_json::from_str(&latest).unwrap_or(json!({})), &self.uid);
-            let contact_name = book.as_ref().and_then(|b| b.name(&kind, &thread));
-            let latest_incoming: Option<Value> = if kind == "user" {
-                conn.query_row(
-                    "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND sender_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",
-                    params![kind, thread, thread], |r| r.get::<_, String>(0),
-                ).optional()?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            let read_ts: f64 = conn.query_row(
+                "SELECT COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2), 0.0)",
+                params![kind, thread],
+                |r| r.get(0),
+            )?;
+            let (mut incoming, mut unread): (u64, u64) = conn.query_row(
+                "SELECT COUNT(*),COALESCE(SUM(ts>?5),0) FROM messages WHERE thread_type=?1 AND thread_id=?2 AND ((?1='group' AND sender_id NOT IN (?3,'me','')) OR (?1='user' AND sender_id=?4))",
+                params![kind, thread, self.uid, thread, read_ts],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (latest, latest_incoming) = if !include_expired && ttl_candidates > 0 {
+                let cand_sql = format!(
+                    "SELECT rowid, sender_id, ts, raw_json FROM messages WHERE thread_type=?1 AND thread_id=?2 AND {TTL_CANDIDATE_SQL}"
+                );
+                let candidates: Vec<(i64, String, f64, String)> = {
+                    let mut stmt = conn.prepare(&cand_sql)?;
+                    stmt.query_map(params![kind, thread], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, f64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                };
+                let mut expired_rowids: HashSet<i64> = HashSet::new();
+                let mut expired_total = 0_u64;
+                let mut expired_incoming = 0_u64;
+                let mut expired_unread = 0_u64;
+                for (rowid, sender_id, ts, raw_str) in candidates {
+                    let Ok(v) = serde_json::from_str::<Value>(&raw_str) else {
+                        continue;
+                    };
+                    if !v.is_object() {
+                        continue;
+                    }
+                    let healed = crate::ingress::heal(&v, &self.uid);
+                    if is_zalo_ttl_expired(&healed, now) {
+                        expired_rowids.insert(rowid);
+                        expired_total += 1;
+                        let is_incoming = (kind == "group" && sender_id != self.uid && sender_id != "me" && !sender_id.is_empty())
+                            || (kind == "user" && sender_id == thread);
+                        if is_incoming {
+                            expired_incoming += 1;
+                            if ts > read_ts {
+                                expired_unread += 1;
+                            }
+                        }
+                    }
+                }
+                total_count = total_count.saturating_sub(expired_total);
+                incoming = incoming.saturating_sub(expired_incoming);
+                unread = unread.saturating_sub(expired_unread);
+                if total_count == 0 {
+                    continue;
+                }
+                if expired_rowids.is_empty() {
+                    let latest: String = conn.query_row(
+                        "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",
+                        params![kind, thread],
+                        |r| r.get(0),
+                    )?;
+                    let latest_incoming: Option<Value> = if kind == "user" {
+                        conn.query_row(
+                            "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND sender_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",
+                            params![kind, thread, thread],
+                            |r| r.get::<_, String>(0),
+                        ).optional()?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    } else {
+                        None
+                    };
+                    (latest, latest_incoming)
+                } else {
+                    let mut latest_opt: Option<(f64, String)> = None;
+                    {
+                        let mut stmt = conn.prepare(
+                            "SELECT rowid, ts, raw_json FROM messages WHERE thread_type=?1 AND thread_id=?2 ORDER BY ts DESC, rowid DESC",
+                        )?;
+                        let mut rows = stmt.query(params![kind, thread])?;
+                        while let Some(r) = rows.next()? {
+                            let rowid: i64 = r.get(0)?;
+                            if expired_rowids.contains(&rowid) {
+                                continue;
+                            }
+                            latest_opt = Some((r.get(1)?, r.get(2)?));
+                            break;
+                        }
+                    }
+                    let Some((true_last_ts, latest)) = latest_opt else {
+                        continue;
+                    };
+                    last_ts = true_last_ts;
+                    {
+                        let mut stmt = conn.prepare(
+                            "SELECT rowid, ts FROM messages WHERE thread_type=?1 AND thread_id=?2 ORDER BY ts ASC, rowid ASC",
+                        )?;
+                        let mut rows = stmt.query(params![kind, thread])?;
+                        while let Some(r) = rows.next()? {
+                            let rowid: i64 = r.get(0)?;
+                            if expired_rowids.contains(&rowid) {
+                                continue;
+                            }
+                            first_ts = r.get(1)?;
+                            break;
+                        }
+                    }
+                    let latest_incoming: Option<Value> = if kind == "user" {
+                        let mut stmt = conn.prepare(
+                            "SELECT rowid, raw_json FROM messages WHERE thread_type=?1 AND thread_id=?2 AND sender_id=?3 ORDER BY ts DESC, rowid DESC",
+                        )?;
+                        let mut rows = stmt.query(params![kind, thread, thread])?;
+                        let mut found = None;
+                        while let Some(r) = rows.next()? {
+                            let rowid: i64 = r.get(0)?;
+                            if expired_rowids.contains(&rowid) {
+                                continue;
+                            }
+                            let s: String = r.get(1)?;
+                            found = serde_json::from_str::<Value>(&s).ok();
+                            break;
+                        }
+                        found
+                    } else {
+                        None
+                    };
+                    (latest, latest_incoming)
+                }
             } else {
-                None
+                let latest: String = conn.query_row(
+                    "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",
+                    params![kind, thread],
+                    |r| r.get(0),
+                )?;
+                let latest_incoming: Option<Value> = if kind == "user" {
+                    conn.query_row(
+                        "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND sender_id=? ORDER BY ts DESC,rowid DESC LIMIT 1",
+                        params![kind, thread, thread],
+                        |r| r.get::<_, String>(0),
+                    ).optional()?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                } else {
+                    None
+                };
+                (latest, latest_incoming)
             };
+            let mut last: Value = crate::ingress::heal(&serde_json::from_str(&latest).unwrap_or(json!({})), &self.uid);
+            if last["kind"].as_str() == Some("system") && book.is_some() {
+                crate::system_events::resolve_system_event_names(&mut last, &self.uid, book.as_deref());
+            }
+            let contact_name = book.as_ref().and_then(|b| b.name(&kind, &thread));
             let incoming_name = if contact_name.is_none() && kind == "user" {
                 latest_incoming.as_ref().and_then(|v| {
                     let name = first(v, &["sender_name"]);
@@ -1498,8 +3170,18 @@ impl Store {
             };
             let meta = if kind == "user" {
                 let mut m = classify_contact_meta(&last, is_cloud, false);
+                if last["kind"].as_str() == Some("link_list")
+                    || last["raw"]["msgType"].as_str() == Some("chat.list.action")
+                {
+                    m.merge(&ContactMeta::oa());
+                }
                 if let Some(v) = &latest_incoming {
                     m.merge(&classify_contact_meta(v, is_cloud, false));
+                    if v["kind"].as_str() == Some("link_list")
+                        || v["raw"]["msgType"].as_str() == Some("chat.list.action")
+                    {
+                        m.merge(&ContactMeta::oa());
+                    }
                 }
                 if let Some(bm) = book.as_ref().and_then(|b| b.meta(&thread)) {
                     m.merge(&bm);
@@ -1518,7 +3200,19 @@ impl Store {
             let raw_sender = text(&last["sender_name"]);
             let last_out = last["is_self"].as_bool().unwrap_or(false);
             let sid = text(&last["sender_id"]);
-            let resolved_sender = if !last_out && !sid.is_empty() && !is_valid_display_name(&raw_sender, &sid) {
+            let resolved_sender = if last["kind"].as_str() == Some("system") {
+                if last["system_event"].is_object() {
+                    String::new()
+                } else if !sid.is_empty() && !is_valid_display_name(&raw_sender, &sid) {
+                    book.as_ref()
+                        .and_then(|b| b.name("user", &sid))
+                        .unwrap_or_default()
+                } else if crate::zalo::contacts::is_placeholder_name(&raw_sender) {
+                    String::new()
+                } else {
+                    raw_sender
+                }
+            } else if !last_out && !sid.is_empty() && !is_valid_display_name(&raw_sender, &sid) {
                 if kind == "group" {
                     book.as_ref()
                         .and_then(|b| b.name("user", &sid))
@@ -1542,21 +3236,37 @@ impl Store {
                 .or(incoming_name)
                 .or(last_fallback)
                 .unwrap_or_else(|| placeholder_for(&kind, status).to_owned());
-            let mut entry = json!({"thread_type":kind,"thread_id":thread,"count":row.get::<_,u64>(2)?,"incoming_count":incoming,"unread":unread,
-                "first_ts":row.get::<_,f64>(3)?,"last_ts":row.get::<_,f64>(4)?,"last_text":first_text(&last,&["text","file_name"]),
+            let mut entry = json!({"thread_type":kind,"thread_id":thread,"count":total_count,"incoming_count":incoming,"unread":unread,
+                "first_ts":first_ts,"last_ts":last_ts,"last_text":first_text(&last,&["text","file_name"]),
                 "last_out":last_out,"last_sender_name":resolved_sender,"name":display_name});
+            if include_expired && is_zalo_ttl_expired(&last, now) {
+                entry["last_expired"] = json!(true);
+            }
+            if let Some(&ttl_ms) = ttls.get(&(kind.clone(), thread.clone()))
+                && ttl_ms > 0_i64
+            {
+                entry["auto_delete_ttl"] = json!(ttl_ms);
+            }
             meta.attach_to_value(&mut entry);
             out.push(entry);
         }
+        out.sort_by(|a, b| {
+            b["last_ts"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .total_cmp(&a["last_ts"].as_f64().unwrap_or(0.0))
+        });
+        out.truncate(300);
         Ok(out)
     }
 
     /// Liệt kê các hội thoại `(thread_type, thread_id)` còn tin chưa đọc (sắp xếp mới nhất trước, bỏ nhóm đã rời và Cloud).
     pub fn unread_threads(&self) -> Result<Vec<(String, String)>, Error> {
         let book = self.contacts.lock().unwrap().clone();
+        let now = auth::now();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT m.thread_type, m.thread_id
+        let sql = format!(
+            "SELECT m.thread_type, m.thread_id, COUNT(*), SUM(CASE WHEN {TTL_CANDIDATE_M_SQL} THEN 1 ELSE 0 END)
              FROM messages m
              LEFT JOIN reads r
                ON r.thread_type = m.thread_type AND r.thread_id = m.thread_id
@@ -1567,26 +3277,48 @@ impl Store {
                     OR (m.thread_type = 'user' AND m.sender_id = m.thread_id))
              GROUP BY m.thread_type, m.thread_id
              ORDER BY MAX(m.ts) DESC
-             LIMIT 200",
-        )?;
-        let mut rows = stmt.query(params![self.uid])?;
+             LIMIT 500"
+        );
+        let rows: Vec<(String, String, u64, i64)> = {
+            let mut stmt = conn.prepare(&sql)?;
+            stmt.query_map(params![self.uid], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let kind: String = row.get(0)?;
-            let thread: String = row.get(1)?;
+        for (kind, thread, count, ttl_candidates) in rows {
             if kind == "user" && book.as_ref().is_some_and(|b| b.is_send2me(&thread)) {
                 continue;
             }
+            let effective = if ttl_candidates > 0 {
+                let expired = Self::count_expired_unread_in_thread(&conn, &self.uid, &kind, &thread, now)?;
+                count.saturating_sub(expired)
+            } else {
+                count
+            };
+            if effective == 0 {
+                continue;
+            }
             out.push((kind, thread));
+            if out.len() >= 200 {
+                break;
+            }
         }
         Ok(out)
     }
 
     pub fn unread_total(&self) -> Result<u64, Error> {
         let book = self.contacts.lock().unwrap().clone();
+        let now = auth::now();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT m.thread_type, m.thread_id, COUNT(*)
+        let sql = format!(
+            "SELECT m.thread_type, m.thread_id, COUNT(*), SUM(CASE WHEN {TTL_CANDIDATE_M_SQL} THEN 1 ELSE 0 END)
              FROM messages m
              LEFT JOIN reads r
                ON r.thread_type = m.thread_type AND r.thread_id = m.thread_id
@@ -1595,20 +3327,127 @@ impl Store {
                AND m.ts > COALESCE(r.ts, 0)
                AND ((m.thread_type = 'group' AND m.sender_id NOT IN (?1, 'me', ''))
                     OR (m.thread_type = 'user' AND m.sender_id = m.thread_id))
-             GROUP BY m.thread_type, m.thread_id",
-        )?;
-        let mut rows = stmt.query(params![self.uid])?;
+             GROUP BY m.thread_type, m.thread_id"
+        );
+        let rows: Vec<(String, String, u64, i64)> = {
+            let mut stmt = conn.prepare(&sql)?;
+            stmt.query_map(params![self.uid], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
         let mut total = 0_u64;
-        while let Some(row) = rows.next()? {
-            let kind: String = row.get(0)?;
-            let thread: String = row.get(1)?;
-            let count: u64 = row.get(2)?;
+        for (kind, thread, count, ttl_candidates) in rows {
             if kind == "user" && book.as_ref().is_some_and(|b| b.is_send2me(&thread)) {
                 continue;
             }
-            total = total.saturating_add(count);
+            let effective = if ttl_candidates > 0 {
+                let expired = Self::count_expired_unread_in_thread(&conn, &self.uid, &kind, &thread, now)?;
+                count.saturating_sub(expired)
+            } else {
+                count
+            };
+            total = total.saturating_add(effective);
         }
         Ok(total)
+    }
+
+    pub fn drive_delta(&self, cursor: i64, dest: &Path) -> Result<i64, Error> {
+        use std::io::Write;
+        let conn = self.conn.lock().unwrap();
+        let next: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0) FROM drive_changes", [], |r|r.get(0))?;
+        let mut stmt = conn.prepare("SELECT DISTINCT c.thread_type,c.thread_id,c.dedup_key,CASE WHEN m.dedup_key IS NULL THEN NULL ELSE json_array(m.sender_id,m.msg_id,m.global_msg_id,m.msg_type,m.content,m.ts,m.raw_json) END,COALESCE(v.stamp,0),json_array(i.msg_id,i.global_msg_id,i.client_id) FROM drive_changes c LEFT JOIN drive_versions v ON v.thread_type=c.thread_type AND v.thread_id=c.thread_id AND v.dedup_key=c.dedup_key LEFT JOIN messages m ON m.thread_type=c.thread_type AND m.thread_id=c.thread_id AND m.dedup_key=c.dedup_key LEFT JOIN drive_identities i ON i.thread_type=c.thread_type AND i.thread_id=c.thread_id AND i.dedup_key=c.dedup_key WHERE c.seq>?1 AND c.seq<=?2")?;
+        let rows=stmt.query_map(params![cursor,next], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,f64>(4)?,r.get::<_,String>(5)?)))?;
+        let mut f=fs::File::create(dest).map_err(|_|Error::Io)?;
+        for row in rows { let (kind,thread,key,raw,stamp,ids)=row?;
+            let line=serde_json::to_vec(&json!({"thread_type":kind,"thread_id":thread,"dedup_key":key,"raw_json":raw,"stamp":stamp,"ids":serde_json::from_str::<Value>(&ids).map_err(|_|Error::Io)?})).map_err(|_|Error::Io)?;
+            f.write_all(&line).and_then(|_|f.write_all(b"\n")).map_err(|_|Error::Io)?;
+        }
+        Ok(next)
+    }
+
+    pub fn drive_empty(&self) -> Result<bool, Error> {
+        Ok(self.conn.lock().unwrap().query_row("SELECT NOT EXISTS(SELECT 1 FROM messages)",[],|r|r.get(0))?)
+    }
+
+    /// Merge an authenticated segment atomically; tombstones survive stale snapshots.
+    pub fn drive_merge(&self, path: &Path) -> Result<(), Error> {
+        use std::io::BufRead;
+        let mut conn=self.conn.lock().unwrap();
+        let tx=conn.transaction()?;
+        for line in std::io::BufReader::new(fs::File::open(path).map_err(|_|Error::Io)?).lines() {
+            let line=line.map_err(|_|Error::Io)?;
+            if line.len()>MAX_MESSAGE*2 {return Err(Error::TooLarge);}
+            let v:Value=serde_json::from_str(&line).map_err(|_|Error::Io)?;
+            let k=v["thread_type"].as_str().ok_or(Error::Io)?;
+            let t=v["thread_id"].as_str().ok_or(Error::Io)?;
+            let mut key=v["dedup_key"].as_str().ok_or(Error::Io)?.to_owned();
+            let stamp=v["stamp"].as_f64().ok_or(Error::Io)?;
+            let row:Option<Value>=v["raw_json"].as_str().map(serde_json::from_str).transpose().map_err(|_|Error::Io)?;
+            let ids = if let Some(row)=&row {
+                let raw:Value=serde_json::from_str(row[6].as_str().ok_or(Error::Io)?).map_err(|_|Error::Io)?;
+                json!([row[1],row[2],first(&raw["raw"], &["cliMsgId","cliMsgID"])])
+            } else { v["ids"].clone() };
+            let mid=ids[0].as_str().unwrap_or("");
+            let gid=ids[1].as_str().unwrap_or("");
+            let cid=ids[2].as_str().unwrap_or("");
+            let found:Option<String>=tx.query_row("SELECT dedup_key FROM drive_identities WHERE thread_type=?1 AND thread_id=?2 AND (dedup_key=?3 OR (msg_id<>'' AND msg_id IN (?4,?5,?6)) OR (global_msg_id<>'' AND global_msg_id IN (?4,?5,?6)) OR (client_id<>'' AND client_id IN (?4,?5,?6)) OR dedup_key IN (SELECT dedup_key FROM drive_aliases WHERE thread_type=?1 AND thread_id=?2 AND alias IN (?4,?5,?6))) ORDER BY dedup_key=?3 DESC LIMIT 1",params![k,t,key,mid,gid,cid],|r|r.get(0)).optional()?;
+            if let Some(found)=found {key=found;}
+            // Learn aliases before skipping stale content, without losing any known ID.
+            tx.execute("INSERT OR IGNORE INTO drive_aliases SELECT ?1,?2,alias,?3 FROM (SELECT ?4 AS alias UNION SELECT ?5 UNION SELECT ?6 UNION SELECT msg_id FROM drive_identities WHERE thread_type=?1 AND thread_id=?2 AND dedup_key=?3 UNION SELECT global_msg_id FROM drive_identities WHERE thread_type=?1 AND thread_id=?2 AND dedup_key=?3 UNION SELECT client_id FROM drive_identities WHERE thread_type=?1 AND thread_id=?2 AND dedup_key=?3) WHERE alias IS NOT NULL AND alias<>''",params![k,t,key,mid,gid,cid])?;
+            let old:Option<f64>=tx.query_row("SELECT stamp FROM drive_versions WHERE thread_type=?1 AND thread_id=?2 AND dedup_key=?3",params![k,t,key],|r|r.get(0)).optional()?;
+            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE thread_type=?1 AND thread_id=?2 AND dedup_key=?3)",params![k,t,key],|r|r.get(0))?;
+            if row.is_some() && old.is_some() && !exists {continue;}
+            let incoming_recall=row.as_ref().and_then(|r|r[6].as_str()).and_then(|s|serde_json::from_str::<Value>(s).ok()).is_some_and(|v|v["recalled"]==true);
+            if row.is_some() && !incoming_recall && old.is_some_and(|old|old>=stamp) {continue;}
+            // Recall is irreversible even if another machine has a newer stale copy.
+            let recalled:bool=tx.query_row("SELECT COALESCE(json_extract(raw_json,'$.recalled'),0)=1 FROM messages WHERE thread_type=?1 AND thread_id=?2 AND dedup_key=?3",params![k,t,key],|r|r.get(0)).optional()?.unwrap_or(false);
+            if recalled && row.is_some(){continue;}
+            // Rejected snapshots must not replace the IDs retained by a tombstone.
+            tx.execute("INSERT INTO drive_identities VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(thread_type,thread_id,dedup_key) DO UPDATE SET msg_id=COALESCE(NULLIF(excluded.msg_id,''),msg_id),global_msg_id=COALESCE(NULLIF(excluded.global_msg_id,''),global_msg_id),client_id=COALESCE(NULLIF(excluded.client_id,''),client_id)",params![k,t,key,mid,gid,cid])?;
+            tx.execute("DELETE FROM messages WHERE thread_type=?1 AND thread_id=?2 AND dedup_key=?3",params![k,t,key])?;
+            if let Some(row)=row {
+                let text=|n:usize|row[n].as_str().unwrap_or("");
+                tx.execute("INSERT INTO messages VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![k,t,key,text(0),text(1),text(2),text(3),text(4),row[5].as_f64().unwrap_or(0.0),text(6)])?;
+            }
+            tx.execute("INSERT OR REPLACE INTO drive_versions VALUES(?1,?2,?3,?4)",params![k,t,key,stamp])?;
+        }
+        tx.commit()?;Ok(())
+    }
+
+    /// Apply a verified snapshot and ordered deltas in one SQLite transaction.
+    pub fn drive_restore(&self, full: &Path, deltas: &[PathBuf]) -> Result<(), Error> {
+        use std::io::BufRead;
+        let mut conn=self.conn.lock().unwrap();
+        conn.execute("ATTACH DATABASE ?1 AS drive_restore",[full.to_str().ok_or(Error::Io)?])?;
+        let result=(|| {
+            let uid:String=conn.query_row("SELECT value FROM drive_restore.meta WHERE key='account_uid'",[],|r|r.get(0))?;
+            if uid!=self.uid{return Err(Error::Account);}
+            let tx=conn.transaction()?;
+            tx.execute("DELETE FROM messages",[])?;
+            tx.execute("INSERT INTO messages SELECT * FROM drive_restore.messages",[])?;
+            for path in deltas {
+                let f=std::io::BufReader::new(fs::File::open(path).map_err(|_|Error::Io)?);
+                for line in f.lines(){
+                    let v:Value=serde_json::from_str(&line.map_err(|_|Error::Io)?).map_err(|_|Error::Io)?;
+                    let k=v["thread_type"].as_str().ok_or(Error::Io)?;let t=v["thread_id"].as_str().ok_or(Error::Io)?;let d=v["dedup_key"].as_str().ok_or(Error::Io)?;
+                    tx.execute("DELETE FROM messages WHERE thread_type=?1 AND thread_id=?2 AND dedup_key=?3",params![k,t,d])?;
+                    if let Some(raw)=v["raw_json"].as_str(){
+                        let row:Value=serde_json::from_str(raw).map_err(|_|Error::Io)?;
+                        let text=|n:usize|row[n].as_str().unwrap_or("");
+                        tx.execute("INSERT INTO messages VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![k,t,d,text(0),text(1),text(2),text(3),text(4),row[5].as_f64().unwrap_or(0.0),text(6)])?;
+                    }
+                }
+            }
+            tx.commit()?;Ok(())
+        })();
+        let detach=conn.execute("DETACH DATABASE drive_restore",[]);
+        result?;detach?;Ok(())
     }
 
     pub fn backup_into(&self, dest: &Path) -> Result<(), Error> {
@@ -1626,16 +3465,64 @@ impl Store {
         to_ts: Option<f64>,
         limit: usize,
     ) -> Result<(Vec<Value>, bool), Error> {
+        self.export_messages_with_options(kind, thread, from_ts, to_ts, limit, false)
+    }
+
+    pub fn export_messages_with_options(
+        &self,
+        kind: &str,
+        thread: &str,
+        from_ts: Option<f64>,
+        to_ts: Option<f64>,
+        limit: usize,
+        include_expired: bool,
+    ) -> Result<(Vec<Value>, bool), Error> {
+        self.export_messages_many_with_options(kind, &[thread.to_owned()], from_ts, to_ts, limit, include_expired)
+    }
+
+    pub fn export_messages_many(
+        &self,
+        kind: &str,
+        threads: &[String],
+        from_ts: Option<f64>,
+        to_ts: Option<f64>,
+        limit: usize,
+    ) -> Result<(Vec<Value>, bool), Error> {
+        self.export_messages_many_with_options(kind, threads, from_ts, to_ts, limit, false)
+    }
+
+    pub fn export_messages_many_with_options(
+        &self,
+        kind: &str,
+        threads: &[String],
+        from_ts: Option<f64>,
+        to_ts: Option<f64>,
+        limit: usize,
+        include_expired: bool,
+    ) -> Result<(Vec<Value>, bool), Error> {
         if limit == 0 {
             return Ok((Vec::new(), false));
         }
-        let mut sql = String::from(
-            "SELECT raw_json FROM messages WHERE thread_type = ?1 AND thread_id = ?2",
-        );
-        let mut args: Vec<rusqlite::types::Value> = vec![
-            rusqlite::types::Value::Text(kind.to_owned()),
-            rusqlite::types::Value::Text(thread.to_owned()),
-        ];
+        let uniq = dedup_threads(threads, None);
+        if uniq.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let mut sql = String::from("SELECT raw_json FROM messages WHERE thread_type = ?1");
+        let mut args: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(kind.to_owned())];
+        if uniq.len() == 1 {
+            args.push(rusqlite::types::Value::Text(uniq[0].clone()));
+            sql.push_str(&format!(" AND thread_id = ?{}", args.len()));
+        } else {
+            let placeholders: Vec<String> = uniq
+                .iter()
+                .map(|t| {
+                    args.push(rusqlite::types::Value::Text(t.clone()));
+                    format!("?{}", args.len())
+                })
+                .collect();
+            sql.push_str(&format!(" AND thread_id IN ({})", placeholders.join(",")));
+        }
         if let Some(from) = from_ts.filter(|t| t.is_finite()) {
             args.push(rusqlite::types::Value::Real(from));
             sql.push_str(&format!(" AND ts >= ?{}", args.len()));
@@ -1644,23 +3531,50 @@ impl Store {
             args.push(rusqlite::types::Value::Real(to));
             sql.push_str(&format!(" AND ts <= ?{}", args.len()));
         }
-        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-        args.push(rusqlite::types::Value::Integer(fetch_limit));
-        sql.push_str(&format!(" ORDER BY ts ASC, rowid ASC LIMIT ?{}", args.len()));
+        sql.push_str(" ORDER BY ts ASC, rowid ASC");
 
+        let now = auth::now();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
-        let raw = stmt
-            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let truncated = raw.len() > limit;
-        let rows: Vec<Value> = raw
-            .into_iter()
-            .take(limit)
-            .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
-            .filter(Value::is_object)
-            .map(|v| crate::ingress::heal(&v, &self.uid))
-            .collect();
+        let mut sql_rows = stmt.query(rusqlite::params_from_iter(args))?;
+        let dedup_multi = uniq.len() > 1;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut rows: Vec<Value> = Vec::with_capacity(limit.min(256));
+        let mut truncated = false;
+        while let Some(row) = sql_rows.next()? {
+            let s: String = row.get(0)?;
+            let Some(v) = serde_json::from_str::<Value>(&s).ok().filter(Value::is_object) else {
+                continue;
+            };
+            let mut m = crate::ingress::heal(&v, &self.uid);
+            let expired = is_zalo_ttl_expired(&m, now);
+            if !include_expired && expired {
+                continue;
+            }
+            if dedup_multi {
+                let (mid, gmid) = message_dedup_ids(&m);
+                let already_seen = (!mid.is_empty() && seen_ids.contains(&mid))
+                    || (!gmid.is_empty() && seen_ids.contains(&gmid));
+                if already_seen {
+                    continue;
+                }
+                if !mid.is_empty() {
+                    seen_ids.insert(mid);
+                }
+                if !gmid.is_empty() {
+                    seen_ids.insert(gmid);
+                }
+            }
+            if rows.len() < limit {
+                if include_expired && expired {
+                    m["expired"] = json!(true);
+                }
+                rows.push(m);
+            } else {
+                truncated = true;
+                break;
+            }
+        }
         Ok((rows, truncated))
     }
 
@@ -1762,6 +3676,7 @@ impl Store {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let now = auth::now();
         let mut out = Vec::with_capacity(rows.len());
         for (kind, thread, dedup_key, raw_str) in rows {
             let Ok(v) = serde_json::from_str::<Value>(&raw_str) else {
@@ -1772,6 +3687,9 @@ impl Store {
             }
             let healed = crate::ingress::heal(&v, &self.uid);
             if healed["recalled"] == true {
+                continue;
+            }
+            if is_zalo_ttl_expired(&healed, now) {
                 continue;
             }
             out.push((kind, thread, dedup_key, healed));
@@ -2061,6 +3979,11 @@ impl Store {
                 if let Ok(list) = Self::exceptions_checked(&value["exceptions"]) { settings["exceptions"] = list; }
             }
         }
+        // A shared repository must not broadcast automatic cache pruning as account deletion.
+        let drive=crate::drive_backup::Config::load(&self.dir);
+        if drive.enabled || !drive.refresh_token.is_empty(){
+            for key in ["messages_days","max_per_thread","keep_user_days","keep_group_days"]{settings[key]=json!(0);}
+        }
         settings
     }
 
@@ -2086,6 +4009,8 @@ impl Store {
     pub fn prune_preview(&self, now: f64) -> Result<usize, Error> { self.prune_run(now, false) }
 
     fn prune_run(&self, now: f64, apply: bool) -> Result<usize, Error> {
+        let drive=crate::drive_backup::Config::load(&self.dir);
+        if drive.enabled || !drive.refresh_token.is_empty() { return Ok(0); }
         let settings = self.retention(); let days = settings["messages_days"].as_u64().unwrap(); let max = settings["max_per_thread"].as_u64().unwrap();
         let per = |key: &str| settings[key].as_u64().filter(|d| *d > 0).unwrap_or(days);
         let (user_days, group_days) = (per("keep_user_days"), per("keep_group_days"));
@@ -2445,6 +4370,35 @@ mod tests {
     use super::*;
     use crate::test_support::Fixture;
     fn message(id: usize, at: f64) -> Value { json!({"id":id.to_string(),"sender_id":"fake-peer","text":"fake-message","time":at,"raw":{"msgId":id.to_string()}}) }
+    #[test]
+    fn drive_tombstone_survives_client_then_server_snapshots() {
+        for client_only in [false, true] {
+            let root = Fixture::new();
+            let segment = root.0.join("segment.jsonl");
+            let initial = if client_only { ("client-key", "client", "") } else { ("server-key", "server", "client") };
+            let stale = if client_only { ("combined-key", "server", "client") } else { ("client-key", "client", "") };
+            for (key, mid, cid, stamp, live) in [
+                (initial.0, initial.1, initial.2, 30.0, false),
+                (stale.0, stale.1, stale.2, 10.0, true),
+                ("server-only-key", "server", "", 20.0, true),
+            ] {
+                // Reopen between segments: deletion and learned aliases must remain durable.
+                let store = Store::open(&root.0, "fake-own").unwrap();
+                let raw = json!({"raw":{"msgId":mid,"cliMsgId":cid}}).to_string();
+                let row = live.then(|| json!(["sender",mid,"","text","stale",1.0,raw]).to_string());
+                fs::write(&segment, json!({"thread_type":"user","thread_id":"peer",
+                    "dedup_key":key,"stamp":stamp,"raw_json":row,"ids":[mid,"",cid]}).to_string()).unwrap();
+                store.drive_merge(&segment).unwrap();
+                assert!(store.drive_empty().unwrap(), "snapshot {key} resurrected a deleted message");
+                let conn = store.conn.lock().unwrap();
+                let ids: (String, String) = conn.query_row(
+                    "SELECT msg_id,client_id FROM drive_identities WHERE thread_type='user' AND thread_id='peer' AND dedup_key=?1",
+                    [initial.0], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                assert_eq!(ids, (initial.1.to_owned(), initial.2.to_owned()));
+            }
+        }
+    }
+
     /// Giữ tin theo loại hội thoại + ngoại lệ theo từng hội thoại; hội thoại có ngoại lệ không bị áp hạn chung hay trần số tin.
     #[test]
     fn prune_keeps_per_chat_kind_and_per_thread_exceptions() {
@@ -2620,7 +4574,7 @@ mod tests {
         assert_eq!(store.appearance(), json!({}));
 
         for (raw, expected) in [
-            ("  Ralo.Home-Labs.IO.VN ", "ralo.home-labs.io.vn"),
+            ("  Ralo.Example.NET ", "ralo.example.net"),
             ("sub.domain.co.uk", "sub.domain.co.uk"),
             ("xn--bcher-kva.example", "xn--bcher-kva.example"),
             ("a1-b2.my-host.vn", "a1-b2.my-host.vn"),
@@ -2648,14 +4602,14 @@ mod tests {
         );
         let over_63_label = format!("{}.com", "a".repeat(64));
         let invalid_inputs = [
-            json!("http://ralo.home-labs.io.vn"),
-            json!("https://ralo.home-labs.io.vn"),
-            json!("ralo.home-labs.io.vn/path"),
-            json!("ralo.home-labs.io.vn:8095"),
-            json!("ralo.home-labs.io.vn?a=1"),
-            json!("ralo.home-labs.io.vn#frag"),
-            json!("user@ralo.home-labs.io.vn"),
-            json!("172.16.10.200"),
+            json!("http://ralo.example.net"),
+            json!("https://ralo.example.net"),
+            json!("ralo.example.net/path"),
+            json!("ralo.example.net:8095"),
+            json!("ralo.example.net?a=1"),
+            json!("ralo.example.net#frag"),
+            json!("user@ralo.example.net"),
+            json!("192.0.2.10"),
             json!("127.0.0.1"),
             json!("localhost"),
             json!("-bad.example.com"),
@@ -2683,7 +4637,7 @@ mod tests {
         assert_eq!(store.public_domain(), None);
         assert_eq!(Store::open(&root.0, "fake-own").unwrap().public_domain(), None);
 
-        store.update_appearance(&json!({"ten_mien_cong_khai": "ralo.home-labs.io.vn"})).unwrap();
+        store.update_appearance(&json!({"ten_mien_cong_khai": "ralo.example.net"})).unwrap();
         let cleared_ws = store.update_appearance(&json!({"ten_mien_cong_khai": "   "})).unwrap();
         assert_eq!(cleared_ws["ten_mien_cong_khai"], "");
         assert_eq!(store.public_domain(), None);
@@ -2940,7 +4894,7 @@ mod tests {
             "id": "8534329628475",
             "client_id": "1795753504091",
             "sender_id": "fake-own",
-            "sender_name": "Nguyễn Việt",
+            "sender_name": "Lê Văn Thử",
             "text": "",
             "time": 1795753504,
             "kind": "photo",
@@ -4511,6 +6465,1712 @@ mod tests {
         assert!(merge_duplicate_message(&mut old_text, &incoming_text));
         assert_eq!(old_text["text"], "content://shared/note");
     }
+
+    fn snapshot_messages(store: &Store) -> Vec<(String, String, String, String)> {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT thread_type, thread_id, dedup_key, raw_json FROM messages ORDER BY rowid ASC")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn pc_thread_evidence_collects_user_group_and_cloud_without_altering_messages() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        // PC 1-1 peer with incoming + outgoing metadata
+        store.record("user", "pc_u_1", &json!({
+            "id": "m1",
+            "sender_id": "pc_u_1",
+            "sender_name": "Nguyen Van A",
+            "avatar": "https://cdn.example/a1.jpg",
+            "text": "hi",
+            "time": 10.0,
+            "raw": {
+                "msgId": "m1",
+                "dName": "Anh A",
+                "avt": "https://cdn.example/a2.jpg",
+                "phoneNumber": "0901234567",
+                "globalId": "gid-u-1"
+            }
+        })).unwrap();
+        store.record("user", "pc_u_1", &json!({
+            "id": "m2",
+            "sender_id": "fake-own",
+            "text": "ok",
+            "time": 20.0,
+            "raw": {"msgId": "m2", "gOwnerId": "gid-owner-1"}
+        })).unwrap();
+
+        // PC cloud thread (outgoing-only)
+        store.record("user", "pc_cloud", &json!({
+            "id": "mc1",
+            "sender_id": "fake-own",
+            "text": "note",
+            "time": 25.0,
+            "is_cloud": true,
+            "raw": {"msgId": "mc1", "dName": "My Documents"}
+        })).unwrap();
+
+        // Self thread & non-PC thread must be excluded
+        store.record("user", "fake-own", &json!({
+            "id": "ms1",
+            "sender_id": "fake-own",
+            "text": "self",
+            "time": 30.0,
+            "raw": {"msgId": "ms1"}
+        })).unwrap();
+        store.record("user", "123456", &json!({
+            "id": "mw1",
+            "sender_id": "123456",
+            "sender_name": "Web Peer",
+            "text": "web",
+            "time": 35.0,
+            "raw": {"msgId": "mw1"}
+        })).unwrap();
+
+        // PC group thread and left group thread
+        store.record("group", "pc_g_1", &json!({
+            "id": "mg1",
+            "sender_id": "mem-1",
+            "group_name": "Nhom Du An",
+            "text": "hello",
+            "time": 40.0,
+            "raw": {
+                "msgId": "mg1",
+                "groupName": "Du An PC",
+                "avt": "https://cdn.example/g1.jpg",
+                "globalId": "gid-g-1"
+            }
+        })).unwrap();
+        store.record("group", "pc_g_1", &json!({
+            "id": "mg2",
+            "sender_id": "fake-own",
+            "text": "own",
+            "time": 41.0,
+            "raw": {"msgId": "mg2"}
+        })).unwrap();
+        store.record("group", "pc_g_1", &json!({
+            "id": "mg3",
+            "sender_id": "me",
+            "text": "me",
+            "time": 42.0,
+            "raw": {"msgId": "mg3"}
+        })).unwrap();
+        store.record("group", "pc_g_1", &json!({
+            "id": "mg4",
+            "sender_id": "mem-2",
+            "text": "hi2",
+            "time": 43.0,
+            "raw": {"msgId": "mg4"}
+        })).unwrap();
+        store.record("group", "pc_g_left", &json!({
+            "id": "mgl1",
+            "sender_id": "mem-9",
+            "text": "left",
+            "time": 50.0,
+            "raw": {"msgId": "mgl1", "groupName": "Old Group"}
+        })).unwrap();
+        store.mark_group_left("pc_g_left").unwrap();
+
+        let before = snapshot_messages(&store);
+        let evs = store.pc_thread_evidence(|id| id.starts_with("pc_")).unwrap();
+        assert_eq!(snapshot_messages(&store), before);
+
+        let keys: Vec<(&str, &str)> = evs.iter().map(|e| (e.kind.as_str(), e.thread_id.as_str())).collect();
+        assert_eq!(keys, vec![("group", "pc_g_1"), ("user", "pc_cloud"), ("user", "pc_u_1")]);
+
+        let g = &evs[0];
+        assert!(!g.is_cloud);
+        assert!(g.names.contains(&"Du An PC".to_owned()));
+        assert!(g.names.contains(&"Nhom Du An".to_owned()));
+        assert_eq!(g.avatars, vec!["https://cdn.example/g1.jpg".to_owned()]);
+        assert_eq!(g.global_ids, vec!["gid-g-1".to_owned()]);
+        assert_eq!(g.sender_ids, vec!["mem-1".to_owned(), "mem-2".to_owned()]);
+
+        let cloud = &evs[1];
+        assert!(cloud.is_cloud);
+        assert!(cloud.names.contains(&"My Documents".to_owned()));
+
+        let u = &evs[2];
+        assert!(!u.is_cloud);
+        assert!(u.names.contains(&"Nguyen Van A".to_owned()));
+        assert!(u.names.contains(&"Anh A".to_owned()));
+        assert!(u.avatars.contains(&"https://cdn.example/a1.jpg".to_owned()));
+        assert!(u.avatars.contains(&"https://cdn.example/a2.jpg".to_owned()));
+        assert_eq!(u.phones, vec!["0901234567".to_owned()]);
+        assert!(u.global_ids.contains(&"gid-u-1".to_owned()));
+        assert!(u.global_ids.contains(&"gid-owner-1".to_owned()));
+    }
+
+    #[test]
+    fn history_many_merges_deduplicates_paginates_and_preserves_messages() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        store.record("user", "t-pc", &json!({
+            "id": "m1", "sender_id": "t-pc", "text": "one", "time": 10.0,
+            "raw": {"msgId": "m1"}
+        })).unwrap();
+        store.record("user", "t-mob", &json!({
+            "id": "m2", "sender_id": "t-mob", "text": "two", "time": 20.0,
+            "raw": {"msgId": "m2"}
+        })).unwrap();
+        // Same logical message stored under both threads (shared global_msg_id)
+        store.record("user", "t-pc", &json!({
+            "id": "pc-dup", "global_msg_id": "g-shared", "sender_id": "t-pc", "text": "shared", "time": 30.0,
+            "raw": {"msgId": "pc-dup", "globalMsgId": "g-shared"}
+        })).unwrap();
+        store.record("user", "t-mob", &json!({
+            "id": "g-shared", "global_msg_id": "g-shared", "sender_id": "t-mob", "text": "shared", "time": 30.0,
+            "raw": {"msgId": "g-shared", "globalMsgId": "g-shared"}
+        })).unwrap();
+        store.record("user", "t-pc", &json!({
+            "id": "m4", "sender_id": "t-pc", "text": "four", "time": 40.0,
+            "raw": {"msgId": "m4"}
+        })).unwrap();
+
+        let before = snapshot_messages(&store);
+
+        assert_eq!(store.history_many("user", &[], 10, 0, None).unwrap(), (Vec::new(), false));
+        assert_eq!(
+            store.history_many("user", &["  ".into()], 10, 0, None).unwrap(),
+            (Vec::new(), false)
+        );
+
+        let (all, more) = store
+            .history_many(
+                "user",
+                &["t-pc".into(), "".into(), "t-mob".into(), "t-pc".into()],
+                10,
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(!more);
+        let texts: Vec<&str> = all.iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, vec!["one", "two", "shared", "four"]);
+
+        let (after_20, more_after) = store
+            .history_many("user", &["t-pc".into(), "t-mob".into()], 1, 0, Some(20.0))
+            .unwrap();
+        assert!(more_after);
+        assert_eq!(after_20.len(), 1);
+        assert_eq!(after_20[0]["id"], "m4");
+
+        assert_eq!(snapshot_messages(&store), before);
+    }
+
+    #[test]
+    fn mark_read_many_and_mark_read_up_to_many_preserve_messages() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        for (thread, id, ts) in [
+            ("t-a", "a1", 10.0),
+            ("t-a", "a2", 20.0),
+            ("t-a", "a3", 30.0),
+            ("t-b", "b1", 15.0),
+            ("t-b", "b2", 25.0),
+        ] {
+            store.record("user", thread, &json!({
+                "id": id,
+                "sender_id": thread,
+                "text": id,
+                "time": ts,
+                "raw": {"msgId": id}
+            })).unwrap();
+        }
+        let before = snapshot_messages(&store);
+        let threads = vec!["t-a".to_owned(), "t-b".to_owned(), "t-a".to_owned(), String::new()];
+
+        assert_eq!(store.mark_read_up_to_many("user", &[], None, None).unwrap(), (false, 0));
+        assert_eq!(
+            store.mark_read_up_to_many("user", &threads, None, Some("missing")).unwrap(),
+            (false, 5)
+        );
+
+        // Read up to a2 (ts=20.0): leaves a3 (30.0) and b2 (25.0) unread => 2 remaining
+        assert_eq!(
+            store.mark_read_up_to_many("user", &threads, None, Some("a2")).unwrap(),
+            (true, 2)
+        );
+        // Earlier timestamp must never regress reads.ts
+        assert_eq!(
+            store.mark_read_up_to_many("user", &threads, Some(10.0), None).unwrap(),
+            (false, 2)
+        );
+
+        assert!(store.mark_read_many("user", &threads).unwrap());
+        assert!(!store.mark_read_many("user", &threads).unwrap());
+        assert_eq!(snapshot_messages(&store), before);
+    }
+
+    #[test]
+    fn search_history_threads_and_other_many_helpers_preserve_behavior() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        store.record("user", "t-1", &json!({
+            "id": "m1", "client_id": "cli-1", "sender_id": "t-1", "text": "Hà Nội sáng", "time": 10.0,
+            "raw": {"msgId": "m1", "cliMsgId": "cli-1"}
+        })).unwrap();
+        store.record("user", "t-2", &json!({
+            "id": "m2", "sender_id": "t-2", "text": "Hà Nội trưa", "time": 20.0,
+            "raw": {"msgId": "m2"}
+        })).unwrap();
+        store.record("user", "t-3", &json!({
+            "id": "m3", "client_id": "cli-3", "global_msg_id": "g-3", "sender_id": "t-3", "text": "Hà Nội tối", "time": 30.0,
+            "raw": {"msgId": "m3", "cliMsgId": "cli-3", "globalMsgId": "g-3"}
+        })).unwrap();
+        store.record("group", "g-1", &json!({
+            "id": "m4", "sender_id": "mem-1", "text": "Hà Nội nhóm", "time": 40.0,
+            "raw": {"msgId": "m4"}
+        })).unwrap();
+
+        let before = snapshot_messages(&store);
+
+        let scope = vec!["t-1".to_owned(), "t-3".to_owned(), "t-1".to_owned()];
+        let (hits, total, _) = store
+            .search_history_threads("ha noi", Some("user"), Some(&scope), 10, 0)
+            .unwrap();
+        assert_eq!(total, 2);
+        let hit_ids: Vec<&str> = hits.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(hit_ids, vec!["m3", "m1"]);
+
+        // Empty slice means unfiltered
+        let (_, total_all, _) = store
+            .search_history_threads("ha noi", None, Some(&[]), 10, 0)
+            .unwrap();
+        assert_eq!(total_all, 4);
+
+        // Non-empty slice of blank thread ids matches nothing
+        assert_eq!(
+            store.search_history_threads("ha noi", None, Some(&["  ".to_owned()]), 10, 0).unwrap(),
+            (Vec::new(), 0, 0)
+        );
+
+        let (exp, truncated) = store
+            .export_messages_many("user", &["t-1".into(), "t-3".into()], Some(5.0), Some(35.0), 10)
+            .unwrap();
+        assert!(!truncated);
+        let exp_ids: Vec<&str> = exp.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(exp_ids, vec!["m1", "m3"]);
+
+        assert_eq!(
+            store.resolve_msg_id_many("user", &["t-1".into(), "t-3".into()], "cli-3").unwrap(),
+            Some("m3".to_owned())
+        );
+        assert_eq!(
+            store.resolve_msg_id_many("user", &["t-1".into(), "t-3".into()], "cli-none").unwrap(),
+            None
+        );
+
+        // Read-only methods above must never modify or delete messages
+        assert_eq!(snapshot_messages(&store), before);
+
+        // change_message_many recalls across specified threads
+        let changed = store
+            .change_message_many(
+                "user",
+                &["t-1".into(), "t-3".into()],
+                &json!([{"msgId": "m1"}, {"globalMsgId": "g-3"}]),
+                false,
+            )
+            .unwrap();
+        assert_eq!(changed, vec!["m1".to_owned(), "m3".to_owned()]);
+    }
+
+    #[test]
+    fn collect_group_evidence_reads_grp_global_id_and_extra_info() {
+        let mut ev = RawPcThreadEvidence {
+            kind: "group".into(),
+            thread_id: "pc_g_extra".into(),
+            ..Default::default()
+        };
+        collect_group_evidence_from_row(
+            &json!({
+                "raw": {
+                    "grpGlobalId": "gid-direct",
+                    "extraInfo": { "grpGlobalId": "gid-extra-obj" }
+                }
+            }),
+            &mut ev,
+        );
+        collect_group_evidence_from_row(
+            &json!({
+                "raw": {
+                    "extraInfo": serde_json::to_string(&json!({ "grpGlobalId": "gid-extra-str" })).unwrap()
+                }
+            }),
+            &mut ev,
+        );
+        assert_eq!(
+            ev.global_ids,
+            vec![
+                "gid-direct".to_owned(),
+                "gid-extra-obj".to_owned(),
+                "gid-extra-str".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn m7_attachment_many_and_attachments_many_dedup_and_span_threads() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        let make_att = |id: &str, ts: f64, name: &str| {
+            json!({
+                "id": id,
+                "client_id": format!("cli-{id}"),
+                "sender_id": "peer",
+                "text": name,
+                "time": ts,
+                "kind": "file",
+                "direction": "in",
+                "is_self": false,
+                "file_name": name,
+                "file_url": format!("https://cdn.example/{name}"),
+                "raw": {
+                    "msgId": id,
+                    "cliMsgId": format!("cli-{id}"),
+                    "msgType": "share.file"
+                }
+            })
+        };
+
+        store.record("user", "t-pc", &make_att("m-pc", 10.0, "pc.pdf")).unwrap();
+        store.record("user", "t-pc", &make_att("m-dup", 20.0, "dup_old.pdf")).unwrap();
+        store.record("user", "t-mob", &make_att("m-dup", 25.0, "dup_new.pdf")).unwrap();
+        store.record("user", "t-mob", &make_att("m-mob", 30.0, "mob.pdf")).unwrap();
+
+        let threads = vec!["t-mob".to_owned(), "t-pc".to_owned(), "t-mob".to_owned()];
+        assert_eq!(store.m7_attachment_many("user", &[], "m-pc").unwrap(), None);
+        assert_eq!(store.m7_attachment_many("user", &threads, "").unwrap(), None);
+
+        let (matched_tid, matched_val) = store
+            .m7_attachment_many("user", &threads, "cli-m-pc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched_tid, "t-pc");
+        assert_eq!(matched_val["id"], "m-pc");
+
+        let list = store.m7_attachments_many("user", &threads).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].0, "t-mob");
+        assert_eq!(list[0].1, "m-mob");
+        assert_eq!(list[1].0, "t-mob");
+        assert_eq!(list[1].1, "m-dup");
+        assert_eq!(list[2].0, "t-pc");
+        assert_eq!(list[2].1, "m-pc");
+    }
+
+    #[test]
+    fn pc_thread_evidence_group_reads_old_events_notifs_group_avt_and_sender_hints() {
+        let root = Fixture::new();
+        let own_uid = "7000000000000000000";
+        let grp_id = "8000000000000000001";
+        let sender_a = "7000000000000000101";
+        let sender_b = "7000000000000000102";
+        let sender_q = "7000000000000000103";
+        let gid_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let store = Store::open(&root.0, own_uid).unwrap();
+
+        // 25 tin cũ hơn + sự kiện group.update_name + group.poll + 45 tin webchat mới hơn
+        // để sự kiện cũ nằm ngoài cả 20 tin cũ nhất lẫn 40 tin mới nhất.
+        for i in 1_i32..=25_i32 {
+            store
+                .record(
+                    "group",
+                    grp_id,
+                    &json!({
+                        "id": format!("old-{i}"),
+                        "sender_id": own_uid,
+                        "text": format!("old {i}"),
+                        "time": f64::from(i),
+                        "raw": { "msgId": format!("old-{i}"), "msgType": "webchat" }
+                    }),
+                )
+                .unwrap();
+        }
+        store
+            .record(
+                "group",
+                grp_id,
+                &json!({
+                    "id": "ev-name-old",
+                    "sender_id": own_uid,
+                    "msg_type": "group.update_name",
+                    "text": "Đổi tên nhóm",
+                    "time": 50.0_f64,
+                    "raw": {
+                        "msgId": "ev-name-old",
+                        "msgType": "group.update_name",
+                        "content": serde_json::to_string(&json!({
+                            "params": {
+                                "groupName": "Nhóm Sự Kiện Cũ",
+                                "groupAvt": "https://cdn.example/grp_ev_avt.jpg",
+                                "updateMembers": [
+                                    {
+                                        "id": sender_a,
+                                        "dName": "Thành Viên A",
+                                        "avatar": "https://cdn.example/member_a_avt.jpg",
+                                        "globalId": gid_a
+                                    }
+                                ]
+                            }
+                        })).unwrap()
+                    }
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "group",
+                grp_id,
+                &json!({
+                    "id": "ev-poll-old",
+                    "sender_id": sender_b,
+                    "msg_type": "group.poll",
+                    "text": "Bình chọn",
+                    "time": 55.0_f64,
+                    "raw": {
+                        "msgId": "ev-poll-old",
+                        "msgType": "group.poll",
+                        "content": {
+                            "params": {
+                                "title": "Bình chọn ăn trưa",
+                                "question": "Ăn gì?"
+                            }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "group",
+                grp_id,
+                &json!({
+                    "id": "msg-hints",
+                    "sender_id": sender_b,
+                    "sender_name": "Thành Viên B",
+                    "text": "@All chào",
+                    "time": 60.0_f64,
+                    "mentions": [{ "uid": "-1", "pos": 0, "len": 4 }],
+                    "reply_to": { "owner": sender_q, "owner_name": "Thành Viên Quote" },
+                    "raw": { "msgId": "msg-hints", "msgType": "webchat" }
+                }),
+            )
+            .unwrap();
+        for i in 100_i32..=145_i32 {
+            store
+                .record(
+                    "group",
+                    grp_id,
+                    &json!({
+                        "id": format!("new-{i}"),
+                        "sender_id": own_uid,
+                        "text": format!("new {i}"),
+                        "time": f64::from(i),
+                        "raw": { "msgId": format!("new-{i}"), "msgType": "webchat" }
+                    }),
+                )
+                .unwrap();
+        }
+        store
+            .record_notification(
+                "notif-1",
+                "mention",
+                "Ai đó · Nhóm Từ Thông Báo",
+                "Nhắc bạn",
+                "group",
+                grp_id,
+                "new-145",
+                150.0_f64,
+            )
+            .unwrap();
+
+        let evs = store
+            .pc_thread_evidence(|id| id.len() >= 18 && id.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        let g = &evs[0];
+        assert!(g.names.contains(&"Nhóm Sự Kiện Cũ".to_owned()), "{:?}", g.names);
+        assert!(g.names.contains(&"Nhóm Từ Thông Báo".to_owned()), "{:?}", g.names);
+        assert!(!g.names.contains(&"Bình chọn ăn trưa".to_owned()), "{:?}", g.names);
+        assert_eq!(g.avatars, vec!["https://cdn.example/grp_ev_avt.jpg".to_owned()]);
+        assert!(g.sender_ids.contains(&sender_a.to_owned()), "{:?}", g.sender_ids);
+        assert!(g.sender_ids.contains(&sender_b.to_owned()), "{:?}", g.sender_ids);
+        assert!(g.sender_ids.contains(&sender_q.to_owned()), "{:?}", g.sender_ids);
+        assert!(!g.sender_ids.contains(&"-1".to_owned()));
+        assert!(!g.sender_ids.contains(&own_uid.to_owned()));
+
+        let hint_a = g.sender_hints.iter().find(|h| h.sender_id == sender_a).unwrap();
+        assert_eq!(hint_a.names, vec!["Thành Viên A".to_owned()]);
+        assert_eq!(hint_a.avatars, vec!["https://cdn.example/member_a_avt.jpg".to_owned()]);
+        assert_eq!(hint_a.global_ids, vec![gid_a.to_owned()]);
+
+        let hint_q = g.sender_hints.iter().find(|h| h.sender_id == sender_q).unwrap();
+        assert_eq!(hint_q.names, vec!["Thành Viên Quote".to_owned()]);
+    }
+
+    #[test]
+    fn pc_thread_evidence_group_filters_text_events_avatar_leak_gid_leak_self_group_and_notifs() {
+        let root = Fixture::new();
+        let own_uid = "7000000000000000000";
+        let grp_id = "8000000000000000099";
+        let sender_b = "7000000000000000201";
+        let sender_dot = "7000000000000000202";
+        let grp_gid = "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG";
+        let store = Store::open(&root.0, own_uid).unwrap();
+
+        // 25 tin text cũ trước sự kiện
+        for i in 1_i32..=25_i32 {
+            store
+                .record(
+                    "group",
+                    grp_id,
+                    &json!({
+                        "id": format!("old-t-{i}"),
+                        "sender_id": own_uid,
+                        "kind": "text",
+                        "text": format!("old {i}"),
+                        "time": f64::from(i),
+                        "raw": { "msgId": format!("old-t-{i}") }
+                    }),
+                )
+                .unwrap();
+        }
+        // Sự kiện nhóm cũ không có từ khóa groupName trong JSON nhưng msg_type bắt đầu bằng group.
+        store
+            .record(
+                "group",
+                grp_id,
+                &json!({
+                    "id": "ev-old-grp",
+                    "sender_id": own_uid,
+                    "msg_type": "group.update_avatar",
+                    "text": "Đổi ảnh nhóm",
+                    "time": 40.0_f64,
+                    "raw": {
+                        "msgId": "ev-old-grp",
+                        "msgType": "group.update_avatar",
+                        "content": {
+                            "params": {
+                                "gName": "Tên Nhóm Qua Sự Kiện Cũ",
+                                "avt": "https://cdn.example/grp_from_event.jpg"
+                            }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        // Tin chat.recommended có avt/fullAvt lồng nhau -> không được nhiễm vào ev.avatars
+        store
+            .record(
+                "group",
+                grp_id,
+                &json!({
+                    "id": "msg-rec",
+                    "sender_id": sender_b,
+                    "sender_name": "Thành Viên B",
+                    "msg_type": "chat.recommended",
+                    "text": "Danh thiếp",
+                    "time": 50.0_f64,
+                    "raw": {
+                        "msgId": "msg-rec",
+                        "msgType": "chat.recommended",
+                        "globalId": grp_gid,
+                        "content": {
+                            "params": {
+                                "avt": "https://cdn.example/recommended_card_leak.jpg",
+                                "fullAvt": "https://cdn.example/recommended_card_full_leak.jpg"
+                            }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        // Tin có sender_id trùng grp_id, "0", "-1" và người gửi có " · " trong tên
+        for (mid, sid, sname, t) in [
+            ("msg-self-grp", grp_id, "Chính Nhóm", 51.0_f64),
+            ("msg-zero", "0", "Zero", 52.0_f64),
+            ("msg-neg", "-1", "Neg", 53.0_f64),
+            ("msg-dot", sender_dot, "Lan · Sale", 54.0_f64),
+        ] {
+            store
+                .record(
+                    "group",
+                    grp_id,
+                    &json!({
+                        "id": mid,
+                        "sender_id": sid,
+                        "sender_name": sname,
+                        "kind": "text",
+                        "text": "hi",
+                        "time": t,
+                        "raw": { "msgId": mid }
+                    }),
+                )
+                .unwrap();
+        }
+        // >110 tin thường (text/photo/sticker) mới hơn -> không được đẩy ev-old-grp khỏi stmt_group_events
+        for i in 100_i32..=215_i32 {
+            let k = match i % 3 {
+                0 => "photo",
+                1 => "sticker",
+                _ => "text",
+            };
+            store
+                .record(
+                    "group",
+                    grp_id,
+                    &json!({
+                        "id": format!("new-t-{i}"),
+                        "sender_id": own_uid,
+                        "kind": k,
+                        "text": format!("msg {i}"),
+                        "time": f64::from(i),
+                        "raw": { "msgId": format!("new-t-{i}") }
+                    }),
+                )
+                .unwrap();
+        }
+        // Các thông báo mention
+        for (nid, title, t) in [
+            ("n-fmt2", "Thành Viên B đã nhắc bạn trong Nhóm Bị Loại", 300.0_f64),
+            ("n-sender-dot", "Lan · Sale", 301.0_f64),
+            ("n-grp-dot", "Thành Viên B · Dự Án · Miền Nam", 302.0_f64),
+            ("n-fallback", "Ai đó · Nhóm Fallback", 303.0_f64),
+        ] {
+            store
+                .record_notification(nid, "mention", title, "Nhắc", "group", grp_id, "new-t-215", t)
+                .unwrap();
+        }
+
+        let evs = store
+            .pc_thread_evidence(|id| id.len() >= 18 && id.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        let g = &evs[0];
+        assert!(g.names.contains(&"Tên Nhóm Qua Sự Kiện Cũ".to_owned()), "{:?}", g.names);
+        assert!(g.names.contains(&"Dự Án · Miền Nam".to_owned()), "{:?}", g.names);
+        assert!(g.names.contains(&"Nhóm Fallback".to_owned()), "{:?}", g.names);
+        assert!(!g.names.contains(&"Nhóm Bị Loại".to_owned()), "{:?}", g.names);
+        assert!(!g.names.contains(&"Sale".to_owned()), "{:?}", g.names);
+        assert!(!g.names.contains(&"Miền Nam".to_owned()), "{:?}", g.names);
+
+        assert_eq!(g.avatars, vec!["https://cdn.example/grp_from_event.jpg".to_owned()]);
+        assert!(!g.sender_ids.contains(&grp_id.to_owned()), "{:?}", g.sender_ids);
+        assert!(!g.sender_ids.contains(&"0".to_owned()), "{:?}", g.sender_ids);
+        assert!(!g.sender_ids.contains(&"-1".to_owned()), "{:?}", g.sender_ids);
+        assert!(!g.sender_hints.iter().any(|h| h.sender_id == grp_id));
+
+        let hint_b = g.sender_hints.iter().find(|h| h.sender_id == sender_b).unwrap();
+        assert!(
+            hint_b.global_ids.is_empty(),
+            "raw.globalId không được lây sang người gửi chính: {:?}",
+            hint_b.global_ids
+        );
+    }
+
+    #[test]
+    fn recent_group_senders_resolves_names_dedups_and_falls_back_to_ban() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "100").unwrap();
+        let id_map = crate::mobile::id_map::IdMapStore::open(&root.0);
+        id_map
+            .upsert_manual(
+                crate::mobile::id_map::IdKind::User,
+                "7000000000000000101",
+                "301",
+                None,
+                100.0,
+            )
+            .unwrap();
+
+        let book = ContactBook::default();
+        book.update_contacts(&json!({
+            "friends": {
+                "rows": [
+                    { "id": "301", "name": "Nguyễn An" },
+                    { "id": "7000000000000000102", "name": "Trần Bình" }
+                ]
+            }
+        }));
+
+        let grp = "8000000000000000901";
+        // Self-sent message using old 19-digit PC self UID must not count as non-self sender
+        store
+            .record(
+                "group",
+                grp,
+                &json!({
+                    "id": "m1",
+                    "sender_id": "7000000000000000999",
+                    "sender_name": "Chính Mình PC",
+                    "is_self": true,
+                    "direction": "out",
+                    "text": "out",
+                    "time": 500.0,
+                    "reply_to": { "ownerId": "7000000000000000104", "owner_name": "Lê Dũng" }
+                }),
+            )
+            .unwrap();
+        // Sender 101 resolved via id_map -> 301 -> ContactBook ("Nguyễn An")
+        store
+            .record(
+                "group",
+                grp,
+                &json!({"id": "m2", "sender_id": "7000000000000000101", "sender_name": "7000000000000000101", "text": "a", "time": 400.0}),
+            )
+            .unwrap();
+        // Duplicate case-insensitive name from another sender ID
+        store
+            .record(
+                "group",
+                grp,
+                &json!({"id": "m3", "sender_id": "7000000000000000105", "sender_name": "nguyễn an", "text": "b", "time": 350.0}),
+            )
+            .unwrap();
+        // Sender 102 resolved directly via ContactBook ("Trần Bình")
+        store
+            .record(
+                "group",
+                grp,
+                &json!({"id": "m4", "sender_id": "7000000000000000102", "text": "c", "time": 300.0}),
+            )
+            .unwrap();
+        // Sender 103 resolved via raw_json fallback (raw.dName)
+        store
+            .record(
+                "group",
+                grp,
+                &json!({"id": "m5", "sender_id": "7000000000000000103", "text": "d", "time": 200.0, "raw": {"dName": "Phạm Cường"}}),
+            )
+            .unwrap();
+
+        let senders = store.recent_group_senders(grp, Some(&book), Some(&id_map), 3_usize);
+        assert_eq!(senders, vec!["Nguyễn An", "Trần Bình", "Phạm Cường"]);
+
+        // Verify pc_thread_evidence ignores self-sent PC sender_id while keeping reply_to hint
+        let evs = store
+            .pc_thread_evidence(|id| id.len() >= 18 && id.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap();
+        let ev = evs.iter().find(|e| e.thread_id == grp).unwrap();
+        assert!(!ev.sender_ids.contains(&"7000000000000000999".to_owned()));
+        assert!(ev.sender_ids.contains(&"7000000000000000104".to_owned()));
+
+        // Self-only group falls back to ["Bạn"]
+        let self_grp = "8000000000000000902";
+        store
+            .record(
+                "group",
+                self_grp,
+                &json!({
+                    "id": "s1",
+                    "sender_id": "7000000000000000999",
+                    "direction": "out",
+                    "text": "note",
+                    "time": 100.0
+                }),
+            )
+            .unwrap();
+        let self_only = store.recent_group_senders(self_grp, Some(&book), Some(&id_map), 3_usize);
+        assert_eq!(self_only, vec!["Bạn".to_owned()]);
+    }
+
+    #[test]
+    fn pc_thread_evidence_extracts_numeric_global_msg_ids_for_group_and_user() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "100").unwrap();
+        let pc_user = "7000000000000000111";
+        let pc_grp = "8000000000000000222";
+
+        // User thread: global_msg_id, raw.msgId, non-numeric, "0", and cliMsgId-only
+        store
+            .record(
+                "user",
+                pc_user,
+                &json!({
+                    "id": "8500000000001",
+                    "global_msg_id": "8500000000001",
+                    "sender_id": pc_user,
+                    "text": "u1",
+                    "time": 100.0,
+                    "raw": {"msgId": "8500000000001", "cliMsgId": "1700000000001"}
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "user",
+                pc_user,
+                &json!({
+                    "id": "8500000000002",
+                    "sender_id": "100",
+                    "is_self": true,
+                    "text": "u2",
+                    "time": 200.0,
+                    "raw": {"msgId": 8500000000002_u64, "cliMsgId": 1700000000002_u64}
+                }),
+            )
+            .unwrap();
+        // cliMsgId-only message: msg_id == client_id must be ignored
+        store
+            .record(
+                "user",
+                pc_user,
+                &json!({
+                    "id": "1700000000003",
+                    "client_id": "1700000000003",
+                    "sender_id": "100",
+                    "is_self": true,
+                    "text": "u-cli-only",
+                    "time": 300.0,
+                    "raw": {"cliMsgId": "1700000000003"}
+                }),
+            )
+            .unwrap();
+        // Non-numeric and "0" IDs must be ignored
+        store
+            .record(
+                "user",
+                pc_user,
+                &json!({
+                    "id": "not-numeric-id",
+                    "global_msg_id": "0",
+                    "sender_id": pc_user,
+                    "text": "u-bad",
+                    "time": 400.0,
+                    "raw": {"msgId": "abc", "globalMsgId": "0"}
+                }),
+            )
+            .unwrap();
+
+        // Group thread: raw.globalMsgId + global_msg_id + cliMsgID-only ignored
+        store
+            .record(
+                "group",
+                pc_grp,
+                &json!({
+                    "id": "8600000000001",
+                    "sender_id": pc_user,
+                    "text": "g1",
+                    "time": 150.0,
+                    "raw": {"globalMsgId": "8600000000001", "msgId": "8600000000002", "cliMsgID": "1700000000004"}
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "group",
+                pc_grp,
+                &json!({
+                    "id": "1700000000005",
+                    "sender_id": pc_user,
+                    "text": "g-cli-only",
+                    "time": 250.0,
+                    "raw": {"msgID": "1700000000005", "cliMsgID": "1700000000005"}
+                }),
+            )
+            .unwrap();
+
+        let evs = store
+            .pc_thread_evidence(|id| id.len() >= 18 && id.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap();
+        let u_ev = evs.iter().find(|e| e.kind == "user" && e.thread_id == pc_user).unwrap();
+        assert_eq!(
+            u_ev.msg_ids,
+            vec!["8500000000002".to_owned(), "8500000000001".to_owned()]
+        );
+        assert!(!u_ev.msg_ids.contains(&"1700000000003".to_owned()));
+        assert!(!u_ev.msg_ids.contains(&"0".to_owned()));
+        assert!(!u_ev.msg_ids.contains(&"not-numeric-id".to_owned()));
+
+        let g_ev = evs.iter().find(|e| e.kind == "group" && e.thread_id == pc_grp).unwrap();
+        assert_eq!(
+            g_ev.msg_ids,
+            vec!["8600000000001".to_owned(), "8600000000002".to_owned()]
+        );
+        assert!(!g_ev.msg_ids.contains(&"1700000000005".to_owned()));
+    }
+
+    #[test]
+    fn mobile_thread_msg_ids_extracts_mobile_threads_and_skips_pc_and_left_groups() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "100").unwrap();
+        let is_mobile = |id: &str| id.len() < 18 && id.bytes().all(|b| b.is_ascii_digit());
+
+        store
+            .record(
+                "user",
+                "301",
+                &json!({
+                    "id": "9100000000001",
+                    "global_msg_id": "9100000000001",
+                    "sender_id": "301",
+                    "text": "m1",
+                    "time": 100.0
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "user",
+                "301",
+                &json!({
+                    "id": "9100000000002",
+                    "sender_id": "301",
+                    "text": "m2",
+                    "time": 200.0,
+                    "raw": {"msgId": "9100000000002", "cliMsgId": "1700000000010"}
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "group",
+                "901",
+                &json!({
+                    "id": "9200000000001",
+                    "sender_id": "301",
+                    "text": "g1",
+                    "time": 300.0,
+                    "raw": {"globalMsgId": "9200000000001"}
+                }),
+            )
+            .unwrap();
+        // Left group must be skipped
+        store
+            .record(
+                "group",
+                "902",
+                &json!({
+                    "id": "9200000000002",
+                    "sender_id": "301",
+                    "text": "g-left",
+                    "time": 300.0
+                }),
+            )
+            .unwrap();
+        store.mark_group_left("902").unwrap();
+        // PC thread ID must be skipped
+        store
+            .record(
+                "group",
+                "8000000000000000903",
+                &json!({
+                    "id": "9300000000001",
+                    "sender_id": "7000000000000000301",
+                    "text": "pc",
+                    "time": 300.0
+                }),
+            )
+            .unwrap();
+
+        assert!(store.mobile_thread_msg_ids(is_mobile, 0).unwrap().is_empty());
+
+        let map = store.mobile_thread_msg_ids(is_mobile, 10).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get(&("user".to_owned(), "301".to_owned())),
+            Some(&vec!["9100000000002".to_owned(), "9100000000001".to_owned()])
+        );
+        assert_eq!(
+            map.get(&("group".to_owned(), "901".to_owned())),
+            Some(&vec!["9200000000001".to_owned()])
+        );
+        assert!(!map.contains_key(&("group".to_owned(), "902".to_owned())));
+        assert!(!map.contains_key(&("group".to_owned(), "8000000000000000903".to_owned())));
+    }
+
+    #[test]
+    fn recent_group_senders_resolves_names_when_contact_book_uses_canonical_pc_ids() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "100").unwrap();
+        let id_map = crate::mobile::id_map::IdMapStore::open(&root.0);
+        let pc_sender = "7000000000000000401";
+        let mobile_sender = "401";
+        id_map
+            .upsert_manual(
+                crate::mobile::id_map::IdKind::User,
+                pc_sender,
+                mobile_sender,
+                None,
+                100.0,
+            )
+            .unwrap();
+
+        let book = ContactBook::default();
+        book.update_contacts(&json!({
+            "friends": {
+                "rows": [
+                    { "id": pc_sender, "name": "Đặng Minh" }
+                ]
+            }
+        }));
+
+        let grp = "8000000000000000950";
+        store
+            .record(
+                "group",
+                grp,
+                &json!({
+                    "id": "m-canon-1",
+                    "sender_id": mobile_sender,
+                    "sender_name": mobile_sender,
+                    "text": "hello",
+                    "time": 100.0
+                }),
+            )
+            .unwrap();
+
+        let senders = store.recent_group_senders(grp, Some(&book), Some(&id_map), 5_usize);
+        assert_eq!(senders, vec!["Đặng Minh".to_owned()]);
+    }
+
+    #[test]
+    fn zalo_ttl_expiration_helper_handles_units_variants_and_exclusions() {
+        let now = 1_700_000_100.0;
+        assert!(!is_zalo_ttl_expired(&json!({"ttl": 1000, "time": 100.0}), 0.0));
+        assert!(!is_zalo_ttl_expired(&json!({"ttl": 1000, "time": 100.0}), -5.0));
+        assert!(!is_zalo_ttl_expired(&json!({"ttl": 1000, "time": 100.0}), f64::NAN));
+        assert!(!is_zalo_ttl_expired(&json!({"ttl": 1000, "time": 100.0}), f64::INFINITY));
+
+        // APK `pzk.java:168`, `ry3.java:8793-8795`, `be7.java:116-230`: SQL xoá hết hạn không loại trừ `MsgType`.
+        assert!(is_zalo_ttl_expired(&json!({"kind": "system", "ttl": 1000, "time": 100.0}), now));
+        // APK `g8n.java:158-179`, `ny3.java:32`: thông báo đặt/tắt tự xoá KHÔNG hết hạn dù `raw.ttl > 0`.
+        assert!(!is_zalo_ttl_expired(&json!({
+            "kind": "system",
+            "auto_delete_notice": {"ttl_ms": 86_400_000},
+            "raw": {"ttl": 1000},
+            "time": 100.0
+        }), now));
+        assert!(!is_zalo_ttl_expired(&json!({
+            "kind": "system",
+            "system_event": {
+                "ttl_ms": 0,
+                "action": {"type": "open_ttl_settings"}
+            },
+            "raw": {"ttl": 1000},
+            "time": 100.0
+        }), now));
+        assert!(!is_zalo_ttl_expired(&json!({"recalled": true, "ttl": 1000, "time": 100.0}), now));
+        assert!(!is_zalo_ttl_expired(&json!({"ttl": 0, "time": 100.0}), now));
+        assert!(!is_zalo_ttl_expired(&json!({"ttl": -10, "time": 100.0}), now));
+        assert!(!is_zalo_ttl_expired(&json!({"time": 100.0}), now));
+
+        assert!(is_zalo_ttl_expired(&json!({"ttl": 10_000, "time": now - 10.0}), now));
+        assert!(!is_zalo_ttl_expired(&json!({"ttl": 10_001, "time": now - 10.0}), now));
+        assert!(is_zalo_ttl_expired(&json!({"raw": {"ttl": "5000", "ts": ((now - 6.0) * 1000.0) as i64}}), now));
+        assert!(is_zalo_ttl_expired(&json!({"raw": {"msgTtl": 5000, "createdAt": now - 6.0}}), now));
+        assert!(!is_zalo_ttl_expired(&json!({"raw": {"msgTtl": 60_000, "sentAt": ((now - 5.0) * 1000.0) as i64}}), now));
+    }
+
+    #[test]
+    fn zalo_ttl_expired_messages_are_hidden_by_default_and_preserved_in_db_across_all_store_reads() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let now = auth::now();
+
+        store.record("user", "peer-mixed", &json!({
+            "id": "m-keep-old",
+            "sender_id": "fake-own",
+            "sender_name": "Tôi",
+            "text": "bình thường cũ",
+            "time": now - 3600.0,
+            "is_self": true,
+            "raw": {"msgId": "m-keep-old"}
+        })).unwrap();
+        store.record("user", "peer-mixed", &json!({
+            "id": "m-exp-ttl",
+            "sender_id": "peer-mixed",
+            "sender_name": "Bạn A",
+            "text": "tự huỷ mật",
+            "time": now - 120.0,
+            "kind": "file",
+            "is_self": false,
+            "ttl": 30_000,
+            "file_name": "secret.pdf",
+            "file_url": "https://cdn.example/secret.pdf",
+            "raw": {"msgId": "m-exp-ttl", "ttl": 30_000, "msgType": "share.file"}
+        })).unwrap();
+        store.record("user", "peer-mixed", &json!({
+            "id": "m-active-ttl",
+            "sender_id": "peer-mixed",
+            "sender_name": "Bạn A",
+            "text": "đang đếm ngược",
+            "time": now - 10.0,
+            "is_self": false,
+            "ttl": 600_000,
+            "raw": {"msgId": "m-active-ttl", "ttl": 600_000}
+        })).unwrap();
+        store.record("user", "peer-mixed", &json!({
+            "id": "m-exp-latest",
+            "sender_id": "peer-mixed",
+            "sender_name": "Bạn A",
+            "text": "tự huỷ mới nhất",
+            "time": now - 5.0,
+            "is_self": false,
+            "raw": {"msgId": "m-exp-latest", "msgTtl": 1_000, "ts": ((now - 5.0) * 1000.0) as i64}
+        })).unwrap();
+
+        store.record("user", "peer-all-exp", &json!({
+            "id": "m-only-exp",
+            "sender_id": "peer-all-exp",
+            "sender_name": "Bạn B",
+            "text": "chỉ có tin tự huỷ",
+            "time": now - 60.0,
+            "is_self": false,
+            "ttl": 10_000,
+            "raw": {"msgId": "m-only-exp", "ttl": 10_000}
+        })).unwrap();
+
+        store.record("group", "grp-ttl", &json!({
+            "id": "g-exp",
+            "sender_id": "member-1",
+            "sender_name": "Thành viên 1",
+            "text": "nhóm tự huỷ",
+            "time": now - 60.0,
+            "is_self": false,
+            "ttl": 15_000,
+            "raw": {"msgId": "g-exp", "ttl": 15_000}
+        })).unwrap();
+        store.record("group", "grp-ttl", &json!({
+            "id": "g-keep",
+            "sender_id": "member-2",
+            "sender_name": "Thành viên 2",
+            "text": "nhóm bình thường",
+            "time": now - 30.0,
+            "is_self": false,
+            "raw": {"msgId": "g-keep"}
+        })).unwrap();
+
+        let db_before = snapshot_messages(&store);
+
+        let (hist, more) = store.history("user", "peer-mixed", 10, 0, None).unwrap();
+        assert!(!more);
+        let hist_ids: Vec<&str> = hist.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(hist_ids, vec!["m-keep-old", "m-active-ttl"]);
+
+        let (p1, p1_more) = store.history("user", "peer-mixed", 1, 0, None).unwrap();
+        assert!(p1_more);
+        assert_eq!(p1[0]["id"], "m-active-ttl");
+        let (p2, p2_more) = store.history("user", "peer-mixed", 1, 1, None).unwrap();
+        assert!(!p2_more);
+        assert_eq!(p2[0]["id"], "m-keep-old");
+        let (p0, p0_more) = store.history("user", "peer-mixed", 0, 0, None).unwrap();
+        assert!(p0.is_empty());
+        assert!(p0_more);
+
+        let (hist_all, _) = store.history_with_options("user", "peer-mixed", 10, 0, None, true).unwrap();
+        assert_eq!(hist_all.len(), 4);
+        assert_eq!(hist_all[0].get("expired"), None);
+        assert_eq!(hist_all[1]["expired"], true);
+        assert_eq!(hist_all[2].get("expired"), None);
+        assert_eq!(hist_all[3]["expired"], true);
+
+        assert_eq!(store.history("user", "peer-all-exp", 10, 0, None).unwrap().0.len(), 0);
+        let (all_exp_inc, _) = store.history_with_options("user", "peer-all-exp", 10, 0, None, true).unwrap();
+        assert_eq!(all_exp_inc.len(), 1);
+        assert_eq!(all_exp_inc[0]["expired"], true);
+
+        let aliases = vec!["peer-mixed".to_owned(), "peer-all-exp".to_owned()];
+        let (many_def, _) = store.history_many("user", &aliases, 10, 0, None).unwrap();
+        assert_eq!(many_def.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["m-keep-old", "m-active-ttl"]);
+        let (many_inc, _) = store.history_many_with_options("user", &aliases, 10, 0, None, true).unwrap();
+        assert_eq!(many_inc.len(), 5);
+        assert_eq!(many_inc.iter().filter(|m| m["expired"] == true).count(), 3);
+
+        let threads_def = store.threads().unwrap();
+        assert!(!threads_def.iter().any(|t| t["thread_id"] == "peer-all-exp"));
+        let mixed_row = threads_def.iter().find(|t| t["thread_id"] == "peer-mixed").unwrap();
+        assert_eq!(mixed_row["count"], 2);
+        assert_eq!(mixed_row["incoming_count"], 1);
+        assert_eq!(mixed_row["unread"], 1);
+        assert_eq!(mixed_row["last_text"], "đang đếm ngược");
+        assert!(mixed_row.get("last_expired").is_none());
+        let grp_row = threads_def.iter().find(|t| t["thread_id"] == "grp-ttl").unwrap();
+        assert_eq!(grp_row["count"], 1);
+        assert_eq!(grp_row["unread"], 1);
+
+        let threads_inc = store.threads_with_options(true).unwrap();
+        let all_exp_row = threads_inc.iter().find(|t| t["thread_id"] == "peer-all-exp").unwrap();
+        assert_eq!(all_exp_row["last_expired"], true);
+        let mixed_inc_row = threads_inc.iter().find(|t| t["thread_id"] == "peer-mixed").unwrap();
+        assert_eq!(mixed_inc_row["count"], 4);
+        assert_eq!(mixed_inc_row["last_text"], "tự huỷ mới nhất");
+        assert_eq!(mixed_inc_row["last_expired"], true);
+
+        assert_eq!(store.unread_total().unwrap(), 2);
+        let unread_threads = store.unread_threads().unwrap();
+        assert!(!unread_threads.iter().any(|(_, tid)| tid == "peer-all-exp"));
+        assert_eq!(unread_threads.len(), 2);
+
+        let (s_def, total_def, _) = store.search_history("tự huỷ", None, None, 10, 0).unwrap();
+        assert_eq!(total_def, 0);
+        assert!(s_def.is_empty());
+        let (s_inc, total_inc, _) = store.search_history_with_options("tự huỷ", None, None, 10, 0, true).unwrap();
+        assert_eq!(total_inc, 4);
+        assert_eq!(s_inc.len(), 4);
+        assert!(s_inc.iter().all(|m| m["expired"] == true));
+
+        let (exp_def, _) = store.export_messages("user", "peer-mixed", None, None, 100).unwrap();
+        assert_eq!(exp_def.len(), 2);
+        let (exp_inc, _) = store.export_messages_with_options("user", "peer-mixed", None, None, 100, true).unwrap();
+        assert_eq!(exp_inc.len(), 4);
+        assert_eq!(exp_inc.iter().filter(|m| m["expired"] == true).count(), 2);
+
+        assert!(store.m7_attachments("user", "peer-mixed").unwrap().is_empty());
+        let att_inc = store.m7_attachments_with_options("user", "peer-mixed", true).unwrap();
+        assert_eq!(att_inc.len(), 1);
+        assert_eq!(att_inc[0].1["expired"], true);
+        assert!(store.m7_attachment("user", "peer-mixed", "m-exp-ttl").unwrap().is_some());
+
+        let notif_cands = store.scan_recent_notification_candidates(50).unwrap();
+        let notif_ids: Vec<&str> = notif_cands.iter().map(|(_, _, _, m)| m["id"].as_str().unwrap()).collect();
+        assert!(notif_ids.contains(&"m-active-ttl"));
+        assert!(notif_ids.contains(&"g-keep"));
+        assert!(!notif_ids.contains(&"m-exp-ttl"));
+        assert!(!notif_ids.contains(&"m-exp-latest"));
+        assert!(!notif_ids.contains(&"m-only-exp"));
+        assert!(!notif_ids.contains(&"g-exp"));
+
+        assert!(!store.mark_read("user", "peer-all-exp").unwrap());
+        assert!(store.mark_read("user", "peer-mixed").unwrap());
+        assert!(!store.mark_read("user", "peer-mixed").unwrap());
+        assert_eq!(store.unread_total().unwrap(), 1);
+
+        assert_eq!(snapshot_messages(&store), db_before);
+    }
+
+    #[test]
+    fn merge_duplicate_message_upgrades_unknown_to_link_list_and_thread_is_oa_detects_chat_list_action() {
+        let mut old_unknown = json!({
+            "id": "oa-dup-1",
+            "kind": "unknown",
+            "text": "",
+            "raw": {
+                "msgId": "oa-dup-1",
+                "msgType": "chat.list.action",
+                "content": {}
+            }
+        });
+        let incoming_link_list = json!({
+            "id": "oa-dup-1",
+            "kind": "link_list",
+            "text": "Tin nổi bật",
+            "account_kind": "oa",
+            "is_oa": true,
+            "verified": true,
+            "items": [
+                {
+                    "role": "header",
+                    "title": "Tin nổi bật",
+                    "description": "Tóm tắt",
+                    "href": "https://zalo.me/v/video/1",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/1.jpg"
+                },
+                {
+                    "role": "child",
+                    "title": "Tin phụ",
+                    "description": "",
+                    "href": "https://zalo.me/v/video/2",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/2.jpg"
+                }
+            ],
+            "raw": {
+                "msgId": "oa-dup-1",
+                "msgType": "chat.list.action",
+                "content": []
+            }
+        });
+
+        assert!(merge_duplicate_message(&mut old_unknown, &incoming_link_list));
+        assert_eq!(old_unknown["kind"], "link_list");
+        assert_eq!(old_unknown["text"], "Tin nổi bật");
+        assert_eq!(old_unknown["items"].as_array().unwrap().len(), 2);
+        assert_eq!(old_unknown["is_oa"], true);
+        assert_eq!(old_unknown["account_kind"], "oa");
+        assert_eq!(old_unknown["verified"], true);
+
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        store
+            .record(
+                "user",
+                "376669503",
+                &json!({
+                    "id": "oa-thread-1",
+                    "sender_id": "376669503",
+                    "kind": "unknown",
+                    "text": "",
+                    "time": 1_700_000_500_i64,
+                    "raw": {
+                        "msgId": "oa-thread-1",
+                        "uidFrom": "376669503",
+                        "idTo": "fake-own",
+                        "msgType": "chat.list.action",
+                        "content": {}
+                    }
+                }),
+            )
+            .unwrap();
+        assert!(store.thread_is_oa_or_bot("user", "376669503").unwrap());
+        assert!(!store.thread_is_oa_or_bot("group", "376669503").unwrap());
+
+        store
+            .record(
+                "user",
+                "376669503",
+                &json!({
+                    "id": "oa-self-reply-1",
+                    "sender_id": "fake-own",
+                    "is_self": true,
+                    "kind": "text",
+                    "text": "Cảm ơn shop",
+                    "time": 1_700_000_600_i64,
+                    "raw": {
+                        "msgId": "oa-self-reply-1",
+                        "uidFrom": "fake-own",
+                        "idTo": "376669503",
+                        "msgType": "webchat",
+                        "content": "Cảm ơn shop"
+                    }
+                }),
+            )
+            .unwrap();
+        let threads = store.threads().unwrap();
+        let oa_thread = threads
+            .iter()
+            .find(|t| t["thread_type"] == "user" && t["thread_id"] == "376669503")
+            .unwrap();
+        assert_eq!(oa_thread["last_out"], true);
+        assert_eq!(oa_thread["is_oa"], true);
+    }
+
+    #[test]
+    fn merge_duplicate_message_replaces_json_array_text_on_link_list_upgrade() {
+        let json_array_text = json!([{
+            "type": "l.a.header.only",
+            "title": "Tin nổi bật"
+        }])
+        .to_string();
+        let incoming_link_list = json!({
+            "id": "oa-dup-json-1",
+            "sender_id": "376669503",
+            "kind": "link_list",
+            "text": "Tin nổi bật",
+            "time": 1_700_000_500_i64,
+            "account_kind": "oa",
+            "is_oa": true,
+            "verified": true,
+            "items": [
+                {
+                    "role": "header",
+                    "title": "Tin nổi bật",
+                    "description": "Tóm tắt",
+                    "href": "https://zalo.me/v/video/1",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/1.jpg"
+                },
+                {
+                    "role": "child",
+                    "title": "Tin phụ",
+                    "description": "",
+                    "href": "https://zalo.me/v/video/2",
+                    "thumb": "https://zchannel-photo-resize.zadn.vn/2.jpg"
+                }
+            ],
+            "raw": {
+                "msgId": "oa-dup-json-1",
+                "uidFrom": "376669503",
+                "idTo": "fake-own",
+                "msgType": "chat.list.action",
+                "content": []
+            }
+        });
+
+        for old_kind in ["unknown", "text"] {
+            let mut old_msg = json!({
+                "id": "oa-dup-json-1",
+                "sender_id": "376669503",
+                "kind": old_kind,
+                "text": json_array_text,
+                "time": 1_700_000_500_i64,
+                "raw": {
+                    "msgId": "oa-dup-json-1",
+                    "uidFrom": "376669503",
+                    "idTo": "fake-own",
+                    "msgType": "chat.list.action",
+                    "content": json_array_text
+                }
+            });
+            assert!(merge_duplicate_message(&mut old_msg, &incoming_link_list));
+            assert_eq!(old_msg["kind"], "link_list");
+            assert_eq!(old_msg["text"], "Tin nổi bật");
+            assert_eq!(old_msg["items"].as_array().unwrap().len(), 2);
+        }
+
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let old_stored = json!({
+            "id": "oa-dup-json-1",
+            "sender_id": "376669503",
+            "kind": "unknown",
+            "text": json_array_text,
+            "time": 1_700_000_500_i64,
+            "raw": {
+                "msgId": "oa-dup-json-1",
+                "uidFrom": "376669503",
+                "idTo": "fake-own",
+                "msgType": "chat.list.action",
+                "content": json_array_text
+            }
+        });
+        assert!(store.record("user", "376669503", &old_stored).unwrap());
+        assert!(!store.record("user", "376669503", &incoming_link_list).unwrap());
+
+        let (hist, _) = store.history("user", "376669503", 10_usize, 0_usize, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["kind"], "link_list");
+        assert_eq!(hist[0]["text"], "Tin nổi bật");
+        assert!(!hist[0]["text"].as_str().unwrap().starts_with('['));
+
+        let threads = store.threads().unwrap();
+        let oa_thread = threads
+            .iter()
+            .find(|t| t["thread_type"] == "user" && t["thread_id"] == "376669503")
+            .unwrap();
+        assert_eq!(oa_thread["last_text"], "Tin nổi bật");
+        assert!(!oa_thread["last_text"].as_str().unwrap().starts_with('['));
+    }
+
+    #[test]
+    fn record_merges_group_event_update_mems_into_existing_empty_content_row() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "7000000000000000999").unwrap();
+
+        let initial = json!({
+            "id": "9001",
+            "sender_id": "7000000000000000699",
+            "sender_name": "",
+            "kind": "system",
+            "text": "Trần Minh đã bổ nhiệm phó nhóm",
+            "time": 1_734_194_000.0,
+            "is_self": false,
+            "system_event": {
+                "icon": "key",
+                "actor_id": "7000000000000000699",
+                "target_ids": [],
+                "highlights": []
+            },
+            "raw": {
+                "msgId": "9001",
+                "uidFrom": "7000000000000000699",
+                "idTo": "3133000000000001234",
+                "ts": 1_734_194_000_000_i64,
+                "msgType": "group.add.admin",
+                "content": {},
+                "dName": ""
+            }
+        });
+        assert!(store.record("group", "3133000000000001234", &initial).unwrap());
+
+        let duplicate = json!({
+            "id": "9001",
+            "sender_id": "7000000000000000699",
+            "sender_name": "",
+            "kind": "system",
+            "text": "Trần Minh đã bổ nhiệm bạn làm phó nhóm",
+            "time": 1_734_194_000.0,
+            "is_self": false,
+            "system_event": {
+                "icon": "key",
+                "actor_id": "7000000000000000699",
+                "target_ids": ["7000000000000000999"],
+                "highlights": []
+            },
+            "raw": {
+                "msgId": "9001",
+                "uidFrom": "7000000000000000699",
+                "idTo": "3133000000000001234",
+                "ts": 1_734_194_000_000_i64,
+                "msgType": "group.add.admin",
+                "content": {
+                    "updateMems": [{"id": "7000000000000000999"}]
+                },
+                "dName": ""
+            }
+        });
+        assert!(!store.record("group", "3133000000000001234", &duplicate).unwrap());
+
+        let (hist, _) = store.history("group", "3133000000000001234", 10_usize, 0_usize, None).unwrap();
+        assert_eq!(hist.len(), 1_usize);
+        assert_eq!(
+            hist[0]["raw"]["content"]["updateMems"],
+            json!([{"id": "7000000000000000999"}])
+        );
+        assert_eq!(
+            hist[0]["system_event"]["target_ids"],
+            json!(["7000000000000000999"])
+        );
+        assert_eq!(hist[0]["text"], "Trần Minh đã bổ nhiệm bạn làm phó nhóm");
+
+        // Also verify empty [] / {} replacement in raw.content and bidirectional actor_id / target_ids preservation.
+        let mut old_empty_arr = json!({
+            "id": "9002",
+            "sender_id": "7000000000000000699",
+            "sender_name": "",
+            "kind": "system",
+            "text": "Trần Minh đã bổ nhiệm phó nhóm",
+            "time": 1_734_194_001.0,
+            "system_event": {
+                "icon": "key",
+                "actor_id": "7000000000000000699",
+                "target_ids": []
+            },
+            "raw": {
+                "msgId": "9002",
+                "msgType": "group.add.admin",
+                "content": { "updateMems": [], "extraInfo": {} }
+            }
+        });
+        let incoming_targets_missing_actor = json!({
+            "id": "9002",
+            "kind": "system",
+            "text": "Bạn đã trở thành phó nhóm",
+            "system_event": {
+                "icon": "key",
+                "actor_id": null,
+                "target_ids": ["7000000000000000999"]
+            },
+            "raw": {
+                "msgId": "9002",
+                "msgType": "group.add.admin",
+                "content": {
+                    "updateMems": [{"id": "7000000000000000999"}],
+                    "extraInfo": {"source": "sync"}
+                }
+            }
+        });
+        assert!(merge_duplicate_message(&mut old_empty_arr, &incoming_targets_missing_actor));
+        assert_eq!(
+            old_empty_arr["raw"]["content"]["updateMems"],
+            json!([{"id": "7000000000000000999"}])
+        );
+        assert_eq!(
+            old_empty_arr["raw"]["content"]["extraInfo"],
+            json!({"source": "sync"})
+        );
+        assert_eq!(old_empty_arr["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(
+            old_empty_arr["system_event"]["target_ids"],
+            json!(["7000000000000000999"])
+        );
+
+        let mut old_targets_missing_actor = json!({
+            "id": "9003",
+            "kind": "system",
+            "text": "Bạn đã trở thành phó nhóm",
+            "system_event": {
+                "icon": "key",
+                "actor_id": null,
+                "target_ids": ["7000000000000000999"]
+            },
+            "raw": { "msgId": "9003", "msgType": "group.add.admin", "content": {} }
+        });
+        let incoming_actor_empty_targets = json!({
+            "id": "9003",
+            "kind": "system",
+            "text": "Trần Minh đã bổ nhiệm bạn làm phó nhóm",
+            "system_event": {
+                "icon": "key",
+                "actor_id": "7000000000000000699",
+                "target_ids": []
+            },
+            "raw": { "msgId": "9003", "msgType": "group.add.admin", "content": {} }
+        });
+        assert!(merge_duplicate_message(&mut old_targets_missing_actor, &incoming_actor_empty_targets));
+        assert_eq!(
+            old_targets_missing_actor["system_event"]["actor_id"],
+            "7000000000000000699"
+        );
+        assert_eq!(
+            old_targets_missing_actor["system_event"]["target_ids"],
+            json!(["7000000000000000999"])
+        );
+    }
+
+    #[test]
+    fn threads_resolves_mobile_uid_actor_in_group_system_last_text_via_id_map() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "7000000000000000999").unwrap();
+        let id_map = Arc::new(crate::mobile::id_map::IdMapStore::open(&root.0));
+        id_map
+            .upsert_manual(
+                crate::mobile::id_map::IdKind::User,
+                "7000000000000000699",
+                "699000111",
+                None,
+                1.0,
+            )
+            .unwrap();
+        let book = Arc::new(ContactBook::default());
+        book.set_id_map(id_map);
+        book.update_contacts(&json!({
+            "friends": { "rows": [{ "id": "7000000000000000699", "name": "Trần Minh" }] },
+            "groups": { "rows": [] }
+        }));
+        store.set_contacts(book);
+
+        assert!(
+            store
+                .record(
+                    "group",
+                    "3133000000000001234",
+                    &json!({
+                        "id": "9004",
+                        "sender_id": "699000111",
+                        "sender_name": "",
+                        "kind": "system",
+                        "text": "Đã bổ nhiệm phó nhóm",
+                        "time": 1_734_194_000.0,
+                        "is_self": false,
+                        "system_event": {
+                            "icon": "key",
+                            "actor_id": "699000111",
+                            "target_ids": [],
+                            "highlights": []
+                        },
+                        "raw": {
+                            "msgId": "9004",
+                            "uidFrom": "699000111",
+                            "idTo": "3133000000000001234",
+                            "ts": 1_734_194_000_000_i64,
+                            "msgType": "group.add.admin",
+                            "content": {},
+                            "dName": ""
+                        }
+                    }),
+                )
+                .unwrap()
+        );
+
+        let threads = store.threads().unwrap();
+        let grp = threads
+            .iter()
+            .find(|t| t["thread_type"] == "group" && t["thread_id"] == "3133000000000001234")
+            .unwrap();
+        assert_eq!(grp["last_text"], "Trần Minh đã bổ nhiệm phó nhóm");
+        assert_eq!(grp["last_sender_name"], "");
+    }
 }
 
 // M7: exact attachment lookup on the already account-bound database.
@@ -4524,16 +8184,122 @@ impl Store {
     }
 
     pub(crate) fn m7_attachments(&self, kind: &str, thread: &str) -> Result<Vec<(String,Value)>, Error> {
+        self.m7_attachments_with_options(kind, thread, false)
+    }
+
+    pub(crate) fn m7_attachments_with_options(&self, kind: &str, thread: &str, include_expired: bool) -> Result<Vec<(String,Value)>, Error> {
+        let now = auth::now();
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare("SELECT msg_id,raw_json FROM messages WHERE thread_type=? AND thread_id=? AND msg_type IN ('file','photo','video','voice') ORDER BY ts DESC,rowid DESC LIMIT 2000")?;
         let mut rows = statement.query(params![kind,thread])?;
         let mut out = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0_usize;
         while let Some(row) = rows.next()? {
             let raw: String = row.get(1)?;
+            let val: Value = serde_json::from_str(&raw).map_err(|_| Error::Database)?;
+            let mut healed = crate::ingress::heal(&val, &self.uid);
+            let expired = is_zalo_ttl_expired(&healed, now);
+            if !include_expired && expired {
+                continue;
+            }
+            if include_expired && expired {
+                healed["expired"] = json!(true);
+            }
             bytes += raw.len();
             if bytes > 8 * 1024 * 1024 { break; }
-            out.push((row.get(0)?, serde_json::from_str(&raw).map_err(|_| Error::Database)?));
+            out.push((row.get(0)?, healed));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn m7_attachment_many(&self, kind: &str, threads: &[String], id: &str) -> Result<Option<(String, Value)>, Error> {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let uniq = dedup_threads(threads, Some(16));
+        if uniq.is_empty() {
+            return Ok(None);
+        }
+        let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(uniq.len() + 2);
+        args.push(rusqlite::types::Value::Text(kind.to_owned()));
+        let placeholders: Vec<String> = uniq
+            .iter()
+            .map(|t| {
+                args.push(rusqlite::types::Value::Text(t.clone()));
+                format!("?{}", args.len())
+            })
+            .collect();
+        args.push(rusqlite::types::Value::Text(id.to_owned()));
+        let id_idx = args.len();
+        let sql = format!(
+            "SELECT thread_id, raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({}) AND (msg_id=?{id_idx} OR global_msg_id=?{id_idx} OR CAST(json_extract(raw_json,'$.id') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=?{id_idx}) ORDER BY ts DESC, rowid DESC LIMIT 1",
+            placeholders.join(",")
+        );
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        row.map(|(tid, raw)| {
+            serde_json::from_str::<Value>(&raw)
+                .map(|val| (tid, val))
+                .map_err(|_| Error::Database)
+        })
+        .transpose()
+    }
+
+    pub(crate) fn m7_attachments_many(&self, kind: &str, threads: &[String]) -> Result<Vec<(String, String, Value)>, Error> {
+        self.m7_attachments_many_with_options(kind, threads, false)
+    }
+
+    pub(crate) fn m7_attachments_many_with_options(&self, kind: &str, threads: &[String], include_expired: bool) -> Result<Vec<(String, String, Value)>, Error> {
+        let uniq = dedup_threads(threads, Some(16));
+        if uniq.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(uniq.len() + 1);
+        args.push(rusqlite::types::Value::Text(kind.to_owned()));
+        let placeholders: Vec<String> = uniq
+            .iter()
+            .map(|t| {
+                args.push(rusqlite::types::Value::Text(t.clone()));
+                format!("?{}", args.len())
+            })
+            .collect();
+        let sql = format!(
+            "SELECT thread_id, msg_id, raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({}) AND msg_type IN ('file','photo','video','voice') ORDER BY ts DESC, rowid DESC LIMIT 2000",
+            placeholders.join(",")
+        );
+        let now = auth::now();
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(args))?;
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut bytes: usize = 0;
+        while let Some(row) = rows.next()? {
+            let tid: String = row.get(0)?;
+            let msg_id: String = row.get(1)?;
+            if !msg_id.is_empty() && seen.contains(&msg_id) {
+                continue;
+            }
+            let raw: String = row.get(2)?;
+            let val: Value = serde_json::from_str(&raw).map_err(|_| Error::Database)?;
+            let mut healed = crate::ingress::heal(&val, &self.uid);
+            let expired = is_zalo_ttl_expired(&healed, now);
+            if !include_expired && expired {
+                continue;
+            }
+            if include_expired && expired {
+                healed["expired"] = json!(true);
+            }
+            if !msg_id.is_empty() {
+                seen.insert(msg_id.clone());
+            }
+            bytes += raw.len();
+            if bytes > 8 * 1024 * 1024 {
+                break;
+            }
+            out.push((tid, msg_id, healed));
         }
         Ok(out)
     }

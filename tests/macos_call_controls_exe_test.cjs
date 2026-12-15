@@ -665,7 +665,8 @@ function createMainAppHarness(opts = {}) {
       if (parsedBody && parsedBody.action === "gain") {
         const target = parsedBody.target === "mic" ? "mic" : "speaker";
         const cur = Number(gainState[target] ?? 100);
-        gainState[target] = Math.max(0, Math.min(300, Math.round(cur + Number(parsedBody.step || 0))));
+        const rawNext = parsedBody.level !== undefined ? Number(parsedBody.level) : (cur + Number(parsedBody.step || 0));
+        gainState[target] = Math.max(0, Math.min(300, Math.round(rawNext)));
         return { ok: true, status: 200, json: async () => ({ ok: true, gain: { ...gainState } }) };
       }
       return {
@@ -806,6 +807,7 @@ function createMainAppHarness(opts = {}) {
   sandbox.globalThis = sandbox;
 
   vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT_DIR, "static/zalo/errors.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(APP_JS_PATH, "utf8"), sandbox);
   assert.ok(hook, "expected __ZALO_TEST_HOOK__ to be registered");
 
@@ -1104,6 +1106,7 @@ function createCallVideoHarness(opts = {}) {
   sandbox.globalThis = sandbox;
 
   vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT_DIR, "static/zalo/errors.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(CALL_VIDEO_JS_PATH, "utf8"), sandbox);
   assert.ok(hook, "expected __CALL_VIDEO_TEST_HOOK__ to be registered");
 
@@ -1268,7 +1271,7 @@ describe("macOS call controls (app.js + call-video.*)", () => {
     assert.equal(env.hook.S.cm.listen, false);
     assert.equal(env.lowLatStopped.length, 1);
 
-    // Volume slider change -> 180 -> changeGain -> POST /api/call/media { call_id, action: "gain", target: "speaker", step: 80 }
+    // Volume slider change -> 180 -> setCallGain -> POST /api/call/media { call_id, action: "gain", target: "speaker", level: 180 }
     env.fetchCalls.length = 0;
     const slider = env.findOne(card, ".zcall-vol");
     slider.value = "180";
@@ -1280,7 +1283,7 @@ describe("macOS call controls (app.js + call-video.*)", () => {
       call_id: "1001",
       action: "gain",
       target: "speaker",
-      step: 80,
+      level: 180,
     });
     assert.equal(env.hook.S.cm.gain.speaker, 180);
 
@@ -1307,7 +1310,7 @@ describe("macOS call controls (app.js + call-video.*)", () => {
       call_id: "1001",
       action: "gain",
       target: "speaker",
-      step: 100,
+      level: 100,
     });
     assert.equal(env.hook.S.cm.gain.speaker, 100);
 
@@ -1563,7 +1566,7 @@ describe("macOS call controls (app.js + call-video.*)", () => {
     assert.ok(env.findOne(bar, '[data-ctrl="hang"]'));
   });
 
-  it("4. Non-macOS browser and Windows render classic .tgs/.gns/.devbox and never .zcall-bar", async () => {
+  it("4. Non-macOS browser and Windows render unified .zcall-bar.zcall-web-bar without removed .tgs.own/.gns/.devbox/.mac-call-mt", async () => {
     for (const desktop of ["", "windows"]) {
       const activeCall = makeActiveVideoCall("4001");
       const env = createMainAppHarness({ desktop, withIpc: false, getActive: () => activeCall });
@@ -1576,13 +1579,15 @@ describe("macOS call controls (app.js + call-video.*)", () => {
       env.hook.renderCallCard();
 
       const card = env.getEl("callcard");
-      assert.equal(env.findOne(card, ".zcall-bar"), null, `desktop=${desktop || "browser"} must not render .zcall-bar`);
-      const tgs = env.findAll(card, ".tgs");
-      assert.ok(tgs.length >= 2, "expected classic .tgs rows");
-      assert.match(card.textContent, /Mic máy này/);
-      assert.match(card.textContent, /Mic nhà/);
-      assert.ok(env.findOne(card, ".gns"), "expected classic .gns gain row");
-      assert.ok(env.findOne(card, ".devbox"), "expected classic .devbox");
+      const bar = env.findOne(card, ".zcall-bar.zcall-web-bar");
+      assert.ok(bar, `desktop=${desktop || "browser"} must render .zcall-bar.zcall-web-bar`);
+      assert.equal(env.findOne(card, ".mac-call-mt"), null, `desktop=${desktop || "browser"} must not render macOS-only bar`);
+      assert.equal(env.findOne(card, ".tgs.own"), null, "removed .tgs.own grid must not render");
+      assert.equal(env.findOne(card, ".gns"), null, "removed .gns +/- boxes must not render");
+      assert.equal(env.findOne(card, ".devbox"), null, "removed .devbox must not render");
+      for (const sel of ['[data-ctrl="mic"]', '[data-ctrl="cam"]', '[data-ctrl="spk"]', '[data-pick="mic"]', '[data-pick="cam"]', '[data-pick="spk"]', '[data-ctrl="hang"]']) {
+        assert.ok(env.findOne(bar, sel), `expected ${sel} in .zcall-web-bar`);
+      }
     }
   });
 

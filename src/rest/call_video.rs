@@ -1,15 +1,19 @@
 use std::{sync::Arc, time::Duration};
-use axum::{extract::{Request, State}, http::{header, StatusCode}, response::{IntoResponse, Response}};
+use axum::{extract::{FromRequestParts as _, Request, State, ws::{Message, WebSocket, WebSocketUpgrade}}, http::{HeaderMap, StatusCode, Uri, header}, response::{IntoResponse, Response}};
 use super::{App, error};
 
-fn query_param(request: &Request, key: &str) -> Option<String> {
+fn query_param_uri(uri: &Uri, key: &str) -> Option<String> {
     let mut query = reqwest::Url::parse("http://loopback.invalid/").unwrap();
-    query.set_query(request.uri().query());
+    query.set_query(uri.query());
     query.query_pairs().find(|(name, _)| name == key).map(|(_, value)| value.into_owned())
 }
 
-fn parse_optional_call_id(app: &App, caller: &str, path: &str, request: &Request) -> Result<Option<u32>, Response> {
-    match query_param(request, "call_id").filter(|s| !s.is_empty()) {
+fn query_param(request: &Request, key: &str) -> Option<String> {
+    query_param_uri(request.uri(), key)
+}
+
+fn parse_optional_call_id_uri(app: &App, caller: &str, path: &str, uri: &Uri) -> Result<Option<u32>, Response> {
+    match query_param_uri(uri, "call_id").filter(|s| !s.is_empty()) {
         Some(id) => match id.parse::<u32>().ok().filter(|id| *id > 0) {
             Some(id) => Ok(Some(id)),
             None => {
@@ -21,6 +25,10 @@ fn parse_optional_call_id(app: &App, caller: &str, path: &str, request: &Request
     }
 }
 
+fn parse_optional_call_id(app: &App, caller: &str, path: &str, request: &Request) -> Result<Option<u32>, Response> {
+    parse_optional_call_id_uri(app, caller, path, request.uri())
+}
+
 fn subscribe_for_runtime<R>(
     runtime: &super::AccountRuntime,
     id: Option<u32>,
@@ -28,12 +36,12 @@ fn subscribe_for_runtime<R>(
     path: &str,
     subscribe: impl FnOnce(&crate::calls::service::CallService, Option<u32>) -> Result<R, crate::calls::service::VideoViewError>,
 ) -> Result<R, Response> {
-    let Some(receive) = runtime.receive() else {
+    let Some(calls) = runtime.call_service() else {
         super::call_api::trace_rest_call(&runtime.trace, None, caller, path, StatusCode::NOT_FOUND, Some("no_live_call"), "");
         return Err(error(StatusCode::NOT_FOUND, "no_live_call"));
     };
-    let existing = super::call_api::existing_call_id(&receive, id);
-    match subscribe(&receive.calls, id) {
+    let existing = super::call_api::existing_call_id_calls(&calls, id);
+    match subscribe(&calls, id) {
         Ok(rx) => {
             super::call_api::trace_rest_call(&runtime.trace, existing, caller, path, StatusCode::OK, None, "");
             Ok(rx)
@@ -128,15 +136,15 @@ async fn snapshot_with(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let Some(receive) = app.zalo.receive() else {
+    let Some(calls) = app.zalo.call_service() else {
         super::call_api::trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::NOT_FOUND, Some("no_live_call"), "");
         return error(StatusCode::NOT_FOUND, "no_live_call");
     };
-    match read(&receive.calls, id) {
+    match read(&calls, id) {
         Some(Some(jpeg)) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpeg).into_response(),
         Some(None) => (StatusCode::NO_CONTENT, [(header::CACHE_CONTROL, "no-store")]).into_response(),
         None => {
-            let existing = super::call_api::existing_call_id(&receive, id);
+            let existing = super::call_api::existing_call_id_calls(&calls, id);
             super::call_api::trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::NOT_FOUND, Some("no_live_call"), "");
             error(StatusCode::NOT_FOUND, "no_live_call")
         }
@@ -151,21 +159,27 @@ pub(super) async fn self_snapshot(State(app): State<Arc<App>>, request: Request)
     snapshot_with(app, request, |calls, id| calls.self_video_snapshot(id)).await
 }
 
-pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Response {
-    let caller = super::call_api::caller_kind(&app, request.headers());
-    let path = request.uri().path().to_owned();
-    let token = query_param(&request, "token").unwrap_or_default();
-    let rx = if !token.is_empty() {
+fn subscribe_video_request<R>(
+    app: &App,
+    headers: &HeaderMap,
+    uri: &Uri,
+    by_token: impl Fn(&crate::calls::service::CallService, &str) -> Option<R>,
+    by_call: impl FnOnce(&crate::calls::service::CallService, Option<u32>) -> Result<R, crate::calls::service::VideoViewError>,
+) -> Result<(R, bool), Response> {
+    let caller = super::call_api::caller_kind(app, headers);
+    let path = uri.path().to_owned();
+    let token = query_param_uri(uri, "token").unwrap_or_default();
+    if !token.is_empty() {
         // Đường xem hình xác thực bằng token riêng của cuộc gọi (như audio out/tap): tìm token ở MỌI tài khoản,
         // hoặc đúng tài khoản nếu có ?account=.
         let runtimes = {
             let accounts = app.accounts.lock().unwrap();
-            if let Some(uid) = super::account_registry::query_account(request.uri()) {
+            if let Some(uid) = super::account_registry::query_account(uri) {
                 match accounts.select(&uid) {
                     Ok(runtime) => vec![runtime],
                     Err(_) => {
                         super::call_api::trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::NOT_FOUND, Some("token_khong_hop_le"), "");
-                        return error(StatusCode::NOT_FOUND, "token_khong_hop_le");
+                        return Err(error(StatusCode::NOT_FOUND, "token_khong_hop_le"));
                     }
                 }
             } else {
@@ -173,47 +187,155 @@ pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Respo
             }
         };
         let Some((trace, rx)) = runtimes.iter().find_map(|runtime| {
-            runtime.receive().and_then(|receive| receive.calls.subscribe_video(&token).map(|rx| (runtime.trace.clone(), rx)))
+            runtime.call_service().and_then(|calls| by_token(&calls, &token).map(|rx| (runtime.trace.clone(), rx)))
         }) else {
             super::call_api::trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::NOT_FOUND, Some("token_khong_hop_le"), "");
-            return error(StatusCode::NOT_FOUND, "token_khong_hop_le");
+            return Err(error(StatusCode::NOT_FOUND, "token_khong_hop_le"));
         };
         super::call_api::trace_rest_call(&trace, None, caller, &path, StatusCode::OK, None, "");
-        rx
+        Ok((rx, true))
     } else {
-        if !super::authenticated(&app, request.headers()) {
+        if !super::authenticated(app, headers) {
             super::call_api::trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::UNAUTHORIZED, Some("chua_dang_nhap_app"), "");
-            return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+            return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"));
         }
-        let id = match parse_optional_call_id(&app, caller, &path, &request) {
-            Ok(id) => id,
-            Err(resp) => return resp,
-        };
+        let id = parse_optional_call_id_uri(app, caller, &path, uri)?;
         let runtime = {
             let accounts = app.accounts.lock().unwrap();
-            if let Some(uid) = super::account_registry::query_account(request.uri()) {
+            if let Some(uid) = super::account_registry::query_account(uri) {
                 match accounts.select(&uid) {
                     Ok(runtime) => runtime,
                     Err(resp) => {
                         super::call_api::trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::NOT_FOUND, Some("khong_ro_tai_khoan"), "");
-                        return resp;
+                        return Err(resp);
                     }
                 }
             } else {
                 accounts.default().clone()
             }
         };
-        match subscribe_for_runtime(&runtime, id, caller, &path, |calls, cid| calls.subscribe_video_for_call(cid)) {
-            Ok(rx) => rx,
-            Err(resp) => return resp,
-        }
+        let rx = subscribe_for_runtime(&runtime, id, caller, &path, by_call)?;
+        Ok((rx, false))
+    }
+}
+
+pub(super) async fn view(State(app): State<Arc<App>>, request: Request) -> Response {
+    let (rx, has_token) = match subscribe_video_request(
+        &app,
+        request.headers(),
+        request.uri(),
+        |calls, token| calls.subscribe_video(token),
+        |calls, cid| calls.subscribe_video_for_call(cid),
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
     };
-    if token.is_empty() {
+    if !has_token {
         mjpeg_response(rx)
     } else {
         // Trả slot của luồng dùng token khi nguồn không còn phát ảnh.
         mjpeg_response_with(rx, false, Some(crate::calls::video::FRESH))
     }
+}
+
+/// Đóng gói khung video thô (Annex-B) thành gói nhị phân WebSocket 10-byte header khớp `static/zalo/video-ws.js`.
+pub(crate) fn encode_ws_video_frame(frame: &crate::calls::video::RawVideoFrame, seq: u32) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(10usize.saturating_add(frame.annexb.len()));
+    packet.push(0x52u8);
+    packet.push(u8::from(frame.key) | ((frame.codec & 0x07u8) << 1));
+    packet.extend_from_slice(&frame.timestamp_90k.to_be_bytes());
+    packet.extend_from_slice(&seq.to_be_bytes());
+    packet.extend_from_slice(&frame.annexb);
+    packet
+}
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn ws_send_with_timeout(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn stream_ws_video(mut socket: WebSocket, mut viewer: crate::calls::media::RawVideoViewer) {
+    let mut seq: u32 = 0u32;
+    let mut need_key = true;
+    if viewer.is_closed() {
+        let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Close(None))).await;
+        return;
+    }
+    for frame in viewer.take_initial() {
+        if viewer.is_closed() {
+            let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Close(None))).await;
+            return;
+        }
+        if need_key && !frame.key {
+            continue;
+        }
+        need_key = false;
+        let bytes = encode_ws_video_frame(&frame, seq);
+        seq = seq.wrapping_add(1u32);
+        if !ws_send_with_timeout(&mut socket, Message::Binary(bytes.into())).await {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            res = viewer.recv() => {
+                match res {
+                    Ok(frame) => {
+                        if need_key && !frame.key {
+                            continue;
+                        }
+                        need_key = false;
+                        let bytes = encode_ws_video_frame(&frame, seq);
+                        seq = seq.wrapping_add(1u32);
+                        if !ws_send_with_timeout(&mut socket, Message::Binary(bytes.into())).await {
+                            return;
+                        }
+                    }
+                    Err(crate::calls::media::RawViewerErr::Lagged) => {
+                        need_key = true;
+                    }
+                    Err(crate::calls::media::RawViewerErr::Closed) => {
+                        let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Close(None))).await;
+                        break;
+                    }
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        if !ws_send_with_timeout(&mut socket, Message::Pong(p)).await {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn ws(State(app): State<Arc<App>>, request: Request) -> Response {
+    let (mut parts, _body) = request.into_parts();
+    let viewer = match subscribe_video_request(
+        &app,
+        &parts.headers,
+        &parts.uri,
+        |calls, token| calls.subscribe_video_raw(token),
+        |calls, cid| calls.subscribe_video_raw_for_call(cid),
+    ) {
+        Ok((viewer, _)) => viewer,
+        Err(resp) => return resp,
+    };
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &app).await {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
+    ws.on_upgrade(|socket| stream_ws_video(socket, viewer))
 }
 
 pub(super) async fn self_view(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -556,5 +678,84 @@ mod tests {
         assert!(first.ends_with(&[0xFF, 0xD8, 0x77, 0xFF, 0xD9, b'\r', b'\n']));
 
         assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn encode_ws_video_frame_packs_10_byte_header_and_annexb() {
+        let key_frame = crate::calls::video::RawVideoFrame {
+            codec: 1,
+            key: true,
+            timestamp_90k: 0x1122_3344,
+            annexb: Arc::new(vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42]),
+        };
+        let encoded = super::encode_ws_video_frame(&key_frame, 0x5566_7788);
+        assert_eq!(encoded.len(), 16);
+        assert_eq!(encoded[0], 0x52);
+        assert_eq!(encoded[1], 0x03);
+        assert_eq!(&encoded[2..6], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&encoded[6..10], &[0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(&encoded[10..], &[0x00, 0x00, 0x00, 0x01, 0x67, 0x42]);
+
+        let delta_hevc = crate::calls::video::RawVideoFrame {
+            codec: 2,
+            key: false,
+            timestamp_90k: 90_000,
+            annexb: Arc::new(vec![0x00, 0x00, 0x01, 0x02]),
+        };
+        let encoded_hevc = super::encode_ws_video_frame(&delta_hevc, 42);
+        assert_eq!(encoded_hevc[0], 0x52);
+        assert_eq!(encoded_hevc[1], 0x04);
+        assert_eq!(&encoded_hevc[2..6], &90_000u32.to_be_bytes());
+        assert_eq!(&encoded_hevc[6..10], &42u32.to_be_bytes());
+        assert_eq!(&encoded_hevc[10..], &[0x00, 0x00, 0x01, 0x02]);
+    }
+
+    #[tokio::test]
+    async fn ws_video_route_enforces_auth_validation_pin_and_static_assets() {
+        let (_server, _root, app, _media, cookie, _view_uri) = setup_self_view_test().await;
+
+        assert_eq!(send(&app, "GET", "/api/call/video/ws", "", "").await.0, 401);
+        let (code, _, body) = send(&app, "GET", "/api/call/video/ws?token=synthetic-invalid", "", "").await;
+        assert_eq!((code, body), (404, json!({"error": "token_khong_hop_le"})));
+        assert_eq!(send(&app, "GET", "/api/call/video/ws?call_id=0", &cookie, "").await.0, 400);
+        assert_eq!(send(&app, "GET", "/api/call/video/ws?call_id=abc", &cookie, "").await.0, 400);
+        let (code, _, body) = send(&app, "GET", "/api/call/video/ws", &cookie, "").await;
+        assert_eq!((code, body), (409, json!({"error": "chua_co_hinh"})));
+
+        for asset_path in ["/ui/video-ws.js", "/ui/mic-worklet.js"] {
+            let unauth = app.clone().oneshot(HttpRequest::builder().uri(asset_path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+            let ok = app.clone().oneshot(HttpRequest::builder().uri(asset_path).header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(ok.status(), StatusCode::OK);
+            assert_eq!(ok.headers()[header::CONTENT_TYPE], "text/javascript");
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_server = tokio::spawn({
+            let app = app.clone();
+            async move {
+                axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+            }
+        });
+        match tokio_tungstenite::connect_async(format!("ws://{addr}/api/call/video/ws")).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => assert_eq!(resp.status().as_u16(), 401),
+            other => panic!("expected 401 HTTP rejection on unauthenticated ws, got {other:?}"),
+        }
+        match tokio_tungstenite::connect_async(format!("ws://{addr}/api/call/video/ws?token=synthetic-invalid")).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => assert_eq!(resp.status().as_u16(), 404),
+            other => panic!("expected 404 HTTP rejection on invalid token ws, got {other:?}"),
+        }
+        ws_server.abort();
+
+        let pin_root = Fixture::new();
+        let pin_app = super::super::router(pin_root.config(&[("ZALO_PC_APP_PIN", "fake-pin")]).unwrap());
+        let pin_cookie = login_ok(&pin_app).await;
+        let (code, _, body) = send(&pin_app, "GET", "/api/call/video/ws", &pin_cookie, "").await;
+        assert_eq!((code, body), (423, json!({"error": "privacy_locked"})));
+        let (code, _, body) = send(&pin_app, "GET", "/api/call/video/ws?token=&token=1&call_id=7", &pin_cookie, "").await;
+        assert_eq!((code, body), (423, json!({"error": "privacy_locked"})));
+        let (code, _, body) = send(&pin_app, "GET", "/api/call/video/ws?token=synthetic-invalid", "", "").await;
+        assert_eq!((code, body), (404, json!({"error": "token_khong_hop_le"})));
     }
 }

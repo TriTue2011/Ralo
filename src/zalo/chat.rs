@@ -6,8 +6,6 @@ use super::{crypto,http::{ZaloEndpoints,ZaloHttp},session::Session};
 pub const CHAT:&str="https://chat-wpa.zalo.me";
 pub const GROUP:&str="https://group-wpa.zalo.me";
 pub const FILES:&str="https://files-wpa.zalo.me";
-pub const WEB_CALL_UNSUPPORTED_ERROR: &str = "goi_dien_can_dang_nhap_pc";
-pub const WEB_CALL_UNSUPPORTED_HINT: &str = "Gọi điện cần đăng nhập kiểu PC";
 static LAST_ID:AtomicU64=AtomicU64::new(0);
 
 pub fn new_client_id()->u64 { next_id(&LAST_ID,(crate::auth::now()*1000.0) as u64) }
@@ -32,6 +30,7 @@ pub struct Chat {
     pub(super) identity:(i64,i64),pub(super) valid:Arc<AtomicBool>,
     pub(super) files:Arc<super::file_async::FileAsync>,
     pub file_timeout:Duration,
+    call_observation: std::sync::Mutex<(Option<Arc<crate::calls::trace::CallTrace>>, Option<(std::time::Instant, f64, u32)>)>,
     ttl_cache:tokio::sync::Mutex<(Option<std::time::Instant>,std::collections::HashMap<String,u64>)>,
 }
 #[derive(Debug)]
@@ -44,7 +43,7 @@ pub struct TextPart {pub sent:Sent,pub text:String,pub mentions:Vec<Value>,pub s
 
 impl Chat {
     pub fn new(http:Arc<ZaloHttp>,endpoints:ZaloEndpoints,session:Session,identity:(i64,i64),valid:Arc<AtomicBool>,files:Arc<super::file_async::FileAsync>)->Self {
-        Self {http,endpoints,session,identity,valid,files,file_timeout:Duration::from_secs(120),ttl_cache:tokio::sync::Mutex::new((None,std::collections::HashMap::new()))}
+        Self {http,endpoints,session,identity,valid,files,file_timeout:Duration::from_secs(120),call_observation:std::sync::Mutex::new((None,None)),ttl_cache:tokio::sync::Mutex::new((None,std::collections::HashMap::new()))}
     }
     pub fn own(&self)->String {self.session.uid_text()}
     pub fn device(&self)->&str {&self.session.device_id}
@@ -107,14 +106,38 @@ impl Chat {
     pub async fn keep_alive(&self)->Result<Value,Error> {
         self.request(false,CHAT,"/keepalive",json!({"imei":self.session.device_id})).await
     }
-    pub async fn voicecall(&self,path:&str,body:Value)->Result<Value,Error> {
-        if self.is_web_session() {
-            return Err(Error::Protocol(WEB_CALL_UNSUPPORTED_ERROR));
+    pub(crate) fn set_call_trace(&self, trace: Arc<crate::calls::trace::CallTrace>) {
+        self.call_observation.lock().unwrap().0 = Some(trace);
+    }
+    /// Correlation only: a kick within 60 seconds is not proof of causation.
+    pub(crate) fn trace_web_call_kick(&self) {
+        let observation = self.call_observation.lock().unwrap();
+        if let (Some(trace), Some((instant, sent_at, call_id))) = (&observation.0, observation.1) {
+            if instant.elapsed() <= Duration::from_secs(60) {
+                let detail = format!("web_call_kick_suspect=true sent_at={sent_at:.3} kick_at={:.3} elapsed_ms={} ws_code=3003", crate::auth::now(), instant.elapsed().as_millis());
+                trace.note_general("web_call_kick", &format!("call_id={call_id} {detail}"));
+            }
         }
+    }
+    pub async fn voicecall(&self,path:&str,body:Value)->Result<Value,Error> {
         let kind=std::env::var("ZALO_PC_CALL_CLIENT").unwrap_or_else(|_|"pc".into());
         let version_override=std::env::var("ZALO_PC_CALL_VERSION").ok();
         let (ty,version,ua)=resolve_voicecall_identity(&kind,version_override.as_deref(),self.identity,self.session.saved_user_agent());
-        self.request_as_with_options(false,"https://voicecall-wpa.zalo.me",&format!("/api/voicecall/{path}"),body,(ty,version),Some(&ua),false).await
+        let call_id = body.get("callId").or_else(|| body.get("call_id")).and_then(Value::as_u64).unwrap_or(0) as u32;
+        let sent_at = crate::auth::now();
+        if self.is_web_session() {
+            self.call_observation.lock().unwrap().1 = Some((std::time::Instant::now(), sent_at, call_id));
+        }
+        let result = self.request_as_with_options(false,"https://voicecall-wpa.zalo.me",&format!("/api/voicecall/{path}"),body,(ty,version),Some(&ua),false).await;
+        if self.is_web_session() {
+            if let Some(trace) = &self.call_observation.lock().unwrap().0 {
+                let identity = if ty == 24 { "pc" } else if ty == 30 { "web" } else { "mobile" };
+                let detail = format!("web_call_identity={identity} client_type={ty} client_version={version} sent_at={sent_at:.3} ok={} reason={} upstream_code={}", result.is_ok(), if result.is_ok() { "ok" } else { "loi_tin_hieu_zalo" }, result.as_ref().ok().and_then(|v| v.get("error_code")).and_then(Value::as_i64).unwrap_or(0));
+                if call_id == 0 { trace.note_general("web_voicecall", &detail); }
+                else { trace.note(call_id, "web_voicecall", &detail); }
+            }
+        }
+        result
     }
     /// Gửi tin chữ, chia theo ngân sách 3.000 byte/tin của Zalo PC (P1-10): tin dài được gửi
     /// thành nhiều đoạn liên tiếp, mỗi đoạn ≤ 3000 byte, mention/style tính lại theo đoạn.
@@ -192,6 +215,7 @@ impl Chat {
         };
         self.request(true,host,path,body).await
     }
+    pub async fn invalidate_ttl(&self){let mut cache=self.ttl_cache.lock().await;cache.0=None;cache.1.clear();}
     pub async fn conversation_ttl(&self,id:&str)->u64 {
         let mut cache=self.ttl_cache.lock().await;
         if cache.0.is_none_or(|until|std::time::Instant::now()>=until){
@@ -493,7 +517,7 @@ pub fn styles_for_range(styles: &[Value], start: usize, end: usize) -> Vec<Value
         .collect()
 }
 
-pub fn integer(value:&Value)->Option<u64> {value.as_u64().or_else(||value.as_str()?.parse().ok())}
+pub fn integer(value:&Value)->Option<u64> {value.as_u64().or_else(||value.as_str()?.trim().parse().ok())}
 
 #[cfg(test)]
 mod tests {
@@ -607,7 +631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_session_blocks_voicecall_without_sending_pc_request() {
+    async fn web_session_sends_voicecall_with_pc_identity() {
         use std::sync::atomic::AtomicUsize;
         use axum::{Router, routing::any};
         use crate::test_support::FakeZalo;
@@ -644,9 +668,8 @@ mod tests {
             Arc::new(crate::zalo::file_async::FileAsync::default()),
         );
         assert!(chat.is_web_session());
-        let err = chat.voicecall("requestcall", json!({})).await.unwrap_err();
-        assert!(matches!(err, Error::Protocol(msg) if msg == WEB_CALL_UNSUPPORTED_ERROR), "{err}");
-        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        chat.voicecall("requestcall", json!({})).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         let pc_session: Session = serde_json::from_value(json!({
             "zpw_sek": "fake-cookie",

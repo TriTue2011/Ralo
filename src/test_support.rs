@@ -17,6 +17,7 @@ impl Fixture {
                 "ZALO_PC_APP_PASSWORD" => Some("mat-khau-gia-de-thu".into()),
                 "ZALO_PC_DATA_DIR" => Some(self.0.to_str().unwrap().into()),
                 "ZALO_PC_CONTACTS_WARM_DELAY_MS" => Some("60000".into()),
+                "ZALO_PC_MOBILE_AUTO_RECONCILE" => Some("0".into()),
                 _ => None,
             }
         })

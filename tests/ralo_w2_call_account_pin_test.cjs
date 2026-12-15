@@ -287,7 +287,7 @@ function makeCallSandbox(opts = {}) {
     if (u.startsWith("/api/calls")) {
       return { ok: true, status: 200, json: async () => ({ active: null, calls: [] }) };
     }
-    return { ok: true, status: 200, json: async () => ({ ok: true, mic: { alive: true }, speaker: { alive: true }, video: { alive: false }, gain: { mic: 110, speaker: 100 } }) };
+    return { ok: true, status: 200, json: async () => ({ ok: true, mic: { alive: true }, speaker: { alive: true }, video: { alive: false }, standby_camera: true, gain: { mic: 110, speaker: 100 } }) };
   });
 
   const sandbox = {

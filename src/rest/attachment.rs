@@ -34,7 +34,10 @@ fn parameters(raw:&str)->Result<Vec<String>,&'static str>{
 fn parameter(parts:&[String],name:&str)->Option<String>{parts.iter().skip(1).filter_map(|p|p.split_once('=')).find(|(k,_)|k.trim().eq_ignore_ascii_case(name)).map(|(_,v)|v.trim().to_owned())}
 
 pub async fn read(request:Request)->Result<Attachment,Response>{
-    if request.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>MAX_BODY as u64){return Err(bad("file qua lon (>100MB)"));}
+    read_limited(request, MAX_BODY).await
+}
+pub async fn read_limited(request:Request, limit:usize)->Result<Attachment,Response>{
+    if request.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>limit as u64){return Err(bad("file qua lon (>100MB)"));}
     let declared=request.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok());
     let ctype=request.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
     // Giữ permit suốt lúc đọc thân + phân tích, thả khi `raw` đã giải phóng. Chờ lượt cũng nằm trong hạn 60 s.
@@ -42,7 +45,7 @@ pub async fn read(request:Request)->Result<Attachment,Response>{
         Some(tokio::time::timeout(std::time::Duration::from_secs(60),BIG_UPLOADS.acquire()).await
             .map_err(|_|bad("het_thoi_gian_doc_file"))?.map_err(|_|bad("het_thoi_gian_doc_file"))?)
     };
-    let raw=tokio::time::timeout(std::time::Duration::from_secs(60),to_bytes(request.into_body(),MAX_BODY)).await
+    let raw=tokio::time::timeout(std::time::Duration::from_secs(60),to_bytes(request.into_body(),limit)).await
         .map_err(|_|bad("het_thoi_gian_doc_file"))?.map_err(|_|bad("file qua lon (>100MB)"))?;
     let parsed=parse(&raw,&ctype).map_err(bad);
     drop(raw);

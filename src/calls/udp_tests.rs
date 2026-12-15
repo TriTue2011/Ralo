@@ -5,7 +5,7 @@ fn config()->UdpConfig {UdpConfig {incoming_init_backups:0,allow_loopback:true,p
 fn fake()->UdpSocket {let s=UdpSocket::bind("127.0.0.1:0").unwrap();s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();s}
 fn info(a:&UdpSocket,b:Option<&UdpSocket>)->RelayInfo {RelayInfo {rtp_address:a.local_addr().unwrap().to_string(),rtcp_address:a.local_addr().unwrap().to_string(),
     session_id:URL_SAFE_NO_PAD.encode([42;115]),token:URL_SAFE_NO_PAD.encode([42;115]),local_session:Some(0x11111111),peer_session:Some(0x22222222),codec:"opus".into(),
-    srtp_key:Some(URL_SAFE_NO_PAD.encode([42;115]).as_bytes()[..30].to_vec()),srtp_key_candidates:Vec::new(),srtp_auto_plain:false,
+    srtp_key:Some(URL_SAFE_NO_PAD.encode([42;115]).as_bytes()[..30].to_vec()),srtp_key_candidates:Vec::new(),srtp_auto_plain:false,srtp_fallback_plain:false,is_mobile:false,
     backup_relays:b.map(|b|vec![RelayEndpoint {rtp_address:b.local_addr().unwrap().to_string(),rtcp_address:b.local_addr().unwrap().to_string()}]).unwrap_or_default()}}
 fn next(s:&UdpSocket,predicate:impl Fn(&[u8])->bool)->(Vec<u8>,SocketAddr) {
     let start=Instant::now();let mut buf=[0;4096];loop {match s.recv_from(&mut buf){Ok((n,a)) if predicate(&buf[..n])=>return (buf[..n].to_vec(),a),Ok(_)=>(),Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>(),Err(e)=>panic!("fake relay timeout: {e}")};assert!(start.elapsed()<Duration::from_secs(2));}   // EINTR (tín hiệu làm ngắt recv trên máy nặng) KHÔNG phải hết giờ: thử lại; hết giờ thật vẫn panic + trần 2 s giữ nguyên
@@ -397,7 +397,7 @@ fn synthetic_video_srtp_separate_from_audio_reorder_pli_and_jpeg() {
     relay.send_to(&video_packet(seq,27000,&[0x7c,0x81,1],false,0x22222222,&mut crypto),client).unwrap();
     relay.send_to(&video_packet(seq+2,27000,&[0x7c,0x41,3],true,0x22222222,&mut crypto),client).unwrap();
     wait_until(||media.snapshot(29).unwrap().peer_video.as_ref().unwrap()["dropped"].as_u64().unwrap()>dropped);
-    let (recovery,_)=next(&relay,is_pli);assert_eq!(recovery,pli);assert!(first_pli.elapsed()>=Duration::from_millis(1450));
+    let (recovery,_)=next(&relay,is_pli);assert_eq!(recovery,pli);assert!(first_pli.elapsed()>=Duration::from_millis(450));   // Đã hạ cooldown PLI từ 1500 ms xuống 500 ms theo libzrtc.so (0x6e1c18).
     wait_until(||media.snapshot(29).unwrap().counters["video_pli_tx"]==2);
     let token=state.video_token.unwrap();assert_eq!(token.len(),32);assert_ne!(token,state.audio_token.unwrap());let _viewer=media.subscribe_video(&token).unwrap();
     let mut observed=Vec::new();while let Ok(event)=events.try_recv(){observed.push(event);}assert!(observed.contains(&MediaEvent::PeerVideo {enabled:true}));
@@ -2147,7 +2147,10 @@ async fn lone_pli_after_idr_reaches_udp_within_one_second_without_reopening_slow
     assert!(requested.elapsed() <= Duration::from_secs(1));
     assert_eq!(opens.load(Ordering::Relaxed), 1, "PLI must not reopen capture");
     let counters = media.snapshot(call).unwrap().counters;
-    assert_eq!(counters["video_pli_restarts"], 1);
+    assert_eq!(counters["video_encoder_restarts"], 0);
+    assert_eq!(counters["video_pli_restarts"], 0);
+    assert_eq!(counters["video_restarts"], 0);
+    assert!(counters["pli_to_idr_ms"].is_number(), "missing pli_to_idr_ms: {counters}");
     assert_eq!((counters["video_w"].as_u64(), counters["video_h"].as_u64()), (Some(640), Some(360)));
 
     // A lone request during the encoder's cooldown must remain pending too.
@@ -2157,7 +2160,11 @@ async fn lone_pli_after_idr_reaches_udp_within_one_second_without_reopening_slow
     keyframe(&relay, &mut crypto, &mut video_rx, requested + Duration::from_secs(1)).await;
     assert!(requested.elapsed() <= Duration::from_secs(1));
     assert_eq!(opens.load(Ordering::Relaxed), 1);
-    assert_eq!(media.snapshot(call).unwrap().counters["video_pli_restarts"], 2);
+    let counters2 = media.snapshot(call).unwrap().counters;
+    assert_eq!(counters2["video_encoder_restarts"], 0);
+    assert_eq!(counters2["video_pli_restarts"], 0);
+    assert_eq!(counters2["video_restarts"], 0);
+    assert!(counters2["pli_to_idr_ms"].is_number(), "missing pli_to_idr_ms: {counters2}");
     media.stop(call).unwrap();
 }
 
@@ -2413,4 +2420,1201 @@ fn video_receive_recovers_multipacket_annexb_idr_after_packet_loss() {
     assert!(media.video_snapshot(call_id).flatten().is_some());
 
     media.stop(call_id).unwrap();
+}
+
+fn video_packet_pt(seq: u16, ts: u32, pt: u8, payload: &[u8], marker: bool, ssrc: u32, crypto: &mut Option<Srtp>) -> Vec<u8> {
+    let mut rtp = wire::rtp(seq, ts, ssrc, payload, true, 0);
+    rtp[1] = (pt & 127) | if marker { 128 } else { 0 };
+    let mut packet = vec![14];
+    packet.extend(if let Some(crypto) = crypto {
+        crypto.protect(&rtp).unwrap()
+    } else {
+        rtp
+    });
+    packet
+}
+
+#[test]
+fn video_hevc_pt_122_123_and_h264_pt_100_over_srtp_assemble_with_zero_bad() {
+    // 1. HEVC trên PT 123 (AP + FU IDR) và PT 122 (delta) + bỏ qua ULPFEC 119 / EMPTY 101 với video_bad = 0.
+    let relay = fake();
+    let info_hevc = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, _events) = mpsc::unbounded_channel();
+    media.start(313, &info_hevc, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(313).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    phone(&relay, client, &info_hevc, false);
+    wait_until(|| media.snapshot(313).unwrap().counters["rtp_rx"] == 1);
+
+    let mut crypto = info_hevc.srtp_key.as_deref().and_then(Srtp::new);
+    // HEVC AP (PT=123, type=48): VPS(32) + SPS(33) + PPS(34)
+    let ap = [
+        0x60u8, 0x01,
+        0, 3, 0x40, 0x01, 0x0c,
+        0, 3, 0x42, 0x01, 0x01,
+        0, 3, 0x44, 0x01, 0xc0,
+    ];
+    relay.send_to(&video_packet_pt(1, 9000, 123, &ap, false, 0x22222222, &mut crypto), client).unwrap();
+    // HEVC FU (PT=123, type=49): IDR_W_RADL (type=19) chia 2 mảnh
+    relay.send_to(&video_packet_pt(2, 9000, 123, &[0x62, 0x01, 0x80 | 19, 0xaa, 0xbb], false, 0x22222222, &mut crypto), client).unwrap();
+    relay.send_to(&video_packet_pt(3, 9000, 123, &[0x62, 0x01, 0x40 | 19, 0xcc, 0xdd], true, 0x22222222, &mut crypto), client).unwrap();
+    wait_until(|| {
+        let st = media.snapshot(313).unwrap();
+        st.counters["video_rx"] == 3 && st.peer_video.as_ref().is_some_and(|pv| pv["frames"] == 1 && pv["key"] == 1)
+    });
+
+    // HEVC delta single NAL trên PT 122 (TRAIL_R type=1)
+    relay.send_to(&video_packet_pt(4, 12000, 122, &[0x02, 0x01, 0x55], true, 0x22222222, &mut crypto), client).unwrap();
+    wait_until(|| media.snapshot(313).unwrap().peer_video.as_ref().is_some_and(|pv| pv["frames"] == 2));
+
+    // ULPFEC (PT=119) và VIDEO_EMPTY (PT=101) xen giữa không gây video_bad, không kẹt HOLD và không sinh NACK giả
+    relay.send_to(&video_packet_pt(5, 12000, 119, &[0x00, 0x01, 0x02], false, 0x22222222, &mut crypto), client).unwrap();
+    relay.send_to(&video_packet_pt(6, 12000, 101, &[0x00], false, 0x22222222, &mut crypto), client).unwrap();
+    relay.send_to(&video_packet_pt(7, 15000, 122, &[0x02, 0x01, 0x66], true, 0x22222222, &mut crypto), client).unwrap();
+    wait_until(|| media.snapshot(313).unwrap().peer_video.as_ref().is_some_and(|pv| pv["frames"] == 3));
+    let c313 = media.snapshot(313).unwrap().counters;
+    assert_eq!(c313["video_nack_tx"], 0);
+    assert_eq!(c313["video_bad"], 0);
+    assert_eq!(c313["video_bad_pt"], 0);
+    assert_eq!(c313["video_bad_nal"], 0);
+    media.stop(313).unwrap();
+
+    // 2. H.264 trên PT 100 qua SRTP
+    let relay2 = fake();
+    let info_h264 = info(&relay2, None);
+    let media2 = UdpMedia::new(config());
+    let (tx2, _events2) = mpsc::unbounded_channel();
+    media2.start(314, &info_h264, CallRole::Callee, options(false, false), tx2).unwrap();
+    media2.send_init(314).unwrap();
+    let (init2, client2) = next(&relay2, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay2, &init2, client2, [8; 4]);
+    next(&relay2, |p| p.len() == 45);
+    phone(&relay2, client2, &info_h264, false);
+    wait_until(|| media2.snapshot(314).unwrap().counters["rtp_rx"] == 1);
+
+    let mut crypto2 = info_h264.srtp_key.as_deref().and_then(Srtp::new);
+    relay2.send_to(&video_packet_pt(1, 9000, 100, &[0x78, 0, 2, 0x67, 1, 0, 2, 0x68, 2], false, 0x22222222, &mut crypto2), client2).unwrap();
+    relay2.send_to(&video_packet_pt(2, 9000, 100, &[0x65, 0x88], true, 0x22222222, &mut crypto2), client2).unwrap();
+    wait_until(|| media2.snapshot(314).unwrap().peer_video.as_ref().is_some_and(|pv| pv["frames"] == 1));
+    assert_eq!(media2.snapshot(314).unwrap().counters["video_bad"], 0);
+    media2.stop(314).unwrap();
+}
+
+#[test]
+fn video_srtp_auto_plain_and_key_probe_recover_video_stream() {
+    // 1. Nhánh video kích hoạt SrtpKeyProbe khi 3 gói video đầu dùng khoá ứng viên
+    let relay = fake();
+    let (media, _info, key, mut events, client) = srtp_key_probe_call(&relay, CallRole::Caller);
+    let mut candidate = Some(Srtp::new(&key).unwrap());
+    for seq in 1..=3u16 {
+        let pkt = video_packet_pt(seq, u32::from(seq) * 3000, 123, &[0x40, 0x01, 0x0c], true, 0x22222222, &mut candidate);
+        relay.send_to(&pkt, client).unwrap();
+        wait_until(|| media.snapshot(4130).unwrap().counters["video_bad"] == u64::from(seq.min(2)));
+    }
+    let probe = next_srtp_probe_event(&mut events);
+    assert_eq!(probe, Some(MediaEvent::SrtpKeyProbe {
+        tried: vec!["alloc", "session_relay"],
+        ok: "session_relay",
+        packets: 3,
+    }));
+    relay.send_to(&video_packet_pt(4, 12000, 123, &[0x42, 0x01, 0x01], true, 0x22222222, &mut candidate), client).unwrap();
+    wait_until(|| media.snapshot(4130).unwrap().counters["video_rx"] == 2);
+    media.stop(4130).unwrap();
+
+    // 2. Nhánh video kích hoạt SrtpAutoProbe hạ về plain sau 10 gói video plain hợp lệ
+    let relay2 = fake();
+    let mut info2 = info(&relay2, None);
+    info2.srtp_auto_plain = true;
+    info2.codec = r#"[{"name":"opus/16000/1","payload":112,"frmPtime":20}]"#.into();
+    let media2 = UdpMedia::new(config());
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    media2.start(4131, &info2, CallRole::Callee, options(false, false), tx2).unwrap();
+    media2.send_init(4131).unwrap();
+    let (init2, client2) = next(&relay2, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay2, &init2, client2, [7; 4]);
+    next(&relay2, |p| p.len() == 45);
+
+    let mut no_crypto = None;
+    let plain_idr = [0x65u8, 0x88, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a];
+    for seq in 1..=10u16 {
+        let pkt = video_packet_pt(seq, u32::from(seq) * 3000, 98, &plain_idr, true, 0x22222222, &mut no_crypto);
+        assert_eq!(
+            Srtp::new(info2.srtp_key.as_ref().unwrap()).unwrap().diagnose_fail(&pkt[1..]),
+            SrtpFailKind::AuthTag
+        );
+        relay2.send_to(&pkt, client2).unwrap();
+        if seq < 10 {
+            wait_until(|| media2.snapshot(4131).unwrap().counters["video_bad_srtp"] == u64::from(seq));
+            assert_eq!(media2.snapshot(4131).unwrap().counters["video_rx"], 0);
+            assert!(media2.snapshot(4131).unwrap().srtp_wired);
+        }
+    }
+    wait_until(|| media2.snapshot(4131).unwrap().counters["video_rx"] == 1);
+    assert!(!media2.snapshot(4131).unwrap().srtp_wired);
+    let mut committed = false;
+    let at = Instant::now();
+    while at.elapsed() < Duration::from_secs(1) {
+        if let Ok(MediaEvent::SrtpAuto { result: "plain", packets: 10 }) = rx2.try_recv() {
+            committed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(committed, "video plain stream must commit SrtpAuto");
+    media2.stop(4131).unwrap();
+}
+
+#[test]
+fn video_nack_tx_recovers_lost_packet_and_pli_cooldown_is_500ms() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, _events) = mpsc::unbounded_channel();
+    media.start(315, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(315).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    phone(&relay, client, &info, false);
+    wait_until(|| media.snapshot(315).unwrap().counters["rtp_rx"] == 1);
+
+    let mut crypto = info.srtp_key.as_deref().and_then(Srtp::new);
+    // Gửi seq=1 (STAP-A SPS+PPS), đợi PLI #1 trước rồi mới gây mất gói seq=2 để tách rạch ròi PLI và NACK.
+    relay.send_to(&video_packet(1, 9000, &[0x78, 0, 2, 0x67, 1, 0, 2, 0x68, 2], false, 0x22222222, &mut crypto), client).unwrap();
+    let is_pli = |p: &[u8]| p[0] == 15 && p.windows(2).any(|w| w == [0x81, 206]);
+    let (pli1, _) = next(&relay, is_pli);
+    assert_eq!(pli1, wire::video_pli(0x11111111, 0x22222222, [7; 4]));
+    let t_pli1 = Instant::now();
+
+    // Bỏ qua seq=2 (FU-A start), gửi seq=3 (FU-A end) -> phải sinh NACK cho seq=2.
+    let pkt2 = video_packet(2, 9000, &[0x7c, 0x85, 3, 4], false, 0x22222222, &mut crypto);
+    let pkt3 = video_packet(3, 9000, &[0x7c, 0x45, 5, 6], true, 0x22222222, &mut crypto);
+    relay.send_to(&pkt3, client).unwrap();
+
+    let (nack_pkt, _) = next(&relay, |p| p[0] == 15 && p.windows(2).any(|w| w == [0x81, 205]));
+    assert_eq!(wire::video_nack_seqs(&nack_pkt[5..], 0x11111111, 0x22222222), vec![2u16]);
+    wait_until(|| media.snapshot(315).unwrap().counters["video_nack_tx"].as_u64().unwrap_or(0) >= 1);
+
+    // Chờ 120 ms (> 80 ms HOLD cũ, < 300 ms HOLD mới) rồi mới gửi lại seq=2 -> vẫn ghép đủ khung nhờ NACK.
+    thread::sleep(Duration::from_millis(120));
+    relay.send_to(&pkt2, client).unwrap();
+    wait_until(|| {
+        let st = media.snapshot(315).unwrap();
+        st.peer_video.as_ref().is_some_and(|pv| pv["frames"] == 1)
+            && st.counters["video_rtx_hit"].as_u64().unwrap_or(0) >= 1
+    });
+    assert_eq!(media.snapshot(315).unwrap().counters["video_bad"], 0);
+
+    // Kiểm tra PLI cooldown mới = 500 ms (gửi PLI #2 ở mốc ~550 ms sau PLI #1, không phải 1500 ms).
+    let remain = Duration::from_millis(550).saturating_sub(t_pli1.elapsed());
+    if !remain.is_zero() {
+        thread::sleep(remain);
+    }
+    let token = media.snapshot(315).unwrap().video_token.unwrap();
+    let _viewer = media.subscribe_video(&token).unwrap();
+    let (pli2, _) = next(&relay, is_pli);
+    assert_eq!(pli2, wire::video_pli(0x11111111, 0x22222222, [7; 4]));
+    let elapsed_ms = t_pli1.elapsed();
+    assert!(elapsed_ms >= Duration::from_millis(500), "PLI elapsed {elapsed_ms:?} < 500 ms");
+    assert!(elapsed_ms < Duration::from_millis(1400), "PLI elapsed {elapsed_ms:?} >= 1400 ms");
+
+    media.stop(315).unwrap();
+}
+
+#[test]
+fn opus_fec_recovers_single_loss_and_plc_conceals_double_loss() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, _events) = mpsc::unbounded_channel();
+    media.start(316, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(316).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let token = media.snapshot(316).unwrap().audio_token.unwrap();
+    let mut out = media.subscribe_audio(&token).unwrap();
+
+    let mut enc = opus::Encoder::new(16000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+    enc.set_bitrate(opus::Bitrate::Bits(24000)).unwrap();
+    enc.set_vbr(true).unwrap();
+    enc.set_inband_fec(true).unwrap();
+    enc.set_packet_loss_perc(30).unwrap();
+
+    let mut payloads = Vec::new();
+    for seq in 1..=10u16 {
+        let pcm: Vec<i16> = (0..320usize)
+            .map(|i| {
+                let t = (usize::from(seq - 1) * 320 + i) as f64 / 16000.0;
+                let env = 0.6 + 0.4 * (t * 5.0 * std::f64::consts::TAU).sin();
+                let wave = (t * 180.0 * std::f64::consts::TAU).sin()
+                    + 0.5 * (t * 360.0 * std::f64::consts::TAU).sin()
+                    + 0.25 * (t * 540.0 * std::f64::consts::TAU).sin();
+                (wave * env * 7000.0).clamp(-32768.0, 32767.0) as i16
+            })
+            .collect();
+        let mut buf = [0u8; 1275];
+        let n = enc.encode(&pcm, &mut buf).unwrap();
+        payloads.push(buf[..n].to_vec());
+    }
+    assert!(wire::opus_packet_has_fec(&payloads[5]), "Opus encoder with 30% loss must embed LBRR FEC");
+
+    let mut crypto = Srtp::new(info.srtp_key.as_ref().unwrap()).unwrap();
+    let send_seq = |seq: u16, crypto: &mut Srtp| {
+        let rtp = wire::rtp(seq, u32::from(seq) * 320, 0x22222222, &payloads[usize::from(seq - 1)], true, 0);
+        let mut pkt = vec![4];
+        pkt.extend(crypto.protect(&rtp).unwrap());
+        relay.send_to(&pkt, client).unwrap();
+    };
+
+    // 4 gói khởi động: seq 1..=4
+    for seq in 1..=4u16 {
+        send_seq(seq, &mut crypto);
+    }
+    wait_until(|| media.snapshot(316).unwrap().counters["rtp_rx"] == 4);
+    for _ in 0..4 {
+        let f = out.try_recv().unwrap();
+        assert_eq!(f.len(), 640);
+        assert!(f.iter().any(|&b| b != 0));
+    }
+
+    // Mất 1 gói (bỏ seq=5, gửi seq=6) -> giải mã bằng In-band FEC của gói 6
+    send_seq(6, &mut crypto);
+    wait_until(|| media.snapshot(316).unwrap().counters["audio_fec_frames"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(media.snapshot(316).unwrap().counters["audio_plc_frames"], 0);
+    let mut non_zero_fec = 0usize;
+    while let Ok(f) = out.try_recv() {
+        assert_eq!(f.len(), 640);
+        if f.iter().any(|&b| b != 0) {
+            non_zero_fec += 1;
+        }
+    }
+    assert!(non_zero_fec >= 2, "expected FEC-recovered + seq6 frames, got {non_zero_fec}");
+
+    // Gửi seq=7 bình thường
+    send_seq(7, &mut crypto);
+    wait_until(|| media.snapshot(316).unwrap().counters["rtp_rx"] == 6);
+    while out.try_recv().is_ok() {}
+
+    // Mất 2 gói liên tiếp (bỏ seq=8, seq=9; gửi seq=10) -> gói 8 phải dùng Opus PLC
+    send_seq(10, &mut crypto);
+    wait_until(|| media.snapshot(316).unwrap().counters["audio_plc_frames"].as_u64().unwrap_or(0) >= 1);
+    let mut non_zero_plc = 0usize;
+    while let Ok(f) = out.try_recv() {
+        assert_eq!(f.len(), 640);
+        if f.iter().any(|&b| b != 0) {
+            non_zero_plc += 1;
+        }
+    }
+    assert!(non_zero_plc >= 1, "PLC must synthesize non-zero waveform instead of silence");
+
+    // Gửi RTCP RR báo fraction_lost = 64 (~25%) để cập nhật encoder loss rate
+    let mut rr = vec![5u8];
+    rr.extend([7; 4]);
+    rr.extend([0x81, 201, 0, 7]);
+    rr.extend(0x22222222u32.to_be_bytes());
+    rr.extend(0x11111111u32.to_be_bytes());
+    rr.push(64);
+    rr.extend([0, 0, 3]);
+    rr.extend(10u32.to_be_bytes());
+    rr.extend(160u32.to_be_bytes());
+    rr.extend([0; 8]);
+    relay.send_to(&rr, client).unwrap();
+    wait_until(|| media.snapshot(316).unwrap().counters["rtcp_rx"].as_u64().unwrap_or(0) >= 1);
+
+    media.stop(316).unwrap();
+}
+
+#[test]
+fn twcc_feedback_drives_bwe_and_suspends_video_on_severe_loss() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let mut cfg = config();
+    cfg.dead_media = Duration::from_secs(30);
+    let media = UdpMedia::new(cfg);
+    let (tx, _events) = mpsc::unbounded_channel();
+    let call_id = 317u32;
+    media.start(call_id, &info, CallRole::Caller, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let mut crypto = Srtp::new(info.srtp_key.as_ref().unwrap()).unwrap();
+    let (audio_pkt, _) = next(&relay, |p| p[0] == 3);
+    let audio_rtp = crypto.unprotect(&audio_pkt[5..]).unwrap();
+    let tw_seq = twcc::sequence(&audio_rtp).expect("audio RTP must carry TWCC seq");
+
+    // 1. Send RTCP RR with valid LSR to establish RTT measurement.
+    let lsr = bwe::current_ntp_mid().wrapping_sub(6554);
+    let mut rr = vec![5u8];
+    rr.extend([7u8; 4]);
+    rr.extend([0x81u8, 201u8, 0u8, 7u8]);
+    rr.extend(0x22222222u32.to_be_bytes());
+    rr.extend(0x11111111u32.to_be_bytes());
+    rr.push(0u8);
+    rr.extend([0u8, 0u8, 0u8]);
+    rr.extend(10u32.to_be_bytes());
+    rr.extend(0u32.to_be_bytes());
+    rr.extend(lsr.to_be_bytes());
+    rr.extend(0u32.to_be_bytes());
+    relay.send_to(&rr, client).unwrap();
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtt_ms"].is_number());
+
+    // 2. Send clean TWCC feedback first and verify twcc_rx_fb increments.
+    let mut rec_ok = twcc::Recorder::default();
+    rec_ok.add(tw_seq, 1000);
+    for fb in rec_ok.build(0x22222222, 0x11111111) {
+        let mut pkt = vec![15u8];
+        pkt.extend([7u8; 4]);
+        pkt.extend(fb);
+        relay.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["twcc_rx_fb"].as_u64().unwrap_or(0) >= 1);
+
+    // 3. Drive severe loss via periodic TWCC feedback (>80% loss) past the 3s suspend hold.
+    let mut next_seq = tw_seq.wrapping_add(10);
+    let start = Instant::now();
+    loop {
+        let mut rec_loss = twcc::Recorder::default();
+        rec_loss.add(next_seq, 2000);
+        rec_loss.add(next_seq.wrapping_add(10), 2040);
+        next_seq = next_seq.wrapping_add(20);
+        for fb in rec_loss.build(0x22222222, 0x11111111) {
+            let mut pkt = vec![15u8];
+            pkt.extend([7u8; 4]);
+            pkt.extend(fb);
+            relay.send_to(&pkt, client).unwrap();
+        }
+        let c = media.snapshot(call_id).unwrap().counters;
+        if c["video_suspended"] == true {
+            assert!(c["bwe_kbps"].as_u64().unwrap() < 80);
+            assert!(c["twcc_rx_fb"].as_u64().unwrap() >= 2);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(6), "video did not suspend under severe TWCC loss: {c}");
+        thread::sleep(Duration::from_millis(260));
+    }
+
+    // 4. While suspended, injected video frames are dropped while audio keeps transmitting.
+    let audio_tx_before = media.snapshot(call_id).unwrap().counters["rtp_tx"].as_u64().unwrap();
+    let (video_tx, active_gen) = media
+        .with(call_id, |s| {
+            s.video_generation.store(1, Ordering::Release);
+            let active_gen = s.video_generation.load(Ordering::Acquire);
+            s.video_active.store(true, Ordering::Release);
+            Ok((s.video_tx.clone(), active_gen))
+        })
+        .unwrap();
+    let key_frame = video::synthetic_frames().remove(0);
+    video_tx
+        .try_send(video::VideoFrame {
+            bytes: key_frame,
+            key: true,
+            generation: active_gen,
+        })
+        .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    let after = media.snapshot(call_id).unwrap().counters;
+    assert_eq!(after["video_tx"], 0);
+    assert_eq!(after["video_frames_tx"], 0);
+    assert!(after["rtp_tx"].as_u64().unwrap() > audio_tx_before);
+
+    media.stop(call_id).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_video_raw_receives_annexb_frames_without_waking_mjpeg_decoder() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (tx, _events) = mpsc::unbounded_channel();
+    let call_id = 318u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+    phone(&relay, client, &info, false);
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"] == 1);
+
+    let token = media.snapshot(call_id).unwrap().video_token.unwrap();
+    assert!(media.subscribe_video_raw("wrong-token").is_none());
+    let mut raw_viewer = media.subscribe_video_raw(&token).unwrap();
+    assert_eq!(media.snapshot(call_id).unwrap().video_viewers, 0usize);
+    assert_eq!(media.video_decoder_stats(call_id), Some((0usize, 0usize)));
+
+    let frames = video::synthetic_frames();
+    let mut crypto = info.srtp_key.as_deref().and_then(Srtp::new);
+    let mut seq = 1u16;
+    for (idx, frame_bytes) in frames.iter().take(2).enumerate() {
+        let ts = 9000u32 + (idx as u32) * 3000u32;
+        let parts = wire::packetize_video_frame(frame_bytes);
+        for (i, part) in parts.iter().enumerate() {
+            relay
+                .send_to(
+                    &video_packet(seq, ts, part, i + 1 == parts.len(), 0x22222222, &mut crypto),
+                    client,
+                )
+                .unwrap();
+            seq = seq.wrapping_add(1);
+        }
+    }
+
+    let first = tokio::time::timeout(Duration::from_secs(2), raw_viewer.recv())
+        .await
+        .expect("timed out waiting for first raw frame")
+        .expect("raw viewer closed");
+    assert_eq!(first.codec, 1u8);
+    assert!(first.key);
+    assert_eq!(first.timestamp_90k, 9000u32);
+    assert!(!first.annexb.is_empty());
+
+    let second = tokio::time::timeout(Duration::from_secs(2), raw_viewer.recv())
+        .await
+        .expect("timed out waiting for second raw frame")
+        .expect("raw viewer closed");
+    assert_eq!(second.codec, 1u8);
+    assert!(!second.key);
+    assert_eq!(second.timestamp_90k, 12000u32);
+    assert!(!second.annexb.is_empty());
+
+    // Late raw subscriber replays current GOP without waking MJPEG FFmpeg decoder.
+    let mut late = media.subscribe_video_raw(&token).unwrap();
+    let initial = late.take_initial();
+    assert_eq!(initial.len(), 2usize);
+    assert!(initial[0].key);
+    assert!(!initial[1].key);
+    assert_eq!(media.snapshot(call_id).unwrap().video_viewers, 0usize);
+    assert_eq!(media.video_decoder_stats(call_id), Some((0usize, 0usize)));
+
+    media.stop(call_id).unwrap();
+    assert!(raw_viewer.is_closed());
+    assert_eq!(raw_viewer.recv().await.err(), Some(RawViewerErr::Closed));
+}
+
+fn mobile_offer_json(relay: &UdpSocket, call_type: u8) -> serde_json::Value {
+    let tok_offer = URL_SAFE_NO_PAD.encode([42u8; 115]);
+    assert_eq!(tok_offer.len(), 154);
+    let raw_key = "ExplicitMasterKey16Salt14Bytes";
+    assert_eq!(raw_key.len(), 30);
+    let addr = relay.local_addr().unwrap().to_string();
+    json!({
+        "act": "request",
+        "callType": call_type,
+        "session": tok_offer,
+        "uidTo": 0x11111111u32,
+        "uidFrom": 0x22222222u32,
+        "rtpAddress": addr,
+        "rtcpAddress": addr,
+        "zrtc_config": json!({"srtpMode": 1, "srtpKey": raw_key}).to_string(),
+        "extendData": json!({"callType": call_type, "platform": 1, "packetMode": 2, "srtpMode": 1}).to_string(),
+        "codec": r##"[{"name":"opus/48000/2","payload":113,"frmPtime":20,"dynamicFptime":0},{"name":"opus/16000/1","payload":112,"frmPtime":20,"dynamicFptime":0}]"##,
+    })
+}
+
+#[test]
+fn mobile_offer_with_explicit_srtp_and_plain_opus_pt113_falls_back_both_directions_without_dead_media() {
+    let relay = fake();
+    let offer = mobile_offer_json(&relay, 0);
+    let info = super::super::relay::incoming_mobile(&offer, &RelayInfo::default());
+    assert!(info.is_mobile);
+    assert!(info.srtp_fallback_plain);
+    assert!(info.srtp_key.is_some());
+
+    let media = UdpMedia::new(UdpConfig { dead_media: Duration::from_millis(800), ..config() });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let call_id = 4140u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7u8; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let encoded = auto_probe_opus_payload();
+    // Before mark_answered: 10 plain Opus packets must NOT trigger fallback.
+    for seq in 1..=10u16 {
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &encoded, false, seq);
+        assert_eq!(rtp[0], 0x90);
+        assert_eq!(wire::rtp_header(&rtp), Some(20));
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(rtp);
+        relay.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx_srtp_fail"].as_u64().unwrap_or(0) == 10);
+    assert_eq!(media.snapshot(call_id).unwrap().counters["rtp_rx"], 0);
+    assert!(media.snapshot(call_id).unwrap().srtp_wired);
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, MediaEvent::SrtpFallback { .. }), "must not fall back before mark_answered");
+    }
+
+    media.mark_answered(call_id);
+    let answered_at = Instant::now();
+
+    // After mark_answered: counting starts fresh at 0 -> commits on packet 10 (seq 20).
+    for seq in 11..=22u16 {
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &encoded, false, seq);
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(rtp);
+        relay.send_to(&pkt, client).unwrap();
+        if seq < 20 {
+            wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx_srtp_fail"].as_u64().unwrap_or(0) == u64::from(seq));
+            assert_eq!(media.snapshot(call_id).unwrap().counters["rtp_rx"], 0);
+            assert!(media.snapshot(call_id).unwrap().srtp_wired);
+        }
+    }
+
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"].as_u64().unwrap_or(0) >= 3);
+    assert!(!media.snapshot(call_id).unwrap().srtp_wired);
+
+    let key = info.srtp_key.as_ref().unwrap();
+    let (out, _) = next(&relay, |p| {
+        p[0] == 3 && Srtp::new(key).unwrap().unprotect(&p[5..]).is_none()
+    });
+    assert!(Srtp::new(key).unwrap().unprotect(&out[5..]).is_none());
+    let pl = wire::rtp_payload(&out[5..]).expect("outgoing plain audio RTP payload");
+    let mut decoder = opus::Decoder::new(16000, opus::Channels::Mono).unwrap();
+    assert!(decoder.decode(pl, &mut [0i16; 1920], false).unwrap() > 0);
+
+    let mut fallback_seen = false;
+    while answered_at.elapsed() < Duration::from_millis(900) {
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, MediaEvent::MediaLost), "unexpected MediaLost after plain fallback");
+            if ev == (MediaEvent::SrtpFallback { stream: "audio", pt: 113, packets: 10 }) {
+                fallback_seen = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, MediaEvent::MediaLost), "unexpected MediaLost after plain fallback");
+        if ev == (MediaEvent::SrtpFallback { stream: "audio", pt: 113, packets: 10 }) {
+            fallback_seen = true;
+        }
+    }
+    assert!(fallback_seen, "expected MediaEvent::SrtpFallback for audio PT=113");
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn mobile_offer_with_real_srtp_stays_srtp_and_never_falls_back() {
+    let relay = fake();
+    let offer = mobile_offer_json(&relay, 0);
+    let info = super::super::relay::incoming_mobile(&offer, &RelayInfo::default());
+    assert!(info.srtp_key.is_some());
+    assert!(info.srtp_fallback_plain);
+
+    let media = UdpMedia::new(config());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let call_id = 4141u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7u8; 4]);
+    media.mark_answered(call_id);
+    next(&relay, |p| p.len() == 45);
+
+    let encoded = auto_probe_opus_payload();
+    let key = info.srtp_key.as_ref().unwrap();
+    let mut peer_srtp = Srtp::new(key).unwrap();
+    for seq in 1..=3u16 {
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &encoded, false, seq);
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(peer_srtp.protect(&rtp).unwrap());
+        relay.send_to(&pkt, client).unwrap();
+    }
+
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"].as_u64().unwrap_or(0) > 0);
+    assert!(media.snapshot(call_id).unwrap().srtp_wired);
+
+    for seq in 4..=15u16 {
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &encoded, false, seq);
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(rtp);
+        relay.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx_srtp_fail"].as_u64().unwrap_or(0) >= 12);
+    assert!(media.snapshot(call_id).unwrap().srtp_wired);
+
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, MediaEvent::SrtpFallback { .. }), "authenticated SRTP call must never emit SrtpFallback");
+        assert!(!matches!(ev, MediaEvent::SrtpAuto { .. }));
+    }
+
+    let (out, _) = next(&relay, |p| p[0] == 3);
+    assert!(Srtp::new(key).unwrap().unprotect(&out[5..]).is_some());
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn mobile_video_and_audio_share_srtp_fallback_and_plain_mode() {
+    let relay = fake();
+    let offer = mobile_offer_json(&relay, 1);
+    let info = super::super::relay::incoming_mobile(&offer, &RelayInfo::default());
+    assert!(info.is_mobile);
+    assert!(info.srtp_fallback_plain);
+    assert!(info.srtp_key.is_some());
+
+    let media = UdpMedia::new(config());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let call_id = 4142u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7u8; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let mut no_crypto = None;
+    let plain_idr = [0x65u8, 0x88, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a];
+    // Before mark_answered: 10 plain video packets must NOT trigger fallback.
+    for seq in 1..=10u16 {
+        let pkt = video_packet_pt(seq, u32::from(seq) * 3000, 97, &plain_idr, true, 0x22222222, &mut no_crypto);
+        relay.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_bad_srtp"] == 10);
+    assert_eq!(media.snapshot(call_id).unwrap().counters["video_rx"], 0);
+    assert!(media.snapshot(call_id).unwrap().srtp_wired);
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, MediaEvent::SrtpFallback { .. }), "video must not fall back before mark_answered");
+    }
+
+    media.mark_answered(call_id);
+
+    // After mark_answered: counting starts fresh at 0 -> commits on packet 10 (seq 20).
+    for seq in 11..=20u16 {
+        let pkt = video_packet_pt(seq, u32::from(seq) * 3000, 97, &plain_idr, true, 0x22222222, &mut no_crypto);
+        relay.send_to(&pkt, client).unwrap();
+        if seq < 20 {
+            wait_until(|| media.snapshot(call_id).unwrap().counters["video_bad_srtp"] == u64::from(seq));
+            assert_eq!(media.snapshot(call_id).unwrap().counters["video_rx"], 0);
+            assert!(media.snapshot(call_id).unwrap().srtp_wired);
+        }
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_rx"] == 1);
+    assert!(!media.snapshot(call_id).unwrap().srtp_wired);
+
+    let mut video_fallback_seen = false;
+    let at = Instant::now();
+    while at.elapsed() < Duration::from_secs(1) {
+        if let Ok(MediaEvent::SrtpFallback { stream: "video", pt: 97, packets: 10 }) = rx.try_recv() {
+            video_fallback_seen = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(video_fallback_seen, "video plain stream must emit SrtpFallback");
+
+    let encoded = auto_probe_opus_payload();
+    let mut rtp = wire::rtp(1, 960, 0x22222222, &encoded, false, 1);
+    rtp[1] = 113;
+    let mut audio_pkt = vec![4u8];
+    audio_pkt.extend(rtp);
+    relay.send_to(&audio_pkt, client).unwrap();
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"].as_u64().unwrap_or(0) > 0);
+
+    let key = info.srtp_key.as_ref().unwrap();
+    let (out, _) = next(&relay, |p| {
+        p[0] == 3 && Srtp::new(key).unwrap().unprotect(&p[5..]).is_none()
+    });
+    assert!(Srtp::new(key).unwrap().unprotect(&out[5..]).is_none());
+    let pl = wire::rtp_payload(&out[5..]).expect("outgoing plain audio RTP payload");
+    let mut decoder = opus::Decoder::new(16000, opus::Channels::Mono).unwrap();
+    assert!(decoder.decode(pl, &mut [0i16; 1920], false).unwrap() > 0);
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn mobile_caller_accepts_audio_pt113() {
+    assert!(accepts_audio_pt(CallRole::Caller, 113, true));
+    assert!(!accepts_audio_pt(CallRole::Caller, 113, false));
+}
+
+#[test]
+fn mobile_srtp_tag32_blocks_plain_fallback_and_keeps_srtp() {
+    let relay = fake();
+    let offer = mobile_offer_json(&relay, 0);
+    let info = super::super::relay::incoming_mobile(&offer, &RelayInfo::default());
+    let key = info.srtp_key.as_ref().unwrap();
+    assert!(info.srtp_fallback_plain);
+
+    let media = UdpMedia::new(config());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let call_id = 4143u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7u8; 4]);
+    media.mark_answered(call_id);
+    next(&relay, |p| p.len() == 45);
+
+    let mut peer_srtp32 = Srtp::with_tag_len(key, 4).unwrap();
+    let rx80 = Srtp::new(key).unwrap();
+    for seq in 1..=12u16 {
+        let mut chosen_rtp = None;
+        for b0 in 0u8..=255u8 {
+            let mut plain_buf = [0x11u8; 24];
+            plain_buf[0] = b0;
+            let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &plain_buf, false, seq);
+            rtp[1] = 113;
+            let enc32 = peer_srtp32.clone().protect(&rtp).unwrap();
+            if rx80.diagnose_fail(&enc32) == SrtpFailKind::AuthTag
+                && rx80.matches_tag_len(&enc32, 4)
+                && wire::rtp_payload(&enc32).is_some_and(|pl| {
+                    opus::Decoder::new(16000, opus::Channels::Mono)
+                        .ok()
+                        .and_then(|mut dec| dec.decode(pl, &mut [0i16; 1920], false).ok())
+                        .is_some_and(|n| n > 0)
+                })
+            {
+                chosen_rtp = Some(rtp);
+                break;
+            }
+        }
+        let rtp = chosen_rtp.expect("expected 32-bit SRTP packet whose ciphertext passes opus decode probe");
+        let enc32 = peer_srtp32.protect(&rtp).unwrap();
+        let mut pkt = vec![4u8];
+        pkt.extend(enc32);
+        relay.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx_srtp_fail"].as_u64().unwrap_or(0) >= 12);
+    let snap = media.snapshot(call_id).unwrap();
+    assert!(snap.srtp_wired);
+    assert_eq!(snap.counters["rtp_rx"], 0);
+    assert_eq!(snap.counters["srtp_fail_tag32"], true);
+
+    let encoded = auto_probe_opus_payload();
+    for seq in 13..=24u16 {
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &encoded, false, seq);
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(rtp);
+        relay.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx_srtp_fail"].as_u64().unwrap_or(0) >= 24);
+    assert!(media.snapshot(call_id).unwrap().srtp_wired);
+    assert_eq!(media.snapshot(call_id).unwrap().counters["rtp_rx"], 0);
+
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, MediaEvent::SrtpFallback { .. }), "tag32 SRTP must block SrtpFallback");
+        assert!(!matches!(ev, MediaEvent::SrtpAuto { .. }));
+    }
+
+    let (out, _) = next(&relay, |p| p[0] == 3);
+    assert!(Srtp::new(key).unwrap().unprotect(&out[5..]).is_some());
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn mobile_plain_rtp_on_joined_backup_relay_falls_back_and_follows_when_primary_silent() {
+    let mut probe = SrtpAutoProbe::new(true);
+    for _ in 0..5 {
+        assert!(!probe.observe_plain_relay(0, true, 0x22222222));
+        assert!(!probe.observe_plain_relay(1, true, 0x22222222));
+    }
+    assert!(!probe.observe_plain_relay(0, false, 0x22222222));
+    for n in 6..=9 {
+        assert!(!probe.observe_plain_relay(1, true, 0x22222222), "committed early at {n}");
+    }
+    assert!(probe.observe_plain_relay(1, true, 0x22222222));
+
+    let primary = fake();
+    let backup = fake();
+    let offer = mobile_offer_json(&primary, 0);
+    let mut info = super::super::relay::incoming_mobile(&offer, &RelayInfo::default());
+    info.backup_relays.push(RelayEndpoint {
+        rtp_address: backup.local_addr().unwrap().to_string(),
+        rtcp_address: backup.local_addr().unwrap().to_string(),
+    });
+    assert!(info.srtp_fallback_plain);
+
+    let media = UdpMedia::new(UdpConfig { dead_media: Duration::from_millis(800), ..config() });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let call_id = 4144u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, true), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (ia, client) = next(&primary, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    let (ib, _) = next(&backup, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&primary, &ia, client, [1u8; 4]);
+    accept(&backup, &ib, client, [2u8; 4]);
+    next(&primary, |p| p.len() == 45);
+    next(&backup, |p| p.len() == 45);
+    media.mark_answered(call_id);
+    let answered_at = Instant::now();
+
+    let encoded = auto_probe_opus_payload();
+    for seq in 1..=12u16 {
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &encoded, false, seq);
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(rtp);
+        backup.send_to(&pkt, client).unwrap();
+    }
+
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"].as_u64().unwrap_or(0) >= 3);
+    let snap = media.snapshot(call_id).unwrap();
+    assert_eq!(snap.counters["relay_selected"], 1);
+    assert_eq!(snap.counters["relay_switched"], 1);
+    assert!(!snap.srtp_wired);
+
+    let key = info.srtp_key.as_ref().unwrap();
+    let (out, _) = next(&backup, |p| {
+        p[0] == 3 && Srtp::new(key).unwrap().unprotect(&p[5..]).is_none()
+    });
+    assert!(Srtp::new(key).unwrap().unprotect(&out[5..]).is_none());
+    let pl = wire::rtp_payload(&out[5..]).expect("outgoing plain audio RTP payload on backup");
+    let mut decoder = opus::Decoder::new(16000, opus::Channels::Mono).unwrap();
+    assert!(decoder.decode(pl, &mut [0i16; 1920], false).unwrap() > 0);
+
+    let mut fallback_seen = false;
+    while answered_at.elapsed() < Duration::from_millis(900) {
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, MediaEvent::MediaLost), "unexpected MediaLost on backup plain fallback");
+            if ev == (MediaEvent::SrtpFallback { stream: "audio", pt: 113, packets: 10 }) {
+                fallback_seen = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, MediaEvent::MediaLost), "unexpected MediaLost on backup plain fallback");
+        if ev == (MediaEvent::SrtpFallback { stream: "audio", pt: 113, packets: 10 }) {
+            fallback_seen = true;
+        }
+    }
+    assert!(fallback_seen, "expected MediaEvent::SrtpFallback when primary silent and backup carries plain RTP");
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn mobile_pt113_rx_uses_48khz_clock_for_jitter_and_rx_stats() {
+    assert_eq!(audio_pt_clock_hz(113, true), 48_000);
+    assert_eq!(audio_pt_clock_hz(113, false), 16_000);
+    assert_eq!(audio_pt_clock_hz(112, true), 16_000);
+    assert_eq!(audio_pt_clock_hz(112, false), 16_000);
+
+    let relay = fake();
+    let mut info = info(&relay, None);
+    info.srtp_key = None;
+    info.is_mobile = true;
+
+    let media = UdpMedia::new(config());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let call_id = 4145u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7u8; 4]);
+    media.mark_answered(call_id);
+    next(&relay, |p| p.len() == 45);
+
+    let encoded = auto_probe_opus_payload();
+    for seq in 1..=4u16 {
+        if seq > 1 {
+            thread::sleep(Duration::from_millis(65));
+        }
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &encoded, false, seq);
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(rtp);
+        relay.send_to(&pkt, client).unwrap();
+    }
+
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"].as_u64().unwrap_or(0) >= 4);
+    let target_ms = media.snapshot(call_id).unwrap().counters["jitter_target_ms"].as_u64().unwrap();
+    assert!(target_ms >= 40, "expected PT 113 48kHz jitter target >= 40ms, got {target_ms}");
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn mobile_srtp80_candidate_key_on_backup_relay_blocks_plain_fallback_when_primary_silent() {
+    let primary = fake();
+    let backup = fake();
+    let offer = mobile_offer_json(&primary, 0);
+    let mut info = super::super::relay::incoming_mobile(&offer, &RelayInfo::default());
+    info.backup_relays.push(RelayEndpoint {
+        rtp_address: backup.local_addr().unwrap().to_string(),
+        rtcp_address: backup.local_addr().unwrap().to_string(),
+    });
+    assert!(info.srtp_fallback_plain);
+    let primary_key = info.srtp_key.clone().unwrap();
+    let candidate_key = info
+        .srtp_key_candidates
+        .iter()
+        .find(|(_, k)| k != &primary_key)
+        .unwrap()
+        .1
+        .clone();
+
+    let media = UdpMedia::new(config());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let call_id = 4146u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, true), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (ia, client) = next(&primary, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    let (ib, _) = next(&backup, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&primary, &ia, client, [1u8; 4]);
+    accept(&backup, &ib, client, [2u8; 4]);
+    next(&primary, |p| p.len() == 45);
+    next(&backup, |p| p.len() == 45);
+    media.mark_answered(call_id);
+
+    let mut peer_srtp80 = Srtp::new(&candidate_key).unwrap();
+    let primary_rx80 = Srtp::new(&primary_key).unwrap();
+    let candidate_rx80 = Srtp::new(&candidate_key).unwrap();
+    for seq in 1..=12u16 {
+        let mut chosen_rtp = None;
+        for b0 in 0u8..=255u8 {
+            let mut plain_buf = [0x11u8; 24];
+            plain_buf[0] = b0;
+            let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &plain_buf, false, seq);
+            rtp[1] = 113;
+            let enc80 = peer_srtp80.clone().protect(&rtp).unwrap();
+            if primary_rx80.diagnose_fail(&enc80) == SrtpFailKind::AuthTag
+                && !primary_rx80.matches_tag_len(&enc80, 4)
+                && !candidate_rx80.matches_tag_len(&enc80, 4)
+                && candidate_rx80.matches_tag_len(&enc80, 10)
+                && wire::rtp_payload(&enc80).is_some_and(|pl| {
+                    opus::Decoder::new(16000, opus::Channels::Mono)
+                        .ok()
+                        .and_then(|mut dec| dec.decode(pl, &mut [0i16; 1920], false).ok())
+                        .is_some_and(|n| n > 0)
+                })
+            {
+                chosen_rtp = Some(rtp);
+                break;
+            }
+        }
+        let rtp = chosen_rtp.expect("expected 80-bit candidate SRTP packet whose ciphertext passes opus decode probe");
+        let enc80 = peer_srtp80.protect(&rtp).unwrap();
+        let mut pkt = vec![4u8];
+        pkt.extend(enc80);
+        backup.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx_srtp_fail"].as_u64().unwrap_or(0) >= 12);
+    let snap = media.snapshot(call_id).unwrap();
+    assert!(snap.srtp_wired);
+    assert_eq!(snap.counters["rtp_rx"], 0);
+    assert_eq!(snap.counters["relay_selected"], 0);
+
+    let encoded = auto_probe_opus_payload();
+    for seq in 13..=24u16 {
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 960, 0x22222222, &encoded, false, seq);
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(rtp);
+        backup.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx_srtp_fail"].as_u64().unwrap_or(0) >= 24);
+    let snap = media.snapshot(call_id).unwrap();
+    assert!(snap.srtp_wired);
+    assert_eq!(snap.counters["rtp_rx"], 0);
+
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, MediaEvent::SrtpFallback { .. }), "candidate SRTP on backup must block SrtpFallback");
+        assert!(!matches!(ev, MediaEvent::SrtpAuto { .. }));
+    }
+
+    let (out, _) = next(&primary, |p| p[0] == 3);
+    assert!(Srtp::new(&primary_key).unwrap().unprotect(&out[5..]).is_some());
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn mobile_video_srtp80_candidate_key_on_backup_relay_blocks_plain_fallback_when_primary_silent() {
+    let primary = fake();
+    let backup = fake();
+    let offer = mobile_offer_json(&primary, 1);
+    let mut info = super::super::relay::incoming_mobile(&offer, &RelayInfo::default());
+    info.backup_relays.push(RelayEndpoint {
+        rtp_address: backup.local_addr().unwrap().to_string(),
+        rtcp_address: backup.local_addr().unwrap().to_string(),
+    });
+    assert!(info.srtp_fallback_plain);
+    let primary_key = info.srtp_key.clone().unwrap();
+    let candidate_key = info
+        .srtp_key_candidates
+        .iter()
+        .find(|(_, k)| k != &primary_key)
+        .unwrap()
+        .1
+        .clone();
+
+    let media = UdpMedia::new(config());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let call_id = 4147u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, true), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (ia, client) = next(&primary, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    let (ib, _) = next(&backup, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&primary, &ia, client, [1u8; 4]);
+    accept(&backup, &ib, client, [2u8; 4]);
+    next(&primary, |p| p.len() == 45);
+    next(&backup, |p| p.len() == 45);
+    media.mark_answered(call_id);
+
+    let mut peer_srtp80 = Some(Srtp::new(&candidate_key).unwrap());
+    let primary_rx80 = Srtp::new(&primary_key).unwrap();
+    let candidate_rx80 = Srtp::new(&candidate_key).unwrap();
+    for seq in 1..=12u16 {
+        let mut chosen_nal = None;
+        for b0 in 0u8..=255u8 {
+            let mut plain_nal = [0x11u8; 16];
+            plain_nal[0] = b0;
+            let mut trial = peer_srtp80.clone();
+            let pkt = video_packet_pt(seq, u32::from(seq) * 3000, 97, &plain_nal, true, 0x22222222, &mut trial);
+            let enc80 = &pkt[1..];
+            if primary_rx80.diagnose_fail(enc80) == SrtpFailKind::AuthTag
+                && !primary_rx80.matches_tag_len(enc80, 4)
+                && !candidate_rx80.matches_tag_len(enc80, 4)
+                && candidate_rx80.matches_tag_len(enc80, 10)
+                && wire::rtp_payload(enc80)
+                    .is_some_and(|pl| h264::looks_like_plain_video_payload(pl, Some(h264::Codec::H264)))
+            {
+                chosen_nal = Some(plain_nal);
+                break;
+            }
+        }
+        let plain_nal = chosen_nal.expect("expected 80-bit candidate video SRTP packet whose ciphertext passes H264 plain probe");
+        let pkt = video_packet_pt(seq, u32::from(seq) * 3000, 97, &plain_nal, true, 0x22222222, &mut peer_srtp80);
+        backup.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_bad_srtp"].as_u64().unwrap_or(0) >= 12);
+    let snap = media.snapshot(call_id).unwrap();
+    assert!(snap.srtp_wired);
+    assert_eq!(snap.counters["video_rx"], 0);
+
+    let plain_idr = [0x65u8, 0x88, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a];
+    let mut no_crypto = None;
+    for seq in 13..=24u16 {
+        let pkt = video_packet_pt(seq, u32::from(seq) * 3000, 97, &plain_idr, true, 0x22222222, &mut no_crypto);
+        backup.send_to(&pkt, client).unwrap();
+    }
+    wait_until(|| media.snapshot(call_id).unwrap().counters["video_bad_srtp"].as_u64().unwrap_or(0) >= 24);
+    let snap = media.snapshot(call_id).unwrap();
+    assert!(snap.srtp_wired);
+    assert_eq!(snap.counters["video_rx"], 0);
+
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, MediaEvent::SrtpFallback { .. }), "candidate video SRTP on backup must block SrtpFallback");
+        assert!(!matches!(ev, MediaEvent::SrtpAuto { .. }));
+    }
+
+    media.stop(call_id).unwrap();
+}
+
+#[test]
+fn pc_pt113_rx_keeps_16khz_clock_for_jitter_and_rtcp() {
+    assert_eq!(audio_pt_clock_hz(113, false), 16_000);
+    let mut rx_stats = wire::RxStats::new(16_000);
+    rx_stats.set_clock_hz(audio_pt_clock_hz(113, false));
+    for seq in 1..=10u16 {
+        rx_stats.on_packet(seq, u32::from(seq) * 320, 0x22222222, f64::from(seq) * 20.0);
+    }
+    assert_eq!(rx_stats.block(200.0).unwrap().jitter, 0);
+
+    let relay = fake();
+    let mut info = info(&relay, None);
+    info.srtp_key = None;
+    info.is_mobile = false;
+
+    let media = UdpMedia::new(config());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let call_id = 4148u32;
+    media.start(call_id, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7u8; 4]);
+    media.mark_answered(call_id);
+    next(&relay, |p| p.len() == 45);
+
+    let encoded = auto_probe_opus_payload();
+    for seq in 1..=4u16 {
+        if seq > 1 {
+            thread::sleep(Duration::from_millis(90));
+        }
+        let mut rtp = wire::rtp(seq, u32::from(seq) * 1600, 0x22222222, &encoded, false, seq);
+        rtp[1] = 113;
+        let mut pkt = vec![4u8];
+        pkt.extend(rtp);
+        relay.send_to(&pkt, client).unwrap();
+    }
+
+    wait_until(|| media.snapshot(call_id).unwrap().counters["rtp_rx"].as_u64().unwrap_or(0) >= 4);
+    assert_eq!(media.snapshot(call_id).unwrap().counters["jitter_target_ms"], 20);
+    media.stop(call_id).unwrap();
+}
+
+#[tokio::test]
+async fn self_video_preview_falls_back_to_self_pictures_when_cam_feed_is_none() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let media = UdpMedia::new(config());
+    let (events, _rx) = mpsc::unbounded_channel();
+    let call_id = 4149u32;
+    media.start(call_id, &info, CallRole::Caller, options(false, false), events).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7u8; 4]);
+
+    media.control(
+        call_id,
+        &MediaCommand {
+            target: "video".into(),
+            action: "start".into(),
+            settings: json!({
+                "camera_url": "test",
+                "video": {"width": 320, "height": 180, "fps": 15, "bitrate_kbps": 200}
+            }),
+        },
+    ).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while media.snapshot(call_id).unwrap().counters["video_frames_tx"] == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "no outgoing video frame from test camera");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Demand-driven: before viewer/snapshot, self_pictures has not spawned a decoder.
+    {
+        let slot = media.session.lock().unwrap();
+        let s = &slot.as_ref().unwrap().shared;
+        assert!(s.cam_feed.lock().unwrap().is_none());
+        assert_eq!(s.self_pictures.total_spawns.load(Ordering::Acquire), 0);
+    }
+
+    let mut viewer = media.subscribe_self_video(call_id).expect("expected self_video viewer via self_pictures fallback");
+    let snap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let jpeg = loop {
+        if let Some(Some(bytes)) = media.self_video_snapshot(call_id) {
+            break bytes;
+        }
+        assert!(tokio::time::Instant::now() < snap_deadline, "timed out waiting for self_video_snapshot");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    assert!(jpeg.ends_with(&[0xff, 0xd9]));
+    if viewer.borrow().is_none() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), viewer.changed()).await;
+    }
+    assert!(viewer.borrow().as_ref().is_some_and(|p| p.jpeg.starts_with(&[0xff, 0xd8])));
+
+    media.control(
+        call_id,
+        &MediaCommand {
+            target: "video".into(),
+            action: "stop".into(),
+            settings: json!({}),
+        },
+    ).unwrap();
+    assert!(media.self_video_snapshot(call_id).flatten().is_none());
+    media.stop(call_id).unwrap();
+    assert!(media.self_video_snapshot(call_id).is_none());
 }

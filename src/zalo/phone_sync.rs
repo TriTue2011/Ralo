@@ -12485,16 +12485,16 @@ mod tests {
         let (added, _enriched, _threads) = ps.run_server_and_cloud_phases().await;
         assert_eq!(added, 4);
 
-        let (lp_msgs, _) = store.history("user", "peer-lp-ttl", 10, 0, None).unwrap();
+        let (lp_msgs, _) = store.history_with_options("user", "peer-lp-ttl", 10, 0, None, true).unwrap();
         assert_eq!(lp_msgs.len(), 2);
         assert!(lp_msgs.iter().any(|m| m["id"] == "lp-ttl-1" && m["ttl"] == 30000));
         assert!(lp_msgs.iter().any(|m| m["id"] == "lp-ttl-2" && m["ttl"] == 60000));
 
-        let (ad_user_msgs, _) = store.history("user", "peer-ad-1", 10, 0, None).unwrap();
+        let (ad_user_msgs, _) = store.history_with_options("user", "peer-ad-1", 10, 0, None, true).unwrap();
         assert_eq!(ad_user_msgs.len(), 1);
         assert_eq!(ad_user_msgs[0]["ttl"], 86400);
 
-        let (ad_grp_msgs, _) = store.history("group", "grp-ad-1", 10, 0, None).unwrap();
+        let (ad_grp_msgs, _) = store.history_with_options("group", "grp-ad-1", 10, 0, None, true).unwrap();
         assert_eq!(ad_grp_msgs.len(), 1);
         assert_eq!(ad_grp_msgs[0]["ttl"], 3600);
     }
@@ -13029,7 +13029,7 @@ mod tests {
         assert_eq!(ad_hits.load(Ordering::Relaxed), 1);
         assert!(lm_hits.load(Ordering::Relaxed) >= 1);
         assert!(cm_hits.load(Ordering::Relaxed) >= 1);
-        let (ttl_msgs, _) = store.history("user", "peer-ttl-skip", 10, 0, None).unwrap();
+        let (ttl_msgs, _) = store.history_with_options("user", "peer-ttl-skip", 10, 0, None, true).unwrap();
         assert_eq!(ttl_msgs.len(), 1);
         assert_eq!(ttl_msgs[0]["ttl"], 30000);
 

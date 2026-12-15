@@ -372,7 +372,8 @@ test("4. Hiển thị tin: tin kind=file tên đuôi .mp4 và có file_url vẽ 
   const videoTag = findTag(videoDom, "VIDEO");
   assert.ok(videoTag, "tin kind=file có đuôi .mp4 và file_url PHẢI vẽ thẻ <video>");
   assert.equal(videoTag.className, "vid");
-  assert.equal(videoTag.controls, true);
+  // Như app Zalo (13/12): thanh điều khiển chỉ hiện sau khi bấm ▶ (.vid-play).
+  assert.notEqual(videoTag.controls, true);
   // Kiểm tra URL đi qua withAcct (chứa ?account= hoặc &account=)
   assert.match(videoTag.src, /[?&]account=9100000000000002936(&|$)/, "src video phải có ?account=");
 

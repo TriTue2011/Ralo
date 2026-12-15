@@ -14,6 +14,7 @@ pub(super) fn account(app: &App, request: &Request) -> Result<Arc<AccountRuntime
 
 pub(super) fn receiving(app: &App, request: &Request) -> Result<Arc<Receive>, Response> {
     let account = account(app, request)?;
+    super::account_mode::require(account.mode(), "receive")?;
     if !account.has_session() {
         return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"));
     }

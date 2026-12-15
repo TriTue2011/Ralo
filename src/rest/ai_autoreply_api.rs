@@ -17,7 +17,10 @@ pub(super) async fn get_config(State(app): State<Arc<App>>, headers: HeaderMap) 
     if !authenticated(&app, &headers) {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
-    let cfg = app.zalo.autoreply.get_config();
+    let mut cfg = app.zalo.autoreply.get_config();
+    if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        crate::ai::autoreply::canonicalize_config_rules(&mut cfg, &app.zalo.mobile.id_map());
+    }
     ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "config": cfg }))).into_response()
 }
 
@@ -46,10 +49,13 @@ pub(super) async fn put_config(
         obj.remove("confirm");
         obj.remove("account");
     }
-    let next: AutoReplyConfig = match serde_json::from_value(cfg_val) {
+    let mut next: AutoReplyConfig = match serde_json::from_value(cfg_val) {
         Ok(c) => c,
         Err(_) => return error(StatusCode::BAD_REQUEST, "cau_hinh_khong_hop_le"),
     };
+    if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        crate::ai::autoreply::canonicalize_config_rules(&mut next, &app.zalo.mobile.id_map());
+    }
 
     let svc = app.zalo.autoreply.clone();
     let ai = app.zalo.ai.clone();
@@ -73,7 +79,20 @@ pub(super) async fn list_logs(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(50)
         .clamp(1, 200);
-    let logs = app.zalo.autoreply.list_logs(limit);
+    let mut logs = app.zalo.autoreply.list_logs(limit);
+    if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        let id_map = app.zalo.mobile.id_map();
+        for entry in &mut logs {
+            let kind = if entry.thread_type == "group" {
+                crate::mobile::id_map::IdKind::Group
+            } else {
+                crate::mobile::id_map::IdKind::User
+            };
+            entry.thread_id = id_map.canonical_id(kind, &entry.thread_id);
+            entry.sender_id =
+                id_map.canonical_id(crate::mobile::id_map::IdKind::User, &entry.sender_id);
+        }
+    }
     ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "logs": logs }))).into_response()
 }
 
@@ -181,8 +200,23 @@ pub(super) async fn test_autoreply(
         .and_then(Value::as_bool)
         .unwrap_or_else(|| contact_status == "stranger");
 
+    let (thread_id, sender_id) = if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        let id_map = app.zalo.mobile.id_map();
+        let kind = if thread_type == "group" {
+            crate::mobile::id_map::IdKind::Group
+        } else {
+            crate::mobile::id_map::IdKind::User
+        };
+        (
+            id_map.canonical_id(kind, &thread_id),
+            id_map.canonical_id(crate::mobile::id_map::IdKind::User, &sender_id),
+        )
+    } else {
+        (thread_id, sender_id)
+    };
+
     let incoming = IncomingMessage {
-        account_id: app.zalo.uid().unwrap_or_default(),
+        account_id: app.zalo.active_uid().unwrap_or_default(),
         thread_type,
         thread_id,
         sender_id,
@@ -275,6 +309,8 @@ pub(super) async fn test_autoreply(
         "dung_cong_cu": res.dung_cong_cu,
         "tools_used": res.tools_used,
         "tool_rounds": res.tool_rounds,
+        "chi_noi_dung": res.chi_noi_dung,
+        "kiem_can_cu": res.kiem_can_cu,
     }))
     .into_response()
 }

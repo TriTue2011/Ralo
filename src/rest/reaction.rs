@@ -3,10 +3,10 @@ use std::sync::Arc;
 use axum::{Json, extract::{Request, State}, http::StatusCode, response::{IntoResponse, Response}};
 use serde_json::json;
 
-use super::{App, error, m7_account};
+use super::{App, error};
 
 pub(super) async fn list(State(app): State<Arc<App>>, request: Request) -> Response {
-    let receive = match m7_account::receiving(&app, &request) { Ok(value) => value, Err(error) => return error };
+    let ingress = match super::receive::local_ingress(&app, request.headers()) { Ok(value) => value, Err(error) => return error };
     let url = reqwest::Url::parse(&format!("http://local.invalid/?{}", request.uri().query().unwrap_or(""))).unwrap();
     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
     let kind = query.get("thread_type").map(|value| value.as_ref()).filter(|value| !value.is_empty()).unwrap_or("user");
@@ -14,10 +14,47 @@ pub(super) async fn list(State(app): State<Arc<App>>, request: Request) -> Respo
     if !matches!(kind, "user" | "group") || thread.is_empty() {
         return error(StatusCode::BAD_REQUEST, "thieu thread_type/thread_id");
     }
-    let reactions = receive.ingress.reactions.clone();
+    let reactions = ingress.reactions.clone();
     let (kind, thread) = (kind.to_owned(), thread.to_owned());
+    let id_map_opt = (app.zalo.mode() == crate::accounts::SessionMode::Mobile)
+        .then(|| app.zalo.mobile.id_map());
+    let (canonical, aliases) = if let Some(ref id_map) = id_map_opt {
+        let id_kind = if kind == "group" {
+            crate::mobile::id_map::IdKind::Group
+        } else {
+            crate::mobile::id_map::IdKind::User
+        };
+        let canonical = id_map.canonical_id(id_kind, &thread);
+        let mut aliases = id_map.alias_ids(id_kind, &thread);
+        if aliases.is_empty() {
+            aliases.push(thread.clone());
+        }
+        (if canonical.is_empty() { thread.clone() } else { canonical }, Some(aliases))
+    } else {
+        (thread.clone(), None)
+    };
     let value = tokio::task::spawn_blocking(move || {
-        json!({"reactions":reactions.for_thread(&kind, &thread),"thread_id":thread,"type":kind})
+        let mut map = if let Some(aliases) = aliases {
+            reactions.for_threads(&kind, &aliases)
+        } else {
+            reactions.for_thread(&kind, &thread)
+        };
+        if let Some(ref id_map) = id_map_opt
+            && let Some(msgs_obj) = map.as_object_mut()
+        {
+            for senders_val in msgs_obj.values_mut() {
+                if let Some(senders_obj) = senders_val.as_object_mut() {
+                    let old = std::mem::take(senders_obj);
+                    for (sender, icon) in old {
+                        let canon_sender = id_map.canonical_id(crate::mobile::id_map::IdKind::User, &sender);
+                        if canon_sender == sender || !senders_obj.contains_key(&canon_sender) {
+                            senders_obj.insert(canon_sender, icon);
+                        }
+                    }
+                }
+            }
+        }
+        json!({"reactions":map,"thread_id":canonical,"type":kind})
     }).await.unwrap();
     Json(value).into_response()
 }

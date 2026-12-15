@@ -13,12 +13,13 @@ pub const PLACEHOLDER_STRANGER: &str = "Người lạ";
 pub const PLACEHOLDER_USER: &str = "Người dùng Ralo";
 pub const PLACEHOLDER_GROUP: &str = "Nhóm Ralo";
 pub const PLACEHOLDER_GROUP_MEMBER: &str = "Thành viên nhóm";
+pub const PLACEHOLDER_OA: &str = "Tài khoản OA";
 pub const MY_DOCUMENTS_NAME: &str = "My Documents";
 /// Tên giữ chỗ CŨ (trước khi đổi tên Ralo 27/11) còn trong DB — vẫn coi là «chưa biết tên» để được làm mới.
 const LEGACY_PLACEHOLDERS: [&str; 2] = ["Người dùng Zalo", "Nhóm Zalo"];
 
 pub fn is_placeholder_name(name: &str) -> bool {
-    matches!(name.trim(), "" | "Tôi" | PLACEHOLDER_STRANGER | PLACEHOLDER_USER | PLACEHOLDER_GROUP | PLACEHOLDER_GROUP_MEMBER) || LEGACY_PLACEHOLDERS.contains(&name.trim())
+    matches!(name.trim(), "" | "Tôi" | PLACEHOLDER_STRANGER | PLACEHOLDER_USER | PLACEHOLDER_GROUP | PLACEHOLDER_GROUP_MEMBER | PLACEHOLDER_OA) || LEGACY_PLACEHOLDERS.contains(&name.trim())
 }
 
 pub fn is_valid_display_name(name: &str, id: &str) -> bool {
@@ -31,8 +32,60 @@ pub fn placeholder_for(kind: &str, status: &str) -> &'static str {
         PLACEHOLDER_GROUP
     } else if status == "stranger" {
         PLACEHOLDER_STRANGER
+    } else if status == "oa" {
+        PLACEHOLDER_OA
     } else {
         PLACEHOLDER_USER
+    }
+}
+
+/// Dựng tên nhóm dự phòng từ danh sách thành viên/người gửi đã biết (giống Zalo khi nhóm chưa đặt tên),
+/// tránh trả về chuỗi giữ chỗ cố định `"Nhóm Ralo"`.
+pub fn fallback_group_name(members_or_senders: &[String], thread_id: &str) -> String {
+    let tid = thread_id.trim();
+    let char_count = tid.chars().count();
+    let short_id: String = if char_count > 4 {
+        tid.chars().skip(char_count - 4).collect()
+    } else {
+        tid.to_owned()
+    };
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut saw_self = false;
+    for raw in members_or_senders {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower == "bạn" {
+            saw_self = true;
+            continue;
+        }
+        if !is_valid_display_name(trimmed, tid) {
+            continue;
+        }
+        if seen.insert(lower) {
+            names.push(trimmed.to_owned());
+            if names.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if !names.is_empty() {
+        return names.join(", ");
+    }
+    if saw_self {
+        return if short_id.is_empty() {
+            "Nhóm (Bạn)".to_owned()
+        } else {
+            format!("Nhóm (Bạn) #{short_id}")
+        };
+    }
+    if short_id.is_empty() {
+        "Nhóm chưa đặt tên".to_owned()
+    } else {
+        format!("Nhóm #{short_id}")
     }
 }
 
@@ -340,11 +393,30 @@ struct BookInner {
     ready: bool,
     synced_at: f64,
     send2me_id: String,
+    own_mobile_uid: String,
     friends: std::collections::HashMap<String, String>,
     groups: std::collections::HashMap<String, String>,
     profiles: std::collections::HashMap<String, String>,
+    avatars: std::collections::HashMap<String, String>,
     meta: std::collections::HashMap<String, ContactMeta>,
     ensurer: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
+    id_map: Option<Arc<crate::mobile::id_map::IdMapStore>>,
+}
+
+fn lookup_name_in_inner(inner: &BookInner, kind: &str, id: &str) -> Option<String> {
+    if kind == "group" {
+        return inner.groups.get(id).filter(|s| is_valid_display_name(s, id)).cloned();
+    }
+    inner.friends.get(id).filter(|s| is_valid_display_name(s, id))
+        .or_else(|| inner.profiles.get(id).filter(|s| is_valid_display_name(s, id)))
+        .cloned()
+        .or_else(|| {
+            if !inner.send2me_id.is_empty() && inner.send2me_id == id {
+                Some(MY_DOCUMENTS_NAME.to_owned())
+            } else {
+                None
+            }
+        })
 }
 
 /// Bảng tra tên bạn/nhóm/hồ sơ và trạng thái kết bạn dùng chung trong phiên.
@@ -356,6 +428,35 @@ impl ContactBook {
 
     pub fn set_ensurer(&self, ensurer: Arc<dyn Fn(&[String]) + Send + Sync>) {
         self.0.write().unwrap().ensurer = Some(ensurer);
+    }
+
+    pub fn set_id_map(&self, id_map: Arc<crate::mobile::id_map::IdMapStore>) {
+        self.0.write().unwrap().id_map = Some(id_map);
+    }
+
+    pub fn set_own_mobile_uid(&self, uid: &str) {
+        self.0.write().unwrap().own_mobile_uid = uid.trim().to_owned();
+    }
+
+    pub fn canonicalize_user_id(&self, uid: &str, own: &str) -> String {
+        let t = uid.trim();
+        if t.is_empty() || t == "0" || t == "-1" {
+            return t.to_owned();
+        }
+        let (own_mob, id_map) = {
+            let inner = self.0.read().unwrap();
+            (inner.own_mobile_uid.clone(), inner.id_map.clone())
+        };
+        if !own_mob.is_empty() && t == own_mob && !own.trim().is_empty() {
+            return own.trim().to_owned();
+        }
+        if let Some(map) = id_map {
+            let canon = map.canonical_id(crate::mobile::id_map::IdKind::User, t);
+            if !canon.is_empty() {
+                return canon;
+            }
+        }
+        t.to_owned()
     }
 
     pub fn ensure_profiles(&self, ids: &[String]) {
@@ -439,7 +540,18 @@ impl ContactBook {
     }
 
     pub fn remember_profile(&self, id: &str, name: &str) {
+        let raw_id = id.trim();
         let name = name.trim();
+        if raw_id.is_empty() || !is_valid_display_name(name, raw_id) {
+            return;
+        }
+        let id_map = self.0.read().unwrap().id_map.clone();
+        let key: std::borrow::Cow<'_, str> = if let Some(map) = id_map {
+            std::borrow::Cow::Owned(map.canonical_id(crate::mobile::id_map::IdKind::User, raw_id))
+        } else {
+            std::borrow::Cow::Borrowed(raw_id)
+        };
+        let id = key.as_ref();
         if !profiles::valid_id(id) || !is_valid_display_name(name, id) { return; }
         let mut inner = self.0.write().unwrap();
         if inner.profiles.len() >= 10000 && !inner.profiles.contains_key(id) {
@@ -448,14 +560,70 @@ impl ContactBook {
         inner.profiles.insert(id.to_owned(), name.to_owned());
     }
 
+    pub fn avatar(&self, id: &str) -> Option<String> {
+        if id.is_empty() {
+            return None;
+        }
+        let id_map = {
+            let inner = self.0.read().unwrap();
+            if let Some(av) = inner.avatars.get(id).filter(|s| !s.is_empty()) {
+                return Some(av.clone());
+            }
+            inner.id_map.clone()
+        };
+        let map = id_map?;
+        let aliases = map.alias_ids(crate::mobile::id_map::IdKind::User, id);
+        let inner = self.0.read().unwrap();
+        for alias in &aliases {
+            if alias == id {
+                continue;
+            }
+            if let Some(av) = inner.avatars.get(alias.as_str()).filter(|s| !s.is_empty()) {
+                return Some(av.clone());
+            }
+        }
+        None
+    }
+
+    pub fn remember_avatar(&self, id: &str, avatar: &str) {
+        let id_map = self.0.read().unwrap().id_map.clone();
+        let key: std::borrow::Cow<'_, str> = if let Some(map) = id_map {
+            std::borrow::Cow::Owned(map.canonical_id(crate::mobile::id_map::IdKind::User, id.trim()))
+        } else {
+            std::borrow::Cow::Borrowed(id)
+        };
+        let id = key.as_ref();
+        let trimmed = avatar.trim();
+        if !profiles::valid_id(id)
+            || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        {
+            return;
+        }
+        let mut inner = self.0.write().unwrap();
+        if inner.avatars.len() >= 10000 && !inner.avatars.contains_key(id) {
+            if let Some(oldest) = inner.avatars.keys().next().cloned() {
+                inner.avatars.remove(&oldest);
+            }
+        }
+        inner.avatars.insert(id.to_owned(), trimmed.to_owned());
+    }
+
     pub fn update_contacts(&self, data: &Value) {
         let send2me_id = self.0.read().unwrap().send2me_id.clone();
         let mut friends = std::collections::HashMap::new();
         let mut friend_metas = Vec::new();
+        let mut friend_avatars = Vec::new();
         for row in data["friends"]["rows"].as_array().into_iter().flatten() {
             let id = text(&row["id"]);
             if !id.is_empty() {
                 friends.insert(id.clone(), text(&row["name"]));
+                let av = text(&row["avatar"]);
+                let av_trimmed = av.trim();
+                if profiles::valid_id(&id)
+                    && (av_trimmed.starts_with("https://") || av_trimmed.starts_with("http://"))
+                {
+                    friend_avatars.push((id.clone(), av_trimmed.to_owned()));
+                }
                 let meta = classify_contact_meta(row, !send2me_id.is_empty() && id == send2me_id, false);
                 if !meta.is_empty() {
                     friend_metas.push((id, meta));
@@ -487,6 +655,14 @@ impl ContactBook {
                 inner.meta.insert(fid, meta);
             }
         }
+        for (fid, av) in friend_avatars {
+            if inner.avatars.len() >= 10000 && !inner.avatars.contains_key(&fid) {
+                if let Some(oldest) = inner.avatars.keys().next().cloned() {
+                    inner.avatars.remove(&oldest);
+                }
+            }
+            inner.avatars.insert(fid, av);
+        }
         for (mid, mname) in top_member_names {
             if inner.profiles.len() >= 10000 && !inner.profiles.contains_key(&mid) { continue; }
             inner.profiles.entry(mid).or_insert(mname);
@@ -507,6 +683,16 @@ impl ContactBook {
                     } else if inner.meta.len() < 10000 {
                         inner.meta.insert(id.clone(), meta);
                     }
+                }
+                let av = text(&row["avatar"]);
+                let av_trimmed = av.trim();
+                if av_trimmed.starts_with("https://") || av_trimmed.starts_with("http://") {
+                    if inner.avatars.len() >= 10000 && !inner.avatars.contains_key(&id) {
+                        if let Some(oldest) = inner.avatars.keys().next().cloned() {
+                            inner.avatars.remove(&oldest);
+                        }
+                    }
+                    inner.avatars.insert(id.clone(), av_trimmed.to_owned());
                 }
             }
             if profiles::valid_id(&id) && is_valid_display_name(&name, &id) {
@@ -574,20 +760,33 @@ impl ContactBook {
 
     pub fn name(&self, kind: &str, id: &str) -> Option<String> {
         if id.is_empty() { return None; }
-        let inner = self.0.read().unwrap();
-        if kind == "group" {
-            return inner.groups.get(id).filter(|s| is_valid_display_name(s, id)).cloned();
-        }
-        inner.friends.get(id).filter(|s| is_valid_display_name(s, id))
-            .or_else(|| inner.profiles.get(id).filter(|s| is_valid_display_name(s, id)))
-            .cloned()
-            .or_else(|| {
-                if !inner.send2me_id.is_empty() && inner.send2me_id == id {
-                    Some(MY_DOCUMENTS_NAME.to_owned())
-                } else {
-                    None
+        let id_map = {
+            let inner = self.0.read().unwrap();
+            if let Some(name) = lookup_name_in_inner(&inner, kind, id) {
+                return Some(name);
+            }
+            inner.id_map.clone()
+        };
+        if let Some(map) = id_map {
+            let id_kind = if kind == "group" {
+                crate::mobile::id_map::IdKind::Group
+            } else {
+                crate::mobile::id_map::IdKind::User
+            };
+            let aliases = map.alias_ids(id_kind, id);
+            let inner = self.0.read().unwrap();
+            for alias in &aliases {
+                if alias.as_str() == id {
+                    continue;
                 }
-            })
+                if let Some(found) = lookup_name_in_inner(&inner, kind, alias) {
+                    if is_valid_display_name(&found, id) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn display_name(&self, kind: &str, id: &str, own: &str, candidate: &str) -> String {
@@ -662,6 +861,10 @@ impl Contacts {
         if !profiles::valid_id(uid) { return Ok(String::new()); }
         let ver = if uid.contains('_') { uid.to_owned() } else { format!("{uid}_0") };
         let raw = self.fetch_profiles_v2_batch(&[ver], 0).await?;
+        let fetched = profiles::rows(&raw);
+        if !fetched.is_empty() {
+            self.book.update_profiles(&fetched);
+        }
         Ok(profile_names::find_name(&raw, uid))
     }
     /// Gọi thô `/api/social/friend/getprofiles/v2` cho một loạt `<uid>_<pversion>`, trả JSON

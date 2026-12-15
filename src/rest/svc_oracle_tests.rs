@@ -34,7 +34,16 @@ fn same(actual:&Value,expected:&Value,label:&str) {
 #[derive(Clone)]
 struct Oracle(Arc<Mutex<VecDeque<Value>>>);
 async fn upstream(State(state):State<Oracle>,request:Request)->Response {
-    let expected=state.0.lock().unwrap().pop_front().expect("unexpected Zalo call");
+    let expected={
+        let mut queue=state.0.lock().unwrap();
+        if request.uri().path().ends_with("/conv/autodelete/getConvers")
+            && queue.front().is_none_or(|e| e["path"].as_str()!=Some("/api/conv/autodelete/getConvers"))
+        {
+            drop(queue);
+            return Json(json!({"error_code":0,"data":crypto::session_encrypt(KEY,&json!({"error_code":0,"data":{"convers":[]}})).unwrap()})).into_response();
+        }
+        queue.pop_front().expect("unexpected Zalo call")
+    };
     let method=request.method().to_string();assert_eq!(method,if expected["method"]=="POST_QUERY" {"POST"} else {expected["method"].as_str().unwrap()});
     assert_eq!(request.uri().path(),expected["path"].as_str().unwrap());
     assert_eq!(request.headers()[header::COOKIE],"zpw_sek=fake-cookie");
@@ -99,7 +108,13 @@ async fn every_declared_service_matches_python_on_fake_zalo() {
             let response=send(&app,"POST",&format!("/api/svc/{action}"),&cookie,case["input"].to_string()).await;
             assert_eq!(response.0,200,"{action}: {}",response.2);
             assert_eq!(response.2["action"],*action);assert_eq!(response.2["ok"],true);
-            assert_eq!(response.2["data"],json!({"fake":"reply","items":[{"id":"fake-result"}]}));
+            let mut data=response.2["data"].clone();
+            // Phần riêng Ralo: ẩn trò chuyện có mã PIN ⇒ get_hidden_conversations báo thêm has_pin (bool); phần còn lại vẫn phải khớp Python.
+            if action=="get_hidden_conversations" {
+                assert!(data["has_pin"].is_boolean(),"{action}: thiếu has_pin: {data}");
+                data.as_object_mut().unwrap().remove("has_pin");
+            }
+            assert_eq!(data,json!({"fake":"reply","items":[{"id":"fake-result"}]}),"{action}");
             assert_eq!(response.2.get("source").is_some(),entry["kind"]=="zca");
             if entry["kind"]=="zca"{assert_eq!(response.2["unverified"],true);}
             assert!(state.0.lock().unwrap().is_empty(),"missing calls: {action}");cases+=1;

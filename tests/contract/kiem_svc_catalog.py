@@ -109,8 +109,8 @@ def refresh_svc(table, names):
     def spec(action, thread, endpoint, params=None, **extra):
         table[action] = {"thread": thread, "wire": {"endpoint": endpoint, **({"params": params} if params is not None else {}), **extra}}
     spec("send_sticker", "both", ["POST","chat","/api/message/sticker"],
-         {"toid":["thread"], "stickerId":["id","sticker_id"], "cateId":["value","cate_id",""], "type":["value","sticker_type",""],"clientId":["client_id"],"imei":["imei"],"ttl":0},
-         group=["POST","group","/api/group/sticker"],group_params={"grid":["thread"], "stickerId":["id","sticker_id"], "cateId":["value","cate_id",""], "type":["value","sticker_type",""],"clientId":["client_id"],"imei":["imei"],"ttl":0})
+         {"toid":["thread"], "stickerId":["id","sticker_id"], "cateId":["value","cate_id",""], "type":["value","sticker_type",""],"clientId":["client_id"],"imei":["imei"],"ttl":["int","ttl",0]},
+         group=["POST","group","/api/group/sticker"],group_params={"grid":["thread"], "stickerId":["id","sticker_id"], "cateId":["value","cate_id",""], "type":["value","sticker_type",""],"clientId":["client_id"],"imei":["imei"],"ttl":["int","ttl",0]})
     spec("delete_chat","both",["POST","chat","/api/message/deleteconver"],
          {"toid":["thread"],"onlyMe":1,"imei":["imei"],"cliMsgId":["optional_int","cli_msg_id"],"conver":["optional_text","conver"]},
          group=["POST","group","/api/group/deleteconver"],group_params={"grid":["thread"],"onlyMe":1,"imei":["imei"],"cliMsgId":["optional_int","cli_msg_id"],"conver":["optional_text","conver"]})

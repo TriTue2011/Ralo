@@ -60,7 +60,7 @@ impl AccountQr {
         state.user_agent = normalized_ua.clone();
         let options=match source.login_options(chosen, add, normalized_ua.as_deref()) {
             Ok(options)=>options,
-            Err(error)=>{state.state="error";state.error=error.to_string();return;}
+            Err(error)=>{state.state="error";state.add=false;state.error=error.to_string();return;}
         };
         state.client = Some(options.client);
         let generation = state.generation;
@@ -84,7 +84,7 @@ impl AccountQr {
             .unwrap_or(Err(qr_login::Error::Expired));
         let mut state = self.state.lock().unwrap();
         if state.generation != generation { return; }
-        state.worker = None; state.image = None;
+        state.worker = None; state.image = None; state.add = false;
         let result = result.and_then(|login| {
             if let Some(uid) = login.config.get("uid") {
                 let uid_text = |uid: &Value| match uid {
@@ -130,6 +130,11 @@ impl AccountQr {
         state.state = "idle"; state.error.clear(); state.wait_seconds = 0;
         state.flags = None; state.image = None; state.result = None; state.client = None; state.user_agent = None;
         state.owner = Weak::new(); state.add = false;
+    }
+
+    pub(super) fn is_adding(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.add && matches!(state.state, "waiting" | "scanned")
     }
 
     pub(super) fn status(&self, selected: &AccountRuntime) -> Value {

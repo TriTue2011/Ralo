@@ -1253,7 +1253,7 @@ async fn upgrade_video_rest_request_accept_reject_and_account_isolation() {
 }
 
 #[tokio::test]
-async fn web_session_rejects_call_endpoints_with_clear_error_without_hitting_voicecall() {
+async fn web_session_call_request_reaches_voicecall_without_409() {
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_handler = hits.clone();
     let fake = FakeZalo::spawn(Router::new().route(
@@ -1280,6 +1280,8 @@ async fn web_session_rejects_call_endpoints_with_clear_error_without_hitting_voi
         .unwrap(),
     )
     .unwrap();
+    crate::accounts::Accounts::open(&root.0, None)
+        .set_mode("fake-own", crate::accounts::SessionMode::Web).unwrap();
     let app = router_with_endpoints(
         root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
         ZaloEndpoints::loopback(fake.addr),
@@ -1294,23 +1296,16 @@ async fn web_session_rejects_call_endpoints_with_clear_error_without_hitting_voi
         r#"{"callee_id":"peer-1"}"#,
     )
     .await;
-    assert_eq!(req_code, 409, "{req_body}");
-    assert_eq!(req_body["ok"], false, "{req_body}");
-    assert_eq!(req_body["error"], "goi_dien_can_dang_nhap_pc", "{req_body}");
-    assert_eq!(req_body["hint"], "Gọi điện cần đăng nhập kiểu PC", "{req_body}");
-
-    let (ans_code, _, ans_body) = send(&app, "POST", "/api/call/answer", &cookie, "{}").await;
-    assert_eq!(ans_code, 409, "{ans_body}");
-    assert_eq!(ans_body["ok"], false, "{ans_body}");
-    assert_eq!(ans_body["error"], "goi_dien_can_dang_nhap_pc", "{ans_body}");
-    assert_eq!(ans_body["hint"], "Gọi điện cần đăng nhập kiểu PC", "{ans_body}");
-
-    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    assert_ne!(req_code, 409, "{req_body}");
+    assert!(hits.load(Ordering::Relaxed) > 0, "{req_code}: {req_body}");
+    let trace = std::fs::read_to_string(root.0.join("calltrace/_chung.log")).unwrap_or_default();
+    let (_, _, traces) = send(&app, "GET", "/api/calltrace", &cookie, "").await;
+    assert!(!trace.contains("goi_dien_can_dang_nhap_pc"), "{traces}");
     send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
 }
 
 #[tokio::test]
-async fn web_session_rejects_call_routes_with_409_and_incoming_sends_zero_voicecall() {
+async fn web_session_call_routes_and_incoming_are_enabled() {
     let fake = CallIngressFake::default();
     let any_voice_signals = Arc::new(AtomicUsize::new(0));
     let server = FakeZalo::spawn(
@@ -1349,6 +1344,8 @@ async fn web_session_rejects_call_routes_with_409_and_incoming_sends_zero_voicec
         &serde_json::to_vec(&json!({"call_webhook_url": format!("http://{}/hook", server.addr)})).unwrap(),
     )
     .unwrap();
+    crate::accounts::Accounts::open(&root.0, None)
+        .set_mode("fake-own", crate::accounts::SessionMode::Web).unwrap();
     let app = router_with_endpoints(
         root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
         ZaloEndpoints::loopback(server.addr),
@@ -1360,14 +1357,12 @@ async fn web_session_rejects_call_routes_with_409_and_incoming_sends_zero_voicec
     let (code, _, calls) = send(&app, "GET", "/api/calls", &cookie, "").await;
     assert_eq!(code, 200);
     assert_eq!(calls["calls"].as_array().unwrap().len(), 1);
-    assert_eq!(calls["calls"][0]["status"], "ended");
-    assert_eq!(calls["calls"][0]["detail"], "web_incoming_only");
-    assert!(calls["active"].is_null());
+    assert_eq!(calls["calls"][0]["status"], "incoming");
+    assert_eq!(calls["active"]["call_id"], "777");
 
     let hook = fake.webhooks.lock().unwrap()[0].clone();
     assert_eq!(hook["type"], "call.incoming");
-    assert_eq!(hook["web_only"], true);
-    assert_eq!(hook["notice"], "Cuộc gọi đến — nhận trên điện thoại/Zalo PC");
+    assert!(hook["web_only"].is_null());
 
     for (path, payload) in [
         ("/api/call/request", r#"{"callee_id":"synthetic-peer"}"#),
@@ -1380,20 +1375,11 @@ async fn web_session_rejects_call_routes_with_409_and_incoming_sends_zero_voicec
         ("/api/call/video", r#"{"call_id":777,"action":"start"}"#),
     ] {
         let (code, _, body) = send(&app, "POST", path, &cookie, payload).await;
-        assert_eq!(code, 409, "expected 409 for {path}, got {code}: {body}");
-        assert_eq!(body["ok"], false, "{path}: {body}");
-        assert_eq!(body["error"], "goi_dien_can_dang_nhap_pc", "{path}: {body}");
-        assert_eq!(body["hint"], "Gọi điện cần đăng nhập kiểu PC", "{path}: {body}");
+        assert_ne!(body["error"], "goi_dien_can_dang_nhap_pc", "{path}: {code} {body}");
     }
-
     let (code, say_body) = multipart(&app, &cookie).await;
-    assert_eq!(code, 409, "{say_body}");
-    assert_eq!(say_body["ok"], false, "{say_body}");
-    assert_eq!(say_body["error"], "goi_dien_can_dang_nhap_pc", "{say_body}");
-    assert_eq!(say_body["hint"], "Gọi điện cần đăng nhập kiểu PC", "{say_body}");
-
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(any_voice_signals.load(Ordering::Relaxed), 0);
+    assert_ne!(say_body["error"], "goi_dien_can_dang_nhap_pc", "{code} {say_body}");
+    assert!(any_voice_signals.load(Ordering::Relaxed) > 0);
     send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
 }
 
@@ -1658,5 +1644,131 @@ async fn media_status_reports_live_video_viewers_and_drop_guard_decrements_on_di
     .await;
     assert_eq!(end_code, 200, "{end_body}");
     assert_eq!(end_body["ended_call_id"], id);
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test]
+async fn video_mode_auto_reresolves_from_standby_and_excludes_browser_placeholder() {
+    let wire = CallIngressFake::default();
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/99101/", get(ctrl_poll))
+            .route("/api/voicecall/{*path}", get(voice_signal))
+            .with_state(wire.clone()),
+    )
+    .await;
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": CALL_KEY,
+            "device_id": "synthetic-device",
+            "client": "pc",
+            "poll_ctl_urls": [format!("http://{}/99101", server.addr)]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let media = Arc::new(RestFakeMedia::default());
+    let app = super::router_with_call_transport(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(server.addr),
+        Some(media.clone()),
+    );
+    let cookie = login_ok(&app).await;
+    until_call(|| wire.signals.load(Ordering::Relaxed) > 0).await;
+
+    let (code, _, answered) = send(
+        &app,
+        "POST",
+        "/api/call/answer",
+        &cookie,
+        r#"{"call_id":777,"mic_url":"off","speaker_url":"off","camera_url":"browser"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{answered}");
+    assert_eq!(answered["ok"], true, "{answered}");
+
+    // Without standby or default HA camera, mode=auto must fail with chua_co_camera
+    // and status must report standby_camera=false even when camera_url is "browser".
+    let (code, _, no_cam) = send(
+        &app,
+        "POST",
+        "/api/call/video",
+        &cookie,
+        r#"{"call_id":777,"action":"start","target":"video","mode":"auto"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{no_cam}");
+    assert_eq!(no_cam, json!({"ok": false, "error": "chua_co_camera"}));
+
+    let (code, _, status_no_cam) = send(
+        &app,
+        "POST",
+        "/api/call/media",
+        &cookie,
+        r#"{"call_id":777,"action":"status"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{status_no_cam}");
+    assert_eq!(status_no_cam["ok"], true, "{status_no_cam}");
+    assert_eq!(status_no_cam["standby_camera"], false, "{status_no_cam}");
+
+    // Remember a standby camera, switch to "browser", then switch back with mode=auto.
+    let (code, _, standby) = send(
+        &app,
+        "POST",
+        "/api/call/media",
+        &cookie,
+        r#"{"call_id":777,"action":"standby","standby_camera_url":"test"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{standby}");
+    assert_eq!(standby["standby"], json!(["camera_url"]));
+
+    let (code, _, browser_cam) = send(
+        &app,
+        "POST",
+        "/api/call/video",
+        &cookie,
+        r#"{"call_id":777,"action":"start","target":"video","camera_url":"browser"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{browser_cam}");
+    assert_eq!(browser_cam["ok"], true, "{browser_cam}");
+    assert_eq!(
+        media.commands.lock().unwrap().last().unwrap().2["camera_url"],
+        "browser"
+    );
+
+    let (code, _, auto_cam) = send(
+        &app,
+        "POST",
+        "/api/call/video",
+        &cookie,
+        r#"{"call_id":777,"action":"start","target":"video","mode":"auto"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{auto_cam}");
+    assert_eq!(auto_cam["ok"], true, "{auto_cam}");
+    assert_eq!(
+        media.commands.lock().unwrap().last().unwrap().2["camera_url"],
+        "test"
+    );
+
+    let (code, _, status_with_cam) = send(
+        &app,
+        "POST",
+        "/api/call/media",
+        &cookie,
+        r#"{"call_id":777,"action":"status"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{status_with_cam}");
+    assert_eq!(status_with_cam["standby_camera"], true, "{status_with_cam}");
+
+    send(&app, "POST", "/api/call/end", &cookie, r#"{"call_id":777}"#).await;
     send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
 }

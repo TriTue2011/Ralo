@@ -729,7 +729,7 @@ test("ZALO-FONT-POP: nút «Aa» (trong ô soạn) mở bảng định dạng + 
   assert.match(app, /\$\("btn-font"\)\.addEventListener\("click", toggleFontPop\)/, "nút Aa được nối với bảng phông");
   await evaluate(`const st = document.createElement("style"); st.textContent = ${JSON.stringify(css)}; document.head.append(st);
     document.body.innerHTML = '<header class="head"><button class="icon-btn back" id="chat-back"></button><span class="av" id="chat-av"></span>' +
-      '<div class="head-main"><div class="head-name" id="chat-name">Nguyễn Việt</div></div>' +
+      '<div class="head-main"><div class="head-name" id="chat-name">Lê Văn Thử</div></div>' +
       '<button class="icon-btn" id="btn-call"></button><button class="icon-btn" id="btn-video"></button><button class="icon-btn" id="btn-info"></button></header>' +
       '<div class="composer"><div class="ctools"><button class="icon-btn" id="btn-more"></button><button class="icon-btn" id="btn-img"></button><button class="icon-btn" id="btn-attach"></button><button class="icon-btn" id="btn-sticker"></button><button class="icon-btn" id="btn-rec"></button></div>' +
       '<div class="cinput"><button class="icon-btn font-btn" id="btn-font" type="button" aria-expanded="false">Aa</button><div id="msg-in" class="msg-in is-empty" contenteditable="true"></div><button class="icon-btn" id="btn-emoji"></button></div></div>';

@@ -1097,7 +1097,6 @@ async fn request_audio_to_video_call(
             .await
             .map_err(send::upstream)
     } else {
-        receive.calls.ensure_pc_session().map_err(call_service_err)?;
         if call.status != "answered" {
             return Err(call_service_err(CallServiceError::Business("chua_nghe_may")));
         }
@@ -1394,6 +1393,16 @@ async fn get_o_a_profile(receive: &Receive, body: &Value) -> Result<Value, Respo
         .or_else(|| profile.get("oa"))
         .cloned()
         .unwrap_or(Value::Null);
+
+    if !display_name.is_empty() || !avatar.is_empty() {
+        let mut row = json!({
+            "id": oa_id,
+            "name": display_name,
+            "avatar": avatar,
+        });
+        meta.attach_to_value(&mut row);
+        receive.contacts.book().update_profiles(&[row]);
+    }
 
     Ok(json!({
         "oa_id": oa_id,

@@ -255,49 +255,92 @@ pub fn allocation(value:&Value)->Option<RelayInfo> {
     let session=text(&get(&ls,&["sessId","session"]));let token=text(&get(&ls,&["token"]));
     let key=explicit_key(&ls);
     Some(RelayInfo {rtp_address:primary.rtp_address,rtcp_address:primary.rtcp_address,
-        token:if token.is_empty(){session.clone()}else{token},session_id:session,srtp_key:key,srtp_key_candidates:Vec::new(),srtp_auto_plain:false,backup_relays:relays,
+        token:if token.is_empty(){session.clone()}else{token},session_id:session,srtp_key:key,srtp_key_candidates:Vec::new(),srtp_auto_plain:false,srtp_fallback_plain:false,is_mobile:false,backup_relays:relays,
         local_session:u32_id(&get(&ls,&["fromId"])),peer_session:u32_id(&get(&ls,&["toId"])),codec:text(&get(&ls,&["codec"]))})
 }
-/// Event relay wins. Each backup retains the event's session/role, never an allocation token.
-pub fn incoming(value:&Value,allocated:&RelayInfo)->RelayInfo {
-    let ls=layers(value);
-    let session=text(&get(&ls,&["session","sessId"]));
-    let from_event=allocation(value);
-    let has_event=from_event.is_some();
-    let mut relay=from_event.unwrap_or_else(||allocated.clone());
-    if has_event {
-        if !session.is_empty(){relay.session_id=session.clone();relay.token=session.clone();}
-        relay.local_session=u32_id(&get(&ls,&["uidTo"])).or(allocated.local_session);
-        relay.peer_session=u32_id(&get(&ls,&["uidFrom"])).or(allocated.peer_session);
-        for layer in &ls {
-            if let Some(results)=layer["serverResult"].as_array(){for result in results.iter().take(32) {
-                if !result["rtt"].is_number(){continue;}
-                if let Some(addr)=address(&result["rtp"]) {
-                    if addr.parse::<SocketAddr>().is_ok_and(|a|a.is_ipv6()){continue;}
-                    let ep=RelayEndpoint {rtp_address:addr.clone(),rtcp_address:addr};
-                    if ep.rtp_address!=relay.rtp_address&&!relay.backup_relays.contains(&ep){relay.backup_relays.push(ep);}
+/// Phân giải `(srtpMode, source_path)` cho chế độ ĐT: ưu tiên
+/// `extendData.srtpMode` trước, rồi tới `zrtc_config.srtpMode` (`zrtcConfig.srtpMode`)
+/// và sau đó mới tới các layer khác (`any_hit`). Khi chọn `srtpMode=1` kèm
+/// khóa, `incoming_mobile` vẫn bật `srtp_fallback_plain` sau khi answer để các
+/// peer gửi RTP thường vẫn hoạt động an toàn.
+/// Lưu ý: nhánh ưu tiên chính xác bên trong `libzrtc.so` (`zrtc::SrtpTransport` /
+/// `ZRtcConfig`) khi `extendData.srtpMode` và `zrtc_config.srtpMode` xung đột vẫn
+/// là `chưa xác định` vì `tham-khao/apk-26-11-02/` (`libzrtc.so`) không có trong
+/// worktree này và chưa thực hiện phép đo trên Android.
+pub fn mobile_srtp_mode_with_source(value: &Value) -> (Option<i64>, String) {
+    let mut pending = vec![(value.clone(), String::new(), 0usize, false, false)];
+    let mut cursor = 0usize;
+    let mut extend_hit: Option<(i64, String)> = None;
+    let mut zrtc_hit: Option<(i64, String)> = None;
+    let mut any_hit: Option<(i64, String)> = None;
+    while cursor < pending.len() && cursor < 64 {
+        let (layer, prefix, depth, in_extend, in_zrtc) = pending[cursor].clone();
+        let raw = &layer["srtpMode"];
+        if !raw.is_null() && raw.as_str() != Some("") {
+            let parsed = raw
+                .as_i64()
+                .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+            if let Some(m) = parsed {
+                let path = if prefix.is_empty() {
+                    "srtpMode".into()
+                } else {
+                    format!("{prefix}.srtpMode")
+                };
+                if in_extend && extend_hit.is_none() {
+                    extend_hit = Some((m, path.clone()));
                 }
-            }}
-        }
-        if !allocated.rtp_address.is_empty()&&!allocated.rtcp_address.is_empty() {
-            let alloc_primary=RelayEndpoint {rtp_address:allocated.rtp_address.clone(),rtcp_address:allocated.rtcp_address.clone()};
-            if alloc_primary.rtp_address!=relay.rtp_address&&!relay.backup_relays.contains(&alloc_primary) {
-                relay.backup_relays.push(alloc_primary);
+                if in_zrtc && zrtc_hit.is_none() {
+                    zrtc_hit = Some((m, path.clone()));
+                }
+                if any_hit.is_none() {
+                    any_hit = Some((m, path));
+                }
             }
         }
-        for ep in &allocated.backup_relays {
-            if ep.rtp_address!=relay.rtp_address&&!relay.backup_relays.contains(ep){relay.backup_relays.push(ep.clone());}
+        if depth < 6 {
+            for holder in ["params", "data", "zrtc_config", "zrtcConfig", "extendData", "callSetting"] {
+                if pending.len() >= 64 {
+                    break;
+                }
+                if let Some(child) = object(&layer[holder]) {
+                    let path = if prefix.is_empty() {
+                        holder.to_owned()
+                    } else {
+                        format!("{prefix}.{holder}")
+                    };
+                    let child_extend = in_extend || holder == "extendData";
+                    let child_zrtc = in_zrtc || matches!(holder, "zrtc_config" | "zrtcConfig");
+                    pending.push((child, path, depth + 1, child_extend, child_zrtc));
+                }
+            }
         }
+        cursor += 1;
     }
-    // Missing mode is not an explicit plain-RTP offer. Preserve the Python
-    // allocation-session key fallback, independently of the selected relay.
-    let mode = srtp_mode(&ls);
+    if let Some((m, path)) = extend_hit {
+        return (Some(m), path);
+    }
+    if let Some((m, path)) = zrtc_hit {
+        return (Some(m), path);
+    }
+    if let Some((m, path)) = any_hit {
+        return (Some(m), path);
+    }
+    (None, "-".into())
+}
+
+fn populate_incoming_srtp(
+    relay: &mut RelayInfo,
+    ls: &[Value],
+    session: &str,
+    allocated: &RelayInfo,
+    mode: Option<i64>,
+) {
     relay.srtp_key_candidates.clear();
     relay.srtp_key = None;
     if mode != Some(0) {
         let allocation_key = allocated.srtp_key.as_ref().filter(|key| key.len() == 30).cloned();
-        let event_key = explicit_key(&ls);
-        let caller_session_key = key_from_session(&session);
+        let event_key = explicit_key(ls);
+        let caller_session_key = key_from_session(session);
         let allocation_session_key = key_from_session(&allocated.session_id);
         relay.srtp_key = event_key.clone().or_else(|| allocation_key.clone())
             .or_else(|| if mode.is_none() {
@@ -316,8 +359,73 @@ pub fn incoming(value:&Value,allocated:&RelayInfo)->RelayInfo {
             }
         }
     }
-    relay.srtp_auto_plain = !has_srtp_mode(&ls) && relay.srtp_key.is_some();
-    sanitize_backups(&mut relay.backup_relays,&relay.rtp_address);
+    relay.srtp_auto_plain = !has_srtp_mode(ls) && relay.srtp_key.is_some();
+}
+
+fn incoming_core(value: &Value, ls: &[Value], allocated: &RelayInfo, mode: Option<i64>) -> RelayInfo {
+    let session = text(&get(ls, &["session", "sessId"]));
+    let from_event = allocation(value);
+    let has_event = from_event.is_some();
+    let mut relay = from_event.unwrap_or_else(|| allocated.clone());
+    if has_event {
+        if !session.is_empty() { relay.session_id = session.clone(); relay.token = session.clone(); }
+        relay.local_session = u32_id(&get(ls, &["uidTo"])).or(allocated.local_session);
+        relay.peer_session = u32_id(&get(ls, &["uidFrom"])).or(allocated.peer_session);
+        for layer in ls {
+            if let Some(results) = layer["serverResult"].as_array() {
+                for result in results.iter().take(32) {
+                    if !result["rtt"].is_number() { continue; }
+                    if let Some(addr) = address(&result["rtp"]) {
+                        if addr.parse::<SocketAddr>().is_ok_and(|a| a.is_ipv6()) { continue; }
+                        let ep = RelayEndpoint { rtp_address: addr.clone(), rtcp_address: addr };
+                        if ep.rtp_address != relay.rtp_address && !relay.backup_relays.contains(&ep) {
+                            relay.backup_relays.push(ep);
+                        }
+                    }
+                }
+            }
+        }
+        if !allocated.rtp_address.is_empty() && !allocated.rtcp_address.is_empty() {
+            let alloc_primary = RelayEndpoint { rtp_address: allocated.rtp_address.clone(), rtcp_address: allocated.rtcp_address.clone() };
+            if alloc_primary.rtp_address != relay.rtp_address && !relay.backup_relays.contains(&alloc_primary) {
+                relay.backup_relays.push(alloc_primary);
+            }
+        }
+        for ep in &allocated.backup_relays {
+            if ep.rtp_address != relay.rtp_address && !relay.backup_relays.contains(ep) {
+                relay.backup_relays.push(ep.clone());
+            }
+        }
+    }
+    // Missing mode is not an explicit plain-RTP offer. Preserve the Python
+    // allocation-session key fallback, independently of the selected relay.
+    populate_incoming_srtp(&mut relay, ls, &session, allocated, mode);
+    relay.is_mobile = false;
+    relay.srtp_fallback_plain = false;
+    sanitize_backups(&mut relay.backup_relays, &relay.rtp_address);
+    relay
+}
+
+/// Event relay wins. Each backup retains the event's session/role, never an allocation token.
+pub fn incoming(value:&Value,allocated:&RelayInfo)->RelayInfo {
+    let ls = layers(value);
+    let mode = srtp_mode(&ls);
+    incoming_core(value, &ls, allocated, mode)
+}
+
+/// Biến thể cho chế độ ĐT: ưu tiên `extendData.srtpMode` trước
+/// `zrtc_config.srtpMode` và các layer khác; khi `srtpMode=1` được chọn kèm
+/// khóa SRTP, bật `srtp_fallback_plain` để sau khi answer vẫn hạ về RTP thường
+/// an toàn nếu đối tác gửi RTP thường. Lưu ý: nhánh xung đột chính xác bên
+/// trong `libzrtc.so` (`zrtc::SrtpTransport` / `ZRtcConfig`) vẫn là
+/// `chưa xác định` vì `tham-khao/apk-26-11-02/` (`libzrtc.so`) không có trong
+/// worktree này và chưa thực hiện phép đo trên Android.
+pub fn incoming_mobile(value: &Value, allocated: &RelayInfo) -> RelayInfo {
+    let ls = layers(value);
+    let (mode, _) = mobile_srtp_mode_with_source(value);
+    let mut relay = incoming_core(value, &ls, allocated, mode);
+    relay.is_mobile = true;
+    relay.srtp_fallback_plain = relay.srtp_key.is_some();
     relay
 }
 pub fn resolve_11301_addresses(allocation:&Value,selected:&RelayEndpoint)->RelayEndpoint {
@@ -437,6 +545,50 @@ pub fn negotiate_codec(offered: &str) -> Result<String, &'static str> {
 pub fn negotiate_srtp_mode(offer: &Value, has_key: bool) -> i64 {
     if srtp_mode(&layers(offer)) == Some(0) { return 0; }
     i64::from(has_key)
+}
+
+/// Dựng `extendData` theo giao thức app ĐT (`platform=1`, `packetMode=2`, `srtpMode` khớp khóa worker).
+pub fn mobile_extend_with(relay: &RelayInfo, video: bool, early: bool, offer: &Value, opts: &ExtendOptions) -> String {
+    let mut ext = json!({
+        "callType": if video { 1 } else { 0 },
+        "fecTP": 0,
+        "fromNoti": 0,
+        "gccAudio": if opts.gcc_off { 0 } else { 1 },
+        "gccMode": if opts.gcc_off { 0 } else { 1 },
+        "gccSVLR": if opts.gcc_off { 0 } else { 1 },
+        "maxFT": 60,
+        "newZrtc": 1,
+        "p2p": [],
+        "packetMode": 2,
+        "platform": 1,
+        "rtcpMux": 1,
+        "sP2P": 0,
+        "select2side": 1,
+        "serverAddr": [{"rtcp": relay.rtcp_address, "rtp": relay.rtp_address}],
+        "spTcp": 0,
+        "srtcp": 0,
+        "srtpMode": i64::from(relay.srtp_key.is_some()),
+        "supportCallBusy": if early { 0 } else { 1 },
+        "tpType": 0,
+        "useRelay": 1,
+        "ver": 1
+    });
+    if video {
+        ext["supportHevcDecode"] = json!(0);
+        ext["negoVidQual"] = json!(1);
+        ext["video"] = json!({"codec": [{"name": "h264", "payload": 97}]});
+    }
+    if !relay.rtp_address.is_empty() {
+        ext["rtpServerAddr"] = json!(relay.rtp_address);
+    }
+    if video {
+        for layer in layers(offer) {
+            if let Some(flag) = layer.get("negoVidQual") {
+                ext["negoVidQual"] = flag.clone();
+            }
+        }
+    }
+    serde_json::to_string(&ext).unwrap()
 }
 
 pub fn native_extend_with(relay:&RelayInfo,video:bool,early:bool,offer:&Value,opts:&ExtendOptions)->String {
@@ -661,6 +813,8 @@ mod tests {
             srtp_key: Some(vec![7u8; 30]),
             srtp_key_candidates: Vec::new(),
             srtp_auto_plain: false,
+            srtp_fallback_plain: false,
+            is_mobile: false,
             backup_relays: vec![
                 RelayEndpoint { rtp_address: "8.8.4.4:4200".into(), rtcp_address: "8.8.4.4:4201".into() },
                 RelayEndpoint { rtp_address: "1.1.1.1:4200".into(), rtcp_address: "1.1.1.1:4201".into() },
@@ -951,5 +1105,123 @@ mod tests {
         assert_eq!(ev_rs.rtcp_address, "1.1.1.1:5201");
         assert_eq!(ev_rs.session_id, tok_offer);
         assert_eq!(ev_rs.srtp_key, key_from_session(&tok_offer));
+    }
+
+    #[test]
+    fn mobile_incoming_extend_data_srtp_zero_overrides_zrtc_config_srtp_one() {
+        let tok_offer = URL_SAFE_NO_PAD.encode([33u8; 115]);
+        let raw_key = "ExplicitMasterKey16Salt14Bytes";
+        let offer = json!({
+            "rtpAddress": "9.9.9.9:4200",
+            "session": tok_offer,
+            "zrtc_config": json!({"srtpMode": 1, "srtpKey": raw_key}).to_string(),
+            "extendData": json!({"callType": 0, "platform": 1, "packetMode": 2, "srtpMode": 0}).to_string(),
+        });
+        let (mode, src) = mobile_srtp_mode_with_source(&offer);
+        assert_eq!(mode, Some(0));
+        assert_eq!(src, "extendData.srtpMode");
+
+        let mobile = incoming_mobile(&offer, &RelayInfo::default());
+        assert!(mobile.is_mobile);
+        assert!(mobile.srtp_key.is_none());
+        assert!(!mobile.srtp_fallback_plain);
+        let mob_ext: Value = serde_json::from_str(&mobile_extend_with(&mobile, false, true, &offer, &ExtendOptions::default())).unwrap();
+        assert_eq!(mob_ext["platform"], 1);
+        assert_eq!(mob_ext["packetMode"], 2);
+        assert_eq!(mob_ext["srtpMode"], 0);
+        assert_eq!(mob_ext["callType"], 0);
+        assert!(mob_ext.get("video").is_none());
+        assert!(mob_ext.get("supportHevcDecode").is_none());
+        assert!(mob_ext.get("negoVidQual").is_none());
+
+        // PC path stays unchanged.
+        let pc = incoming(&offer, &RelayInfo::default());
+        assert!(!pc.is_mobile);
+        assert_eq!(pc.srtp_key.as_deref(), Some(raw_key.as_bytes()));
+        let pc_ext: Value = serde_json::from_str(&native_extend(&pc, false, true, &offer)).unwrap();
+        assert_eq!(pc_ext["platform"], 2);
+        assert_eq!(pc_ext["srtpMode"], 1);
+    }
+
+    #[test]
+    fn mobile_incoming_real_srtp_offer_keeps_srtp_and_arms_fallback_for_audio_and_video() {
+        let tok_offer = URL_SAFE_NO_PAD.encode([44u8; 115]);
+        let raw_key = "ExplicitMasterKey16Salt14Bytes";
+        let offer = json!({
+            "rtpAddress": "9.9.9.9:4200",
+            "session": tok_offer,
+            "zrtc_config": json!({"srtpMode": 1, "srtpKey": raw_key}).to_string(),
+            "extendData": json!({"callType": 1, "platform": 1, "packetMode": 2, "srtpMode": 1, "negoVidQual": 1}).to_string(),
+        });
+        let (mode, src) = mobile_srtp_mode_with_source(&offer);
+        assert_eq!(mode, Some(1));
+        assert_eq!(src, "extendData.srtpMode");
+
+        let mobile = incoming_mobile(&offer, &RelayInfo::default());
+        assert!(mobile.is_mobile);
+        assert!(mobile.srtp_fallback_plain);
+        assert_eq!(mobile.srtp_key.as_deref(), Some(raw_key.as_bytes()));
+
+        let mob_ext: Value = serde_json::from_str(&mobile_extend_with(&mobile, true, true, &offer, &ExtendOptions::default())).unwrap();
+        assert_eq!(mob_ext["platform"], 1);
+        assert_eq!(mob_ext["packetMode"], 2);
+        assert_eq!(mob_ext["srtpMode"], 1);
+        assert_eq!(mob_ext["callType"], 1);
+        assert_eq!(mob_ext["negoVidQual"], 1);
+        assert_eq!(mob_ext["supportHevcDecode"], 0);
+        assert_eq!(mob_ext["video"]["codec"][0]["payload"], 97);
+
+        let mob_voice: Value = serde_json::from_str(&mobile_extend_with(&mobile, false, true, &offer, &ExtendOptions::default())).unwrap();
+        assert_eq!(mob_voice["callType"], 0);
+        assert!(mob_voice.get("video").is_none());
+        assert!(mob_voice.get("supportHevcDecode").is_none());
+        assert!(mob_voice.get("negoVidQual").is_none());
+    }
+
+    #[test]
+    fn mobile_incoming_extend_data_srtp_one_overrides_zrtc_config_srtp_zero_with_fallback() {
+        let tok_offer = URL_SAFE_NO_PAD.encode([33u8; 115]);
+        let raw_key = "ExplicitMasterKey16Salt14Bytes";
+
+        let offer = json!({
+            "rtpAddress": "9.9.9.9:4200",
+            "session": tok_offer,
+            "zrtc_config": json!({"srtpMode": 0, "srtpKey": raw_key}).to_string(),
+            "extendData": json!({"callType": 0, "platform": 1, "packetMode": 2, "srtpMode": 1}).to_string(),
+        });
+        assert_eq!(
+            mobile_srtp_mode_with_source(&offer),
+            (Some(1), "extendData.srtpMode".to_string())
+        );
+
+        let mobile = incoming_mobile(&offer, &RelayInfo::default());
+        assert!(mobile.is_mobile);
+        assert_eq!(mobile.srtp_key.as_deref(), Some(raw_key.as_bytes()));
+        assert!(mobile.srtp_fallback_plain);
+
+        let mob_ext: Value = serde_json::from_str(&mobile_extend_with(
+            &mobile,
+            false,
+            true,
+            &offer,
+            &ExtendOptions::default(),
+        ))
+        .unwrap();
+        assert_eq!(mob_ext["srtpMode"], 1);
+
+        let offer_zrtc_only = json!({
+            "rtpAddress": "9.9.9.9:4200",
+            "session": tok_offer,
+            "zrtc_config": json!({"srtpMode": 0, "srtpKey": raw_key}).to_string(),
+            "extendData": json!({"callType": 0, "platform": 1, "packetMode": 2}).to_string(),
+        });
+        assert_eq!(
+            mobile_srtp_mode_with_source(&offer_zrtc_only),
+            (Some(0), "zrtc_config.srtpMode".to_string())
+        );
+
+        let mobile_zrtc_only = incoming_mobile(&offer_zrtc_only, &RelayInfo::default());
+        assert!(mobile_zrtc_only.srtp_key.is_none());
+        assert!(!mobile_zrtc_only.srtp_fallback_plain);
     }
 }

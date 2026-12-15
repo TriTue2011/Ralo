@@ -673,7 +673,7 @@ async fn b2_5_poll_ws_recovery_and_get_login_info_endpoint_refresh() {
 
     let (code, _, st) = send(&app, "GET", "/api/status", &cookie, "").await;
     assert_eq!(code, 200);
-    assert_eq!(st.as_object().unwrap().len(), 19);
+    assert_eq!(st.as_object().unwrap().len(), 21);
     assert_eq!(st["login"], true);
     assert_eq!(st["sync"], "running");
     assert_eq!(st["ctrl"], "running");
@@ -773,7 +773,7 @@ async fn b2_5_ws_3003_and_auth_revocation_stop_reconnecting_record_health_and_ke
     assert_eq!(reqqr_hits.load(Ordering::Relaxed), 0);
 
     let st_one = send(&app, "GET", "/api/status?account=one", &cookie, "").await.2;
-    assert_eq!(st_one.as_object().unwrap().len(), 19);
+    assert_eq!(st_one.as_object().unwrap().len(), 22);
     assert_eq!(st_one["login"], false);
     assert_eq!(st_one["sync"], "kicked_out");
     assert_eq!(st_one["ws"]["kicked"], true);
