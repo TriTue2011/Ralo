@@ -671,3 +671,5 @@ jobs:
             dist/ralo-*-macos-universal-unsigned.dmg
             dist/ralo-*-macos-universal-unsigned.sha256
           if-no-files-found: error
+          # Release đã giữ tệp cài; artifact chỉ để job Release lấy ⇒ 3 ngày (15/12: hết hạn mức lưu artifact 4 GB).
+          retention-days: 3
